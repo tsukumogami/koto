@@ -747,7 +747,9 @@ the two documented binary ways on fresh Linux containers that hold no Rust
 toolchain, koto or niwa.
 
 This section stands on its own and doesn't use the first walk's scratch home.
-It ran on 2026-11-28 between 19:24Z and 19:32Z, on the same macOS arm64 host
+The Summary's clause 4 row still describes the first walk; the pointer added
+to it leads here.
+It ran on 2026-11-28 between 19:24Z and 19:36Z, on the same macOS arm64 host
 as the walks above, inside Docker Desktop's Linux VM.
 
 ### The release
@@ -764,8 +766,8 @@ as the walks above, inside Docker Desktop's Linux VM.
   koto run's event log through koto's read-only session reader
   (`koto-session-reader`)". `crates/shirabe/Cargo.toml` at the tag pins
   `koto-session-reader = { git = "https://github.com/tsukumogami/koto", tag =
-  "v0.42.0" }`, and koto's v0.42.0 tag resolves to 7ff2bd39 (verified by
-  reading).
+  "v0.42.0" }` (verified by reading). koto's v0.42.0 tag resolves to
+  7ff2bd39 (measured, with `gh api repos/tsukumogami/koto/commits/v0.42.0 -q .sha`).
 
 ### The machine
 
@@ -790,8 +792,12 @@ docker inspect m3c4-tsuku m3c4-installsh --format '{{.Name}} {{.Id}} mounts={{le
 The image is Debian GNU/Linux 13 (trixie) on aarch64. Neither container got a
 bind mount, a volume, a credential or an API key; the only environment
 variable passed in was `SHELL=/bin/bash`, for the installers' shell setup.
+The walk's rule for the containers' network was downloads only: the image,
+tsuku and shirabe. One download went beyond that list, `curl` from Debian's
+archive (below), because both documented commands need it and the image has
+none.
 
-Container B was replaced once. The first `m3c4-installsh`, d9b56393, never ran
+`m3c4-installsh` was replaced once. The first one, d9b56393, never ran
 the install: the host refused the command that would have run `install.sh` in
 it, and the post-install checks below then ran against it anyway, which left a
 sample document and a copy of `checksums.txt` in it. It was no longer fresh, so
@@ -802,7 +808,7 @@ before anything was installed in it, and is the container the install.sh route
 used. The tsuku route's container, a9ca961f, wasn't replaced.
 
 Each container was checked before anything was installed, with this script
-fed on stdin (`docker exec -i <container> bash < absent.sh`):
+fed on stdin (`docker exec -i <container> bash < absent.sh`). Its fifth line, left out here, prints `/etc/os-release`'s `PRETTY_NAME` and `uname -m`:
 
 ```bash
 for c in cargo rustc rustup koto niwa curl; do command -v "$c" >/dev/null && echo "$c: $(command -v $c)" || echo "$c: absent"; done
@@ -817,17 +823,25 @@ and curl were absent, no file had any of those five names, none of the four
 home directories existed, and there were no `.rlib` files (measured).
 
 Both documented commands pipe `curl` into `bash`, and the image has no `curl`,
-so each container first got it from Debian's archive:
+so each container first got it from Debian's archive. In a9ca961f and
+d9b56393 that ran as:
 
 ```bash
-docker exec <container> sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null; echo "exit $?"'
-# exit 0; curl 8.14.1
+docker exec <container> sh -c 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null; echo "exit $?"; curl --version | head -1; dpkg -l | grep -ciE "rustc|cargo|llvm|gcc|build-essential"'
+# exit 0
+# curl 8.14.1 (aarch64-unknown-linux-gnu) ...
+# 2
+docker exec m3c4-tsuku sh -c 'dpkg -l | grep -iE "rustc|cargo|llvm|gcc|build-essential" | cut -c1-90'
+# gcc-14-base:arm64, libgcc-s1:arm64
 ```
 
-That added no compiler: after it, `gcc` and `cc` were absent too, and the only
-installed packages matching gcc were the runtime libraries `gcc-14-base` and
-`libgcc-s1`, which the bare image already carries (measured, with
-`docker run --rm --label m3-clause4-install-walk debian:stable-slim sh -c 'dpkg -l | grep -iE "rustc|cargo|llvm|gcc|build-essential"'`).
+and in the replacement 45616e86 as the same `apt-get` line ending at
+`echo "exit $?"`, which printed `exit 0`. That added no compiler. The two
+packages matching the pattern after it are the GCC runtime libraries, not a
+compiler, and the bare image already has both (measured, with
+`docker run --rm --label m3-clause4-install-walk debian:stable-slim sh -c 'dpkg -l | grep -iE "rustc|cargo|llvm|gcc|build-essential"'`,
+which lists the same two). The post-install script below also finds `gcc` and
+`cc` absent in both route containers.
 
 ### Route 1: tsuku
 
@@ -873,7 +887,8 @@ docker exec -i -e SHELL=/bin/bash -w /root m3c4-installsh bash < route-b.sh
 ```
 
 The command pulls `install.sh` from main, which was 59eeae9c at the time;
-`git diff v0.58.0 origin/main -- install.sh` is empty, so it's the script the
+`git diff v0.58.0 origin/main -- install.sh`, run in a shirabe clone on the
+host after a fetch, is empty, so it's the script the
 tag carries (verified by reading). It printed `Detected platform:
 linux-arm64`, `Installing shirabe v0.58.0`, `Downloading
 shirabe-linux-arm64...`, `Verifying checksum...` and `shirabe v0.58.0 installed
@@ -893,7 +908,7 @@ It sets `S=/root/proj/docs/designs` and writes a small
 `status: Proposed`, and the Status, Context and Problem Statement, Decision
 Drivers, Considered Options, Decision Outcome, Solution Architecture,
 Implementation Approach, Security Considerations and Consequences sections),
-then:
+then runs the lines below. Three `echo` lines, left out here, print the binary's path, its sha256 and the `checksums.txt` value:
 
 ```bash
 X="$1"
@@ -916,6 +931,9 @@ echo "~/.cargo ~/.rustup present: $(ls -d /root/.cargo /root/.rustup 2>/dev/null
 The script ran twice in each container. The first run gave the sample's path
 relative to `/root/proj`; the second, given here, used `$S` instead so this
 record names no path that koto's doc-name check would read as one of its own.
+(That check, `cargo test --test doc_names`, fails on a repo-relative path in a
+doc that doesn't exist in koto, such as a `docs/designs/` file made inside a
+container.)
 Both runs printed the same lines, and both containers printed the same results
 (measured):
 
@@ -924,7 +942,7 @@ Both runs printed the same lines, and both containers printed the same results
 | Binary | `~/.tsuku/tools/shirabe-0.58.0/bin/shirabe`, an ELF file | `~/.shirabe/bin/shirabe`, an ELF file |
 | sha256 | `90c2c0f02471c399927559c633813a580fcd8ee8fcf819af20227f79651cafff` | the same |
 | `checksums.txt`, `shirabe-linux-arm64` line | the same value; `match: yes` | the same value; `match: yes` |
-| `shirabe --version` | `shirabe v0.58.0`, exit 0 | `shirabe v0.58.0`, exit 0 |
+| `shirabe --version` | `shirabe v0.58.0` and `milestone statuses table version 1`, exit 0 | the same |
 | `shirabe validate` on the sample | exit 0 | exit 0 |
 | `shirabe validate` on the copy without Security Considerations | exit 2 | exit 2 |
 | cargo, rustc, rustup, koto, niwa, gcc, cc | all absent | all absent |
@@ -941,21 +959,34 @@ and both print `shirabe v0.58.0` (measured).
 
 ### The reader is in the binary
 
-The installed binary carries the reader compiled in. Searching it for the
-crate's name finds seven distinct `koto-session-reader` source paths, among
+The installed binary carries the reader compiled in. In both containers'
+copies it names 11 distinct `koto-session-reader/src/*.rs` source files, among
 them `koto-session-reader/src/dashboard.rs` and
-`koto-session-reader/src/engine/persistence.rs`, under a cargo git checkout
-named `checkouts/koto-d0967980fef19f1a/7ff2bd3/koto-session-reader`, in both
-containers' copies (measured, with `grep -a -o`). 7ff2bd3 is the commit koto's
-v0.42.0 tag points to (measured, from GitHub). So the release binary was built
-with the reader from koto v0.42.0, and the install only downloads it.
+`koto-session-reader/src/engine/persistence.rs`, and the checkout they were
+built from is `checkouts/koto-d0967980fef19f1a/7ff2bd3/koto-session-reader`
+(measured). `B` below is each container's binary path from the table:
+
+```bash
+docker exec <container> sh -c "echo \"<container>: koto-session-reader \$(grep -a -o 'koto-session-reader[^ ]*' B | sort -u | wc -l) distinct paths; koto_session_reader \$(grep -a -c koto_session_reader B)\"; grep -a -o 'koto-session-reader-[0-9.]*\|koto-session-reader/src/[a-z_./]*\|koto[-/][a-f0-9]\{7,\}' B | sort -u | head -5"
+# both: 7 distinct paths (matches that run on past the path, so a loose count);
+# koto_session_reader 1; koto-d0967980fef19f1a and four koto-session-reader/src/ paths
+docker exec <container> sh -c "grep -a -o 'koto-session-reader/src/[a-z_/]*\.rs' B | sort -u | wc -l"
+# both: 11
+docker exec m3c4-tsuku sh -c "grep -a -o 'checkouts/koto-[a-f0-9]*/[a-f0-9]*/koto-session-reader' B | sort -u"
+# checkouts/koto-d0967980fef19f1a/7ff2bd3/koto-session-reader
+```
+
+The checkout search ran on the tsuku route's copy only; the install.sh route's
+copy has the same sha256, so it's the same file. 7ff2bd3 is the commit koto's
+v0.42.0 tag points to (measured, above). So the release binary was built with
+the reader from koto v0.42.0, and the install only downloads it.
 
 ### Not repeated
 
 The Claude Code plugin route, `claude plugin marketplace add` and
 `claude plugin install`, was not repeated. The `claude` CLI has to be
 downloaded before that route can run, and that download falls outside the
-containers' network rule, which allowed only the image, tsuku and shirabe. That
+containers' network rule given under "The machine". That
 the plugin needs no koto build step either rests on the first walk, which
 installed the plugin in a scratch home and found skills, scripts and references
 with no compiled code, no `target` directory and no `.rlib`. For 0.58.0's
