@@ -15,31 +15,31 @@ decision: |
   koto keeps a path index in the sessions directory, `.path-index.jsonl`:
   append-only rows mapping each session to its header's execution_dir, kind
   and id, the continues links and imported copies the lineage check
-  follows, and a witness of each state log's filesystem identity (device,
-  inode, birth time). Every code path that writes an anchor, a continues
-  link or an imported-from record appends its row first, and every
-  whole-log replacement appends a witness of the file it wrote. `needed`
-  lists the store, lstats each state log, and opens headers only for
-  sessions the index places under PATH, their lineage neighbours, and any
-  session whose identity doesn't match its witness or that holds a cloud
-  backend file. A missing, damaged or incomplete index, a header that
-  doesn't parse, or no birth time sends it to an exact header-only scan
-  with one stderr line saying why. Answers don't change. niwa gains an
-  optional once-per-pass `preflight` command and dot-niwa moves its
-  `--help` probe into it; niwa's per-path contract and budgets stay.
+  follows, and a witness of each state log's device, inode, birth time,
+  ctime and size, taken by an lstat before the header read the row vouches
+  for. Only a full rebuild and a housekeeping refresh at `koto next`
+  startup write session and witness rows; writers append continues and
+  import rows before they write. `needed` lists the store, lstats each
+  state log, and reads the real header of every session with no witness or
+  with any field different from its newest witness, plus those the index
+  places under PATH. A missing or damaged index, a header that doesn't
+  parse, a session entry that isn't a real directory, or a store on a
+  network filesystem sends it to an exact header-only scan with one stderr
+  line saying why. Answers don't change. niwa gains an optional
+  once-per-pass `preflight` command and dot-niwa moves its `--help` probe
+  into it; niwa's per-path contract and budgets stay.
 rationale: |
   Only an index takes header reads off the per-call cost: a narrower scan
-  cuts today's work by about five times but still opens every header,
-  about ten seconds at ten times today's store, and batching in niwa
-  changes niwa's engine-neutral contract and still costs one full scan per
-  pass. The identity witness makes the index safe against writers that
-  don't know it: a rename-based rewrite gives a state log a new identity,
-  so an older koto's rebind into PATH is re-read, while tick appends keep
-  the identity and cost nothing. The price is a few lstats per session, an
-  estimated 0.1 to 0.3 seconds a call today on a quiet host and 1 to 3 at
-  ten times; that meets the 2-second requirement today. Falling back to the
-  exact scan rather than answering 2 keeps removals working while the index
-  heals.
+  still opens every header (2.11 seconds on a loaded development host,
+  which misses the requirement on its own), and batching in niwa changes
+  niwa's engine-neutral contract and still costs one full scan per pass.
+  The ctime witness makes the index safe against every writer without a
+  list of which release wrote how: any write to a state log, in place or
+  by rename, moves its ctime, and userland can't set ctime back, so every
+  session written since the last refresh is re-read. On that host one
+  lstat per state log measured 0.06 seconds loaded, and a call is
+  estimated at 0.1 to 0.2 seconds loaded. Falling back to the exact scan
+  rather than answering 2 keeps removals working while the index heals.
 motivating_context: |
   On niwa main a reap pass has 30 seconds for its mapped units and 30 for
   each gate step, and asks serially. Timed at 9,632 sessions, no `needed`
@@ -98,9 +98,9 @@ the handful of sessions under PATH. Status plays no part in the scan:
 running, terminal, cancelled sessions and closed anchors cost the same.
 Nothing is cached between calls, and no lock is taken.
 
-Timed on a development host whose store held 9,632 session directories
-(67,192 files, 3.5 GiB, 2,938 of them closed anchors), each command run
-alone with the store already in memory:
+An earlier read on a development host whose store held 9,632 session
+directories (67,192 files, 3.5 GiB, 2,938 of them closed anchors), each
+command run alone with the store already in memory:
 
 | Call | Answer | real s | user s | sys s | instructions |
 |------|--------|--------|--------|-------|--------------|
@@ -118,7 +118,8 @@ comes from host load, not the cache (no block input on any run; the repeat
 on C was slower than the first). Most of the time is kernel time spent on
 about 67,000 file opens and stats. The header-only scan behind
 `koto session list --execution-dir` (`src/session/local.rs`) does about a
-fifth of the work.
+fifth of the work; its 1.07 seconds is a quiet figure from this earlier
+read. The later figures in this document were all taken under load (Cost).
 
 ### Why that breaks the gate
 
@@ -140,12 +141,11 @@ starts two koto processes, since the declaration probes
 
 Every `needed` answer in under 2 seconds at today's store size, and twenty
 candidate instances answered in one reap pass with no time-ran-out keep.
+<!-- open: cold-start -->
+
 The verb's answers don't change: same exit codes, same line, same meaning,
 whichever koto wrote the store. The gate fails toward keeping, never toward
-removing a live instance. The one answer that can differ is for a header
-damaged in place by something other than koto, in a session the fast path
-has no reason to read; Security Considerations shows why that can't remove
-anything live.
+removing a live instance.
 
 ## Decision Drivers
 
@@ -159,6 +159,7 @@ anything live.
   left for the pass's other work, and a cost that grows with the sessions
   under PATH rather than the store wherever that doesn't mean trusting
   writers the index can't see.
+  <!-- open: cold-start -->
 - **D3. niwa's contract stays.** One engine-neutral command per path, exit
   status only. Nothing in niwa should need to know koto has an index, and
   anything niwa gains must be engine-neutral too.
@@ -186,30 +187,29 @@ The answer depends on three things: which ordinary sessions are anchored at
 or under PATH, the lineage of the running ones (continues successors and
 imported copies, wherever they're anchored), and whether any session's
 header in the store can't be read. Today all three come from reading every
-session. The question is what replaces that read.
+session. The question is what replaces that read, and which sessions it
+still has to read because a writer the index can't see may have changed
+them.
 
-#### Chosen: a path index kept by koto's writers, checked against each state log's identity (B)
+#### Chosen: a path index checked against a ctime-bearing witness of each state log (B)
 
-koto keeps an append-only file in the sessions directory with one row per
-session (name, header id, kind, execution_dir), one per continues link
-(holder, named predecessor, recorded id), one per imported-from record
-(copy, source name, source id), and a witness of each state log's
-filesystem identity, written after every whole-log replacement. Every code
-path that writes one of those facts appends its row first. `needed` reads
-the index, lists the store once to confirm the index knows every session,
-and lstats each state log to confirm nothing replaced it behind the index's
-back. It opens files only for sessions the index places under PATH, the
-running ones' lineage neighbours, and any session whose identity no longer
-matches its witness, judging each through the same per-session code as
-today. The index supplies candidates; the files supply the answer.
+koto keeps an append-only file in the sessions directory recording each
+session's anchor, kind and id, its continues links and imported-from
+records, and a witness of its state log: device, inode, birth time (when
+the filesystem has one), ctime and size, taken by an lstat before the
+header read the row vouches for. `needed` lists the store and lstats each
+state log. A session with no witness, or whose log differs from its newest
+witness in any field, is a candidate: something wrote it since the index
+last looked. So are the sessions the index places under PATH. Candidates
+get their real header read and are judged through the same per-session code
+as today. The index supplies candidates; the files supply the answer.
 
-The index is roughly 2 to 3 MB today and ten times that at ten times the
-store, read sequentially; the lstats are what scale. Calibrated against the
-header-only scan (about 1.07 seconds quiet for 9,600 sessions, roughly 110
-microseconds each to open, read, parse and close a header), an lstat is a
-small fraction of that. The estimate is about 0.1 to 0.3 seconds a call
-today on a quiet host, up to about 1 second under load, and about 1 to 3
-seconds quiet at ten times the store. The acceptance check below times it.
+The index is roughly 2 to 3 MB today, read sequentially. What scales is the
+lstat sweep and the headers written since the last refresh. On a
+development host whose store held 9,662 state logs, the readdir plus one
+lstat per state log took 0.06 seconds under load, and a header read about
+0.22 ms. The estimate is 0.1 to 0.2 seconds a call loaded, index parse and
+process start included. The acceptance check below times it.
 
 #### Alternatives considered
 
@@ -218,14 +218,13 @@ to find the candidates and spot unreadable headers, then read lineage only
 when a running session is under PATH, by listing each session's
 `koto/links/continues/` and `koto/imported-from`. A finished instance with
 no running session needs only the header pass. This is what
-`session list --execution-dir` already costs: 4.8e9 instructions and about
-1.07 seconds today on a quiet host, two to four times that under load, and
-about ten seconds at ten times the store. It needs no new file and can't go
-stale. Rejected as the main path because every call opens, reads and parses
-every header, several times the chosen option's per-session stat, and
-twenty candidates at 1 second already fill two-thirds of a step today. It's
-kept as the fallback (Decision 2), where it beats today's scan by about
-five times with the same answer.
+`session list --execution-dir` already costs: 4.8e9 instructions, 1.07
+seconds quiet in the earlier read, 2.11 seconds loaded on the same host
+later, and about ten seconds at ten times the store. It needs no new file
+and can't go stale. Rejected as the main path because every call opens,
+reads and parses every header, and at 2.11 seconds loaded it misses the
+requirement on its own. It's kept as the fallback (Decision 2), where it
+beats today's scan by about five times with the same answer.
 
 **Batching in niwa (C).** niwa would collect a pass's candidates and ask
 once, and koto would answer every path from one scan. One scan per pass
@@ -244,14 +243,39 @@ index" doesn't help: an aware tick appends to the index and then writes into
 its session directory, so it fires on every ordinary write. Rejected while
 pre-index koto can write to the store.
 
+**Refuse the fast path on a store that uses the cloud backend.** Older
+releases overwrite state logs in place during pulls and reconciliation, so
+refusing the index wherever the cloud backend has been used would be exact.
+But nothing in the store shows whether a pre-index koto may still write to
+it, so on a host that uses the cloud backend the refusal is permanent, and
+the fallback alone measured 2.11 seconds loaded, missing the 2-second
+requirement. Rejected.
+
+**Index rows from aware sync-stamp writes.** Keep a device, inode and birth
+time witness, and have each aware push or pull append a row, so a
+cloud-touched session is re-read only when its stamp is newer than its
+row. It still keys off stamps: pulls before v0.23.0 left none, and
+accept-remote reconciliation of a child never pushed from this host stamps
+nothing, so both stay invisible. It also keeps four lstats per session
+(0.93 seconds loaded) and adds a row per push or pull. Rejected.
+
+**An identity witness plus re-reading every cloud-touched session.** This
+design's earlier draft: a device, inode and birth time witness written by
+`replace_log_bytes`, and every session holding a cloud backend file read on
+every call. More than half the development host's sessions hold one, so a
+call came to about 2.1 seconds loaded (0.93 seconds of lstats plus about
+5,400 header reads), and an in-place write keeps the identity, so a session
+an older koto pulled and never pushed from this host could be re-anchored
+unseen. Rejected.
+
 ### Decision 2: What `needed` answers when it can't trust the index
 
-The index can be missing (a store from before this change, or a deleted
-file), damaged (a line that doesn't parse), or incomplete (a session
-directory the index has no row for, which means some writer skipped it).
-The filesystem may report no birth time, so a witness can't rule out inode
-reuse. And a header the fast path reads may not parse. The verb has to
-answer something, and the answer must never move toward removal (D4).
+The index can be missing or damaged. A session entry can be a symlink,
+which today's scan answers 2 for. A store on NFS, SMB or FUSE can report
+stale or made-up ctimes. And a header the fast path reads may not parse.
+The verb has to answer something, and the answer must never move toward
+removal (D4). A session the index has no row for isn't one of these cases:
+it's a candidate, and its header is read.
 
 #### Chosen: answer from the exact narrow scan, and say so on stderr
 
@@ -260,24 +284,24 @@ today at about a fifth of the cost, and prints one line to stderr before its
 answer, for example:
 
 ```text
-koto: the path index doesn't list 3 sessions in this store, so this answer came from a full scan; run `koto session path-index rebuild` to fix it
+koto: the path index in this store has a line that doesn't parse, so this answer came from a full scan; run `koto session path-index rebuild` to fix it
 ```
 
-The line names which check failed and the command that fixes it (D5); on a
-filesystem with no birth time it says that instead, since a rebuild can't
-fix it. It's printed before the answer because niwa takes the last
-non-empty line as the keep reason, so the answer line stays the reason
-exactly as today. If the fallback runs past niwa's 10-second timeout at a
-much larger store, niwa kills it and keeps the instance, which is the safe
-direction. `needed` never writes the index itself (D6); it's rebuilt by the
-verb the line names or by the next koto housekeeping pass (Solution
-Architecture).
+The line names which check failed and the command that fixes it (D5); for a
+network filesystem or a session entry that isn't a real directory it says
+that instead, since a rebuild can't fix either. It's printed before the
+answer because niwa takes the last non-empty line as the keep reason, so the
+answer line stays the reason exactly as today. If the fallback runs past
+niwa's 10-second timeout at a much larger store, niwa kills it and keeps the
+instance, which is the safe direction. `needed` never writes the index
+itself (D6); it's rebuilt by the verb the line names or by the next koto
+housekeeping pass (Solution Architecture).
 
 #### Alternatives considered
 
 **Answer 2 while the index is stale.** Cheap and safe, but every removal in
 the workspace stops until someone rebuilds, which turns a missing file into
-an outage of the reaper. An exact answer at about 1 second today is better
+an outage of the reaper. An exact answer in about 2 seconds loaded is better
 than no answer. Rejected.
 
 **Fall back to today's `Graph::scan` path.** Same answer, five times the
@@ -287,14 +311,15 @@ work of option A. Rejected; the graph path stays only as the test oracle.
 
 #### Chosen: a once-per-pass preflight in niwa, and dot-niwa moves its probe into it
 
-At an estimated 0.1 to 0.3 seconds a call, twenty candidates fit both the
-30-second step budget and the 30-second pass deadline, so niwa's per-path
-contract and budgets stay. The `koto session needed --help` probe stays as
-a guard but runs once per reap pass. niwa runs the declared command per
-candidate with no state between runs, so that needs a small, engine-neutral
-addition: an optional `preflight` command in `[session.before_remove]`, run
-once per pass and reused for every gate in it, into which dot-niwa moves
-its probe (details in the niwa section of Solution Architecture).
+At an estimated 0.1 to 0.2 seconds a call loaded, twenty candidates fit both
+the 30-second step budget and the 30-second pass deadline, so niwa's
+per-path contract and budgets stay. The `koto session needed --help` probe
+stays as a guard but runs once per reap pass. niwa runs the declared command
+per candidate with no state between runs, so that needs a small,
+engine-neutral addition: an optional `preflight` command in
+`[session.before_remove]`, run once per pass and reused for every gate in
+it, into which dot-niwa moves its probe (details in the niwa section of
+Solution Architecture).
 
 #### Alternatives considered
 
@@ -315,36 +340,33 @@ time-ran-out keeps with a healthy index.
 
 ## Decision Outcome
 
-koto gains a path index, `.path-index.jsonl` in the sessions directory, kept
-by the code that writes the facts it records. Each row is one short JSON
-line appended the way `_terminal_index.jsonl` appends
+koto gains a path index, `.path-index.jsonl` in the sessions directory. Each
+row is one short JSON line appended the way `_terminal_index.jsonl` appends
 (`src/engine/terminal_index.rs`): `O_APPEND`, at most 4 KiB, fsync. A
 session row records name, header id, kind and execution_dir; a continues row
 records holder, named predecessor and recorded id; an import row records
-copy, source name and source id; a witness row records a state log's
-device, inode and birth time. Writers append fact rows before the write
-they describe, so a crash between the two leaves a row with no matching
-write, never a write with no row. A witness row follows the whole-log
-replacement it records, and a crash before it leaves a log whose identity
-matches no witness, which the reader re-reads. Rows are never edited in
-place; a rebuild rewrites the file from a full scan under a lock that
-writers hold shared.
+copy, source name and source id; a witness row records a state log's device,
+inode, birth time where there is one, ctime and size. Writers that link or
+import append their row before the write it describes, so a crash between
+the two leaves a row with no matching write, never a write with no row.
+Session and witness rows come only from a full rebuild and from a refresh in
+the housekeeping at `koto next` startup, at most once every ten minutes,
+each witness from an lstat taken before the header read it vouches for and
+only once the log's ctime is at least 2 seconds old.
 
-`needed` stays one call per path. It reads the index, lists the store once,
-lstats every listed state log, and collects candidates from the index plus
-every session whose identity doesn't match its witness or that the cloud
-backend has touched. It reads each candidate's real header and keeps
-today's per-session judgment unchanged. Anything it can't trust sends the
-call to the exact header-only scan with one stderr line. Sessions the index
-places elsewhere, whose identity matches, are never opened. The read path
-below has the steps.
+`needed` stays one call per path. It checks that the store is on a local
+filesystem, reads the index, lists the store once, checks that each entry is
+a real directory, and lstats every state log. A session with no witness, or
+with any field different from its newest witness, is a candidate, and so is
+any session the index places under PATH. It reads each candidate's real
+header and keeps today's per-session judgment unchanged. Anything it can't
+trust sends the call to the exact header-only scan with one stderr line.
 
 A read-only `koto session path-index status` reports what the index knows
 and whether `needed` would trust it, and `koto session path-index rebuild`
-rebuilds it. koto's existing housekeeping at the start of `koto next` (where
-the terminal index is compacted) also rebuilds an index that's missing,
-damaged, incomplete or oversized, best effort, under the same lease
-discipline. That's compaction and repair; nothing about safety waits on it.
+rebuilds it. The housekeeping refresh also rebuilds an index that's missing,
+damaged or oversized, best effort. Safety doesn't wait on it: a session the
+refresh hasn't reached is a candidate and costs one header read.
 
 On niwa's side, `[session.before_remove]` gains an optional `preflight`
 command run once per reap pass, and dot-niwa moves its `--help` probe into
@@ -354,33 +376,36 @@ needed for it.
 ### Rationale
 
 The index changes what the verb reads, not what it decides. Every fact the
-answer rests on comes from the session's own files; the only thing taken
-on the index's word is that a session it places elsewhere, whose state log
-still has the witnessed identity, isn't anchored under PATH. Row-before-write
-ordering makes the index a superset of what aware writers did, the listing
-catches writers that never wrote a row, the witness catches writers that
-replaced a log without one, and a fallback that announces itself covers the
-rest. The cost accepted is a second record of each anchor, a witness row
-per whole-log replacement, and lstats that keep the call growing with the
-store, slowly, until no pre-index koto can write to it.
+answer rests on comes from the session's own files; the only thing taken on
+the index's word is that a session it places elsewhere, whose state log
+still matches its witness in all five fields, isn't anchored under PATH.
+That holds because the witness was taken before the header read it vouches
+for, and nothing short of root can write the log without moving its ctime.
+The listing catches sessions the index never saw, and a fallback that
+announces itself covers the rest. The cost accepted is a second record of
+each anchor, a refresh that appends rows for every session written since
+the previous one, and an lstat per session that keeps the call growing with
+the store, slowly.
 
 ## Solution Architecture
 
 ### Overview
 
 ```text
-writers (init, adoption, rebind, rename, import, pull, link --continues)
-   |  1. append fact row to <sessions>/.path-index.jsonl  (shared lock)
-   |  2. write the header / link / imported-from          (as today)
-   |  3. after a whole-log replacement: append a witness row
+writers (link --continues, import, pull replaying reserved keys)
+   |  1. append continues/import row to <sessions>/.path-index.jsonl (shared lock)
+   |  2. write the link / imported-from                              (as today)
+   v
+housekeeping at koto next startup (<= once per 10 min), path-index rebuild
+   |  lstat each state log -> re-read headers with no or mismatched witness
+   |  -> append session row, plus witness if ctime is >= 2 s old
    v
 koto session needed PATH
-   canonicalize PATH -> read index -> list store names -> lstat state logs
-        | trusted                          | missing/damaged/incomplete,
-        v                                  | no birth time, bad header read
-   candidates from rows, plus             v
-   identity mismatches and           stderr notice, exact header-only scan
-   cloud-touched sessions                  |
+   canonicalize PATH -> statfs -> read index -> list store (d_type) -> lstat logs
+        | trusted                          | network fs, missing/damaged index,
+        v                                  | non-directory entry, bad header read
+   candidates: no witness, any field       v
+   differs, or anchored under PATH    stderr notice, exact header-only scan
         |                                  |
         +---- per-session judgment (unchanged) ----+--> exit 0 / 1 / 2
 ```
@@ -404,154 +429,138 @@ Rows, one JSON object per line, each tagged with the format version:
 {"v":1,"t":"long","name":"<name>"}
 {"v":1,"t":"continues","holder":"<name>","peer":"<pred>","peer_id":"<id or null>"}
 {"v":1,"t":"import","copy":"<name>","from":"<source>","from_id":"<id>"}
-{"v":1,"t":"witness","name":"<name>","dev":<n>,"ino":<n>,"born":"<ns since epoch>"}
+{"v":1,"t":"witness","name":"<name>","dev":<n>,"ino":<n>,"born":"<ns or null>","ctime":"<ns since epoch>","size":<n>}
 ```
 
 A `built` row opens every rebuilt file. `unreadable` comes only from a
-rebuild that found a header it couldn't parse. A row that wouldn't fit in
-4 KiB (an anchor near the platform's path limit) is written as `long`
-instead, which tells the reader to open that session's header on every call.
-Removals write nothing: a removed session simply stops appearing in the
-listing, and its rows are ignored until the next rebuild drops them. The
-reader folds fact rows into sets, not latest-wins: a session with three
-recorded anchors is a candidate for all three until a rebuild, which keeps
-the ordering of concurrent appends from mattering. Witness rows are the one
-exception: only a session's newest witness counts.
+rebuild or refresh that found a header it couldn't parse. A row that
+wouldn't fit in 4 KiB (an anchor near the platform's path limit) is written
+as `long` instead, which tells the reader to open that session's header on
+every call. Removals write nothing: a removed session simply stops
+appearing in the listing, and its rows are ignored until the next rebuild
+drops them. The reader folds fact rows into sets, not latest-wins: a
+session with three recorded anchors is a candidate for all three until a
+rebuild, which keeps the ordering of concurrent appends from mattering.
+Witness rows are the one exception: only a session's newest witness counts.
 
 ### Writers
 
-The hooks sit at the primitives every caller funnels through, not at each
-verb:
+Writers append only the rows lineage follows:
 
 | Fact | Where it's written today | Row |
 |------|-------------------------|-----|
-| new session directory and header | `LocalBackend::create`, `init_state_file` (`src/session/local.rs`), `persistence::append_header` | session |
-| anchor at init | `koto init --execution-dir` (`canonical_dir`, `src/cli/mod.rs`), default from cwd (`init_child::canonical_or_verbatim`), a child copying its parent's (`resolve_execution_dir`, `src/cli/init_child.rs`), anchor and close sessions (`create_kind_session`, `src/session/anchor.rs`) | session |
-| anchor adopted on a first tick | `check_execution_anchor` returning `Adopt`, then `record_execution_anchor_adoption` (`src/cli/mod.rs`) through `rewrite_header` | session |
-| anchor moved by a rebind | `handle_rebind` (`src/cli/session.rs`) and `move_header` (`src/cli/rebind_whole.rs`), both through `rewrite_header` | session |
-| name changed | `rewrite_header_identity_within` (`src/session/local.rs`), used by relocation and `src/session/recover.rs` | session |
 | continues link | `links::write_continues` and `write_reserved_record` (`src/session/links.rs`) | continues |
 | imported-from record | `src/session/import_links.rs` | import |
-| cloud pull materializing a session or replaying reserved keys | the cloud backend's local state-file and context writes (`src/session/cloud.rs`) | session, continues, import |
-| any whole-log replacement | `replace_log_bytes` (`src/engine/persistence/append.rs`) | witness |
+| cloud pull replaying reserved keys | the cloud backend's context writes (`src/session/cloud.rs`) | continues, import |
 
-Every header rewrite goes through `claim::rewrite_header_under_lock`
-(`src/engine/claim.rs`), which already holds the new header before it calls
-`replace_log_bytes`. The session-row hook goes there: when the new header's
-`execution_dir`, `kind`, id or name differs from the old one, append a
-session row, then write. Header rewrites that touch only claims or epochs
-append no session row.
+Each holds the index lock shared across its append and the write it
+describes. A row that over-reports only adds a lookup; a row that's missing
+hides a successor that would release PATH, so the path stays needed.
 
-The witness hook goes in `replace_log_bytes` itself, the one funnel for
-whole-log replacement: header rewrites, relocation
-(`src/session/local.rs`), and the cloud backend's rename-based pulls all
-reach it. It writes the temp file, takes the file's identity with `fstat`
-on its own open temp file, renames, and then appends the witness row.
-Taking the identity before the rename means a third party's rewrite after
-the rename can't be witnessed by mistake. So the row rate follows inits,
-re-anchors and whole-log replacements; the event appends every tick makes
-keep the file's identity and write no row.
+Writers append no session rows and no witnesses. Inits, adoptions, rebinds,
+renames and pulls that set an anchor need no hook: each one creates or
+writes a state log, giving it a ctime or inode no witness matches, so the
+session is a candidate until the next refresh reads its header. The earlier
+plan's hooks in `replace_log_bytes` and `claim::rewrite_header_under_lock`
+go. Moving `write_local_state_bytes` (`src/session/cloud.rs`) off its
+in-place `fs::write` and onto `replace_log_bytes` is no longer needed for
+safety: an in-place write moves ctime like any other.
 
-One writer replaces a state log in place today: the cloud backend's
-`write_local_state_bytes` (`src/session/cloud.rs`), a plain `fs::write`
-used by child reconciliation (`koto session resolve --children`) and by the
-supersede fence's adoption of a local predecessor
-(`src/session/cloud_supersede.rs`). This release moves it onto
-`replace_log_bytes`. The other `fs::write` calls that produce a state log
-(the import in `src/session/cloud.rs`, the workspace read in
-`src/session/cloud_workspace_read.rs`) write into a staging or scratch
-directory.
-
-### Rebuild and compaction
+### Rebuild, refresh and compaction
 
 A rebuild runs option A's scan plus a read of every session's continues
 links and imported-from record, writes a new file, and renames it over the
-old one. For each session it lstats the state log before it reads the
-header and records a witness from that stat, so a rewrite between the stat
-and the read shows up as a mismatch on the next call: one extra re-read,
-never a wrong answer. It runs from `koto session path-index rebuild`, and
-from the housekeeping at `koto next` startup when the index is missing,
-damaged, lacks a row for a listed session, or has more than twice as many
-rows as the store has sessions. Housekeeping checks at most once every ten
-minutes, using the lock file's mtime as its clock, so a tick pays one stat
-in the common case. It's compaction and repair; the read path is safe
-without it.
+old one. A refresh is the incremental form: it lstats every state log,
+re-reads the header of each session with no witness or a mismatched one,
+and appends fresh session and witness rows. Both take each witness from an
+lstat made before the header read whose facts the session row records, so a
+write between the stat and the read leaves a witness that no longer
+matches: one extra re-read on the next call, never a wrong answer.
 
-Writers and a rebuild coordinate through `flock` on
+Both apply git's rule for racy index entries: a witness is written only when
+the observed ctime is at least 2 seconds older than the lstat's wall time. A
+write landing in the same timestamp tick as the lstat, after it, could
+otherwise leave ctime and size equal on a filesystem with coarse
+timestamps. A session written inside that window gets a session row but no
+witness and stays a candidate until a later refresh.
+
+The refresh runs from the housekeeping at `koto next` startup
+(`handle_next`, `src/cli/mod.rs`), beside the terminal index compaction, at
+most once every ten minutes, using the lock file's mtime as its clock, so a
+tick pays one stat in the common case. It resolves the sessions base on its
+own, since `KOTO_SESSIONS_BASE` can differ from the koto home that
+housekeeping keys off. It costs the 0.06-second sweep plus the changed
+headers. The same pass rebuilds when the index is missing, damaged, or has
+more than twice as many rows as the store has sessions. All of it is best
+effort; the read path is safe without it.
+
+Writers, the refresh and a rebuild coordinate through `flock` on
 `<sessions>/.path-index.lock`, which the kernel releases if a holder dies.
-A writer holds it shared across its append and the write it describes. A
-rebuild takes it exclusively twice, for milliseconds each: at the start to
-record the file's length, and at the end to copy every row appended past
-that length into the new file and rename. A writer that was between its row
-and its write when the rebuild started finished before the rebuild got the
-lock, so the scan sees its write; a writer that started later appended past
-the recorded length, so its row is carried over. A rebuild that can't get
-the lock within the log-lock wait gives up and leaves the old file, which is
+Writers and the refresh hold it shared across their appends. A rebuild takes
+it exclusively twice, for milliseconds each: at the start to record the
+file's length, and at the end to copy every row appended past that length
+into the new file and rename. A writer that was between its row and its
+write when the rebuild started finished before the rebuild got the lock, so
+the scan sees its write; a writer that started later appended past the
+recorded length, so its row is carried over. A rebuild that can't get the
+lock within the log-lock wait gives up and leaves the old file, which is
 still a superset.
 
 ### The read path
 
 1. Canonicalize PATH; on failure answer 2 as today.
-2. Read `.path-index.jsonl`. Missing, a `v` it doesn't know, or any line
+2. `statfs` the sessions directory, once. On NFS, SMB or FUSE, which can
+   report stale or made-up ctimes, the call goes to the fallback.
+3. Read `.path-index.jsonl`. Missing, a `v` it doesn't know, or any line
    that doesn't parse (except a final line with no newline, which is a
    crashed append and is skipped, as the terminal index does) sends it to
    the fallback.
-3. List the store's names with one `read_dir`, applying `session_names`'
-   filter on the name only. Any listed name with no row sends it to the
-   fallback: some writer skipped the index.
-4. For every listed session, lstat its state log (no open) and compare
-   device, inode and birth time with its newest witness. If the filesystem
-   reports no birth time, inode reuse can't be ruled out, so the call goes
-   to the fallback and says why. A mismatch, or no witness, means a write
-   the index didn't see: the session becomes a candidate. Also lstat the
-   session directory's cloud backend files (`cloud-sync.json` and
-   `cloud-check.json`, constants in `src/session/sync_stamp.rs`, and
-   `version.json`, which the cloud backend creates before its first push);
-   a session holding any of them is always a candidate, never judged from
-   its witness.
-5. The other candidates: ordinary sessions with any recorded anchor under
+4. List the store's names with one `read_dir`, applying `session_names`'
+   filter on the name only. An entry whose d_type isn't a directory (an
+   lstat of the entry where the filesystem doesn't fill d_type) sends the
+   call to the fallback: today's scan answers 2 for a symlinked session
+   directory, and an lstat through the link would see the target's log. A
+   listed name with no row is a candidate, not a reason to fall back: it's
+   a session the index hasn't seen yet, from a new `koto init`, an older
+   koto, or a renamed directory.
+5. For every listed session, lstat its state log (no open) and compare
+   device, inode, birth time, ctime and size with its newest witness. No
+   witness, or any field that differs, makes the session a candidate. The
+   test is inequality, not ordering, so the clock's direction doesn't
+   matter.
+6. The other candidates: ordinary sessions with any recorded anchor under
    PATH (`under_dir`, whole components), ordinary sessions recorded with no
    anchor, and every `unreadable` and `long` row. Each candidate gets the
    state-file check `session_names` makes, and its real header is read. A
    header that doesn't parse sends the whole call to the fallback, so the
    answer is today's: 2 unless something else needs PATH.
-6. Judge each candidate exactly as `needed()` does today. A re-read session
+7. Judge each candidate exactly as `needed()` does today. A re-read session
    whose real anchor isn't under PATH drops out like any other. For a
    running one, `held()` looks up continues rows whose `peer` is the
    session's name or whose `peer_id` is its header id, and import rows
    whose `from` is its name, then reads those holders' and copies' own
    facts with `SessionFacts::read` and applies the same resolution
-   `build_directed` and `find_migrated` apply. The session rows' ids give
-   the id-to-name map that resolution needs.
-7. Under the cloud backend, the bucket walk runs for the same sessions as
+   `build_directed` and `find_migrated` apply. Holders' and copies' anchors
+   and links always come from their real files, never from rows; the
+   session rows' ids give only the id-to-name map that resolution needs.
+8. Under the cloud backend, the bucket walk runs for the same sessions as
    today, with the same limits.
-8. Print and exit as today.
+9. Print and exit as today.
 
-Why the witness separates the two kinds of writer: every whole-file
-replacement of a state log in koto goes through a temp file and a rename.
-`replace_log_bytes` does, and `rewrite_header_under_lock` calls it; every
-release that has `koto session rebind` rewrote the header through
-`rewrite_header_atomically`, temp file plus rename. A rename-based rewrite
-always gives the state log a new identity: the temp file exists beside the
-old one before the rename, so they can't share an inode, and birth time
-rules out a later rewrite reusing a freed one. So an older koto's rebind
-into PATH is re-read, an aware writer's replacement is witnessed, and its
-appends change nothing. A crash between an aware writer's rename and its
-witness row lands on the mismatch side, which is safe.
-
-In-place overwrites keep the identity, which is why cloud-touched sessions
-are always re-read. Under `auto` the child reconciliation replaces local
-only when local is a strict prefix of remote, so the header line can't
-change; under `accept-remote`, and in the fence adoption, it can. The
-argument that a session with none of the cloud files was never overwritten
-in place by a released koto: the cloud backend creates `version.json`
-before every push it attempts (`load_or_create_local_version`), and its
-pulls and listings leave `cloud-sync.json` or `cloud-check.json`, so a
-session holding none of them was never pushed, pulled or probed by the
-cloud backend on this host. The fence adoption stamps after it writes.
-Child reconciliation stamps nothing itself and visits only children this
-host already lists, so the argument assumes such a child was pushed at
-least once before an older koto reconciled it.
+Why the witness is enough: it doesn't try to tell a write by an index-aware
+koto from one by anything else. Every write to a state log, by any writer,
+moves its ctime: `write(2)`, truncation, an `O_TRUNC` open, rename, chmod,
+chown, link and unlink, and xattr changes all set it. Userland can't set it
+back. On macOS `setattrlist(2)` ignores a request to set the change time
+and `utimes(2)` sets it to now; on Linux only root can set it. So every
+session written since the last refresh is re-read, and the cost is bounded
+by write activity, not by the store. Changes that don't touch content (permissions,
+owner, link count, xattrs) can only add candidates. A rename onto the path
+is caught by the inode alone, since the temp file and the old log coexist at
+the rename and can't share one. mtime wouldn't do: `touch -d`, `cp -p` and
+`rsync -a` set it to anything. Birth time is recorded where the filesystem
+has it, but safety doesn't need it: with the margin, a reused inode's ctime
+is newer than the witness, and macOS lets any writer set birth time anyway.
 
 The implementation keeps one judgment function and gives it two candidate
 sources, the index and the narrow scan. Tests run both, and today's graph
@@ -559,67 +568,96 @@ path as an oracle, over the same fixture stores and require identical
 answers. A debug-only environment switch makes `needed` compute both answers
 and abort when they differ, and the integration suite runs with it on, so a
 new write path that forgets its hook fails CI instead of shipping. The
-index's own tests go in a new `tests/session_needed_index_test.rs`:
+index's own tests go in a new `tests/session_needed_index_test.rs`. Each
+builds a fixture store with a refreshed index, makes a change, and checks
+`needed` against the scan oracle:
 
-1. `unaware_rebind_into_path_is_seen`: build a fixture store and its index,
-   then rewrite one session's header so its execution_dir is under PATH
-   with a plain temp-file-and-rename that appends no row, which is what a
-   pre-index koto's `koto session rebind` does. `needed PATH` exits 1
-   naming that session, matching the scan oracle.
-2. Aware ticks keep the fast path: tick sessions outside PATH (event
-   appends) and assert `needed` doesn't fall back and opens no header
-   outside PATH, through a debug-only read counter.
-3. An in-place overwrite of a cloud-synced session's state log that moves
-   its anchor into PATH, with the cloud stamp present: `needed` exits 1.
-4. A candidate header that doesn't parse sends the call to the scan, with
-   the same answer as the oracle.
-5. No birth time, through a test switch that hides it: the fast path is
-   refused and the answer comes from the scan.
+1. `unaware_in_place_write_into_path_is_seen`: overwrite one session's
+   state log in place with a plain `fs::write` that moves its execution_dir
+   under PATH and appends no row, as a pull before v0.39.0 did. `needed
+   PATH` exits 1 naming that session. This is the test that covers an
+   unaware write into the path.
+2. A rename onto the state log path (temp file plus rename, as a pre-index
+   `koto session rebind` does) that moves the anchor under PATH: exits 1.
+3. A session with no witness, created after the refresh and anchored under
+   PATH: it's a candidate, the call doesn't fall back, and it exits 1.
+4. A chmod on a state log outside PATH: the session is a candidate and the
+   answer doesn't change.
+5. A write inside the 2-second margin when the refresh runs: the refresh
+   writes no witness for it, and the next call reads its header.
+6. A symlinked session directory: the call falls back, matching the
+   oracle's 2.
+7. A network filesystem, through a test switch on the `statfs` result: the
+   call falls back.
+8. A candidate header that doesn't parse: the call falls back, with the
+   same answer as the oracle.
+9. Ticks since the last refresh are re-read and nothing else outside PATH
+   is opened, checked through a debug-only read counter, with no fallback.
 
 ### Staleness, in one rule
 
-The index is trusted only when it parses, its format is known, every
-listed session has a row, and the filesystem reports birth times; otherwise
-`needed` answers from the exact scan and says so. Inside that rule, an
-index that over-reports costs a few header reads, and one that's out of
-date for a session it lists can't hide that session from PATH: either an
-aware writer appended before writing, or the write changed the log's
-identity, or the cloud backend touched it and it's read anyway.
+The index is trusted only when the store is on a local filesystem, the index
+parses, its format is known, and every listed session entry is a real
+directory; otherwise `needed` answers from the exact scan and says so.
+Inside that rule, an index that over-reports costs a few header reads, a
+session it has never seen is a candidate, and a session it has seen can't
+hide from PATH: any write since its witness moved the log's ctime, size or
+inode, so its header is read.
+
+#### Cold start
+
+<!-- open: cold-start -->
+
+The index is cold after an upgrade to the first release that has it, and
+whenever `.path-index.jsonl` is missing or empty. A cold index has no
+witnesses, so every session is a candidate (or, with no file at all, the
+call goes to the fallback), and a call costs about what the fallback costs:
+an estimated 2.11 seconds loaded on the development host. Calls stay that
+way until a rebuild or the housekeeping refresh writes witnesses; `needed`
+itself writes nothing.
 
 ### Cost
 
-| | Today (about 9,600 sessions) | Ten times |
-|---|---|---|
-| Today's `needed` (graph scan plus header pass) | about 22e9 instructions, 1.65 to 6.55 s | about 220e9, 16 to 65 s |
-| Option A, the fallback (header pass) | about 4.8e9, about 1.07 s quiet, 2 to 4 s loaded | about 48e9, about 10 s quiet |
-| Option B, the index (estimated) | about 0.1 to 0.3 s quiet, up to about 1 s loaded | about 1 to 3 s quiet |
+The figures in the middle column come from a development host whose store
+held 9,731 entries (9,662 state logs), all measured while a test suite ran
+(load about 3.2 to 4.0); no quiet window was measured for them.
 
-The fast path is one directory listing, the index parse, a few lstats per
-listed session (the state log and the cloud files), and opens only for
-candidates and mismatches. The lstats keep it O(store), at a small fraction
-of the scan's per-session cost. At today's size it meets the 2-second
-requirement with room, and twenty candidates fit the 30-second step: about
-2 to 6 seconds quiet, more under load. At ten times the store it no longer
-meets the 0.5-second design target. A path with many sessions under it (a
+| | Today (development host, loaded) | Ten times |
+|---|---|---|
+| Today's `needed` (graph scan plus header pass) | 5.26 s (1.65 to 6.55 s in the earlier read) | about 220e9 instructions, 16 to 65 s |
+| Option A, the fallback (header pass) | 2.11 s (1.07 s quiet in the earlier read) | about 48e9, about 10 s quiet |
+| Readdir plus four lstats per session (the earlier draft's sweep) | 0.93 s | |
+| The earlier draft as written (sweep plus cloud-touched headers) | about 2.1 s | |
+| Readdir plus one lstat per state log | 0.06 s | estimated 0.6 s |
+| Option B, the shipped route, per call (estimated) | 0.1 to 0.2 s | the sweep plus a larger index parse |
+
+The fast path is one `statfs`, one directory listing, the index parse, one
+lstat per listed session, and opens only for candidates. Its header count
+is projected, not measured: it tracks how many sessions were written since
+the last refresh. On the development host 11, 47 and 214 state logs had a
+ctime within the last 10 minutes, hour and day, and a header read cost about
+0.22 ms loaded, so those re-reads come to roughly 2 to 50 ms. Twenty
+candidates take an estimated 2 to 4 seconds of gate time loaded. At ten
+times the store the lstat sweep alone is an estimated 0.6 seconds loaded,
+past the 0.5-second design target. A path with many sessions under it (a
 workspace root rather than an instance) costs what those sessions cost, as
 it does today.
 
 What would bring the cost back to O(sessions under PATH) is knowing that no
 pre-index koto can write to the store, for example a store layout version
-that every koto writer honors. Today only the reader crate checks
-`.koto-store-layout` (`koto-session-reader/src/source.rs`). Once writers
-refuse a store whose layout they don't know, the per-session stats can go.
-That's future work, not part of this design.
+every writer honors; today only the reader crate checks
+`.koto-store-layout` (`koto-session-reader/src/source.rs`). That's future
+work.
 
 ### Old terminal sessions
 
 The scan doesn't look at status: a session cancelled months ago costs the
 same as a running one, and so does a closed anchor, so cancelling abandoned
-runs doesn't make today's verb faster. Under the index they cost a few rows
-and a few lstats, and are opened only when they're under PATH or their log
-changed identity. Pruning would shrink the scan, the index and the stats,
-but store pruning is on hold, and this design neither waits for it nor
-changes what prune keeps.
+runs doesn't make today's verb faster. Under the index they cost a couple of
+rows and one lstat each, and are opened only when they're under PATH or were
+written since the last refresh. Pruning would shrink the scan, the index and
+the stats, but store pruning is on hold, and this design neither waits for
+it nor changes what prune keeps.
 
 ### The niwa side
 
@@ -629,9 +667,9 @@ main the 30-second pass deadline.
 
 - **Per-call target.** Twenty candidates in one 30-second step need well
   under 1.5 seconds a call, and less once the pass deadline's git reads and
-  removals are counted. The estimate is 0.1 to 0.3 seconds a call at
-  today's size on a quiet host, which puts twenty candidates at about 2 to
-  6 seconds of gate time.
+  removals are counted. The estimate is 0.1 to 0.2 seconds a call loaded at
+  today's size, which puts twenty candidates at about 2 to 4 seconds of gate
+  time.
 - **Budgets.** No change. The step budget and pass deadline bound the worst
   case of every implicit reap; with fast calls they stop binding, and with a
   stale index the fallback still answers several candidates per pass and the
@@ -661,51 +699,51 @@ The phases are the implementation issues, in order. Each lands on its own.
 Phase 2 needs phase 1, and phase 5 needs a niwa release carrying phase 4;
 the rest are independent of each other.
 
-### Phase 1: The index file, its writers and its rebuild
+### Phase 1: The index file, its writers, refresh and rebuild
 
-Add `.path-index.jsonl` with its row format, the shared-lock append at
-every writer in the table above (the session-row hook in
-`rewrite_header_under_lock`, the witness hook in `replace_log_bytes`), the
-move of `write_local_state_bytes` onto `replace_log_bytes`, the rebuild with
-its two-step exclusive lock and stat-before-read witnesses, the
-housekeeping trigger at `koto next` startup, and
-`koto session path-index rebuild`; touches `src/session/local.rs`,
-`src/engine/claim.rs`, `src/engine/persistence/append.rs`,
-`src/session/links.rs`, `src/session/import_links.rs`,
-`src/session/cloud.rs`, `src/cli/mod.rs` and a new module beside
-`src/engine/terminal_index.rs`.
+Add `.path-index.jsonl` with its row format, the shared-lock append of
+continues and import rows at the writers in the table above, the rebuild
+and the housekeeping refresh with stat-before-read witnesses and the
+2-second racy margin, the refresh and compaction trigger at `koto next`
+startup, and `koto session path-index rebuild`. No hook goes in
+`rewrite_header_under_lock` or `replace_log_bytes`, and
+`write_local_state_bytes` stays as it is. Touches `src/session/links.rs`,
+`src/session/import_links.rs`, `src/session/cloud.rs`, `src/cli/mod.rs`
+and a new module beside `src/engine/terminal_index.rs`.
 
 ### Phase 2: `needed` reads the index
 
 Split `needed()` into one judgment over two candidate sources, add the
-staleness rule, the witness and cloud-file stats, the birth-time refusal
-and the stderr notice, keep the graph path as a test oracle, and add the
-debug check and the index tests above; touches
+staleness rule, the `statfs` and d_type refusals, the five-field witness
+comparison, the stderr notice, keep the graph path as a test oracle, and
+add the debug check and the index tests above; touches
 `src/session/needed.rs`, `src/session/hierarchy/` (to read one session's
 facts and lineage without a scan) and the `session needed` section of
 `docs/guides/cli-usage.md`.
 
 ### Phase 3: `koto session path-index status`
 
-A read-only verb that prints rows, listed sessions, names missing from the
-index, sessions whose identity doesn't match their witness, unreadable and
-long rows, the last rebuild, and whether `needed` would trust the index, as
-text and `--json`; touches `src/cli/mod.rs`, `src/cli/session.rs`, the CLI
-guide and the koto-user skill's reference.
+A read-only verb that prints rows, listed sessions, sessions with no witness
+or whose log differs from it, unreadable and long rows, the last rebuild and
+refresh, and whether `needed` would trust the index, as text and `--json`;
+touches `src/cli/mod.rs`, `src/cli/session.rs`, the CLI guide and the
+koto-user skill's reference.
 
 ### Phase 4: niwa gains a once-per-pass `preflight`
 
 Add the optional `preflight` command to `[session.before_remove]` with the
-behavior described in the niwa section; touches
+behavior described in the niwa section: it runs once per pass rather than
+per candidate, and a failing preflight keeps every candidate; touches
 niwa's `internal/config/session.go`, `internal/cli/removal_gate.go` and the
 pass code (`internal/cli/pass.go`, `internal/cli/reap_worktrees.go`).
 
 ### Phase 5: dot-niwa moves the probe into `preflight`
 
 Once a niwa release with phase 4 ships, move the `koto session needed --help`
-guard from the per-candidate command into `preflight`, keep the path-gone
-and no-koto guards per candidate, and update the comment; touches dot-niwa's
-`.niwa/workspace.toml` only.
+guard from the per-candidate command into `preflight`, so the probe runs
+once per pass rather than per candidate and a koto without the verb still
+means keep. Keep the path-gone and no-koto guards per candidate, and update
+the comment; touches dot-niwa's `.niwa/workspace.toml` only.
 
 ### Phase 6: niwa budgets
 
@@ -719,6 +757,7 @@ index, that's a niwa issue against `defaultRemovalGateBudget` and
 
 Both run on a host whose store holds at least 9,493 sessions, with the
 index trusted (`koto session path-index status`).
+<!-- open: cold-start -->
 
 1. Run the gate's own call, `koto session needed <path>`, against each
    finished instance, timing each one. Every answer comes back in under two
@@ -733,26 +772,41 @@ index trusted (`koto session path-index status`).
 
 **A wrong index can't remove anything a correct one would keep.** The
 reader trusts the index only for absence, and only while the session's
-state log has the identity the index last witnessed. A stale or forged row
-placing a session under PATH costs a header read. A missing session row is
-caught by the listing. A missing continues or import row hides a successor
-that would release PATH, so the path stays needed. A koto from before this
-change that adopts an anchor or runs `koto session rebind` rewrites the log
-by rename, so the identity changes and the fast path reads the real
-header. The only in-place overwrites a released koto makes are the cloud
-backend's, and any session holding a cloud backend file is read every call.
-New sessions an older koto creates are caught by the listing. Without
-birth times the fast path is refused.
+state log matches its newest witness in all five fields. A stale or forged
+row placing a session under PATH costs a header read. A session with no row
+is a candidate. A missing continues or import row hides a successor that
+would release PATH, so the path stays needed. Any write to a state log
+since its witness, by any koto release or any other tool, moves its ctime,
+so the fast path reads the real header.
+
+**In-place writers.** These are the writers known to overwrite a state log
+without a rename. Each write moves the log's ctime, and its size when the
+length changes, so the session is a candidate on the next call and its real
+header is read:
+
+| Writer | Releases | What the route does |
+|--------|----------|---------------------|
+| cloud pulls (`sync_pull_state`, `force_pull_session`), `fs::write` | before v0.39.0 (a4b162b7) | ctime moves; candidate, header read |
+| `rewrite_header_identity`, `fs::write` | before v0.39.0 | ctime moves; candidate, header read |
+| pulls that left no sync stamp and no `version.json` | before v0.23.0 (8a52409d) | ctime moves; nothing here depends on stamps |
+| `write_local_state_bytes` (`src/session/cloud.rs`, about line 4888), for accept-remote child reconciliation (`koto session resolve --children`) and the supersede fence's adoption (`src/session/cloud_supersede.rs`) | through 0.43.0, and still today | ctime moves; candidate, header read |
+| `rewrite_tail` (`src/engine/persistence/append.rs`), repairing a merged last line | current | bytes past the header only; ctime moves anyway |
+| outside tools (editors, `cp`, sync clients) | any | ctime moves, or the inode changes on a rename |
 
 **Headers damaged outside koto.** Today a header that stops parsing anywhere
 in the store turns every answer into 2. koto writes headers by rename, so
-its own crashes can't tear one. A tool that rewrites a header by rename
-changes the identity, so the fast path reads it, finds it doesn't parse,
-and falls back to the exact scan: today's answer. A header damaged in place
-(same identity) in a session the fast path doesn't read isn't read, so the
-answer comes from the rest of the store. That session's last koto-written
-anchor, as the index and its witness record it, is outside PATH, so it
-isn't live under PATH, and nothing live is removed.
+its own crashes can't tear one. A header damaged in place or by rename moves
+the log's ctime, so the fast path reads it, finds it doesn't parse, and
+falls back to the exact scan: today's answer.
+
+**What the route assumes.** The store is on a local filesystem; the
+`statfs` check enforces that, and NFS, SMB and FUSE go to the fallback. The
+clock isn't stepped back onto a witnessed tick while a same-size in-place
+header edit lands; the 2-second margin and nanosecond ctimes on APFS, ext4,
+xfs and btrfs make that negligible. No koto writer modifies a state log
+through mmap, where a later store to an already-dirty page needn't move
+ctime. A session directory replaced by a symlink is caught from the
+listing, so the fast path never follows one.
 
 **Tampering.** The index sits in the sessions directory with the store's
 permissions and is opened without following symlinks, as headers are. Anyone
@@ -772,12 +826,13 @@ separate and untouched.
 ### Positive
 
 - A `needed` call opens files for the sessions under PATH, their lineage
-  and any session changed behind the index, so header reads stop growing
-  with every session koto ever ran.
+  and any session written since the last refresh, so header reads stop
+  growing with every session koto ever ran.
 - Twenty candidates fit one reap pass with niwa's budgets unchanged, and
   time-ran-out keeps stop hiding real answers.
-- Terminal, cancelled and closed sessions cost a few lstats each per call
+- Terminal, cancelled and closed sessions cost one lstat each per call
   instead of a dozen file operations.
+- Safety doesn't depend on which koto release, or which tool, wrote a log.
 - The continues and import rows give koto a reverse-lineage lookup without
   a scan, which is the root koto#666 names for holder and direct-report
   reads, and which the local continued-by mirror proposed in
@@ -787,29 +842,33 @@ separate and untouched.
 
 ### Negative
 
-- Every write path that sets an anchor, writes a continues link or an
-  imported-from record must append a row; a new path that forgets slows
-  every call down to the fallback.
-- Every whole-log replacement appends a witness row, so the index grows
-  with re-anchors, claim rewrites and pulls as well as inits, and needs
+- Every write path that writes a continues link or an imported-from record
+  must append a row; a new path that forgets keeps paths a successor should
+  release, until a rebuild.
+- Each refresh appends a session row and a witness for every session written
+  since the previous one, so the index grows with write activity and needs
   compaction.
-- The per-session lstats keep the call O(store): estimated 1 to 3 seconds
-  quiet at ten times today's store, past the 0.5-second target.
-- On a filesystem that reports no birth time the fast path is refused and
-  every call costs the fallback.
-- Sessions the cloud backend has touched are read on every call.
+- Sessions written since the last refresh are read on every call. A store
+  where most sessions were just rewritten costs about what the fallback
+  costs until the next refresh.
+- The per-session lstat keeps the call O(store): an estimated 0.6 seconds
+  loaded for the sweep alone at ten times today's store, past the
+  0.5-second target.
+- On a network filesystem, or with a symlinked session directory, every
+  call costs the fallback.
 - `koto session path-index` and niwa's `preflight` are new user-facing
   surface to document and keep.
 
 ### Mitigations
 
 - The both-answers debug check fails CI when a tested write path skips its
-  hook, and the index tests pin the unaware-writer, in-place, bad-header
-  and no-birth-time cases.
+  hook, and the index tests pin the unaware-writer, racy-margin, symlink,
+  network-filesystem and bad-header cases.
 - Housekeeping compacts when rows pass twice the session count.
-- The stats can go once every koto writer honors a store layout version.
+- The stats can be replaced once every koto writer honors a store layout
+  version.
 - The stderr line names the failed check and the fix, and
-  `koto session path-index status` shows the state and any identity
-  mismatches, so a slow gate is never a mystery.
+  `koto session path-index status` shows the state and every session whose
+  log no longer matches its witness, so a slow gate is never a mystery.
 - The verb surface is two subcommands documented with `session needed`;
   `preflight` is one optional field.
