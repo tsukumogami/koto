@@ -773,3 +773,62 @@ fn a_running_diverged_local_copy_is_cancelled_when_the_bucket_copy_is_terminal()
     let added = added_lines(&bucket_before, &h.bucket_log("p"), "bucket");
     assert_fence_only(&added, &new_id, "bucket");
 }
+
+/// A local copy that stands in a terminal state, while the bucket's copy is
+/// a strict prefix of it that is still running, gets the fence only, after
+/// its terminal event. The bucket's copy ends with the replaced fence.
+#[test]
+fn a_terminal_local_copy_the_bucket_copy_is_a_prefix_of_is_fenced_without_a_cancel() {
+    let h = Host::new();
+    h.old();
+    let synced = h.bucket_log("p");
+    finish(&h);
+    let local_before = h.local_log("p");
+    assert!(
+        local_before.len() > synced.len() && local_before.starts_with(&synced),
+        "the bucket's copy should be a strict prefix of this host's"
+    );
+    h.s3.put(&h.state_key("p"), &synced);
+    h.s3.clear_requests();
+
+    let out = h.replace();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let new_id = h.new_id();
+    let added = added_lines(&local_before, &h.local_log("p"), "local");
+    assert!(
+        !added.iter().any(|e| e["type"] == "workflow_cancelled"),
+        "close appended a cancel after the local copy's terminal event: {added:?}"
+    );
+    assert_fence_only(&added, &new_id, "local");
+    let bucket = lines(&h.bucket_log("p"));
+    let fence = bucket.last().unwrap();
+    assert_eq!(fence["type"], "session_superseded", "bucket: {bucket:?}");
+    assert_eq!(fence["payload"]["by_session_id"], new_id, "bucket");
+    assert_eq!(fence["payload"]["replaced"], true, "bucket");
+}
+
+/// A finished run whose two copies are the same gets the fence only in
+/// both, and they stay the same.
+#[test]
+fn a_finished_run_with_equal_copies_is_fenced_without_a_cancel() {
+    let h = Host::new();
+    h.old();
+    finish(&h);
+    let before = h.bucket_log("p");
+    assert_eq!(h.local_log("p"), before, "the copies should start the same");
+    h.s3.clear_requests();
+
+    let out = h.replace();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let new_id = h.new_id();
+    let after = h.bucket_log("p");
+    let added = added_lines(&before, &after, "bucket");
+    assert_fence_only(&added, &new_id, "bucket");
+    assert_eq!(
+        h.local_log("p"),
+        after,
+        "this host's copy isn't the bucket's"
+    );
+}
