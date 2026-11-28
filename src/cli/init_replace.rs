@@ -64,10 +64,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::init_child::{self, TemplateCompileCache};
 use crate::engine::persistence::{
-    derive_machine_state, derive_state_from_log, is_terminal_state, superseded_by, Close,
-    CloseOutcome, SupersedeFence, FENCE_LOCK_WAIT, REPLACE_FAULT_ENV,
+    derive_state_from_log, superseded_by, Close, CloseOutcome, SupersedeFence, FENCE_LOCK_WAIT,
+    REPLACE_FAULT_ENV,
 };
-use crate::engine::types::{generate_session_id, now_iso8601, Event, SessionKind, StateFileHeader};
+use crate::engine::types::{
+    generate_session_id, now_iso8601, Event, EventPayload, SessionKind, StateFileHeader,
+};
 use crate::session::cloud::{CloudBackend, CloudClose, PulledState};
 use crate::session::context::ContextStore;
 use crate::session::tick_lock::{take_exclusive, TakeError};
@@ -436,13 +438,16 @@ fn read_replaces(backend: &Backend, name: &str) -> std::result::Result<Option<Re
         .map_err(|e| format!("it doesn't parse: {e}"))
 }
 
-/// Whether OLD, as `header` and `events` read, is owed a cancel: false only
-/// for a run standing in a terminal state of its template.
-fn owes_cancel(backend: &Backend, old: &str, header: &StateFileHeader, events: &[Event]) -> bool {
-    match derive_machine_state(header, events, &backend.session_dir(old)) {
-        Some(machine) => !is_terminal_state(&machine.template_path, &machine.current_state),
-        None => true,
-    }
+/// Whether `events` stand cancelled by the replace `fence` names: the last
+/// event that set where the run stands is a cancel naming that replacement.
+fn cancelled_by(events: &[Event], fence: &SupersedeFence) -> bool {
+    crate::session::inventory::last_standing_event(events).is_some_and(|e| {
+        matches!(
+            &e.payload,
+            EventPayload::WorkflowCancelled { replaced_by_session_id: Some(id), .. }
+                if *id == fence.by_session_id
+        )
+    })
 }
 
 /// Run `koto init --replaces`. Prints one JSON object on success; every
@@ -729,7 +734,6 @@ fn close_and_replace(backend: &Backend, job: &Replace<'_>) -> Result<()> {
         .map(|(_, events)| events);
     let stop_from = here.as_deref().unwrap_or(old_events.as_slice());
     let side_events = super::stop_session_pool_work(backend, old, stop_from);
-    let cancel = owes_cancel(backend, old, &old_header, &old_events);
 
     // 4. Create NEW, unless it exists, and record what it replaces.
     let mut wrote = false;
@@ -792,9 +796,11 @@ fn close_and_replace(backend: &Backend, job: &Replace<'_>) -> Result<()> {
         at: at.clone(),
         replaced: true,
     };
+    // Each copy of OLD decides from its own bytes whether it is owed the
+    // cancel: a copy standing terminal gets the fence only.
     let close = Close {
         side_events,
-        cancel,
+        cancel: true,
         fence,
     };
     wrote |= close_old(backend, front, old, name, &close, &at, fence_ours);
@@ -822,14 +828,14 @@ fn close_and_replace(backend: &Backend, job: &Replace<'_>) -> Result<()> {
     drop(tick_lock);
     crash_at("after-close");
 
-    // 6. The leg, best-effort.
-    if cancel {
-        if let Some(state) = read_here(backend, old)
-            .ok()
-            .and_then(|(_, events)| derive_state_from_log(&events))
-        {
-            super::promote_cancel_onto_self_attached_leg(&dir, &state);
-        }
+    // 6. The leg, best-effort, when this host's copy of OLD stands
+    // cancelled by this close: a copy that was terminal got the fence only.
+    if let Some(state) = read_here(backend, old)
+        .ok()
+        .filter(|(_, events)| cancelled_by(events, &close.fence))
+        .and_then(|(_, events)| derive_state_from_log(&events))
+    {
+        super::promote_cancel_onto_self_attached_leg(&dir, &state);
     }
 
     let children = super::query_children(backend, old);
