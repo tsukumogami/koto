@@ -596,9 +596,10 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(20);
 /// is signalled but that group and this process's own descendants. While
 /// the command runs, each look at it also reaps the adopted children that
 /// have exited (on Linux; see [`reap_adopted`]), so they don't stay zombies
-/// until the run ends. It reaps every child but the command, during the run
-/// and after it, so it is for a process whose only child of its own making
-/// is the command, as the runner is.
+/// until the run ends; [`reap_orphans`] takes the rest once the command's
+/// status is read. Between them every exited child is reaped, so this is
+/// only for a process whose one child of its own making is the command, as
+/// the runner is.
 ///
 /// A stopped command reports [`FailureKind::WaitFailed`] with a note: no
 /// tick delivers that result, since the stop is `koto cancel`'s or a
