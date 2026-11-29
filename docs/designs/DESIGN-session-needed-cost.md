@@ -18,14 +18,16 @@ decision: |
   follows, and a witness of each state log's device, inode, birth time,
   ctime and size, taken by an lstat before the header read the row vouches
   for. Only a full rebuild and a housekeeping refresh at `koto next`
-  startup write session and witness rows; writers append continues and
-  import rows before they write. `needed` lists the store, lstats each
-  state log, and reads the real header of every session with no witness or
-  with any field different from its newest witness, plus those the index
-  places under PATH. A missing or damaged index, a header that doesn't
-  parse, a session entry that isn't a real directory, or a store on a
-  network filesystem sends it to an exact header-only scan with one stderr
-  line saying why. Answers don't change. niwa gains an optional
+  startup write session and witness rows, each session's facts before its
+  witness; writers append continues and import rows before they write.
+  `needed` lists the store, lstats each state log, and reads the real
+  header of every session with no witness, with any field different from
+  its newest witness, with a fact row after that witness, or whose log
+  sits on another device, plus those the index places under PATH. A
+  missing or damaged index, a header that doesn't parse, a session entry
+  that isn't a real directory, or a store on a filesystem type outside a
+  short list of local ones sends it to an exact header-only scan with one
+  stderr line saying why. Answers don't change. niwa gains an optional
   once-per-pass `preflight` command and dot-niwa moves its `--help` probe
   into it; niwa's per-path contract and budgets stay.
 rationale: |
@@ -277,8 +279,10 @@ unseen. Rejected.
 ### Decision 2: What `needed` answers when it can't trust the index
 
 The index can be missing or damaged. A session entry can be a symlink,
-which today's scan answers 2 for. A store on NFS, SMB or FUSE can report
-stale or made-up ctimes. And a header the fast path reads may not parse.
+which today's scan answers 2 for. A store on a filesystem whose ctime the
+kernel doesn't keep itself (a network share, FUSE, a VM or container share)
+can report stale or made-up ctimes. And a header the fast path reads
+may not parse.
 The verb has to answer something, and the answer must never move toward
 removal (D4). A session the index has no row for isn't one of these cases:
 it's a candidate, and its header is read.
@@ -294,9 +298,9 @@ koto: the path index in this store has a line that doesn't parse, so this answer
 ```
 
 The line names which check failed and the command that fixes it (D5); for a
-network filesystem or a session entry that isn't a real directory it says
-that instead, since a rebuild can't fix either. It's printed before the
-answer because niwa takes the last non-empty line as the keep reason, so the
+filesystem type not on the list or a session entry that isn't a real
+directory it says that instead, since a rebuild can't fix either. It's
+printed before the answer because niwa takes the last non-empty line as the keep reason, so the
 answer line stays the reason exactly as today. If the fallback runs past
 niwa's 10-second timeout at a much larger store, niwa kills it and keeps the
 instance, which is the safe direction. `needed` never writes the index
@@ -358,13 +362,16 @@ the two leaves a row with no matching write, never a write with no row.
 Session and witness rows come only from a full rebuild and from a refresh in
 the housekeeping at `koto next` startup, at most once every ten minutes,
 each witness from an lstat taken before the header read it vouches for and
-only once the log's ctime is at least 2 seconds old.
+only once the log's ctime is at least 2 seconds old, and each appended
+after the session's fact rows under the index lock.
 
-`needed` stays one call per path. It checks that the store is on a local
-filesystem, reads the index, lists the store once, checks that each entry is
-a real directory, and lstats every state log. A session with no witness, or
-with any field different from its newest witness, is a candidate, and so is
-any session the index places under PATH. It reads each candidate's real
+`needed` stays one call per path. It checks that the store's filesystem type
+is on a short list of local ones, reads the index, lists the store once,
+checks that each entry is a real directory, and lstats every state log. A
+session with no witness, with any field different from its newest witness,
+with a fact row after that witness, or whose log is on another device than
+the sessions directory is a candidate, and so is any session the index
+places under PATH. It reads each candidate's real
 header and keeps today's per-session judgment unchanged. Anything it can't
 trust sends the call to the exact header-only scan with one stderr line.
 
@@ -404,14 +411,16 @@ writers (link --continues, import, pull replaying reserved keys)
    v
 housekeeping at koto next startup (<= once per 10 min), path-index rebuild
    |  lstat each state log -> re-read headers with no or mismatched witness
-   |  -> append session row, plus witness if ctime is >= 2 s old
+   |  -> append session row, then its witness if ctime is >= 2 s old
    v
 koto session needed PATH
    canonicalize PATH -> statfs -> read index -> list store (d_type) -> lstat logs
-        | trusted                          | network fs, missing/damaged index,
-        v                                  | non-directory entry, bad header read
-   candidates: no witness, any field       v
-   differs, or anchored under PATH    stderr notice, exact header-only scan
+        | trusted                          | fs type not on the list,
+        v                                  | missing/damaged index,
+   candidates: no witness, any field       | non-directory entry, bad header read
+   differs, a fact row after it, log       v
+   on another dev, or anchored        stderr notice, exact header-only scan
+   under PATH                              |
         |                                  |
         +---- per-session judgment (unchanged) ----+--> exit 0 / 1 / 2
 ```
@@ -447,7 +456,15 @@ appearing in the listing, and its rows are ignored until the next rebuild
 drops them. The reader folds fact rows into sets, not latest-wins: a
 session with three recorded anchors is a candidate for all three until a
 rebuild, which keeps the ordering of concurrent appends from mattering.
-Witness rows are the one exception: only a session's newest witness counts.
+Witness rows are the one exception: only a session's newest witness counts,
+and it vouches only for that session's fact rows (its `session`,
+`unreadable` and `long` rows) that come before it in the file. A fact row
+for the session after its newest witness makes the session a candidate.
+Since the rebuild and the refresh append a session's facts before its
+witness (Rebuild, refresh and compaction), a crash between the two appends
+leaves facts no witness vouches for, and the header is read. Continues and
+import rows aren't vouched for by any witness: lineage is always read
+from the holders' and copies' own files.
 
 ### Writers
 
@@ -482,6 +499,15 @@ and appends fresh session and witness rows. Both take each witness from an
 lstat made before the header read whose facts the session row records, so a
 write between the stat and the read leaves a witness that no longer
 matches: one extra re-read on the next call, never a wrong answer.
+
+Both also fix the order: under the one index lock, a session's fact rows
+(`session`, `unreadable` or `long`) are appended before its witness row,
+and the rebuild writes them in that order into its new file. The two stay
+separate rows. A crash between the two appends leaves new facts after the
+session's newest witness, which the reader treats as unvouched (The index
+file), so the session is a candidate. A witness never lands ahead of the
+facts it was taken for, so a reader can't see a matching witness alongside
+only the session's older anchor.
 
 Both apply git's rule for racy index entries: a witness is written only when
 the observed ctime is at least 2 seconds older than the lstat's wall time. A
@@ -523,8 +549,11 @@ still a superset.
 ### The read path
 
 1. Canonicalize PATH; on failure answer 2 as today.
-2. `statfs` the sessions directory, once. On NFS, SMB or FUSE, which can
-   report stale or made-up ctimes, the call goes to the fallback.
+2. `statfs` the sessions directory, once, and stat it for its `st_dev`.
+   The fast path runs only when the filesystem type is on a list of local
+   types whose ctime the kernel keeps: APFS, HFS+, ext4, XFS and Btrfs. Any
+   other type, or a `statfs` that fails, sends the call to the fallback, so
+   a filesystem nobody listed is never trusted by default.
 3. Read `.path-index.jsonl`. Missing, a `v` it doesn't know, or any line
    that doesn't parse (except a final line with no newline, which is a
    crashed append and is skipped, as the terminal index does) sends it to
@@ -539,8 +568,14 @@ still a superset.
    koto, or a renamed directory.
 5. For every listed session, lstat its state log (no open) and compare
    device, inode, birth time, ctime and size with its newest witness. No
-   witness, or any field that differs, makes the session a candidate. The
-   test is inequality, not ordering, so the clock's direction doesn't
+   witness, any field that differs, or a fact row for the session after
+   that witness makes the session a candidate. So does a log whose `st_dev`
+   differs from the sessions directory's, which catches a session
+   directory mounted from another filesystem that the one `statfs` can't
+   see, and a log whose lstat fails for any reason or that isn't a regular
+   file. Its header is then read, and a read that fails or refuses does so
+   exactly as today.
+   The test is inequality, not ordering, so the clock's direction doesn't
    matter.
 6. The other candidates: ordinary sessions with any recorded anchor under
    PATH (`under_dir`, whole components), ordinary sessions recorded with no
@@ -601,18 +636,29 @@ builds a fixture store with a refreshed index, makes a change, and checks
    writes no witness for it, and the next call reads its header.
 6. A symlinked session directory: the call falls back, matching the
    oracle's 2.
-7. A network filesystem, through a test switch on the `statfs` result: the
-   call falls back.
+7. A sessions directory on a filesystem type not on the list, through a
+   test switch on the `statfs` result: the call falls back.
 8. A candidate header that doesn't parse: the call falls back, with the
    same answer as the oracle.
 9. Ticks since the last refresh are re-read and nothing else outside PATH
    is opened, checked through a debug-only read counter, with no fallback.
+10. A witness appended before its session's fact row: the log's real
+    header is anchored under PATH, and the index holds a session row
+    anchored outside PATH, a witness matching the live log, then a second
+    session row also outside PATH. Only the fact row after the witness
+    makes the session a candidate; its header is read and `needed PATH`
+    exits 1.
+11. A state log on another device than the sessions directory, through a
+    test switch on the device the sessions directory reports: the session
+    is a candidate and its header is read, though its witness matches, and
+    the answer matches the oracle.
 
 ### Staleness, in one rule
 
-The index is trusted only when the store is on a local filesystem, the index
-parses, its format is known, and every listed session entry is a real
-directory; otherwise `needed` answers from the exact scan and says so.
+The index is trusted only when the store's filesystem type is on the local
+list, the index parses, its format is known, and every listed session entry
+is a real directory; otherwise `needed` answers from the exact scan and says
+so.
 Inside that rule, an index that over-reports costs a few header reads, a
 session it has never seen is a candidate, and a session it has seen can't
 hide from PATH: any write since its witness moved the log's ctime, size or
@@ -733,9 +779,10 @@ phase 4; the rest are independent of each other.
 
 Add `.path-index.jsonl` with its row format, the shared-lock append of
 continues and import rows at the writers in the table above, the rebuild
-and the housekeeping refresh with stat-before-read witnesses and the
-2-second racy margin, the refresh and compaction trigger at `koto next`
-startup, the first-run rebuild when no index exists, and
+and the housekeeping refresh with stat-before-read witnesses appended after
+their sessions' fact rows and the 2-second racy margin, the refresh and
+compaction trigger at `koto next` startup, the first-run rebuild when no
+index exists, and
 `koto session path-index rebuild`. No hook goes in
 `rewrite_header_under_lock` or `replace_log_bytes`, and
 `write_local_state_bytes` stays as it is. Touches `src/session/links.rs`,
@@ -745,8 +792,9 @@ and a new module beside `src/engine/terminal_index.rs`.
 ### Phase 2: `needed` reads the index
 
 Split `needed()` into one judgment over two candidate sources, add the
-staleness rule, the `statfs` and d_type refusals, the five-field witness
-comparison, the stderr notice, keep the graph path as a test oracle, and
+staleness rule, the `statfs` allowlist and d_type refusal, the five-field
+witness comparison with the fact-row order and the device and lstat checks,
+the stderr notice, keep the graph path as a test oracle, and
 add the debug check and the index tests above; touches
 `src/session/needed.rs`, `src/session/hierarchy/` (to read one session's
 facts and lineage without a scan) and the `session needed` section of
@@ -832,11 +880,18 @@ its own crashes can't tear one. A header damaged in place or by rename moves
 the log's ctime, so the fast path reads it, finds it doesn't parse, and
 falls back to the exact scan: today's answer.
 
-**What the route assumes.** The store is on a local filesystem; the
-`statfs` check enforces that, and NFS, SMB and FUSE go to the fallback. The
-clock isn't stepped back onto a witnessed tick while a same-size in-place
-header edit lands; the 2-second margin and nanosecond ctimes on APFS, ext4,
-xfs and btrfs make that negligible. No koto writer modifies a state log
+**What the route assumes.** The store is on a local filesystem whose ctime
+the kernel keeps. The `statfs` check enforces that as an allowlist: only
+APFS, HFS+, ext4, XFS and Btrfs take the fast path, and every other type
+(network shares, FUSE, 9p and drvfs, virtiofs, vboxsf, Ceph and anything
+unknown) goes to the fallback, as does a failed `statfs`. A session
+directory mounted from another filesystem passes that one check, so each
+log's `st_dev` is compared with the sessions directory's, and a log on
+another device is a candidate whose header is read, as is a log whose
+lstat fails or that isn't a regular file. The clock isn't stepped back
+onto a witnessed tick while a same-size in-place header edit lands; the
+2-second margin and nanosecond ctimes on APFS, ext4, xfs and btrfs make
+that negligible. No koto writer modifies a state log
 through mmap, where a later store to an already-dirty page needn't move
 ctime. A session directory replaced by a symlink is caught from the
 listing, so the fast path never follows one.
@@ -890,8 +945,9 @@ separate and untouched.
 - The per-session lstat keeps the call O(store): an estimated 0.6 seconds
   loaded for the sweep alone at ten times today's store, past the
   0.5-second target.
-- On a network filesystem, or with a symlinked session directory, every
-  call costs the fallback.
+- On a filesystem type not on the local list, or with a symlinked session
+  directory, every call costs the fallback, and a session directory
+  mounted from another device has its sessions re-read on every call.
 - `koto session path-index` and niwa's `preflight` are new user-facing
   surface to document and keep.
 
@@ -899,7 +955,7 @@ separate and untouched.
 
 - The both-answers debug check fails CI when a tested write path skips its
   hook, and the index tests pin the unaware-writer, racy-margin, symlink,
-  network-filesystem and bad-header cases.
+  unlisted-filesystem, other-device, row-order and bad-header cases.
 - Housekeeping compacts when rows pass twice the session count.
 - The stats can be replaced once every koto writer honors a store layout
   version.
