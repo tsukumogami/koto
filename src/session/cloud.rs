@@ -2462,11 +2462,13 @@ impl CloudBackend {
     /// otherwise PUTs on that ETag, or only where no object is when there is
     /// none, so a move landing between the read and the PUT is never written
     /// over. Whatever else the copy holds is replaced: that is the choice the
-    /// caller made. A PUT the bucket refuses with 412 means the copy changed
-    /// since the read, and the next try reads it again. Once
-    /// [`FORCED_PUT_TRIES`] tries have each met a copy that changed under
-    /// them, the copy is read once more and the push refuses: as
-    /// `session_rebound` when a rebind moved it, else with a `session
+    /// caller made. A superseded session is deliberately not refused here,
+    /// unlike the other writes (`superseded_refusal`): a forced resolve is
+    /// the operator's choice of this host's copy. A PUT the bucket refuses
+    /// with 412 means the copy changed since the read, and the next try reads
+    /// it again. Once [`FORCED_PUT_TRIES`] tries have each met a copy that
+    /// changed under them, the copy is read once more and the push refuses:
+    /// as `session_rebound` when a rebind moved it, else with a `session
     /// conflict`, with nothing written.
     ///
     /// A bucket that doesn't implement conditional writes answers 501: the
