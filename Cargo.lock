@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "koto"
-version = "0.44.1"
+version = "0.44.2-dev"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "koto-session-reader"
-version = "0.44.1"
+version = "0.44.2-dev"
 dependencies = [
  "aho-corasick",
  "anyhow",
