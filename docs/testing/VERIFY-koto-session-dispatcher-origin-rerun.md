@@ -43,6 +43,11 @@ Results, each explained in its section below:
   skill text naming its open script's `--dispatched-by` option, or a copy of
   that text. Nothing comes from the brief or from a command the agent ran.
 
+A later walk, in [Clause 2 container rerun](#clause-2-container-rerun) at the
+end, checks the roadmap's second Milestone 1 clause on a fresh Linux container
+where niwa was never installed, starting from a plain directory that isn't a
+git repository. AC3 above ran on the reference host from a git repository.
+
 ## Host and versions
 
 | Runs | koto | shirabe CLI | shirabe plugin | koto-skills plugin | Where |
@@ -373,3 +378,441 @@ covers them.
 
 Both scratch HOMEs were removed once the figures above had been read from
 them.
+
+## Clause 2 container rerun
+
+> The same reviewer, on a machine with koto and shirabe and no niwa installed, starts a shirabe session from a plain directory and sees it recorded with no parent, with no error and no prompt to install anything.
+
+That is the second Evidence clause of Milestone 1 in the shirabe status
+breadcrumbs roadmap. AC3 above came close to it but didn't show it: it ran in
+a scratch HOME on the reference host, where niwa is installed, and from a
+fresh git repository rather than a plain directory. This walk runs on a fresh
+Linux container where niwa was never installed, from an empty directory that
+isn't a git repository.
+
+No model ran and no Claude Code session started, inside the container or out.
+The one step this walk simulates is Claude Code firing the koto-skills
+SessionStart hook: the hook ran on a synthetic payload, as koto's own hook
+test runs it. The measured Claude-driven launch with no launcher is AC3's,
+above, from koto#787.
+
+It ran on 2026-11-28 from 22:43Z to 22:46Z, on the same macOS arm64 host as
+the rest of this record, inside Docker Desktop's Linux VM.
+
+### The machine
+
+Docker's daemon was stopped when the walk began. It was started with
+`open -a Docker` at 22:43:14Z and came up on the first try at 22:43:27Z, with
+51% of memory free before the start and 44% once it was up
+(`memory_pressure`). This session's `DOCKER_HOST` names a socket that doesn't
+exist, so every `docker` command below ran as
+`env -u DOCKER_HOST docker --context desktop-linux ...`, written here as
+`docker`. No Docker setting changed. The host had no `debian:stable-slim`
+image before the pull.
+
+```bash
+docker pull -q debian:stable-slim
+docker image inspect debian:stable-slim --format '{{index .RepoDigests 0}} {{.Os}}/{{.Architecture}} {{.Id}}'
+# debian@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab linux/arm64 sha256:a64d9dbf...
+docker run -d --label m1-clause2-no-niwa-container --name m1c2-noniwa debian:stable-slim sleep infinity
+# 46d5fabe9a738d6201a4c1ae1c97937da5dc3a431f4fe63cb32cf3d73bd01643
+docker inspect m1c2-noniwa --format '{{.Name}} {{.Id}} mounts={{len .Mounts}} env={{.Config.Env}} labels={{.Config.Labels}}'
+# /m1c2-noniwa 46d5fabe... mounts=0 env=[PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin] labels=map[m1-clause2-no-niwa-container:]
+```
+
+The container got no bind mount, no volume, no credential, no API key and no
+token. Its network was used only for downloads: the image, Debian's packages,
+tsuku, koto, shirabe and the two plugin trees. Every later step is a script
+fed on stdin, `docker exec -i -w /root m1c2-noniwa bash < <script>`, and the
+install step added `-e SHELL=/bin/bash` for tsuku's shell setup.
+
+Before anything was installed, `absent.sh`:
+
+```bash
+. /etc/os-release; echo "$PRETTY_NAME $(uname -m)"
+for c in niwa cargo rustc rustup koto shirabe claude tsuku curl jq git; do command -v "$c" >/dev/null && echo "$c: $(command -v "$c")" || echo "$c: absent"; done
+echo "files named niwa|cargo|rustc|koto|shirabe: $(find / -xdev \( -name niwa -o -name cargo -o -name rustc -o -name koto -o -name shirabe \) 2>/dev/null | wc -l)"
+echo "~/.niwa ~/.tsuku ~/.koto ~/.claude ~/.cargo present: $(ls -d ~/.niwa ~/.tsuku ~/.koto ~/.claude ~/.cargo 2>/dev/null | wc -l)"
+echo "env names with NIWA, KOTO, CLAUDE, ANTHROPIC, TOKEN or KEY: $(env | cut -d= -f1 | grep -cE 'NIWA|KOTO|CLAUDE|ANTHROPIC|TOKEN|KEY')"
+```
+
+It printed `Debian GNU/Linux 13 (trixie) aarch64`, every one of the eleven
+commands `absent`, 0 files with any of the five names, 0 of the five home
+directories, and 0 matching environment names, and exited 0 (measured).
+
+### What was installed
+
+`apt.sh` put in curl, jq and git from Debian's archive:
+
+```bash
+apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl ca-certificates jq git >/dev/null; echo "exit $?"
+curl --version | head -1
+jq --version
+git --version
+```
+
+It printed `exit 0`, curl 8.14.1, `jq-1.7` and git 2.47.3 (measured).
+
+`install.sh` installed tsuku the way its README gives, with the installer's
+`--no-telemetry` flag, and then koto and shirabe through tsuku:
+
+```bash
+curl -fsSL https://get.tsuku.dev/now | bash -s -- --no-telemetry; echo "tsuku installer exit $?"
+. /root/.tsuku/env
+tsuku install tsukumogami/koto; echo "koto install exit $?"
+tsuku install tsukumogami/shirabe; echo "shirabe install exit $?"
+command -v tsuku koto shirabe
+koto version; shirabe --version
+```
+
+The installer reported `tsuku v0.15.5 installed successfully!` and exited 0.
+`tsuku install` printed `Auto-registered source "tsukumogami/koto"` and
+`koto@0.43.0`, then `Auto-registered source "tsukumogami/shirabe"` and
+`shirabe@0.58.0`, each exiting 0. `koto version` printed
+`koto 0.43.0 (d4f2511 2026-11-28T00:01:11Z)` and `shirabe --version` printed
+`shirabe v0.58.0` (measured). shirabe's README gives
+`tsuku install tsukumogami/shirabe`. koto's README gives its own `install.sh`
+instead, and tsuku found koto through the recipe this repository carries in
+`.tsuku-recipes/koto.toml` (inferred from the auto-registered source line).
+koto v0.43.0's tag is d4f25116 and shirabe v0.58.0's is 34d33c3f. Each was its
+project's latest release when the walk ran (measured, with `gh release list`
+and `gh api`).
+
+The installer also printed this, which bears on the clause:
+
+```
+Registered command-not-found hook for bash.
+An unresolvable command now goes to 'tsuku run', which installs the tool and runs it.
+```
+
+It added a `# tsuku hook` block to `/root/.bashrc` (measured). That block
+defines bash's `command_not_found_handle` in any shell that reads the file,
+which means an interactive one. The function isn't exported, so a script that
+shell starts doesn't get it (verified by reading tsuku v0.15.5's bash hook
+script). In such a shell, a command that isn't found, `niwa` for instance,
+goes to `tsuku run`. Despite the installer's wording, `tsuku run` doesn't
+install silently by default. With no `--mode` flag, no
+`TSUKU_AUTO_INSTALL_MODE` and no `auto_install_mode` in tsuku's config, its
+mode is confirm, which asks before installing and needs a terminal. It
+installs without asking only in auto mode, or for a tool a project's
+`.tsuku.toml` declares (verified by reading tsuku v0.15.5's `tsuku run` help
+and its mode resolution). So on such a machine the hook is itself a source of
+install prompts, the thing the clause rules out, though only for a missing
+command typed at an interactive prompt.
+
+The walk's shells are non-interactive bash fed on stdin and don't read
+`.bashrc`. In the walk shell `type -t command_not_found_handle` printed
+nothing, so the walk's fallback printed `none`. After the walk niwa was still
+absent and tsuku's tool directory held only koto and shirabe (measured).
+Nothing the walk ran reached the hook. koto and shirabe run their commands in
+scripts and child processes, which wouldn't inherit the function even from an
+interactive shell (inferred from the function not being exported). That a
+Claude Code session's shells behave the same, whose start-up files depend on
+the user's setup, is inferred.
+
+`plugins.sh` took the two plugin trees from their release tags:
+
+```bash
+mkdir -p /root/src && cd /root/src || exit 1
+curl -fsSL -o koto-v0.43.0.tar.gz https://github.com/tsukumogami/koto/archive/refs/tags/v0.43.0.tar.gz; echo "koto tarball exit $?"
+curl -fsSL -o shirabe-v0.58.0.tar.gz https://github.com/tsukumogami/shirabe/archive/refs/tags/v0.58.0.tar.gz; echo "shirabe tarball exit $?"
+sha256sum koto-v0.43.0.tar.gz shirabe-v0.58.0.tar.gz
+tar xzf koto-v0.43.0.tar.gz && tar xzf shirabe-v0.58.0.tar.gz; echo "extract exit $?"
+ls -d /root/src/*/
+KS=/root/src/koto-0.43.0/plugins/koto-skills
+SH=/root/src/shirabe-0.58.0
+jq -c '{name,version}' "$KS/.claude-plugin/plugin.json"
+jq -c '{name,version}' "$SH/.claude-plugin/plugin.json"
+jq -c '.hooks | keys' "$KS/hooks/hooks.json"
+jq -c '.hooks.SessionStart' "$KS/hooks/hooks.json"
+ls "$SH/hooks" 2>/dev/null; jq -c '.hooks | keys' "$SH/hooks/hooks.json" 2>/dev/null
+sha256sum "$KS/hooks/session-start.sh" "$SH/skills/scope/scripts/scope-open.sh" "$SH/scripts/skill-session.sh"
+```
+
+Both downloads and the extract exited 0 (measured). What they gave:
+
+| Read | Value |
+|------|-------|
+| koto v0.43.0 tarball sha256 | `9a33ead4f255199cc75218fbe0f1c9638d2f729a5a9471d17a6ee293627c1bcd` |
+| shirabe v0.58.0 tarball sha256 | `0ccf71ad7a12eafc2ac71ac83eb21ede34e79d2d87449a5058c38f85254c721c` |
+| koto-skills plugin | `{"name":"koto-skills","version":"0.43.0"}`, hooks `PreToolUse` and `SessionStart` |
+| koto-skills SessionStart | one command, `bash "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh"`, timeout 30 |
+| shirabe plugin | `{"name":"shirabe","version":"0.58.0"}`, hooks `PreToolUse` only |
+| `session-start.sh` sha256 | `f45885a90ae96ca54b5698677bcfcd19961953eabec55603cef9eece0f9322f6` |
+| `scope-open.sh` sha256 | `379ae87ea4500b61ed8a330047885eb9ce40816c7927550201f0868e6e80a2a0` |
+| `skill-session.sh` sha256 | `1b4161c73db21daf6b7cc1eeb80f559aca348216c9035ba2e2f5785119a5c734` |
+
+Of the two plugins, only koto-skills has a SessionStart hook, so it's the only
+hook a session start would run.
+
+### The walk
+
+`walk.sh`, run once, in full:
+
+```bash
+. /root/.tsuku/env
+KS=/root/src/koto-0.43.0/plugins/koto-skills
+SH=/root/src/shirabe-0.58.0
+O=/root/walk-out
+mkdir -p /root/plain "$O"
+cd /root/plain || exit 1
+echo "== where"
+pwd; ls -A /root/plain | wc -l
+git rev-parse --is-inside-work-tree >"$O/0-git.out" 2>"$O/0-git.err"; echo "git rev-parse exit $?"; cat "$O/0-git.err"
+command -v niwa >/dev/null && echo "niwa: $(command -v niwa)" || echo "niwa: absent"
+command -v jq koto shirabe
+echo "command_not_found_handle in this shell: $(type -t command_not_found_handle || echo none)"
+echo "KOTO_ANCHOR=${KOTO_ANCHOR:-unset} KOTO_DISPATCHER_ANCHOR=${KOTO_DISPATCHER_ANCHOR:-unset} NIWA vars: $(env | grep -c '^NIWA_')"
+
+echo "== step 1: SessionStart hook"
+SID=$(cat /proc/sys/kernel/random/uuid)
+echo "session id $SID"
+mkdir -p "/root/session-env/$SID"
+ENVF="/root/session-env/$SID/sessionstart-hook-1.sh"
+: >"$ENVF"
+jq -n --arg id "$SID" --arg src startup --arg cwd /root/plain \
+  '{session_id: $id, source: $src, hook_event_name: "SessionStart", cwd: $cwd}' >/root/payload.json
+cat /root/payload.json | jq -c .
+CLAUDE_ENV_FILE="$ENVF" CLAUDE_PLUGIN_ROOT="$KS" HOOK="$KS/hooks/session-start.sh" \
+  perl -e 'open(STDIN, "<", "/root/payload.json") or exit 9; exec("bash", $ENV{HOOK})' \
+  >"$O/1-hook.out" 2>"$O/1-hook.err"
+echo "hook exit $?"
+echo "hook stdout bytes $(wc -c <"$O/1-hook.out"), stderr bytes $(wc -c <"$O/1-hook.err")"
+echo "-- env file"
+cat "$ENVF"
+A="anchor-$SID"
+echo "-- koto workflows (anchor listed?)"
+koto workflows >"$O/1-workflows.out" 2>"$O/1-workflows.err"; echo "workflows exit $?"
+jq -c '.[] | {name, parent_workflow}' "$O/1-workflows.out"
+koto status "$A" >"$O/1-status.out" 2>"$O/1-status.err"; echo "status exit $?"
+jq -c '{name, current_state, is_terminal}' "$O/1-status.out" 2>/dev/null || cat "$O/1-status.out"
+
+echo "== step 2: source env file, run scope-open.sh"
+. "$ENVF"
+echo "KOTO_ANCHOR=$KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR=$KOTO_DISPATCHER_ANCHOR"
+ARGS=$("$SH/scripts/koto-open.sh" --alloc-dir 2>"$O/2-alloc.err"); echo "alloc exit $? dir $ARGS"
+jq -n '["clause2-plain-dir","--auto"]' >"$ARGS/args.json"
+cat "$ARGS/args.json" | jq -c .
+"$SH/skills/scope/scripts/scope-open.sh" --plugin-root "$SH" "$ARGS/args.json" >"$O/2-scope.out" 2>"$O/2-scope.err"
+echo "scope-open exit $?"
+cat "$O/2-scope.out"
+echo "-- scope-open stderr:"; cat "$O/2-scope.err"
+koto workflows >"$O/2-workflows.out" 2>"$O/2-workflows.err"; echo "workflows exit $?"
+jq -c '.[] | {name, parent_workflow}' "$O/2-workflows.out"
+
+echo "== step 3: koto session origin"
+koto session origin "$A" >"$O/3-origin-anchor.out" 2>"$O/3-origin-anchor.err"; echo "origin anchor exit $?"
+cat "$O/3-origin-anchor.out"
+koto session origin scope-clause2-plain-dir >"$O/3-origin-scope.out" 2>"$O/3-origin-scope.err"; echo "origin scope exit $?"
+cat "$O/3-origin-scope.out"
+
+echo "== branch-bound opener"
+"$SH/scripts/skill-session.sh" open explore clause2-plain-dir >"$O/4-skill-session.out" 2>"$O/4-skill-session.err"
+echo "skill-session open exit $?"
+cat "$O/4-skill-session.out"; echo "-- stderr:"; cat "$O/4-skill-session.err"
+koto workflows >"$O/4-workflows.out" 2>"$O/4-workflows.err"; echo "workflows exit $?"
+jq -r '.[].name' "$O/4-workflows.out"
+
+echo "== search"
+ls "$O"
+echo "files: $(ls "$O" | wc -l)"
+echo "error|warn|install|not found|command not found|tsuku run hits:"
+grep -n -i -E 'error|warn|install|not found|tsuku run' "$O"/* || echo "(none)"
+echo "git rev-parse stdout: $(cat "$O/0-git.out")"
+ls /root/.tsuku/tools
+```
+
+**The directory.** `/root/plain` was empty (0 entries). `git rev-parse`
+exited 128 with `fatal: not a git repository (or any of the parent
+directories): .git`. niwa was absent, jq was `/usr/bin/jq`, koto and shirabe
+resolved under `/root/.tsuku/tools/current`, the shell had no
+`command_not_found_handle`, `KOTO_ANCHOR` and `KOTO_DISPATCHER_ANCHOR` were
+unset, and no `NIWA_` variable was set (measured).
+
+**Step 1, the SessionStart hook.** The payload was
+`{"session_id":"82fdfcdd-1582-48cf-aa4c-b3b9d6382143","source":"startup","hook_event_name":"SessionStart","cwd":"/root/plain"}`.
+Those are the fields and the shape koto's hook test builds in its `payload`
+helper (`plugins/koto-skills/hooks/test/session-start.test.sh`, which calls
+the whole suite the no-niwa case), with no transcript path, which that helper
+allows. As in that test, the env file sits in a directory named for the
+session id, since the hook writes the file only there. The hook exited 0 with
+0 bytes on stdout and 0 on stderr, and wrote its block to the env file
+(measured):
+
+```
+# >>> koto-skills
+export KOTO_ANCHOR='anchor-82fdfcdd-1582-48cf-aa4c-b3b9d6382143'
+export KOTO_DISPATCHER_ANCHOR='anchor-82fdfcdd-1582-48cf-aa4c-b3b9d6382143'
+unset NIWA_REAP_KEY
+unset KOTO_AUTHORITY
+:
+# <<< koto-skills
+```
+
+The anchor was there:
+`koto status anchor-82fdfcdd-1582-48cf-aa4c-b3b9d6382143` exited 0 with
+`current_state` `open` and `is_terminal` false. `koto workflows` exited 0 and
+listed nothing, since an anchor isn't a workflow session (measured). The hook
+exits silently when jq is missing. jq's presence above, the env file's export
+and the open anchor together show that the open really ran.
+
+**The perl stand-in.** In a real start, Claude Code runs the hook. The hook
+walks up from its parent process past any shells to the first process that
+isn't one, and records that process's id and start time as the anchor's
+process token. It passes the token to `koto session anchor open` as
+`--process=`, which lets koto tie a later /clear to the same agent process.
+With no Claude Code here, a one-line perl command opened the payload as the
+hook's stdin and then replaced itself with bash running the hook. The stand-in
+agent in koto's hook test forks and stays the hook's parent; this one didn't,
+so the hook's parent was the walk's own bash. That shell was started by
+`docker exec`, whose process is outside the container, and the hook's walk
+stops at a shell whose parent id is 1 or less. So the hook almost certainly
+found no agent process and opened the anchor with no `--process=` at all
+(verified by reading the hook; inferred for this run, since the walk didn't
+read the anchor's process field). The perl step fed the payload on stdin and
+did nothing else.
+
+The hook's result still counts for the clause, because the process token is
+the only thing the parent process decides. It reaches the anchor open as that
+one argument, and the agent's id also goes to the watcher the hook detaches.
+The dispatcher the hook passes, if any, comes from `KOTO_DISPATCHER_ANCHOR` or
+`KOTO_ANCHOR` in its environment, and the walk had neither set. niwa's key
+comes from `NIWA_REAP_KEY`, also unset, and the env file comes from
+`CLAUDE_ENV_FILE`. All of that is verified by reading the hook at v0.43.0. A
+real Claude Code start would give the same open with a token added. AC3 above
+measured such a start, with Claude Code running the hook and the anchor
+reading `none`.
+
+**Step 2, /scope's opener.** With the env file sourced, `KOTO_ANCHOR` and
+`KOTO_DISPATCHER_ANCHOR` both named
+`anchor-82fdfcdd-1582-48cf-aa4c-b3b9d6382143`. `koto-open.sh --alloc-dir`
+exited 0, and the args file held `["clause2-plain-dir","--auto"]`: a topic
+slug and the mode flag, as /scope's Phase 0 writes it. `scope-open.sh` exited
+0 and printed `opened=new` and `session=scope-clause2-plain-dir`, with empty
+stderr. `koto workflows` then listed
+`{"name":"scope-clause2-plain-dir","parent_workflow":null}` (measured).
+
+**Step 3, the origin reads.**
+
+```
+$ koto session origin anchor-82fdfcdd-1582-48cf-aa4c-b3b9d6382143
+{"session":"anchor-82fdfcdd-1582-48cf-aa4c-b3b9d6382143","via":"anchor-82fdfcdd-1582-48cf-aa4c-b3b9d6382143","origin":{"state":"none"}}
+$ koto session origin scope-clause2-plain-dir
+{"session":"scope-clause2-plain-dir","via":"anchor-82fdfcdd-1582-48cf-aa4c-b3b9d6382143","origin":{"state":"none"}}
+```
+
+Both exited 0 with `origin` `{"state":"none"}`: no parent recorded (measured).
+The scope session's read goes through the anchor that holds it and stops
+there, since the anchor has no dispatcher either.
+
+A second script then listed the store and the scope session's hierarchy:
+
+```bash
+. /root/.tsuku/env
+cd /root/plain || exit 1
+koto session list >/root/walk-out/5-list.out 2>/root/walk-out/5-list.err; echo "session list exit $?"
+jq -c '(if type == "array" then . else (.sessions // .) end) | .[] | {id: (.id // .name), parent: (.parent_workflow // .parent // null), template: (.template // .workflow // null)}' /root/walk-out/5-list.out 2>/dev/null || head -c 600 /root/walk-out/5-list.out
+echo "list stderr bytes $(wc -c </root/walk-out/5-list.err)"
+koto session hierarchy scope-clause2-plain-dir >/root/walk-out/5-hier.out 2>/root/walk-out/5-hier.err; echo "hierarchy exit $?"
+head -c 800 /root/walk-out/5-hier.out; echo
+grep -c -i -E 'error|warn|install|not found|tsuku run' /root/walk-out/5-*
+```
+
+`koto session list` exited 0 with empty stderr and listed exactly two
+sessions, `anchor-82fdfcdd-1582-48cf-aa4c-b3b9d6382143` and
+`scope-clause2-plain-dir`, each with no parent. `koto session hierarchy`
+exited 0: both sessions alive, the scope session joined to the anchor by its
+held-by link, and nothing else in the hierarchy. The four new files had 0 hits
+for the search terms. The script's last line is that `grep -c`, which exits 1
+when every count is 0 (measured).
+
+**The search.** The walk kept every command's stdout and stderr in a file of
+its own, 21 files, and the second script added 4. A case-insensitive search of
+all 25 for `error`, `warn`, `install`, `not found` and `tsuku run` finds
+nothing (measured). The pattern doesn't match `fatal`, so the one line saying
+something failed, `git rev-parse`'s `not a git repository`, isn't a hit. That
+line is the walk's own check that the directory is plain. No output asks to
+install anything.
+
+**After the walk.** `post.sh`:
+
+```bash
+. /root/.tsuku/env
+command -v niwa >/dev/null && echo "niwa: $(command -v niwa)" || echo "niwa: absent"
+echo "files named niwa: $(find / -xdev -name niwa 2>/dev/null | wc -l)"
+ls /root/.tsuku/tools
+echo "koto config files: $(ls /root/.koto/config.toml /root/.config/koto/config.toml 2>/dev/null | wc -l)"
+ls /root/.koto 2>/dev/null
+ls -A /root/plain | wc -l
+grep -n 'tsuku' /root/.bashrc | head -3
+```
+
+niwa was still absent, with 0 files of that name. tsuku's tools were
+`current`, `koto-0.43.0` and `shirabe-0.58.0` and nothing else. koto had no
+config file, so its store was the local `/root/.koto`, and `/root/plain` was
+still empty (measured).
+
+### The branch-bound opener
+
+In the same directory, `skill-session.sh open explore clause2-plain-dir`, the
+opener that branch-bound skills such as `/shirabe:explore` use, exited 6 and
+printed `refused=no_branch`. Its stderr was:
+
+```
+koto version: koto 0.43.0 (d4f2511 2026-11-28T00:01:11Z)
+assert-koto-floor: koto 0.43.0 meets the floor 0.42.0
+skill-session: HEAD is not on a branch here; a skill session records the branch it belongs to, so check out a branch first
+```
+
+It opened no session: `koto workflows` still listed only
+`scope-clause2-plain-dir` (measured). This is a fact about the clause, not a
+failure of it. A skill that records the branch its work belongs to can't open
+from a plain directory, so there the clause can only be met by a skill whose
+opener needs no branch, as `/scope`'s doesn't. It's the same refusal AC3's
+second attempt hit. The refusal names neither niwa nor an install, and the
+search above finds no hit in it.
+
+### Teardown
+
+The container was removed with `docker rm -f m1c2-noniwa` and the image with
+`docker rmi debian:stable-slim`, which deleted
+`sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab`.
+`docker ps -a --filter label=m1-clause2-no-niwa-container` then listed 0
+containers, and no `debian:stable-slim` image was left (measured). The daemon
+had been stopped before the walk, so it was quit again.
+`osascript -e 'quit app "Docker"'` at 22:46:32Z exited 0 but didn't stop it.
+`osascript -e 'quit app "Docker Desktop"'` at 00:04:14Z on 2026-11-29 did, and
+every Docker Desktop process was gone by 00:04:19Z (measured). In between, the
+daemon ran with no container. The host's other image, `debian:bookworm-slim`,
+was there before the walk and was left alone.
+
+### Reading
+
+**Shown, with the start simulated.** On a fresh Debian container where niwa
+was never installed and no niwa variable was set (measured), with koto 0.43.0
+and shirabe 0.58.0 installed through tsuku (measured), a shirabe session
+opened from an empty directory that isn't a git repository (measured). The
+koto-skills SessionStart hook opened the agent session's anchor with no output
+and exit 0 (measured). /scope's opener then opened `scope-clause2-plain-dir` under that
+anchor, with exit 0 and nothing on stderr (measured). `koto session origin`
+reads `none` on both, `koto workflows` gives the scope session no parent, and
+`koto session list` gives neither session one (measured). No output of the
+walk holds an error, a warning or a prompt to install anything (measured).
+
+The reading has limits. Claude Code firing the hook was simulated with a
+synthetic payload, fed by a perl command that left the walk's bash as the
+hook's parent, so the anchor almost certainly opened with no process token
+(inferred). That a real start gives the same open with only the token added
+is verified by reading the hook, and AC3 measured the Claude-driven start
+itself on the reference host. The machine was a container on the reference
+host, not a separate one. tsuku's installer leaves a bash hook (measured) that
+sends a command typed at an interactive prompt and not found to `tsuku run`,
+which by default asks before installing (verified by reading). That is an
+install prompt of the kind the clause rules out, but it comes from tsuku's
+shell setup and only for a missing command typed in such a shell. It played no
+part here: the walk's shells didn't load it and nothing was installed
+(measured). That nothing koto or shirabe runs at a session's start would reach
+it is inferred from the function not being exported and the walk calling no
+missing command. A skill that needs a
+branch refuses to open here with `refused=no_branch` (measured), so the clause
+holds for a skill whose opener needs no branch, such as `/scope`.
