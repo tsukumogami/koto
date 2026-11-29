@@ -45,6 +45,7 @@ rationale: |
   The one named exception to the 2-second requirement is a cold index,
   limited to two bounded windows: until the first run after an upgrade
   builds it, and until the next housekeeping check after it's lost.
+upstream: docs/briefs/BRIEF-session-needed-cost.md
 motivating_context: |
   On niwa main a reap pass has 30 seconds for its mapped units and 30 for
   each gate step, and asks serially. Timed on a development host at 9,632
