@@ -175,6 +175,127 @@ pub fn bucket_manifest_of(
     bucket_manifest_bytes(&session_dir.join("ctx").join("manifest.json"), &left_out)
 }
 
+/// Key to hash of each entry a manifest's bytes list; empty for bytes that
+/// don't parse.
+fn manifest_hashes(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
+    serde_json::from_slice::<crate::session::context::Manifest>(bytes)
+        .map(|m| m.keys.into_iter().map(|(k, meta)| (k, meta.hash)).collect())
+        .unwrap_or_default()
+}
+
+/// Key to hash of each entry the bucket's manifest at `s3_key` lists, read
+/// back now; empty when the read fails or finds nothing.
+fn bucket_manifest_hashes(
+    bucket: &Bucket,
+    s3_key: &str,
+) -> std::collections::BTreeMap<String, String> {
+    match bucket.get_object(s3_key) {
+        Ok(reply) if reply.status_code() == 200 => manifest_hashes(reply.bytes()),
+        _ => Default::default(),
+    }
+}
+
+/// Put the session's manifest, as [`bucket_manifest_of`] builds it, in the
+/// bucket, read it back, and record as synced only the keys the bucket's
+/// copy lists at this host's hash (koto#838). Every manifest PUT is
+/// unconditional, so another writer's manifest, built before a key existed,
+/// can land after this one and drop the key; a key recorded synced then
+/// would never be pushed again. A key the read-back lacks gets one more
+/// PUT and read; still missing, it is an error naming it, and the key stays
+/// unrecorded, so the next sync ([`settle_manifest`]) tries again.
+///
+/// With `force` false nothing is sent when every key the manifest would
+/// list is already recorded synced at its hash, so a sync that owes nothing
+/// costs no request. Returns whether a manifest went up.
+pub fn settle_manifest(
+    bucket: &Bucket,
+    session_dir: &std::path::Path,
+    home: &str,
+    manifest_s3_key: &str,
+    withheld: &[String],
+    force: bool,
+) -> anyhow::Result<bool> {
+    use crate::session::sync_stamp::{note_synced, SyncedKeys};
+    let Some(data) = bucket_manifest_of(session_dir, withheld)
+        .map_err(|e| anyhow::anyhow!("cloud sync: failed to read manifest: {:#}", e))?
+    else {
+        return Ok(false);
+    };
+    let want = manifest_hashes(&data);
+    if !force {
+        let synced = SyncedKeys::load(session_dir, home);
+        if want.iter().all(|(k, h)| synced.hash(k) == Some(h.as_str())) {
+            return Ok(false);
+        }
+    }
+    for attempt in 1..=2 {
+        bucket.put_object(manifest_s3_key, &data).map_err(|e| {
+            anyhow::anyhow!(
+                "cloud sync failed for manifest upload: {}",
+                crate::session::cloud::without_url_userinfo(&e.to_string())
+            )
+        })?;
+        let listed = bucket_manifest_hashes(bucket, manifest_s3_key);
+        note_synced(
+            session_dir,
+            home,
+            want.iter()
+                .filter(|(k, h)| listed.get(*k) == Some(*h))
+                .map(|(k, h)| (k.as_str(), h.as_str())),
+        );
+        let missing: Vec<&str> = want
+            .iter()
+            .filter(|(k, h)| listed.get(*k) != Some(*h))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        if attempt == 2 {
+            anyhow::bail!(
+                "cloud sync: the bucket's manifest at {} lacks {} after it was written twice; \
+                 another writer's manifest replaced it, and the next sync puts the keys back",
+                manifest_s3_key,
+                missing.join(", ")
+            );
+        }
+    }
+    unreachable!("the second attempt returns or fails")
+}
+
+/// The context keys a session's state log, given as its event lines, leaves
+/// added: each `context_added` key not removed by a later
+/// `context_removed`, leaving out the keys no manifest in the bucket lists
+/// (host-local keys, pin records and koto's reserved area).
+pub fn keys_the_log_adds<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> std::collections::BTreeSet<String> {
+    let mut live = std::collections::BTreeSet::new();
+    for line in lines {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(key) = event["payload"]["key"].as_str() else {
+            continue;
+        };
+        match event["type"].as_str() {
+            Some("context_added") => {
+                live.insert(key.to_string());
+            }
+            Some("context_removed") => {
+                live.remove(key);
+            }
+            _ => {}
+        }
+    }
+    live.retain(|key| {
+        !crate::session::context::is_host_local_key(key)
+            && !crate::session::context::is_pin_record_key(key)
+            && !crate::session::links::is_reserved_key(key)
+    });
+    live
+}
+
 /// How many times a context key's upload asks the bucket to store its
 /// object, the first included, before it reads the object back
 /// ([`put_confirmed`]). Each ask is a request plus rust-s3's own retry of
@@ -422,27 +543,10 @@ pub fn try_push_context_key(
     })?;
     push_owed_warning(local, bucket, prefix, session, withheld);
 
-    // Upload the manifest.
-    let manifest_data = match bucket_manifest_of(&dir, withheld)
-        .map_err(|e| anyhow::anyhow!("cloud sync: failed to read manifest: {:#}", e))?
-    {
-        Some(d) => d,
-        None => return Ok(()),
-    };
+    // Upload the manifest; the key is recorded synced only once the
+    // bucket's copy, read back, lists it (koto#838).
     let manifest_s3_key = format!("{}/{}/ctx/manifest.json", prefix, session);
-    bucket
-        .put_object(&manifest_s3_key, &manifest_data)
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "cloud sync failed for manifest upload: {}",
-                crate::session::cloud::without_url_userinfo(&e.to_string())
-            )
-        })?;
-    crate::session::sync_stamp::note_synced(
-        &local.session_dir(session),
-        prefix,
-        [(key, crate::session::sync_stamp::sha256_hex(&data).as_str())],
-    );
+    settle_manifest(bucket, &dir, prefix, &manifest_s3_key, withheld, true)?;
     Ok(())
 }
 

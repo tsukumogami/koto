@@ -2833,7 +2833,35 @@ impl CloudBackend {
         let data = std::fs::read(&state_path)
             .with_context(|| format!("reading local state file: {}", state_path.display()))?;
         self.carry_pin_records(id);
+        self.settle_owed_manifest(id);
         self.put_state(id, &data)
+    }
+
+    /// Put `id`'s manifest back in the bucket when a key it would list isn't
+    /// recorded synced at its hash: a key whose manifest another writer
+    /// replaced (koto#838). A sync that owes nothing sends nothing. A key the
+    /// bucket's manifest still lacks afterwards is an error printed naming
+    /// it, so a terminal tick that leaves the bucket short says so.
+    fn settle_owed_manifest(&self, id: &str) {
+        if self.refuse_if_read_only("settling the manifest").is_err() {
+            return;
+        }
+        let withheld = self.withheld_keys(id);
+        let home = self.home(id);
+        let manifest_key = format!("{}/{}/ctx/manifest.json", home, id);
+        let dir = self.local.session_dir(id);
+        match sync::settle_manifest(&self.bucket, &dir, &home, &manifest_key, &withheld, false) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.manifest_cache.invalidate();
+                self.forget_remote_manifest(id);
+            }
+            Err(e) => {
+                self.manifest_cache.invalidate();
+                self.forget_remote_manifest(id);
+                eprintln!("error: {:#} (session '{}')", e, id);
+            }
+        }
     }
 
     /// S3 key of a session's compiled template.
@@ -4668,19 +4696,19 @@ impl CloudBackend {
             // manifest leaves out any still owed (koto#646); those are
             // warnings, since this window's own keys all went up.
             sync::push_owed_warning(&self.local, &self.bucket, &self.home(id), id, &withheld);
-            if let Some(data) = sync::bucket_manifest_of(&session_dir, &withheld)? {
-                self.put_object(&ctx_key("manifest.json"), &data)?;
-                crate::session::sync_stamp::note_synced(
-                    &self.local.session_dir(id),
-                    &self.home(id),
-                    present.iter().filter_map(|key| {
-                        manifest
-                            .keys
-                            .get(key.as_str())
-                            .map(|meta| (key.as_str(), meta.hash.as_str()))
-                    }),
-                );
-            }
+            // Each key is recorded synced only once the bucket's manifest,
+            // read back, lists it (koto#838).
+            self.refuse_if_read_only(&format!("S3 PUT of {}", ctx_key("manifest.json")))?;
+            sync::settle_manifest(
+                &self.bucket,
+                &session_dir,
+                &self.home(id),
+                &ctx_key("manifest.json"),
+                &withheld,
+                true,
+            )?;
+        } else {
+            self.settle_owed_manifest(id);
         }
         self.carry_pin_records(id);
         let state_path = self.local.session_dir(id).join(state_file_name(id));
@@ -7893,6 +7921,24 @@ impl CloudBackend {
         // objects. They describe the source's host, so the import leaves
         // them behind and the new session resolves its own.
         manifest.drop_host_local();
+        // A manifest another writer replaced can lack keys the state log
+        // says were added (koto#838): a copy made from it would come up
+        // short with no word, so the read fails naming them.
+        let added = sync::keys_the_log_adds(source.log.event_lines.iter().map(String::as_str));
+        let lacking: Vec<String> = added
+            .into_iter()
+            .filter(|key| !manifest.keys.contains_key(key))
+            .collect();
+        if !lacking.is_empty() {
+            return Err(source.unreadable(
+                "the context manifest",
+                &format!(
+                    "it lacks {}, which the state log records as added; the source's next sync \
+                     puts them back, so import again after it",
+                    lacking.join(", ")
+                ),
+            ));
+        }
         // The pin and its release record are objects of their own, carried
         // by `stage_import` from what the bucket holds, whatever the
         // manifest says of them.
