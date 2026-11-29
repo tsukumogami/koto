@@ -1472,8 +1472,12 @@ impl CloudBackend {
     /// before the commit names the directory it moved from. The move knows
     /// where the session now lives, so its writes after the commit go
     /// there, as they do when the move runs from the target directory.
-    /// Before the commit the header still names the old directory, so the
-    /// pin changes nothing until the move lands.
+    /// The pin answers only while the header names that directory. On a
+    /// fresh move the header names the old directory until the commit, so
+    /// the pin changes nothing before the move lands. On a run again whose
+    /// header already names the target, it also picks the key the owed
+    /// commit is written to: the target's prefix, the key a run from the
+    /// target directory uses.
     pub fn pin_moved_home(&self, id: &str, prefix: &str) {
         self.probes
             .moved_home
@@ -2229,8 +2233,11 @@ impl CloudBackend {
                 // the same under a header this host rewrote. Another
                 // session's copy under the name (a re-created session) is
                 // replaced too, as every push did before, but only under
-                // this directory's own prefix: a home found any other way
-                // never has another workspace's session written over. A copy
+                // this directory's own prefix, or under the target's prefix
+                // a whole rebind in this process just moved the session to
+                // (`CloudBackend::pin_moved_home`), as a run from there
+                // would: a home found any other way never has another
+                // workspace's session written over. A copy
                 // a rebind moved past the pushed header is never replaced,
                 // whatever its events (`rebound_refusal`).
                 if rebound_refusal(id, data, remote).is_some() {
