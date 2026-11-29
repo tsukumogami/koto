@@ -516,6 +516,76 @@ fn a_descendant_that_left_with_setsid_is_stopped_when_the_runner_ends() {
     assert_eq!(reasons(&host.events(&ws, "s")), ["done"]);
 }
 
+/// How many zombies `parent` has, read from `/proc`.
+#[cfg(target_os = "linux")]
+fn zombie_children(parent: i32) -> usize {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+                return false;
+            };
+            let mut fields = rest.split_whitespace();
+            fields.next() == Some("Z")
+                && fields.next().and_then(|p| p.parse::<i32>().ok()) == Some(parent)
+        })
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adopted_orphans_are_reaped_while_the_command_runs() {
+    const ORPHANS: usize = 500;
+    const BOUND: usize = 100;
+    let host = Host::new(SIZE_ONE);
+    let ws = host.workspace("ws-z");
+    let forked = ws.join("forked");
+    // Each subshell backgrounds a short sleep and exits at once, so the
+    // sleep is orphaned to the runner and exits while the command runs on.
+    // The command ends with 3, so the runner must still read its status.
+    let command = format!(
+        "i=0; while [ $i -lt {ORPHANS} ]; do ( sleep 0.1 & ); i=$((i+1)); done; \
+         touch {f}; sleep 2; exit 3",
+        f = forked.display(),
+    );
+    host.init(&ws, "z", &template(&command, POOLED));
+
+    in_flight(&host.next(&ws, "z"), "running");
+    let run_dir = host.runs(&ws, "z")[0].clone();
+    let runner = runner_pid(&run_dir);
+    let mut peak = 0;
+    let mut sampled_after_fork = false;
+    wait_for(Duration::from_secs(60), "the result", || {
+        let done = run_dir.join("result.json").exists();
+        if !done {
+            peak = peak.max(zombie_children(runner));
+            sampled_after_fork |= forked.exists();
+        }
+        done
+    });
+    assert!(
+        sampled_after_fork,
+        "the run ended before the test could look at it"
+    );
+    assert!(
+        peak < BOUND,
+        "{peak} zombies whose parent is the runner were seen while the command ran \
+         ({ORPHANS} orphans started; at most {BOUND} allowed)"
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("result.json")).unwrap()).unwrap();
+    assert_eq!(result["exit_code"], 3, "got {result}");
+    wait_for(Duration::from_secs(5), "the runner to end", || {
+        !held(&run_dir.join("runner.lock"))
+    });
+}
+
 // ---------------------------------------------------------------------------
 // cancel, removal, re-entry
 // ---------------------------------------------------------------------------

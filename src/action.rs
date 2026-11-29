@@ -593,7 +593,13 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(20);
 /// every process that descends from this one. A runner that made itself a
 /// child subreaper sees a descendant that left the group with `setsid` as
 /// its own child once its parent exits, so the walk finds it too. Nothing
-/// is signalled but that group and this process's own descendants.
+/// is signalled but that group and this process's own descendants. While
+/// the command runs, each look at it also reaps the adopted children that
+/// have exited (on Linux; see [`reap_adopted`]), so they don't stay zombies
+/// until the run ends; [`reap_orphans`] takes the rest once the command's
+/// status is read. Between them every exited child is reaped, so this is
+/// only for a process whose one child of its own making is the command, as
+/// the runner is.
 ///
 /// A stopped command reports [`FailureKind::WaitFailed`] with a note: no
 /// tick delivers that result, since the stop is `koto cancel`'s or a
@@ -632,6 +638,9 @@ pub fn run_background_command(
             Ok(None) => {}
             Err(e) => break End::WaitFailed(e.to_string()),
         }
+        // A descendant adopted as a subreaper's child stays a zombie, and
+        // counts against a cgroup `pids` limit, until it is waited for.
+        reap_adopted(pgid);
         if stop.load(Ordering::SeqCst) {
             break End::Stopped;
         }
@@ -781,6 +790,52 @@ fn reap_orphans() {
             return;
         }
     }
+}
+
+/// Reap every exited child of this process except `command`, the pid of the
+/// command spawned through a `Child`, whose status stays for its own wait.
+///
+/// While the command runs, the background runner's only child of its own
+/// making is the command; any other child is a descendant it adopted as a
+/// child subreaper. Each is found with `waitid(WNOWAIT)`, which reports an
+/// exited child without reaping it, and only a pid other than `command` is
+/// then reaped. Once the command itself has exited this stops at it, and
+/// the zombies behind it are left to [`reap_orphans`] after the command's
+/// status is read. Linux only: elsewhere the runner is no subreaper, so it
+/// adopts nothing.
+fn reap_adopted(command: i32) {
+    #[cfg(target_os = "linux")]
+    loop {
+        // SAFETY: an all-zero siginfo_t is valid for waitid to fill.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid on any child of this process; WNOWAIT leaves the
+        // child waitable, so nothing is reaped here.
+        let r = unsafe {
+            libc::waitid(
+                libc::P_ALL,
+                0,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if r != 0 {
+            return;
+        }
+        // SAFETY: waitid filled `info` for a child state change, or left
+        // si_pid zero when no child has exited.
+        let pid = unsafe { info.si_pid() };
+        if pid <= 0 || pid == command {
+            return;
+        }
+        let mut status = 0;
+        // SAFETY: waitpid on the one exited child waitid just named, which
+        // is not the command.
+        if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } <= 0 {
+            return;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
 }
 
 /// The live (not zombie) processes descending from this one, found in
