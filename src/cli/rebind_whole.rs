@@ -36,7 +36,7 @@ use crate::engine::types::{
 use crate::session::context::ContextStore;
 use crate::session::context_log::{append_to_session_best_effort, WRITER_KOTO};
 use crate::session::links::{self, LinkHints, LinkKind};
-use crate::session::{Backend, SessionBackend};
+use crate::session::{Backend, HomeSource, SessionBackend};
 use crate::workflows_surface::discover::{
     is_explicit_location, EXPLICIT_LOCATION_KEY, PUBLISH_LOCATION_KEY,
 };
@@ -338,6 +338,25 @@ fn move_cloud(
                 commit = Commit::Done;
             }
             report.rebound = true;
+        }
+        // The writes below are built under the session's home. A session
+        // that records no prefix must now be at home under `target`'s
+        // prefix; if koto can't place it there, it stops before any of them
+        // rather than write under another prefix (koto#829). A recorded
+        // prefix is the home wherever the session runs, and stays it.
+        match cloud.home_prefix(name) {
+            Ok(home) if home.via == HomeSource::Recorded || home.prefix == target_prefix => {}
+            found => {
+                let why = match found {
+                    Ok(home) => format!("its home reads as prefix '{}'", home.prefix),
+                    Err(e) => e.to_string(),
+                };
+                anyhow::bail!(
+                    "the move of '{name}' to {} committed, but koto couldn't place its follow-up \
+                     writes under that directory's prefix ({why}); run the move again",
+                    target.display()
+                );
+            }
         }
         if let Some(epoch) = epoch {
             cloud.note_mover(name, epoch);
