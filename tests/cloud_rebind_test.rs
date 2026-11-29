@@ -3274,10 +3274,10 @@ mod cloud_gaps {
 
     /// A session from before koto recorded its prefix moves its home with
     /// its anchor. Moved away with `--whole`, the key rewritten at the same
-    /// length, and moved back: the held-by part pushes this host's manifest
-    /// to the former home first, so the carry found an entry with this
-    /// host's hash and an object of this host's size there, and skipped the
-    /// older object without reading it.
+    /// length, and moved back by a `--whole` run from the former home: the
+    /// held-by part pushes this host's manifest there first, so the carry
+    /// found an entry with this host's hash and an object of this host's
+    /// size, and skipped the older object without reading it.
     #[test]
     fn a_cloud_rebind_back_to_a_former_home_replaces_a_stale_same_size_key() {
         let s3 = FakeS3::start(BUCKET);
@@ -3320,9 +3320,9 @@ mod cloud_gaps {
 
         let run = koto_env(
             &host,
-            &moved,
+            &old,
             &[("KOTO_ANCHOR", second.as_str())],
-            &["session", "rebind", NAME, "--whole", "--to", s(&old)],
+            &["session", "rebind", NAME, "--whole"],
         );
         assert!(run.ok(), "the move back: {}", run.describe());
 
