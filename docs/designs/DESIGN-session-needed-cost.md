@@ -45,10 +45,10 @@ rationale: |
   builds it, and until the next housekeeping check after it's lost.
 motivating_context: |
   On niwa main a reap pass has 30 seconds for its mapped units and 30 for
-  each gate step, and asks serially. Timed at 9,632 sessions, no `needed`
-  call fit twenty candidates into one step, and passes kept instances with
-  "time ran out" reasons that had nothing to do with whether they were
-  needed.
+  each gate step, and asks serially. Timed on a development host at 9,632
+  sessions, no `needed` call fit twenty candidates into one step, and passes
+  kept instances with "time ran out" reasons that had nothing to do with
+  whether they were needed.
 user_visible_surface: true
 ---
 
@@ -499,7 +499,7 @@ threshold (`terminal_index_compact_lines`, `src/cli/mod.rs:6544-6558`), not on
 a timer. Ten minutes keeps the refresh's sweep off almost every tick while
 holding the sessions re-read each call to the few written since the last
 refresh (11 in ten minutes on the development host). It also bounds the
-second cold window in Cold start. Separately, the first koto run of a
+second cold window in Cold start. Separately, the first `koto next` of a
 release that finds no index rebuilds it at once, without waiting for the
 interval. It resolves the sessions base on its
 own, since `KOTO_SESSIONS_BASE` can differ from the koto home that
@@ -628,15 +628,17 @@ on 2026-11-28. `needed` writes nothing, so it can't warm the index itself.
 The 2-second requirement has one named exception for this, limited to two
 windows:
 
-1. **After an upgrade.** The first koto run of the first release that has
-   the index, finding no `.path-index.jsonl`, builds it before it returns,
-   best effort and under the same lock as any rebuild. The window runs from
-   the upgrade to the end of that rebuild.
+1. **After an upgrade.** The first `koto next` of the first release that
+   has the index, finding no `.path-index.jsonl`, builds it in its startup
+   housekeeping before it returns, best effort and under the same lock as
+   any rebuild. The window runs from the upgrade to the end of that
+   rebuild. `needed` can't build the index, and
+   `koto session path-index rebuild` ends the window sooner.
 2. **An index lost or damaged later.** If the file goes missing, empty or
    unparseable after that, the window runs until the first housekeeping
-   check after the damage: at most ten minutes of koto activity. With no
-   koto run at all, the window has no wall-clock end, but nothing goes
-   stale in it either: no session's state changes unless koto runs.
+   check after the damage: at most ten minutes of `koto next` activity.
+   With no koto run at all, the window has no wall-clock end, but nothing
+   goes stale in it either: no session's state changes unless koto runs.
 
 Inside either window every call answers exactly, from the scan, and prints
 the stderr line shown under Decision 2, which names
@@ -724,8 +726,8 @@ main the 30-second pass deadline.
 ## Implementation Approach
 
 The phases are the implementation issues, in order. Each lands on its own.
-Phase 2 needs phase 1, and phase 5 needs a niwa release carrying phase 4;
-the rest are independent of each other.
+Phases 2 and 3 need phase 1, and phase 5 needs a niwa release carrying
+phase 4; the rest are independent of each other.
 
 ### Phase 1: The index file, its writers, refresh and rebuild
 
@@ -787,8 +789,8 @@ index, that's a niwa issue against `defaultRemovalGateBudget` and
 Both run on a host whose store is at its 2026-11-27 size or larger (at
 least 9,493 sessions), with the index trusted
 (`koto session path-index status`), outside both cold windows. A third check
-covers the exception: after upgrading a host with no index, the first koto
-run leaves a trusted index, and `needed` falls back only until then.
+covers the exception: after upgrading a host with no index, the first
+`koto next` leaves a trusted index, and `needed` falls back only until then.
 
 1. Run the gate's own call, `koto session needed <path>`, against each
    finished instance, timing each one. Every answer comes back in under two
