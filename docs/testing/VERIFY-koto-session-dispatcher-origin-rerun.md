@@ -485,18 +485,30 @@ Registered command-not-found hook for bash.
 An unresolvable command now goes to 'tsuku run', which installs the tool and runs it.
 ```
 
-It added a `# tsuku hook` block to `/root/.bashrc`. An interactive bash shell
-reads that file, and in one of them a command that isn't found, `niwa` for
-instance, would go to `tsuku run` and be installed instead of failing. The
-walk's shells are non-interactive bash fed on stdin and don't read `.bashrc`.
-In the walk shell `type -t command_not_found_handle` printed nothing (shown
-below as `none`), and after the walk niwa was still absent and tsuku's tool
-directory held only koto and shirabe (measured). So nothing the walk ran could
-have installed anything unseen. A person's own interactive shell on such a
-machine would carry the hook, though. There, a call to a missing command from
-koto or shirabe would install it with no prompt instead of failing loudly. The
-walk shows that nothing calls one. That the same holds in a Claude Code
-session's shells, whose start-up files depend on the user's setup, is inferred.
+It added a `# tsuku hook` block to `/root/.bashrc` (measured). That block
+defines bash's `command_not_found_handle` in any shell that reads the file,
+which means an interactive one. The function isn't exported, so a script that
+shell starts doesn't get it (verified by reading tsuku v0.15.5's bash hook
+script). In such a shell, a command that isn't found, `niwa` for instance,
+goes to `tsuku run`. Despite the installer's wording, `tsuku run` doesn't
+install silently by default. With no `--mode` flag, no
+`TSUKU_AUTO_INSTALL_MODE` and no `auto_install_mode` in tsuku's config, its
+mode is confirm, which asks before installing and needs a terminal. It
+installs without asking only in auto mode, or for a tool a project's
+`.tsuku.toml` declares (verified by reading tsuku v0.15.5's `tsuku run` help
+and its mode resolution). So on such a machine the hook is itself a source of
+install prompts, the thing the clause rules out, though only for a missing
+command typed at an interactive prompt.
+
+The walk's shells are non-interactive bash fed on stdin and don't read
+`.bashrc`. In the walk shell `type -t command_not_found_handle` printed
+nothing, so the walk's fallback printed `none`. After the walk niwa was still
+absent and tsuku's tool directory held only koto and shirabe (measured).
+Nothing the walk ran reached the hook. koto and shirabe run their commands in
+scripts and child processes, which wouldn't inherit the function even from an
+interactive shell (inferred from the function not being exported). That a
+Claude Code session's shells behave the same, whose start-up files depend on
+the user's setup, is inferred.
 
 `plugins.sh` took the two plugin trees from their release tags:
 
@@ -644,22 +656,32 @@ listed nothing, since an anchor isn't a workflow session (measured). The hook
 exits silently when jq is missing. jq's presence above, the env file's export
 and the open anchor together show that the open really ran.
 
-**The perl stand-in.** In a real start, Claude Code is the process that runs
-the hook, and the hook reads that parent. It walks up from its parent process
-past any shells to the first process that isn't one, and records that
-process's id and start time as the anchor's process token, which lets koto tie
-a later /clear to the same agent process. With no Claude Code here, a one-line
-perl process took that place. It opened the payload as the hook's stdin and
-ran the hook, as the test's stand-in agent does. The hook's result still
-counts, because nothing the clause asks about depends on which process that
-is. The token reaches `koto session anchor open` as one `--process=` value and
-nothing else. The dispatcher the hook passes, if any, comes from
-`KOTO_DISPATCHER_ANCHOR` or `KOTO_ANCHOR` in its environment, and the walk had
-neither set. niwa's key comes from `NIWA_REAP_KEY`, also unset, and the env
-file comes from `CLAUDE_ENV_FILE`. All of that is verified by reading the hook
-at v0.43.0. A real Claude Code start would give the same open with a different
-token. AC3 above measured such a start, with Claude Code running the hook and
-the anchor reading `none`.
+**The perl stand-in.** In a real start, Claude Code runs the hook. The hook
+walks up from its parent process past any shells to the first process that
+isn't one, and records that process's id and start time as the anchor's
+process token. It passes the token to `koto session anchor open` as
+`--process=`, which lets koto tie a later /clear to the same agent process.
+With no Claude Code here, a one-line perl command opened the payload as the
+hook's stdin and then replaced itself with bash running the hook. The stand-in
+agent in koto's hook test forks and stays the hook's parent; this one didn't,
+so the hook's parent was the walk's own bash. That shell was started by
+`docker exec`, whose process is outside the container, and the hook's walk
+stops at a shell whose parent id is 1 or less. So the hook almost certainly
+found no agent process and opened the anchor with no `--process=` at all
+(verified by reading the hook; inferred for this run, since the walk didn't
+read the anchor's process field). The perl step fed the payload on stdin and
+did nothing else.
+
+The hook's result still counts for the clause, because the process token is
+the only thing the parent process decides. It reaches the anchor open as that
+one argument, and the agent's id also goes to the watcher the hook detaches.
+The dispatcher the hook passes, if any, comes from `KOTO_DISPATCHER_ANCHOR` or
+`KOTO_ANCHOR` in its environment, and the walk had neither set. niwa's key
+comes from `NIWA_REAP_KEY`, also unset, and the env file comes from
+`CLAUDE_ENV_FILE`. All of that is verified by reading the hook at v0.43.0. A
+real Claude Code start would give the same open with a token added. AC3 above
+measured such a start, with Claude Code running the hook and the anchor
+reading `none`.
 
 **Step 2, /scope's opener.** With the env file sourced, `KOTO_ANCHOR` and
 `KOTO_DISPATCHER_ANCHOR` both named
@@ -748,7 +770,7 @@ failure of it. A skill that records the branch its work belongs to can't open
 from a plain directory, so there the clause can only be met by a skill whose
 opener needs no branch, as `/scope`'s doesn't. It's the same refusal AC3's
 second attempt hit. The refusal names neither niwa nor an install, and the
-search above doesn't count it.
+search above finds no hit in it.
 
 ### Teardown
 
@@ -771,21 +793,26 @@ was never installed and no niwa variable was set (measured), with koto 0.43.0
 and shirabe 0.58.0 installed through tsuku (measured), a shirabe session
 opened from an empty directory that isn't a git repository (measured). The
 koto-skills SessionStart hook opened the agent session's anchor with no output
-and exit 0. /scope's opener then opened `scope-clause2-plain-dir` under that
+and exit 0 (measured). /scope's opener then opened `scope-clause2-plain-dir` under that
 anchor, with exit 0 and nothing on stderr (measured). `koto session origin`
 reads `none` on both, `koto workflows` gives the scope session no parent, and
 `koto session list` gives neither session one (measured). No output of the
 walk holds an error, a warning or a prompt to install anything (measured).
 
 The reading has limits. Claude Code firing the hook was simulated with a
-synthetic payload under a perl stand-in. That this gives the same open a real
-start would, with only the process token different, is verified by reading
-the hook, and AC3 measured the Claude-driven start itself on the reference
-host. The machine was a container on the reference host, not a
-separate one. tsuku's installer leaves a bash hook that installs unknown
-commands with no prompt. It played no part here, since the walk's shells
-didn't load it and nothing was installed (measured). That nothing koto or
-shirabe runs at a session's start would reach it in a shell that does load it
-is inferred from the walk calling no missing command. A skill that needs a
+synthetic payload, fed by a perl command that left the walk's bash as the
+hook's parent, so the anchor almost certainly opened with no process token
+(inferred). That a real start gives the same open with only the token added
+is verified by reading the hook, and AC3 measured the Claude-driven start
+itself on the reference host. The machine was a container on the reference
+host, not a separate one. tsuku's installer leaves a bash hook (measured) that
+sends a command typed at an interactive prompt and not found to `tsuku run`,
+which by default asks before installing (verified by reading). That is an
+install prompt of the kind the clause rules out, but it comes from tsuku's
+shell setup and only for a missing command typed in such a shell. It played no
+part here: the walk's shells didn't load it and nothing was installed
+(measured). That nothing koto or shirabe runs at a session's start would reach
+it is inferred from the function not being exported and the walk calling no
+missing command. A skill that needs a
 branch refuses to open here with `refused=no_branch` (measured), so the clause
 holds for a skill whose opener needs no branch, such as `/scope`.
