@@ -638,3 +638,197 @@ fn a_cloud_replace_refuses_at_the_close_a_move_made_after_the_lock() {
         "the refused close wrote this host's copy"
     );
 }
+
+/// Tick `p` to its terminal `done` state, keeping it.
+fn finish(h: &Host) {
+    let v = h.ok(&[
+        "next",
+        "p",
+        "--with-data",
+        r#"{"marker":"done"}"#,
+        "--no-cleanup",
+    ]);
+    assert_eq!(v["action"], "done", "{v:#}");
+}
+
+/// The lines `after` adds to `before`, which it must extend unchanged.
+fn added_lines(before: &[u8], after: &[u8], what: &str) -> Vec<Value> {
+    let old = lines(before);
+    let now = lines(after);
+    assert!(now.len() >= old.len(), "{what}: {now:?}");
+    assert_eq!(
+        now[..old.len()],
+        old[..],
+        "{what}: the earlier lines changed"
+    );
+    now[old.len()..].to_vec()
+}
+
+/// What `koto status` reads for the run whose log is `bytes`, worked out
+/// from the log alone: a diverged copy can't be read through the command
+/// under the cloud backend, which pulls and refuses it. The run stands in the
+/// state its last transition, directed transition or rewind names; it reads
+/// terminal there in `done`, or anywhere once a replaced fence names its
+/// replacement and its last standing event is a cancel.
+fn status_of(bytes: &[u8]) -> Value {
+    let events = lines(bytes);
+    let standing = events.iter().rev().find(|e| {
+        matches!(
+            e["type"].as_str(),
+            Some("workflow_cancelled" | "transitioned" | "directed_transition" | "rewound")
+        )
+    });
+    let state = events
+        .iter()
+        .rev()
+        .find(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("transitioned" | "directed_transition" | "rewound")
+            )
+        })
+        .map(|e| e["payload"]["to"].clone())
+        .unwrap_or(Value::Null);
+    let replaced_by = events
+        .iter()
+        .find(|e| e["type"] == "session_superseded" && e["payload"]["replaced"] == true)
+        .map(|e| e["payload"]["by"].clone())
+        .unwrap_or(Value::Null);
+    let stands_cancelled = standing.is_some_and(|e| e["type"] == "workflow_cancelled");
+    let is_terminal = state == "done" || (!replaced_by.is_null() && stands_cancelled);
+    serde_json::json!({
+        "current_state": state,
+        "is_terminal": is_terminal,
+        "replaced_by": replaced_by,
+        "stands_cancelled": stands_cancelled,
+    })
+}
+
+/// Assert that `added` is the replaced fence naming `s` and nothing else.
+fn assert_fence_only(added: &[Value], new_id: &Value, what: &str) {
+    assert!(
+        !added.iter().any(|e| e["type"] == "workflow_cancelled"),
+        "{what}: the close appended a cancel: {added:?}"
+    );
+    assert_eq!(added.len(), 1, "{what}: {added:?}");
+    let fence = &added[0];
+    assert_eq!(fence["type"], "session_superseded", "{what}: {added:?}");
+    assert_eq!(fence["payload"]["by"], "s", "{what}");
+    assert_eq!(fence["payload"]["by_session_id"], *new_id, "{what}");
+    assert_eq!(fence["payload"]["replaced"], true, "{what}");
+}
+
+/// A local copy that has diverged from the bucket's and stands in a
+/// terminal state, while the bucket's copy is still running, gets the fence
+/// only, after its terminal event. The bucket's copy is cancelled and fenced.
+#[test]
+fn a_terminal_diverged_local_copy_is_fenced_without_a_cancel() {
+    let h = Host::new();
+    h.old();
+    let synced = h.bucket_log("p");
+    finish(&h);
+    let local_before = h.local_log("p");
+    let bucket_before = with_intent(&synced, "bucket");
+    h.s3.put(&h.state_key("p"), &bucket_before);
+    h.s3.clear_requests();
+
+    let out = h.replace();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let new_id = h.new_id();
+    assert_closed_from(&bucket_before, &h.bucket_log("p"), &new_id, "bucket");
+    let added = added_lines(&local_before, &h.local_log("p"), "local");
+    assert!(
+        !added.iter().any(|e| e["type"] == "workflow_cancelled"),
+        "close appended a cancel after the local copy's terminal event: {added:?}"
+    );
+    assert_fence_only(&added, &new_id, "local");
+}
+
+/// A local copy that has diverged from the bucket's and is still running,
+/// while the bucket's copy stands in a terminal state, is cancelled as well
+/// as fenced, so it reads terminal once replaced. The bucket's copy gets the
+/// fence only.
+#[test]
+fn a_running_diverged_local_copy_is_cancelled_when_the_bucket_copy_is_terminal() {
+    let h = Host::new();
+    h.old();
+    let synced = h.bucket_log("p");
+    finish(&h);
+    let bucket_before = h.bucket_log("p");
+    let local_before = with_intent(&synced, "local");
+    std::fs::write(h.local_path("p"), &local_before).unwrap();
+    h.s3.clear_requests();
+
+    let out = h.replace();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let reads = status_of(&h.local_log("p"));
+    assert_eq!(
+        reads["is_terminal"], true,
+        "the replaced run's local copy should read terminal or superseded after the replace: {reads}"
+    );
+    let new_id = h.new_id();
+    assert_closed_from(&local_before, &h.local_log("p"), &new_id, "local");
+    let added = added_lines(&bucket_before, &h.bucket_log("p"), "bucket");
+    assert_fence_only(&added, &new_id, "bucket");
+}
+
+/// A local copy that stands in a terminal state, while the bucket's copy is
+/// a strict prefix of it that is still running, gets the fence only, after
+/// its terminal event. The bucket's copy ends with the replaced fence.
+#[test]
+fn a_terminal_local_copy_the_bucket_copy_is_a_prefix_of_is_fenced_without_a_cancel() {
+    let h = Host::new();
+    h.old();
+    let synced = h.bucket_log("p");
+    finish(&h);
+    let local_before = h.local_log("p");
+    assert!(
+        local_before.len() > synced.len() && local_before.starts_with(&synced),
+        "the bucket's copy should be a strict prefix of this host's"
+    );
+    h.s3.put(&h.state_key("p"), &synced);
+    h.s3.clear_requests();
+
+    let out = h.replace();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let new_id = h.new_id();
+    let added = added_lines(&local_before, &h.local_log("p"), "local");
+    assert!(
+        !added.iter().any(|e| e["type"] == "workflow_cancelled"),
+        "close appended a cancel after the local copy's terminal event: {added:?}"
+    );
+    assert_fence_only(&added, &new_id, "local");
+    let bucket = lines(&h.bucket_log("p"));
+    let fence = bucket.last().unwrap();
+    assert_eq!(fence["type"], "session_superseded", "bucket: {bucket:?}");
+    assert_eq!(fence["payload"]["by_session_id"], new_id, "bucket");
+    assert_eq!(fence["payload"]["replaced"], true, "bucket");
+}
+
+/// A finished run whose two copies are the same gets the fence only in
+/// both, and they stay the same.
+#[test]
+fn a_finished_run_with_equal_copies_is_fenced_without_a_cancel() {
+    let h = Host::new();
+    h.old();
+    finish(&h);
+    let before = h.bucket_log("p");
+    assert_eq!(h.local_log("p"), before, "the copies should start the same");
+    h.s3.clear_requests();
+
+    let out = h.replace();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    let new_id = h.new_id();
+    let after = h.bucket_log("p");
+    let added = added_lines(&before, &after, "bucket");
+    assert_fence_only(&added, &new_id, "bucket");
+    assert_eq!(
+        h.local_log("p"),
+        after,
+        "this host's copy isn't the bucket's"
+    );
+}

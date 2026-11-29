@@ -1152,8 +1152,11 @@ pub(crate) struct Close {
     /// events and `pool_released` for each pool queue left. The caller works
     /// them out from the log; they are written as given.
     pub side_events: Vec<EventPayload>,
-    /// Whether the run is owed a cancel. False for a run already in a
-    /// terminal state, which gets the fence only.
+    /// Whether the close may cancel the run. Each copy it is written to
+    /// still decides from its own bytes: [`close_payloads`] skips the cancel
+    /// for a copy that already stands cancelled or stands in a terminal
+    /// state, and that copy gets the fence only. False writes no cancel in
+    /// any copy.
     pub cancel: bool,
     /// The fence naming the replacement. It is written with `replaced`
     /// set, whatever this copy holds.
@@ -1188,7 +1191,8 @@ pub(crate) enum CloseOutcome {
 /// What is owed is worked out from the bytes read under the lock, so a
 /// re-run writes only what an earlier, interrupted one didn't. The cancel
 /// is skipped when the last event that set where the run stands is already
-/// a cancel; a cancel that a rewind followed doesn't count. The fence is
+/// a cancel (a cancel that a rewind followed doesn't count) or when this
+/// log stands in a terminal state of its template. The fence is
 /// skipped when the log already holds it. The close may write past its own
 /// replaced fence, never past any other.
 ///
@@ -1230,7 +1234,8 @@ pub(crate) fn append_close(
             return Err(m.into());
         }
     }
-    let payloads = close_payloads(&tail.content, close, &fence)?;
+    let session_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let payloads = close_payloads(&tail.content, session_dir, close, &fence)?;
     if payloads.is_empty() && torn.is_none() {
         return Ok(CloseOutcome::Closed {
             commits: Vec::new(),
@@ -1316,19 +1321,27 @@ fn tear_close(path: &Path, buf: &str) -> ! {
 }
 
 /// The events [`append_close`] owes the log whose bytes are `content`, in
-/// the order they go in: the side events, the cancel unless the run already
-/// stands cancelled, then `fence` unless the log holds it. The cloud
-/// backend works out the lines it puts in a bucket copy with it too.
+/// the order they go in: the side events, the cancel, then `fence` unless
+/// the log holds it. The cancel goes in when `close.cancel` asks for one and
+/// this copy neither stands cancelled nor stands in a terminal state of its
+/// template, read from its own bytes with its template path resolved against
+/// `session_dir`, the directory the copy lives in. Each copy of a run
+/// decides for itself, so a copy that finished gets the fence only even
+/// when another copy is still running. The cloud backend works out the
+/// lines it puts in a bucket copy with it too.
 pub(crate) fn close_payloads(
     content: &str,
+    session_dir: &Path,
     close: &Close,
     fence: &SupersedeFence,
 ) -> anyhow::Result<Vec<EventPayload>> {
-    let (_, events) = parse_state_log(content.as_bytes())?;
+    let (header, events) = parse_state_log(content.as_bytes())?;
     let mut out = close.side_events.clone();
     let stands_cancelled = crate::session::inventory::last_standing_event(&events)
         .is_some_and(|e| matches!(e.payload, EventPayload::WorkflowCancelled { .. }));
-    if close.cancel && !stands_cancelled {
+    let stands_terminal = derive_machine_state(&header, &events, session_dir)
+        .is_some_and(|m| is_terminal_state(&m.template_path, &m.current_state));
+    if close.cancel && !stands_cancelled && !stands_terminal {
         let state = derive_state_from_log(&events).ok_or_else(|| {
             EngineError::StateFileCorrupted(
                 "cannot derive the current state, so the run was not closed".to_string(),

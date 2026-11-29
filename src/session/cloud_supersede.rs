@@ -483,8 +483,9 @@ impl CloudBackend {
 
     /// Close the replaced run whose bucket copy is `pulled`: the lines
     /// [`close_payloads`] owes that copy, worked out against its own bytes
-    /// (the side events, the cancel unless it already stands cancelled, the
-    /// replaced fence unless it holds it), go up in one PUT with `If-Match`
+    /// (the side events, the cancel unless it already stands cancelled or
+    /// terminal, the replaced fence unless it holds it), go up in one PUT
+    /// with `If-Match`
     /// on its ETag, then this host's copy takes the same close. A copy
     /// holding another fence is [`CloudClose::FencedByOther`]; a PUT the
     /// bucket refuses, or anything else that isn't a confirmed conditional
@@ -525,7 +526,7 @@ impl CloudBackend {
                 return CloudClose::MoveUnfinished(m);
             }
         }
-        let payloads = match close_payloads(&content, close, &fence) {
+        let payloads = match close_payloads(&content, &self.local.session_dir(run), close, &fence) {
             Ok(payloads) => payloads,
             Err(e) => {
                 return CloudClose::Unavailable(format!(
