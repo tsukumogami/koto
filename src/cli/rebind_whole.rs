@@ -261,6 +261,11 @@ fn move_cloud(
     wait: Duration,
 ) -> Result<Report> {
     let local = cloud.local();
+    // The prefix of the directory the session moves to, where its writes
+    // after the commit belong. `target` is canonical, so this only refuses
+    // what `canonical_target` already did, and it does so before any write.
+    let target_prefix = crate::session::local::prefix_for_workspace(target)
+        .with_context(|| format!("failed to derive the bucket prefix of {}", target.display()))?;
     let dir = backend.session_dir(name);
     // A session this host holds no copy of has no directory for its lock
     // yet; the pull below brings the log into it.
@@ -304,6 +309,10 @@ fn move_cloud(
     if let (Commit::Done, Some(Some(from))) = (&commit, logged_from) {
         home_before = cloud.home_prefix_from(name, &from).ok().map(|h| h.prefix);
     }
+    // Every read of the home before is done. From here, once the header
+    // names `target`, the session's home is `target`'s prefix, on a fresh
+    // commit and on a run again after one (koto#829).
+    cloud.pin_moved_home(name, &target_prefix);
     let state_path = local.state_path(name);
 
     crate::workflows_surface::materialize::without_materializing(|| -> Result<()> {
