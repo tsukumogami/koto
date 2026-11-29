@@ -6266,12 +6266,73 @@ impl CloudBackend {
     /// object whose bytes aren't this host's, goes up, and the home's
     /// manifest names it; a key the home holds newer keeps its entry, for a
     /// read to pull. A key that couldn't be brought is named on stderr, and the
-    /// rebind, already done, stands.
+    /// rebind, already done, stands. Then every key the state log leaves added
+    /// that the new home's manifest lacks is named on stderr as an error
+    /// ([`CloudBackend::check_manifest_after_rebind`]).
     pub fn carry_context_after_rebind(&self, id: &str, before: Option<&str>) {
         let home = self.home(id);
         if self.probes.read_only || before == Some(home.as_str()) {
             return;
         }
+        self.carry_context_to(id, &home);
+        self.check_manifest_after_rebind(id, &home);
+    }
+
+    /// Compare the context keys `id`'s state log leaves added with the keys
+    /// the manifest at its new home `home` lists, as an import compares its
+    /// source's ([`CloudBackend::read_source_manifest`]), and name each key
+    /// the manifest lacks on stderr (koto#838): a read of the bucket alone,
+    /// such as a takeover from another host, would come up without it.
+    fn check_manifest_after_rebind(&self, id: &str, home: &str) {
+        let state_path = self.local.session_dir(id).join(state_file_name(id));
+        let Ok(log) = std::fs::read_to_string(&state_path) else {
+            return;
+        };
+        let withheld = self.withheld_keys(id);
+        let added: Vec<String> = sync::keys_the_log_adds(log.lines())
+            .into_iter()
+            .filter(|key| !withheld.contains(key))
+            .collect();
+        if added.is_empty() {
+            return;
+        }
+        let manifest_key = format!("{}/{}/ctx/manifest.json", home, id);
+        let listed: crate::session::context::Manifest =
+            match self.fetch_object(&manifest_key).and_then(|bytes| {
+                bytes.map_or(Ok(Default::default()), |bytes| {
+                    serde_json::from_slice(&bytes).context("parsing the new home's manifest")
+                })
+            }) {
+                Ok(manifest) => manifest,
+                Err(e) => {
+                    eprintln!(
+                        "error: the manifest of session '{}' at its new home {} couldn't be \
+                         checked against its state log: {:#}",
+                        id, home, e
+                    );
+                    return;
+                }
+            };
+        let lacking: Vec<&str> = added
+            .iter()
+            .filter(|key| !listed.keys.contains_key(*key))
+            .map(String::as_str)
+            .collect();
+        if !lacking.is_empty() {
+            eprintln!(
+                "error: the manifest of session '{}' at its new home {} lacks {}, which its \
+                 state log records as added; a read of the bucket alone would come up without \
+                 them until the session's next sync puts them back",
+                id,
+                home,
+                lacking.join(", ")
+            );
+        }
+    }
+
+    /// The carry [`CloudBackend::carry_context_after_rebind`] makes to the
+    /// new home `home`.
+    fn carry_context_to(&self, id: &str, home: &str) {
         let missed = |keys: &[String], why: &str| {
             for key in keys {
                 eprintln!(
@@ -6338,7 +6399,7 @@ impl CloudBackend {
             }
         };
         let dir = self.local.session_dir(id);
-        let synced = crate::session::sync_stamp::SyncedKeys::load(&dir, &home);
+        let synced = crate::session::sync_stamp::SyncedKeys::load(&dir, home);
         let mut same_size: Vec<String> = Vec::new();
         held.retain(|key| {
             let meta = &local.keys[key];
@@ -6409,12 +6470,25 @@ impl CloudBackend {
             self.manifest_cache.invalidate();
             self.forget_remote_manifest(id);
             match manifest {
-                Ok(()) => crate::session::sync_stamp::note_synced(
-                    &dir,
-                    &home,
-                    sent.iter()
-                        .map(|key| (key.as_str(), local.keys[key].hash.as_str())),
-                ),
+                // Only what the bucket's copy lists, read back, is recorded
+                // synced: another writer's manifest can land after this one
+                // (koto#838).
+                Ok(()) => {
+                    let listed = sync::bucket_manifest_hashes(&self.bucket, &manifest_key);
+                    let (kept, lost): (Vec<String>, Vec<String>) = sent
+                        .into_iter()
+                        .partition(|key| listed.get(key) == Some(&local.keys[key].hash));
+                    crate::session::sync_stamp::note_synced(
+                        &dir,
+                        home,
+                        kept.iter()
+                            .map(|key| (key.as_str(), local.keys[key].hash.as_str())),
+                    );
+                    let why = "the manifest there doesn't list it after the write; another \
+                               writer's manifest replaced it"
+                        .to_string();
+                    failed.extend(lost.into_iter().map(|key| (key, why.clone())));
+                }
                 Err(e) => {
                     let why = format!("the manifest there wasn't updated: {:#}", e);
                     failed.extend(sent.into_iter().map(|key| (key, why.clone())));

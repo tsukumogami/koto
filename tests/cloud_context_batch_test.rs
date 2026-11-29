@@ -1924,3 +1924,56 @@ fn a_manifest_overwritten_after_an_add_does_not_leave_the_key_recorded_as_synced
     assert_eq!(synced, listed, "the synced record and the manifest differ");
     assert_remote_consistent(&s3, &h);
 }
+
+/// koto#838, the read side. An import reads the source from the bucket
+/// alone. When the bucket's manifest lacks a key the bucket's state log
+/// records as added, a copy made from it would come up without the key and
+/// say nothing, so the import fails naming the key instead.
+#[test]
+fn an_import_whose_source_manifest_lacks_a_key_the_log_adds_fails_naming_it() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3);
+    a.init("true");
+    let out = a.add("base.md", b"base");
+    assert!(out.ok(), "add base.md: {}", out.describe());
+    let manifest_key = a.key("ctx/manifest.json");
+    let stale = s3
+        .object(&manifest_key)
+        .expect("the first add put a manifest in the bucket");
+    let out = a.add("late.md", b"late");
+    assert!(out.ok(), "add late.md: {}", out.describe());
+    let out = a.koto(&["status", NAME]);
+    assert!(out.ok(), "status: {}", out.describe());
+    let log = String::from_utf8(s3.object(&a.state_key()).unwrap()).unwrap();
+    assert!(
+        log.contains("\"late.md\""),
+        "the bucket's state log records late.md as added: {log}"
+    );
+
+    // Another writer's manifest, built before late.md existed, replaces the
+    // bucket's.
+    s3.put(&manifest_key, &stale);
+
+    let b = Host::new(&s3);
+    let ws = a.ws.to_string_lossy().into_owned();
+    let out = b.koto(&["session", "import", NAME, "--from", &ws, "--trust-template"]);
+    assert_eq!(out.code, Some(2), "{}", out.describe());
+    let error = &out.json()["error"];
+    assert_eq!(
+        error["code"],
+        "import_source_unreadable",
+        "{}",
+        out.describe()
+    );
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("late.md"),
+        "the refusal names the missing key: {}",
+        out.describe()
+    );
+    assert!(
+        !message.contains("base.md"),
+        "the refusal names only the missing key: {}",
+        out.describe()
+    );
+}

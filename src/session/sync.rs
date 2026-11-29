@@ -185,7 +185,7 @@ fn manifest_hashes(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
 
 /// Key to hash of each entry the bucket's manifest at `s3_key` lists, read
 /// back now; empty when the read fails or finds nothing.
-fn bucket_manifest_hashes(
+pub(crate) fn bucket_manifest_hashes(
     bucket: &Bucket,
     s3_key: &str,
 ) -> std::collections::BTreeMap<String, String> {
