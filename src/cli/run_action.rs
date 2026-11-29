@@ -64,7 +64,9 @@ pub fn run(session: &str, run_id: &str) -> i32 {
 
     // On Linux, a descendant that leaves the command's process group (with
     // `setsid`, say) and outlives its parent reparents to this runner
-    // instead of init, so the end-of-run sweep finds and stops it.
+    // instead of init, so the end-of-run sweep finds and stops it. Those
+    // that exit while the command runs are reaped as they go, so they don't
+    // pile up as zombies under the runner.
     #[cfg(target_os = "linux")]
     // SAFETY: prctl with PR_SET_CHILD_SUBREAPER only changes this process.
     unsafe {
