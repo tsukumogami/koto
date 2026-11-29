@@ -2731,3 +2731,617 @@ Done.
         );
     }
 }
+
+/// koto#739: three cloud gaps in the whole-binding move and the forced push.
+/// A first `--whole` from a directory a plain rebind retired was refused; a
+/// resolve that forces this host's copy wrote over a move landing between
+/// its header check and its state PUT; and a move back to a former home kept
+/// an older object of a key there when it had this host's length.
+mod cloud_gaps {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{json, Value};
+
+    const NAME: &str = "wf";
+
+    fn s(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    /// [`koto_in`] with `envs` set on top.
+    fn koto_env(host: &Host, dir: &Path, envs: &[(&str, &str)], args: &[&str]) -> Run {
+        let mut cmd = host.cmd();
+        cmd.current_dir(dir)
+            .env_remove("KOTO_TICK_SESSION")
+            .env_remove("KOTO_WORKFLOWS_DIR");
+        for (name, value) in envs {
+            cmd.env(name, value);
+        }
+        let output = cmd.args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let json = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
+            let last = stdout.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
+            serde_json::from_str(last).unwrap_or(Value::Null)
+        });
+        Run {
+            code: output.status.code(),
+            stdout,
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            json,
+        }
+    }
+
+    /// `koto init <name>` from `host`'s workspace, on the marker template.
+    fn init(host: &Host, root: &Path, name: &str, extra: &[&str]) {
+        let template = root.join("marker.md");
+        std::fs::write(&template, MARKER_TEMPLATE).unwrap();
+        let mut args = vec!["init", name, "--template", s(&template)];
+        args.extend_from_slice(extra);
+        let run = koto_in(host, &host.ws, &args);
+        assert!(run.ok(), "setup: init {name}: {}", run.describe());
+    }
+
+    /// Open the anchor for harness session `harness` and return its name.
+    fn open_anchor(host: &Host, dir: &Path, harness: &str) -> String {
+        let run = koto_in(
+            host,
+            dir,
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session",
+                harness,
+                "--source",
+                "startup",
+            ],
+        );
+        assert!(run.ok(), "setup: anchor open: {}", run.describe());
+        run.stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("anchor="))
+            .expect("anchor open printed no anchor line")
+            .to_string()
+    }
+
+    fn state_key(dir: &Path, name: &str) -> String {
+        format!("{}/{name}/koto-{name}.state.jsonl", prefix_of(dir))
+    }
+
+    fn ctx_key(dir: &Path, name: &str, key: &str) -> String {
+        format!("{}/{name}/ctx/{key}", prefix_of(dir))
+    }
+
+    fn bucket_text(s3: &FakeS3, key: &str) -> String {
+        let bytes = s3
+            .object(key)
+            .unwrap_or_else(|| panic!("no remote object at {key}; keys: {:?}", s3.keys()));
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn object_text(s3: &FakeS3, key: &str) -> Option<String> {
+        s3.object(key)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn header_of(text: &str) -> Value {
+        text.lines()
+            .next()
+            .and_then(|l| serde_json::from_str(l).ok())
+            .unwrap_or(Value::Null)
+    }
+
+    /// The log `text` as a plain rebind from `from` to `to` on another host
+    /// left it: the header alone moves to the next anchor epoch, with `from`
+    /// retired. The event lines are kept byte for byte.
+    fn rebound_elsewhere(text: &str, from: &Path, to: &Path) -> String {
+        let (first, rest) = text.split_once('\n').expect("the log has no header line");
+        let mut header: Value = serde_json::from_str(first).unwrap();
+        header["execution_dir"] = json!(s(to));
+        let origin = header["origin"]
+            .as_object_mut()
+            .expect("the header records no origin");
+        let epoch = origin
+            .get("anchor_epoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + 1;
+        origin.insert("anchor".into(), json!(s(to)));
+        origin.insert("anchor_epoch".into(), json!(epoch));
+        origin.insert("retired_anchors".into(), json!([s(from)]));
+        format!("{}\n{rest}", serde_json::to_string(&header).unwrap())
+    }
+
+    /// The log `text` as a write that didn't move it left it: its last
+    /// event written again at the next `seq`. The header is kept byte for
+    /// byte, so the copy is the same session at the same epoch, bound where
+    /// it was.
+    fn with_extra_event(text: &str) -> String {
+        let last = text
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .expect("the log is empty");
+        let mut event: Value = serde_json::from_str(last).unwrap();
+        let seq = event["seq"]
+            .as_u64()
+            .expect("the log's last line has no seq");
+        event["seq"] = json!(seq + 1);
+        format!(
+            "{}\n{}\n",
+            text.trim_end_matches('\n'),
+            serde_json::to_string(&event).unwrap()
+        )
+    }
+
+    /// `etag` without the quotes a request's `If-Match` carries.
+    fn unquoted(etag: &str) -> &str {
+        etag.trim().trim_matches('"')
+    }
+
+    /// The local backend moves a session with `--whole` from a directory a
+    /// plain rebind retired; the cloud refused it `session_rebound`, since
+    /// the pre-commit lift only matched a header with a `whole_epoch`.
+    #[test]
+    fn a_cloud_first_whole_rebind_from_a_directory_a_plain_rebind_retired_moves_the_session() {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, moved) = host_and_sibling(&s3, root.path());
+        let old = host.ws.clone();
+        let anchor = open_anchor(&host, &old, "holder");
+        init(&host, root.path(), NAME, &[]);
+        let key = state_key(&old, NAME);
+
+        let run = koto_in(
+            &host,
+            &moved,
+            &["session", "rebind", NAME, "--to", s(&moved)],
+        );
+        assert!(run.ok(), "setup: plain rebind: {}", run.describe());
+        let h = header_of(&bucket_text(&s3, &key));
+        assert_eq!(h["execution_dir"], s(&moved), "setup: {h}");
+        assert!(
+            h["origin"]["retired_anchors"]
+                .as_array()
+                .is_some_and(|r| r.contains(&json!(s(&old)))),
+            "setup: the plain rebind didn't retire the old directory: {h}"
+        );
+        assert!(
+            h["origin"].get("whole_epoch").is_none(),
+            "setup: the session was moved with --whole before: {h}"
+        );
+
+        // The first whole move, run from the retired directory, into it.
+        let run = koto_env(
+            &host,
+            &old,
+            &[("KOTO_ANCHOR", anchor.as_str())],
+            &["session", "rebind", NAME, "--whole"],
+        );
+
+        assert!(
+            run.ok(),
+            "a first --whole run from a directory a plain rebind retired must move the \
+             session: {}",
+            run.describe()
+        );
+        assert_eq!(run.json["whole"], true, "{}", run.describe());
+        for (side, h) in [
+            ("bucket", header_of(&bucket_text(&s3, &key))),
+            ("local", host.header(NAME)),
+        ] {
+            assert_eq!(h["execution_dir"], s(&old), "{side}: {h}");
+            assert_eq!(h["origin"]["anchor"], s(&old), "{side}: {h}");
+            assert_eq!(h["origin"]["anchor_epoch"], 2, "{side}: {h}");
+            assert_eq!(h["origin"]["whole_epoch"], 2, "{side}: {h}");
+            let retired = h["origin"]["retired_anchors"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                retired.contains(&json!(s(&moved))) && !retired.contains(&json!(s(&old))),
+                "{side}: the move didn't retire the sibling for the old directory: {h}"
+            );
+        }
+        let run = add_in(&host, &old, NAME, "after.md", "after");
+        assert!(
+            run.ok(),
+            "a write from the anchor the move bound: {}",
+            run.describe()
+        );
+    }
+
+    /// `resolve --keep local` read the bucket's header once, then sent the
+    /// context and PUT the state file with no condition, so a move landing
+    /// in between was written over. It lands here right after the manifest
+    /// PUT, the last request before the state PUT.
+    #[test]
+    fn resolve_keep_local_refuses_a_move_landing_after_its_header_check() {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, moved) = host_and_sibling(&s3, root.path());
+        let old = host.ws.clone();
+        init(&host, root.path(), NAME, &[]);
+        let run = add_in(&host, &old, NAME, "notes.md", "notes");
+        assert!(run.ok(), "setup: context add: {}", run.describe());
+        let key = state_key(&old, NAME);
+        let manifest = ctx_key(&old, NAME, "manifest.json");
+        let rebound = rebound_elsewhere(&bucket_text(&s3, &key), &old, &moved);
+        s3.put_after("PUT", &manifest, &key, rebound.as_bytes());
+        s3.clear_requests();
+
+        let run = koto_in(
+            &host,
+            &old,
+            &["session", "resolve", NAME, "--keep", "local"],
+        );
+
+        assert!(
+            s3.requests()
+                .iter()
+                .any(|r| r.method == "PUT" && r.key == manifest),
+            "setup: the resolve sent no manifest for the move to land after: {}",
+            run.describe()
+        );
+        assert!(
+            !run.ok(),
+            "resolve --keep local wasn't refused: {}",
+            run.describe()
+        );
+        assert!(
+            format!("{}{}", run.stdout, run.stderr).contains("session_rebound"),
+            "resolve --keep local wasn't refused as session_rebound: {}",
+            run.describe()
+        );
+        assert_eq!(
+            bucket_text(&s3, &key),
+            rebound,
+            "the resolve replaced the move that landed after its header check"
+        );
+    }
+
+    /// The same window for a child under `--children accept-local`: the
+    /// child's leg reads the whole copy, then its header with a ranged GET,
+    /// then PUTs. Every GET of the child is held, and the move lands while
+    /// the header read waits on its reply.
+    #[test]
+    fn resolve_children_accept_local_refuses_a_move_landing_after_its_header_check() {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, moved) = host_and_sibling(&s3, root.path());
+        let old = host.ws.clone();
+        init(&host, root.path(), NAME, &[]);
+        init(&host, root.path(), "child", &["--parent", NAME]);
+        let child_key = state_key(&old, "child");
+        assert!(
+            s3.object(&child_key).is_some(),
+            "setup: no bucket copy of the child at {}; keys: {:?}",
+            child_key,
+            s3.keys()
+        );
+        let rebound = rebound_elsewhere(&bucket_text(&s3, &child_key), &old, &moved);
+        s3.stall("GET", &child_key, Duration::from_millis(500));
+        s3.clear_requests();
+
+        let landed = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        let run = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let bound = Instant::now() + Duration::from_secs(120);
+                while !done.load(Ordering::SeqCst) && Instant::now() < bound {
+                    let requests = s3.requests();
+                    let gets: Vec<_> = requests
+                        .iter()
+                        .filter(|r| r.method == "GET" && r.key == child_key)
+                        .collect();
+                    let header_read = gets
+                        .iter()
+                        .position(|r| r.range.is_none())
+                        .is_some_and(|full| gets[full..].iter().any(|r| r.range.is_some()));
+                    if header_read {
+                        s3.put(&child_key, rebound.as_bytes());
+                        landed.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let run = koto_in(
+                &host,
+                &old,
+                &[
+                    "session",
+                    "resolve",
+                    NAME,
+                    "--keep",
+                    "local",
+                    "--children",
+                    "accept-local",
+                ],
+            );
+            done.store(true, Ordering::SeqCst);
+            run
+        });
+
+        assert!(
+            landed.load(Ordering::SeqCst),
+            "setup: the move never landed after the child's header read: {}; requests: {:?}",
+            run.describe(),
+            s3.requests()
+        );
+        assert_eq!(
+            bucket_text(&s3, &child_key),
+            rebound,
+            "the resolve replaced the child's move that landed after its header check: {}",
+            run.describe()
+        );
+        let rows = run.json["children"].as_array().cloned().unwrap_or_default();
+        let child = rows
+            .iter()
+            .find(|row| row["name"] == "child")
+            .unwrap_or_else(|| panic!("no row for the child: {}", run.describe()));
+        assert_eq!(child["action"], "errored", "{}", run.describe());
+        assert!(
+            child["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("session_rebound")),
+            "the child's refusal doesn't name session_rebound: {}",
+            run.describe()
+        );
+    }
+
+    /// The forced push's conditional PUT is retried, not refused, when the
+    /// copy changed without moving. A write of the same session at the same
+    /// epoch, one event more, lands while the push's GET of the state file
+    /// waits on its reply, so the PUT on the ETag that GET read is refused
+    /// 412. The push reads the copy again, finds no move, and PUTs on the
+    /// new ETag: the resolve settles on this host's copy, every state PUT
+    /// conditional.
+    #[test]
+    fn resolve_keep_local_retries_a_412_from_a_write_that_did_not_move_the_copy() {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, _) = host_and_sibling(&s3, root.path());
+        let old = host.ws.clone();
+        init(&host, root.path(), NAME, &[]);
+        let run = add_in(&host, &old, NAME, "notes.md", "notes");
+        assert!(run.ok(), "setup: context add: {}", run.describe());
+        let key = state_key(&old, NAME);
+        let manifest = ctx_key(&old, NAME, "manifest.json");
+        let read = s3
+            .etag_of(&key)
+            .expect("setup: no bucket copy of the session");
+        let changed = with_extra_event(&bucket_text(&s3, &key));
+        assert_eq!(
+            header_of(&changed),
+            header_of(&bucket_text(&s3, &key)),
+            "setup: the write moved the copy"
+        );
+        s3.stall("GET", &key, Duration::from_millis(500));
+        s3.clear_requests();
+
+        let landed = std::sync::Mutex::new(None);
+        let done = AtomicBool::new(false);
+        let run = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let bound = Instant::now() + Duration::from_secs(120);
+                while !done.load(Ordering::SeqCst) && Instant::now() < bound {
+                    // The forced push's GET: the first full read of the
+                    // state file after the manifest went up. The resolve's
+                    // own header check before it is a ranged read.
+                    let requests = s3.requests();
+                    let pushing = requests
+                        .iter()
+                        .position(|r| r.method == "PUT" && r.key == manifest)
+                        .is_some_and(|at| {
+                            requests[at..]
+                                .iter()
+                                .any(|r| r.method == "GET" && r.key == key && r.range.is_none())
+                        });
+                    if pushing {
+                        s3.put(&key, changed.as_bytes());
+                        *landed.lock().unwrap() = s3.etag_of(&key);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let run = koto_in(
+                &host,
+                &old,
+                &["session", "resolve", NAME, "--keep", "local"],
+            );
+            done.store(true, Ordering::SeqCst);
+            run
+        });
+
+        let Some(landed) = landed.into_inner().unwrap() else {
+            panic!(
+                "setup: the write never landed during the forced push's read: {}; requests: {:?}",
+                run.describe(),
+                s3.requests()
+            );
+        };
+        assert!(
+            run.ok(),
+            "the resolve refused a write that didn't move the copy: {}",
+            run.describe()
+        );
+        let local = std::fs::read_to_string(host.state_path(NAME)).unwrap();
+        assert_eq!(
+            bucket_text(&s3, &key),
+            local,
+            "the bucket doesn't hold this host's copy after the resolve: {}",
+            run.describe()
+        );
+        let puts: Vec<_> = s3
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.key == key)
+            .collect();
+        assert!(
+            puts.iter()
+                .all(|r| r.if_match.is_some() || r.if_none_match.is_some()),
+            "a state PUT went up without a condition: {puts:?}"
+        );
+        let etags: Vec<&str> = puts
+            .iter()
+            .filter_map(|r| r.if_match.as_deref())
+            .map(unquoted)
+            .collect();
+        assert_eq!(
+            etags.first().copied(),
+            Some(read.as_str()),
+            "the first state PUT wasn't on the ETag the push read: {puts:?}"
+        );
+        assert_eq!(
+            etags.last().copied(),
+            Some(landed.as_str()),
+            "the push didn't read the changed copy again and PUT on its ETag: {puts:?}"
+        );
+    }
+
+    /// On a bucket that answers a conditional PUT with 501, the forced push
+    /// reads the bucket's header again before its unconditional PUT. A move
+    /// landing after the resolve's own header check and the push's GET,
+    /// here right after the bucket answers the conditional PUT, is still
+    /// refused `session_rebound`, and the bucket keeps the moved header.
+    #[test]
+    fn a_501_bucket_resolve_keep_local_still_refuses_a_moved_header() {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, moved) = host_and_sibling(&s3, root.path());
+        let old = host.ws.clone();
+        init(&host, root.path(), NAME, &[]);
+        let run = add_in(&host, &old, NAME, "notes.md", "notes");
+        assert!(run.ok(), "setup: context add: {}", run.describe());
+        let key = state_key(&old, NAME);
+        let rebound = rebound_elsewhere(&bucket_text(&s3, &key), &old, &moved);
+        // rust-s3 asks a failed request once more, so one call is two
+        // requests here.
+        s3.fail_times("PUT", &key, 501, 2);
+        s3.put_after("PUT", &key, &key, rebound.as_bytes());
+        s3.clear_requests();
+
+        let run = koto_in(
+            &host,
+            &old,
+            &["session", "resolve", NAME, "--keep", "local"],
+        );
+
+        let puts: Vec<_> = s3
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.key == key)
+            .collect();
+        assert!(
+            puts.first()
+                .is_some_and(|r| r.if_match.is_some() || r.if_none_match.is_some()),
+            "setup: the resolve sent no conditional state PUT for the bucket to answer 501: {}; \
+             PUTs: {puts:?}",
+            run.describe()
+        );
+        assert!(
+            run.stderr.contains(&format!(
+                "warning: cloud sync: the bucket doesn't support conditional writes, so the \
+                 forced push of session '{NAME}' couldn't check that its copy hadn't moved"
+            )),
+            "the resolve didn't warn that it couldn't PUT on a condition: {}",
+            run.describe()
+        );
+        assert!(
+            !run.ok(),
+            "resolve --keep local wasn't refused: {}",
+            run.describe()
+        );
+        assert!(
+            format!("{}{}", run.stdout, run.stderr).contains("session_rebound"),
+            "resolve --keep local wasn't refused as session_rebound: {}",
+            run.describe()
+        );
+        assert_eq!(
+            bucket_text(&s3, &key),
+            rebound,
+            "the resolve replaced the move that landed after the bucket answered 501"
+        );
+        assert!(
+            puts.iter()
+                .all(|r| r.if_match.is_some() || r.if_none_match.is_some()),
+            "an unconditional state PUT went up over the moved header: {puts:?}"
+        );
+    }
+
+    /// A session from before koto recorded its prefix moves its home with
+    /// its anchor. Moved away with `--whole`, the key rewritten at the same
+    /// length, and moved back by a `--whole` run from the former home: the
+    /// held-by part pushes this host's manifest there first, so the carry
+    /// found an entry with this host's hash and an object of this host's
+    /// size, and skipped the older object without reading it.
+    #[test]
+    fn a_cloud_rebind_back_to_a_former_home_replaces_a_stale_same_size_key() {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, moved) = host_and_sibling(&s3, root.path());
+        let old = host.ws.clone();
+        let first = open_anchor(&host, &old, "first");
+        let second = open_anchor(&host, &old, "second");
+        init(&host, root.path(), NAME, &[]);
+        drop_recorded_prefix(&host, &s3, NAME, &state_key(&old, NAME));
+        let key = "notes.md";
+        let (stale, fresh) = ("stale", "fresh");
+        assert_eq!(stale.len(), fresh.len());
+        let run = add_in(&host, &old, NAME, key, stale);
+        assert!(run.ok(), "setup: add stale: {}", run.describe());
+        let old_object = ctx_key(&old, NAME, key);
+        let moved_object = ctx_key(&moved, NAME, key);
+
+        let run = koto_env(
+            &host,
+            &moved,
+            &[("KOTO_ANCHOR", first.as_str())],
+            &["session", "rebind", NAME, "--whole"],
+        );
+        assert!(run.ok(), "setup: the move away: {}", run.describe());
+        assert_eq!(
+            object_text(&s3, &moved_object).as_deref(),
+            Some(stale),
+            "setup: the move away didn't carry '{key}': {}",
+            run.describe()
+        );
+        let run = add_in(&host, &moved, NAME, key, fresh);
+        assert!(run.ok(), "setup: add fresh: {}", run.describe());
+        assert_eq!(object_text(&s3, &moved_object).as_deref(), Some(fresh));
+        assert_eq!(
+            object_text(&s3, &old_object).as_deref(),
+            Some(stale),
+            "setup: the former home doesn't hold the older copy"
+        );
+
+        let run = koto_env(
+            &host,
+            &old,
+            &[("KOTO_ANCHOR", second.as_str())],
+            &["session", "rebind", NAME, "--whole"],
+        );
+        assert!(run.ok(), "the move back: {}", run.describe());
+
+        assert_eq!(
+            object_text(&s3, &old_object).as_deref(),
+            Some(fresh),
+            "a move back to a former home left the older object of '{key}' there, at this \
+             host's length: {}",
+            run.describe()
+        );
+        let manifest: Value = serde_json::from_slice(
+            &s3.object(&ctx_key(&old, NAME, "manifest.json"))
+                .expect("no manifest at the former home"),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest["keys"][key]["hash"],
+            migration_carrier::sha256_hex(fresh.as_bytes()).as_str(),
+            "the former home's manifest must name this host's copy of '{key}': {manifest}"
+        );
+    }
+}

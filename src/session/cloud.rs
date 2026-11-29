@@ -344,6 +344,16 @@ static PROBE_SLOTS: RequestSlots = RequestSlots::new(PROBE_LIVE_REQUESTS);
 /// `session_id`: a header line is far shorter.
 const DELETE_HEADER_BYTES: u64 = 64 * 1024;
 
+/// How many times a forced push of a state file
+/// ([`CloudBackend::put_state_over`]) reads the bucket's copy and PUTs on
+/// its ETag, the first included, before it refuses a copy that keeps
+/// changing under it. Each try is a GET and a conditional PUT, plus
+/// rust-s3's own retry of a refused one a second later. A copy that changed
+/// once (a flush that landed while the resolve ran) is written over on the
+/// second try; one that changes on every try is being written by a live
+/// host, which a resolve shouldn't race.
+const FORCED_PUT_TRIES: usize = 3;
+
 /// A delete of a session's bucket copy, resolved from its local copy before
 /// that goes ([`CloudBackend::delete_target`]).
 struct DeleteTarget {
@@ -1717,7 +1727,10 @@ impl CloudBackend {
             // process making the whole-binding move the header records is let
             // past it as `fence_state::check` lets it past the path rule, so
             // a move run from the directory it retires finishes its parts.
-            // Its epoch half still applies.
+            // That includes a session's first whole move, whose header is at
+            // `whole_epoch` 0: run from a directory a plain rebind retired,
+            // its commit holds the lift at 0 (`fence_state::is_mover`). Its
+            // epoch half still applies.
             if !(refused.from_retired && crate::session::fence_state::is_mover(&path, &line)) {
                 return Err(refused.into());
             }
@@ -2439,16 +2452,91 @@ impl CloudBackend {
         self.push_version(id)
     }
 
-    /// PUT `id`'s state file whatever the bucket holds, and stamp it: for a
-    /// caller that chose this host's copy over the bucket's.
+    /// PUT `id`'s state file over the bucket's copy, and stamp it: for a
+    /// caller that chose this host's copy over the bucket's (`koto session
+    /// resolve --keep local`, `--children accept-local`).
+    ///
+    /// Over any copy but one a rebind moved past this host's. Each try GETs
+    /// the bucket's copy with its ETag, refuses `session_rebound` when a
+    /// rebind moved it past `data`'s header ([`rebound_refusal`]), and
+    /// otherwise PUTs on that ETag, or only where no object is when there is
+    /// none, so a move landing between the read and the PUT is never written
+    /// over. Whatever else the copy holds is replaced: that is the choice the
+    /// caller made. A superseded session is deliberately not refused here,
+    /// unlike the other writes (`superseded_refusal`): a forced resolve is
+    /// the operator's choice of this host's copy. A PUT the bucket refuses
+    /// with 412 means the copy changed since the read, and the next try reads
+    /// it again. Once [`FORCED_PUT_TRIES`] tries have each met a copy that
+    /// changed under them, the copy is read once more and the push refuses:
+    /// as `session_rebound` when a rebind moved it, else with a `session
+    /// conflict`, with nothing written.
+    ///
+    /// A bucket that doesn't implement conditional writes answers 501: the
+    /// header is read again, a moved one refused as above, and the state
+    /// goes up without a condition, with a warning. That narrows the window
+    /// and doesn't close it: a move landing between that ranged GET and the
+    /// PUT is still written over.
     fn put_state_over(&self, id: &str, data: &[u8]) -> anyhow::Result<()> {
         let key = self.state_key(id);
         self.refuse_if_read_only(&format!("S3 PUT of {}", key))?;
         let indexed = self.ensure_indexed(id)?;
-        let response = self
-            .bucket
-            .put_object(&key, data)
-            .with_context(|| format!("S3 PUT failed for key: {}", key))?;
+        let mut taken = None;
+        for _ in 0..FORCED_PUT_TRIES {
+            let current = self.fetch_state_with_etag(&key)?;
+            if let Some((remote, _)) = &current {
+                if let Some(rebound) = rebound_refusal(id, data, remote) {
+                    return Err(anyhow::Error::new(rebound));
+                }
+            }
+            let etag = current.as_ref().map(|(_, etag)| etag.as_str());
+            let mut sent = self.put_state_if(&key, data, etag);
+            if sent
+                .as_ref()
+                .is_err_and(|e| matches!(e, S3Error::HttpFailWithBody(501, _)))
+            {
+                eprintln!(
+                    "warning: cloud sync: the bucket doesn't support conditional writes, so the \
+                     forced push of session '{}' couldn't check that its copy hadn't moved",
+                    id
+                );
+                if let Some(remote) = self.remote_header_bytes(&key)? {
+                    if let Some(rebound) = rebound_refusal(id, data, &remote) {
+                        return Err(anyhow::Error::new(rebound));
+                    }
+                }
+                sent = self.bucket.put_object(&key, data);
+            }
+            if sent.as_ref().is_err_and(is_precondition_failed) {
+                // The copy changed, or appeared, since the read: read it
+                // again.
+                continue;
+            }
+            taken = Some(sent.with_context(|| format!("S3 PUT failed for key: {}", key))?);
+            break;
+        }
+        let Some(response) = taken else {
+            // Every try met a copy that changed under it. The copy that
+            // refused the last one says why: a rebind's is refused as that,
+            // anything else as a conflict.
+            let remote = self
+                .fetch_state_with_etag(&key)?
+                .map(|(remote, _)| remote)
+                .unwrap_or_default();
+            return Err(rebound_refusal(id, data, &remote)
+                .map(anyhow::Error::new)
+                .unwrap_or_else(|| {
+                    state_log::conflict(
+                        id,
+                        &key,
+                        &format!(
+                            "the forced push met a copy that changed under it on each of its \
+                             {FORCED_PUT_TRIES} tries"
+                        ),
+                        data,
+                        &remote,
+                    )
+                }));
+        };
         self.forget_probe(id);
         let etag = response_etag(&response);
         self.record_synced(id, etag.as_deref(), data, indexed);
@@ -4662,6 +4750,11 @@ impl CloudBackend {
                 // A copy a rebind moved past this host's isn't the other side
                 // of a conflict to settle: forcing this host's copy over it
                 // would undo the move. Refused before anything is written.
+                // A move landing after this read is refused by the state
+                // PUT itself, which goes up on the ETag of the copy it read
+                // and checks that copy's header the same way
+                // (`put_state_over`); by then the context keys and the
+                // manifest are up.
                 if let Some(remote) = self.remote_header_bytes(&self.state_key(id))? {
                     let local = self.read_local_state_bytes(id).unwrap_or_default();
                     if let Some(rebound) = rebound_refusal(id, &local, &remote) {
@@ -4694,9 +4787,9 @@ impl CloudBackend {
     /// started, once the host runs on the cloud backend over the same
     /// sessions directory. A `koto next` there pushes only the state file,
     /// so the whole copy goes up the way `--keep local` sends it. A session
-    /// another host imported is refused. The whole-session push only warns
-    /// on a failed state upload, so this fails unless the bucket ends up
-    /// with the local state file byte for byte.
+    /// another host imported is refused. The whole-session push fails on a
+    /// failed or refused state upload, and this checks once more that the
+    /// bucket ends up with the local state file byte for byte.
     pub fn adopt_local_copy(&self, id: &str) -> anyhow::Result<()> {
         self.check_not_migrated_to_write(id)?;
         self.resolve_conflict(id, "local")?;
@@ -4876,14 +4969,13 @@ impl CloudBackend {
             // child a rebind moved past this host's copy isn't the other side
             // of a conflict, and pushing this host's copy over it would undo
             // the move. Refused before anything is written. Like the parent's,
-            // it reads the bucket's header once and then writes without a
-            // condition, so a move landing between the two is still
-            // written over.
-            ChildResolution::AcceptedLocal => match self.child_rebound(id) {
-                Err(e) => ChildResolution::Errored {
-                    message: format!("failed to read the bucket's header: {:#}", e),
-                },
-                Ok(Some(rebound)) => ChildResolution::Errored {
+            // a move landing after this header read is refused by the state
+            // PUT itself, which goes up on the ETag of the copy it read and
+            // checks that copy's header the same way (`put_state_over`); the
+            // child's refusal reads the same either way.
+            ChildResolution::AcceptedLocal => {
+                use crate::session::rebind_fence::SessionRebound;
+                let refused = |rebound: &SessionRebound| ChildResolution::Errored {
                     message: format!(
                         "session_rebound: child session '{id}' was rebound to {} since this \
                          host's copy was written, so that copy wasn't pushed over the bucket's. \
@@ -4891,14 +4983,23 @@ impl CloudBackend {
                          or run the resolve with `--children accept-remote`",
                         rebound.anchor.as_deref().unwrap_or("a new anchor")
                     ),
-                },
-                Ok(None) => match self.push_local_state_bytes(id) {
-                    Ok(()) => ChildResolution::AcceptedLocal,
+                };
+                match self.child_rebound(id) {
                     Err(e) => ChildResolution::Errored {
-                        message: format!("failed to push local state: {}", e),
+                        message: format!("failed to read the bucket's header: {:#}", e),
                     },
-                },
-            },
+                    Ok(Some(rebound)) => refused(&rebound),
+                    Ok(None) => match self.push_local_state_bytes(id) {
+                        Ok(()) => ChildResolution::AcceptedLocal,
+                        Err(e) => match e.downcast_ref::<SessionRebound>() {
+                            Some(rebound) => refused(rebound),
+                            None => ChildResolution::Errored {
+                                message: format!("failed to push local state: {}", e),
+                            },
+                        },
+                    },
+                }
+            }
         }
     }
 
@@ -4963,6 +5064,8 @@ impl CloudBackend {
     /// Force-upload the local session to S3: every context key the bucket
     /// doesn't already hold as this host has it, then the manifest, the
     /// state file and `version.json` (`koto session resolve --keep local`).
+    /// A state upload that fails, or that [`CloudBackend::put_state_over`]
+    /// refuses, fails the push with `version.json` not sent.
     fn force_push_session(&self, id: &str) -> anyhow::Result<()> {
         let session_dir = self.local.session_dir(id);
         if !session_dir.exists() {
@@ -5073,9 +5176,12 @@ impl CloudBackend {
         // The state file directly, not through `sync_push_state`, which
         // would flush an open batch and refuse on the very conflict this
         // upload resolves; the context files above cover the batch's keys.
-        if let Err(e) = self.push_local_state_bytes(id) {
-            eprintln!("warning: cloud sync failed for state upload: {:#}", e);
-        }
+        // A state upload that fails or is refused (a copy a rebind moved
+        // since the resolve's header check, `put_state_over`) fails the
+        // resolve before `version.json` goes up, so the bucket isn't left
+        // with this host's version over a copy that isn't this host's. The
+        // context keys and the manifest are already up by then.
+        self.push_local_state_bytes(id)?;
 
         self.push_version(id)?;
 
@@ -6076,10 +6182,11 @@ impl CloudBackend {
     /// prefix takes its home from its anchor, so the rebind moves it, and
     /// the new home may hold an older copy of a key or none; the rebind's
     /// own push carries only the state file. Every key this host holds that
-    /// the new home lacks, or holds a copy of that is older by the order a
-    /// read uses ([`sync::newer_locally`]), goes up, and the home's manifest
-    /// names it; a key the home holds newer keeps its entry, for a read to
-    /// pull. A key that couldn't be brought is named on stderr, and the
+    /// the new home lacks, holds a copy of that is older by the order a read
+    /// uses ([`sync::newer_locally`]), or names with this host's hash over an
+    /// object whose bytes aren't this host's, goes up, and the home's
+    /// manifest names it; a key the home holds newer keeps its entry, for a
+    /// read to pull. A key that couldn't be brought is named on stderr, and the
     /// rebind, already done, stands.
     pub fn carry_context_after_rebind(&self, id: &str, before: Option<&str>) {
         let home = self.home(id);
@@ -6133,7 +6240,11 @@ impl CloudBackend {
         remote.drop_host_local();
         remote.drop_pin_records();
         // A key is skipped only when its object is there, at this host's size if the entry names
-        // this host's copy: a push since the move may name objects that never went up.
+        // this host's copy: a push since the move may name objects that never went up. Even then
+        // the object is read and its SHA-256 compared with this host's: a home the session had
+        // before can hold an older copy of the key at the same size, under an entry a push since
+        // the move rewrote to name this host's copy. An object whose bytes aren't this host's, or
+        // that can't be read, is carried.
         let ctx_prefix = format!("{}/{}/ctx/", home, id);
         let listed: HashMap<String, u64> = match self.bucket.list(ctx_prefix.clone(), None) {
             Ok(pages) => pages
@@ -6149,14 +6260,38 @@ impl CloudBackend {
         };
         let dir = self.local.session_dir(id);
         let synced = crate::session::sync_stamp::SyncedKeys::load(&dir, &home);
+        let mut same_size: Vec<String> = Vec::new();
         held.retain(|key| {
             let meta = &local.keys[key];
             let theirs = remote.keys.get(key).filter(|_| listed.contains_key(key));
-            theirs.is_none_or(|theirs| {
-                (theirs.hash != meta.hash && sync::newer_locally(meta, theirs, synced.hash(key)))
-                    || (theirs.hash == meta.hash && listed.get(key) != Some(&meta.size))
-            })
+            match theirs {
+                None => true,
+                Some(theirs) if theirs.hash != meta.hash => {
+                    sync::newer_locally(meta, theirs, synced.hash(key))
+                }
+                Some(_) if listed.get(key) != Some(&meta.size) => true,
+                Some(_) => {
+                    same_size.push(key.clone());
+                    false
+                }
+            }
         });
+        // The entry names this host's copy at this host's size: read each object, in parallel,
+        // and keep only the ones whose bytes are this host's.
+        let checked = each_in_parallel(&same_size, |key| {
+            let object = self.bucket.get_object(format!("{ctx_prefix}{key}"));
+            Ok(object.is_ok_and(|response| {
+                response.status_code() == 200
+                    && sync_stamp::sha256_hex(response.bytes()) == local.keys[key].hash
+            }))
+        });
+        held.extend(
+            same_size
+                .into_iter()
+                .zip(checked)
+                .filter(|(_, same)| !matches!(same, Ok(true)))
+                .map(|(key, _)| key),
+        );
         if held.is_empty() {
             return;
         }

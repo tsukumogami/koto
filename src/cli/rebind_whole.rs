@@ -310,11 +310,18 @@ fn move_cloud(
         if !matches!(commit, Commit::Done) {
             hold_point();
             // As on the local path: the lift ends with this block, and a
-            // landed commit is recorded by `note_mover` below.
+            // landed commit is recorded by `note_mover` below. Unlike the
+            // local path, it's taken at `whole_epoch` 0 too: the cloud
+            // backend's prefix rule refuses a command run from a directory
+            // a plain rebind retired, which a session never moved whole
+            // can have, so a first whole move run from there must pass it.
+            // `fence_state::check` asks nothing of a header at
+            // `whole_epoch` 0, so the lift only reaches the prefix rule
+            // (`CloudBackend::check_fence`), and the epoch half still
+            // applies.
             let _lift = header
                 .origin
                 .as_ref()
-                .filter(|o| o.whole_epoch > 0)
                 .map(|o| crate::session::fence_state::note_taking_over(&state_path, o.whole_epoch));
             cloud.check_fence(name)?;
             if !commit_remote(cloud, name, &state_path, &header, &commit, target, epoch)? {
