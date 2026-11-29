@@ -502,6 +502,11 @@ struct Probes {
     /// pull rewrites the stamp to the located prefix, which changes the
     /// candidates but not where the copy is.
     located: Mutex<HashMap<String, Result<Home, Unlocated>>>,
+    /// The prefix of the directory a whole rebind is moving a session to,
+    /// by session id ([`CloudBackend::pin_moved_home`]). Once the move's
+    /// header names that directory, it is the session's home for the rest
+    /// of the process, ahead of [`Probes::located`] and the listings.
+    moved_home: Mutex<HashMap<String, String>>,
     /// The session whose writes `koto init --supersede`'s carry holds for
     /// one push ([`CloudBackend::defer_writes_to`]). Kept here, in the box,
     /// for the same reason.
@@ -572,6 +577,7 @@ impl CloudBackend {
                 walk: Mutex::default(),
                 homes: Mutex::default(),
                 located: Mutex::default(),
+                moved_home: Mutex::default(),
                 deferred_to: Mutex::default(),
                 entries_refused: Mutex::default(),
                 limits: LookupLimits::probe(),
@@ -1455,6 +1461,31 @@ impl CloudBackend {
         self.home_of_header(id, header, identity, true)
     }
 
+    /// Take `prefix`, the prefix of the directory a whole rebind is moving
+    /// `id` to, as the home of `id` for the rest of this process, once its
+    /// header names that directory (koto#829).
+    ///
+    /// It applies only to a session that records no prefix. Its home
+    /// otherwise comes from the listings: after the move commits, its
+    /// anchor's prefix and the sync stamp's prefix can both hold a copy,
+    /// which [`CloudBackend::locate`] can't tell apart, and an answer cached
+    /// before the commit names the directory it moved from. The move knows
+    /// where the session now lives, so its writes after the commit go
+    /// there, as they do when the move runs from the target directory.
+    /// The pin answers only while the header names that directory. On a
+    /// fresh move the header names the old directory until the commit, so
+    /// the pin changes nothing before the move lands. On a run again whose
+    /// header already names the target, it also picks the key the owed
+    /// commit is written to: the target's prefix, the key a run from the
+    /// target directory uses.
+    pub fn pin_moved_home(&self, id: &str, prefix: &str) {
+        self.probes
+            .moved_home
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), prefix.to_string());
+    }
+
     /// [`CloudBackend::home_prefix`] for a header naming `from` as its `execution_dir`, uncached.
     pub(crate) fn home_prefix_from(&self, id: &str, from: &Path) -> Result<Home, Unlocated> {
         let mut header: Option<serde_json::Value> = first_line(&self.local.state_path(id))
@@ -1512,6 +1543,23 @@ impl CloudBackend {
         } else {
             stamped.clone()
         };
+        // A whole rebind pinned where it moved the session: once the header
+        // names that directory, the session's home is there, as when the
+        // command runs in it, whatever the listings or an earlier answer say.
+        if let Some(pinned) = anchored.as_ref().filter(|anchored| {
+            self.probes
+                .moved_home
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .is_some_and(|pinned| pinned == *anchored)
+        }) {
+            return Ok(Home {
+                prefix: pinned.clone(),
+                own_workspace: true,
+                via: HomeSource::Caller,
+            });
+        }
         match own {
             Some(own) if own != self.prefix => {
                 let mut candidates: Vec<String> = anchored.into_iter().collect();
@@ -2185,8 +2233,11 @@ impl CloudBackend {
                 // the same under a header this host rewrote. Another
                 // session's copy under the name (a re-created session) is
                 // replaced too, as every push did before, but only under
-                // this directory's own prefix: a home found any other way
-                // never has another workspace's session written over. A copy
+                // this directory's own prefix, or under the target's prefix
+                // a whole rebind in this process just moved the session to
+                // (`CloudBackend::pin_moved_home`), as a run from there
+                // would: a home found any other way never has another
+                // workspace's session written over. A copy
                 // a rebind moved past the pushed header is never replaced,
                 // whatever its events (`rebound_refusal`).
                 if rebound_refusal(id, data, remote).is_some() {

@@ -36,7 +36,7 @@ use crate::engine::types::{
 use crate::session::context::ContextStore;
 use crate::session::context_log::{append_to_session_best_effort, WRITER_KOTO};
 use crate::session::links::{self, LinkHints, LinkKind};
-use crate::session::{Backend, SessionBackend};
+use crate::session::{Backend, HomeSource, SessionBackend};
 use crate::workflows_surface::discover::{
     is_explicit_location, EXPLICIT_LOCATION_KEY, PUBLISH_LOCATION_KEY,
 };
@@ -261,6 +261,11 @@ fn move_cloud(
     wait: Duration,
 ) -> Result<Report> {
     let local = cloud.local();
+    // The prefix of the directory the session moves to, where its writes
+    // after the commit belong. `target` is canonical, so this only refuses
+    // what `canonical_target` already did, and it does so before any write.
+    let target_prefix = crate::session::local::prefix_for_workspace(target)
+        .with_context(|| format!("failed to derive the bucket prefix of {}", target.display()))?;
     let dir = backend.session_dir(name);
     // A session this host holds no copy of has no directory for its lock
     // yet; the pull below brings the log into it.
@@ -304,6 +309,10 @@ fn move_cloud(
     if let (Commit::Done, Some(Some(from))) = (&commit, logged_from) {
         home_before = cloud.home_prefix_from(name, &from).ok().map(|h| h.prefix);
     }
+    // Every read of the home before is done. From here, once the header
+    // names `target`, the session's home is `target`'s prefix, on a fresh
+    // commit and on a run again after one (koto#829).
+    cloud.pin_moved_home(name, &target_prefix);
     let state_path = local.state_path(name);
 
     crate::workflows_surface::materialize::without_materializing(|| -> Result<()> {
@@ -329,6 +338,25 @@ fn move_cloud(
                 commit = Commit::Done;
             }
             report.rebound = true;
+        }
+        // The writes below are built under the session's home. A session
+        // that records no prefix must now be at home under `target`'s
+        // prefix; if koto can't place it there, it stops before any of them
+        // rather than write under another prefix (koto#829). A recorded
+        // prefix is the home wherever the session runs, and stays it.
+        match cloud.home_prefix(name) {
+            Ok(home) if home.via == HomeSource::Recorded || home.prefix == target_prefix => {}
+            found => {
+                let why = match found {
+                    Ok(home) => format!("its home reads as prefix '{}'", home.prefix),
+                    Err(e) => e.to_string(),
+                };
+                anyhow::bail!(
+                    "the move of '{name}' to {} committed, but koto couldn't place its follow-up \
+                     writes under that directory's prefix ({why}); run the move again",
+                    target.display()
+                );
+            }
         }
         if let Some(epoch) = epoch {
             cloud.note_mover(name, epoch);

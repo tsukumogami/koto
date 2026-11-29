@@ -3344,4 +3344,145 @@ mod cloud_gaps {
             "the former home's manifest must name this host's copy of '{key}': {manifest}"
         );
     }
+
+    /// koto#829: the same move back as the test above, run with
+    /// `--to <former home>` from the directory the session moved to. Once the
+    /// move commits, the held-by event, the manifest push, the moved version
+    /// and the context carry all belong under the former home's prefix.
+    #[test]
+    fn a_cloud_rebind_back_to_a_former_home_from_elsewhere_lands_every_write_there() {
+        move_back_to_a_former_home_from_elsewhere(false);
+    }
+
+    /// koto#829, run from a third directory: the caller is neither the
+    /// session's current home nor the target, so the home the move located
+    /// before its commit is the one it is leaving. Every write after the
+    /// commit still belongs under the former home's prefix.
+    #[test]
+    fn a_cloud_rebind_back_to_a_former_home_from_a_third_dir_lands_every_write_there() {
+        move_back_to_a_former_home_from_elsewhere(true);
+    }
+
+    /// Move a prefix-less session away with `--whole`, rewrite a context key
+    /// in its new home, then move it back with `--whole --to <former home>`,
+    /// run from the new home or, with `third_dir`, from a sibling directory
+    /// that never held it. Assert where each post-commit write landed.
+    fn move_back_to_a_former_home_from_elsewhere(third_dir: bool) {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, moved) = host_and_sibling(&s3, root.path());
+        let old = host.ws.clone();
+        let first = open_anchor(&host, &old, "first");
+        let second = open_anchor(&host, &old, "second");
+        init(&host, root.path(), NAME, &[]);
+        drop_recorded_prefix(&host, &s3, NAME, &state_key(&old, NAME));
+        let key = "notes.md";
+        let (stale, fresh) = ("stale", "fresh");
+        let run = add_in(&host, &old, NAME, key, stale);
+        assert!(run.ok(), "setup: add stale: {}", run.describe());
+        let old_object = ctx_key(&old, NAME, key);
+        let moved_object = ctx_key(&moved, NAME, key);
+
+        let run = koto_env(
+            &host,
+            &moved,
+            &[("KOTO_ANCHOR", first.as_str())],
+            &["session", "rebind", NAME, "--whole"],
+        );
+        assert!(run.ok(), "setup: the move away: {}", run.describe());
+        let run = add_in(&host, &moved, NAME, key, fresh);
+        assert!(run.ok(), "setup: add fresh: {}", run.describe());
+        assert_eq!(object_text(&s3, &moved_object).as_deref(), Some(fresh));
+        assert_eq!(
+            object_text(&s3, &old_object).as_deref(),
+            Some(stale),
+            "setup: the former home doesn't hold the older copy"
+        );
+
+        let caller = if third_dir {
+            let third = root.path().join("host").join("third");
+            std::fs::create_dir_all(third.join(".koto")).unwrap();
+            std::fs::copy(
+                host.ws.join(".koto").join("config.toml"),
+                third.join(".koto").join("config.toml"),
+            )
+            .unwrap();
+            let third = std::fs::canonicalize(&third).unwrap();
+            migration_carrier::project_trust::trust(&host.home.join(".koto"), &third);
+            third
+        } else {
+            moved.clone()
+        };
+        let version_key = format!("{}/{NAME}/version.json", prefix_of(&old));
+        let version_of = |s3: &FakeS3| {
+            object_text(s3, &version_key)
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v["version"].as_u64())
+        };
+        let version_before = version_of(&s3);
+
+        let run = koto_env(
+            &host,
+            &caller,
+            &[("KOTO_ANCHOR", second.as_str())],
+            &["session", "rebind", NAME, "--whole", "--to", s(&old)],
+        );
+        assert!(run.ok(), "the move back: {}", run.describe());
+
+        let remote = bucket_text(&s3, &state_key(&old, NAME));
+        let header = header_of(&remote);
+        assert_eq!(
+            header["execution_dir"],
+            s(&old),
+            "the former home keeps the state object it had before the move back: {header}; \
+             {}",
+            run.describe()
+        );
+        let held_by = remote
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .rfind(|e| e["type"] == "held_by_rebound");
+        assert!(
+            held_by.as_ref().is_some_and(|e| {
+                e["payload"]["added"] == second.as_str()
+                    && e["payload"]["removed"]
+                        .as_array()
+                        .is_some_and(|r| r.contains(&json!(first)))
+            }),
+            "the former home keeps no held-by event for the move back (last: {held_by:?}): {}",
+            run.describe()
+        );
+
+        let manifest: Value = serde_json::from_slice(
+            &s3.object(&ctx_key(&old, NAME, "manifest.json"))
+                .expect("no manifest at the former home"),
+        )
+        .unwrap();
+        assert!(
+            manifest["keys"]
+                .get(format!("koto/links/held-by/{second}"))
+                .is_some(),
+            "the former home keeps the manifest it had before the move back, without the new \
+             held-by link: {manifest}"
+        );
+
+        let version_after = version_of(&s3);
+        assert!(
+            version_after.is_some_and(|after| after > version_before.unwrap_or(0)),
+            "the former home keeps the version it had before the move back \
+             ({version_before:?} then {version_after:?})"
+        );
+
+        assert_eq!(
+            object_text(&s3, &old_object).as_deref(),
+            Some(fresh),
+            "the former home keeps the older object of '{key}' after the move back: {}",
+            run.describe()
+        );
+        assert_eq!(
+            manifest["keys"][key]["hash"],
+            migration_carrier::sha256_hex(fresh.as_bytes()).as_str(),
+            "the former home keeps a manifest naming the older copy of '{key}': {manifest}"
+        );
+    }
 }
