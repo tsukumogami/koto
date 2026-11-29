@@ -2854,6 +2854,32 @@ mod cloud_gaps {
         format!("{}\n{rest}", serde_json::to_string(&header).unwrap())
     }
 
+    /// The log `text` as a write that didn't move it left it: its last
+    /// event written again at the next `seq`. The header is kept byte for
+    /// byte, so the copy is the same session at the same epoch, bound where
+    /// it was.
+    fn with_extra_event(text: &str) -> String {
+        let last = text
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .expect("the log is empty");
+        let mut event: Value = serde_json::from_str(last).unwrap();
+        let seq = event["seq"]
+            .as_u64()
+            .expect("the log's last line has no seq");
+        event["seq"] = json!(seq + 1);
+        format!(
+            "{}\n{}\n",
+            text.trim_end_matches('\n'),
+            serde_json::to_string(&event).unwrap()
+        )
+    }
+
+    /// `etag` without the quotes a request's `If-Match` carries.
+    fn unquoted(etag: &str) -> &str {
+        etag.trim().trim_matches('"')
+    }
+
     /// The local backend moves a session with `--whole` from a directory a
     /// plain rebind retired; the cloud refused it `session_rebound`, since
     /// the pre-commit lift only matched a header with a `whole_epoch`.
@@ -3062,6 +3088,187 @@ mod cloud_gaps {
                 .is_some_and(|m| m.contains("session_rebound")),
             "the child's refusal doesn't name session_rebound: {}",
             run.describe()
+        );
+    }
+
+    /// The forced push's conditional PUT is retried, not refused, when the
+    /// copy changed without moving. A write of the same session at the same
+    /// epoch, one event more, lands while the push's GET of the state file
+    /// waits on its reply, so the PUT on the ETag that GET read is refused
+    /// 412. The push reads the copy again, finds no move, and PUTs on the
+    /// new ETag: the resolve settles on this host's copy, every state PUT
+    /// conditional.
+    #[test]
+    fn resolve_keep_local_retries_a_412_from_a_write_that_did_not_move_the_copy() {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, _) = host_and_sibling(&s3, root.path());
+        let old = host.ws.clone();
+        init(&host, root.path(), NAME, &[]);
+        let run = add_in(&host, &old, NAME, "notes.md", "notes");
+        assert!(run.ok(), "setup: context add: {}", run.describe());
+        let key = state_key(&old, NAME);
+        let manifest = ctx_key(&old, NAME, "manifest.json");
+        let read = s3
+            .etag_of(&key)
+            .expect("setup: no bucket copy of the session");
+        let changed = with_extra_event(&bucket_text(&s3, &key));
+        assert_eq!(
+            header_of(&changed),
+            header_of(&bucket_text(&s3, &key)),
+            "setup: the write moved the copy"
+        );
+        s3.stall("GET", &key, Duration::from_millis(500));
+        s3.clear_requests();
+
+        let landed = std::sync::Mutex::new(None);
+        let done = AtomicBool::new(false);
+        let run = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let bound = Instant::now() + Duration::from_secs(120);
+                while !done.load(Ordering::SeqCst) && Instant::now() < bound {
+                    // The forced push's GET: the first full read of the
+                    // state file after the manifest went up. The resolve's
+                    // own header check before it is a ranged read.
+                    let requests = s3.requests();
+                    let pushing = requests
+                        .iter()
+                        .position(|r| r.method == "PUT" && r.key == manifest)
+                        .is_some_and(|at| {
+                            requests[at..]
+                                .iter()
+                                .any(|r| r.method == "GET" && r.key == key && r.range.is_none())
+                        });
+                    if pushing {
+                        s3.put(&key, changed.as_bytes());
+                        *landed.lock().unwrap() = s3.etag_of(&key);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let run = koto_in(
+                &host,
+                &old,
+                &["session", "resolve", NAME, "--keep", "local"],
+            );
+            done.store(true, Ordering::SeqCst);
+            run
+        });
+
+        let Some(landed) = landed.into_inner().unwrap() else {
+            panic!(
+                "setup: the write never landed during the forced push's read: {}; requests: {:?}",
+                run.describe(),
+                s3.requests()
+            );
+        };
+        assert!(
+            run.ok(),
+            "the resolve refused a write that didn't move the copy: {}",
+            run.describe()
+        );
+        let local = std::fs::read_to_string(host.state_path(NAME)).unwrap();
+        assert_eq!(
+            bucket_text(&s3, &key),
+            local,
+            "the bucket doesn't hold this host's copy after the resolve: {}",
+            run.describe()
+        );
+        let puts: Vec<_> = s3
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.key == key)
+            .collect();
+        assert!(
+            puts.iter()
+                .all(|r| r.if_match.is_some() || r.if_none_match.is_some()),
+            "a state PUT went up without a condition: {puts:?}"
+        );
+        let etags: Vec<&str> = puts
+            .iter()
+            .filter_map(|r| r.if_match.as_deref())
+            .map(unquoted)
+            .collect();
+        assert_eq!(
+            etags.first().copied(),
+            Some(read.as_str()),
+            "the first state PUT wasn't on the ETag the push read: {puts:?}"
+        );
+        assert_eq!(
+            etags.last().copied(),
+            Some(landed.as_str()),
+            "the push didn't read the changed copy again and PUT on its ETag: {puts:?}"
+        );
+    }
+
+    /// On a bucket that answers a conditional PUT with 501, the forced push
+    /// reads the bucket's header again before its unconditional PUT. A move
+    /// landing after the resolve's own header check and the push's GET,
+    /// here right after the bucket answers the conditional PUT, is still
+    /// refused `session_rebound`, and the bucket keeps the moved header.
+    #[test]
+    fn a_501_bucket_resolve_keep_local_still_refuses_a_moved_header() {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, moved) = host_and_sibling(&s3, root.path());
+        let old = host.ws.clone();
+        init(&host, root.path(), NAME, &[]);
+        let run = add_in(&host, &old, NAME, "notes.md", "notes");
+        assert!(run.ok(), "setup: context add: {}", run.describe());
+        let key = state_key(&old, NAME);
+        let rebound = rebound_elsewhere(&bucket_text(&s3, &key), &old, &moved);
+        // rust-s3 asks a failed request once more, so one call is two
+        // requests here.
+        s3.fail_times("PUT", &key, 501, 2);
+        s3.put_after("PUT", &key, &key, rebound.as_bytes());
+        s3.clear_requests();
+
+        let run = koto_in(
+            &host,
+            &old,
+            &["session", "resolve", NAME, "--keep", "local"],
+        );
+
+        let puts: Vec<_> = s3
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.key == key)
+            .collect();
+        assert!(
+            puts.first()
+                .is_some_and(|r| r.if_match.is_some() || r.if_none_match.is_some()),
+            "setup: the resolve sent no conditional state PUT for the bucket to answer 501: {}; \
+             PUTs: {puts:?}",
+            run.describe()
+        );
+        assert!(
+            run.stderr.contains(&format!(
+                "warning: cloud sync: the bucket doesn't support conditional writes, so the \
+                 forced push of session '{NAME}' couldn't check that its copy hadn't moved"
+            )),
+            "the resolve didn't warn that it couldn't PUT on a condition: {}",
+            run.describe()
+        );
+        assert!(
+            !run.ok(),
+            "resolve --keep local wasn't refused: {}",
+            run.describe()
+        );
+        assert!(
+            format!("{}{}", run.stdout, run.stderr).contains("session_rebound"),
+            "resolve --keep local wasn't refused as session_rebound: {}",
+            run.describe()
+        );
+        assert_eq!(
+            bucket_text(&s3, &key),
+            rebound,
+            "the resolve replaced the move that landed after the bucket answered 501"
+        );
+        assert!(
+            puts.iter()
+                .all(|r| r.if_match.is_some() || r.if_none_match.is_some()),
+            "an unconditional state PUT went up over the moved header: {puts:?}"
         );
     }
 

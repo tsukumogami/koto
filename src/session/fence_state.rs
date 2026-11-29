@@ -147,9 +147,16 @@ fn moved_at(state_path: &Path, whole_epoch: u64) -> bool {
 /// the header records ([`note_mover`]), or is making the next one
 /// ([`note_taking_over`]). The cloud backend asks this of the plain rebind's
 /// prefix rule, the same path rule by prefix, so the one lift covers both.
+///
+/// A header at `whole_epoch` 0 counts too: a session's first whole move,
+/// run from a directory a plain rebind retired, takes its lift at 0, and
+/// the prefix rule must let its commit past. Nothing else records 0: a
+/// committed move's [`note_mover`] records the epoch it wrote, which is
+/// above 0, and the lift's [`TakingOver`] removes its 0 when dropped. The
+/// path rule itself ([`check`]) asks nothing of a header at 0.
 pub fn is_mover(state_path: &Path, line: &str) -> bool {
     let fence = rebind_fence::Fence::of_header_line(line);
-    fence.whole_epoch > 0 && moved_at(state_path, fence.whole_epoch)
+    moved_at(state_path, fence.whole_epoch)
 }
 
 /// The epoch this process first read of the log at `state_path`, recording
