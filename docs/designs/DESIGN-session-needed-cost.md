@@ -40,6 +40,9 @@ rationale: |
   lstat per state log measured 0.06 seconds loaded, and a call is
   estimated at 0.1 to 0.2 seconds loaded. Falling back to the exact scan
   rather than answering 2 keeps removals working while the index heals.
+  The one named exception to the 2-second requirement is a cold index,
+  limited to two bounded windows: until the first run after an upgrade
+  builds it, and until the next housekeeping check after it's lost.
 motivating_context: |
   On niwa main a reap pass has 30 seconds for its mapped units and 30 for
   each gate step, and asks serially. Timed at 9,632 sessions, no `needed`
@@ -139,9 +142,12 @@ starts two koto processes, since the declaration probes
 
 ### Goal
 
-Every `needed` answer in under 2 seconds at today's store size, and twenty
-candidate instances answered in one reap pass with no time-ran-out keep.
-<!-- open: cold-start -->
+Every `needed` answer in under 2 seconds at today's store size or larger
+(the store's 2026-11-27 size, about 9,500 sessions, is the floor), and
+twenty candidate instances answered in one reap pass with no time-ran-out
+keep. There's one named exception: a call made while the index is cold,
+inside one of the two bounded windows that Cold start describes, costs the
+exact scan instead.
 
 The verb's answers don't change: same exit codes, same line, same meaning,
 whichever koto wrote the store. The gate fails toward keeping, never toward
@@ -154,12 +160,12 @@ removing a live instance.
   reads and can't parse makes the answer 2 unless another session needs
   PATH, and a PATH that can't be canonicalized is 2.
 - **D2. Cost well inside the budget.** Under 2 seconds per call at today's
-  size is the requirement. The design target is under 0.5 seconds at about
+  size or larger is the requirement, outside the two cold-index windows
+  named in Cold start. The design target is under 0.5 seconds at about
   9,600 sessions, so twenty candidates fit one 30-second step with room
   left for the pass's other work, and a cost that grows with the sessions
   under PATH rather than the store wherever that doesn't mean trusting
   writers the index can't see.
-  <!-- open: cold-start -->
 - **D3. niwa's contract stays.** One engine-neutral command per path, exit
   status only. Nothing in niwa should need to know koto has an index, and
   anything niwa gains must be engine-neutral too.
@@ -487,7 +493,15 @@ witness and stays a candidate until a later refresh.
 The refresh runs from the housekeeping at `koto next` startup
 (`handle_next`, `src/cli/mod.rs`), beside the terminal index compaction, at
 most once every ten minutes, using the lock file's mtime as its clock, so a
-tick pays one stat in the common case. It resolves the sessions base on its
+tick pays one stat in the common case. The interval is this design's own
+choice: today's housekeeping compacts the terminal index on a line-count
+threshold (`terminal_index_compact_lines`, `src/cli/mod.rs:6544-6558`), not on
+a timer. Ten minutes keeps the refresh's sweep off almost every tick while
+holding the sessions re-read each call to the few written since the last
+refresh (11 in ten minutes on the development host). It also bounds the
+second cold window in Cold start. Separately, the first koto run of a
+release that finds no index rebuilds it at once, without waiting for the
+interval. It resolves the sessions base on its
 own, since `KOTO_SESSIONS_BASE` can differ from the koto home that
 housekeeping keys off. It costs the 0.06-second sweep plus the changed
 headers. The same pass rebuilds when the index is missing, damaged, or has
@@ -606,15 +620,29 @@ inode, so its header is read.
 
 #### Cold start
 
-<!-- open: cold-start -->
+A cold index has no witnesses, so every session is a candidate (or, with no
+file at all, the call goes to the fallback), and a call costs about what the
+fallback costs. On a development host whose store held 9,731 entries, the
+header-only scan took 2.11 seconds while a test suite loaded the host, timed
+on 2026-11-28. `needed` writes nothing, so it can't warm the index itself.
+The 2-second requirement has one named exception for this, limited to two
+windows:
 
-The index is cold after an upgrade to the first release that has it, and
-whenever `.path-index.jsonl` is missing or empty. A cold index has no
-witnesses, so every session is a candidate (or, with no file at all, the
-call goes to the fallback), and a call costs about what the fallback costs:
-an estimated 2.11 seconds loaded on the development host. Calls stay that
-way until a rebuild or the housekeeping refresh writes witnesses; `needed`
-itself writes nothing.
+1. **After an upgrade.** The first koto run of the first release that has
+   the index, finding no `.path-index.jsonl`, builds it before it returns,
+   best effort and under the same lock as any rebuild. The window runs from
+   the upgrade to the end of that rebuild.
+2. **An index lost or damaged later.** If the file goes missing, empty or
+   unparseable after that, the window runs until the first housekeeping
+   check after the damage: at most ten minutes of koto activity. With no
+   koto run at all, the window has no wall-clock end, but nothing goes
+   stale in it either: no session's state changes unless koto runs.
+
+Inside either window every call answers exactly, from the scan, and prints
+the stderr line shown under Decision 2, which names
+`koto session path-index rebuild` as the fix. Neither window can remove a
+live instance; it only costs time. Outside them, a call that finds a cold
+index is a bug.
 
 ### Cost
 
@@ -705,7 +733,8 @@ Add `.path-index.jsonl` with its row format, the shared-lock append of
 continues and import rows at the writers in the table above, the rebuild
 and the housekeeping refresh with stat-before-read witnesses and the
 2-second racy margin, the refresh and compaction trigger at `koto next`
-startup, and `koto session path-index rebuild`. No hook goes in
+startup, the first-run rebuild when no index exists, and
+`koto session path-index rebuild`. No hook goes in
 `rewrite_header_under_lock` or `replace_log_bytes`, and
 `write_local_state_bytes` stays as it is. Touches `src/session/links.rs`,
 `src/session/import_links.rs`, `src/session/cloud.rs`, `src/cli/mod.rs`
@@ -755,9 +784,11 @@ index, that's a niwa issue against `defaultRemovalGateBudget` and
 
 ### Reading the acceptance checks once it ships
 
-Both run on a host whose store holds at least 9,493 sessions, with the
-index trusted (`koto session path-index status`).
-<!-- open: cold-start -->
+Both run on a host whose store is at its 2026-11-27 size or larger (at
+least 9,493 sessions), with the index trusted
+(`koto session path-index status`), outside both cold windows. A third check
+covers the exception: after upgrading a host with no index, the first koto
+run leaves a trusted index, and `needed` falls back only until then.
 
 1. Run the gate's own call, `koto session needed <path>`, against each
    finished instance, timing each one. Every answer comes back in under two
@@ -842,6 +873,9 @@ separate and untouched.
 
 ### Negative
 
+- While the index is cold (after an upgrade until the first run builds it,
+  or after it's lost until the next housekeeping check), every call costs
+  the exact scan, about 2.11 seconds on a loaded development host.
 - Every write path that writes a continues link or an imported-from record
   must append a row; a new path that forgets keeps paths a successor should
   release, until a rebuild.
