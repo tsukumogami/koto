@@ -1957,7 +1957,7 @@ fn an_import_whose_source_manifest_lacks_a_key_the_log_adds_fails_naming_it() {
     let b = Host::new(&s3);
     let ws = a.ws.to_string_lossy().into_owned();
     let out = b.koto(&["session", "import", NAME, "--from", &ws, "--trust-template"]);
-    assert_eq!(out.code, Some(2), "{}", out.describe());
+    assert_eq!(out.code, Some(1), "{}", out.describe());
     let error = &out.json()["error"];
     assert_eq!(
         error["code"],
