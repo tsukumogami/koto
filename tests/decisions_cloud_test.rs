@@ -737,11 +737,13 @@ fn a_below_list_of_escalations_lists_each_other_session_once() {
         Some(3),
         "{listed}"
     );
-    let mut printed = vec!["director"];
-    printed.extend(workers);
+    // A below list prints the sessions below the named one, not the named
+    // one itself, which is swept like any other.
+    let mut swept = others.clone();
+    swept.push("director".to_string());
     assert_eq!(
         listings(&s3),
-        printing_cost(&printed, &others),
+        printing_cost(&workers, &swept),
         "a below list of escalations listed"
     );
 }
