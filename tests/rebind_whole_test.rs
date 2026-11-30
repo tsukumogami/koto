@@ -117,10 +117,14 @@ Done.
 
 /// A template whose first state's gate notes that it started, in a file of
 /// its own under `gate_dir`, then waits for `gate_dir/release`.
+/// The wait ends by itself once koto, the shell's parent, is gone, or after
+/// about a minute: koto runs the gate in a process group of its own, so a
+/// test that dies before it writes the release file would otherwise leave
+/// the shell spinning.
 fn gated_template(gate_dir: &Path) -> String {
     let dir = gate_dir.display();
     gate_template(&format!(
-        "touch {dir}/started.$$; while [ ! -f {dir}/release ]; do sleep 0.05; done"
+        "touch {dir}/started.$$; i=0; while [ ! -f {dir}/release ] && kill -0 $PPID 2>/dev/null && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; [ -f {dir}/release ]"
     ))
 }
 
@@ -1546,6 +1550,8 @@ fn a_writer_that_read_before_a_whole_rebind_is_refused_after_it() {
     // A command a tick started in the background outlives the tick and
     // writes after the move, from the anchor the move retired. The tick
     // has ended, so nothing holds tick.lock and the move doesn't wait.
+    // The writer outlives the tick on purpose, so its wait is bounded by
+    // its gate dir and a round count rather than by its parent.
     let host = Host::new();
     let gate = host.dir("gate");
     let old = host.dir("old");
@@ -1553,7 +1559,8 @@ fn a_writer_that_read_before_a_whole_rebind_is_refused_after_it() {
     std::fs::write(gate.join("content"), CONTENT).unwrap();
     let g = gate.display();
     host.write_template(&gate_template(&format!(
-        "( while [ ! -f {g}/go ]; do sleep 0.05; done; koto context add {NAME} {KEY} \
+        "( i=0; while [ ! -f {g}/go ] && [ -d {g} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; \
+         [ -f {g}/go ] || exit 1; koto context add {NAME} {KEY} \
          < {g}/content > {g}/writer.out 2> {g}/writer.err; echo $? > {g}/writer.code ) \
          > /dev/null 2>&1 < /dev/null &"
     )));

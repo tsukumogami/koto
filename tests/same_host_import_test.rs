@@ -1824,6 +1824,10 @@ fn an_import_refuses_an_anchor_close_session() {
 /// A template whose first state's gate notes that it started, in
 /// `gate_dir/started`, then waits for `gate_dir/release`, so a tick of it
 /// stays running until the test writes that file.
+/// The wait ends by itself once koto, the shell's parent, is gone, or after
+/// about a minute: koto runs the gate in a process group of its own, so a
+/// test that dies before it writes the release file would otherwise leave
+/// the shell spinning.
 fn paused_template(gate_dir: &Path) -> String {
     let dir = gate_dir.display();
     format!(
@@ -1836,7 +1840,7 @@ states:
     gates:
       release:
         type: command
-        command: 'touch {dir}/started; while [ ! -f {dir}/release ]; do sleep 0.05; done'
+        command: 'touch {dir}/started; i=0; while [ ! -f {dir}/release ] && kill -0 $PPID 2>/dev/null && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; [ -f {dir}/release ]'
         timeout: 60
     transitions:
       - target: work
