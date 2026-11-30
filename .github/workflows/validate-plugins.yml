@@ -13,6 +13,10 @@ on:
       - 'src/session/anchor/**'
       - 'src/cli/session_anchor.rs'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   template-compilation:
     name: Template Compilation
