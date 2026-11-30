@@ -2072,21 +2072,37 @@ impl CloudBackend {
     /// Stamp `id` with the current tick, after a probe found its local copy
     /// current.
     fn mark_verified(&self, id: &str, mut stamp: Stamp) {
+        let previous_tick = stamp.verified_tick.take();
         stamp.verified_tick = self.current_tick();
-        self.drop_unlisted_manifest_etag(id, &mut stamp);
+        self.drop_unchecked_manifest_etag(id, &mut stamp, previous_tick.as_deref());
         stamp.save(&self.local.session_dir(id));
     }
 
-    /// Drop `stamp`'s manifest ETag when this process's listing of `id`
-    /// shows a different one. A stamp that carries the current tick is
-    /// trusted for the rest of the tick, the manifest ETag and the copy
-    /// beside it included ([`CloudBackend::prime_manifest`]), without asking
-    /// the bucket; another host may have moved the manifest since this host
-    /// last wrote or read it. Every writer of `verified_tick` calls this.
-    /// Without a listing in hand the ETag is kept: it is then the one a
-    /// settle of this process just confirmed, or a stamp whose tick a later
-    /// check replaces.
-    fn drop_unlisted_manifest_etag(&self, id: &str, stamp: &mut Stamp) {
+    /// Drop `stamp`'s manifest ETag, which `stamp` is about to carry into
+    /// its `verified_tick`, unless that tick checked it. A stamp that
+    /// carries the current tick is trusted for the rest of the tick, the
+    /// manifest ETag and the copy beside it included
+    /// ([`CloudBackend::prime_manifest`]), without asking the bucket, and
+    /// another host may have moved the manifest since this host last wrote
+    /// or read it. [`CloudBackend::mark_verified`] and
+    /// [`CloudBackend::record_synced`], the two places that set
+    /// `verified_tick`, call this; a new one must too.
+    ///
+    /// With this process's listing of `id` in hand, the ETag stays only if
+    /// the listing shows the same one; a listing with no manifest drops it.
+    /// Without one, as after a push ([`CloudBackend::put_state`] drops the
+    /// listing first, and a flush pushes without pulling), it stays only if
+    /// the stamp it replaces, `previous_tick`, was already the current
+    /// tick's, or if the stamp carries no tick and nothing trusts it
+    /// unasked. Dropping an ETag costs the next read one manifest fetch;
+    /// keeping a wrong one would have the tick read a manifest the bucket no
+    /// longer holds.
+    fn drop_unchecked_manifest_etag(
+        &self,
+        id: &str,
+        stamp: &mut Stamp,
+        previous_tick: Option<&str>,
+    ) {
         let listed = self
             .probes
             .answers
@@ -2095,10 +2111,14 @@ impl CloudBackend {
             .get(id)
             .cloned()
             .flatten();
-        if let Some((probe, _)) = listed {
-            if stamp.manifest_etag != probe.manifest_etag {
-                stamp.manifest_etag = None;
+        let checked = match listed {
+            Some((probe, _)) => stamp.manifest_etag == probe.manifest_etag,
+            None => {
+                stamp.verified_tick.is_none() || previous_tick == stamp.verified_tick.as_deref()
             }
+        };
+        if !checked {
+            stamp.manifest_etag = None;
         }
     }
 
@@ -2118,7 +2138,8 @@ impl CloudBackend {
                 let mut stamp =
                     Stamp::for_bytes(previous.as_ref(), &self.state_key(id), etag, bytes);
                 stamp.verified_tick = self.current_tick();
-                self.drop_unlisted_manifest_etag(id, &mut stamp);
+                let previous_tick = previous.as_ref().and_then(|p| p.verified_tick.as_deref());
+                self.drop_unchecked_manifest_etag(id, &mut stamp, previous_tick);
                 stamp
             }
             // No ETag to compare with: drop the stamp, so the next read
