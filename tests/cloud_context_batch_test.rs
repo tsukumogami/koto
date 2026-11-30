@@ -1925,6 +1925,40 @@ fn a_manifest_overwritten_after_an_add_does_not_leave_the_key_recorded_as_synced
     assert_remote_consistent(&s3, &h);
 }
 
+/// The `manifest_etag` the session's stamp (`cloud-sync.json`) records.
+fn stamp_manifest_etag(h: &Host) -> Option<String> {
+    let bytes = std::fs::read(h.session_dir().join("cloud-sync.json")).ok()?;
+    let stamp: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    stamp["manifest_etag"].as_str().map(str::to_string)
+}
+
+/// koto#838: once a manifest exists, the stamp's `manifest_etag` holds the
+/// ETag of the manifest last written and read back, never `null`.
+#[test]
+fn a_context_add_records_the_bucket_manifests_etag() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    let manifest_key = h.key("ctx/manifest.json");
+    for key in ["first.md", "second.md"] {
+        let out = h.add(key, key.as_bytes());
+        assert!(out.ok(), "add {key}: {}", out.describe());
+        assert_eq!(
+            stamp_manifest_etag(&h),
+            s3.etag_of(&manifest_key),
+            "after adding {key}, the stamp's manifest_etag is the bucket manifest's"
+        );
+    }
+    let out = h.next();
+    assert!(out.ok(), "next: {}", out.describe());
+    assert!(s3.etag_of(&manifest_key).is_some());
+    assert_eq!(
+        stamp_manifest_etag(&h),
+        s3.etag_of(&manifest_key),
+        "after the next sync, the stamp's manifest_etag is the bucket manifest's"
+    );
+}
+
 /// koto#838, the read side. An import reads the source from the bucket
 /// alone. When the bucket's manifest lacks a key the bucket's state log
 /// records as added, a copy made from it would come up without the key and

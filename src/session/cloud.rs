@@ -2852,9 +2852,11 @@ impl CloudBackend {
         let dir = self.local.session_dir(id);
         match sync::settle_manifest(&self.bucket, &dir, &home, &manifest_key, &withheld, false) {
             Ok(false) => {}
+            // The settle recorded the manifest it read back, ETag included;
+            // only the probe's listing is out of date.
             Ok(true) => {
                 self.manifest_cache.invalidate();
-                self.forget_remote_manifest(id);
+                self.forget_probe(id);
             }
             Err(e) => {
                 self.manifest_cache.invalidate();
@@ -4729,8 +4731,11 @@ impl CloudBackend {
             }
             Ok(())
         });
+        // Whichever settle ran recorded the manifest it read back, ETag
+        // included, or forgot it on failure; only the probe's listing is
+        // out of date.
         self.manifest_cache.invalidate();
-        self.forget_remote_manifest(id);
+        self.forget_probe(id);
         // The batch stays open until its marker is gone: with the journal
         // closed, nothing would come back to delete a marker left behind,
         // and every import would refuse the session for good. The next
@@ -6193,7 +6198,13 @@ impl CloudBackend {
                 Err(e) => KeyPush::Failed(e),
             }
         };
-        self.forget_remote_manifest(session);
+        if matches!(pushed, KeyPush::Pushed) {
+            // The push's settle recorded the manifest it read back, ETag
+            // included (koto#838); only the probe's listing is out of date.
+            self.forget_probe(session);
+        } else {
+            self.forget_remote_manifest(session);
+        }
 
         // Update last_sync_base after successful push.
         self.finalize_version_after_push(session);
@@ -6288,10 +6299,15 @@ impl CloudBackend {
         let Ok(log) = std::fs::read_to_string(&state_path) else {
             return;
         };
+        // Withheld and owed keys are left out of the manifest on purpose
+        // ([`sync::bucket_manifest_of`]); the owed ones go up on the next push.
         let withheld = self.withheld_keys(id);
+        let owed = sync_stamp::OwedKeys::load(&self.local.session_dir(id))
+            .map(|owed| owed.keys)
+            .unwrap_or_default();
         let added: Vec<String> = sync::keys_the_log_adds(log.lines())
             .into_iter()
-            .filter(|key| !withheld.contains(key))
+            .filter(|key| !withheld.contains(key) && !owed.contains_key(key))
             .collect();
         if added.is_empty() {
             return;
@@ -6474,7 +6490,11 @@ impl CloudBackend {
                 // synced: another writer's manifest can land after this one
                 // (koto#838).
                 Ok(()) => {
-                    let listed = sync::bucket_manifest_hashes(&self.bucket, &manifest_key);
+                    let read = sync::read_back(&self.bucket, &manifest_key);
+                    if let Some(read) = &read {
+                        sync::remember_manifest(&dir, read);
+                    }
+                    let listed = read.map(|read| read.hashes).unwrap_or_default();
                     let (kept, lost): (Vec<String>, Vec<String>) = sent
                         .into_iter()
                         .partition(|key| listed.get(key) == Some(&local.keys[key].hash));
@@ -9429,7 +9449,7 @@ fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
 }
 
 /// A response's `ETag` header, without its quotes; `None` when it has none.
-fn response_etag(response: &s3::request::ResponseData) -> Option<String> {
+pub(crate) fn response_etag(response: &s3::request::ResponseData) -> Option<String> {
     response
         .headers()
         .iter()

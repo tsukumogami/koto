@@ -183,15 +183,55 @@ fn manifest_hashes(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// Key to hash of each entry the bucket's manifest at `s3_key` lists, read
-/// back now; empty when the read fails or finds nothing.
-pub(crate) fn bucket_manifest_hashes(
-    bucket: &Bucket,
-    s3_key: &str,
-) -> std::collections::BTreeMap<String, String> {
+/// The bucket's manifest as a read found it.
+pub(crate) struct ReadBack {
+    /// Key to hash of each entry it lists.
+    pub(crate) hashes: std::collections::BTreeMap<String, String>,
+    /// The response's ETag, without its quotes.
+    etag: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// The bucket's manifest at `s3_key`, read now; `None` when the read fails
+/// or finds nothing.
+pub(crate) fn read_back(bucket: &Bucket, s3_key: &str) -> Option<ReadBack> {
     match bucket.get_object(s3_key) {
-        Ok(reply) if reply.status_code() == 200 => manifest_hashes(reply.bytes()),
-        _ => Default::default(),
+        Ok(reply) if reply.status_code() == 200 => Some(ReadBack {
+            hashes: manifest_hashes(reply.bytes()),
+            etag: crate::session::cloud::response_etag(&reply),
+            bytes: reply.bytes().to_vec(),
+        }),
+        _ => None,
+    }
+}
+
+/// Record the manifest `read` back from the bucket as the session's last
+/// known remote manifest: its copy beside the session and its ETag as the
+/// stamp's `manifest_etag`, which the next probe compares with (koto#838).
+/// A response without an ETag drops the stamp's instead. A session with no
+/// stamp yet records nothing here; its first state push makes the stamp.
+pub(crate) fn remember_manifest(session_dir: &std::path::Path, read: &ReadBack) {
+    use crate::session::sync_stamp::{save_manifest, Stamp};
+    let Some(etag) = &read.etag else {
+        forget_manifest(session_dir);
+        return;
+    };
+    let Some(mut stamp) = Stamp::load(session_dir) else {
+        return;
+    };
+    save_manifest(session_dir, &read.bytes);
+    stamp.manifest_etag = Some(etag.clone());
+    stamp.save(session_dir);
+}
+
+/// Drop the stamp's `manifest_etag`, so no read trusts the copy beside the
+/// session over a bucket whose manifest a settle couldn't confirm.
+fn forget_manifest(session_dir: &std::path::Path) {
+    use crate::session::sync_stamp::Stamp;
+    if let Some(mut stamp) = Stamp::load(session_dir) {
+        if stamp.manifest_etag.take().is_some() {
+            stamp.save(session_dir);
+        }
     }
 }
 
@@ -202,7 +242,10 @@ pub(crate) fn bucket_manifest_hashes(
 /// can land after this one and drop the key; a key recorded synced then
 /// would never be pushed again. A key the read-back lacks gets one more
 /// PUT and read; still missing, it is an error naming it, and the key stays
-/// unrecorded, so the next sync ([`settle_manifest`]) tries again.
+/// unrecorded, so the next sync ([`settle_manifest`]) tries again. A read-back
+/// that lists every key is recorded as the session's last known remote
+/// manifest, its ETag in the stamp's `manifest_etag`; one that doesn't drops
+/// that ETag.
 ///
 /// With `force` false nothing is sent when every key the manifest would
 /// list is already recorded synced at its hash, so a sync that owes nothing
@@ -235,7 +278,8 @@ pub fn settle_manifest(
                 crate::session::cloud::without_url_userinfo(&e.to_string())
             )
         })?;
-        let listed = bucket_manifest_hashes(bucket, manifest_s3_key);
+        let read = read_back(bucket, manifest_s3_key);
+        let listed = read.as_ref().map(|r| r.hashes.clone()).unwrap_or_default();
         note_synced(
             session_dir,
             home,
@@ -249,9 +293,13 @@ pub fn settle_manifest(
             .map(|(k, _)| k.as_str())
             .collect();
         if missing.is_empty() {
+            if let Some(read) = &read {
+                remember_manifest(session_dir, read);
+            }
             return Ok(true);
         }
         if attempt == 2 {
+            forget_manifest(session_dir);
             anyhow::bail!(
                 "cloud sync: the bucket's manifest at {} lacks {} after it was written twice; \
                  another writer's manifest replaced it, and the next sync puts the keys back",
