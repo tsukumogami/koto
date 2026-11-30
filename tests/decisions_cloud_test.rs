@@ -731,7 +731,12 @@ fn a_below_list_of_escalations_lists_each_other_session_once() {
             "v1",
         ],
     );
-    assert_eq!(listed["decisions"]["count"], 3, "{listed}");
+    assert_eq!(listed["sessions"], serde_json::json!(workers), "{listed}");
+    assert_eq!(
+        listed["decisions"].as_array().map(Vec::len),
+        Some(3),
+        "{listed}"
+    );
     let mut printed = vec!["director"];
     printed.extend(workers);
     assert_eq!(
