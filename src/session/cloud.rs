@@ -606,6 +606,12 @@ impl CloudBackend {
         if self.probes.read_only {
             return None;
         }
+        #[cfg(test)]
+        {
+            if let Some(tick) = TEST_ENCLOSING_TICK.with(|t| t.borrow().clone()) {
+                return Some(tick);
+            }
+        }
         reentrancy::enclosing_tick()
     }
 
@@ -2066,8 +2072,54 @@ impl CloudBackend {
     /// Stamp `id` with the current tick, after a probe found its local copy
     /// current.
     fn mark_verified(&self, id: &str, mut stamp: Stamp) {
+        let previous_tick = stamp.verified_tick.take();
         stamp.verified_tick = self.current_tick();
+        self.drop_unchecked_manifest_etag(id, &mut stamp, previous_tick.as_deref());
         stamp.save(&self.local.session_dir(id));
+    }
+
+    /// Drop `stamp`'s manifest ETag, which `stamp` is about to carry into
+    /// its `verified_tick`, unless that tick checked it. A stamp that
+    /// carries the current tick is trusted for the rest of the tick, the
+    /// manifest ETag and the copy beside it included
+    /// ([`CloudBackend::prime_manifest`]), without asking the bucket, and
+    /// another host may have moved the manifest since this host last wrote
+    /// or read it. [`CloudBackend::mark_verified`] and
+    /// [`CloudBackend::record_synced`], the two places that set
+    /// `verified_tick`, call this; a new one must too.
+    ///
+    /// With this process's listing of `id` in hand, the ETag stays only if
+    /// the listing shows the same one; a listing with no manifest drops it.
+    /// Without one, as after a push ([`CloudBackend::put_state`] drops the
+    /// listing first, and a flush pushes without pulling), it stays only if
+    /// the stamp it replaces, `previous_tick`, was already the current
+    /// tick's, or if the stamp carries no tick and nothing trusts it
+    /// unasked. Dropping an ETag costs the next read one manifest fetch;
+    /// keeping a wrong one would have the tick read a manifest the bucket no
+    /// longer holds.
+    fn drop_unchecked_manifest_etag(
+        &self,
+        id: &str,
+        stamp: &mut Stamp,
+        previous_tick: Option<&str>,
+    ) {
+        let listed = self
+            .probes
+            .answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+            .flatten();
+        let checked = match listed {
+            Some((probe, _)) => stamp.manifest_etag == probe.manifest_etag,
+            None => {
+                stamp.verified_tick.is_none() || previous_tick == stamp.verified_tick.as_deref()
+            }
+        };
+        if !checked {
+            stamp.manifest_etag = None;
+        }
     }
 
     /// Stamp `id` as holding `bytes`, which the bucket holds under `etag`:
@@ -2086,6 +2138,8 @@ impl CloudBackend {
                 let mut stamp =
                     Stamp::for_bytes(previous.as_ref(), &self.state_key(id), etag, bytes);
                 stamp.verified_tick = self.current_tick();
+                let previous_tick = previous.as_ref().and_then(|p| p.verified_tick.as_deref());
+                self.drop_unchecked_manifest_etag(id, &mut stamp, previous_tick);
                 stamp
             }
             // No ETag to compare with: drop the stamp, so the next read
@@ -2833,7 +2887,37 @@ impl CloudBackend {
         let data = std::fs::read(&state_path)
             .with_context(|| format!("reading local state file: {}", state_path.display()))?;
         self.carry_pin_records(id);
+        self.settle_owed_manifest(id);
         self.put_state(id, &data)
+    }
+
+    /// Put `id`'s manifest back in the bucket when a key it would list isn't
+    /// recorded synced at its hash: a key whose manifest another writer
+    /// replaced (koto#838). A sync that owes nothing sends nothing. A key the
+    /// bucket's manifest still lacks afterwards is an error printed naming
+    /// it, so a terminal tick that leaves the bucket short says so.
+    fn settle_owed_manifest(&self, id: &str) {
+        if self.refuse_if_read_only("settling the manifest").is_err() {
+            return;
+        }
+        let withheld = self.withheld_keys(id);
+        let home = self.home(id);
+        let manifest_key = format!("{}/{}/ctx/manifest.json", home, id);
+        let dir = self.local.session_dir(id);
+        match sync::settle_manifest(&self.bucket, &dir, &home, &manifest_key, &withheld, false) {
+            Ok(false) => {}
+            // The settle recorded the manifest it read back, ETag included;
+            // only the probe's listing is out of date.
+            Ok(true) => {
+                self.manifest_cache.invalidate();
+                self.forget_probe(id);
+            }
+            Err(e) => {
+                self.manifest_cache.invalidate();
+                self.forget_remote_manifest(id);
+                eprintln!("error: {:#} (session '{}')", e, id);
+            }
+        }
     }
 
     /// S3 key of a session's compiled template.
@@ -4668,19 +4752,19 @@ impl CloudBackend {
             // manifest leaves out any still owed (koto#646); those are
             // warnings, since this window's own keys all went up.
             sync::push_owed_warning(&self.local, &self.bucket, &self.home(id), id, &withheld);
-            if let Some(data) = sync::bucket_manifest_of(&session_dir, &withheld)? {
-                self.put_object(&ctx_key("manifest.json"), &data)?;
-                crate::session::sync_stamp::note_synced(
-                    &self.local.session_dir(id),
-                    &self.home(id),
-                    present.iter().filter_map(|key| {
-                        manifest
-                            .keys
-                            .get(key.as_str())
-                            .map(|meta| (key.as_str(), meta.hash.as_str()))
-                    }),
-                );
-            }
+            // Each key is recorded synced only once the bucket's manifest,
+            // read back, lists it (koto#838).
+            self.refuse_if_read_only(&format!("S3 PUT of {}", ctx_key("manifest.json")))?;
+            sync::settle_manifest(
+                &self.bucket,
+                &session_dir,
+                &self.home(id),
+                &ctx_key("manifest.json"),
+                &withheld,
+                true,
+            )?;
+        } else {
+            self.settle_owed_manifest(id);
         }
         self.carry_pin_records(id);
         let state_path = self.local.session_dir(id).join(state_file_name(id));
@@ -4701,8 +4785,11 @@ impl CloudBackend {
             }
             Ok(())
         });
+        // Whichever settle ran recorded the manifest it read back, ETag
+        // included, or forgot it on failure; only the probe's listing is
+        // out of date.
         self.manifest_cache.invalidate();
-        self.forget_remote_manifest(id);
+        self.forget_probe(id);
         // The batch stays open until its marker is gone: with the journal
         // closed, nothing would come back to delete a marker left behind,
         // and every import would refuse the session for good. The next
@@ -6165,7 +6252,13 @@ impl CloudBackend {
                 Err(e) => KeyPush::Failed(e),
             }
         };
-        self.forget_remote_manifest(session);
+        if matches!(pushed, KeyPush::Pushed) {
+            // The push's settle recorded the manifest it read back, ETag
+            // included (koto#838); only the probe's listing is out of date.
+            self.forget_probe(session);
+        } else {
+            self.forget_remote_manifest(session);
+        }
 
         // Update last_sync_base after successful push.
         self.finalize_version_after_push(session);
@@ -6238,12 +6331,78 @@ impl CloudBackend {
     /// object whose bytes aren't this host's, goes up, and the home's
     /// manifest names it; a key the home holds newer keeps its entry, for a
     /// read to pull. A key that couldn't be brought is named on stderr, and the
-    /// rebind, already done, stands.
+    /// rebind, already done, stands. Then every key the state log leaves added
+    /// that the new home's manifest lacks is named on stderr as an error
+    /// ([`CloudBackend::check_manifest_after_rebind`]).
     pub fn carry_context_after_rebind(&self, id: &str, before: Option<&str>) {
         let home = self.home(id);
         if self.probes.read_only || before == Some(home.as_str()) {
             return;
         }
+        self.carry_context_to(id, &home);
+        self.check_manifest_after_rebind(id, &home);
+    }
+
+    /// Compare the context keys `id`'s state log leaves added with the keys
+    /// the manifest at its new home `home` lists, as an import compares its
+    /// source's ([`CloudBackend::read_source_manifest`]), and name each key
+    /// the manifest lacks on stderr (koto#838): a read of the bucket alone,
+    /// such as a takeover from another host, would come up without it.
+    fn check_manifest_after_rebind(&self, id: &str, home: &str) {
+        let state_path = self.local.session_dir(id).join(state_file_name(id));
+        let Ok(log) = std::fs::read_to_string(&state_path) else {
+            return;
+        };
+        // Withheld and owed keys are left out of the manifest on purpose
+        // ([`sync::bucket_manifest_of`]); the owed ones go up on the next push.
+        let withheld = self.withheld_keys(id);
+        let owed = sync_stamp::OwedKeys::load(&self.local.session_dir(id))
+            .map(|owed| owed.keys)
+            .unwrap_or_default();
+        let added: Vec<String> = sync::keys_the_log_adds(log.lines())
+            .into_iter()
+            .filter(|key| !withheld.contains(key) && !owed.contains_key(key))
+            .collect();
+        if added.is_empty() {
+            return;
+        }
+        let manifest_key = format!("{}/{}/ctx/manifest.json", home, id);
+        let listed: crate::session::context::Manifest =
+            match self.fetch_object(&manifest_key).and_then(|bytes| {
+                bytes.map_or(Ok(Default::default()), |bytes| {
+                    serde_json::from_slice(&bytes).context("parsing the new home's manifest")
+                })
+            }) {
+                Ok(manifest) => manifest,
+                Err(e) => {
+                    eprintln!(
+                        "error: the manifest of session '{}' at its new home {} couldn't be \
+                         checked against its state log: {:#}",
+                        id, home, e
+                    );
+                    return;
+                }
+            };
+        let lacking: Vec<&str> = added
+            .iter()
+            .filter(|key| !listed.keys.contains_key(*key))
+            .map(String::as_str)
+            .collect();
+        if !lacking.is_empty() {
+            eprintln!(
+                "error: the manifest of session '{}' at its new home {} lacks {}, which its \
+                 state log records as added; a read of the bucket alone would come up without \
+                 them until the session's next sync puts them back",
+                id,
+                home,
+                lacking.join(", ")
+            );
+        }
+    }
+
+    /// The carry [`CloudBackend::carry_context_after_rebind`] makes to the
+    /// new home `home`.
+    fn carry_context_to(&self, id: &str, home: &str) {
         let missed = |keys: &[String], why: &str| {
             for key in keys {
                 eprintln!(
@@ -6310,7 +6469,7 @@ impl CloudBackend {
             }
         };
         let dir = self.local.session_dir(id);
-        let synced = crate::session::sync_stamp::SyncedKeys::load(&dir, &home);
+        let synced = crate::session::sync_stamp::SyncedKeys::load(&dir, home);
         let mut same_size: Vec<String> = Vec::new();
         held.retain(|key| {
             let meta = &local.keys[key];
@@ -6381,12 +6540,29 @@ impl CloudBackend {
             self.manifest_cache.invalidate();
             self.forget_remote_manifest(id);
             match manifest {
-                Ok(()) => crate::session::sync_stamp::note_synced(
-                    &dir,
-                    &home,
-                    sent.iter()
-                        .map(|key| (key.as_str(), local.keys[key].hash.as_str())),
-                ),
+                // Only what the bucket's copy lists, read back, is recorded
+                // synced: another writer's manifest can land after this one
+                // (koto#838).
+                Ok(()) => {
+                    let read = sync::read_back(&self.bucket, &manifest_key);
+                    if let Some(read) = &read {
+                        sync::remember_manifest(&dir, read);
+                    }
+                    let listed = read.map(|read| read.hashes).unwrap_or_default();
+                    let (kept, lost): (Vec<String>, Vec<String>) = sent
+                        .into_iter()
+                        .partition(|key| listed.get(key) == Some(&local.keys[key].hash));
+                    crate::session::sync_stamp::note_synced(
+                        &dir,
+                        home,
+                        kept.iter()
+                            .map(|key| (key.as_str(), local.keys[key].hash.as_str())),
+                    );
+                    let why = "the manifest there doesn't list it after the write; another \
+                               writer's manifest replaced it"
+                        .to_string();
+                    failed.extend(lost.into_iter().map(|key| (key, why.clone())));
+                }
                 Err(e) => {
                     let why = format!("the manifest there wasn't updated: {:#}", e);
                     failed.extend(sent.into_iter().map(|key| (key, why.clone())));
@@ -7893,6 +8069,24 @@ impl CloudBackend {
         // objects. They describe the source's host, so the import leaves
         // them behind and the new session resolves its own.
         manifest.drop_host_local();
+        // A manifest another writer replaced can lack keys the state log
+        // says were added (koto#838): a copy made from it would come up
+        // short with no word, so the read fails naming them.
+        let added = sync::keys_the_log_adds(source.log.event_lines.iter().map(String::as_str));
+        let lacking: Vec<String> = added
+            .into_iter()
+            .filter(|key| !manifest.keys.contains_key(key))
+            .collect();
+        if !lacking.is_empty() {
+            return Err(source.unreadable(
+                "the context manifest",
+                &format!(
+                    "it lacks {}, which the state log records as added; the source's next sync \
+                     puts them back, so import again after it",
+                    lacking.join(", ")
+                ),
+            ));
+        }
         // The pin and its release record are objects of their own, carried
         // by `stage_import` from what the bucket holds, whatever the
         // manifest says of them.
@@ -9309,7 +9503,7 @@ fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
 }
 
 /// A response's `ETag` header, without its quotes; `None` when it has none.
-fn response_etag(response: &s3::request::ResponseData) -> Option<String> {
+pub(crate) fn response_etag(response: &s3::request::ResponseData) -> Option<String> {
     response
         .headers()
         .iter()
@@ -9487,6 +9681,16 @@ fn header_anchor(state: &[u8]) -> Option<String> {
         .or_else(|| header.get("execution_dir"))?
         .as_str()
         .map(str::to_string)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A unit test's stand-in for the enclosing tick's session
+    /// ([`reentrancy::enclosing_tick`]), kept to the test's own thread so a
+    /// test running beside it never sees it, as it would an environment
+    /// variable.
+    static TEST_ENCLOSING_TICK: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The tick this process runs, and its id, once `koto next` minted it
@@ -9987,6 +10191,41 @@ mod tests {
         std::fs::create_dir_all(&session_dir).unwrap();
         backend.begin_tick(id);
         assert_eq!(sync_stamp::tick_id(&session_dir), None);
+    }
+
+    /// A push stamps the current tick without a listing in hand (`put_state`
+    /// drops it first), and the rest of the tick trusts that stamp's manifest
+    /// ETag without asking the bucket. A flush pushes without pulling, so the
+    /// ETag may be one no listing of this tick showed: the push drops it
+    /// unless the stamp it replaces already carried the current tick.
+    #[test]
+    fn a_push_keeps_a_manifest_etag_only_when_its_tick_checked_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = test_cloud_backend(dir.path());
+        let id = "push-manifest-etag-tick";
+        let session_dir = backend.local.session_dir(id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        sync_stamp::write_tick_id(&session_dir, "tick-now");
+        TEST_ENCLOSING_TICK.with(|t| *t.borrow_mut() = Some(id.to_string()));
+        for (verified, kept) in [("tick-before", false), ("tick-now", true)] {
+            Stamp {
+                state_key: backend.state_key(id),
+                manifest_etag: Some("\"manifest-seen-earlier\"".to_string()),
+                verified_tick: Some(verified.to_string()),
+                ..Stamp::default()
+            }
+            .save(&session_dir);
+            backend.record_synced(id, Some("\"state-pushed\""), b"pushed bytes", false);
+            let stamp = backend.stamp(id).unwrap();
+            assert_eq!(stamp.verified_tick.as_deref(), Some("tick-now"));
+            assert_eq!(
+                stamp.manifest_etag.is_some(),
+                kept,
+                "a push over a stamp verified in {verified}: manifest_etag {:?}",
+                stamp.manifest_etag
+            );
+        }
+        TEST_ENCLOSING_TICK.with(|t| *t.borrow_mut() = None);
     }
 
     /// A backend running under the prefix of directory `workspace`, and the

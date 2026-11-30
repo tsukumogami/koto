@@ -391,6 +391,51 @@ fn a_pull_by_the_sessions_own_tick_is_logged_and_pushed() {
     );
 }
 
+/// A tick that pulls its session's state file, rather than finding it
+/// current, still reads a manifest another host moved: the stamp the pull
+/// writes carries the tick, and the tick's reads trust its manifest ETag
+/// without asking the bucket, so an ETag the listing no longer shows must
+/// not survive the pull.
+#[test]
+fn a_tick_that_pulls_its_state_reads_a_manifest_another_host_moved() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, true);
+    h.init(
+        WORKER,
+        &format!("koto context get {WORKER} k.md > /dev/null"),
+    );
+    h.add(WORKER, "k.md", b"the value");
+    change_key_elsewhere(&s3, &h, WORKER, b"changed elsewhere");
+    // The stamp no longer names the bucket's state file, so the tick's check
+    // fetches it instead of finding the local copy current.
+    let stamp_path = h.session_dir(WORKER).join("cloud-sync.json");
+    let mut stamp: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stamp_path).unwrap()).unwrap();
+    assert!(
+        !stamp["manifest_etag"].is_null(),
+        "the add recorded the manifest's ETag: {stamp}"
+    );
+    stamp["state_etag"] = "not-the-buckets".into();
+    std::fs::write(&stamp_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
+
+    h.ok(&["next", WORKER]);
+
+    let remote = String::from_utf8(
+        s3.object(&format!(
+            "{}/{WORKER}/koto-{WORKER}.state.jsonl",
+            h.prefix()
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        remote.lines().any(|l| l.contains("\"context_added\"")
+            && l.contains("\"k.md\"")
+            && l.contains("\"writer\":\"sync\"")),
+        "the tick read the moved manifest and pulled the key: {remote}"
+    );
+}
+
 /// A read of a session by anything but its own tick is spooled beside it
 /// on this host: never in its log, never in the bucket.
 #[test]

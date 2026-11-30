@@ -1850,3 +1850,164 @@ fn resolve_keep_local_reports_a_key_that_does_not_go_up() {
     );
     assert!(owed_keys(&h).is_empty());
 }
+
+/// The keys `cloud-ctx-synced.json` records as synced for the session.
+fn synced_keys(h: &Host) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(h.session_dir().join("cloud-ctx-synced.json")) else {
+        return Vec::new();
+    };
+    let synced: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    synced["keys"]
+        .as_object()
+        .map(|keys| keys.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// The keys the bucket's manifest of the session lists.
+fn bucket_manifest_keys(s3: &FakeS3, h: &Host) -> Vec<String> {
+    s3.object(&h.key("ctx/manifest.json"))
+        .map(|b| serde_json::from_slice::<serde_json::Value>(&b).unwrap())
+        .and_then(|m| m["keys"].as_object().map(|k| k.keys().cloned().collect()))
+        .unwrap_or_default()
+}
+
+/// koto#838, the lost write. A context add uploads its key and a manifest
+/// naming it, and records the key as synced once its own manifest PUT
+/// returns. Another writer's manifest, built before the key existed, lands
+/// after that PUT: the bucket's manifest no longer names the key, yet
+/// `cloud-ctx-synced.json` lists it, and no later state sync puts it back.
+/// The sequence is the one the issue's timestamps show: a manifest without
+/// the key, the key written, then the synced record naming it.
+///
+/// Red until the add records a key as synced only once the bucket's
+/// manifest lists it, and a later sync puts back a key the manifest lacks.
+#[test]
+fn a_manifest_overwritten_after_an_add_does_not_leave_the_key_recorded_as_synced() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    let out = h.add("base.md", b"base");
+    assert!(out.ok(), "add base.md: {}", out.describe());
+    let manifest_key = h.key("ctx/manifest.json");
+    let stale = s3
+        .object(&manifest_key)
+        .expect("the first add put a manifest in the bucket");
+
+    // The racing writer's manifest, which lacks late.md, lands right after
+    // the add's own manifest PUT.
+    s3.put_after("PUT", &manifest_key, &manifest_key, &stale);
+    let out = h.add("late.md", b"late");
+    assert!(out.ok(), "add late.md: {}", out.describe());
+    assert!(s3.object(&h.key("ctx/late.md")).is_some());
+
+    let synced = synced_keys(&h);
+    let listed = bucket_manifest_keys(&s3, &h);
+    assert!(
+        !synced.contains(&"late.md".to_string()) || listed.contains(&"late.md".to_string()),
+        "cloud-ctx-synced.json lists late.md, which the bucket's manifest lacks: synced \
+         {synced:?}, manifest {listed:?}"
+    );
+
+    // The next state sync puts the key back in the manifest, and leaves the
+    // synced record and the manifest naming the same keys.
+    let out = h.next();
+    assert!(out.ok(), "next: {}", out.describe());
+    let listed = bucket_manifest_keys(&s3, &h);
+    assert!(
+        listed.contains(&"late.md".to_string()),
+        "a later sync left late.md out of the bucket's manifest: {listed:?}"
+    );
+    let mut synced = synced_keys(&h);
+    synced.sort();
+    let mut listed = listed;
+    listed.sort();
+    assert_eq!(synced, listed, "the synced record and the manifest differ");
+    assert_remote_consistent(&s3, &h);
+}
+
+/// The `manifest_etag` the session's stamp (`cloud-sync.json`) records.
+fn stamp_manifest_etag(h: &Host) -> Option<String> {
+    let bytes = std::fs::read(h.session_dir().join("cloud-sync.json")).ok()?;
+    let stamp: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    stamp["manifest_etag"].as_str().map(str::to_string)
+}
+
+/// koto#838: once a manifest exists, the stamp's `manifest_etag` holds the
+/// ETag of the manifest last written and read back, never `null`.
+#[test]
+fn a_context_add_records_the_bucket_manifests_etag() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    let manifest_key = h.key("ctx/manifest.json");
+    for key in ["first.md", "second.md"] {
+        let out = h.add(key, key.as_bytes());
+        assert!(out.ok(), "add {key}: {}", out.describe());
+        assert_eq!(
+            stamp_manifest_etag(&h),
+            s3.etag_of(&manifest_key),
+            "after adding {key}, the stamp's manifest_etag is the bucket manifest's"
+        );
+    }
+    let out = h.next();
+    assert!(out.ok(), "next: {}", out.describe());
+    assert!(s3.etag_of(&manifest_key).is_some());
+    assert_eq!(
+        stamp_manifest_etag(&h),
+        s3.etag_of(&manifest_key),
+        "after the next sync, the stamp's manifest_etag is the bucket manifest's"
+    );
+}
+
+/// koto#838, the read side. An import reads the source from the bucket
+/// alone. When the bucket's manifest lacks a key the bucket's state log
+/// records as added, a copy made from it would come up without the key and
+/// say nothing, so the import fails naming the key instead.
+#[test]
+fn an_import_whose_source_manifest_lacks_a_key_the_log_adds_fails_naming_it() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3);
+    a.init("true");
+    let out = a.add("base.md", b"base");
+    assert!(out.ok(), "add base.md: {}", out.describe());
+    let manifest_key = a.key("ctx/manifest.json");
+    let stale = s3
+        .object(&manifest_key)
+        .expect("the first add put a manifest in the bucket");
+    let out = a.add("late.md", b"late");
+    assert!(out.ok(), "add late.md: {}", out.describe());
+    let out = a.koto(&["status", NAME]);
+    assert!(out.ok(), "status: {}", out.describe());
+    let log = String::from_utf8(s3.object(&a.state_key()).unwrap()).unwrap();
+    assert!(
+        log.contains("\"late.md\""),
+        "the bucket's state log records late.md as added: {log}"
+    );
+
+    // Another writer's manifest, built before late.md existed, replaces the
+    // bucket's.
+    s3.put(&manifest_key, &stale);
+
+    let b = Host::new(&s3);
+    let ws = a.ws.to_string_lossy().into_owned();
+    let out = b.koto(&["session", "import", NAME, "--from", &ws, "--trust-template"]);
+    assert_eq!(out.code, Some(1), "{}", out.describe());
+    let error = &out.json()["error"];
+    assert_eq!(
+        error["code"],
+        "import_source_unreadable",
+        "{}",
+        out.describe()
+    );
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("late.md"),
+        "the refusal names the missing key: {}",
+        out.describe()
+    );
+    assert!(
+        !message.contains("base.md"),
+        "the refusal names only the missing key: {}",
+        out.describe()
+    );
+}
