@@ -36,7 +36,9 @@ use super::body::{self, BasisRef, DecisionBody, PathStep, Refusal, Request, Sess
 use super::decider::{Authority, Decider};
 use super::read::{self, Entry};
 use super::store::{self, Area};
-use super::{chain, codes, marker, DecisionError, FORMAT_VERSION};
+use super::{
+    chain, codes, marker, DecisionError, AIMED_AREA, DECISIONS_AREA, FORMAT_VERSION, PACKS_AREA,
+};
 use crate::session::{Backend, SessionBackend};
 
 /// The standing a recorded reversal carries.
@@ -147,8 +149,8 @@ pub struct Index {
 struct Lazy {
     /// Sessions read from the bucket in full.
     full: std::collections::BTreeSet<String>,
-    /// Every local session's aimed area listed, so every target's records
-    /// are held wherever they are.
+    /// The aimed area of every local session not already read in full
+    /// listed, so every target's records are held wherever they are.
     swept: bool,
     /// Every local session read in full.
     all: bool,
@@ -158,8 +160,12 @@ struct Lazy {
 /// The bucket listings [`Index::printing`] has made so far.
 #[derive(Default)]
 struct Got {
-    full: BTreeMap<String, store::Chunk>,
-    /// Each local session's whole `koto/aimed/` area, by session name.
+    /// Each session read in full, by name: one listing of its three areas,
+    /// or, for a session the sweep listed first, its `koto/decisions` and
+    /// `koto/packs` listings, read beside the aimed one held in `aimed`.
+    full: BTreeMap<String, Vec<store::Chunk>>,
+    /// The sweep's `koto/aimed` listing of each local session not read in
+    /// full when it ran, by session name.
     aimed: BTreeMap<String, store::Chunk>,
     swept: bool,
     all: bool,
@@ -252,8 +258,10 @@ impl Index {
     /// bucket in full, and the first lookup of any target's reversals,
     /// answers or pass-ups sweeps every other local session's whole
     /// `koto/aimed/` area, one listing each however many targets are
-    /// asked for, since such a record counts wherever it is held. So a
-    /// call costs at most the full scan's listings, never more per target.
+    /// asked for, since such a record counts wherever it is held. A
+    /// session swept and then needed in full has only its other two areas
+    /// listed, so no area is listed twice and a call costs at most the
+    /// full scan's listings, never more per target.
     /// `print` runs again until it asks for nothing more. On valid data
     /// its answer is the full scan's; a session it reads only the aimed
     /// area of can't be marked unreadable by its other areas (a failed
@@ -297,8 +305,19 @@ impl Index {
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect();
+            let fail = |e: anyhow::Error| format!("{e:#}");
+            let aimed = &got.aimed;
             let listed = concurrently(sessions, |s| {
-                cloud.decision_objects(s).map_err(|e| format!("{e:#}"))
+                if aimed.contains_key(s) {
+                    // The sweep already listed its aimed area, so each
+                    // session is listed at most once per area.
+                    Vec::from(
+                        [DECISIONS_AREA, PACKS_AREA]
+                            .map(|a| cloud.area_objects(s, a).map_err(fail)),
+                    )
+                } else {
+                    vec![cloud.decision_objects(s).map_err(fail)]
+                }
             });
             got.full.extend(listed);
             if !asked.targets.is_empty() && !got.swept {
@@ -309,9 +328,8 @@ impl Index {
                         .filter(|s| !got.full.contains_key(*s))
                         .cloned()
                         .collect();
-                    let listed = concurrently(jobs, |s| {
-                        cloud.aimed_objects(s).map_err(|e| format!("{e:#}"))
-                    });
+                    let listed =
+                        concurrently(jobs, |s| cloud.area_objects(s, AIMED_AREA).map_err(fail));
                     got.aimed.extend(listed);
                 }
             }
@@ -340,9 +358,16 @@ impl Index {
         let sessions = local
             .iter()
             .map(|s| {
-                let chunks: Vec<&store::Chunk> = match got.full.get(s) {
-                    Some(c) => vec![c],
-                    None => got.aimed.get(s).into_iter().collect(),
+                // Merged in the full scan's area order, decisions, aimed
+                // and packs, so the entries and any failure read as it
+                // reads them.
+                let chunks: Vec<&store::Chunk> = match (got.full.get(s), got.aimed.get(s)) {
+                    (Some(full), Some(aimed)) => match full.as_slice() {
+                        [decisions, packs] => vec![decisions, aimed, packs],
+                        other => other.iter().collect(),
+                    },
+                    (Some(full), None) => full.iter().collect(),
+                    (None, aimed) => aimed.into_iter().collect(),
                 };
                 (s.clone(), read(s, &chunks))
             })
@@ -352,7 +377,7 @@ impl Index {
             .full
             .iter()
             .filter(|(s, _)| !local.contains(s))
-            .map(|(s, c)| (s.clone(), read(s, &[c])))
+            .map(|(s, c)| (s.clone(), read(s, &c.iter().collect::<Vec<_>>())))
             .collect();
         index.lazy = Some(Lazy {
             full: got.full.keys().cloned().collect(),
@@ -442,7 +467,9 @@ impl Index {
     }
 
     /// `session`'s entries: from the scan, or read now (bucket included)
-    /// for a session this host holds no copy of.
+    /// for a session this host holds no copy of. A lazy index
+    /// ([`Index::printing`]) holds only what it has read so far: it
+    /// answers from that and reads the rest on its next pass.
     pub fn entries(&self, backend: &Backend, session: &str) -> Vec<Entry> {
         self.need_session(session);
         match self.sessions.get(session).or(self.extra.get(session)) {
@@ -534,7 +561,8 @@ impl Index {
         out
     }
 
-    /// Every session the scan read, with its entries.
+    /// Every session the scan read, with its entries; on a lazy index,
+    /// what it has read so far, all of it read in full on its next pass.
     pub fn sessions(&self) -> &BTreeMap<String, Vec<Entry>> {
         self.need_all();
         &self.sessions
