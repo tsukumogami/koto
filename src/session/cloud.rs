@@ -606,6 +606,12 @@ impl CloudBackend {
         if self.probes.read_only {
             return None;
         }
+        #[cfg(test)]
+        {
+            if let Some(tick) = TEST_ENCLOSING_TICK.with(|t| t.borrow().clone()) {
+                return Some(tick);
+            }
+        }
         reentrancy::enclosing_tick()
     }
 
@@ -9656,6 +9662,16 @@ fn header_anchor(state: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A unit test's stand-in for the enclosing tick's session
+    /// ([`reentrancy::enclosing_tick`]), kept to the test's own thread so a
+    /// test running beside it never sees it, as it would an environment
+    /// variable.
+    static TEST_ENCLOSING_TICK: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The tick this process runs, and its id, once `koto next` minted it
 /// ([`CloudBackend::mint_tick`]).
 static MINTED_TICK: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
@@ -10154,6 +10170,41 @@ mod tests {
         std::fs::create_dir_all(&session_dir).unwrap();
         backend.begin_tick(id);
         assert_eq!(sync_stamp::tick_id(&session_dir), None);
+    }
+
+    /// A push stamps the current tick without a listing in hand (`put_state`
+    /// drops it first), and the rest of the tick trusts that stamp's manifest
+    /// ETag without asking the bucket. A flush pushes without pulling, so the
+    /// ETag may be one no listing of this tick showed: the push drops it
+    /// unless the stamp it replaces already carried the current tick.
+    #[test]
+    fn a_push_keeps_a_manifest_etag_only_when_its_tick_checked_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = test_cloud_backend(dir.path());
+        let id = "push-manifest-etag-tick";
+        let session_dir = backend.local.session_dir(id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        sync_stamp::write_tick_id(&session_dir, "tick-now");
+        TEST_ENCLOSING_TICK.with(|t| *t.borrow_mut() = Some(id.to_string()));
+        for (verified, kept) in [("tick-before", false), ("tick-now", true)] {
+            Stamp {
+                state_key: backend.state_key(id),
+                manifest_etag: Some("\"manifest-seen-earlier\"".to_string()),
+                verified_tick: Some(verified.to_string()),
+                ..Stamp::default()
+            }
+            .save(&session_dir);
+            backend.record_synced(id, Some("\"state-pushed\""), b"pushed bytes", false);
+            let stamp = backend.stamp(id).unwrap();
+            assert_eq!(stamp.verified_tick.as_deref(), Some("tick-now"));
+            assert_eq!(
+                stamp.manifest_etag.is_some(),
+                kept,
+                "a push over a stamp verified in {verified}: manifest_etag {:?}",
+                stamp.manifest_etag
+            );
+        }
+        TEST_ENCLOSING_TICK.with(|t| *t.borrow_mut() = None);
     }
 
     /// A backend running under the prefix of directory `workspace`, and the
