@@ -147,9 +147,9 @@ pub struct Index {
 struct Lazy {
     /// Sessions read from the bucket in full.
     full: std::collections::BTreeSet<String>,
-    /// Target session ids whose aimed records every local session was
-    /// listed for.
-    swept: std::collections::BTreeSet<String>,
+    /// Every local session's aimed area listed, so every target's records
+    /// are held wherever they are.
+    swept: bool,
     /// Every local session read in full.
     all: bool,
     asked: std::cell::RefCell<Asked>,
@@ -159,8 +159,9 @@ struct Lazy {
 #[derive(Default)]
 struct Got {
     full: BTreeMap<String, store::Chunk>,
-    aimed: BTreeMap<(String, String), store::Chunk>,
-    swept: std::collections::BTreeSet<String>,
+    /// Each local session's whole `koto/aimed/` area, by session name.
+    aimed: BTreeMap<String, store::Chunk>,
+    swept: bool,
     all: bool,
 }
 
@@ -248,12 +249,22 @@ impl Index {
     /// would give it, reading from the bucket only what `print` looks up
     /// (koto#837). Under the cloud backend `print` first runs over the
     /// local copies; each session a lookup needs is then read from the
-    /// bucket in full, and each target session id whose reversals,
-    /// answers or pass-ups a lookup needs is swept, one `koto/aimed/<id>/`
-    /// listing per other local session, since such a record counts
-    /// wherever it is held. `print` runs again until it asks for nothing
-    /// more, so its answer is the full scan's. Each read happens once per
-    /// call, [`SCAN_WORKERS`] at a time, and nothing is kept after it.
+    /// bucket in full, and the first lookup of any target's reversals,
+    /// answers or pass-ups sweeps every other local session's whole
+    /// `koto/aimed/` area, one listing each however many targets are
+    /// asked for, since such a record counts wherever it is held. So a
+    /// call costs at most the full scan's listings, never more per target.
+    /// `print` runs again until it asks for nothing more. On valid data
+    /// its answer is the full scan's; a session it reads only the aimed
+    /// area of can't be marked unreadable by its other areas (a failed
+    /// listing there, or an id duplicated across areas in the bucket),
+    /// which the full scan would show. Each read happens once per call,
+    /// [`SCAN_WORKERS`] at a time, and nothing is kept after it.
+    ///
+    /// The index's lookups (`entries`, `find`, `reversals_of`,
+    /// `answers_of`, `readdresses_of`, `holders`, `sessions`) record what
+    /// they lacked through the `need_*` hooks; a new lookup that reads the
+    /// index's maps must call one too, or a lazy answer can miss records.
     pub fn printing<T>(backend: &Backend, print: impl Fn(&Index) -> T) -> T {
         let Backend::Cloud(cloud) = backend else {
             return print(&Self::scan(backend, true));
@@ -273,7 +284,7 @@ impl Index {
             if asked.is_empty() {
                 return out;
             }
-            let before = (got.full.len(), got.swept.len(), got.all);
+            let before = (got.full.len(), got.swept, got.all);
             let sessions: Vec<String> = if asked.all {
                 got.all = true;
                 local.iter().chain(&asked.sessions).cloned().collect()
@@ -290,30 +301,25 @@ impl Index {
                 cloud.decision_objects(s).map_err(|e| format!("{e:#}"))
             });
             got.full.extend(listed);
-            let targets: Vec<String> = asked
-                .targets
-                .into_iter()
-                .filter(|t| !got.swept.contains(t))
-                .collect();
-            if !got.all {
-                let jobs: Vec<(String, String)> = targets
-                    .iter()
-                    .flat_map(|t| {
-                        local
-                            .iter()
-                            .filter(|s| !got.full.contains_key(*s))
-                            .map(move |s| (s.clone(), t.clone()))
-                    })
-                    .collect();
-                let listed = concurrently(jobs, |(s, t)| {
-                    cloud
-                        .aimed_objects(s, std::slice::from_ref(t))
-                        .map_err(|e| format!("{e:#}"))
-                });
-                got.aimed.extend(listed);
+            if !asked.targets.is_empty() && !got.swept {
+                got.swept = true;
+                if !got.all {
+                    let jobs: Vec<String> = local
+                        .iter()
+                        .filter(|s| !got.full.contains_key(*s))
+                        .cloned()
+                        .collect();
+                    let listed = concurrently(jobs, |s| {
+                        cloud.aimed_objects(s).map_err(|e| format!("{e:#}"))
+                    });
+                    got.aimed.extend(listed);
+                }
             }
-            got.swept.extend(targets);
-            if before == (got.full.len(), got.swept.len(), got.all) {
+            // Each pass that asks for more grows one of these, and each
+            // is bounded (every session read in full, the sweep done), so
+            // the loop ends; a pass that grows none asked only for what
+            // can't be read, and its answer is the last.
+            if before == (got.full.len(), got.swept, got.all) {
                 return out;
             }
         }
@@ -336,11 +342,7 @@ impl Index {
             .map(|s| {
                 let chunks: Vec<&store::Chunk> = match got.full.get(s) {
                     Some(c) => vec![c],
-                    None => got
-                        .swept
-                        .iter()
-                        .filter_map(|t| got.aimed.get(&(s.clone(), t.clone())))
-                        .collect(),
+                    None => got.aimed.get(s).into_iter().collect(),
                 };
                 (s.clone(), read(s, &chunks))
             })
@@ -354,7 +356,7 @@ impl Index {
             .collect();
         index.lazy = Some(Lazy {
             full: got.full.keys().cloned().collect(),
-            swept: got.swept.clone(),
+            swept: got.swept,
             all: got.all,
             asked: Default::default(),
         });
@@ -374,7 +376,7 @@ impl Index {
     /// id), wherever it is held.
     fn need_target(&self, target: &str) {
         if let Some(l) = &self.lazy {
-            if !l.all && !l.swept.contains(target) {
+            if !l.all && !l.swept {
                 l.asked.borrow_mut().targets.insert(target.to_string());
             }
         }

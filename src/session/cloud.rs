@@ -3362,22 +3362,16 @@ impl CloudBackend {
     }
 
     /// The bucket's reversals and other records session `id` holds aimed
-    /// at the sessions whose ids are `targets`: the objects under
-    /// `ctx/koto/aimed/<target>/`, one listing per target, read as
-    /// [`Self::decision_objects`] reads them. A read that prints those
-    /// targets' decisions needs nothing else from a session it doesn't
+    /// at any session: every object under `ctx/koto/aimed/`, in one
+    /// listing whatever the number of targets, read, capped and refused
+    /// exactly as [`Self::decision_objects`] reads that area. A read that
+    /// prints decisions needs nothing else from a session it doesn't
     /// print (koto#837).
     pub(crate) fn aimed_objects(
         &self,
         id: &str,
-        targets: &[String],
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
-        self.objects_under(
-            id,
-            targets
-                .iter()
-                .map(|t| format!("{}/{t}", crate::decisions::AIMED_AREA)),
-        )
+        self.objects_under(id, [crate::decisions::AIMED_AREA.to_string()])
     }
 
     fn objects_under(

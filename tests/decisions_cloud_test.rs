@@ -595,14 +595,18 @@ fn listings(s3: &FakeS3) -> Vec<(String, String)> {
     out
 }
 
-/// What a read printing `printed` alone may list: every decision area of
-/// `printed`, and the records aimed at session id `aimed` in each of
-/// `others`, once each.
-fn printing_cost(printed: &str, aimed: &str, others: &[String]) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = ["aimed", "decisions", "packs"]
+/// What a read printing the sessions `printed` may list: every decision
+/// area of each, and the aimed area of each of `others`, once each,
+/// however many targets the printing looks up.
+fn printing_cost(printed: &[&str], others: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = printed
         .iter()
-        .map(|a| (printed.to_string(), a.to_string()))
-        .chain(others.iter().map(|s| (s.clone(), format!("aimed/{aimed}"))))
+        .flat_map(|p| {
+            ["aimed", "decisions", "packs"]
+                .iter()
+                .map(move |a| (p.to_string(), a.to_string()))
+        })
+        .chain(others.iter().map(|s| (s.clone(), "aimed".to_string())))
         .collect();
     out.sort();
     out
@@ -610,8 +614,8 @@ fn printing_cost(printed: &str, aimed: &str, others: &[String]) -> Vec<(String, 
 
 /// koto#837: `decisions show` and a filtered `decisions list` read every
 /// decision area of the session they print and, of every other session the
-/// host holds, only the records aimed at the printed one, which is all that
-/// can change its status. Before the fix the read listed every area of
+/// host holds, only the aimed area, which holds all that can change a
+/// printed decision's status. Before the fix the read listed every area of
 /// every local session, so it grew with the store.
 #[test]
 fn show_and_list_list_the_bucket_for_the_named_session_only() {
@@ -628,12 +632,8 @@ fn show_and_list_list_the_bucket_for_the_named_session_only() {
     }
     let out = first.record(&ws, "what=a");
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
-    let id = out.json()["decision"]["session"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
     let others: Vec<String> = (0..UNRELATED).map(|i| format!("other-{i}")).collect();
-    let expected = printing_cost(NAME, &id, &others);
+    let expected = printing_cost(&[NAME], &others);
 
     // Held locally.
     s3.clear_requests();
@@ -654,7 +654,7 @@ fn show_and_list_list_the_bucket_for_the_named_session_only() {
         second.ok(&ws, &["init", s, "--template", TEMPLATE_FILE]);
     }
     assert!(second.local_decisions().is_empty());
-    let expected = printing_cost(NAME, &id, &mine);
+    let expected = printing_cost(&[NAME], &mine);
     s3.clear_requests();
     let shown = second.ok(&ws, &["decisions", "show", NAME, "000000000001"]);
     assert_eq!(shown["decision"]["subject"]["what"], "a", "{shown}");
@@ -664,6 +664,81 @@ fn show_and_list_list_the_bucket_for_the_named_session_only() {
     let listing = second.ok(&ws, &["decisions", "list", NAME, "--format", "v1"]);
     assert_eq!(ids(&listing), ["000000000001"], "{listing}");
     assert_eq!(listings(&s3), expected, "list listed");
+}
+
+/// koto#837: a `--below` list of escalations, the read a question's
+/// pending check makes, prints decisions of several sessions and so looks
+/// up several targets' reversals. It still lists each other session's
+/// aimed area once, not once per target, so it never costs more than the
+/// full scan did.
+#[test]
+fn a_below_list_of_escalations_lists_each_other_session_once() {
+    let s3 = FakeS3::start(BUCKET);
+    let shared = tempfile::TempDir::new().unwrap();
+    let ws = workspace(shared.path());
+    let host = Host::new(&s3);
+    host.ok(&ws, &["init", "director", "--template", TEMPLATE_FILE]);
+    let workers = ["worker-0", "worker-1", "worker-2"];
+    for w in workers {
+        host.ok(
+            &ws,
+            &[
+                "init",
+                w,
+                "--template",
+                TEMPLATE_FILE,
+                "--dispatched-by",
+                "director",
+            ],
+        );
+        host.ok(
+            &ws,
+            &[
+                "decisions",
+                "record",
+                w,
+                "--kind",
+                "escalate",
+                "--outcome",
+                "escalated",
+                "--subject",
+                "question=q1",
+                "--subject",
+                "text=which?",
+                "--subject",
+                "recipient=session:director",
+                "--by",
+                "session",
+            ],
+        );
+    }
+    let others: Vec<String> = (0..UNRELATED).map(|i| format!("other-{i}")).collect();
+    for s in &others {
+        host.ok(&ws, &["init", s, "--template", TEMPLATE_FILE]);
+    }
+
+    s3.clear_requests();
+    let listed = host.ok(
+        &ws,
+        &[
+            "decisions",
+            "list",
+            "director",
+            "--below",
+            "--kind",
+            "escalate",
+            "--format",
+            "v1",
+        ],
+    );
+    assert_eq!(listed["decisions"]["count"], 3, "{listed}");
+    let mut printed = vec!["director"];
+    printed.extend(workers);
+    assert_eq!(
+        listings(&s3),
+        printing_cost(&printed, &others),
+        "a below list of escalations listed"
+    );
 }
 
 /// Delete this host's copy of the record `id` that `holder` keeps aimed
