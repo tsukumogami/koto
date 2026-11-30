@@ -3037,16 +3037,8 @@ impl CloudBackend {
         // that can't answer is an error rather than the local copy, and so
         // is a copy that isn't there.
         let strict = !home.own_workspace;
-        let remote_etag = match self.probe(id) {
-            Ok(probe) => match probe.state_etag {
-                Some(etag) => etag,
-                None if strict => {
-                    return Err(anyhow::Error::new(
-                        self.copy_mismatch(id, &home, None, true),
-                    ))
-                }
-                None => return Ok(()), // Not in the bucket: use local.
-            },
+        let probe = match self.probe(id) {
+            Ok(probe) => probe,
             Err(e) if strict => {
                 return Err(e.context(format!(
                     "cloud sync: the bucket's copy of session '{}' under prefix {} couldn't be \
@@ -3059,8 +3051,17 @@ impl CloudBackend {
                 return Ok(());
             }
         };
+        let remote_etag = match probe.state_etag {
+            Some(etag) => etag,
+            None if strict => {
+                return Err(anyhow::Error::new(
+                    self.copy_mismatch(id, &home, None, true),
+                ))
+            }
+            None => return Ok(()), // Not in the bucket: use local.
+        };
         let state_path = self.local.session_dir(id).join(state_file_name(id));
-        if let Some(stamp) = stamp {
+        if let Some(mut stamp) = stamp {
             if !remote_etag.is_empty()
                 && stamp.state_etag.as_deref() == Some(remote_etag.as_str())
                 // The bucket still holds what this host synced, and the
@@ -3069,6 +3070,13 @@ impl CloudBackend {
                 && std::fs::read(&state_path)
                     .is_ok_and(|local| stamp.matches(&local) || stamp.extended_by(&local))
             {
+                // The rest of the tick trusts the stamp's manifest ETag and
+                // the copy beside it without asking the bucket, so one that
+                // no longer matches the listing's is dropped here: another
+                // host may have moved the manifest since this host wrote it.
+                if stamp.manifest_etag != probe.manifest_etag {
+                    stamp.manifest_etag = None;
+                }
                 self.mark_verified(id, stamp);
                 return Ok(());
             }
