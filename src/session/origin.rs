@@ -156,12 +156,15 @@ pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<Origin
 /// read is kept as its message and fails every later ask the same way.
 struct Reads<'s, S> {
     store: &'s S,
-    links: RefCell<HashMap<(String, LinkKind), Kept<Vec<Link>>>>,
+    links: RefCell<LinkReads>,
     anchors: RefCell<HashMap<String, Kept<Origin>>>,
 }
 
 /// A read [`Reads`] keeps: its answer, or the message of its failure.
 type Kept<T> = Result<T, String>;
+
+/// Each session's links of one kind, as [`Reads`] keeps them.
+type LinkReads = HashMap<(String, LinkKind), Kept<Vec<Link>>>;
 
 impl<'s, S: OriginStore> Reads<'s, S> {
     fn new(store: &'s S) -> Self {
