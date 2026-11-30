@@ -990,3 +990,135 @@ fn the_read_goes_through_the_configured_store_and_not_the_local_files() {
     );
     assert!(!Path::new("/nonexistent/koto-origin-remote-double").exists());
 }
+
+// ===== The cost of the downward walk =====
+
+/// A local store that counts the reads [`below`] makes: each event-log
+/// read by session, and each key listing by session and prefix.
+struct Counted {
+    inner: LocalBackend,
+    events: Mutex<BTreeMap<String, usize>>,
+    listings: Mutex<BTreeMap<(String, String), usize>>,
+}
+
+impl SessionBackend for Counted {
+    fn create(&self, id: &str) -> anyhow::Result<PathBuf> {
+        self.inner.create(id)
+    }
+    fn session_dir(&self, id: &str) -> PathBuf {
+        self.inner.session_dir(id)
+    }
+    fn exists(&self, id: &str) -> bool {
+        self.inner.exists(id)
+    }
+    fn cleanup(&self, id: &str) -> anyhow::Result<()> {
+        self.inner.cleanup(id)
+    }
+    fn list(&self) -> anyhow::Result<Vec<crate::session::SessionInfo>> {
+        self.inner.list()
+    }
+    fn append_header(&self, id: &str, header: &StateFileHeader) -> anyhow::Result<()> {
+        self.inner.append_header(id, header)
+    }
+    fn append_event(&self, id: &str, payload: &EventPayload, ts: &str) -> anyhow::Result<()> {
+        self.inner.append_event(id, payload, ts)
+    }
+    fn init_state_file(
+        &self,
+        id: &str,
+        header: StateFileHeader,
+        events: Vec<Event>,
+    ) -> Result<(), SessionError> {
+        self.inner.init_state_file(id, header, events)
+    }
+    fn read_events(&self, id: &str) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {
+        *self
+            .events
+            .lock()
+            .unwrap()
+            .entry(id.to_string())
+            .or_default() += 1;
+        self.inner.read_events(id)
+    }
+    fn read_header(&self, id: &str) -> anyhow::Result<StateFileHeader> {
+        self.inner.read_header(id)
+    }
+    fn ensure_pushed(&self, id: &str) -> Result<(), SessionError> {
+        self.inner.ensure_pushed(id)
+    }
+    fn relocate(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        self.inner.relocate(from, to)
+    }
+    fn lock_state_file(&self, id: &str) -> Result<crate::session::SessionLock, SessionError> {
+        self.inner.lock_state_file(id)
+    }
+}
+
+impl OriginStore for Counted {
+    fn read_key(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+        self.inner.get(session, key)
+    }
+}
+
+impl ContextStore for Counted {
+    fn add(&self, session: &str, key: &str, content: &[u8]) -> anyhow::Result<()> {
+        self.inner.add(session, key, content)
+    }
+    fn get(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+        self.inner.get(session, key)
+    }
+    fn ctx_exists(&self, session: &str, key: &str) -> bool {
+        self.inner.ctx_exists(session, key)
+    }
+    fn remove(&self, session: &str, key: &str) -> anyhow::Result<()> {
+        self.inner.remove(session, key)
+    }
+    fn list_keys(&self, session: &str, prefix: Option<&str>) -> anyhow::Result<Vec<String>> {
+        *self
+            .listings
+            .lock()
+            .unwrap()
+            .entry((session.to_string(), prefix.unwrap_or("").to_string()))
+            .or_default() += 1;
+        self.inner.list_keys(session, prefix)
+    }
+}
+
+/// koto#837: the walk under `decisions open --at` reads each session's
+/// links once per kind, and each anchor's log once however many sessions
+/// it holds. Before the fix it read a held session's held-by links twice
+/// and its anchor's whole log once per held session, so the walk over a
+/// store grew with sessions times their anchors' logs.
+#[test]
+fn the_downward_walk_reads_each_anchor_once_and_each_link_kind_once() {
+    const HELD: usize = 12;
+    let (_tmp, b) = backend();
+    anchor::open(&b, &req("h1", Some("anchor-coord"))).unwrap();
+    let mut sessions = vec!["anchor-h1".to_string()];
+    for i in 0..HELD {
+        let name = format!("w{i}");
+        make_session(&b, &name);
+        anchor::hold(&b, &name, "anchor-h1", "init").unwrap();
+        sessions.push(name);
+    }
+    let store = Counted {
+        inner: b,
+        events: Mutex::new(BTreeMap::new()),
+        listings: Mutex::new(BTreeMap::new()),
+    };
+    let positions = std::collections::BTreeSet::from(["anchor-coord".to_string()]);
+
+    let got = below(&store, &sessions, &positions);
+
+    let want: std::collections::BTreeSet<String> = sessions.iter().cloned().collect();
+    assert_eq!(got, want);
+    let events = store.events.lock().unwrap();
+    assert_eq!(
+        events.get("anchor-h1").copied(),
+        Some(1),
+        "the anchor's log was read {events:?}"
+    );
+    let listings = store.listings.lock().unwrap();
+    let repeated: Vec<_> = listings.iter().filter(|(_, n)| **n > 1).collect();
+    assert!(repeated.is_empty(), "listed more than once: {repeated:?}");
+}

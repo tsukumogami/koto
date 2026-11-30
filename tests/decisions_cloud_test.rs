@@ -562,3 +562,90 @@ fn show_and_attempts_agree_on_a_provisional_judgments_review() {
         "{listed}"
     );
 }
+
+/// Unrelated sessions each host holds beside the one read.
+const UNRELATED: usize = 6;
+
+/// The sessions whose decision areas (`koto/decisions/`, `koto/aimed/`,
+/// `koto/packs/`) the endpoint was asked to list, in arrival order, one
+/// name per listing request.
+fn sessions_listed(s3: &FakeS3) -> Vec<String> {
+    s3.requests()
+        .into_iter()
+        .filter_map(|r| r.list_prefix)
+        .filter_map(|p| {
+            let (head, area) = p.split_once("/ctx/koto/")?;
+            let area = area.trim_end_matches('/');
+            if !["decisions", "aimed", "packs"].contains(&area) {
+                return None;
+            }
+            head.rsplit('/').next().map(str::to_string)
+        })
+        .collect()
+}
+
+/// koto#837: `decisions show` and a filtered `decisions list` read the
+/// bucket for the session they print and for no other session the host
+/// holds. Before the fix the read listed every local session's decision
+/// areas, one listing per session, so it grew with the store.
+#[test]
+fn show_and_list_list_the_bucket_for_the_named_session_only() {
+    let s3 = FakeS3::start(BUCKET);
+    let shared = tempfile::TempDir::new().unwrap();
+    let ws = workspace(shared.path());
+    let first = Host::new(&s3);
+    first.ok(&ws, &["init", NAME, "--template", TEMPLATE_FILE]);
+    for i in 0..UNRELATED {
+        first.ok(
+            &ws,
+            &["init", &format!("other-{i}"), "--template", TEMPLATE_FILE],
+        );
+    }
+    let out = first.record(&ws, "what=a");
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+
+    // Held locally: one listing of each area of the named session.
+    s3.clear_requests();
+    let shown = first.ok(&ws, &["decisions", "show", NAME, "000000000001"]);
+    assert_eq!(shown["decision"]["subject"]["what"], "a", "{shown}");
+    let listed = sessions_listed(&s3);
+    assert!(
+        !listed.is_empty() && listed.iter().all(|s| s == NAME),
+        "koto decisions show listed the decision areas of {listed:?}"
+    );
+    let per_read = listed.len();
+
+    s3.clear_requests();
+    let listing = first.ok(&ws, &["decisions", "list", NAME, "--format", "v1"]);
+    assert_eq!(ids(&listing), ["000000000001"], "{listing}");
+    let listed = sessions_listed(&s3);
+    assert_eq!(listed, vec![NAME.to_string(); per_read], "list listed");
+
+    // Not held locally: a second host holding only unrelated sessions of
+    // its own reads the named one from the bucket, and lists nothing else.
+    let second = Host::new(&s3);
+    for i in 0..UNRELATED {
+        second.ok(
+            &ws,
+            &["init", &format!("mine-{i}"), "--template", TEMPLATE_FILE],
+        );
+    }
+    assert!(second.local_decisions().is_empty());
+    s3.clear_requests();
+    let shown = second.ok(&ws, &["decisions", "show", NAME, "000000000001"]);
+    assert_eq!(shown["decision"]["subject"]["what"], "a", "{shown}");
+    let listed = sessions_listed(&s3);
+    assert!(
+        !listed.is_empty() && listed.iter().all(|s| s == NAME),
+        "show listed {listed:?}"
+    );
+
+    s3.clear_requests();
+    let listing = second.ok(&ws, &["decisions", "list", NAME, "--format", "v1"]);
+    assert_eq!(ids(&listing), ["000000000001"], "{listing}");
+    let listed = sessions_listed(&s3);
+    assert!(
+        !listed.is_empty() && listed.iter().all(|s| s == NAME),
+        "list listed {listed:?}"
+    );
+}
