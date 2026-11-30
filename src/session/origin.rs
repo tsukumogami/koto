@@ -156,9 +156,12 @@ pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<Origin
 /// read is kept as its message and fails every later ask the same way.
 struct Reads<'s, S> {
     store: &'s S,
-    links: RefCell<HashMap<(String, LinkKind), Result<Vec<Link>, String>>>,
-    anchors: RefCell<HashMap<String, Result<Origin, String>>>,
+    links: RefCell<HashMap<(String, LinkKind), Kept<Vec<Link>>>>,
+    anchors: RefCell<HashMap<String, Kept<Origin>>>,
 }
+
+/// A read [`Reads`] keeps: its answer, or the message of its failure.
+type Kept<T> = Result<T, String>;
 
 impl<'s, S: OriginStore> Reads<'s, S> {
     fn new(store: &'s S) -> Self {
