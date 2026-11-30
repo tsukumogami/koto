@@ -152,6 +152,18 @@ impl Index {
     /// cloud backend each session's bucket objects are listed too, once.
     /// Each session's supersede marker is read from its local copy.
     pub fn scan(backend: &Backend, remote: bool) -> Self {
+        Self::scan_with(backend, |_| remote)
+    }
+
+    /// Read every session in the local store, listing the bucket objects
+    /// (under the cloud backend) of the sessions in `printed` only: the
+    /// sessions a read prints. The rest are read from their local copies,
+    /// so a read's bucket requests don't grow with the store (koto#837).
+    pub fn scan_printing(backend: &Backend, printed: &[String]) -> Self {
+        Self::scan_with(backend, |s| printed.iter().any(|p| p == s))
+    }
+
+    fn scan_with(backend: &Backend, remote: impl Fn(&str) -> bool) -> Self {
         let mut cutoffs = BTreeMap::new();
         let sessions = read::local_sessions(backend)
             .into_iter()
@@ -159,7 +171,7 @@ impl Index {
                 if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
                     cutoffs.insert(s.clone(), m.decisions_through);
                 }
-                let entries = read::read_session_with(backend, &s, remote);
+                let entries = read::read_session_with(backend, &s, remote(&s));
                 (s, entries)
             })
             .collect();
@@ -497,14 +509,15 @@ impl<'a> Scope<'a> {
 
 /// `koto decisions list <session> --format v1`, or with `below` the
 /// decisions of every session below `session`. Each status comes from the
-/// reversals found anywhere in the local store (R19, R20).
+/// reversals found anywhere in the local store (R19, R20). Only the
+/// printed sessions are read from the bucket too.
 pub fn list(backend: &Backend, session: &str, below: bool, filters: &read::Filters) -> Value {
-    let index = Index::scan(backend, true);
     let sessions = if below {
         read::sessions_below(backend, session)
     } else {
         vec![session.to_string()]
     };
+    let index = Index::scan_printing(backend, &sessions);
     let mut entries: Vec<(String, Entry)> = sessions
         .iter()
         .flat_map(|s| {
@@ -538,7 +551,7 @@ pub fn list(backend: &Backend, session: &str, below: bool, filters: &read::Filte
 /// `koto decisions show <session> <id>`: the entry for `id`, or `None`
 /// when the session holds no file of that name in either area.
 pub fn show(backend: &Backend, session: &str, id: &str) -> Option<Value> {
-    let index = Index::scan(backend, true);
+    let index = Index::scan_printing(backend, &[session.to_string()]);
     let entries = index.entries(backend, session);
     let found = entries.iter().find(|e| match e {
         Entry::Decision(body) => body.id == id,

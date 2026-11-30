@@ -17,6 +17,8 @@
 //! host's copy of a key the bucket lacks or holds an older copy of.
 
 use serde::Serialize;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use crate::engine::types::{AnchorOrigin, AnchorStarted, EventPayload, SessionKind};
 use crate::session::anchor::named_preview;
@@ -143,6 +145,60 @@ impl std::error::Error for OriginRefusal {}
 /// and a name with no session. A read that fails for any other reason (an
 /// unreachable store, a log that can't be parsed) is returned as is.
 pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<OriginReport> {
+    origin_in(&Reads::new(store), name)
+}
+
+/// The reads one walk shares: each session's links of each kind, and each
+/// anchor's origin, read from the store the first time they are asked for
+/// and answered from here after. [`below`] runs every session's
+/// [`above`] through one of these, so an anchor holding many sessions has
+/// its log read once rather than once per session (koto#837). A failed
+/// read is kept as its message and fails every later ask the same way.
+struct Reads<'s, S> {
+    store: &'s S,
+    links: RefCell<HashMap<(String, LinkKind), Result<Vec<Link>, String>>>,
+    anchors: RefCell<HashMap<String, Result<Origin, String>>>,
+}
+
+impl<'s, S: OriginStore> Reads<'s, S> {
+    fn new(store: &'s S) -> Self {
+        Self {
+            store,
+            links: RefCell::new(HashMap::new()),
+            anchors: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn links(&self, session: &str, kind: LinkKind) -> anyhow::Result<Vec<Link>> {
+        let key = (session.to_string(), kind);
+        if let Some(kept) = self.links.borrow().get(&key) {
+            return kept.clone().map_err(anyhow::Error::msg);
+        }
+        let read = links_of(self.store, session, kind);
+        let kept = match &read {
+            Ok(links) => Ok(links.clone()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        self.links.borrow_mut().insert(key, kept);
+        read
+    }
+
+    fn anchor_origin(&self, anchor: &str) -> anyhow::Result<Origin> {
+        if let Some(kept) = self.anchors.borrow().get(anchor) {
+            return kept.clone().map_err(anyhow::Error::msg);
+        }
+        let read = anchor_origin(self.store, anchor);
+        let kept = match &read {
+            Ok(origin) => Ok(origin.clone()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        self.anchors.borrow_mut().insert(anchor.to_string(), kept);
+        read
+    }
+}
+
+fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result<OriginReport> {
+    let store = reads.store;
     crate::discover::validate_workflow_name(name).map_err(OriginRefusal::InvalidName)?;
     if !store.exists(name) {
         return Err(OriginRefusal::NoSuchSession.into());
@@ -152,11 +208,11 @@ pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<Origin
         return Ok(OriginReport {
             session: name.to_string(),
             via: Some(name.to_string()),
-            origin: anchor_origin(store, name)?,
+            origin: reads.anchor_origin(name)?,
         });
     }
 
-    let dispatched_by = links_of(store, name, LinkKind::DispatchedBy)?;
+    let dispatched_by = reads.links(name, LinkKind::DispatchedBy)?;
     if let Some(link) = earliest(&dispatched_by) {
         return Ok(OriginReport {
             session: name.to_string(),
@@ -167,7 +223,7 @@ pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<Origin
             },
         });
     }
-    let held_by = links_of(store, name, LinkKind::HeldBy)?;
+    let held_by = reads.links(name, LinkKind::HeldBy)?;
     let Some(link) = earliest(&held_by) else {
         return Ok(OriginReport {
             session: name.to_string(),
@@ -183,7 +239,7 @@ pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<Origin
     let is_anchor =
         store.exists(&anchor) && store.read_header(&anchor)?.session_kind() == SessionKind::Anchor;
     let origin = if is_anchor {
-        anchor_origin(store, &anchor)?
+        reads.anchor_origin(&anchor)?
     } else {
         Origin::unrecorded("", REASON_ANCHOR_NOT_FOUND)
     };
@@ -202,7 +258,11 @@ pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<Origin
 /// above it. Names are the ones the links and events carry, so a session
 /// recreated under a dispatcher's name stands where the removed one stood.
 pub fn above<S: OriginStore>(store: &S, name: &str) -> Vec<String> {
-    let Ok(report) = origin_of(store, name) else {
+    above_in(&Reads::new(store), name)
+}
+
+fn above_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> Vec<String> {
+    let Ok(report) = origin_in(reads, name) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -212,7 +272,7 @@ pub fn above<S: OriginStore>(store: &S, name: &str) -> Vec<String> {
     if let Some(via) = report.via.filter(|v| v != name && !out.contains(v)) {
         out.push(via);
     }
-    if let Ok(held_by) = links_of(store, name, LinkKind::HeldBy) {
+    if let Ok(held_by) = reads.links(name, LinkKind::HeldBy) {
         for link in held_by {
             if link.peer != name && !out.contains(&link.peer) {
                 out.push(link.peer);
@@ -232,9 +292,10 @@ pub fn below<S: OriginStore>(
     positions: &std::collections::BTreeSet<String>,
 ) -> std::collections::BTreeSet<String> {
     use std::collections::{BTreeMap, BTreeSet};
+    let reads = Reads::new(store);
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for s in sessions {
-        for parent in above(store, s) {
+        for parent in above_in(&reads, s) {
             children.entry(parent).or_default().push(s.clone());
         }
     }
