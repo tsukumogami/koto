@@ -618,7 +618,7 @@ fn printing_cost(printed: &[&str], others: &[String]) -> Vec<(String, String)> {
 /// printed decision's status. Before the fix the read listed every area of
 /// every local session, so it grew with the store.
 #[test]
-fn show_and_list_list_the_bucket_for_the_named_session_only() {
+fn show_and_list_read_in_full_only_the_named_session() {
     let s3 = FakeS3::start(BUCKET);
     let shared = tempfile::TempDir::new().unwrap();
     let ws = workspace(shared.path());
@@ -745,6 +745,91 @@ fn a_below_list_of_escalations_lists_each_other_session_once() {
         listings(&s3),
         printing_cost(&workers, &swept),
         "a below list of escalations listed"
+    );
+}
+
+/// koto#837: a session the target sweep listed only the aimed area of,
+/// and that a later pass then needs in full, has its other two areas
+/// listed and not its aimed area again. Here the shown acceptance's
+/// reversal is held only in the director's bucket copy, so only the
+/// director's full read finds it, after the sweep has listed the worker's
+/// aimed area; the reversed acceptance then lists its dependents, which
+/// reads the worker below the director in full.
+#[test]
+fn a_session_needed_in_full_after_the_sweep_lists_each_area_once() {
+    let s3 = FakeS3::start(BUCKET);
+    let shared = tempfile::TempDir::new().unwrap();
+    let ws = workspace(shared.path());
+    let host = Host::new(&s3);
+    host.ok(&ws, &["init", "director", "--template", TEMPLATE_FILE]);
+    host.ok(
+        &ws,
+        &[
+            "init",
+            NAME,
+            "--template",
+            TEMPLATE_FILE,
+            "--dispatched-by",
+            "director",
+        ],
+    );
+    let others: Vec<String> = (0..UNRELATED).map(|i| format!("other-{i}")).collect();
+    for s in &others {
+        host.ok(&ws, &["init", s, "--template", TEMPLATE_FILE]);
+    }
+    let accept = |session: &str, location: &str, extra: &[&str]| {
+        let mut args = vec![
+            "decisions",
+            "record",
+            session,
+            "--kind",
+            "accept",
+            "--outcome",
+            "accepted",
+            "--subject",
+            location,
+            "--by",
+            "session",
+        ];
+        args.extend_from_slice(extra);
+        host.ok(&ws, &args)
+    };
+    let x = accept("director", "location=req-1", &[]);
+    let xid = x["id"].as_str().unwrap().to_string();
+    let director_id = x["decision"]["session"]["id"].as_str().unwrap().to_string();
+    let basis = format!("director:{xid}");
+    let later = accept(NAME, "location=req-2", &["--basis", &basis]);
+    let r = host.ok(
+        &ws,
+        &[
+            "decisions",
+            "reverse",
+            "director",
+            &xid,
+            "--in",
+            "director",
+            "--by",
+            "session",
+            "--reason",
+            "wrong call",
+        ],
+    );
+    let held = host.ok(&ws, &["decisions", "show", "director", &xid]);
+    assert_eq!(held["status"], "reversed", "{held}");
+    assert_eq!(
+        held["affected"],
+        serde_json::json!([{"session": NAME, "id": later["id"]}]),
+        "{held}"
+    );
+
+    leave_in_bucket(&host, "director", &director_id, r["id"].as_str().unwrap());
+    s3.clear_requests();
+    let shown = host.ok(&ws, &["decisions", "show", "director", &xid]);
+    assert_eq!(shown, held);
+    assert_eq!(
+        listings(&s3),
+        printing_cost(&["director", NAME], &others),
+        "a show reading a swept session in full listed"
     );
 }
 
