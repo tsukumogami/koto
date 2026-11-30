@@ -124,12 +124,27 @@ pub fn read_session(backend: &Backend, session: &str) -> Vec<Entry> {
 
 /// [`read_session`], reaching the bucket only when `remote` is set.
 pub fn read_session_with(backend: &Backend, session: &str, remote: bool) -> Vec<Entry> {
+    read_listed(
+        backend,
+        session,
+        store::list_with(backend, session, remote),
+        remote,
+    )
+}
+
+/// [`read_session`] over a listing already made, reading the session's id
+/// from the bucket when this host holds no copy only when `remote` is set.
+pub fn read_listed(
+    backend: &Backend,
+    session: &str,
+    listing: store::Listing,
+    remote: bool,
+) -> Vec<Entry> {
     let unreadable = |id: Option<String>, reason: String| Entry::Unreadable {
         session: session.to_string(),
         id,
         reason,
     };
-    let listing = store::list_with(backend, session, remote);
     if let Some(problem) = listing.problem {
         return vec![unreadable(None, problem)];
     }

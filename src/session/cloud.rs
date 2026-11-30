@@ -3358,10 +3358,37 @@ impl CloudBackend {
         &self,
         id: &str,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
+        self.objects_under(id, crate::decisions::AREAS.map(str::to_string))
+    }
+
+    /// The bucket's reversals and other records session `id` holds aimed
+    /// at the sessions whose ids are `targets`: the objects under
+    /// `ctx/koto/aimed/<target>/`, one listing per target, read as
+    /// [`Self::decision_objects`] reads them. A read that prints those
+    /// targets' decisions needs nothing else from a session it doesn't
+    /// print (koto#837).
+    pub(crate) fn aimed_objects(
+        &self,
+        id: &str,
+        targets: &[String],
+    ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
+        self.objects_under(
+            id,
+            targets
+                .iter()
+                .map(|t| format!("{}/{t}", crate::decisions::AIMED_AREA)),
+        )
+    }
+
+    fn objects_under(
+        &self,
+        id: &str,
+        areas: impl IntoIterator<Item = String>,
+    ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
         use crate::decisions::body::MAX_BODY_BYTES;
         let ctx = format!("{}ctx/", self.session_prefix(id));
         let mut out = Vec::new();
-        for area in crate::decisions::AREAS {
+        for area in areas {
             let pages = self
                 .bucket
                 .list(format!("{ctx}{area}/"), None)

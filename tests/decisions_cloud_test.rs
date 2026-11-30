@@ -106,6 +106,11 @@ impl Host {
     }
 
     fn run(&self, ws: &Path, args: &[&str]) -> Out {
+        self.run_env(ws, &[], args)
+    }
+
+    /// [`Host::run`] with `envs` set beside the host's own.
+    fn run_env(&self, ws: &Path, envs: &[(&str, &str)], args: &[&str]) -> Out {
         let mut cmd: Command = koto_command::koto();
         cmd.env_clear()
             .current_dir(ws)
@@ -119,6 +124,7 @@ impl Host {
             .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
             .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key")
             .env("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key")
+            .envs(envs.iter().copied())
             .args(args);
         let o = cmd.output().unwrap();
         Out {
@@ -566,28 +572,47 @@ fn show_and_attempts_agree_on_a_provisional_judgments_review() {
 /// Unrelated sessions each host holds beside the one read.
 const UNRELATED: usize = 6;
 
-/// The sessions whose decision areas (`koto/decisions/`, `koto/aimed/`,
-/// `koto/packs/`) the endpoint was asked to list, in arrival order, one
-/// name per listing request.
-fn sessions_listed(s3: &FakeS3) -> Vec<String> {
-    s3.requests()
+/// The decision-area listings the endpoint was asked for, sorted: each as
+/// `(session, area)`, the area being `decisions`, `aimed` or `packs` for a
+/// whole area and `aimed/<id>` for the records aimed at one session.
+fn listings(s3: &FakeS3) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = s3
+        .requests()
         .into_iter()
         .filter_map(|r| r.list_prefix)
         .filter_map(|p| {
             let (head, area) = p.split_once("/ctx/koto/")?;
             let area = area.trim_end_matches('/');
-            if !["decisions", "aimed", "packs"].contains(&area) {
+            let whole = ["decisions", "aimed", "packs"].contains(&area);
+            if !whole && !area.starts_with("aimed/") {
                 return None;
             }
-            head.rsplit('/').next().map(str::to_string)
+            let session = head.rsplit('/').next()?;
+            Some((session.to_string(), area.to_string()))
         })
-        .collect()
+        .collect();
+    out.sort();
+    out
 }
 
-/// koto#837: `decisions show` and a filtered `decisions list` read the
-/// bucket for the session they print and for no other session the host
-/// holds. Before the fix the read listed every local session's decision
-/// areas, one listing per session, so it grew with the store.
+/// What a read printing `printed` alone may list: every decision area of
+/// `printed`, and the records aimed at session id `aimed` in each of
+/// `others`, once each.
+fn printing_cost(printed: &str, aimed: &str, others: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = ["aimed", "decisions", "packs"]
+        .iter()
+        .map(|a| (printed.to_string(), a.to_string()))
+        .chain(others.iter().map(|s| (s.clone(), format!("aimed/{aimed}"))))
+        .collect();
+    out.sort();
+    out
+}
+
+/// koto#837: `decisions show` and a filtered `decisions list` read every
+/// decision area of the session they print and, of every other session the
+/// host holds, only the records aimed at the printed one, which is all that
+/// can change its status. Before the fix the read listed every area of
+/// every local session, so it grew with the store.
 #[test]
 fn show_and_list_list_the_bucket_for_the_named_session_only() {
     let s3 = FakeS3::start(BUCKET);
@@ -603,49 +628,217 @@ fn show_and_list_list_the_bucket_for_the_named_session_only() {
     }
     let out = first.record(&ws, "what=a");
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let id = out.json()["decision"]["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let others: Vec<String> = (0..UNRELATED).map(|i| format!("other-{i}")).collect();
+    let expected = printing_cost(NAME, &id, &others);
 
-    // Held locally: one listing of each area of the named session.
+    // Held locally.
     s3.clear_requests();
     let shown = first.ok(&ws, &["decisions", "show", NAME, "000000000001"]);
     assert_eq!(shown["decision"]["subject"]["what"], "a", "{shown}");
-    let listed = sessions_listed(&s3);
-    assert!(
-        !listed.is_empty() && listed.iter().all(|s| s == NAME),
-        "koto decisions show listed the decision areas of {listed:?}"
-    );
-    let per_read = listed.len();
+    assert_eq!(listings(&s3), expected, "koto decisions show listed");
 
     s3.clear_requests();
     let listing = first.ok(&ws, &["decisions", "list", NAME, "--format", "v1"]);
     assert_eq!(ids(&listing), ["000000000001"], "{listing}");
-    let listed = sessions_listed(&s3);
-    assert_eq!(listed, vec![NAME.to_string(); per_read], "list listed");
+    assert_eq!(listings(&s3), expected, "koto decisions list listed");
 
     // Not held locally: a second host holding only unrelated sessions of
-    // its own reads the named one from the bucket, and lists nothing else.
+    // its own reads the named one from the bucket.
     let second = Host::new(&s3);
-    for i in 0..UNRELATED {
-        second.ok(
-            &ws,
-            &["init", &format!("mine-{i}"), "--template", TEMPLATE_FILE],
-        );
+    let mine: Vec<String> = (0..UNRELATED).map(|i| format!("mine-{i}")).collect();
+    for s in &mine {
+        second.ok(&ws, &["init", s, "--template", TEMPLATE_FILE]);
     }
     assert!(second.local_decisions().is_empty());
+    let expected = printing_cost(NAME, &id, &mine);
     s3.clear_requests();
     let shown = second.ok(&ws, &["decisions", "show", NAME, "000000000001"]);
     assert_eq!(shown["decision"]["subject"]["what"], "a", "{shown}");
-    let listed = sessions_listed(&s3);
-    assert!(
-        !listed.is_empty() && listed.iter().all(|s| s == NAME),
-        "show listed {listed:?}"
-    );
+    assert_eq!(listings(&s3), expected, "show listed");
 
     s3.clear_requests();
     let listing = second.ok(&ws, &["decisions", "list", NAME, "--format", "v1"]);
     assert_eq!(ids(&listing), ["000000000001"], "{listing}");
-    let listed = sessions_listed(&s3);
-    assert!(
-        !listed.is_empty() && listed.iter().all(|s| s == NAME),
-        "list listed {listed:?}"
+    assert_eq!(listings(&s3), expected, "list listed");
+}
+
+/// Delete this host's copy of the record `id` that `holder` keeps aimed
+/// at the session whose id is `target`, leaving it in the bucket alone.
+fn leave_in_bucket(host: &Host, holder: &str, target: &str, id: &str) {
+    let held = host
+        .home
+        .join(".koto/sessions")
+        .join(holder)
+        .join("ctx/koto/aimed")
+        .join(target)
+        .join(id);
+    std::fs::remove_file(&held).unwrap();
+}
+
+/// A printed reversal that lost its race says so, and names the winner,
+/// when the winner is held in another session's bucket copy alone: the
+/// output is the one this host printed while it held the winner itself.
+#[test]
+fn show_names_a_reversals_winner_held_only_in_the_bucket() {
+    let s3 = FakeS3::start(BUCKET);
+    let shared = tempfile::TempDir::new().unwrap();
+    let ws = workspace(shared.path());
+    let host = Host::new(&s3);
+    host.ok(&ws, &["init", "director", "--template", TEMPLATE_FILE]);
+    host.ok(
+        &ws,
+        &[
+            "init",
+            NAME,
+            "--template",
+            TEMPLATE_FILE,
+            "--dispatched-by",
+            "director",
+        ],
     );
+    let d = host.ok(
+        &ws,
+        &[
+            "decisions",
+            "record",
+            NAME,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=d",
+            "--by",
+            "session",
+        ],
+    );
+    let id = d["id"].as_str().unwrap().to_string();
+    let session_id = d["decision"]["session"]["id"].as_str().unwrap().to_string();
+    let reverse = |in_session: &str, fault: &[(&str, &str)]| {
+        let out = host.run_env(
+            &ws,
+            fault,
+            &[
+                "decisions",
+                "reverse",
+                NAME,
+                &id,
+                "--in",
+                in_session,
+                "--by",
+                "session",
+                "--reason",
+                "wrong call",
+            ],
+        );
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        let r = out.json();
+        assert_eq!(r["session"], in_session, "{r}");
+        r["id"].as_str().unwrap().to_string()
+    };
+    let first = reverse(NAME, &[]);
+    let second = reverse(
+        "director",
+        &[("KOTO_TEST_DECISIONS_FAULT", "hide_competitors")],
+    );
+
+    let held = host.ok(&ws, &["decisions", "show", "director", &second]);
+    assert_eq!(held["status"], "refused", "{held}");
+    assert_eq!(held["winner"]["session"], NAME, "{held}");
+    assert_eq!(held["winner"]["id"], first.as_str(), "{held}");
+
+    leave_in_bucket(&host, NAME, &session_id, &first);
+    let shown = host.ok(&ws, &["decisions", "show", "director", &second]);
+    assert_eq!(shown, held);
+}
+
+/// A printed answer is judged against its question's pass-ups wherever
+/// they are held: one held in another session's bucket copy alone still
+/// makes the answering session the addressee, and the output is the one
+/// this host printed while it held the pass-up itself.
+#[test]
+fn show_judges_an_answer_by_a_pass_up_held_only_in_the_bucket() {
+    let s3 = FakeS3::start(BUCKET);
+    let shared = tempfile::TempDir::new().unwrap();
+    let ws = workspace(shared.path());
+    let host = Host::new(&s3);
+    host.ok(&ws, &["init", "director", "--template", TEMPLATE_FILE]);
+    for (s, by) in [("manager", "director"), ("worker", "manager")] {
+        host.ok(
+            &ws,
+            &[
+                "init",
+                s,
+                "--template",
+                TEMPLATE_FILE,
+                "--dispatched-by",
+                by,
+            ],
+        );
+    }
+    let q = host.ok(
+        &ws,
+        &[
+            "decisions",
+            "record",
+            "worker",
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=q1",
+            "--subject",
+            "text=what about q1?",
+            "--subject",
+            "recipient=session:manager",
+            "--by",
+            "session",
+        ],
+    );
+    let qid = q["id"].as_str().unwrap().to_string();
+    let worker_id = q["decision"]["session"]["id"].as_str().unwrap().to_string();
+    let passed = host.ok(
+        &ws,
+        &[
+            "decisions",
+            "readdress",
+            "worker",
+            &qid,
+            "--in",
+            "manager",
+            "--to",
+            "session:director",
+            "--by",
+            "session",
+        ],
+    );
+    let pid = passed["decision"]["id"].as_str().unwrap().to_string();
+    let answer = host.ok(
+        &ws,
+        &[
+            "decisions",
+            "answer",
+            "worker",
+            &qid,
+            "--in",
+            "director",
+            "--text",
+            "yes",
+            "--by",
+            "session",
+        ],
+    );
+    let aid = answer["id"].as_str().unwrap().to_string();
+
+    let held = host.ok(&ws, &["decisions", "show", "director", &aid]);
+    assert_eq!(held["counted"], true, "{held}");
+
+    leave_in_bucket(&host, "manager", &worker_id, &pid);
+    let shown = host.ok(&ws, &["decisions", "show", "director", &aid]);
+    assert_eq!(shown, held);
 }
