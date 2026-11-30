@@ -271,6 +271,10 @@ pub fn settle_manifest(
             return Ok(false);
         }
     }
+    // The bucket's manifest is about to change: until a read-back confirms
+    // it, no read may trust the copy beside the session, whichever way this
+    // returns.
+    forget_manifest(session_dir);
     for attempt in 1..=2 {
         bucket.put_object(manifest_s3_key, &data).map_err(|e| {
             anyhow::anyhow!(
@@ -299,7 +303,6 @@ pub fn settle_manifest(
             return Ok(true);
         }
         if attempt == 2 {
-            forget_manifest(session_dir);
             anyhow::bail!(
                 "cloud sync: the bucket's manifest at {} lacks {} after it was written twice; \
                  another writer's manifest replaced it, and the next sync puts the keys back",
