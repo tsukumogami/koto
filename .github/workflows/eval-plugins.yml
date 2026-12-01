@@ -6,6 +6,10 @@ on:
     branches: [main]
     paths:
       - 'plugins/**'
+      # This workflow and the runner, list and check scripts its job runs,
+      # so a change to any of them runs the changed version.
+      - '.github/workflows/eval-plugins.yml'
+      - 'scripts/ci/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}

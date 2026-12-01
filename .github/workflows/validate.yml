@@ -284,19 +284,20 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      # The three suite jobs, tests, debug-suites and release-suites, must be
-      # exactly `success`: a cancelled or skipped suite run would otherwise
-      # pass. debug-suites holds the stability tests, and release-suites the
-      # session-list parity and hundred-read tests, which run nowhere else.
-      # The other three fail the check only on `failure`, the rule the jobs
-      # they replaced had: cloud-integration is skipped on a draft pull
-      # request, and that must not turn the check red.
+      # Five jobs must be exactly `success`: tests, static-checks,
+      # debug-suites, msrv and release-suites. None has a job-level `if`, so
+      # none is ever skipped for a reason, and a cancelled or timed-out run
+      # of one would otherwise pass. debug-suites holds the stability tests,
+      # and release-suites the session-list parity and hundred-read tests,
+      # which run nowhere else. cloud-integration alone fails the check only
+      # on `failure`: it is skipped on a draft pull request, and that must
+      # not turn the check red.
       - name: Check results
         run: |
           if [ "${{ needs.tests.result }}" != "success" ] || \
-             [ "${{ needs.static-checks.result }}" = "failure" ] || \
+             [ "${{ needs.static-checks.result }}" != "success" ] || \
              [ "${{ needs.debug-suites.result }}" != "success" ] || \
-             [ "${{ needs.msrv.result }}" = "failure" ] || \
+             [ "${{ needs.msrv.result }}" != "success" ] || \
              [ "${{ needs.release-suites.result }}" != "success" ] || \
              [ "${{ needs.cloud-integration.result }}" = "failure" ]; then
             exit 1

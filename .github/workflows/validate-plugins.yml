@@ -12,6 +12,10 @@ on:
       - 'src/session/anchor.rs'
       - 'src/session/anchor/**'
       - 'src/cli/session_anchor.rs'
+      # This workflow and the runner, list and check scripts its job runs,
+      # so a change to any of them runs the changed version.
+      - '.github/workflows/validate-plugins.yml'
+      - 'scripts/ci/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}

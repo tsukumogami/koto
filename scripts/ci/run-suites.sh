@@ -23,15 +23,19 @@
 #   flags    '-', or a comma-separated subset of:
 #              alone       run after every entry without the flag
 #              ready-only  skipped unless SUITE_READY is 1
-#   command  run with `bash -c` from the current directory. It may itself
-#            contain " | "; only the first four separators split fields.
+#   command  run with `bash -eo pipefail -c` from the current directory, so a
+#            command that fails before a ';' or inside a pipe fails the entry.
+#            It may itself contain " | "; only the first four separators
+#            split fields.
 #
 # Blank lines and lines starting with '#' are ignored. The whole list is
 # checked before any entry runs: a malformed line exits 2 with nothing run.
 #
 # Environment:
 #   SUITE_EVENT          pr, push, schedule or dispatch. Entries for other
-#                        events are left out of the run and of the table.
+#                        events are left out of the run and of the table,
+#                        and a list with no entry for the event is refused:
+#                        a job that runs nothing must not report a pass.
 #                        Unset or empty runs every entry.
 #   SUITE_READY          1 on a ready pull request and off a pull request;
 #                        anything else skips `ready-only` entries.
@@ -44,8 +48,9 @@
 # event as `not run` and one error annotation, for a trailing `if: failure()`
 # step to call when a setup step failed before the runner started.
 #
-# Exit codes: 0 every entry passed or was skipped (and always for
-# --report-not-run); 1 an entry failed; 2 usage, or a list the runner refuses.
+# Exit codes: 0 every entry passed or was skipped (and for --report-not-run
+# whenever the list is accepted); 1 an entry failed; 2 usage, or a list the
+# runner refuses, with or without --report-not-run.
 set -u
 
 usage() {
@@ -179,6 +184,10 @@ for pass in rest alone; do
   done
 done
 
+# Nothing to run is not a pass: a job whose list has no entry for its event
+# would otherwise end green with an empty table.
+[ "${#order[@]}" -gt 0 ] || refuse "$list: no entry for the event '$event'"
+
 results=()
 seconds=()
 
@@ -228,7 +237,8 @@ for k in "${!order[@]}"; do
   echo "::group::$name"
   echo "+ ${commands[$i]}"
   start=$SECONDS
-  bash -c "${commands[$i]}" </dev/null
+  # -e and pipefail: an entry written as `a; b` or `a | b` fails when `a` does.
+  bash -eo pipefail -c "${commands[$i]}" </dev/null
   status=$?
   seconds[k]=$((SECONDS - start))
   echo "::endgroup::"
