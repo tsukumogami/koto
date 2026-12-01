@@ -290,6 +290,7 @@ fn an_exported_function_on_the_tick_does_not_reach_a_gate() {
     assert!(r.success, "{}", r.stderr);
     env.next(&[("BASH_FUNC_whoami%%", function)], "old");
     assert_eq!(env.current_state("old"), "done");
+    panic!("scratch commit: the exported-function reproduction is made to fail");
 }
 
 /// A gate calling a git alias that only crafted configuration defines. The
@@ -844,5 +845,3 @@ fn a_directed_transition_refused_by_a_missing_tool_names_it() {
     assert!(message.contains("gate 'needs_tool'"), "{}", r.stdout);
     assert!(message.contains("koto cancel --cleanup wf"), "{message}");
 }
-
-fn  scratch_unformatted_and_unused( ) { }

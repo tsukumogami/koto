@@ -237,7 +237,7 @@ jobs:
       - name: Build koto and koto-session-list in release mode
         run: |
           set -euo pipefail
-          cargo build --release --locked -p koto -p koto-session-list -p scratch-no-such-package
+          cargo build --release --locked -p koto -p koto-session-list
           echo "KOTO_NEW_BIN=$GITHUB_WORKSPACE/target/release/koto" >> "$GITHUB_ENV"
           echo "SESSION_LIST_BIN=$GITHUB_WORKSPACE/target/release/koto-session-list" >> "$GITHUB_ENV"
 
