@@ -307,6 +307,22 @@ writes it whenever it's missing (Decision 1). A workflow that never ticks
 again (finished, parked or cancelled) stays covered by the flag, which is
 what AC23 asks.
 
+A harness session that was already running when koto was upgraded keeps its
+old anchor, which has no mark. Once its workflows tick under the new build,
+`hold()` writes their pointers and the read lists them, but that anchor
+still reads `predates_record`, so the answer for that harness session id
+carries `complete: false` for as long as the session lives: its family
+always includes the anchor opened before the upgrade, even after a `-s<n>`
+successor (which is marked) takes over. In practice that's the remaining
+life of the sessions open at upgrade time. Every harness session started
+after the upgrade gets a marked anchor and a clean answer, and nobody runs
+anything for that to happen. Stamping the old anchor's header later, once
+every workflow it held has a pointer, was considered and left out: koto
+can't know that set without the scan this design exists to avoid, so a
+stamp written on any narrower evidence could turn a real gap into a
+`complete: true` answer, and it would mean rewriting an existing header
+line that every other path treats as written once.
+
 #### Alternatives Considered
 
 **A fallback scan for flagged families.** Run the held-by scan only when a
