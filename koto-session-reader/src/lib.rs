@@ -20,5 +20,6 @@ pub mod fs_read;
 pub mod koto_root;
 pub mod redact;
 pub mod session;
+pub mod session_questions;
 pub mod source;
 pub mod template;
