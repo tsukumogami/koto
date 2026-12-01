@@ -33,6 +33,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session hierarchy` | Runner and operator — why a session is kept, and when its hierarchy is released |
 | `koto session identity` | Tooling and runner — a session's id, its run's id and its run's template, as JSON |
 | `koto session origin` | Operator and reviewer — which session dispatched a session or an anchor |
+| `koto session workflows` | Operator and reviewer — the workflows an agent session ran, each with its state, transitions and position |
 | `koto session pin/unpin` | Runner and operator — keeping a finished session's record past every removal, and releasing it |
 | `koto session import` | Runner — cloud backend only, after a session moves to another host or workspace |
 | `koto session resolve` | Runner — cloud backend only |
@@ -1187,6 +1188,22 @@ Says which session dispatched `<name>`, a workflow session or an anchor. Read-on
 - **A workflow session** reports its own dispatched-by link first (`dispatcher_kind: "workflow"`, `via: null`), else the origin of the anchor its first held-by link names (`via` names it; `unrecorded` with `anchor not found` when that anchor is gone or the link names a session that isn't an anchor), else `none`.
 
 `dispatched` is what the starting environment claimed, not an authenticated fact.
+
+---
+
+## koto session workflows
+
+```
+koto session workflows --harness-session <id> [--json]
+```
+
+Lists the workflows an agent session ran: the ones its anchor `anchor-<id>` and that anchor's successors hold, ordered by when each was first held. Read-only: it reads the configured store and writes nothing, this host's sessions directory on the local backend (`store: "local"`) and the bucket itself on the cloud backend (`store: "bucket"`), so under the cloud backend it shows workflows another host ticked as the bucket has them. It answers "what did that agent session run, and where is each workflow now?" afterwards; while driving a workflow, `koto status` is the read you want.
+
+`--json` prints one object at `"v": 1` with `v`, `harness_session`, `store`, `complete`, `stop`, `refused`, `anchors`, `current` and `workflows`. Each workflow carries `name`, `session_id`, `anchor`, `first_held_at`, `read` (`ok`, `partial` or `removed`), `unreadable`, `current_state`, `terminal`, `finished_at`, `transitions` (every state change, each with `from`, `to`, `at` and `kind`: `ordinary`, `directed` or `rewind`) and `position` (`with_total` with `n` of `m` on a fixed-path template, `without_total` with the route depth `n`, or `unknown`). `current` is the non-terminal workflow with the newest state change among those with `read: ok`; a partial or removed workflow is never current. A removed workflow carries its last state, `terminal: true` and `finished_at` when the host's finished record names the session the anchor held, and nulls otherwise. Every key is always present, `null` where it doesn't apply. `complete: false` with a `stop` means the list may be missing workflows; `pointers_predate_record` means an anchor of the family (one an earlier release opened, or one reopened after removal) reads `holds: predates_record`, so a workflow it held may not be listed until it's ticked again under that anchor. `request_budget` means the read hit a limit (1000 pointers per anchor, 4096 objects or 1 GiB in all); each workflow it does list reads exactly as it would with no limit, and a read cut at 4096 objects or 1 GiB lists the start of the unlimited list, in the same order. `refused` above 0 counts holds entries and finished records that couldn't be used. A workflow whose log names a template outside koto's template cache reads `partial` with `template` unreadable.
+
+Without `--json`: one tab-separated line per workflow (name, state, `3/5`, `3` or `?`, and `current`, `past` or `removed`), then `incomplete: <stop>`.
+
+Exits 0 when it printed (an empty list included), 2 for a missing or malformed id or bad usage, 3 when the store or an anchor can't be read, and 4 when no anchor was opened for the id. Unlike `koto session origin`, every refusal prints nothing on stdout and a JSON object on stderr: `{"error", "command": "session workflows"}`, plus `"unknown": ["<id>"]` on exit 4.
 
 ---
 

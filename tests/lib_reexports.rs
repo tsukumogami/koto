@@ -62,6 +62,7 @@ fn state_file_header_resolves_and_constructs() {
         retry_count: None,
         agent_config: None,
         kind: None,
+        holds_recorded: None,
         root_session_id: None,
         parent_session_id: None,
     };
@@ -226,6 +227,7 @@ fn path_buf_used_for_template_source_dir_field() {
         retry_count: None,
         agent_config: None,
         kind: None,
+        holds_recorded: None,
         root_session_id: None,
         parent_session_id: None,
     };

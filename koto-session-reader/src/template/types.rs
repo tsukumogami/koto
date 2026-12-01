@@ -49,6 +49,64 @@ pub struct CompiledTemplate {
     pub review_vocabulary: ReviewVocabulary,
 }
 
+/// The part of a compiled template the fixed-path rule reads
+/// (`crate::chain::workflow_view::fixed_path`): `initial_state`, and per
+/// state `terminal`, `failure` and each transition's `target`.
+///
+/// Every other field is ignored at every level, known to this build or
+/// not, so a newer koto's additive template change leaves the read correct.
+/// Unlike [`CompiledTemplate`] it refuses nothing a gate carries: a
+/// template the engine would refuse to run still has a shape to read.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PathTemplate {
+    pub initial_state: String,
+    pub states: BTreeMap<String, PathState>,
+}
+
+impl PathTemplate {
+    /// Parse a compiled template's bytes, or `None` when they aren't JSON
+    /// with `initial_state` and a `states` object.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
+    }
+}
+
+/// One state of a [`PathTemplate`]. A missing `terminal` or `failure` is
+/// false, as the compiler leaves both out when they are.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "PathStateFields")]
+pub struct PathState {
+    pub terminal: bool,
+    pub failure: bool,
+    /// Each transition's `target`, in template order, repeats kept.
+    pub targets: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PathStateFields {
+    #[serde(default)]
+    terminal: bool,
+    #[serde(default)]
+    failure: bool,
+    #[serde(default)]
+    transitions: Vec<PathTransitionFields>,
+}
+
+#[derive(Deserialize)]
+struct PathTransitionFields {
+    target: String,
+}
+
+impl From<PathStateFields> for PathState {
+    fn from(fields: PathStateFields) -> Self {
+        PathState {
+            terminal: fields.terminal,
+            failure: fields.failure,
+            targets: fields.transitions.into_iter().map(|t| t.target).collect(),
+        }
+    }
+}
+
 /// The most names one `review_vocabulary` list may declare. Each declared
 /// name can become a telemetry value, so the lists are kept well under the
 /// number of distinct values a telemetry attribute can carry.

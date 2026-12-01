@@ -399,6 +399,94 @@ Two limits are part of the promise:
   the value. That matches the dashboard's local rows, and can trail a
   write made on another host.
 
+### Reading an agent session's workflows
+
+`koto_session_reader::chain::session_workflows(source, id, options)`
+answers which workflows the agent session with harness session id `id`
+ran, and `koto session workflows --harness-session <id> --json` prints
+the same answer. A `LocalDirSource` is a source: `LocalDirSource::new`
+for koto's sessions directory (`store: "local"`), `LocalDirSource::mirror`
+for the cloud backend's local mirror (`store: "local_mirror"`). The
+command reads the store its backend keeps: the sessions directory on the
+local backend, and on the cloud backend the bucket itself, under the
+workspace prefix of the directory it runs in (`store: "bucket"`), so it
+sees what other hosts wrote there and never trails it. On either backend
+templates and finished records are this host's own files. The read
+follows records by name and lists no directory other than an anchor's
+holds; it writes, locks and records nothing.
+
+The records it reads, promised as the items above are:
+
+1. **Anchors.** The anchor for `id` is the session `anchor-<id>`, whose
+   header has `kind: "anchor"`. Its successors are `anchor-<id>-s2`,
+   `-s3` and on; the family ends at the first name with no session. An
+   anchor whose header has `holds_recorded: true` records a pointer for
+   every workflow held while it is its family's live anchor. A workflow
+   held through it after it closed and a successor opened has its pointer
+   under that successor, and the closed anchor is left as it was.
+2. **Holds pointers.** A file `<anchor dir>/ctx/koto/holds/<W>` says the
+   anchor held workflow `<W>`. Its body is a JSON object with `v`,
+   `holder_session_id` and `at`, at most 4 KiB. In the bucket the key
+   adds the writer's workspace prefix, `<anchor's prefix>/<anchor>/ctx/koto/holds/<writer's prefix>/<W>`;
+   the bucket read follows only a pointer its own workspace prefix wrote,
+   and counts any other entry in `refused` without reading under it.
+3. **Held-by links.** A file
+   `<workflow dir>/ctx/koto/links/held-by/<anchor>` whose body's
+   `session` names that anchor bears a pointer out. A pointer without one
+   isn't counted.
+4. **The workflow's own log and template**, read as above, except that
+   from the template this read also uses `initial_state`,
+   `states.<name>.failure` and `states.<name>.transitions[].target`, to
+   tell whether the template is one fixed path. Those fields are
+   promised for this read alongside `states.<name>.terminal`. The
+   template path the log records is opened only inside koto's template
+   cache (`LocalDirSource::with_template_cache` sets it; by default it is
+   found the way koto finds it, from `KOTO_HOME`, `XDG_CACHE_HOME` and
+   `HOME`), or as the session's own copy of the template,
+   `<workflow dir>/<64 hex>.json`, which an inline or imported session
+   keeps. A path anywhere else, or with a `..` component, is never opened
+   or echoed, and the entry reads `partial` with `template` unreadable.
+5. **Finished records.** For a workflow whose state file is gone, the
+   host's `<sessions dir>/.finished/<name>.json`, at most 64 KiB, of which
+   this read uses `name`, `session_id`, `state` and `finished_at`. A
+   record that is there but can't be used (over 64 KiB, not JSON, naming
+   another workflow, or reached through a symlink) counts in `refused`;
+   a missing one, or one written for another session of the same name,
+   leaves the entry's record fields null and counts nothing.
+
+The answer is one JSON object at `"v": 1`, with at least the keys `v`,
+`harness_session`, `store`, `complete`, `stop`, `refused`, `anchors`,
+`current` and `workflows`; each workflow has at least `name`,
+`session_id`, `anchor`, `first_held_at`, `read`, `unreadable`,
+`current_state`, `terminal`, `finished_at`, `transitions` and
+`position`. A field that doesn't apply is `null`, never left out. A new
+field, or a new value of `stop`, `read` or a transition's `kind`, is
+additive and leaves `v` at 1; a field that is renamed, removed or
+changes meaning raises it. The
+[CLI guide](guides/cli-usage.md#session-workflows) describes each field.
+
+The read never claims more than it saw. `complete` is false when the
+read stopped (`stop` says why) or refused an entry, and true does not
+prove nothing is missing, since a deleted pointer leaves no trace. A
+pointer, link or log is read through the same hardened read as above,
+so a symlink or an entry outside the store is refused. A workflow that
+can't be read fails only its own entry; an anchor of the family that
+can't be read fails the read.
+
+`WorkflowsOptions::limits` bounds one read: `hops` (1024 anchors),
+`pointers_per_holder` (1000), `requests` (4096 objects opened, found or
+not, with a holds listing one object per `LISTING_PAGE` (1000) entries)
+and `bytes` (1 GiB, all objects together). Each object's size is
+checked against what is left before its body is read. Workflows are read
+in the order of their earliest pointer, and the first one the budget
+can't take whole is dropped with every one after it, so each entry a
+limited read lists is the entry an unlimited read lists for it. A read
+cut by `requests`, `bytes` or `pointers_per_holder` stops with
+`request_budget`; a read stopped by `hop_cap` or `request_budget` names
+no `current`. A
+`ChainSource` counts each object it opens against the `Budget` it is
+handed; embedding crates that implement the trait take on that duty.
+
 ---
 
 ## Future Stage 2 surface (informational)
