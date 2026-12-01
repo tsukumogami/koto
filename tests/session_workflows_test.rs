@@ -815,6 +815,223 @@ fn pointers_change_no_retention_verdict_prune_set_or_hierarchy_edge() {
     assert_eq!(retention_view(dir, &names), with_pointers);
 }
 
+// ===== Several workflows and sessions =====
+//
+// These cases plant no pointer, except the one about a pointer with nothing
+// behind it: `koto init` and `koto next` under `KOTO_ANCHOR` write them, so
+// each `first_held_at` is the time koto took. Two koto processes run one
+// after the other don't choose which millisecond they land in, so a case
+// that asserts an order pauses between the commands that make it.
+
+/// Long enough that two commands run one after the other land in different
+/// milliseconds.
+fn pause() {
+    std::thread::sleep(std::time::Duration::from_millis(10));
+}
+
+fn names(read: &Value) -> Vec<&str> {
+    read["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect()
+}
+
+/// The `at` koto wrote in `anchor`'s pointer to `workflow`.
+fn pointer_at(dir: &Path, anchor: &str, workflow: &str) -> String {
+    let body: Value =
+        serde_json::from_slice(&std::fs::read(pointer_path(dir, anchor, workflow)).unwrap())
+            .unwrap();
+    body["at"].as_str().unwrap().to_string()
+}
+
+/// Tick `name` under `anchor` `times` times.
+fn tick(dir: &Path, name: &str, anchor: &str, times: usize) {
+    for _ in 0..times {
+        ok(next_under(dir, name, anchor), "next");
+    }
+}
+
+#[test]
+fn workflows_list_in_start_order_and_current_follows_the_newest_live_move() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    // Named against the order they start in, so a sort by name fails.
+    for name in ["zeta", "mid", "alpha"] {
+        pause();
+        ok(init_under(dir, name, "anchor-h1"), "init");
+    }
+
+    let read = workflows(dir, "h1");
+    assert_eq!(names(&read), ["zeta", "mid", "alpha"]);
+    for w in read["workflows"].as_array().unwrap() {
+        let name = w["name"].as_str().unwrap();
+        assert_eq!(w["anchor"], "anchor-h1", "{name}");
+        assert_eq!(
+            w["first_held_at"],
+            pointer_at(dir, "anchor-h1", name),
+            "{name}"
+        );
+    }
+    // The last one started has the newest move so far.
+    assert_eq!(read["current"], "alpha");
+
+    // The first one started, ticked last, is current.
+    pause();
+    tick(dir, "mid", "anchor-h1", 1);
+    pause();
+    tick(dir, "zeta", "anchor-h1", 1);
+    assert_eq!(workflows(dir, "h1")["current"], "zeta");
+
+    // At its success terminal it is past, and current moves to the live
+    // workflow with the next newest move. The order doesn't change.
+    tick(dir, "zeta", "anchor-h1", 3);
+    let read = workflows(dir, "h1");
+    assert_eq!(names(&read), ["zeta", "mid", "alpha"]);
+    assert_eq!(read["workflows"][0]["current_state"], "e");
+    assert_eq!(read["workflows"][0]["terminal"], true);
+    assert_eq!(read["current"], "mid");
+
+    // With every workflow terminal, nothing is current.
+    tick(dir, "mid", "anchor-h1", 3);
+    tick(dir, "alpha", "anchor-h1", 4);
+    let read = workflows(dir, "h1");
+    assert_eq!(names(&read), ["zeta", "mid", "alpha"]);
+    for w in read["workflows"].as_array().unwrap() {
+        assert_eq!(w["terminal"], true, "{}", w["name"]);
+    }
+    assert_eq!(read["current"], Value::Null);
+}
+
+#[test]
+fn a_successor_anchor_lists_with_the_one_before_it_in_family_order() {
+    let tmp = setup();
+    let dir = tmp.path();
+    ok(
+        run(
+            dir,
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session",
+                "h1",
+                "--source",
+                "startup",
+                "--observed-key",
+                "k1",
+            ],
+        ),
+        "anchor open",
+    );
+    // Named against the order they start in, so a sort by name fails.
+    ok(init_under(dir, "zeta", "anchor-h1"), "init zeta");
+    ok(
+        run(
+            dir,
+            &[
+                "session",
+                "anchor",
+                "close",
+                "--key=k1",
+                "--harness-session=h1",
+            ],
+        ),
+        "close",
+    );
+    // The family's first anchor reads closed, so the next open is its
+    // successor.
+    open(dir, "h1");
+    assert!(sessions(dir)
+        .join("anchor-h1-s2/koto-anchor-h1-s2.state.jsonl")
+        .is_file());
+
+    // A shell that still names the closed anchor holds through it and
+    // through its successor, so `zeta` has a pointer under each.
+    pause();
+    tick(dir, "zeta", "anchor-h1", 1);
+    assert!(pointer_path(dir, "anchor-h1-s2", "zeta").is_file());
+    assert_ne!(
+        pointer_at(dir, "anchor-h1", "zeta"),
+        pointer_at(dir, "anchor-h1-s2", "zeta")
+    );
+    pause();
+    ok(init_under(dir, "alpha", "anchor-h1-s2"), "init alpha");
+
+    let read = workflows(dir, "h1");
+    let anchors: Vec<&str> = read["anchors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(anchors, ["anchor-h1", "anchor-h1-s2"]);
+    // `zeta` lists once, under the earliest anchor that holds it.
+    assert_eq!(names(&read), ["zeta", "alpha"]);
+    let zeta = &read["workflows"][0];
+    assert_eq!(zeta["anchor"], "anchor-h1");
+    assert_eq!(zeta["first_held_at"], pointer_at(dir, "anchor-h1", "zeta"));
+    let alpha = &read["workflows"][1];
+    assert_eq!(alpha["anchor"], "anchor-h1-s2");
+    assert_eq!(
+        alpha["first_held_at"],
+        pointer_at(dir, "anchor-h1-s2", "alpha")
+    );
+    assert_eq!(read["current"], "alpha");
+}
+
+#[test]
+fn two_harness_sessions_read_apart() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "demo");
+    open(dir, "other");
+    for (name, anchor) in [
+        ("d1", "anchor-demo"),
+        ("o1", "anchor-other"),
+        ("d2", "anchor-demo"),
+    ] {
+        pause();
+        ok(init_under(dir, name, anchor), "init");
+    }
+    pause();
+    tick(dir, "d1", "anchor-demo", 1);
+    // The other session's workflow moves last.
+    pause();
+    tick(dir, "o1", "anchor-other", 1);
+
+    let demo = workflows(dir, "demo");
+    assert_eq!(names(&demo), ["d1", "d2"]);
+    assert_eq!(demo["current"], "d1");
+    assert_eq!(demo["anchors"].as_array().unwrap().len(), 1);
+    assert_eq!(demo["anchors"][0]["name"], "anchor-demo");
+    let other = workflows(dir, "other");
+    assert_eq!(names(&other), ["o1"]);
+    assert_eq!(other["current"], "o1");
+
+    // A pointer under demo's anchor for a workflow only the other session
+    // holds, dated before anything demo held, has no held-by link behind it
+    // and changes nothing in either read.
+    assert!(!sessions(dir)
+        .join("o1/ctx/koto/links/held-by/anchor-demo")
+        .exists());
+    let o1_id = header(dir, "o1")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    plant_pointer(dir, "anchor-demo", "o1", &o1_id, "2026-01-01T00:00:00.000Z");
+    assert_eq!(workflows(dir, "demo"), demo);
+    let after = workflows(dir, "other");
+    assert_eq!(after, other);
+    assert_eq!(after["workflows"][0]["anchor"], "anchor-other");
+    assert_eq!(
+        after["workflows"][0]["first_held_at"],
+        pointer_at(dir, "anchor-other", "o1")
+    );
+}
+
 // ===== The writer on the cloud backend =====
 
 const BUCKET: &str = "koto-holds";

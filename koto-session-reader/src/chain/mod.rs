@@ -950,6 +950,21 @@ mod tests {
     }
 
     #[test]
+    fn first_holds_equal_to_the_millisecond_keep_name_order() {
+        let got = read(&store(&[
+            ("zeta", "2026-12-01T10:05:00.124Z", 1, &["a"]),
+            ("beta", "2026-12-01T10:05:00.123Z", 2, &["a"]),
+            ("alpha", "2026-12-01T10:05:00.123Z", 3, &["a"]),
+            ("omega", "2026-12-01T10:05:00.122Z", 4, &["a"]),
+        ]))
+        .unwrap();
+        // One millisecond apart sorts by time; the same millisecond keeps
+        // name order.
+        let names: Vec<_> = got.workflows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["omega", "alpha", "beta", "zeta"]);
+    }
+
+    #[test]
     fn a_future_time_is_taken_as_the_read_clock() {
         let got = read(&store(&[
             ("future", "2099-01-01T00:00:00Z", 1, &["a"]),
