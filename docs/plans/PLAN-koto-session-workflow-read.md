@@ -77,9 +77,12 @@ the writer nor the read is useful alone, so nothing argues for a split.
 
 ### Step 2: running koto under an anchor records the workflow so the read finds it unaided
 
-**Goal**: A `koto init` or `koto next` run with `KOTO_ANCHOR` set now leaves a small holds pointer under each anchor it holds the workflow through, written only when it's missing, and anchors opened as new or as successors say in their header that they were created by a build that records holds. Step 1's read then lists a workflow that was simply ticked, with nothing planted, on the local and the cloud backend. This is the only step that changes what a koto command writes, and it touches nothing on the read side.
+**Goal**: A `koto init` or `koto next` run with `KOTO_ANCHOR` set now leaves a small holds pointer under each anchor it holds the workflow through, written only when it's missing, and anchors opened as new or as successors say in their header that they were created by a build that records holds. Step 1's read then lists a workflow that was simply ticked, with nothing planted, on the local and the cloud backend. This is the only step that changes what a koto command writes, and it touches nothing on the read side except one carried lint fix: Step 1 left `koto-session-reader/src/chain/workflow_view.rs` failing `cargo clippy --all-targets -- -D warnings` (`explicit_auto_deref` in the fixed-path filter, around line 144), and this step removes that needless deref with no change in behaviour.
 
 **Acceptance Criteria**:
+
+- [ ] `cargo clippy --all-targets -- -D warnings` and `cargo check --all-targets` pass on the step's head, Step 1's `explicit_auto_deref` in `workflow_view.rs` included, and the fix there changes no read output.
+- [ ] `tests/session_workflows_test.rs` gains an end-to-end case in which a workflow ticked under `KOTO_ANCHOR` is listed by `koto session workflows` with no pointer planted by the test; Step 1's planted-pointer cases stay as they are.
 
 - [ ] After `koto session anchor open --harness-session H` and a `koto init W` under `KOTO_ANCHOR=anchor-H`, the anchor's `ctx/koto/holds/W` exists with mode 0600 and a body of `v` 1, `holder_session_id` equal to W's session id and an RFC 3339 `at` with milliseconds, and `koto session workflows --harness-session H --json` lists W with no hand-planted file (AC22).
 - [ ] A workflow whose held-by link to the anchor exists but whose pointer doesn't (deleted by hand, or ticked only by the previous release) has the pointer again after its next `koto next`, and the read lists it (AC22).
@@ -96,7 +99,7 @@ the writer nor the read is useful alone, so nothing argues for a split.
 
 **Dependencies**: Step 1
 
-**Files**: `src/session/anchor.rs`, `src/session/links.rs`, `src/session/cloud.rs`, `koto-session-reader/src/engine/types.rs`
+**Files**: `src/session/anchor.rs`, `src/session/links.rs`, `src/session/cloud.rs`, `koto-session-reader/src/engine/types.rs`, `tests/session_workflows_test.rs`, `koto-session-reader/src/chain/workflow_view.rs` (the lint fix only)
 
 ### Step 3: several workflows list in first-hold order with one named current
 
