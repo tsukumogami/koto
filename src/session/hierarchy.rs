@@ -64,7 +64,7 @@ pub use facts::{
 pub use graph::{Directed, Edge, Graph, Scope, Via};
 pub use judge::{
     CloseKind, Judge, Judgment, Keeper, Member, MemberKind, ReleaseInstant, Retention, Unreadable,
-    Verdict,
+    Verdict, Work,
 };
 pub use relation::{RelationKeeper, RelationVerdict, Standing, Unchecked, UncheckedError};
 pub use render::{

@@ -1390,8 +1390,7 @@ pub fn verified_answers_in(backend: &Backend, session: &str) -> Vec<VerifiedAnsw
 /// The readable decisions the scan read in session directory `session`.
 fn decisions_in<'i>(index: &'i Index, session: &str) -> impl Iterator<Item = &'i DecisionBody> {
     index
-        .sessions()
-        .get(session)
+        .session_entries(session)
         .into_iter()
         .flatten()
         .filter_map(|e| match e {
@@ -1704,6 +1703,28 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
         })
         .collect();
     format!("kept: {}", each.join("; "))
+}
+
+/// The open questions each of `sessions` raised, as [`open_by_session`]
+/// reads them, but reading in full only what deciding them needs
+/// ([`Index::printing_local`], with its `holders_of` and `listed`), and
+/// what that took; sessions that raised none are left out.
+pub fn open_among(
+    backend: &Backend,
+    sessions: &BTreeSet<String>,
+    holders_of: impl Fn(&str) -> Vec<String>,
+    listed: impl Fn(&str) -> bool,
+) -> (BTreeMap<String, Vec<String>>, standing::LocalReads) {
+    Index::printing_local(backend, sessions, holders_of, listed, |index| {
+        let runs = Runs::new(backend);
+        sessions
+            .iter()
+            .filter_map(|s| {
+                let open = raised_open(index, &runs, s);
+                (!open.is_empty()).then(|| (s.clone(), open))
+            })
+            .collect()
+    })
 }
 
 /// The open questions each session directory in the local store raised,

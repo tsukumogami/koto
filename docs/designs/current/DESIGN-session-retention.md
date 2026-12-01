@@ -499,7 +499,15 @@ liveness inspection only of the component asked about; one `Judge` and one
   (each stale anchor with its close command) or release instant and when
   the retention passes, unreadable items, the members with kind, liveness,
   stop instant and absent or migrated flags, and the three settings with
-  their origins. It writes nothing.
+  their origins. It writes nothing. The one read that grows with the store
+  is a light scan of every session: its header line and its `koto/`
+  context listing, never its event log or its decision bodies. Whole logs
+  and decisions are read only for the hierarchy's members and what judging
+  them needs, and pins are reconciled only for the members and the sessions
+  holding a continues relation into them. `tests/hierarchy_cost.rs` pins
+  this: beside 10,000 unrelated sessions, each holding decisions, the query
+  opens none of their decision bodies and answers in under 2 s in a release
+  build.
 - **Settings.** `retention.keep` (default 7d), `retention.idle_period` (7d)
   and `retention.stale_after` (30d), overridden per command by
   `KOTO_RETENTION_KEEP`, `KOTO_RETENTION_IDLE_PERIOD` and
@@ -591,8 +599,14 @@ whether the question's raiser remains.
   runs while it does. `Keeper` gains `alive` and `questions` (the
   identities, `<session id>/<decision id>`). The `Judge` asks only about
   members whose `SessionFacts` say they hold a file under `koto/decisions/`,
-  and reads the store's decisions once per command, the first time such a
-  member is judged, so a hierarchy with no decision costs nothing new.
+  so a hierarchy with no decision costs nothing new. A prune reads the
+  store's decisions once per command, the first time such a member is
+  judged. The query reads fewer (koto#843): the decisions of the members
+  that hold any, then only what judging their questions asks for, namely the
+  sessions holding records aimed at a member (from the `koto/aimed/`
+  listings the scan already made), every session the scan couldn't list
+  cleanly, and the whole store only when a question's standing needs it.
+  Both reads judge the same records, so the verdict is the same.
 - **An aimed answer or pass-up is an edge.** An `answer` or `readdress`
   stored under `ctx/koto/aimed/<raiser id>/` in its holder joins the holder
   to the session whose header id is `<raiser id>`. The match is by id, never

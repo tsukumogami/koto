@@ -437,3 +437,49 @@ fn the_hierarchy_read_does_not_grow_with_unrelated_sessions() {
         );
     }
 }
+
+/// The work behind the answer, counted where the read is made: every
+/// session is scanned light, and only the hierarchy's members have their
+/// logs and decisions read, however many unrelated sessions hold decisions
+/// beside them. A judge that isn't scoped (`prune`'s) still reads every
+/// session's decisions.
+#[test]
+fn the_hierarchy_read_reads_its_members_in_full_and_the_rest_light() {
+    use koto::session::hierarchy::{Graph, Judge, RetentionSettings, Scope, Work};
+
+    const BESIDE: usize = 50;
+    let store = Store::new();
+    store.hierarchy();
+    store.unrelated(BESIDE);
+    let graph = Graph::scan(&store.base).unwrap();
+    let settings = RetentionSettings::from_durations(
+        Duration::from_secs(7 * 86_400),
+        Duration::from_secs(7 * 86_400),
+        Duration::from_secs(30 * 86_400),
+    );
+    let now = SystemTime::now();
+
+    let mut judge = Judge::new(&graph, settings.clone(), now).scoped();
+    let judgment = judge.judge("h-4", &Scope::Whole).unwrap();
+    assert!(judgment.verdict.is_kept());
+    assert_eq!(
+        judge.work(),
+        Work {
+            scanned_light: 5 + BESIDE,
+            // h-root, h-1 to h-4.
+            inspected: 5,
+            // h-root, the one member holding decisions.
+            decisions_read: 1,
+            decisions_all: false,
+        }
+    );
+
+    let mut whole = Judge::new(&graph, settings.clone(), now);
+    let unscoped = whole.judge("h-4", &Scope::Whole).unwrap();
+    assert_eq!(
+        koto::session::hierarchy::query_json(&unscoped, &settings, None, None),
+        koto::session::hierarchy::query_json(&judgment, &settings, None, None),
+        "the scoped read changed the answer"
+    );
+    assert!(whole.work().decisions_all, "{:?}", whole.work());
+}

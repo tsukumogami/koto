@@ -1012,8 +1012,14 @@ pub enum SessionCommand {
     /// its `predecessor`, one a relation names shows its `successors`, and
     /// one the relation keeps shows `relation_keepers`; the relation joins
     /// no hierarchy, so none of these change the members. Reads the local
-    /// sessions directory only and
-    /// writes nothing. A malformed retention setting exits 2 naming it; a
+    /// sessions directory only and writes nothing.
+    ///
+    /// The one read that grows with the store is a light scan of every
+    /// session: its header line and its `koto/` context listing, never its
+    /// event log or its decision bodies. Whole logs and decisions are read
+    /// only for the hierarchy's members and what judging them needs.
+    ///
+    /// A malformed retention setting exits 2 naming it; a
     /// sessions directory that can't be read exits 3.
     Hierarchy {
         /// The session whose hierarchy to show

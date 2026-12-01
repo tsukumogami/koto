@@ -1188,13 +1188,25 @@ pub fn guard_removal(backend: &dyn SessionBackend, name: &str) -> Guard {
 /// check per pinned session and none for any other; nothing on the local
 /// backend.
 pub fn reconcile(backend: &Backend, graph: &mut crate::session::hierarchy::Graph) {
+    let names: Vec<String> = graph.names().map(str::to_string).collect();
+    reconcile_among(backend, graph, &names);
+}
+
+/// [`reconcile`], for the pins of `names` only: what a judgment of one
+/// hierarchy reads ([`crate::session::hierarchy::Graph::reach`]), so a
+/// query about it checks no other session's pin in the bucket.
+pub fn reconcile_among(
+    backend: &Backend,
+    graph: &mut crate::session::hierarchy::Graph,
+    names: &[String],
+) {
     if !backend.is_cloud() {
         return;
     }
-    let pinned: Vec<String> = graph
-        .names()
+    let pinned: Vec<String> = names
+        .iter()
         .filter(|n| graph.facts(n).is_some_and(|f| f.pin.is_pinned()))
-        .map(str::to_string)
+        .cloned()
         .collect();
     for name in pinned {
         match guard_removal(backend, &name) {
