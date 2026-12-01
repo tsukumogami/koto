@@ -123,7 +123,25 @@ the writer nor the read is useful alone, so nothing argues for a split.
 
 ### Step 4: damaged, removed and pre-release data read as partial, removed or flagged
 
-A bad template, log or link marks only its workflow, a removed workflow shows its finished record, a re-created workflow takes its own created_at, and an anchor reads holds recorded when marked and predates_record when old.
+**Goal**: `koto session workflows --harness-session <ID>` stays trustworthy when part of what it reads is damaged, gone, re-created or older than the holds record. Steps 1 to 3 left four gaps in `koto-session-reader/src/chain/mod.rs`: every anchor reads `holds: predates_record` (the anchor's header already carries `holds_recorded: true` when koto opened it as `new` or as a successor, written in `src/session/anchor.rs`, but the read never looks), so every answer carries `stop: "pointers_predate_record"`; a removed workflow is listed by its pointer alone with no state, because the read never consults the host's finished record (`src/session/finished.rs`, written by `write_finished_record` in `src/cli/mod.rs` when koto removes a session); a workflow removed and created again under the same name takes the old pointer's `at` as its first hold, though the design says it takes its own header `created_at` when the pointer's `holder_session_id` differs from its `session_id`; and the damage cases (template, log, link) are not yet proven end to end. This step closes those four and changes nothing koto writes, except where a case shows the writer wrong.
+
+**Acceptance Criteria**:
+
+- [ ] An anchor whose state-file header carries `holds_recorded: true` reads `"holds": "recorded"`; one without it reads `"holds": "predates_record"`. A family whose anchors were all opened by this release (as `new` or as a successor) has `stop` null and `complete` true; a family with one unmarked anchor (a header the test strips of the mark, standing in for a store the previous release wrote) has `complete: false` and `stop: "pointers_predate_record"`, unless a limit stopped the walk first. A `reopened` anchor reads `predates_record`.
+- [ ] In a family holding workflows A and B, deleting A's compiled template, replacing it with invalid JSON, or growing it past 32 MiB lists A with `read: "partial"`, `unreadable` naming `template`, its current state and transitions still present, and an unknown position; B's entry is byte-equal to its entry before the damage; the read exits 0.
+- [ ] In the same family, making A's event log invalid lists A with `unreadable` naming `log`, and making A's held-by link body invalid JSON lists A with `unreadable` naming `link`; B's entry is unchanged and the read exits 0. Neither damaged A is ever `current`.
+- [ ] A workflow koto removed (for example with `koto session prune` in a scratch store, or the removal path that writes a finished record) lists with `read: "removed"`, never current; when the host's finished record for its name exists and its `session_id` equals the pointer's `holder_session_id`, the entry carries that record's state as `current_state`, `terminal: true` and its `finished_at`; when the record is missing or names another session id, those three are null.
+- [ ] A workflow removed and then created again under the same name under the same anchor, so its pointer's `holder_session_id` differs from its new header `session_id`, lists once with `first_held_at` equal to its own header `created_at`, sorting after every workflow held before it, not at the old pointer's time.
+- [ ] A store prepared as the previous release would leave it (an unmarked anchor holding a running workflow R and a finished workflow F, no pointers) reads with `complete: false` and `stop: "pointers_predate_record"`; after one `KOTO_ANCHOR=anchor-<ID> koto next R`, R is listed; F, never ticked again, is still covered by the stop. For an id whose anchor was opened under this release, the stop is absent.
+- [ ] An anchor whose event log is invalid exits 3 with the verb's stderr error object, and a source that fails a read (a unit case over an in-memory `ChainSource` that injects the fault) returns the error the verb maps to exit 3.
+- [ ] Assertions on an entry compare the fields the case is about, not the whole document, so Step 5's limits and Step 6's parity work don't need to rewrite them.
+- [ ] `cargo check --all-targets` and `cargo clippy --all-targets -- -D warnings` pass on the step's head.
+
+**Check**: In an empty scratch `KOTO_HOME`, open `anchor-demo`, start `a` and `b` under it, and read `demo`: both anchors' `holds` read `recorded` and `stop` is null. Delete `a`'s compiled template and read again: `a` is `partial` naming `template`, `b` unchanged, exit 0. Remove `b` through koto and read: `b` is `removed` with its finished state and `terminal: true`. Strip `holds_recorded` from `anchor-demo`'s header and read: `stop` is `pointers_predate_record`.
+
+**Dependencies**: Step 3
+
+**Files**: `koto-session-reader/src/chain/mod.rs` (reading the mark, the finished record and the re-created case, plus unit cases), `koto-session-reader/src/chain/local.rs` (a finished-record lookup on the `ChainSource` trait, if the trait needs one), `tests/session_workflows_test.rs`
 
 ### Step 5: hostile and oversized input stays bounded and reported
 
