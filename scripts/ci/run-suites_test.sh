@@ -3,7 +3,10 @@
 #
 # Runs the runner against small list files in a scratch directory and checks
 # its exit code, its table, its annotations and its step summary. It also
-# checks that the three committed lists parse.
+# checks the five committed lists: each parses, each holds exactly the
+# entries pinned below on each event, and no entry's command ends in a
+# fallback that would let it pass without working. A check that leaves a
+# list, or stops running on an event, fails here until its pin is edited too.
 #
 # Usage: bash scripts/ci/run-suites_test.sh  (from any directory)
 # Exit code: 0 when every case passes; 1 otherwise.
@@ -131,6 +134,32 @@ sees-event | pr | * | - | echo "event=$SUITE_EVENT"
 EOF
 RUN_ENV="SUITE_EVENT=pr" run "$work/env.list"
 out_has "an entry reads SUITE_EVENT" '^event=pr$'
+
+# --- runner hardening: a failure inside an entry fails the entry --------------
+cat >"$work/strict.list" <<'EOF'
+swallowed | pr | * | - | false; echo after-false-ran
+piped | pr | * | - | false | cat
+fine | pr | * | - | echo fine-ran
+EOF
+RUN_ENV="SUITE_EVENT=pr" run "$work/strict.list"
+expect_rc "runner hardening: a failure before ';' or inside a pipe" 1
+out_has "runner hardening: a failed command before ';' fails the entry" '^::error title=swallowed::suite swallowed failed with exit status 1$'
+out_lacks "runner hardening: the entry stops at its first failed command" '^after-false-ran$'
+out_has "runner hardening: a failed command inside a pipe fails the entry" '^::error title=piped::suite piped failed with exit status 1$'
+out_has "runner hardening: the entry after them still runs" '^fine +passed +[0-9]+$'
+
+# --- runner hardening: no entry for the event is refused ----------------------
+rm -f "$work/marker"
+cat >"$work/pr-only.list" <<'EOF'
+only | pr | * | - | touch marker
+EOF
+RUN_ENV="SUITE_EVENT=push" run "$work/pr-only.list"
+expect_rc "runner hardening: a list with no entry for the event" 2
+err_has "runner hardening: the refusal names the event" "pr-only.list: no entry for the event 'push'"
+out_lacks "runner hardening: no empty table is written" '^suite +result +seconds$'
+no_marker "runner hardening: no entry ran" marker
+RUN_ENV="SUITE_EVENT=push" run "$work/pr-only.list" --report-not-run
+expect_rc "runner hardening: --report-not-run with no entry for the event" 2
 
 # --- ready-only -------------------------------------------------------------
 cat >"$work/ready.list" <<'EOF'
@@ -260,6 +289,94 @@ for cost in retention-cost attempts-cost precedent-cost pool-tick-cost; do
     pass "release-suites.list flags $cost alone"
   else fail "release-suites.list does not flag $cost alone"; fi
 done
+
+# --- dropped-check guard: the committed lists hold their pinned entries --------
+# One line per list and event: the list, the event, then every entry the
+# runner reports for that event, in the order it runs them. Removing an entry,
+# or taking an event off one, fails here; a change that means to do either
+# edits this table in the same commit, where a reviewer sees it. The three
+# validate.yml lists run on pull requests and on pushes to main, the two
+# plugin lists on pull requests alone.
+static_names="check-artifacts run-suites-test workflow-reservations-test fmt clippy reader-write-guard decider-checks reader-version audit poll-forge-neutral inline-evidence tsuku-distributed-install"
+debug_names="stability-tests pin-compat-v0-23 bash-sh-reproduction"
+release_names="decider-compat-v0-12-2 failure-reporting-compat-v0-14-1 ci-wait-stale-keys-compat-v0-14-1 decider-checks-compat-v0-14-1 value-routing-compat-v0-14-1 check-lifecycle-compat-v0-14-1 pool-compat-v0-38-0 release-test-binaries session-list retention-cost attempts-cost precedent-cost pool-tick-cost"
+pins() {
+  echo "static-checks pr $static_names"
+  echo "static-checks push $static_names"
+  echo "debug-suites pr $debug_names"
+  echo "debug-suites push $debug_names"
+  echo "release-suites pr $release_names"
+  echo "release-suites push $release_names"
+  echo "validate-plugins pr template-compilation hook-smoke-test schema-validation"
+  echo "eval-plugins pr eval-coverage no-hooks"
+}
+
+# pin_mismatches <dir> : one line per list and event whose entries in <dir>
+# differ from the pin; nothing when every list matches.
+pin_mismatches() {
+  local dir="$1" list event want got
+  while read -r list event want <&3; do
+    RUN_ENV="SUITE_EVENT=$event" run "$dir/$list.list" --report-not-run
+    got="$(grep -E ' not run +-$' "$work/out" | awk '{print $1}' | tr '\n' ' ')"
+    got="${got% }"
+    [ "$got" = "$want" ] || echo "$list.list on $event: has '$got', pinned '$want'"
+  done 3<<EOF
+$(pins)
+EOF
+}
+
+# swallowed_failures <dir> : every entry line of the lists in <dir> whose
+# command falls back to something that always succeeds. The alternatives are
+# the ones scripts/check-workflow-reservations.sh flags on a changed line.
+swallowed_failures() {
+  grep -HnE '\|\| *(echo|true|:|exit|\{)' "$1"/*.list | grep -vE '^[^:]*:[0-9]+: *#'
+}
+
+found="$(pin_mismatches "$here")"
+if [ -z "$found" ]; then pass "dropped-check guard: every committed list holds its pinned entries on each event"; else
+  fail "dropped-check guard: a committed list differs from its pin"
+  echo "$found"
+fi
+found="$(swallowed_failures "$here")"
+if [ -z "$found" ]; then pass "dropped-check guard: no committed entry falls back to a command that always succeeds"; else
+  fail "dropped-check guard: a committed entry falls back to a command that always succeeds"
+  echo "$found"
+fi
+
+# The guard catches each way a check can go quiet: on a copy of the lists,
+# delete a line, narrow an entry's events, and append a fallback.
+# mutated <label> <sed expression for static-checks.list> : a fresh copy of
+# the committed lists in $work/lists with that one edit made.
+mutated() {
+  rm -rf "$work/lists"
+  mkdir "$work/lists"
+  cp "$here"/*.list "$work/lists/"
+  sed "$2" "$here/static-checks.list" >"$work/lists/static-checks.list"
+  if cmp -s "$here/static-checks.list" "$work/lists/static-checks.list"; then
+    fail "$1: the edit changed nothing, so the case tests nothing"
+  fi
+}
+mutated "dropped-check guard: a deleted list line" '/^fmt | /d'
+if [ -n "$(pin_mismatches "$work/lists")" ]; then pass "dropped-check guard: a deleted list line fails the pin"; else
+  fail "dropped-check guard: a deleted list line passed the pin"
+fi
+mutated "dropped-check guard: a narrowed event" 's/^clippy | pr,push | /clippy | pr | /'
+found="$(pin_mismatches "$work/lists")"
+if [ "$(printf '%s\n' "$found" | grep -c '^static-checks.list on push: ')" -eq 1 ]; then
+  pass "dropped-check guard: an entry taken off the push event fails the pin"
+else
+  fail "dropped-check guard: an entry taken off the push event passed the pin"
+  echo "$found"
+fi
+# The fallback is put together here so this file holds no line the
+# reservations check would flag as one.
+or='|''|'
+mutated "dropped-check guard: an appended fallback" "s/^\\(audit | .*\\)\$/\\1 $or true/"
+if [ -z "$(pin_mismatches "$work/lists")" ] && [ -n "$(swallowed_failures "$work/lists")" ]; then
+  pass "dropped-check guard: a fallback appended to an entry's command is caught"
+else
+  fail "dropped-check guard: a fallback appended to an entry's command was not caught"
+fi
 
 echo
 if [ "$fails" -eq 0 ]; then
