@@ -23,7 +23,9 @@ concurrency:
 # to the list; the header of scripts/ci/run-suites.sh has the format.
 jobs:
   # A draft pull request skips the job, as it skipped the three check jobs
-  # this one replaced; marking the draft ready starts a run.
+  # this one replaced, so the check reports skipped there, where the
+  # aggregator that is gone reported a pass with nothing run. Marking the
+  # draft ready starts a run.
   validate-plugins:
     name: validate-plugins
     if: ${{ github.event.pull_request.draft != true }}

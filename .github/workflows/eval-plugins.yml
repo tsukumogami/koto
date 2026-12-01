@@ -17,7 +17,9 @@ concurrency:
 # to the list; the header of scripts/ci/run-suites.sh has the format.
 jobs:
   # A draft pull request skips the job, as it skipped the two check jobs this
-  # one replaced; marking the draft ready starts a run.
+  # one replaced, so the check reports skipped there, where the aggregator
+  # that is gone reported a pass with nothing run. Marking the draft ready
+  # starts a run.
   eval-plugins:
     name: eval-plugins
     if: ${{ github.event.pull_request.draft != true }}
@@ -28,7 +30,8 @@ jobs:
       - uses: actions/checkout@v4
 
       # The checkout is the only setup, and without it there is no runner
-      # script to report with, so this job has no `not run` step.
+      # script to report with, so this job has no `not run` step. A setup
+      # step added here needs one after this step, as validate-plugins.yml has.
       - name: Run the eval checks
         env:
           SUITE_EVENT: pr

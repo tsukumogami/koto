@@ -617,10 +617,10 @@ sentence claims a verb does not exist and re-reads that claim when the verb
 lands — is prose comprehension, which is the boundary this whole document
 declines to cross.
 
-**Whether the existing template-compilation gate gets widened.** Settled: not in
+**Whether the existing template compilation gate gets widened.** Settled: not in
 this work. `.github/workflows/validate-plugins.yml` compiles templates matching
 `plugins/koto-skills/skills/*/koto-templates/*.md`, which matches two files, one
-of which its own `*.mermaid.md` guard skips — so a job named for compiling
+of which its own `*.mermaid.md` guard skips — so a check named for compiling
 templates compiles one file, while eleven files outside the test fixtures are
 template-shaped and four shipped example templates sit outside the glob. Widening
 it is a small change and worth doing. It is excluded because it is a different
