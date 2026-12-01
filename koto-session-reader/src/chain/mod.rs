@@ -316,8 +316,9 @@ pub struct WorkflowsRead {
 
 /// Whether `id` is a harness session id an anchor can be opened for:
 /// `^[A-Za-z0-9_-]{1,128}$`, not ending in `-closed` or in `-s<n>` with n
-/// 2 or more and no leading zero. The same rule
-/// `koto session anchor open` applies.
+/// 2 or more (as a `u32`) and no leading zero. The same rule
+/// `koto session anchor open` applies; this crate can't import koto's copy,
+/// so a test in koto's `src/cli/session_chain.rs` checks the two agree.
 pub fn valid_harness_session(id: &str) -> bool {
     let token = (1..=128).contains(&id.len())
         && id
@@ -333,7 +334,7 @@ fn has_successor_suffix(name: &str) -> bool {
     !n.is_empty()
         && n.bytes().all(|b| b.is_ascii_digit())
         && !n.starts_with('0')
-        && n.parse::<u64>().is_ok_and(|n| n >= 2)
+        && n.parse::<u32>().is_ok_and(|n| n >= 2)
 }
 
 fn is_anchor(header: &StateFileHeader) -> bool {
@@ -534,7 +535,10 @@ fn workflow_entry(
 }
 
 /// The entry for a workflow whose state file is gone: listed by its
-/// pointer alone, never current.
+/// pointer alone, never current. Its held-by link lived in its own
+/// directory and went with it, so nothing is left to bear the pointer out
+/// until koto keeps a finished record to check it against; the entry says
+/// `removed` and claims nothing the pointer doesn't.
 fn removed(name: &str, anchor: &str, pointer: &Pointer) -> WorkflowEntry {
     WorkflowEntry {
         name: name.to_string(),

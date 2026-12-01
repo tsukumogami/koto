@@ -228,6 +228,39 @@ mod tests {
         }
     }
 
+    /// The reader's id rule and the one `koto session anchor open` applies
+    /// are two copies, since the reader crate can't import koto; they must
+    /// accept and refuse the same ids.
+    #[test]
+    fn the_id_rule_matches_anchor_open() {
+        let long = "a".repeat(129);
+        let max = "a".repeat(128);
+        for id in [
+            "1f3c",
+            "a_b-c",
+            max.as_str(),
+            long.as_str(),
+            "",
+            "bad/id",
+            "x-closed",
+            "x-s2",
+            "x-s1",
+            "x-s0",
+            "x-s02",
+            "x-s10",
+            "x-s",
+            "x-sa",
+            "x-s4294967295",
+            "x-s4294967296",
+        ] {
+            assert_eq!(
+                chain::valid_harness_session(id),
+                crate::session::anchor::validate_harness_session(id).is_ok(),
+                "{id}"
+            );
+        }
+    }
+
     #[test]
     fn escaped_keeps_text_and_escapes_control_characters() {
         assert_eq!(escaped("deploy-7"), "deploy-7");
