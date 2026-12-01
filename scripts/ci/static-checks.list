@@ -6,7 +6,8 @@
 #   <name> | <events> | <paths> | <flags> | <command>
 #
 # Run it locally with: bash scripts/ci/run-suites.sh --list scripts/ci/static-checks.list
-# (set SUITE_EVENT=pr to leave out what only a push runs).
+# With SUITE_EVENT unset every entry runs, and tsuku-distributed-install only
+# validates the recipe, as on a pull request.
 
 # A draft pull request may carry wip/; a ready one, and main, may not.
 check-artifacts | pr,push | * | ready-only | bash scripts/ci/check-artifacts.sh

@@ -7,16 +7,18 @@
 # On a pull request (SUITE_EVENT=pr) it validates the recipe in the tree. A
 # tsuku without `recipe validate` is not a failure, as before. On a push to
 # main (SUITE_EVENT=push) it installs koto through the distributed recipe and
-# runs the installed binary.
+# runs the installed binary. With SUITE_EVENT unset, which is a local run of
+# the list, it does what a pull request does: only CI's push event installs
+# anything.
 #
-# Usage: SUITE_EVENT=<pr|push> scripts/ci/tsuku-distributed-install.sh
+# Usage: [SUITE_EVENT=<pr|push>] scripts/ci/tsuku-distributed-install.sh
 #   (from the repository root, with tsuku on PATH)
 # Exit code: 0 done; 1 the install or the installed koto failed; 2 any other
 # event.
 set -euo pipefail
 export TSUKU_TELEMETRY=0
 
-case "${SUITE_EVENT:-}" in
+case "${SUITE_EVENT:-pr}" in
   pr)
     tsuku recipe validate .tsuku-recipes/koto.toml || echo "Recipe validation not available, skipping"
     ;;
@@ -25,7 +27,7 @@ case "${SUITE_EVENT:-}" in
     koto version
     ;;
   *)
-    echo "tsuku-distributed-install: SUITE_EVENT is '${SUITE_EVENT:-}'; expected pr or push" >&2
+    echo "tsuku-distributed-install: SUITE_EVENT is '$SUITE_EVENT'; expected pr or push" >&2
     exit 2
     ;;
 esac

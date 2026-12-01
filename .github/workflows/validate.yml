@@ -11,6 +11,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Adding a check: when one of the three list jobs (static-checks,
+# debug-suites, release-suites) already has the setup it needs, add a line to
+# that job's list under scripts/ci/; the header of scripts/ci/run-suites.sh
+# has the format. A check gets a job of its own only when it needs another
+# toolchain, a secret, or a condition on the whole job. A new job goes in the
+# `validate` job's `needs` and in its result check.
 jobs:
   # The suite runs once, under coverage instrumentation, with nextest giving
   # each test its own process. The nextest `ci` profile in .config/nextest.toml
@@ -71,13 +77,16 @@ jobs:
           files: lcov.info
           fail_ci_if_error: false
 
-  # Everything that needs only a checkout and the stable toolchain, as one
+  # The checks that need no test build: a checkout, the stable toolchain
+  # with rustfmt and clippy, and tsuku for the recipe check. They are one
   # list: scripts/ci/static-checks.list has one entry per check, and
   # scripts/ci/run-suites.sh runs them all, keeps going after a failure, and
   # names each one in the step summary.
   static-checks:
     name: static-checks
     runs-on: ubuntu-latest
+    # Bounds a hung entry. The jobs this one replaced set no timeout and ran
+    # a few minutes each; thirty minutes is well above their sum.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -205,6 +214,8 @@ jobs:
   release-suites:
     name: release-suites
     runs-on: ubuntu-latest
+    # Bounds a hung entry: two release compiles and about five minutes of
+    # suites fit well inside it.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -277,6 +288,9 @@ jobs:
       # exactly `success`: a cancelled or skipped suite run would otherwise
       # pass. debug-suites holds the stability tests, and release-suites the
       # session-list parity and hundred-read tests, which run nowhere else.
+      # The other three fail the check only on `failure`, the rule the jobs
+      # they replaced had: cloud-integration is skipped on a draft pull
+      # request, and that must not turn the check red.
       - name: Check results
         run: |
           if [ "${{ needs.tests.result }}" != "success" ] || \

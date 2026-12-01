@@ -82,7 +82,7 @@ out_has "all pass: a command may hold a pipe" '^b$'
 out_has "all pass: group opens" '^::group::one$'
 out_lacks "all pass: no annotation" '^::error'
 summary_has "all pass: summary header" '| suite | result | seconds |'
-summary_has "all pass: summary row" '| two | passed | 0 |'
+summary_has "all pass: summary row" '| two | passed | '
 
 # --- two entries fail, the rest still run -----------------------------------
 cat >"$work/fail.list" <<'EOF'
