@@ -45,6 +45,12 @@ pub const MAX_CHAIN_HOPS: usize = 1024;
 /// The most entries one anchor's holds listing reads.
 pub const MAX_POINTERS_PER_HOLDER: usize = 1000;
 
+/// How many entries of a holds listing one object covers. A listing is one
+/// object for each page of this many entries, the way a paged listing is
+/// one request per page, so a directory of any size costs the budget in
+/// proportion to what it holds.
+pub const LISTING_PAGE: usize = 1000;
+
 /// The cap on one link or pointer body, the cap every link reader keeps.
 pub const MAX_OBJECT_BYTES: u64 = 4 * 1024;
 
@@ -133,7 +139,8 @@ pub struct Limits {
     /// The most entries one anchor's holds listing reads.
     pub pointers_per_holder: usize,
     /// The most objects one read opens: anchor and workflow logs, holds
-    /// listings, pointer bodies, links, templates and finished records.
+    /// listing pages ([`LISTING_PAGE`] entries each), pointer bodies,
+    /// links, templates and finished records.
     pub requests: usize,
     /// The most bytes one read takes, all objects together.
     pub bytes: u64,
@@ -158,7 +165,9 @@ impl Default for Limits {
 /// budget refused ([`ReadError::over_budget`] says so); the read sees the
 /// budget is [`spent`](Self::spent) and stops with
 /// [`Stop::RequestBudget`], whatever the error says. Once spent, a budget
-/// refuses everything.
+/// refuses everything. Each request a source makes is one `open`: a source
+/// that learns an object's size from one request and takes its body with
+/// another opens twice. A budget belongs to one read on one thread.
 #[derive(Debug)]
 pub struct Budget {
     requests: usize,

@@ -16,6 +16,7 @@
 //! the template, `<session>/<64 hex>.json`, which an inline or imported
 //! session keeps. Any other recorded path is never opened.
 
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -23,7 +24,7 @@ use serde::Deserialize;
 
 use super::{
     Budget, ChainSource, FinishedRecord, LinkKind, LinkRecord, Pointer, PointerArea,
-    PointerListing, ReadError, SessionLog, StoreKind, MAX_OBJECT_BYTES,
+    PointerListing, ReadError, SessionLog, StoreKind, LISTING_PAGE, MAX_OBJECT_BYTES,
 };
 use crate::engine::persistence::is_template_hash;
 use crate::fs_read::{read_store_file, ReadMode};
@@ -267,7 +268,8 @@ impl ChainSource for LocalDirSource {
             return Err(unreadable("not a session name", name));
         }
         let rel = format!("{name}/{CTX_DIR}/{}", area.key());
-        // The listing is one object, of no bytes, whether it is there or not.
+        // The listing's first page is one object, of no bytes, whether it
+        // is there or not.
         if budget.open().is_none() {
             return Err(ReadError::over_budget(&rel));
         }
@@ -291,8 +293,16 @@ impl ChainSource for LocalDirSource {
 
         let entries = std::fs::read_dir(&dir).map_err(|_| unreadable("unreadable", &rel))?;
         let mut refused = 0u32;
-        let mut names = Vec::new();
-        for entry in entries {
+        // The `max + 1` smallest names, so a listing cut at the cap keeps
+        // the same entries on every read and the one past them says it was
+        // cut. What is kept never grows past the cap, whatever the
+        // directory holds.
+        let mut kept: BTreeSet<String> = BTreeSet::new();
+        for (seen, entry) in entries.enumerate() {
+            // Each page past the first is one more object.
+            if seen > 0 && seen % LISTING_PAGE == 0 && budget.open().is_none() {
+                return Err(ReadError::over_budget(&rel));
+            }
             let Ok(entry) = entry else {
                 refused = refused.saturating_add(1);
                 continue;
@@ -301,15 +311,17 @@ impl ChainSource for LocalDirSource {
                 // A dot-name is never a session name: koto's own staging
                 // files, passed by without counting.
                 Ok(holder) if holder.starts_with('.') => {}
-                Ok(holder) if is_session_name(&holder) => names.push(holder),
+                Ok(holder) if is_session_name(&holder) => {
+                    kept.insert(holder);
+                    if kept.len() > max.saturating_add(1) {
+                        kept.pop_last();
+                    }
+                }
                 _ => refused = refused.saturating_add(1),
             }
         }
-        // Sorted, so a listing cut at the cap keeps the same entries on
-        // every read.
-        names.sort();
-        let complete = names.len() <= max;
-        names.truncate(max);
+        let complete = kept.len() <= max;
+        let names: Vec<String> = kept.into_iter().take(max).collect();
 
         let mut pointers = Vec::with_capacity(names.len());
         for holder in names {

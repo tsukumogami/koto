@@ -1950,6 +1950,44 @@ fn a_limited_library_read_lists_each_entry_as_the_unlimited_read_does() {
     assert_entries_match(&got, &unlimited, "pointers_per_holder 1");
 }
 
+/// The fewest requests a read of `h1` needs to equal its unlimited read.
+fn fewest_requests(dir: &Path, unlimited: &WorkflowsRead) -> usize {
+    (0..512)
+        .find(|&requests| {
+            let mut limits = Limits::default();
+            limits.requests = requests;
+            library_read(dir, "h1", limits) == *unlimited
+        })
+        .expect("the read fits in 512 requests")
+}
+
+#[test]
+fn a_crowded_holds_listing_costs_one_request_per_page() {
+    let tmp = setup();
+    let dir = tmp.path();
+    two_held(dir);
+    let unlimited = library_read(dir, "h1", Limits::default());
+    let clean = fewest_requests(dir, &unlimited);
+
+    // Dot-names are passed by without counting, so the read lists the
+    // same workflows; only the listing's pages cost more.
+    let holds = sessions(dir).join("anchor-h1/ctx/koto/holds");
+    for i in 0..3 * chain::LISTING_PAGE {
+        std::fs::write(holds.join(format!(".staged{i}")), "").unwrap();
+    }
+    let crowded = library_read(dir, "h1", Limits::default());
+    assert_eq!(crowded, unlimited);
+    // Two real entries and three pages of dot-names: three more pages.
+    assert_eq!(fewest_requests(dir, &unlimited), clean + 3);
+
+    let mut limits = Limits::default();
+    limits.requests = clean;
+    let got = library_read(dir, "h1", limits);
+    assert_eq!(got.stop, Some(chain::Stop::RequestBudget));
+    assert!(!got.complete);
+    assert_entries_match(&got, &unlimited, "a crowded listing");
+}
+
 /// A [`ChainSource`] that counts every object the read opens through it.
 struct Counting<'a> {
     inner: &'a LocalDirSource,

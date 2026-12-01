@@ -465,7 +465,8 @@ can't be read fails the read.
 
 `WorkflowsOptions::limits` bounds one read: `hops` (1024 anchors),
 `pointers_per_holder` (1000), `requests` (4096 objects opened, found or
-not) and `bytes` (1 GiB, all objects together). Each object's size is
+not, with a holds listing one object per `LISTING_PAGE` (1000) entries)
+and `bytes` (1 GiB, all objects together). Each object's size is
 checked against what is left before its body is read. Workflows are read
 in the order of their earliest pointer, and the first one the budget
 can't take whole is dropped with every one after it, so each entry a
