@@ -13,7 +13,7 @@
 //! tools and configuration and hold no secret. The names on the default
 //! live list can carry credentials, so only their names are ever written.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::action::CommandEnv;
 use crate::engine::types::CommandEnvironment;
@@ -531,6 +531,279 @@ where
         drifted.push("XDG_CONFIG_HOME");
     }
     drifted
+}
+
+/// The names `koto next --tick-env NAME=VALUE` may set for one tick's
+/// commands (koto#848). Build settings that hold no secret; nothing outside
+/// this list can be passed this way.
+pub const TICK_ENV_NAMES: [&str; 3] = ["CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUSTUP_TOOLCHAIN"];
+
+/// The user config key listing the directories `koto next --tick-path` may
+/// name a directory under. Read from the user config only, never a project
+/// file, and empty unless the host owner sets it.
+pub const TICK_PATH_ROOTS_KEY: &str = "command_env.tick_path_roots";
+
+/// One tick's override of its commands' environment, from `koto next
+/// --tick-env` and `--tick-path`, already checked. It reaches only the
+/// commands started by the tick that carries it: nothing is stored on the
+/// session, and a later tick without the flags runs its commands with the
+/// recorded environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TickOverride {
+    /// The directory put first on `PATH`: absolute, resolved, under a
+    /// configured root.
+    pub path_prepend: Option<String>,
+    /// Names from [`TICK_ENV_NAMES`] with their values, each name once, in
+    /// the order given.
+    pub vars: Vec<(String, String)>,
+}
+
+impl TickOverride {
+    /// True when the tick carries no override.
+    pub fn is_empty(&self) -> bool {
+        self.path_prepend.is_none() && self.vars.is_empty()
+    }
+
+    /// `env` with this override applied: the variables set on top, and
+    /// `PATH` with the directory first. A legacy session's commands inherit
+    /// the caller's environment, so its `PATH` is the base there.
+    pub fn apply(&self, env: &CommandEnv) -> CommandEnv {
+        let mut vars = self.vars.clone();
+        if let Some(dir) = &self.path_prepend {
+            let base = match env.get("PATH") {
+                Some(path) => Some(path.to_string()),
+                None if env.inherits() => std::env::var("PATH").ok(),
+                None => None,
+            };
+            let path = match base {
+                Some(rest) if !rest.is_empty() => format!("{dir}:{rest}"),
+                _ => dir.clone(),
+            };
+            vars.push(("PATH".to_string(), path));
+        }
+        env.with_tick_override(vars)
+    }
+
+    /// The one-line notice the tick prints on stderr when it applies this
+    /// override.
+    pub fn notice(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(dir) = &self.path_prepend {
+            parts.push(format!("PATH starts with {dir}"));
+        }
+        for (name, value) in &self.vars {
+            parts.push(format!("{name}={value}"));
+        }
+        format!(
+            "koto: commands this tick starts get {} on top of the session's recorded \
+             environment; later ticks need the flags again",
+            parts.join(", ")
+        )
+    }
+}
+
+fn allowed_names() -> String {
+    TICK_ENV_NAMES.join(", ")
+}
+
+/// The `--tick-env` arguments as `(name, value)` pairs, or why they're
+/// refused. A name must be in [`TICK_ENV_NAMES`] and given once; a
+/// `RUSTUP_TOOLCHAIN` value must name a toolchain, not a directory, since
+/// rustup reads a value with a path separator as a toolchain path. A
+/// refused argument's value is never echoed, and its name only when it is a
+/// valid variable name.
+pub fn parse_tick_env(args: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for arg in args {
+        let Some((name, value)) = arg.split_once('=') else {
+            return Err(format!(
+                "--tick-env takes NAME=VALUE; an argument has no '='. The names it accepts: {}",
+                allowed_names()
+            ));
+        };
+        if !TICK_ENV_NAMES.contains(&name) {
+            let shown = if is_valid_name(name) {
+                format!("'{name}'")
+            } else {
+                "a name".to_string()
+            };
+            return Err(format!(
+                "--tick-env can't set {shown}: it accepts only {}",
+                allowed_names()
+            ));
+        }
+        if vars.iter().any(|(n, _)| n == name) {
+            return Err(format!("--tick-env sets '{name}' more than once"));
+        }
+        if name == "RUSTUP_TOOLCHAIN" && (value.contains('/') || value.contains('\\')) {
+            return Err(
+                "--tick-env RUSTUP_TOOLCHAIN takes a toolchain name, not a path; put a \
+                 toolchain's bin directory first with --tick-path instead"
+                    .to_string(),
+            );
+        }
+        vars.push((name.to_string(), value.to_string()));
+    }
+    Ok(vars)
+}
+
+/// The roots `--tick-path` accepts, from the `[command_env]
+/// tick_path_roots` list in the user config file at `config`. Read raw,
+/// like `[pools]`: a file that doesn't mention `command_env` isn't parsed.
+/// No file, or no list, is no root. A leading `~/` in a root is the caller's
+/// `HOME`; any other root must be absolute.
+pub fn tick_path_roots(config: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    // Trust boundary: `config` is the file the ticking process's KOTO_HOME
+    // names, and `~/` expands with that process's HOME. The roots keep a
+    // project-supplied file or a mistyped directory off PATH; they don't
+    // guard against the same user's own processes, which can set either
+    // variable or edit the file. See the --tick-path row of the threat table
+    // in DESIGN-koto-fixed-environment.md.
+    let Some(text) = config.and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return Ok(Vec::new());
+    };
+    if !text.contains("command_env") {
+        return Ok(Vec::new());
+    }
+    tick_path_roots_in(&text, std::env::var("HOME").ok().as_deref())
+}
+
+/// [`tick_path_roots`] on the config file's text, with `home` for `~/`.
+pub fn tick_path_roots_in(text: &str, home: Option<&str>) -> Result<Vec<PathBuf>, String> {
+    let value: toml::Value = text
+        .parse()
+        .map_err(|e| format!("the user config file does not parse: {e}"))?;
+    let Some(list) = value
+        .get("command_env")
+        .and_then(|t| t.get("tick_path_roots"))
+    else {
+        return Ok(Vec::new());
+    };
+    let invalid = |why: &str| format!("{TICK_PATH_ROOTS_KEY} {why}");
+    let Some(list) = list.as_array() else {
+        return Err(invalid("must be a list of directories"));
+    };
+    let mut roots = Vec::new();
+    for entry in list {
+        let Some(raw) = entry.as_str() else {
+            return Err(invalid("must be a list of directories"));
+        };
+        let root = match raw.strip_prefix("~/") {
+            Some(rest) => match home.filter(|h| h.starts_with('/')) {
+                Some(h) => Path::new(h).join(rest),
+                None => return Err(invalid("names '~/' but HOME is not an absolute path")),
+            },
+            None => PathBuf::from(raw),
+        };
+        if !root.is_absolute() {
+            return Err(invalid(
+                "must list absolute directories (or ones starting '~/')",
+            ));
+        }
+        roots.push(root);
+    }
+    Ok(roots)
+}
+
+/// The `--tick-path` directory as it goes on `PATH`, or why it's refused.
+/// `roots` come from [`tick_path_roots`]; with none the flag is refused,
+/// naming [`TICK_PATH_ROOTS_KEY`]. The directory must be absolute and exist.
+/// It is resolved (`..` and symbolic links) before the checks, so a path
+/// that climbs out of a root, or a link under one that points elsewhere, is
+/// outside it. It must then be under a root and free of `:`. The tick then
+/// checks it is outside the session's execution anchor
+/// ([`check_outside_anchor`]).
+pub fn check_tick_path(dir: &Path, roots: &[PathBuf]) -> Result<String, String> {
+    if roots.is_empty() {
+        return Err(format!(
+            "--tick-path needs a root in {TICK_PATH_ROOTS_KEY} of the user config \
+             ($KOTO_HOME/config.toml), and none is configured; a host owner adds one, such \
+             as '~/.rustup/toolchains'"
+        ));
+    }
+    if !dir.is_absolute() {
+        return Err("--tick-path takes an absolute directory".to_string());
+    }
+    let resolved = dir
+        .canonicalize()
+        .ok()
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| format!("--tick-path {} is not an existing directory", dir.display()))?;
+    let under = |root: &Path| root.canonicalize().is_ok_and(|r| resolved.starts_with(&r));
+    if !roots.iter().map(PathBuf::as_path).any(under) {
+        return Err(format!(
+            "--tick-path {} is not under a directory {TICK_PATH_ROOTS_KEY} lists",
+            dir.display()
+        ));
+    }
+    let text = resolved
+        .to_str()
+        .filter(|s| !s.contains(':'))
+        .ok_or_else(|| format!("--tick-path {} can't go on PATH", dir.display()))?;
+    Ok(text.to_string())
+}
+
+/// Refuse a `--tick-path` directory (as [`check_tick_path`] resolved it)
+/// inside the session's execution anchor, whose files the session's own
+/// work can write: a directory there on `PATH` would let that work choose
+/// the commands a gate runs.
+pub fn check_outside_anchor(dir: &str, anchor: &Path) -> Result<(), String> {
+    // The tick has already checked the anchor exists and holds it in
+    // canonical form, so canonicalizing it again fails only if it went away
+    // since; the path as held is then the best comparison there is.
+    let anchor = anchor
+        .canonicalize()
+        .unwrap_or_else(|_| anchor.to_path_buf());
+    if Path::new(dir).starts_with(&anchor) {
+        return Err(format!(
+            "--tick-path {dir} is inside the session's execution anchor {}; only a \
+             directory outside it can go on PATH",
+            anchor.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The caller's values a non-legacy tick's commands won't get, by name:
+/// `PATH` when it differs from the record, then each [`TICK_ENV_NAMES`]
+/// name the caller sets that neither the record's list nor the template's
+/// `pass_env` passes. Names only, never a value. Empty for a legacy
+/// session, whose commands inherit the caller's environment.
+pub fn unapplied<F>(
+    record: &CommandEnvironment,
+    pass_env: &[String],
+    lookup: F,
+) -> Vec<&'static str>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if record.legacy {
+        return Vec::new();
+    }
+    let mut names: Vec<&'static str> = drift(record, &lookup)
+        .into_iter()
+        .filter(|n| *n == "PATH")
+        .collect();
+    for name in TICK_ENV_NAMES {
+        let passed = passed_names(record, pass_env).any(|(_, n)| n == name);
+        if !passed && lookup(name).is_some() {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The one-line notice for a tick without overrides whose caller has
+/// `names` ([`unapplied`]) that its commands won't get.
+pub fn unapplied_notice(names: &[&str]) -> String {
+    format!(
+        "koto: this tick's commands run with the session's recorded environment, so the \
+         caller's {} does not reach them; to apply a toolchain or build setting for one \
+         tick, pass --tick-path DIR (a directory under {TICK_PATH_ROOTS_KEY}) or \
+         --tick-env NAME=VALUE ({})",
+        names.join(", "),
+        allowed_names()
+    )
 }
 
 /// The environment one tick's commands run with, built from the session's
@@ -1135,5 +1408,147 @@ mod tests {
         let (built, _) = for_tick(Some(&legacy), &[], "wf", None, &[], &vars, env(&[])).unwrap();
         assert!(built.inherits());
         assert_eq!(built.get("KOTO_SESSION_BACKEND"), Some("cloud"));
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tick_env_takes_only_the_named_set_and_never_echoes_a_value() {
+        let vars =
+            parse_tick_env(&args(&["CARGO_BUILD_JOBS=8", "RUSTUP_TOOLCHAIN=1.95.0"])).unwrap();
+        assert_eq!(
+            vars,
+            vec![
+                ("CARGO_BUILD_JOBS".to_string(), "8".to_string()),
+                ("RUSTUP_TOOLCHAIN".to_string(), "1.95.0".to_string()),
+            ]
+        );
+        let err = parse_tick_env(&args(&["GH_TOKEN=s3cret"])).unwrap_err();
+        assert!(
+            err.contains("'GH_TOKEN'") && err.contains("CARGO_INCREMENTAL"),
+            "{err}"
+        );
+        assert!(!err.contains("s3cret"), "{err}");
+        let err = parse_tick_env(&args(&["CARGO_BUILD_JOBS"])).unwrap_err();
+        assert!(
+            err.contains("no '='") && err.contains("RUSTUP_TOOLCHAIN"),
+            "{err}"
+        );
+        let err = parse_tick_env(&args(&["CARGO_BUILD_JOBS=1", "CARGO_BUILD_JOBS=2"])).unwrap_err();
+        assert!(err.contains("more than once"), "{err}");
+        for path in ["/tmp/evil", "../x/y", "a\\b"] {
+            let arg = format!("RUSTUP_TOOLCHAIN={path}");
+            assert!(parse_tick_env(&[arg]).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn tick_path_roots_come_from_the_command_env_table_only() {
+        assert!(tick_path_roots_in("", Some("/h")).unwrap().is_empty());
+        assert!(tick_path_roots_in("[pools.suite]\nsize = 1\n", Some("/h"))
+            .unwrap()
+            .is_empty());
+        let roots = tick_path_roots_in(
+            "[command_env]\ntick_path_roots = [\"~/.rustup/toolchains\", \"/opt/tc\"]\n",
+            Some("/h"),
+        )
+        .unwrap();
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/h/.rustup/toolchains"),
+                PathBuf::from("/opt/tc")
+            ]
+        );
+        assert!(
+            tick_path_roots_in("[command_env]\ntick_path_roots = [\"rel\"]\n", Some("/h"))
+                .unwrap_err()
+                .contains(TICK_PATH_ROOTS_KEY)
+        );
+        assert!(
+            tick_path_roots_in("[command_env]\ntick_path_roots = \"/x\"\n", Some("/h")).is_err()
+        );
+        assert!(tick_path_roots_in("[command_env]\ntick_path_roots = [\"~/x\"]\n", None).is_err());
+    }
+
+    #[test]
+    fn tick_path_must_resolve_under_a_root_and_outside_the_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("toolchains");
+        let bin = root.join("1.95.0").join("bin");
+        let outside = base.join("elsewhere");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let err = check_tick_path(&bin, &[]).unwrap_err();
+        assert!(err.contains(TICK_PATH_ROOTS_KEY), "{err}");
+        let roots = vec![root.clone()];
+        assert_eq!(
+            check_tick_path(&bin, &roots).unwrap(),
+            bin.to_str().unwrap()
+        );
+        assert!(check_tick_path(&outside, &roots).is_err());
+        assert!(check_tick_path(&root.join("..").join("elsewhere"), &roots).is_err());
+        assert!(check_tick_path(Path::new("toolchains"), &roots).is_err());
+        assert!(check_tick_path(&root.join("missing"), &roots).is_err());
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(check_tick_path(&link, &roots).is_err());
+        }
+
+        let resolved = check_tick_path(&bin, &roots).unwrap();
+        assert!(check_outside_anchor(&resolved, &outside).is_ok());
+        assert!(check_outside_anchor(&resolved, &root).is_err());
+    }
+
+    #[test]
+    fn an_override_prepends_path_and_sets_its_vars_on_this_env_only() {
+        let rec = record(Some("/usr/bin"), &[]);
+        let built = build_command_env(&rec, &[], "wf", None, &[], &[], env(&[]));
+        let over = TickOverride {
+            path_prepend: Some("/tc/bin".to_string()),
+            vars: vec![("CARGO_BUILD_JOBS".to_string(), "8".to_string())],
+        };
+        let applied = over.apply(&built);
+        assert!(applied.overridden());
+        assert!(!built.overridden());
+        assert_eq!(applied.get("PATH"), Some("/tc/bin:/usr/bin"));
+        assert_eq!(applied.get("CARGO_BUILD_JOBS"), Some("8"));
+        assert_eq!(built.get("PATH"), Some("/usr/bin"));
+        assert_eq!(built.get("CARGO_BUILD_JOBS"), None);
+        assert!(over.notice().contains("/tc/bin") && over.notice().contains("CARGO_BUILD_JOBS=8"));
+        assert!(TickOverride::default().is_empty());
+    }
+
+    #[test]
+    fn unapplied_names_path_drift_and_unpassed_build_settings_only() {
+        let rec = record(Some("/usr/bin"), &["CARGO_INCREMENTAL"]);
+        let lookup = env(&[
+            ("PATH", "/tc/bin:/usr/bin"),
+            ("CARGO_BUILD_JOBS", "8"),
+            ("CARGO_INCREMENTAL", "0"),
+            ("GH_TOKEN", "x"),
+        ]);
+        assert_eq!(
+            unapplied(&rec, &[], &lookup),
+            vec!["PATH", "CARGO_BUILD_JOBS"]
+        );
+        let pass_env = vec!["CARGO_BUILD_JOBS".to_string()];
+        assert_eq!(unapplied(&rec, &pass_env, &lookup), vec!["PATH"]);
+        let same = env(&[("PATH", "/usr/bin")]);
+        assert!(unapplied(&rec, &[], same).is_empty());
+        let mut legacy = rec.clone();
+        legacy.legacy = true;
+        assert!(unapplied(&legacy, &[], &lookup).is_empty());
+        let notice = unapplied_notice(&["PATH", "CARGO_BUILD_JOBS"]);
+        assert!(
+            notice.contains("--tick-env") && notice.contains("--tick-path"),
+            "{notice}"
+        );
     }
 }

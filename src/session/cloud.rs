@@ -10331,6 +10331,7 @@ mod tests {
                 machine: "alpha".into(),
                 boot_id: None,
                 pool: Some("test-suite".into()),
+                tick_override: false,
             })
         };
         let finished = |id: &str| {
