@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Draft
+status: Accepted
 problem: |
   A program that holds an agent harness session's id can't ask koto which
   workflows that session runs or where it is in each. koto records the link
@@ -22,7 +22,7 @@ upstream: docs/briefs/BRIEF-koto-session-workflow-read.md
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
