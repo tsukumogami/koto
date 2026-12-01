@@ -2,7 +2,7 @@
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "koto",
   "description": "Workflow skills for koto -- the state machine engine for AI agent workflows",
-  "owner_scratch": {
+  "owner": {
     "name": "tsukumogami"
   },
   "plugins": [

@@ -844,3 +844,5 @@ fn a_directed_transition_refused_by_a_missing_tool_names_it() {
     assert!(message.contains("gate 'needs_tool'"), "{}", r.stdout);
     assert!(message.contains("koto cancel --cleanup wf"), "{message}");
 }
+
+fn  scratch_unformatted_and_unused( ) { }
