@@ -324,26 +324,84 @@ fn a_family_reads_the_same_from_the_bucket_as_from_the_store() {
     assert_eq!(again["first_held_at"], "2026-11-01T10:06:00Z");
 }
 
+/// The names each request budget lists, from 0 up to the budget that reads
+/// the family whole, with repeats run together. Each cut read lists the
+/// start of the whole read's list, in the same order, and reads the same
+/// from either source.
+fn listings(family: &Family, bucket: &BucketChainSource<MemBucket>) -> Vec<Vec<String>> {
+    let whole = read(bucket, WorkflowsOptions::default());
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for requests in 0..64 {
+        let cut = parity(family, bucket, |l| l.requests = requests);
+        let n = cut.workflows.len();
+        assert!(n <= whole.workflows.len(), "{requests}");
+        assert_eq!(cut.workflows[..], whole.workflows[..n], "{requests}");
+        let listed: Vec<String> = names(&cut).into_iter().map(String::from).collect();
+        if seen.last() != Some(&listed) {
+            seen.push(listed);
+        }
+        if cut == whole {
+            return seen;
+        }
+        assert_eq!(cut.stop, Some(Stop::RequestBudget), "{requests}");
+        assert_eq!(cut.current, None, "{requests}");
+    }
+    panic!("no budget under 64 requests reads the family whole");
+}
+
 #[test]
 fn every_request_and_byte_budget_reads_the_same_from_either() {
     let family = Family::new();
     let bucket = family.source(family.bucket());
+    // The walk reads zeta, again (by its old pointer at minute 2), gone,
+    // then alpha. again sorts last, at its creation: a cut anywhere
+    // before alpha is read never lists it, since gone or alpha would sort
+    // before it unread.
+    assert_eq!(
+        listings(&family, &bucket),
+        [
+            vec![],
+            vec!["zeta"],
+            vec!["zeta", "gone"],
+            vec!["zeta", "gone", "alpha", "again"],
+        ]
+    );
     let whole = read(&bucket, WorkflowsOptions::default());
-    for requests in 0..40 {
-        let cut = parity(&family, &bucket, |l| l.requests = requests);
-        // What a cut read lists is what the whole read lists, in order.
-        assert_eq!(
-            cut.workflows[..],
-            whole.workflows[..cut.workflows.len()],
-            "{requests}"
-        );
-        if cut.workflows.len() < whole.workflows.len() {
-            assert_eq!(cut.stop, Some(Stop::RequestBudget), "{requests}");
-        }
-    }
     for bytes in [0, 100, 300, 600, 1000, 1500, 2000, 3000, 4000, 6000] {
-        parity(&family, &bucket, |l| l.bytes = bytes);
+        let cut = parity(&family, &bucket, |l| l.bytes = bytes);
+        let n = cut.workflows.len();
+        assert!(n <= whole.workflows.len(), "{bytes}");
+        assert_eq!(cut.workflows[..], whole.workflows[..n], "{bytes}");
     }
+}
+
+#[test]
+fn a_cut_between_two_equal_first_holds_lists_the_start_of_the_whole_list() {
+    let family = Family::new();
+    // able is first held at minute 6, the minute again was created: the
+    // two tie and sort by name, able first. The walk reads again early,
+    // by its old pointer, and able last.
+    family.workflow("able", "able-id", 6, &["anchor-h1"], 8, &["a"]);
+    family.pointer("anchor-h1", "able", "able-id", 6);
+    let bucket = family.source(family.bucket());
+    let whole = read(&bucket, WorkflowsOptions::default());
+    assert_eq!(names(&whole), ["zeta", "gone", "alpha", "able", "again"]);
+    assert_eq!(
+        entry(&whole, "able")["first_held_at"],
+        entry(&whole, "again")["first_held_at"]
+    );
+    // A cut inside able lists neither: again ties with it and sorts after
+    // it.
+    assert_eq!(
+        listings(&family, &bucket),
+        [
+            vec![],
+            vec!["zeta"],
+            vec!["zeta", "gone"],
+            vec!["zeta", "gone", "alpha"],
+            vec!["zeta", "gone", "alpha", "able", "again"],
+        ]
+    );
 }
 
 #[test]

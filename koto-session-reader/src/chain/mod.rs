@@ -523,7 +523,10 @@ pub struct WorkflowsRead {
     /// (`read: ok`) whose state isn't terminal, the one with the newest
     /// state change.
     pub current: Option<String>,
-    /// By first hold, then by name.
+    /// By first hold, then by name. A workflow created again sorts at the
+    /// later of its creation and its pointer's time, which is its creation
+    /// unless a clock was wrong or the pointer's time was forged. A read
+    /// the budget cut lists the start of the unlimited read's list.
     pub workflows: Vec<WorkflowEntry>,
 }
 
@@ -680,36 +683,53 @@ fn read_workflows(
         stop = Some(Stop::PointersPredateRecord);
     }
 
-    // Each workflow is read in the order of its earliest pointer. The first
-    // one the budget can't take whole is dropped with every one after it,
-    // so no entry is returned half-read: each one listed is the entry an
-    // unlimited read lists for it, since an entry depends only on its own
-    // objects and on the anchors before it in family order.
-    let mut order: Vec<_> = held.iter().collect();
-    order.sort_by_key(|(_, pointers)| {
-        let at = clamped(pointers.first().and_then(|(_, p)| p.at.as_deref()), now);
-        (at.is_none(), at)
-    });
-    let mut workflows = Vec::new();
-    for (name, pointers) in order {
+    // Each workflow is read in the order of its earliest pointer, then by
+    // name. The first one the budget can't take whole is dropped with
+    // every one after it, so no entry is returned half-read: each one
+    // listed is the entry an unlimited read lists for it, since an entry
+    // depends only on its own objects and on the anchors before it in
+    // family order.
+    let mut order: Vec<_> = held
+        .iter()
+        .map(|(name, pointers)| {
+            let at = pointers.first().and_then(|(_, p)| p.at.as_deref());
+            (sort_key(at, now), name, pointers)
+        })
+        .collect();
+    order.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    let mut workflows: Vec<(SortKey, WorkflowEntry)> = Vec::new();
+    let mut first_unread = None;
+    for (walk_key, name, pointers) in order {
         if budget.spent() {
+            first_unread = Some(walk_key);
             break;
         }
         let entry = workflow_entry(src, &family, name, pointers, &budget);
         if budget.spent() {
             stop = Some(Stop::RequestBudget);
+            first_unread = Some(walk_key);
             break;
         }
         if let Some((entry, record_refused)) = entry {
             refused = refused.saturating_add(u32::from(record_refused));
-            workflows.push(entry);
+            // An entry sorts by its first hold, never before the place
+            // the walk read it: a workflow created again sorts at its
+            // creation, which is after its old pointer unless a clock
+            // was wrong or the pointer's time was forged.
+            let key = walk_key.max(sort_key(entry.first_held_at.as_deref(), now));
+            workflows.push((key, entry));
         }
     }
-    // Stable, so equal times keep name order.
-    workflows.sort_by_key(|w| {
-        let at = clamped(w.first_held_at.as_deref(), now);
-        (at.is_none(), at)
-    });
+    // Every workflow not read sorts at or after the first one not read, so
+    // a cut read keeps only the entries strictly before that one: they are
+    // the start of the unlimited read's list, in the same order. An entry
+    // tying with it is dropped, since a workflow not read could tie too
+    // and sort before it by name.
+    if let Some(cut) = first_unread {
+        workflows.retain(|(key, _)| *key < cut);
+    }
+    workflows.sort_by(|(a, x), (b, y)| (a, &x.name).cmp(&(b, &y.name)));
+    let workflows: Vec<WorkflowEntry> = workflows.into_iter().map(|(_, w)| w).collect();
 
     let current = match stop {
         Some(Stop::HopCap | Stop::RequestBudget) => None,
@@ -727,6 +747,16 @@ fn read_workflows(
         current,
         workflows,
     })
+}
+
+/// Where a workflow sorts: a time, or none, which sorts after every time.
+type SortKey = (bool, Option<SystemTime>);
+
+/// The sort key of a time as written, taken no later than `now`; a time
+/// that doesn't parse sorts last.
+fn sort_key(at: Option<&str>, now: SystemTime) -> SortKey {
+    let at = clamped(at, now);
+    (at.is_none(), at)
 }
 
 /// A time as written, parsed and taken no later than `now`, so a forged
@@ -1465,6 +1495,119 @@ mod tests {
     }
 
     #[test]
+    fn a_workflow_created_again_never_sorts_before_its_pointer() {
+        // w1's pointer, written for an earlier session, is stamped 11:00,
+        // after the 10:30 creation of the w1 there now: a clock was wrong
+        // or the time was forged. w1 sorts at 11:00, after w2's 10:45,
+        // and still shows its creation as its first hold.
+        let mut mem = store(&[
+            ("w1", "2026-12-01T11:00:00Z", 1, &["a"]),
+            ("w2", "2026-12-01T10:45:00Z", 2, &["a"]),
+        ]);
+        let mut again = workflow_log("w1-new-id", 1, &["a"]);
+        again.header.created_at = "2026-12-01T10:30:00Z".into();
+        mem.logs.insert("w1".into(), Ok(again));
+        let got = read(&mem).unwrap();
+        let names: Vec<_> = got.workflows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["w2", "w1"]);
+        assert_eq!(
+            got.workflows[1].first_held_at.as_deref(),
+            Some("2026-12-01T10:30:00Z")
+        );
+    }
+
+    /// Every read of `mem` under a request budget from 0 up to the one
+    /// that reads it all, each with the workflow logs it asked for.
+    fn cut_reads(mem: &Mem) -> Vec<(Vec<String>, WorkflowsRead)> {
+        let unlimited = read(mem).unwrap();
+        let mut reads = Vec::new();
+        for requests in 0..64 {
+            mem.asked.borrow_mut().clear();
+            let limits = Limits {
+                requests,
+                ..Limits::default()
+            };
+            let got = read_workflows(mem, "h", &limits, now()).unwrap();
+            if got == unlimited {
+                return reads;
+            }
+            assert_eq!(got.stop, Some(Stop::RequestBudget), "requests {requests}");
+            assert_eq!(got.current, None, "requests {requests}");
+            assert_prefix(&got, &unlimited);
+            reads.push((mem.asked.borrow().clone(), got));
+        }
+        panic!("no budget under 64 requests reads the store whole");
+    }
+
+    #[test]
+    fn a_cut_read_lists_the_start_of_the_whole_list_around_a_workflow_created_again() {
+        // w2 was created again at 10:30: the walk reads it second, by its
+        // old 10:01 pointer, but it sorts last, after w3.
+        let mut mem = store(&[
+            ("w1", "2026-12-01T10:00:00Z", 1, &["a"]),
+            ("w2", "2026-12-01T10:01:00Z", 2, &["a"]),
+            ("w3", "2026-12-01T10:02:00Z", 3, &["a"]),
+        ]);
+        let mut again = workflow_log("w2-new-id", 2, &["a"]);
+        again.header.created_at = "2026-12-01T10:30:00Z".into();
+        mem.logs.insert("w2".into(), Ok(again));
+        let names = |r: &WorkflowsRead| -> Vec<String> {
+            r.workflows.iter().map(|w| w.name.clone()).collect()
+        };
+        assert_eq!(names(&read(&mem).unwrap()), ["w1", "w3", "w2"]);
+
+        let reads = cut_reads(&mem);
+        let asked = |a: &[String], name: &str| a.iter().any(|n| n == name);
+        // The budget runs out inside w2: only w1 is listed.
+        let in_w2: Vec<_> = reads
+            .iter()
+            .filter(|(a, _)| asked(a, "w2") && !asked(a, "w3"))
+            .collect();
+        assert!(!in_w2.is_empty());
+        for (_, got) in in_w2 {
+            assert_eq!(names(got), ["w1"]);
+        }
+        // w2 read whole and the budget runs out inside w3: w2 sorts after
+        // w3, which isn't read, so w2 isn't listed either.
+        let in_w3: Vec<_> = reads.iter().filter(|(a, _)| asked(a, "w3")).collect();
+        assert!(!in_w3.is_empty());
+        for (_, got) in in_w3 {
+            assert_eq!(names(got), ["w1"]);
+        }
+    }
+
+    #[test]
+    fn a_cut_at_a_tie_drops_the_entry_a_workflow_not_read_would_sort_after() {
+        // zz was created again at 10:05, the time of aa's pointer: the two
+        // tie and sort by name, aa first. The walk reads zz first, by its
+        // old 09:00 pointer, then early, then aa.
+        let mut mem = store(&[
+            ("zz", "2026-12-01T09:00:00Z", 1, &["a"]),
+            ("early", "2026-12-01T10:00:00Z", 2, &["a"]),
+            ("aa", "2026-12-01T10:05:00Z", 3, &["a"]),
+        ]);
+        let mut again = workflow_log("zz-new-id", 1, &["a"]);
+        again.header.created_at = "2026-12-01T10:05:00Z".into();
+        mem.logs.insert("zz".into(), Ok(again));
+        let names = |r: &WorkflowsRead| -> Vec<String> {
+            r.workflows.iter().map(|w| w.name.clone()).collect()
+        };
+        assert_eq!(names(&read(&mem).unwrap()), ["early", "aa", "zz"]);
+
+        let reads = cut_reads(&mem);
+        // Cut inside aa, with zz and early read whole: zz ties with aa and
+        // would sort after it, so only early is listed.
+        let in_aa: Vec<_> = reads
+            .iter()
+            .filter(|(a, _)| a.iter().any(|n| n == "aa"))
+            .collect();
+        assert!(!in_aa.is_empty());
+        for (_, got) in in_aa {
+            assert_eq!(names(got), ["early"]);
+        }
+    }
+
+    #[test]
     fn workflows_sort_by_first_hold_then_name_and_the_newest_move_is_current() {
         let got = read(&store(&[
             ("zeta", "2026-12-01T10:00:00Z", 30, &["a"]),
@@ -1604,6 +1747,14 @@ mod tests {
         }
     }
 
+    /// Asserts `limited` lists the start of what `unlimited` lists, in
+    /// the same order, each entry equal to its unlimited one.
+    fn assert_prefix(limited: &WorkflowsRead, unlimited: &WorkflowsRead) {
+        let n = limited.workflows.len();
+        assert!(n <= unlimited.workflows.len(), "{limited:?}");
+        assert_eq!(limited.workflows[..], unlimited.workflows[..n]);
+    }
+
     #[test]
     fn the_family_store_reads_every_kind_of_entry_unlimited() {
         let got = read(&family_store()).unwrap();
@@ -1661,7 +1812,7 @@ mod tests {
                 ..Limits::default()
             };
             let got = read_workflows(&mem, "h", &limits, now()).unwrap();
-            assert_entries_match(&got, &unlimited);
+            assert_prefix(&got, &unlimited);
             if got == unlimited {
                 break;
             }
@@ -1692,7 +1843,7 @@ mod tests {
                     ..Limits::default()
                 };
                 let got = read_workflows(&mem, "h", &limits, now()).unwrap();
-                assert_entries_match(&got, &unlimited);
+                assert_prefix(&got, &unlimited);
                 if got == unlimited {
                     reached = true;
                     break;
