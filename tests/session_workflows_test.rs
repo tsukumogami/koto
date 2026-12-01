@@ -1344,7 +1344,7 @@ fn a_removed_workflow_takes_its_finished_record_only_when_it_names_the_held_sess
     two_held(dir);
     // Lone, so koto removes it at its terminal: its held-by link is the
     // only edge it has.
-    std::fs::remove_dir_all(sessions(dir).join("b/ctx/koto/links/held-by")).unwrap();
+    drop_held_by(dir, "b");
     // From `b` to `d`, kept; then to `e`, the terminal, without the flag.
     for _ in 0..2 {
         go(dir, "b");
@@ -1880,11 +1880,32 @@ fn refused_holds_entries_are_counted_and_a_symlinked_holds_area_exits_3() {
     }
 }
 
+/// Takes away `name`'s held-by links as if koto never wrote them: the link
+/// files and their keys in the session's context manifest. A key left
+/// listed with its file gone reads as a damaged context, and koto keeps a
+/// session with a damaged context at its terminal.
+fn drop_held_by(dir: &Path, name: &str) {
+    let ctx = sessions(dir).join(name).join("ctx");
+    std::fs::remove_dir_all(ctx.join("koto/links/held-by")).unwrap();
+    let path = ctx.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let keys = manifest["keys"]
+        .as_object_mut()
+        .expect("the context manifest has keys");
+    let before = keys.len();
+    keys.retain(|key, _| !key.starts_with("koto/links/held-by/"));
+    assert!(
+        keys.len() < before,
+        "{name}'s manifest lists no held-by link"
+    );
+    std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+}
+
 /// `two_held`, with `b` run to its terminal and removed, leaving its
 /// finished record. The record's path.
 fn b_removed(dir: &Path) -> PathBuf {
     two_held(dir);
-    std::fs::remove_dir_all(sessions(dir).join("b/ctx/koto/links/held-by")).unwrap();
+    drop_held_by(dir, "b");
     for _ in 0..2 {
         go(dir, "b");
     }
