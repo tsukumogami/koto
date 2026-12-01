@@ -653,6 +653,12 @@ pub fn parse_tick_env(args: &[String]) -> Result<Vec<(String, String)>, String> 
 /// No file, or no list, is no root. A leading `~/` in a root is the caller's
 /// `HOME`; any other root must be absolute.
 pub fn tick_path_roots(config: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    // Trust boundary: `config` is the file the ticking process's KOTO_HOME
+    // names, and `~/` expands with that process's HOME. The roots keep a
+    // project-supplied file or a mistyped directory off PATH; they don't
+    // guard against the same user's own processes, which can set either
+    // variable or edit the file. See the --tick-path row of the threat table
+    // in DESIGN-koto-fixed-environment.md.
     let Some(text) = config.and_then(|p| std::fs::read_to_string(p).ok()) else {
         return Ok(Vec::new());
     };
