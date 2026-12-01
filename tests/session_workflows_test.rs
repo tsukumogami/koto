@@ -569,7 +569,23 @@ fn koto_init_under_an_anchor_writes_the_pointer_the_read_lists() {
     let dir = tmp.path();
     open(dir, "h1");
     let anchor_log = log_lines(dir, "anchor-h1").len();
-    ok(init_under(dir, "w1", "anchor-h1"), "init");
+    // The open's own events would hold the activity throttle shut under the
+    // default idle period, so the init runs with a 1s period (a 100ms
+    // throttle) once the open is 300ms old, and the first hold's activity
+    // goes through.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let template = dir.join("chain.md");
+    ok(
+        run_env(
+            dir,
+            &["init", "w1", "--template", template.to_str().unwrap()],
+            &[
+                ("KOTO_ANCHOR", "anchor-h1"),
+                ("KOTO_RETENTION_IDLE_PERIOD", "1s"),
+            ],
+        ),
+        "init",
+    );
 
     let path = pointer_path(dir, "anchor-h1", "w1");
     let meta = std::fs::metadata(&path).unwrap();

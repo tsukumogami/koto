@@ -1382,10 +1382,20 @@ fn pointer_path(b: &LocalBackend, anchor: &str, workflow: &str) -> PathBuf {
     holds_dir(b, anchor).join(workflow)
 }
 
-/// `hashes` with the holds area left out.
+/// `hashes` with the holds area left out. The area is matched by path
+/// components wherever it sits, since `session_hashes` keys start at
+/// `ctx/` and carry no leading separator.
 fn without_holds(map: BTreeMap<PathBuf, String>) -> BTreeMap<PathBuf, String> {
+    let area: Vec<&str> = std::iter::once("ctx")
+        .chain(HOLDS_AREA.split('/'))
+        .collect();
     map.into_iter()
-        .filter(|(p, _)| !p.to_string_lossy().contains("/ctx/koto/holds"))
+        .filter(|(p, _)| {
+            let parts: Vec<&std::ffi::OsStr> = p.components().map(|c| c.as_os_str()).collect();
+            !parts
+                .windows(area.len())
+                .any(|w| w.iter().zip(&area).all(|(a, b)| **a == **b))
+        })
         .collect()
 }
 

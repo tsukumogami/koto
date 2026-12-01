@@ -486,7 +486,22 @@ fn a_closed_anchor_with_a_successor_holds_through_the_successor_too() {
     let before = store_hashes(dir, &["wf", "anchor-h1-s2"]);
     ok(init_env(dir, "wf", &[("KOTO_ANCHOR", "anchor-h1")]), "init");
     assert_eq!(held_by(dir, "wf"), vec!["anchor-h1", "anchor-h1-s2"]);
-    assert_eq!(store_hashes(dir, &["wf", "anchor-h1-s2"]), before);
+    // The closed anchor gains a holds pointer for wf, as the design intends
+    // for a closed anchor ticked through after it closed; outside its holds
+    // area it is untouched.
+    assert!(sessions(dir).join("anchor-h1/ctx/koto/holds/wf").is_file());
+    let after: BTreeMap<String, BTreeMap<PathBuf, String>> =
+        store_hashes(dir, &["wf", "anchor-h1-s2"])
+            .into_iter()
+            .map(|(name, files)| {
+                let files = files
+                    .into_iter()
+                    .filter(|(p, _)| !p.starts_with("ctx/koto/holds"))
+                    .collect();
+                (name, files)
+            })
+            .collect();
+    assert_eq!(after, before);
 }
 
 #[test]
