@@ -742,6 +742,9 @@ pub fn check_tick_path(dir: &Path, roots: &[PathBuf]) -> Result<String, String> 
 /// work can write: a directory there on `PATH` would let that work choose
 /// the commands a gate runs.
 pub fn check_outside_anchor(dir: &str, anchor: &Path) -> Result<(), String> {
+    // The tick has already checked the anchor exists and holds it in
+    // canonical form, so canonicalizing it again fails only if it went away
+    // since; the path as held is then the best comparison there is.
     let anchor = anchor
         .canonicalize()
         .unwrap_or_else(|_| anchor.to_path_buf());

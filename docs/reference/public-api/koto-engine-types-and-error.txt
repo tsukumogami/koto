@@ -83,6 +83,7 @@ koto::engine::types::BackgroundStarted::state: field: String
 koto::engine::types::BackgroundStarted::tick_override: #[serde(default, skip_serializing_if = "std::ops::Not::not")] field: bool
 koto::engine::types::CHECK_REASONS: const: &[&str] = _
 koto::engine::types::CODE_REVIEW_ROUND_RECORDED: const: &str = "code_review_round_recorded"
+koto::engine::types::COMMAND_ENV_OVERRIDE: const: &str = "command_env_override"
 koto::engine::types::CURRENT_SCHEMA_VERSION: const: u32 = 1
 koto::engine::types::CheckEventFields: impl Clone
 koto::engine::types::CheckEventFields: impl Debug
@@ -148,6 +149,17 @@ koto::engine::types::CodeReviewSeat: struct plain
 koto::engine::types::CodeReviewSeat::model: field: String
 koto::engine::types::CodeReviewSeat::seat: field: String
 koto::engine::types::CodeReviewSeat::verdict: field: String
+koto::engine::types::CommandEnvOverride: impl Clone
+koto::engine::types::CommandEnvOverride: impl Debug
+koto::engine::types::CommandEnvOverride: impl Deserialize<'de>
+koto::engine::types::CommandEnvOverride: impl Eq
+koto::engine::types::CommandEnvOverride: impl PartialEq
+koto::engine::types::CommandEnvOverride: impl Serialize
+koto::engine::types::CommandEnvOverride: impl StructuralPartialEq
+koto::engine::types::CommandEnvOverride: struct plain
+koto::engine::types::CommandEnvOverride::path_prepend: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<String>
+koto::engine::types::CommandEnvOverride::state: field: String
+koto::engine::types::CommandEnvOverride::vars: #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] field: BTreeMap<String, String>
 koto::engine::types::CommandEnvironment: impl Clone
 koto::engine::types::CommandEnvironment: impl Debug
 koto::engine::types::CommandEnvironment: impl Deserialize<'de>
@@ -164,18 +176,6 @@ koto::engine::types::CommandEnvironment::path: #[serde(default, skip_serializing
 koto::engine::types::CommandEnvironment::path_absent: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<String>
 koto::engine::types::CommandEnvironment::xdg_config_home: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<String>
 koto::engine::types::CommandEnvironment::xdg_config_home_absent: #[serde(default, skip_serializing_if = "std::ops::Not::not")] field: bool
-koto::engine::types::COMMAND_ENV_OVERRIDE: const: &str = "command_env_override"
-koto::engine::types::CommandEnvOverride: impl Clone
-koto::engine::types::CommandEnvOverride: impl Debug
-koto::engine::types::CommandEnvOverride: impl Deserialize<'de>
-koto::engine::types::CommandEnvOverride: impl Eq
-koto::engine::types::CommandEnvOverride: impl PartialEq
-koto::engine::types::CommandEnvOverride: impl Serialize
-koto::engine::types::CommandEnvOverride: impl StructuralPartialEq
-koto::engine::types::CommandEnvOverride: struct plain
-koto::engine::types::CommandEnvOverride::path_prepend: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<String>
-koto::engine::types::CommandEnvOverride::state: field: String
-koto::engine::types::CommandEnvOverride::vars: #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] field: BTreeMap<String, String>
 koto::engine::types::DOC_CHECK_RECORDED: const: &str = "doc_check_recorded"
 koto::engine::types::DOC_FIX_RECORDED: const: &str = "doc_fix_recorded"
 koto::engine::types::DOC_RULE_CHECKS_RECORDED: const: &str = "doc_rule_checks_recorded"
