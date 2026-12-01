@@ -11498,7 +11498,6 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
-            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
