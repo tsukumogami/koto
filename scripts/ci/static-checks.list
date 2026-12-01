@@ -1,7 +1,8 @@
 # static-checks.list - the suites of validate.yml's `static-checks` job
 #
 # One entry per job the `static-checks` job absorbed, named with that job's
-# former id, plus `run-suites-test`, the runner's own tests. Format (scripts/ci/run-suites.sh has the full rules):
+# former id, plus `run-suites-test`, the runner's own tests, and
+# `workflow-reservations-test`. Format (scripts/ci/run-suites.sh has the full rules):
 #
 #   <name> | <events> | <paths> | <flags> | <command>
 #
@@ -14,6 +15,11 @@ check-artifacts | pr,push | * | ready-only | bash scripts/ci/check-artifacts.sh
 
 # The runner's own tests.
 run-suites-test | pr,push | * | - | bash scripts/ci/run-suites_test.sh
+
+# The tests of the check that keeps a weakened list entry or check script
+# with a person: scripts/check-workflow-reservations.sh, run in a scratch
+# repository. Needs git, yq and jq, which the runner image has.
+workflow-reservations-test | pr,push | * | - | bash scripts/check-workflow-reservations_test.sh
 
 # One of the five default checks in .claude/shirabe-extensions/work-on.md (the /work-on verification map); change both together.
 fmt | pr,push | * | - | cargo fmt --check

@@ -319,7 +319,9 @@ pin_mismatches() {
     RUN_ENV="SUITE_EVENT=$event" run "$dir/$list.list" --report-not-run
     got="$(grep -E ' not run +-$' "$work/out" | awk '{print $1}' | tr '\n' ' ')"
     got="${got% }"
-    [ "$got" = "$want" ] || echo "$list.list on $event: has '$got', pinned '$want'"
+    if [ "$got" != "$want" ]; then
+      echo "$list.list on $event: has '$got', pinned '$want'"
+    fi
   done 3<<EOF
 $(pins)
 EOF

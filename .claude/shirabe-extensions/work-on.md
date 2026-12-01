@@ -13,9 +13,10 @@ run, so it stays short; the reasons are in its commit history.
 
 **The gate itself reads `verification-map.json` beside this file, not this list; change the two
 together.** The JSON carries only the commands PR CI runs, plus the decider purity check on
-source changes. It has no entry for `.github/**`, `scripts/**`, `test/functional/**`,
+source changes. It has no entry for `.github/**`, `scripts/**` outside the files entries below name, `test/functional/**`,
 `.tsuku-recipes/**` or `benches/**`-only checks, so a change confined to those paths falls to its
 default list and passes the gate without the checks this file names for them: run those by hand.
+For `scripts/ci/**` it runs the two test scripts and not `scripts/check-workflow-reservations.sh`, whose exit 1 it can't read as cannot-verify.
 Each JSON command runs through `scripts/without-session-env.sh`, which removes `KOTO_SESSIONS_BASE`,
 every `KOTO_SESSION_*` variable, `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR` and `KOTO_AUTHORITY` and
 refuses to start the command while any is still set, since the koto driving the gate or the session
@@ -80,6 +81,20 @@ commands below are listed without either prefix.
   permissions or `needs:` (or "None"). A maintainer approves it before merge. A new workflow stays
   in the next entry until someone checks its `on:` block against this rule and adds it here. The
   check script itself is under `scripts/**`, so a change to it stays with a person too.
+- `scripts/ci/**`, `scripts/check-workflow-reservations.sh`, `scripts/check-workflow-reservations_test.sh` -> all of
+  (most of the checks PR CI runs are entries of `scripts/ci/*.list` or scripts beside them, not jobs of a workflow, so a
+  check can go quiet with no workflow line changed):
+  - `bash scripts/ci/run-suites_test.sh` (the `run-suites-test` entry of `validate.yml`'s `static-checks` job). Besides
+    the runner's own cases it pins every list's entry names on each event, so a deleted list line or an entry taken
+    off an event fails, and it fails an entry whose command falls back to something that always succeeds.
+  - `bash scripts/check-workflow-reservations_test.sh` (the `workflow-reservations-test` entry of the same job; needs `yq` and `jq`).
+  - `scripts/check-workflow-reservations.sh`, as in the previous entry: exit 1 means cannot-verify. For this path it
+    prints an added or removed line under `scripts/ci/` that matches the same pattern (an `|| true` on an entry's
+    command or in a check script, for one), an entry or a list the base had and the head lacks, and an entry that no
+    longer runs on an event it ran on.
+
+  These paths are also in the next entry: the commands above check that no check was dropped or made to pass
+  without working, not what each check script does.
 - `.github/**` (except `.github/pull_request_template.md` and the two workflows in the previous
   entry); `install.sh`; `scripts/**` (except `scripts/check-evals-exist.sh`, `scripts/without-session-env.sh`, `scripts/run-tests.sh`, the two
   inline-evidence files and the three run-evals files above); `.release/**`; `.goreleaser.yaml`; `.cargo/**`;
