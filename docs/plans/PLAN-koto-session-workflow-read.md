@@ -22,7 +22,8 @@ A harness session id leads to the workflows it ran. `koto session workflows
 each workflow's current state, its transitions with the times its log
 recorded, and its position: n of m on a fixed path, and n with no total where
 the template branches. The read finds a session's workflows through a small
-holds pointer that `hold()` writes under each anchor that holds one, so its
+holds pointer that `hold()` writes under the live anchor, the one that gets
+its activity event (a closed anchor with a successor is never written), so its
 cost follows the session's own data and not the store's size.
 
 ## Decomposition Strategy
@@ -77,7 +78,7 @@ the writer nor the read is useful alone, so nothing argues for a split.
 
 ### Step 2: running koto under an anchor records the workflow so the read finds it unaided
 
-**Goal**: A `koto init` or `koto next` run with `KOTO_ANCHOR` set now leaves a small holds pointer under each anchor it holds the workflow through, written only when it's missing, and anchors opened as new or as successors say in their header that they were created by a build that records holds. Step 1's read then lists a workflow that was simply ticked, with nothing planted, on the local and the cloud backend. This is the only step that changes what a koto command writes, and it touches nothing on the read side except one carried lint fix: Step 1 left `koto-session-reader/src/chain/workflow_view.rs` failing `cargo clippy --all-targets -- -D warnings` (`explicit_auto_deref` in the fixed-path filter, around line 144), and this step removes that needless deref with no change in behaviour.
+**Goal**: A `koto init` or `koto next` run with `KOTO_ANCHOR` set now leaves a small holds pointer under the live anchor, the same anchor `hold()` gives its activity event (the named anchor, or its family's successor when the named one is closed and has one), written only when it's missing, and anchors opened as new or as successors say in their header that they were created by a build that records holds. Step 1's read then lists a workflow that was simply ticked, with nothing planted, on the local and the cloud backend. This is the only step that changes what a koto command writes, and it touches nothing on the read side except one carried lint fix: Step 1 left `koto-session-reader/src/chain/workflow_view.rs` failing `cargo clippy --all-targets -- -D warnings` (`explicit_auto_deref` in the fixed-path filter, around line 144), and this step removes that needless deref with no change in behaviour.
 
 **Acceptance Criteria**:
 
@@ -89,7 +90,7 @@ the writer nor the read is useful alone, so nothing argues for a split.
 - [ ] Running the read, `koto session anchor open` (new, successor, reopened and continued opens) and the session-start hook leaves every anchor with no `ctx/koto/holds/` entry and no holds directory (AC22).
 - [ ] Counted through the counting store, a `koto next` on a workflow whose pointer exists under its one holding anchor does the same number of writes as before this step and at most one more existence check; the `koto init` that first holds a workflow, and the first `koto next` on one that lacks the pointer, each do at most one more write per holding anchor (AC27).
 - [ ] On the cloud backend, against the test bucket, the first hold makes one PUT to `<Ap>/<A>/ctx/koto/holds/<Wp>/<W>`, the host mirror then holds the same body at the matching path, and the next tick makes no bucket request and no write for the pointer (AC27).
-- [ ] For a store with open and closed anchors and held workflows, the retention verdicts, what `koto session prune` removes, and the edges `koto session hierarchy` reports are the same before and after pointers are written, including for a closed anchor that gains a pointer from a tick after it closed (AC28).
+- [ ] For a store with open and closed anchors and held workflows, the retention verdicts, what `koto session prune` removes, and the edges `koto session hierarchy` reports are the same before and after pointers are written, including for a closed anchor with no successor that gains a pointer from a tick after it closed (AC28); a closed anchor with a successor is left exactly as it is.
 - [ ] The pointer write appends nothing to the anchor's event log, and the first hold of a workflow under a freshly opened anchor still appends the anchor's `anchor_activity` event, as before this step (AC28).
 - [ ] An anchor opened as new or as a successor carries `"holds_recorded": true` in its state-file header; a reopened anchor has no such field, a continued anchor's header is byte-for-byte what it was, and `koto status` and `koto session origin` print the same output for an anchor with the field as without it.
 - [ ] With the anchor's `ctx/koto/holds` planted as a symlink to another directory, a tick exits 0 with the same stdout as without the symlink, nothing is written through the link, and the anchor stays without a pointer; with the anchor's directory removed, a tick doesn't recreate it.
@@ -103,7 +104,7 @@ the writer nor the read is useful alone, so nothing argues for a split.
 
 ### Step 3: several workflows list in first-hold order with one named current
 
-**Goal**: `koto session workflows --harness-session <ID>` reads a session that holds several workflows, across its anchor family, the way a person running them would expect: every workflow once, in the order the session first held it, with exactly one named current when any is live, and nothing from another session's family. Step 2 made `koto init` and `koto next` write the holds pointer under each anchor they hold through (under both a closed anchor and its family's current successor when the tick names the closed one), so this step's end-to-end cases plant no pointer except where a case is about a pointer with nothing behind it. The read side already dedups a workflow's pointers by family order, sorts by the clamped `first_held_at` with name order on ties, and picks current by the latest transition among live, readable, non-terminal entries (`koto-session-reader/src/chain/mod.rs`); this step proves that end to end, fixes whatever the cases show, and changes nothing koto writes.
+**Goal**: `koto session workflows --harness-session <ID>` reads a session that holds several workflows, across its anchor family, the way a person running them would expect: every workflow once, in the order the session first held it, with exactly one named current when any is live, and nothing from another session's family. Step 2 made `koto init` and `koto next` write the holds pointer under the live anchor (the family's current successor, not the closed anchor, when the tick names a closed one that has a successor), so this step's end-to-end cases plant no pointer except where a case is about a pointer with nothing behind it. The read side already dedups a workflow's pointers by family order, sorts by the clamped `first_held_at` with name order on ties, and picks current by the latest transition among live, readable, non-terminal entries (`koto-session-reader/src/chain/mod.rs`); this step proves that end to end, fixes whatever the cases show, and changes nothing koto writes.
 
 **Acceptance Criteria**:
 
@@ -168,7 +169,24 @@ the writer nor the read is useful alone, so nothing argues for a split.
 
 ### Step 6: the library call matches the command on a local and a bucket store
 
-chain::session_workflows on BucketChainSource returns what the command prints, for the same sessions on either backend.
+**Goal**: `koto_session_reader::chain::session_workflows` over a new `BucketChainSource` returns what `koto session workflows --harness-session <ID>` prints, for the same sessions on either backend. Steps 1 to 5 left the read core finished on the local store: `ChainSource` (`koto-session-reader/src/chain/mod.rs`) takes a `&Budget` on every method (`log`, `link`, `pointers`, `template`, `finished`), a source calls `Budget::open` once per request it makes and `Budget::read(size)` before taking a body (or `Budget::exhaust` when it only learns from a refused read that an object was over what `open` said was left), returns `ReadError::over_budget` for a refused object, and the core turns a spent budget into `stop: "request_budget"`. A holds listing costs one request per `LISTING_PAGE` (1000) entries and keeps at most `max + 1` names in memory. Template paths are confined to koto's template cache or the session's own `<64 hex>.json` copy (`template_places` in `koto-session-reader/src/chain/local.rs`), and the finished record rules live in `LocalDirSource::finished`. The CLI (`open_store` in `src/cli/session_chain.rs`) still reads the cloud backend through `LocalDirSource::mirror`, reporting `store: "local_mirror"`. This step adds the bucket source in koto, makes the command use it on the cloud backend (`store: "bucket"`), and proves parity. It changes nothing koto writes; the holds pointer stays where step 2 puts it, under the live anchor only. The design's Phase 5 also gives `reports()` a `ReportsOptions` when the forward-read verbs exist; they don't exist in this tree, so that signature lands with them and this step adds nothing for it.
+
+**Acceptance Criteria**:
+- [ ] `BucketChainSource` (`src/session/chain_source.rs`) implements `ChainSource` over the bucket's list and GET reads (the shape `BucketReads` in `src/session/continues_bucket.rs` already uses): `log` and `link` GET the session's state log and link bodies; `pointers(A, Holds)` lists `<prefix>/<A>/ctx/koto/holds/`, one `Budget::open` per listing page and per GET, names checked against the session-name grammar and counted in `refused` exactly as the local source does, kept bounded at `max + 1` names; `store()` is `StoreKind::Bucket`.
+- [ ] Every request is one `Budget::open`; a size known from a listing is passed to `Budget::read` before the GET, and a GET is capped at what `open` said was left (one byte over refuses it and calls `exhaust`). A source that makes a HEAD and a GET opens twice.
+- [ ] `template` and `finished` read this host's local files under the same rules as `LocalDirSource` (the template cache or the session's own hashed copy, nothing else opened or echoed; the finished record's caps and refusals), sharing that code rather than copying it.
+- [ ] `koto session workflows --harness-session <ID>` reads through `BucketChainSource` on the cloud backend and through `LocalDirSource` on the local one; the text and JSON forms are otherwise unchanged.
+- [ ] A parity test builds one family (an anchor with a successor, a running workflow, a re-created one, a removed one with its finished record) on the local store and in an in-memory bucket, and asserts the two `WorkflowsRead` values are equal field for field apart from `store`.
+- [ ] Under lowered limits the bucket read stops as the local one does: `requests` 3 gives `request_budget` with each listed entry equal to its unlimited entry; a holds listing over `LISTING_PAGE` entries costs one more request per page; `pointers_per_holder` 1 lists one workflow and stops with `request_budget`.
+- [ ] Hostile bucket input is bounded and reported the same way: an over-cap pointer body and a name outside the grammar count in `refused`, a template path outside the cache reads the workflow `partial` naming `template` and the path never reaches the output.
+- [ ] `docs/STABILITY.md` and `docs/guides/cli-usage.md` say which store each backend reads and what `store: "bucket"` means; the koto-user skill reference is updated if its description of `store` changes.
+- [ ] `cargo check --all-targets` and `cargo clippy --all-targets -- -D warnings` pass on the step's head.
+
+**Check**: Build the same family on the local store and in an in-memory bucket and call `chain::session_workflows` on each: the two results are equal apart from `store` (`local` and `bucket`). Through the bucket source with `requests` set to 3 the read stops with `request_budget` and each listed workflow equals its entry in the unlimited bucket read. Plant 2,500 junk entries in the bucket's holds listing: the read lists the same workflows and costs exactly 2 more requests than without them.
+
+**Dependencies**: Step 5
+
+**Files**: `src/session/chain_source.rs` (new: `BucketChainSource`), `src/session/mod.rs`, `src/cli/session_chain.rs` (source choice by backend), `koto-session-reader/src/chain/local.rs` (share the template and finished-record rules), `tests/session_workflows_test.rs` or a new bucket parity test, `docs/STABILITY.md`, `docs/guides/cli-usage.md`
 
 ## Implementation Sequence
 
