@@ -1015,7 +1015,8 @@ pub enum SessionCommand {
     /// sessions directory only and writes nothing.
     ///
     /// The one read that grows with the store is a light scan of every
-    /// session: its header line and its `koto/` context listing, never its
+    /// session: its header line, its `koto/` context listing and a check for
+    /// its superseded-by marker, opened only where one exists; never its
     /// event log or its decision bodies. Whole logs and decisions are read
     /// only for the hierarchy's members and what judging them needs.
     ///

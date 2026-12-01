@@ -1090,7 +1090,8 @@ pub fn handle_identity(backend: &Backend, name: &str, json: bool) -> Result<()> 
 ///
 /// Reads the local sessions directory directly and writes nothing. The one
 /// read that grows with the store is a light scan of every session (its
-/// header line and its `koto/` context listing); whole logs and decisions
+/// header line, its `koto/` context listing and a check for its
+/// superseded-by marker); whole logs and decisions
 /// are read only for the hierarchy's members and what judging them needs
 /// (koto#843). Under the cloud backend the bucket is asked only about the
 /// pins of the sessions the judgment looks at (one check each), and no

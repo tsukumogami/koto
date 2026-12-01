@@ -500,8 +500,9 @@ liveness inspection only of the component asked about; one `Judge` and one
   the retention passes, unreadable items, the members with kind, liveness,
   stop instant and absent or migrated flags, and the three settings with
   their origins. It writes nothing. The one read that grows with the store
-  is a light scan of every session: its header line and its `koto/`
-  context listing, never its event log or its decision bodies. Whole logs
+  is a light scan of every session: its header line, its `koto/` context
+  listing and a check for its superseded-by marker, opened only where one
+  exists; never its event log or its decision bodies. Whole logs
   and decisions are read only for the hierarchy's members and what judging
   them needs, and pins are reconciled only for the members and the sessions
   holding a continues relation into them. `tests/hierarchy_cost.rs` pins
