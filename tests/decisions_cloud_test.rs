@@ -1010,6 +1010,523 @@ fn show_judges_an_answer_by_a_pass_up_held_only_in_the_bucket() {
     assert_eq!(shown, held);
 }
 
+// koto#841: the bucket-level index of aimed records, keyed by target.
+
+/// Where the index keeps its pointers, at the bucket's root.
+const INDEX_ROOT: &str = "koto-aimed/";
+/// The object a finished backfill leaves.
+const INDEX_COMPLETE: &str = "koto-aimed/_complete";
+/// Unrelated sessions in the index tests: enough that a read sweeping
+/// them is plain from one that doesn't.
+const MANY: usize = 24;
+
+/// The pointer the index keeps for record `id` that `holder`, a session
+/// of the workspace whose prefix is `prefix`, aims at the session whose id
+/// is `target`.
+fn pointer_key(target: &str, prefix: &str, holder: &str, id: &str) -> String {
+    format!("{INDEX_ROOT}{target}/{prefix}/{holder}/{id}")
+}
+
+/// Whether any request the endpoint saw touched one of `sessions`.
+fn touched(s3: &FakeS3, sessions: &[String]) -> Vec<String> {
+    s3.requests()
+        .into_iter()
+        .filter_map(|r| {
+            let what = r.list_prefix.clone().unwrap_or_else(|| r.key.clone());
+            sessions
+                .iter()
+                .any(|s| what.contains(&format!("/{s}/")))
+                .then(|| format!("{} {what}", r.method))
+        })
+        .collect()
+}
+
+/// A store with a question passed up and answered and a reversal, each
+/// recorded in a session other than its target's, beside [`MANY`]
+/// unrelated sessions.
+struct Aimed {
+    s3: FakeS3,
+    _shared: tempfile::TempDir,
+    ws: PathBuf,
+    host: Host,
+    others: Vec<String>,
+    /// `NAME`'s session id.
+    name_id: String,
+    /// `NAME`'s judgment, which `director` reverses.
+    judgment: String,
+    /// `NAME`'s question to `manager`, passed up to `director`.
+    question: String,
+    /// `director`'s reversal of the judgment.
+    reversal: String,
+    /// `manager`'s pass-up of the question.
+    passup: String,
+    /// `director`'s answer to the question.
+    answer: String,
+}
+
+impl Aimed {
+    fn new() -> Self {
+        let s3 = FakeS3::start(BUCKET);
+        let shared = tempfile::TempDir::new().unwrap();
+        let ws = workspace(shared.path());
+        let host = Host::new(&s3);
+        host.ok(&ws, &["init", "director", "--template", TEMPLATE_FILE]);
+        for (s, by) in [("manager", "director"), (NAME, "manager")] {
+            host.ok(
+                &ws,
+                &[
+                    "init",
+                    s,
+                    "--template",
+                    TEMPLATE_FILE,
+                    "--dispatched-by",
+                    by,
+                ],
+            );
+        }
+        let others: Vec<String> = (0..MANY).map(|i| format!("other-{i}")).collect();
+        for s in &others {
+            host.ok(&ws, &["init", s, "--template", TEMPLATE_FILE]);
+        }
+        let d = host.ok(
+            &ws,
+            &[
+                "decisions",
+                "record",
+                NAME,
+                "--kind",
+                "judgment",
+                "--outcome",
+                "settled",
+                "--subject",
+                "what=d",
+                "--by",
+                "session",
+            ],
+        );
+        let judgment = d["id"].as_str().unwrap().to_string();
+        let name_id = d["decision"]["session"]["id"].as_str().unwrap().to_string();
+        let q = host.ok(
+            &ws,
+            &[
+                "decisions",
+                "record",
+                NAME,
+                "--kind",
+                "escalate",
+                "--outcome",
+                "escalated",
+                "--subject",
+                "question=q1",
+                "--subject",
+                "text=what about q1?",
+                "--subject",
+                "recipient=session:manager",
+                "--by",
+                "session",
+            ],
+        );
+        let question = q["id"].as_str().unwrap().to_string();
+        let r = host.ok(
+            &ws,
+            &[
+                "decisions",
+                "reverse",
+                NAME,
+                &judgment,
+                "--in",
+                "director",
+                "--by",
+                "session",
+                "--reason",
+                "wrong call",
+            ],
+        );
+        let reversal = r["id"].as_str().unwrap().to_string();
+        let p = host.ok(
+            &ws,
+            &[
+                "decisions",
+                "readdress",
+                NAME,
+                &question,
+                "--in",
+                "manager",
+                "--to",
+                "session:director",
+                "--by",
+                "session",
+            ],
+        );
+        let passup = p["decision"]["id"].as_str().unwrap().to_string();
+        let a = host.ok(
+            &ws,
+            &[
+                "decisions",
+                "answer",
+                NAME,
+                &question,
+                "--in",
+                "director",
+                "--text",
+                "yes",
+                "--by",
+                "session",
+            ],
+        );
+        let answer = a["id"].as_str().unwrap().to_string();
+        Aimed {
+            s3,
+            _shared: shared,
+            ws,
+            host,
+            others,
+            name_id,
+            judgment,
+            question,
+            reversal,
+            passup,
+            answer,
+        }
+    }
+
+    fn prefix(&self) -> String {
+        prefix_of(&self.ws)
+    }
+
+    /// The reads under test, each as printed.
+    fn reads(&self) -> Vec<serde_json::Value> {
+        let reads: [&[&str]; 5] = [
+            &["decisions", "show", NAME, &self.judgment],
+            &["decisions", "show", NAME, &self.question],
+            &["decisions", "show", "director", &self.answer],
+            &[
+                "decisions",
+                "list",
+                NAME,
+                "--kind",
+                "escalate",
+                "--format",
+                "v1",
+            ],
+            &[
+                "decisions",
+                "list",
+                "manager",
+                "--below",
+                "--kind",
+                "escalate",
+                "--format",
+                "v1",
+            ],
+        ];
+        reads
+            .iter()
+            .map(|args| self.host.ok(&self.ws, args))
+            .collect()
+    }
+
+    /// Leave every aimed record in the bucket alone, so only a bucket read
+    /// finds it.
+    fn leave_aimed_in_bucket(&self) {
+        leave_in_bucket(&self.host, "director", &self.name_id, &self.reversal);
+        leave_in_bucket(&self.host, "manager", &self.name_id, &self.passup);
+        leave_in_bucket(&self.host, "director", &self.name_id, &self.answer);
+    }
+
+    fn backfill(&self) -> serde_json::Value {
+        self.host
+            .ok(&self.ws, &["decisions", "backfill-aimed-index"])
+    }
+
+    /// Record another judgment in `NAME`, returning its id.
+    fn judge(&self, what: &str) -> String {
+        let subject = format!("what={what}");
+        let d = self.host.ok(
+            &self.ws,
+            &[
+                "decisions",
+                "record",
+                NAME,
+                "--kind",
+                "judgment",
+                "--outcome",
+                "settled",
+                "--subject",
+                &subject,
+                "--by",
+                "session",
+            ],
+        );
+        d["id"].as_str().unwrap().to_string()
+    }
+
+    /// `director` reverses `NAME`'s decision `id`.
+    fn reverse_in_director(&self, id: &str) -> Out {
+        self.host.run(
+            &self.ws,
+            &[
+                "decisions",
+                "reverse",
+                NAME,
+                id,
+                "--in",
+                "director",
+                "--by",
+                "session",
+                "--reason",
+                "wrong call",
+            ],
+        )
+    }
+}
+
+/// Recording a reversal, an answer or a pass-up also writes its pointer
+/// in the index, create-only and before the record itself, so a record
+/// is never in the bucket without one.
+#[test]
+fn recording_an_aimed_record_writes_its_pointer_first() {
+    let a = Aimed::new();
+    let p = a.prefix();
+    let mut want = vec![
+        pointer_key(&a.name_id, &p, "director", &a.reversal),
+        pointer_key(&a.name_id, &p, "manager", &a.passup),
+        pointer_key(&a.name_id, &p, "director", &a.answer),
+    ];
+    want.sort();
+    assert_eq!(a.s3.keys_under(INDEX_ROOT), want);
+
+    // A second reversal, watched request by request.
+    let j2 = a.judge("e");
+    a.s3.clear_requests();
+    let out = a.reverse_in_director(&j2);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let id = out.json()["id"].as_str().unwrap().to_string();
+    let pointer = pointer_key(&a.name_id, &p, "director", &id);
+    let object = format!("{p}/director/ctx/koto/aimed/{}/{id}", a.name_id);
+    let puts: Vec<_> =
+        a.s3.requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && (r.key == pointer || r.key == object))
+            .collect();
+    assert_eq!(
+        puts.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+        [pointer.as_str(), object.as_str()],
+        "the pointer goes first"
+    );
+    assert!(
+        puts.iter().all(|r| r.if_none_match.as_deref() == Some("*")),
+        "both writes are create-only: {puts:?}"
+    );
+}
+
+/// A backfill writes the pointer of every aimed record already in the
+/// bucket, then the object recording that it finished.
+#[test]
+fn a_backfill_writes_every_missing_pointer_then_its_marker() {
+    let a = Aimed::new();
+    let written = a.s3.keys_under(INDEX_ROOT);
+    assert_eq!(written.len(), 3, "{written:?}");
+    // Records from before the index have no pointer.
+    for k in &written {
+        a.s3.remove(k);
+    }
+    assert!(a.s3.object(INDEX_COMPLETE).is_none());
+    a.backfill();
+    assert_eq!(
+        a.s3.keys_under(&format!("{INDEX_ROOT}{}/", a.name_id)),
+        written
+    );
+    assert!(a.s3.object(INDEX_COMPLETE).is_some(), "no marker");
+    // A second run writes nothing new and keeps the marker.
+    a.backfill();
+    assert_eq!(
+        a.s3.keys_under(&format!("{INDEX_ROOT}{}/", a.name_id)),
+        written
+    );
+    assert!(a.s3.object(INDEX_COMPLETE).is_some());
+}
+
+/// On a store that isn't backfilled the reads keep the sweep: each one
+/// lists every unrelated session's aimed area. Once backfilled they read
+/// no unrelated session at all, however many the store holds, and print
+/// the same bytes.
+#[test]
+fn a_backfilled_store_reads_no_unrelated_session_and_prints_the_same() {
+    let a = Aimed::new();
+    let held = a.reads();
+    a.leave_aimed_in_bucket();
+
+    // Not backfilled: pointers exist for these records, but without the
+    // marker a reader can't trust a miss, so it sweeps.
+    a.s3.clear_requests();
+    let swept = a.reads();
+    assert_eq!(swept, held, "the sweep's output");
+    assert!(
+        !touched(&a.s3, &a.others).is_empty(),
+        "a read of a store that isn't backfilled sweeps"
+    );
+
+    a.backfill();
+    a.s3.clear_requests();
+    let indexed = a.reads();
+    assert_eq!(indexed, held, "the index's output");
+    assert_eq!(
+        touched(&a.s3, &a.others),
+        Vec::<String>::new(),
+        "a backfilled read touched unrelated sessions"
+    );
+}
+
+/// An import carries the source's aimed records into the bucket under
+/// the new copy, and writes their pointers too, so a backfilled store's
+/// reads find them as the sweep does.
+#[test]
+fn an_import_writes_the_pointers_of_the_aimed_records_it_carries() {
+    let a = Aimed::new();
+    a.backfill();
+    let ws2 = mk(a._shared.path().join("ws2"));
+    std::fs::write(ws2.join(TEMPLATE_FILE), TEMPLATE).unwrap();
+    let from = a.ws.to_str().unwrap();
+    let out = a.host.run(
+        &ws2,
+        &[
+            "session", "import", "director", "--from", from, "--as", "copy",
+        ],
+    );
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let p2 = prefix_of(&ws2);
+    let mut want = vec![
+        pointer_key(&a.name_id, &p2, "copy", &a.reversal),
+        pointer_key(&a.name_id, &p2, "copy", &a.answer),
+    ];
+    want.sort();
+    assert_eq!(
+        a.s3.keys_under(&format!("{INDEX_ROOT}{}/{p2}/", a.name_id)),
+        want
+    );
+}
+
+/// A pointer whose record never landed (its PUT failed after the pointer
+/// was written) or whose holder this host doesn't hold changes nothing a
+/// read prints.
+#[test]
+fn a_pointer_without_its_record_changes_nothing() {
+    let a = Aimed::new();
+    let held = a.reads();
+    a.leave_aimed_in_bucket();
+    a.backfill();
+    let p = a.prefix();
+    // `other-0` is held here but holds no such record; `ghost` isn't held.
+    a.s3.put(&pointer_key(&a.name_id, &p, "other-0", "000000000099"), b"");
+    a.s3.put(&pointer_key(&a.name_id, &p, "ghost", "000000000001"), b"");
+    a.s3.put(
+        &pointer_key(&a.name_id, "0123456789abcdef", "director", "000000000042"),
+        b"",
+    );
+    assert_eq!(a.reads(), held);
+}
+
+/// A failed PUT of the record after its pointer landed leaves a pointer
+/// alone, and the reads print what they printed before the attempt.
+#[test]
+fn a_failed_record_put_after_its_pointer_prints_as_before() {
+    let a = Aimed::new();
+    let j2 = a.judge("e");
+    a.backfill();
+    let held = a.reads();
+    let shown = a.host.ok(&a.ws, &["decisions", "show", NAME, &j2]);
+    // `director` holds the reversal and the answer, so its next record
+    // takes the id after the later of them.
+    let last: u64 = a.reversal.clone().max(a.answer.clone()).parse().unwrap();
+    let next = format!("{:012}", last + 1);
+    let object = format!(
+        "{}/director/ctx/koto/aimed/{}/{next}",
+        a.prefix(),
+        a.name_id
+    );
+    a.s3.fail("PUT", &object, 500);
+    let out = a.reverse_in_director(&j2);
+    assert_ne!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    a.s3.clear_faults();
+    assert!(a.s3.object(&object).is_none(), "the record landed");
+    let dangling = pointer_key(&a.name_id, &a.prefix(), "director", &next);
+    assert!(a.s3.object(&dangling).is_some(), "no dangling pointer");
+    assert_eq!(a.reads(), held);
+    assert_eq!(a.host.ok(&a.ws, &["decisions", "show", NAME, &j2]), shown);
+}
+
+/// The state file key `session` has in `prefix`.
+fn state_key(prefix: &str, session: &str) -> String {
+    format!("{prefix}/{session}/koto-{session}.state.jsonl")
+}
+
+/// Blank the session id in the header line of `session`'s local state
+/// file, as a copy made before headers carried it reads.
+fn forget_local_id(host: &Host, session: &str) {
+    let path = host
+        .home
+        .join(".koto/sessions")
+        .join(session)
+        .join(format!("koto-{session}.state.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (head, rest) = text.split_once('\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(head).unwrap();
+    header["session_id"] = serde_json::json!("");
+    std::fs::write(&path, format!("{header}\n{rest}")).unwrap();
+}
+
+/// A local session whose header names no id has it read from its bucket
+/// state object at most once per read, however many passes the printing
+/// makes, and not at all when its listing holds nothing.
+#[test]
+fn a_session_with_no_local_id_is_resolved_at_most_once_per_read() {
+    for backfilled in [false, true] {
+        let a = Aimed::new();
+        if backfilled {
+            a.backfill();
+        }
+        let held = a.reads();
+        a.leave_aimed_in_bucket();
+        let mut blank = a.others.clone();
+        blank.extend(["director", "manager", NAME].map(String::from));
+        for s in &blank {
+            forget_local_id(&a.host, s);
+        }
+        let p = a.prefix();
+        let reads: [&[&str]; 2] = [
+            &["decisions", "show", NAME, &a.judgment],
+            &[
+                "decisions",
+                "list",
+                NAME,
+                "--kind",
+                "escalate",
+                "--format",
+                "v1",
+            ],
+        ];
+        for (args, want) in reads.iter().zip([&held[0], &held[3]]) {
+            a.s3.clear_requests();
+            assert_eq!(&a.host.ok(&a.ws, args), want, "{args:?}");
+            let gets: Vec<String> =
+                a.s3.requests()
+                    .into_iter()
+                    .filter(|r| r.method == "GET" && r.list_prefix.is_none())
+                    .map(|r| r.key)
+                    .collect();
+            for s in &blank {
+                let n = gets.iter().filter(|k| **k == state_key(&p, s)).count();
+                assert!(n <= 1, "{args:?}: {s}'s state object read {n} times");
+            }
+            for s in &a.others {
+                let n = gets.iter().filter(|k| **k == state_key(&p, s)).count();
+                assert_eq!(n, 0, "{args:?}: {s} holds nothing, yet was read {n} times");
+            }
+        }
+    }
+}
+
 /// The read-deadline refusal a run printed: its stdout is that one JSON
 /// line, `code` `read_deadline`, and nothing else.
 fn deadline_refusal(out: &Out) -> serde_json::Value {

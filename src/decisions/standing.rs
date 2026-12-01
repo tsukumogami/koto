@@ -152,6 +152,9 @@ struct Lazy {
     /// The aimed area of every local session not already read in full
     /// listed, so every target's records are held wherever they are.
     swept: bool,
+    /// Targets whose holders the bucket's index named, each holder's
+    /// aimed area listed.
+    indexed: std::collections::BTreeSet<String>,
     /// Every local session read in full.
     all: bool,
     asked: std::cell::RefCell<Asked>,
@@ -164,11 +167,18 @@ struct Got {
     /// or, for a session the sweep listed first, its `koto/decisions` and
     /// `koto/packs` listings, read beside the aimed one held in `aimed`.
     full: BTreeMap<String, Vec<store::Chunk>>,
-    /// The sweep's `koto/aimed` listing of each local session not read in
-    /// full when it ran, by session name.
+    /// The `koto/aimed` listing of each local session the sweep listed
+    /// (every one not read in full when it ran), or the index named as a
+    /// holder, by session name.
     aimed: BTreeMap<String, store::Chunk>,
     swept: bool,
+    /// Targets read through the bucket's index of aimed records.
+    indexed: std::collections::BTreeSet<String>,
+    /// Whether that index is complete, asked once per read.
+    index_complete: Option<bool>,
     all: bool,
+    /// Each local session's id, resolved at most once per read.
+    ids: std::cell::RefCell<BTreeMap<String, Option<String>>>,
 }
 
 /// The bucket reads a lazy index's lookups asked for and it didn't hold.
@@ -301,7 +311,7 @@ impl Index {
             if asked.is_empty() {
                 return out;
             }
-            let before = (got.full.len(), got.swept, got.all);
+            let before = (got.full.len(), got.swept, got.indexed.len(), got.all);
             let sessions: Vec<String> = if asked.all {
                 got.all = true;
                 local.iter().chain(&asked.sessions).cloned().collect()
@@ -329,12 +339,14 @@ impl Index {
                 }
             });
             got.full.extend(listed);
-            if !asked.targets.is_empty() && !got.swept {
-                got.swept = true;
-                if !got.all {
+            if !asked.targets.is_empty() && !got.swept && !got.all {
+                // A backfilled bucket names each target's holders, so only
+                // those are listed; otherwise every local session is.
+                if !Self::read_index(cloud, &local, &mut got, &asked.targets) {
+                    got.swept = true;
                     let jobs: Vec<String> = local
                         .iter()
-                        .filter(|s| !got.full.contains_key(*s))
+                        .filter(|s| !got.full.contains_key(*s) && !got.aimed.contains_key(*s))
                         .cloned()
                         .collect();
                     let listed =
@@ -346,10 +358,49 @@ impl Index {
             // is bounded (every session read in full, the sweep done), so
             // the loop ends; a pass that grows none asked only for what
             // can't be read, and its answer is the last.
-            if before == (got.full.len(), got.swept, got.all) {
+            if before == (got.full.len(), got.swept, got.indexed.len(), got.all) {
                 return out;
             }
         }
+    }
+
+    /// Read `targets` through the bucket's index of aimed records
+    /// (koto#841): one listing of each target's pointers, then one listing
+    /// of the aimed area of each holder it names that is a local session
+    /// not read in full and not listed yet. The sweep would list those
+    /// areas among every other session's, and a session holding a record
+    /// aimed at a target has its pointer, so what this lists is what the
+    /// sweep finds for these targets. `false`, with nothing taken, when the
+    /// index isn't complete or a pointer listing failed: the caller sweeps.
+    fn read_index(
+        cloud: &crate::session::cloud::CloudBackend,
+        local: &[String],
+        got: &mut Got,
+        targets: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        if !*got
+            .index_complete
+            .get_or_insert_with(|| cloud.aimed_index_complete().unwrap_or(false))
+        {
+            return false;
+        }
+        let mut holders = std::collections::BTreeSet::new();
+        for t in targets.iter().filter(|t| !got.indexed.contains(*t)) {
+            let Ok(named) = cloud.aimed_holders(t) else {
+                return false;
+            };
+            holders.extend(named.into_iter().filter_map(|(prefix, name)| {
+                let fresh = !got.full.contains_key(&name) && !got.aimed.contains_key(&name);
+                (fresh && local.contains(&name) && cloud.holds_at(&prefix, &name)).then_some(name)
+            }));
+        }
+        let fail = |e: anyhow::Error| format!("{e:#}");
+        let listed = concurrently(holders.into_iter().collect(), |s| {
+            cloud.area_objects(s, AIMED_AREA).map_err(fail)
+        });
+        got.aimed.extend(listed);
+        got.indexed.extend(targets.iter().cloned());
+        true
     }
 
     /// Every local session read from its local copy plus the bucket
@@ -362,7 +413,15 @@ impl Index {
         backend: &Backend,
     ) -> Self {
         let read = |s: &String, chunks: &[&store::Chunk]| {
-            read::read_listed(backend, s, store::list_merged(backend, s, chunks), true)
+            let listing = store::list_merged(backend, s, chunks);
+            read::read_listed_as(backend, s, listing, || {
+                if let Some(id) = got.ids.borrow().get(s) {
+                    return id.clone();
+                }
+                let id = read::session_id(backend, s, true);
+                got.ids.borrow_mut().insert(s.clone(), id.clone());
+                id
+            })
         };
         let sessions = local
             .iter()
@@ -391,6 +450,7 @@ impl Index {
         index.lazy = Some(Lazy {
             full: got.full.keys().cloned().collect(),
             swept: got.swept,
+            indexed: got.indexed.clone(),
             all: got.all,
             asked: Default::default(),
         });
@@ -410,7 +470,7 @@ impl Index {
     /// id), wherever it is held.
     fn need_target(&self, target: &str) {
         if let Some(l) = &self.lazy {
-            if !l.all && !l.swept {
+            if !l.all && !l.swept && !l.indexed.contains(target) {
                 l.asked.borrow_mut().targets.insert(target.to_string());
             }
         }

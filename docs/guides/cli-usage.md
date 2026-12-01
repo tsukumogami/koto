@@ -1916,6 +1916,24 @@ koto decisions chain <session>
 
 It fails closed. A marker koto can't read (a symlink, not a regular file, over 4 KiB, or a body that doesn't parse) ends the step at that session, adds `"unreadable": "<reason>"` to its link and sets `incomplete`; the session's own unreadable marker reads as `"marker": null` with `"marker_unreadable": "<reason>"`. A successor already met on the step, or more than 64 hops, also sets `incomplete`. The read reaches only sessions this host holds a copy of, and a session this host doesn't hold exits 2.
 
+### decisions backfill-aimed-index
+
+Under the cloud backend, each reversal, answer and pass-up is recorded in the session that made it, so a `show` or `list` that needs the records aimed at one session used to list the aimed area of every session on the host. koto now keeps an index in the bucket: before each such record it writes, create-only and empty, a pointer `koto-aimed/<target session id>/<holder's prefix>/<holder>/<record id>`. A read lists the target's pointers and then only the holders they name.
+
+Records written before the index have no pointer, so readers keep listing every session until a backfill has run once per bucket:
+
+```bash
+koto decisions backfill-aimed-index
+```
+
+```json
+{"workspaces":2,"records":14,"written":14}
+```
+
+It lists every workspace in the bucket, writes the pointer of each aimed record that lacks one, and then writes `koto-aimed/_complete`, which tells readers to trust the index. Every write is create-only, so running it again writes nothing new. A failure stops it before the marker and exits 3; running it again picks up where it stopped. Under the local backend it exits 2, since there's no bucket. Output is the same with or without the index; only the number of bucket requests changes.
+
+The index is bucket-wide because a host may hold sessions from several workspaces of one bucket, so the backfill walks every workspace in it. A koto older than the index still records reversals, answers and pass-ups, but without pointers, and once the marker exists readers won't see those records. Upgrade every host that writes to the bucket before running the backfill, and if an older host wrote after it anyway, run it again: it only adds the missing pointers.
+
 ### decisions open
 
 Lists open questions across every session in this host's store, for a person or for a position. A question is an `escalate` decision with a typed recipient; it is open while it is in effect and no closing entry that counts targets it (see [decisions answer](#decisions-answer)). Open, and who a question waits on, are worked out each time the command runs, and the command records nothing. It takes exactly one of `--person` and `--at`; both or neither is a usage error (exit 2).

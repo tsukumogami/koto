@@ -630,6 +630,36 @@ pub fn handle_show(backend: &Backend, name: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// `koto decisions backfill-aimed-index`: give every reversal, answer and
+/// pass-up already in the bucket its pointer in the bucket's index of
+/// aimed records, then mark the index complete, so `show` and `list` read
+/// only the sessions holding records aimed at what they print (koto#841).
+/// Prints `{"workspaces", "records", "written"}`. Create-only, so a second
+/// run writes nothing new. Under the local backend there is no bucket and
+/// nothing to do.
+pub fn handle_backfill_aimed_index(backend: &Backend) -> Result<()> {
+    const COMMAND: &str = "decisions backfill-aimed-index";
+    let Backend::Cloud(cloud) = backend else {
+        refuse(
+            COMMAND,
+            &DecisionError::new(
+                "cloud_backend_required",
+                "the index of aimed records lives in the bucket; this store has none",
+            ),
+        );
+    };
+    match cloud.backfill_aimed_index() {
+        Ok(done) => {
+            println!("{}", serde_json::to_string(&done)?);
+            Ok(())
+        }
+        Err(e) => refuse(
+            COMMAND,
+            &DecisionError::new("decision_write_failed", format!("{e:#}")),
+        ),
+    }
+}
+
 /// `koto decisions chain <name>`: print the chain read
 /// ([`chain::read`]), `{"v", "session", "marker", "links", "incomplete"}`,
 /// recording nothing. The read reaches only the sessions this host holds a

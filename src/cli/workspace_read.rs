@@ -68,7 +68,8 @@ pub(super) fn read_verb(command: &Command) -> Option<(&'static str, &str)> {
             | DecisionsSubcommand::Precedent { .. }
             | DecisionsSubcommand::History { .. }
             | DecisionsSubcommand::Content { .. }
-            | DecisionsSubcommand::Chain { .. } => None,
+            | DecisionsSubcommand::Chain { .. }
+            | DecisionsSubcommand::BackfillAimedIndex => None,
         },
         Command::Overrides { subcommand } => match subcommand {
             overrides::OverridesSubcommand::List { name } => Some(("overrides list", name)),
