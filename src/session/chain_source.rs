@@ -15,8 +15,13 @@
 //! GET is ranged at what is left of the budget, so an object over it is
 //! refused without taking its body, and that spends the budget. A pointer
 //! whose listed size is over [`MAX_OBJECT_BYTES`] is refused with no
-//! request at all; one within it has its size counted with
-//! [`Budget::read`] before the GET.
+//! request at all, since its listing already says the GET could only be
+//! refused; the local source has no listed size and spends an open to
+//! learn it, so only a read holding such a pointer counts one request
+//! fewer here. A pointer within the cap has its size counted with
+//! [`Budget::read`] before the GET. A pointer GET the bucket refuses counts
+//! in `refused`, as an unreadable pointer file does locally; a log or link
+//! GET it refuses fails that read, as an unreadable file does.
 //!
 //! Templates and finished records are the host's own files, read by the
 //! mirror's [`LocalDirSource`] under the rules every local read keeps.
