@@ -690,7 +690,9 @@ pub fn tick_path_roots_in(text: &str, home: Option<&str>) -> Result<Vec<PathBuf>
             None => PathBuf::from(raw),
         };
         if !root.is_absolute() {
-            return Err(invalid("must list absolute directories (or ones starting '~/')"));
+            return Err(invalid(
+                "must list absolute directories (or ones starting '~/')",
+            ));
         }
         roots.push(root);
     }
@@ -721,10 +723,7 @@ pub fn check_tick_path(dir: &Path, roots: &[PathBuf]) -> Result<String, String> 
         .ok()
         .filter(|p| p.is_dir())
         .ok_or_else(|| format!("--tick-path {} is not an existing directory", dir.display()))?;
-    let under = |root: &Path| {
-        root.canonicalize()
-            .is_ok_and(|r| resolved.starts_with(&r))
-    };
+    let under = |root: &Path| root.canonicalize().is_ok_and(|r| resolved.starts_with(&r));
     if !roots.iter().map(PathBuf::as_path).any(under) {
         return Err(format!(
             "--tick-path {} is not under a directory {TICK_PATH_ROOTS_KEY} lists",
@@ -743,7 +742,9 @@ pub fn check_tick_path(dir: &Path, roots: &[PathBuf]) -> Result<String, String> 
 /// work can write: a directory there on `PATH` would let that work choose
 /// the commands a gate runs.
 pub fn check_outside_anchor(dir: &str, anchor: &Path) -> Result<(), String> {
-    let anchor = anchor.canonicalize().unwrap_or_else(|_| anchor.to_path_buf());
+    let anchor = anchor
+        .canonicalize()
+        .unwrap_or_else(|_| anchor.to_path_buf());
     if Path::new(dir).starts_with(&anchor) {
         return Err(format!(
             "--tick-path {dir} is inside the session's execution anchor {}; only a \
@@ -759,7 +760,11 @@ pub fn check_outside_anchor(dir: &str, anchor: &Path) -> Result<(), String> {
 /// name the caller sets that neither the record's list nor the template's
 /// `pass_env` passes. Names only, never a value. Empty for a legacy
 /// session, whose commands inherit the caller's environment.
-pub fn unapplied<F>(record: &CommandEnvironment, pass_env: &[String], lookup: F) -> Vec<&'static str>
+pub fn unapplied<F>(
+    record: &CommandEnvironment,
+    pass_env: &[String],
+    lookup: F,
+) -> Vec<&'static str>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -1402,7 +1407,8 @@ mod tests {
 
     #[test]
     fn tick_env_takes_only_the_named_set_and_never_echoes_a_value() {
-        let vars = parse_tick_env(&args(&["CARGO_BUILD_JOBS=8", "RUSTUP_TOOLCHAIN=1.95.0"])).unwrap();
+        let vars =
+            parse_tick_env(&args(&["CARGO_BUILD_JOBS=8", "RUSTUP_TOOLCHAIN=1.95.0"])).unwrap();
         assert_eq!(
             vars,
             vec![
@@ -1411,10 +1417,16 @@ mod tests {
             ]
         );
         let err = parse_tick_env(&args(&["GH_TOKEN=s3cret"])).unwrap_err();
-        assert!(err.contains("'GH_TOKEN'") && err.contains("CARGO_INCREMENTAL"), "{err}");
+        assert!(
+            err.contains("'GH_TOKEN'") && err.contains("CARGO_INCREMENTAL"),
+            "{err}"
+        );
         assert!(!err.contains("s3cret"), "{err}");
         let err = parse_tick_env(&args(&["CARGO_BUILD_JOBS"])).unwrap_err();
-        assert!(err.contains("no '='") && err.contains("RUSTUP_TOOLCHAIN"), "{err}");
+        assert!(
+            err.contains("no '='") && err.contains("RUSTUP_TOOLCHAIN"),
+            "{err}"
+        );
         let err = parse_tick_env(&args(&["CARGO_BUILD_JOBS=1", "CARGO_BUILD_JOBS=2"])).unwrap_err();
         assert!(err.contains("more than once"), "{err}");
         for path in ["/tmp/evil", "../x/y", "a\\b"] {
@@ -1436,12 +1448,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             roots,
-            vec![PathBuf::from("/h/.rustup/toolchains"), PathBuf::from("/opt/tc")]
+            vec![
+                PathBuf::from("/h/.rustup/toolchains"),
+                PathBuf::from("/opt/tc")
+            ]
         );
-        assert!(tick_path_roots_in("[command_env]\ntick_path_roots = [\"rel\"]\n", Some("/h"))
-            .unwrap_err()
-            .contains(TICK_PATH_ROOTS_KEY));
-        assert!(tick_path_roots_in("[command_env]\ntick_path_roots = \"/x\"\n", Some("/h")).is_err());
+        assert!(
+            tick_path_roots_in("[command_env]\ntick_path_roots = [\"rel\"]\n", Some("/h"))
+                .unwrap_err()
+                .contains(TICK_PATH_ROOTS_KEY)
+        );
+        assert!(
+            tick_path_roots_in("[command_env]\ntick_path_roots = \"/x\"\n", Some("/h")).is_err()
+        );
         assert!(tick_path_roots_in("[command_env]\ntick_path_roots = [\"~/x\"]\n", None).is_err());
     }
 
@@ -1458,7 +1477,10 @@ mod tests {
         let err = check_tick_path(&bin, &[]).unwrap_err();
         assert!(err.contains(TICK_PATH_ROOTS_KEY), "{err}");
         let roots = vec![root.clone()];
-        assert_eq!(check_tick_path(&bin, &roots).unwrap(), bin.to_str().unwrap());
+        assert_eq!(
+            check_tick_path(&bin, &roots).unwrap(),
+            bin.to_str().unwrap()
+        );
         assert!(check_tick_path(&outside, &roots).is_err());
         assert!(check_tick_path(&root.join("..").join("elsewhere"), &roots).is_err());
         assert!(check_tick_path(Path::new("toolchains"), &roots).is_err());
@@ -1503,7 +1525,10 @@ mod tests {
             ("CARGO_INCREMENTAL", "0"),
             ("GH_TOKEN", "x"),
         ]);
-        assert_eq!(unapplied(&rec, &[], &lookup), vec!["PATH", "CARGO_BUILD_JOBS"]);
+        assert_eq!(
+            unapplied(&rec, &[], &lookup),
+            vec!["PATH", "CARGO_BUILD_JOBS"]
+        );
         let pass_env = vec!["CARGO_BUILD_JOBS".to_string()];
         assert_eq!(unapplied(&rec, &pass_env, &lookup), vec!["PATH"]);
         let same = env(&[("PATH", "/usr/bin")]);
@@ -1512,6 +1537,9 @@ mod tests {
         legacy.legacy = true;
         assert!(unapplied(&legacy, &[], &lookup).is_empty());
         let notice = unapplied_notice(&["PATH", "CARGO_BUILD_JOBS"]);
-        assert!(notice.contains("--tick-env") && notice.contains("--tick-path"), "{notice}");
+        assert!(
+            notice.contains("--tick-env") && notice.contains("--tick-path"),
+            "{notice}"
+        );
     }
 }

@@ -236,7 +236,11 @@ impl From<std::process::Output> for Run {
 fn wait_for(path: &Path, limit: Duration) {
     let started = Instant::now();
     while !path.exists() {
-        assert!(started.elapsed() < limit, "{} never appeared", path.display());
+        assert!(
+            started.elapsed() < limit,
+            "{} never appeared",
+            path.display()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -311,7 +315,10 @@ Done.
 }
 
 fn roots_config(root: &Path) -> String {
-    format!("[command_env]\ntick_path_roots = [{:?}]\n", root.display().to_string())
+    format!(
+        "[command_env]\ntick_path_roots = [{:?}]\n",
+        root.display().to_string()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -405,8 +412,16 @@ fn the_notice_leaves_stdout_and_the_exit_code_unchanged() {
     );
     assert_eq!(plain.code, noisy.code);
     assert_eq!(plain.stdout.replace("plain", "noisy"), noisy.stdout);
-    assert!(!plain.stderr.contains("CARGO_BUILD_JOBS"), "{}", plain.stderr);
-    assert!(noisy.stderr.contains("CARGO_BUILD_JOBS"), "{}", noisy.stderr);
+    assert!(
+        !plain.stderr.contains("CARGO_BUILD_JOBS"),
+        "{}",
+        plain.stderr
+    );
+    assert!(
+        noisy.stderr.contains("CARGO_BUILD_JOBS"),
+        "{}",
+        noisy.stderr
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -434,7 +449,10 @@ fn a_relaunch_on_an_unflagged_tick_gets_the_recorded_environment() {
         ],
     );
     assert!(first.success, "{}", first.stderr);
-    wait_for(&env.runs("wf")[0].join("result.json"), Duration::from_secs(20));
+    wait_for(
+        &env.runs("wf")[0].join("result.json"),
+        Duration::from_secs(20),
+    );
 
     // The failure is read, then the next tick starts a new run.
     let failed = env.next(&[], "wf", &[]);
@@ -475,7 +493,10 @@ fn an_unknown_tick_env_name_is_refused_with_the_allowed_set() {
         assert!(!r.success, "{arg} accepted: {}", r.stdout);
         let text = format!("{}{}", r.stdout, r.stderr);
         for allowed in ["CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUSTUP_TOOLCHAIN"] {
-            assert!(text.contains(allowed), "{arg}: {allowed} not listed: {text}");
+            assert!(
+                text.contains(allowed),
+                "{arg}: {allowed} not listed: {text}"
+            );
         }
     }
     assert_eq!(env.read_out("action.txt"), "");
@@ -518,7 +539,12 @@ fn tick_path_needs_a_configured_root() {
     assert_eq!(env.read_out("action.txt"), "");
 
     // A path that climbs out of the root after naming it is outside it.
-    let climbing = env.toolchains_root().join("..").join("..").join("elsewhere").join("bin");
+    let climbing = env
+        .toolchains_root()
+        .join("..")
+        .join("..")
+        .join("elsewhere")
+        .join("bin");
     let r = env.next(&[], "wf", &["--tick-path", climbing.to_str().unwrap()]);
     assert!(!r.success, "{}", r.stdout);
     assert_eq!(env.read_out("action.txt"), "");
