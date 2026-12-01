@@ -573,6 +573,17 @@ pub struct StateFileHeader {
     /// omitted when `None`, defaults to `None` on old state files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+
+    /// Set on an anchor that koto opened as `new` or as a successor, by a
+    /// build that records a holds pointer under each anchor a workflow is
+    /// held through (DESIGN-koto-session-workflow-read.md, Decision 2). A
+    /// reopened anchor, an anchor opened before the record existed, and
+    /// every other session carry no value.
+    ///
+    /// Additive field: omitted when `None`, defaults to `None` on old state
+    /// files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds_recorded: Option<bool>,
 }
 
 /// What a session's header says it is, from [`StateFileHeader::kind`].
@@ -3944,6 +3955,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -3981,6 +3993,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4030,6 +4043,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4072,6 +4086,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4112,6 +4127,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -5094,6 +5110,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,

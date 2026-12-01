@@ -141,7 +141,7 @@ pub fn fixed_path(template: &PathTemplate) -> Option<Vec<String>> {
             .targets
             .iter()
             .map(String::as_str)
-            .filter(|target| *target != name.as_str() && !failure_terminal(*target));
+            .filter(|target| *target != name.as_str() && !failure_terminal(target));
         let first = forward.next()?;
         if forward.any(|target| target != first) || !states.contains_key(first) {
             return None;

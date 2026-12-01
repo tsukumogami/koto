@@ -1721,6 +1721,43 @@ impl CloudBackend {
             .unwrap_or_else(|_| self.prefix.clone())
     }
 
+    /// PUT the holds pointer `body` naming `workflow` under anchor
+    /// `anchor`, at `<Ap>/<anchor>/ctx/koto/holds/<Wp>/<workflow>`: `Ap` is
+    /// the anchor's home, `Wp` this directory's prefix, so two workspaces
+    /// sharing an anchor name keep their pointers apart. Fails unless the
+    /// bucket confirms it. The key is built from checked parts only. The
+    /// object sits outside the anchor's manifest, as the pin record does,
+    /// so no sync copies it back or counts it as context.
+    pub(crate) fn put_holds_pointer(
+        &self,
+        anchor: &str,
+        workflow: &str,
+        body: &[u8],
+    ) -> anyhow::Result<()> {
+        use crate::session::continues_bucket::is_workspace_prefix;
+        use crate::session::validate::validate_session_id;
+
+        self.refuse_if_read_only("writing a holds pointer")?;
+        let anchor_prefix = self.home(anchor);
+        anyhow::ensure!(
+            is_workspace_prefix(&anchor_prefix)
+                && is_workspace_prefix(&self.prefix)
+                && validate_session_id(anchor).is_ok()
+                && validate_session_id(workflow).is_ok(),
+            "the holds pointer for '{workflow}' under '{anchor}' can't be built: a prefix or a \
+             name doesn't check out"
+        );
+        let key = format!(
+            "{anchor_prefix}/{anchor}/ctx/{}/{}/{workflow}",
+            crate::session::anchor::HOLDS_AREA,
+            self.prefix
+        );
+        self.bucket.put_object(&key, body).map_err(|e| {
+            anyhow::anyhow!("PUT {key} failed: {}", without_url_userinfo(&e.to_string()))
+        })?;
+        Ok(())
+    }
+
     /// Whether `id`'s home is this directory's own prefix. A session with
     /// no home counts as this directory's, as it did before.
     fn home_is_own(&self, id: &str) -> bool {
@@ -10102,6 +10139,7 @@ pub(crate) mod test_support {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -10354,6 +10392,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -10463,6 +10502,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -10523,6 +10563,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -10586,6 +10627,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,

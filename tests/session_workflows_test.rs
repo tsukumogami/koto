@@ -1,13 +1,15 @@
 //! Integration tests for `koto session workflows`: the workflows an agent
 //! session's anchors hold, read end to end through the CLI.
 //!
-//! koto doesn't write holds pointers yet, so each test plants the pointer
-//! an anchor would keep (`<anchor>/ctx/koto/holds/<W>`) beside the held-by
-//! link `koto init` writes from `KOTO_ANCHOR`. Everything else (the
-//! anchors, the workflows, their moves) comes from koto itself.
+//! `koto init` and `koto next` under `KOTO_ANCHOR` write the held-by link
+//! and the anchor's holds pointer (`<anchor>/ctx/koto/holds/<W>`). The read
+//! cases still plant the pointer over the one koto wrote, so the first-held
+//! time they assert is fixed; the writer's own cases plant nothing.
 
 #![cfg(unix)]
 
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -503,6 +505,334 @@ fn an_anchor_with_no_workflows_reads_an_empty_list() {
         "text",
     );
     assert_eq!(out.stdout, "incomplete: pointers_predate_record\n");
+}
+
+// ===== The writer =====
+
+fn pointer_path(dir: &Path, anchor: &str, workflow: &str) -> PathBuf {
+    sessions(dir)
+        .join(anchor)
+        .join("ctx/koto/holds")
+        .join(workflow)
+}
+
+fn init_under(dir: &Path, name: &str, anchor: &str) -> Out {
+    let template = dir.join("chain.md");
+    run_env(
+        dir,
+        &["init", name, "--template", template.to_str().unwrap()],
+        &[("KOTO_ANCHOR", anchor)],
+    )
+}
+
+fn next_under(dir: &Path, name: &str, anchor: &str) -> Out {
+    run_env(
+        dir,
+        &[
+            "next",
+            name,
+            "--with-data",
+            r#"{"status":"go"}"#,
+            "--no-cleanup",
+        ],
+        &[("KOTO_ANCHOR", anchor)],
+    )
+}
+
+#[test]
+fn koto_init_under_an_anchor_writes_the_pointer_the_read_lists() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    let anchor_log = log_lines(dir, "anchor-h1").len();
+    ok(init_under(dir, "w1", "anchor-h1"), "init");
+
+    let path = pointer_path(dir, "anchor-h1", "w1");
+    let meta = std::fs::metadata(&path).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let body: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        keys(&body),
+        BTreeSet::from(["v", "holder_session_id", "at"])
+    );
+    assert_eq!(body["v"], 1);
+    assert_eq!(body["holder_session_id"], header(dir, "w1")["session_id"]);
+    let at = body["at"].as_str().unwrap();
+    assert_eq!(at.len(), "2026-01-01T00:00:00.000Z".len(), "{at}");
+    assert!(at.ends_with('Z'), "{at}");
+
+    // The anchor is marked, and the first hold appended its activity and
+    // nothing else.
+    assert_eq!(header(dir, "anchor-h1")["holds_recorded"], true);
+    let lines = log_lines(dir, "anchor-h1");
+    assert_eq!(lines.len(), anchor_log + 1);
+    assert_eq!(lines.last().unwrap()["type"], "anchor_activity");
+
+    let read = workflows(dir, "h1");
+    let w = &read["workflows"][0];
+    assert_eq!(w["name"], "w1");
+    assert_eq!(w["anchor"], "anchor-h1");
+    assert_eq!(w["first_held_at"], at);
+    assert_eq!(read["current"], "w1");
+
+    // A tick that finds the pointer leaves it as it was.
+    let bytes = std::fs::read(&path).unwrap();
+    ok(next_under(dir, "w1", "anchor-h1"), "next");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn a_deleted_pointer_is_written_again_by_the_next_tick() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    ok(init_under(dir, "w1", "anchor-h1"), "init");
+    let path = pointer_path(dir, "anchor-h1", "w1");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(workflows(dir, "h1")["workflows"], json!([]));
+
+    ok(next_under(dir, "w1", "anchor-h1"), "next");
+    assert!(path.is_file());
+    assert_eq!(workflows(dir, "h1")["workflows"][0]["name"], "w1");
+}
+
+#[test]
+fn the_read_and_an_anchor_open_write_no_holds_area() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    let holds = sessions(dir).join("anchor-h1/ctx/koto/holds");
+    assert!(!holds.exists());
+    workflows(dir, "h1");
+    let _ = run(dir, &["session", "workflows", "--harness-session", "h1"]);
+    assert!(!holds.exists());
+    // A continued open writes none either.
+    ok(
+        run(
+            dir,
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session",
+                "h1",
+                "--source",
+                "resume",
+            ],
+        ),
+        "anchor open --source resume",
+    );
+    assert!(!holds.exists());
+}
+
+#[test]
+fn the_holds_mark_does_not_change_status_or_origin_output() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    ok(init_under(dir, "w1", "anchor-h1"), "init");
+    let reads = [
+        vec!["status", "anchor-h1"],
+        vec!["session", "origin", "anchor-h1"],
+        vec!["session", "origin", "w1"],
+    ];
+    let read_all = || -> Vec<(i32, String)> {
+        reads
+            .iter()
+            .map(|args| {
+                let out = run(dir, args);
+                (out.code, out.stdout)
+            })
+            .collect()
+    };
+    let before = read_all();
+    assert_eq!(before[1].0, 0, "{}", before[1].1);
+
+    // The same anchor with the mark taken off its header reads the same.
+    let path = sessions(dir).join("anchor-h1/koto-anchor-h1.state.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut head: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(head["holds_recorded"], true);
+    head.as_object_mut().unwrap().remove("holds_recorded");
+    lines[0] = head.to_string();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+    assert_eq!(read_all(), before);
+}
+
+#[test]
+fn a_symlinked_holds_area_is_left_alone_and_the_tick_succeeds() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let koto = sessions(dir).join("anchor-h1/ctx/koto");
+    std::fs::create_dir_all(&koto).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, koto.join("holds")).unwrap();
+
+    // A twin workspace with no symlink: the ticks print the same.
+    let twin = setup();
+    open(twin.path(), "h1");
+
+    for d in [dir, twin.path()] {
+        ok(init_under(d, "w1", "anchor-h1"), "init");
+    }
+    // Each output with its own workspace path written as `<ws>`.
+    let outs: Vec<(i32, String, String)> = [dir, twin.path()]
+        .into_iter()
+        .map(|d| {
+            let out = next_under(d, "w1", "anchor-h1");
+            let ws = d.to_string_lossy().into_owned();
+            (
+                out.code,
+                out.stdout.replace(&ws, "<ws>"),
+                out.stderr.replace(&ws, "<ws>"),
+            )
+        })
+        .collect();
+    assert_eq!(outs[0].0, 0, "{}", outs[0].2);
+    assert_eq!(outs[0], outs[1]);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    assert!(std::fs::symlink_metadata(koto.join("holds"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(pointer_path(twin.path(), "anchor-h1", "w1").is_file());
+}
+
+#[test]
+fn a_hold_never_brings_back_a_removed_anchor_directory() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    ok(init_under(dir, "w1", "anchor-h1"), "init");
+    std::fs::remove_dir_all(sessions(dir).join("anchor-h1")).unwrap();
+    let _ = next_under(dir, "w1", "anchor-h1");
+    assert!(!sessions(dir).join("anchor-h1").exists());
+}
+
+// ===== The writer on the cloud backend =====
+
+const BUCKET: &str = "koto-holds";
+
+/// The remote prefix koto derives for a workspace.
+fn prefix_of(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = std::fs::canonicalize(dir).unwrap();
+    hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()))[..16].to_string()
+}
+
+/// koto on the cloud backend against `s3`, from an empty environment: a
+/// scratch `HOME` and the workspace `ws`.
+fn cloud_run(s3: &fake_s3::FakeS3, home: &Path, ws: &Path, args: &[&str], anchor: &str) -> Out {
+    let mut cmd = koto_command::koto();
+    cmd.env_clear()
+        .current_dir(ws)
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", home)
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("KOTO_SESSION_BACKEND", "cloud")
+        .env("KOTO_SESSION_CLOUD_ENDPOINT", s3.endpoint())
+        .env("KOTO_SESSION_CLOUD_BUCKET", BUCKET)
+        .env("KOTO_SESSION_CLOUD_REGION", "us-east-1")
+        .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
+        .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key")
+        .env("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key")
+        .env("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")
+        .args(args);
+    if !anchor.is_empty() {
+        cmd.env("KOTO_ANCHOR", anchor);
+    }
+    let output = cmd.output().unwrap();
+    Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+    }
+}
+
+#[test]
+fn on_the_cloud_backend_the_pointer_is_one_put_and_then_costs_nothing() {
+    let s3 = fake_s3::FakeS3::start(BUCKET);
+    let root = TempDir::new().unwrap();
+    let mk = |p: PathBuf| {
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::canonicalize(p).unwrap()
+    };
+    let home = mk(root.path().join("home"));
+    let ws = mk(root.path().join("ws"));
+    std::fs::write(ws.join("chain.md"), TEMPLATE).unwrap();
+    let run = |args: &[&str], anchor: &str| cloud_run(&s3, &home, &ws, args, anchor);
+
+    ok(
+        run(
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session",
+                "h1",
+                "--source",
+                "startup",
+            ],
+            "",
+        ),
+        "anchor open",
+    );
+    s3.clear_requests();
+    ok(
+        run(&["init", "w1", "--template", "chain.md"], "anchor-h1"),
+        "init",
+    );
+
+    let p = prefix_of(&ws);
+    let key = format!("{p}/anchor-h1/ctx/koto/holds/{p}/w1");
+    let holds_requests = |s3: &fake_s3::FakeS3| -> Vec<fake_s3::Request> {
+        s3.requests()
+            .into_iter()
+            .filter(|r| {
+                r.key.contains("/ctx/koto/holds/")
+                    || r.list_prefix
+                        .as_deref()
+                        .is_some_and(|l| l.contains("/ctx/koto/holds"))
+            })
+            .collect()
+    };
+    let puts = holds_requests(&s3);
+    assert_eq!(puts.len(), 1, "{puts:?}");
+    assert_eq!(
+        (puts[0].method.as_str(), puts[0].key.as_str()),
+        ("PUT", key.as_str())
+    );
+    let body = s3.object(&key).unwrap();
+    let mirror = home.join(".koto/sessions/anchor-h1/ctx/koto/holds/w1");
+    assert_eq!(std::fs::read(&mirror).unwrap(), body);
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        keys(&parsed),
+        BTreeSet::from(["v", "holder_session_id", "at"])
+    );
+
+    s3.clear_requests();
+    ok(
+        run(
+            &[
+                "next",
+                "w1",
+                "--with-data",
+                r#"{"status":"go"}"#,
+                "--no-cleanup",
+            ],
+            "anchor-h1",
+        ),
+        "next",
+    );
+    assert_eq!(holds_requests(&s3), Vec::new());
+    assert_eq!(std::fs::read(&mirror).unwrap(), body);
+    assert_eq!(s3.object(&key).unwrap(), body);
 }
 
 // ===== Refusals =====
