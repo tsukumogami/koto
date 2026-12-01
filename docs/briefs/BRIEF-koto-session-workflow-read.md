@@ -1,6 +1,6 @@
 ---
 schema: brief/v1
-status: Draft
+status: Accepted
 problem: |
   A program that holds an agent harness session's id can't ask koto which
   workflow that session runs or where the session is in it. koto records the
@@ -17,7 +17,7 @@ outcome: |
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
@@ -133,13 +133,6 @@ template branches.
   says where a session is, not what it must do next.
 - Harnesses that don't hand koto a session id. A workflow run with no anchor
   can't be found from a harness session and isn't made findable here.
-
-## Open Questions
-
-- How sessions and workflows written before any new record existed should
-  read: a fallback scan, an empty answer, or a named state.
-- How the answer orders and marks several workflows for one harness session.
-- Which states count toward m, and what the position with no total counts.
 
 ## References
 
