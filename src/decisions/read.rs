@@ -76,7 +76,7 @@ pub fn local_session_id(backend: &Backend, session: &str) -> Option<String> {
 /// The session id the state file of `session` names, read from the file
 /// without a lock or a pull; under the cloud backend with no local copy,
 /// from the bucket's state file.
-fn session_id(backend: &Backend, session: &str, remote: bool) -> Option<String> {
+pub(crate) fn session_id(backend: &Backend, session: &str, remote: bool) -> Option<String> {
     let path = backend
         .session_dir(session)
         .join(crate::session::state_file_name(session));
@@ -140,6 +140,21 @@ pub fn read_listed(
     listing: store::Listing,
     remote: bool,
 ) -> Vec<Entry> {
+    read_listed_as(backend, session, listing, || {
+        session_id(backend, session, remote)
+    })
+}
+
+/// [`read_listed`] with the session's id from `own_id`, which is asked
+/// only when the listing holds an entry, so a caller that reads one
+/// session many times can resolve its id once, and an empty listing never
+/// reaches the bucket for it (koto#841).
+pub(crate) fn read_listed_as(
+    backend: &Backend,
+    session: &str,
+    listing: store::Listing,
+    own_id: impl FnOnce() -> Option<String>,
+) -> Vec<Entry> {
     let unreadable = |id: Option<String>, reason: String| Entry::Unreadable {
         session: session.to_string(),
         id,
@@ -148,7 +163,10 @@ pub fn read_listed(
     if let Some(problem) = listing.problem {
         return vec![unreadable(None, problem)];
     }
-    let own_id = session_id(backend, session, remote);
+    if listing.found.is_empty() {
+        return Vec::new();
+    }
+    let own_id = own_id();
     let imported_id = imported_from_id(backend, session);
 
     let mut seen_in: std::collections::BTreeMap<String, Vec<Area>> = Default::default();

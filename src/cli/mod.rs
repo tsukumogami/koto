@@ -1474,6 +1474,10 @@ pub enum DecisionsSubcommand {
         /// Session name
         name: String,
     },
+    /// Give every reversal, answer and pass-up already in the bucket its
+    /// pointer in the bucket's index of aimed records, then mark the index
+    /// complete. Create-only; a second run writes nothing new
+    BackfillAimedIndex,
     /// Reverse a decision, by session name and id, recording the reversal
     /// in the session named by `--in` or its anchor
     Reverse {
@@ -3629,6 +3633,9 @@ pub fn run(app: App) -> Result<()> {
                         refuse_unlocated(&e, "decisions chain");
                     }
                     decisions::handle_chain(&backend, &name)
+                }
+                DecisionsSubcommand::BackfillAimedIndex => {
+                    decisions::handle_backfill_aimed_index(&backend)
                 }
                 DecisionsSubcommand::Reverse { name, id, reversal } => {
                     let reverser = reversal.in_session.clone();

@@ -188,6 +188,30 @@ impl TargetStatus {
 /// Whether `prefix` has the shape of a workspace prefix koto derives: 16
 /// lowercase hex digits. A marker's `target.prefix` comes from the bucket,
 /// so it is checked before any key is built from it.
+/// The bucket-level index of aimed records (koto#841). Each reversal,
+/// answer and pass-up gets a pointer,
+/// `koto-aimed/<target session id>/<holder's prefix>/<holder>/<record id>`,
+/// with an empty body, written create-only before the record itself, so a
+/// read that needs the records aimed at one target lists that target's
+/// pointers instead of every session's `koto/aimed/` area.
+pub(crate) const AIMED_INDEX_ROOT: &str = "koto-aimed/";
+
+/// Written once a backfill has given every aimed record in the bucket its
+/// pointer. Until it exists a reader can't trust that a target with no
+/// pointer has no records, and sweeps as before.
+pub(crate) const AIMED_INDEX_COMPLETE: &str = "koto-aimed/_complete";
+
+/// What [`CloudBackend::backfill_aimed_index`] found and wrote.
+#[derive(Debug, Default, serde::Serialize)]
+pub(crate) struct AimedBackfill {
+    /// Workspace prefixes listed.
+    pub workspaces: usize,
+    /// Aimed records found.
+    pub records: usize,
+    /// Pointers this run wrote; the rest were already there.
+    pub written: usize,
+}
+
 pub(crate) fn is_workspace_prefix(prefix: &str) -> bool {
     prefix.len() == 16
         && prefix
@@ -3514,6 +3538,12 @@ impl CloudBackend {
         self.refuse_if_read_only(&format!("recording a decision in '{id}'"))
             .map_err(|e| failed(e.to_string()))?;
         self.probe_conditional_puts()?;
+        // The pointer goes first, so no aimed record is ever in the
+        // bucket without one; a pointer whose record never lands is
+        // harmless, since a reader lists the holder's area itself.
+        if let Some(pointer) = self.aimed_pointer(id, key) {
+            self.put_pointer(&pointer).map_err(failed)?;
+        }
         let object = format!("{}ctx/{}", self.session_prefix(id), key);
         match self.put_state_if(&object, bytes, None) {
             Ok(r) if (200..300).contains(&r.status_code()) => Ok(()),
@@ -3535,6 +3565,147 @@ impl CloudBackend {
                 without_url_userinfo(&e.to_string())
             ))),
         }
+    }
+
+    /// The index pointer of decision `key` of session `id` when `key` is
+    /// an aimed record, `koto/aimed/<target>/<record>`: see
+    /// [`AIMED_INDEX_ROOT`].
+    fn aimed_pointer(&self, id: &str, key: &str) -> Option<String> {
+        let (target, record) = key.strip_prefix("koto/aimed/")?.split_once('/')?;
+        if target.is_empty() || record.is_empty() || record.contains('/') {
+            return None;
+        }
+        Some(format!(
+            "{AIMED_INDEX_ROOT}{target}/{}{record}",
+            self.session_prefix(id)
+        ))
+    }
+
+    /// PUT an index object with an empty body, create-only; one already
+    /// there is the same object and counts as written. `Ok(true)` when
+    /// this put made it.
+    fn put_pointer(&self, key: &str) -> Result<bool, String> {
+        match self.put_state_if(key, b"", None) {
+            Ok(r) if (200..300).contains(&r.status_code()) => Ok(true),
+            Ok(r) => Err(format!("PUT {key} answered {}", r.status_code())),
+            Err(e) if is_precondition_failed(&e) => Ok(false),
+            Err(e) => Err(format!(
+                "PUT {key} failed: {}",
+                without_url_userinfo(&e.to_string())
+            )),
+        }
+    }
+
+    /// Whether a backfill finished the bucket's index of aimed records
+    /// ([`AIMED_INDEX_COMPLETE`]), so a target with no pointer has no
+    /// aimed record anywhere. `Err` when that can't be told.
+    pub(crate) fn aimed_index_complete(&self) -> anyhow::Result<bool> {
+        match self.bucket.get_object(AIMED_INDEX_COMPLETE) {
+            Ok(r) if r.status_code() == 200 => Ok(true),
+            Ok(r) if r.status_code() == 404 => Ok(false),
+            Err(e) if is_not_found(&e) => Ok(false),
+            Ok(r) => anyhow::bail!("GET {AIMED_INDEX_COMPLETE} answered {}", r.status_code()),
+            Err(e) => anyhow::bail!("{}", without_url_userinfo(&e.to_string())),
+        }
+    }
+
+    /// The sessions the index names as holding a record aimed at
+    /// `target`, as `(workspace prefix, session name)`, each once, from
+    /// one listing. A pointer whose record never landed is listed too;
+    /// a reader lists the holder's area and finds nothing there.
+    pub(crate) fn aimed_holders(
+        &self,
+        target: &str,
+    ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+        let root = format!("{AIMED_INDEX_ROOT}{target}/");
+        let pages = self
+            .bucket
+            .list(root.clone(), None)
+            .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))?;
+        let mut out = std::collections::BTreeSet::new();
+        let mut count = 0usize;
+        for obj in pages.iter().flat_map(|p| p.contents.iter()) {
+            count += 1;
+            if count > crate::decisions::MAX_AREA_ENTRIES {
+                anyhow::bail!("the index of records aimed at {target} holds too many pointers");
+            }
+            let Some(rest) = obj.key.strip_prefix(&root) else {
+                continue;
+            };
+            let mut parts = rest.split('/');
+            if let (Some(prefix), Some(holder), Some(_), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if is_workspace_prefix(prefix) && !holder.is_empty() {
+                    out.insert((prefix.to_string(), holder.to_string()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether this host's session `name` is the one the bucket keeps at
+    /// `prefix`, so an index pointer naming `(prefix, name)` is its.
+    pub(crate) fn holds_at(&self, prefix: &str, name: &str) -> bool {
+        self.session_prefix(name) == format!("{prefix}/{name}/")
+    }
+
+    /// Write the index pointer of every aimed record in the bucket, every
+    /// workspace's, then [`AIMED_INDEX_COMPLETE`], so readers trust the
+    /// index from then on. Create-only throughout, so a second run writes
+    /// nothing new. Any failure stops before the marker.
+    pub(crate) fn backfill_aimed_index(&self) -> anyhow::Result<AimedBackfill> {
+        self.refuse_if_read_only("backfilling the index of aimed decisions")?;
+        let list = |prefix: String, delimiter: Option<String>| {
+            self.bucket
+                .list(prefix.clone(), delimiter)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "listing {prefix} failed: {}",
+                        without_url_userinfo(&e.to_string())
+                    )
+                })
+        };
+        let below = |prefix: &str| -> anyhow::Result<Vec<String>> {
+            Ok(list(prefix.to_string(), Some("/".to_string()))?
+                .iter()
+                .flat_map(|p| p.common_prefixes.iter().flatten())
+                .filter_map(|cp| cp.prefix.strip_prefix(prefix)?.strip_suffix('/'))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect())
+        };
+        let mut done = AimedBackfill::default();
+        for workspace in below("")?.into_iter().filter(|p| is_workspace_prefix(p)) {
+            done.workspaces += 1;
+            for session in below(&format!("{workspace}/"))? {
+                let aimed = format!("{workspace}/{session}/ctx/koto/aimed/");
+                for obj in list(aimed.clone(), None)?
+                    .iter()
+                    .flat_map(|p| p.contents.iter())
+                {
+                    let Some((target, record)) = obj
+                        .key
+                        .strip_prefix(&aimed)
+                        .and_then(|rest| rest.split_once('/'))
+                    else {
+                        continue;
+                    };
+                    if target.is_empty() || record.is_empty() || record.contains('/') {
+                        continue;
+                    }
+                    done.records += 1;
+                    let pointer =
+                        format!("{AIMED_INDEX_ROOT}{target}/{workspace}/{session}/{record}");
+                    if self.put_pointer(&pointer).map_err(anyhow::Error::msg)? {
+                        done.written += 1;
+                    }
+                }
+            }
+        }
+        self.put_pointer(AIMED_INDEX_COMPLETE)
+            .map_err(anyhow::Error::msg)?;
+        Ok(done)
     }
 
     /// Check once per bucket and prefix that the bucket refuses a second
