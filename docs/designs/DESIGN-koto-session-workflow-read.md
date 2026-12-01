@@ -9,8 +9,9 @@ problem: |
   current state, transitions and position from its log and template by hand,
   where the phase list koto already projects can't serve as a path length.
 decision: |
-  hold() writes a small pointer, ctx/koto/holds/<workflow>, under each anchor
-  it holds a workflow through, whenever the pointer is missing, and anchors
+  hold() writes a small pointer, ctx/koto/holds/<workflow>, under the live
+  anchor it already writes its activity event to, whenever the pointer is
+  missing, and anchors
   created as new or as successors carry holds_recorded in their header. A new
   library function, chain::session_workflows, and the verb koto session
   workflows --harness-session <ID> walk the anchor family by name, list each
@@ -184,10 +185,25 @@ Key assumptions:
 - Anchors live in the bucket under the cloud backend; the start hook puts
   them in whichever store the session's koto commands use.
 
-#### Chosen: A holds pointer under each holding anchor, written by `hold()` whenever it's absent
+#### Chosen: A holds pointer under the live anchor, written by `hold()` whenever it's absent
 
-After `hold()` has made sure of the held-by link to an anchor A, it stats
-`<sessions>/<A>/ctx/koto/holds/<W>` and, when it's missing, writes it, body
+The pointer goes under the live anchor and nowhere else: the same anchor
+that receives the `anchor_activity` event. `hold()` in
+`src/session/anchor.rs` already picks it. The live anchor is the one the
+tick names, unless that anchor reads closed and `current_of_family` returns
+a later anchor of its family; then it is that later anchor. So:
+
+- An open anchor gets the pointer.
+- A closed anchor with a successor is never written. The successor gets the
+  pointer, which keeps `hold()`'s existing rule that a closed anchor is left
+  as it is.
+- A closed anchor with no successor is the live anchor, so it gets the
+  pointer beside the activity event it already receives. The read still
+  lists a workflow first held there, and its `complete` stays honest.
+
+Once `hold()` has made sure of its held-by links and picked the live anchor
+A, it stats `<sessions>/<A>/ctx/koto/holds/<W>` and, when it's missing,
+writes it, body
 `{"v":1,"holder_session_id":"<W's session_id>","at":"<RFC 3339 ms>"}`. On
 the cloud backend the key is `<Ap>/<A>/ctx/koto/holds/<Wp>/<W>`, written by
 the same checked cross-prefix PUT the forward-read design uses for its
@@ -206,8 +222,10 @@ never read it as an edge), and the write appends nothing to A's log (so the
 activity throttle is unaffected).
 
 It wins on every driver at once. The read lists one directory per anchor
-(D1); a tick with the pointer present adds one `stat` per holding anchor and
-no write, and one without it adds one write (R22); the write happens only in
+(D1); a tick with the pointer present adds one `stat`, under the live
+anchor, and no write, and one without it adds one write (R22); the write
+lands only in an anchor that already receives the tick's activity event
+(D2); the write happens only in
 `init` and `next` (D2); and because the check runs on every tick, a
 workflow held before the release picks the pointer up on its next tick with
 no migration (R16, R17).
@@ -612,13 +630,14 @@ first gap too, so the two would disagree about which anchor is current.
 
 ## Decision Outcome
 
-koto writes one small pointer per holding anchor and reads it back through
-the read family's crate module, and everything else is computed at read time
-from data koto already has.
+koto writes one small pointer under the live anchor of each hold and reads
+it back through the read family's crate module, and everything else is
+computed at read time from data koto already has.
 
-On the write side, `hold()` keeps doing what it does and adds one step: for
-each anchor it holds the workflow through, it stats
-`ctx/koto/holds/<W>` under that anchor and writes it when it's missing. The
+On the write side, `hold()` keeps doing what it does and adds one step: in
+the live anchor, the one that receives its activity event, it stats
+`ctx/koto/holds/<W>` and writes it when it's missing. A closed anchor with
+a successor is never written. The
 step is idempotent, needs no migration, and costs one `stat` on a tick that
 finds the pointer and one write on a tick that doesn't. Anchors created as
 `new` or as successors carry `holds_recorded: true` in their header, so the
@@ -654,12 +673,14 @@ command's output or exit code changes.
 writes (koto, inside calls the agent already makes)
   koto init | koto next under KOTO_ANCHOR -> hold(store, W, A, cmd)
       held-by link in W                        (unchanged)
-      for each anchor A' that W is held through (A, and the family's
-      current anchor when A is closed):
-        local -> stat <sessions>/<A'>/ctx/koto/holds/<W>; write if absent
-        cloud -> stat the mirror's <A'>/ctx/koto/holds/<Wp>/<W>;
-                 if absent, PUT <A'p>/<A'>/ctx/koto/holds/<Wp>/<W>
-      anchor_activity in the live anchor        (unchanged)
+      held-by link to the family's current anchor when A is closed
+                                               (unchanged)
+      in the live anchor L only (A, or the family's current anchor when A
+      is closed and has one; a closed A with a successor is not written):
+        local -> stat <sessions>/<L>/ctx/koto/holds/<W>; write if absent
+        cloud -> stat the mirror's <L>/ctx/koto/holds/<Wp>/<W>;
+                 if absent, PUT <Lp>/<L>/ctx/koto/holds/<Wp>/<W>
+        anchor_activity                         (unchanged)
   koto session anchor open (new | successor) -> header gains
       "holds_recorded": true                    (no extra write)
 
@@ -683,8 +704,9 @@ reads
   `transitions[].target`, through the same 32 MiB hardened read. Every other
   template field is ignored, as today.
 - **Holds writer** (`src/session/anchor.rs`, beside `hold()`). One function,
-  `ensure_holds_pointer(store, anchor, workflow)`, called by `hold()` after
-  each held-by link it makes sure of. It shares the forward-read design's
+  `ensure_holds_pointer(store, anchor, workflow)`, called by `hold()` once,
+  for the live anchor that also gets the activity event, after the held-by
+  links are made sure of. It shares the forward-read design's
   pointer writer, so the local and cloud write rules live in one place. It
   publishes without replacing: when two ticks race on the first write, the
   first pointer and its `at` stay. On the cloud backend it also writes the
@@ -872,9 +894,10 @@ Every non-zero exit prints nothing on stdout and writes
 **At a tick.** `koto next W` under `KOTO_ANCHOR=A` reaches `hold()`. The
 held-by link is made sure of as today, and `ensure_holds_pointer(A, W)` runs:
 a `stat`, and a write only if it's missing. When A is closed and the
-family's current anchor is A2, both links and both pointers are made sure
-of. The anchor's log gets the `anchor_activity` it got before, under the
-same throttle.
+family's current anchor is A2, both links are made sure of, as before, but
+only A2 gets the pointer, `ensure_holds_pointer(A2, W)`; A is left as it
+is. A closed A with no successor gets the pointer itself. The live anchor's
+log gets the `anchor_activity` it got before, under the same throttle.
 
 **At a read.** Round 1: the first anchor's state file, header and log
 (missing or not an anchor means exit 4; unparseable means exit 3). The log
@@ -964,9 +987,16 @@ Deliverables:
   write and existence-check counts through a counting store, on the local
   backend and on the cloud backend after a PUT (AC27); retention verdicts,
   prune, hierarchy edges and the first hold's activity event are unchanged
-  (AC28), including for a closed anchor that gains a pointer after it
-  closed; a planted symlinked `holds` directory is refused; two racing first
+  (AC28); a planted symlinked `holds` directory is refused; two racing first
   writes leave the first pointer.
+- The pointer goes under the live anchor only, the same anchor that receives
+  the activity event, as `hold()` in `src/session/anchor.rs` picks it. A
+  tick that names a closed anchor with a successor writes the pointer under
+  the successor and leaves the closed anchor byte-for-byte as it was, which
+  keeps `hold()`'s existing rule that a closed anchor is left as it is. A
+  tick that names a closed anchor with no successor writes the pointer there,
+  beside its activity event, so the read still lists a workflow first held
+  there and reads `complete` honestly.
 
 ### Phase 3: The minimum read
 
@@ -1127,8 +1157,8 @@ session and are never accepted as a credential.
 
 ### Negative
 
-- Every `koto init` and `koto next` under an anchor pays one more `stat` per
-  holding anchor, forever, even once every workflow has its pointer.
+- Every `koto init` and `koto next` under an anchor pays one more `stat`,
+  under the live anchor, forever, even once every workflow has its pointer.
 - Families with an anchor from before the release read
   `pointers_predate_record` until those anchors are removed, and a
   workflow that never ticks again stays missing from their answer.

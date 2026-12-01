@@ -416,7 +416,9 @@ The records it reads, promised as the items above are:
    header has `kind: "anchor"`. Its successors are `anchor-<id>-s2`,
    `-s3` and on; the family ends at the first name with no session. An
    anchor whose header has `holds_recorded: true` records a pointer for
-   every workflow it holds.
+   every workflow held while it is its family's live anchor. A workflow
+   held through it after it closed and a successor opened has its pointer
+   under that successor, and the closed anchor is left as it was.
 2. **Holds pointers.** A file `<anchor dir>/ctx/koto/holds/<W>` says the
    anchor held workflow `<W>`. Its body is a JSON object with `v`,
    `holder_session_id` and `at`, at most 4 KiB.
