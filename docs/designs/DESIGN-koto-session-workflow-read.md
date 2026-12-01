@@ -121,8 +121,8 @@ family's other entry points take from it (R12 to R15, R18).
 - **D1. Cost follows the harness session (R19, R22).** The read opens objects
   belonging to the family's anchors and the workflows they held, never one
   per store session. A tick that finds the record present adds at most one
-  existence check per holding anchor; one that finds it absent adds at most
-  one write per anchor.
+  existence check, under the live anchor of the hold; one that finds it
+  absent adds at most one write there.
 - **D2. Write only where koto already writes a workflow (R16, R23).** The
   record is written by `koto init` and `koto next`, never by the read, by
   `koto session anchor open` or by the session-start hook. It must sit
@@ -946,7 +946,7 @@ through two anchors), and t the distinct templates.
 None of it depends on how many other sessions the store holds. A typical
 harness session with one anchor, three workflows and two templates opens 14
 objects; today's alternative reads every session's header and `ctx/koto/`,
-3.1 to 6.0 s at 9,565 sessions. A tick adds one `stat` per holding anchor
+3.1 to 6.0 s at 9,565 sessions. A tick adds one `stat` under its live anchor
 when the pointer is there and one write when it isn't.
 
 ## Implementation Approach
