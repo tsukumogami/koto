@@ -207,6 +207,20 @@ The refusal's `reason` is `timed_out` when a read got no answer before the deadl
 
 The local backend answers a name the same from every directory and never refuses.
 
+### The deadline of a decisions read
+
+The deadlines above bound one lookup. A read-only decisions command (`koto decisions list`, `show`, `open` and `content read`) makes many bucket requests: the sync pull, the locate lookup, and one listing for each session area it reads. Each of them has its own timeout, so without an overall bound a bucket that answers slowly, or stops answering, could hold the command for as long as every request's timeout and retry took together.
+
+Each of these commands has an overall deadline of 120 seconds, from the moment it starts, covering everything it does: connecting and resolving the endpoint's name, the pull, the lookup and every listing. `--deadline-secs <n>` sets it for one call, at least 1. The default is twice the longest timeout koto gives a single request (60 seconds), so one slow request that still answers doesn't fail the read.
+
+A read that hasn't finished when its deadline passes exits 4, and its stdout holds only one JSON error, where koto's other refusals go:
+
+```
+{"error":"koto decisions show didn't finish within its 120 s deadline: the bucket didn't answer for 2 of the 9 sessions it was asked about; pass a larger --deadline-secs to wait longer","code":"read_deadline","command":"decisions show","deadline_secs":120,"sessions_asked":9,"sessions_unanswered":2}
+```
+
+`sessions_asked` counts the session reads the command set out to make and `sessions_unanswered` the ones not answered when the deadline passed, including any still queued behind a slow one. A read that finished before its deadline prints exactly what it would without one. Exit 4 is used for this alone; 0 to 3 keep their meanings (see [the decisions read deadline](cli-usage.md#the-decisions-read-deadline)). `koto decisions chain`, `history`, `precedent` and `attempts` read only this host's copies and take no deadline.
+
 ### Indexing the bucket's older sessions
 
 The sweep above is what a lookup falls back on because the name index can't be trusted to be complete: sessions an older koto created have no entry under `koto-names/`. Three operator commands change that. Each works only under the cloud backend (under the local backend it refuses with exit 2 and makes no request), prints every key it will write or delete before it writes, and asks `[y/N]`; anything but `y` or `yes`, end of input included, exits 2 with nothing written. `--yes` skips the question, for a scheduled run.
