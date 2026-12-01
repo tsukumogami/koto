@@ -38,6 +38,14 @@ use std::path::PathBuf;
 /// The prefix every session-backend variable koto reads shares.
 pub const SESSION_ENV_PREFIX: &str = "KOTO_SESSION_";
 
+/// The build settings `koto next --tick-env` takes. A tick whose caller sets
+/// one that doesn't reach its commands adds `command_env_notice` to its
+/// response, so a test runner that sets one (CI's toolchain setup sets
+/// `CARGO_INCREMENTAL`) would change every response a test compares. Every
+/// command built here has them removed; a test about them sets them on the
+/// command it gets back.
+pub const TICK_ENV_NAMES: [&str; 3] = ["CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUSTUP_TOOLCHAIN"];
+
 /// The `KOTO_SESSION_*` names set in this process's environment, which a
 /// child would otherwise inherit.
 pub fn session_env_names() -> Vec<OsString> {
@@ -60,6 +68,9 @@ pub fn koto() -> assert_cmd::Command {
     for name in session_env_names() {
         cmd.env_remove(name);
     }
+    for name in TICK_ENV_NAMES {
+        cmd.env_remove(name);
+    }
     cmd
 }
 
@@ -75,6 +86,9 @@ pub fn koto_std() -> std::process::Command {
 /// process that runs koto itself.
 pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
     for name in session_env_names() {
+        cmd.env_remove(name);
+    }
+    for name in TICK_ENV_NAMES {
         cmd.env_remove(name);
     }
     cmd

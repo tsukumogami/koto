@@ -375,7 +375,7 @@ tick starts and no later tick's. No other name can be passed this way, and `DIR`
 under a root listed in the user config's `command_env.tick_path_roots` (empty by default) and
 outside the execution anchor. The roots keep a project file or a mistake off `PATH`, not the
 same user's own processes, which can edit that config. The override is logged as a `command_env_override`
-event before any command runs. A tick without the flags names on stderr the caller's `PATH` or
+event before any command runs. A tick without the flags names, in its response's `command_env_notice`, the caller's `PATH` or
 build settings its commands won't get. See [Overriding one tick's toolchain or build
 settings](cli-usage.md#overriding-one-ticks-toolchain-or-build-settings).
 

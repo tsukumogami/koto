@@ -7404,16 +7404,20 @@ fn handle_next(
 
     // This tick's `--tick-env` / `--tick-path` override (koto#848): checked
     // against the execution anchor, recorded as an event, then applied to
-    // the commands this tick starts and no later tick's. Without one, the
-    // caller's values that won't reach the commands are named on stderr;
-    // stdout and the exit code don't change.
+    // the commands this tick starts and no later tick's. The response's
+    // `command_env_notice` says what the override applied or, without one,
+    // which of the caller's values won't reach the commands. It's in the
+    // JSON, not on stderr, because callers that merge stderr into the JSON
+    // they parse would break on a line that fires on ordinary ticks. A
+    // response with nothing to say is unchanged.
+    let mut command_env_notice: Option<String> = None;
     let command_env = if tick_override.is_empty() {
         if let Some(record) = header.command_environment.as_ref() {
             let names = crate::engine::command_env::unapplied(record, &compiled.pass_env, |n| {
                 std::env::var(n).ok()
             });
             if !names.is_empty() {
-                eprintln!("{}", crate::engine::command_env::unapplied_notice(&names));
+                command_env_notice = Some(crate::engine::command_env::unapplied_notice(&names));
             }
         }
         command_env
@@ -7449,7 +7453,7 @@ fn handle_next(
             let json = serde_json::json!({"error": ne});
             exit_with_error_code(json, ne.code.exit_code());
         }
-        eprintln!("{}", tick_override.notice());
+        command_env_notice = Some(tick_override.notice());
         tick_override.apply(&command_env)
     };
 
@@ -7955,6 +7959,8 @@ fn handle_next(
                     reserved_actions: Vec<crate::cli::retry::ReservedAction>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     questions: Option<serde_json::Value>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    command_env_notice: Option<&'a str>,
                 }
                 let out = DirectedResponse {
                     resp: &resp,
@@ -7962,6 +7968,7 @@ fn handle_next(
                         &name, &retryable,
                     ),
                     questions: crate::decisions::questions::report(backend, &name),
+                    command_env_notice: command_env_notice.as_deref(),
                 };
                 println!("{}", serde_json::to_string(&out)?);
                 // The rules the printed directive carried, recorded after
@@ -9676,6 +9683,12 @@ fn handle_next(
                 if !matches!(outcome, crate::cli::batch::SchedulerOutcome::NoBatch) {
                     envelope.insert("scheduler".to_string(), serde_json::to_value(outcome)?);
                 }
+            }
+            if let Some(notice) = &command_env_notice {
+                envelope.insert(
+                    "command_env_notice".to_string(),
+                    serde_json::Value::String(notice.clone()),
+                );
             }
 
             // Issue #17: attach `batch.phase` and (on terminal

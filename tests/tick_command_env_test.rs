@@ -2,9 +2,9 @@
 //! `koto next --tick-env NAME=VALUE` for a named set of build settings, and
 //! `koto next --tick-path DIR` for a directory under a host-configured root,
 //! each applied to the commands that tick starts and recorded as an event.
-//! A tick without them runs its commands exactly as before, and says on
-//! stderr when its caller had a `PATH` or build setting the commands won't
-//! get.
+//! A tick without them runs its commands exactly as before, and says in
+//! the response's `command_env_notice` when its caller had a `PATH` or build
+//! setting the commands won't get.
 //!
 //! Every `koto` here runs with a cleared environment plus what the test
 //! sets, so a `CARGO_*` the test runner itself has never reaches it. A fake
@@ -362,14 +362,25 @@ fn a_flagged_tick_gives_its_commands_the_toolchain_and_the_job_cap() {
     assert_eq!(payload["path_prepend"], toolchain.to_str().unwrap());
     assert_eq!(payload["vars"]["CARGO_BUILD_JOBS"], "8");
     assert_eq!(payload["vars"]["CARGO_INCREMENTAL"], "0");
-    assert!(r.stderr.contains("CARGO_BUILD_JOBS"), "{}", r.stderr);
+    let applied = notice(&r.stdout).expect("an applied override is named");
+    assert!(applied.contains("CARGO_BUILD_JOBS=8"), "{applied}");
+    assert!(!r.stderr.contains("CARGO_BUILD_JOBS"), "{}", r.stderr);
+}
+
+/// The response's `command_env_notice`, when it carries one. Stdout must be
+/// one JSON document: a caller that merges stderr into it still parses.
+fn notice(stdout: &str) -> Option<String> {
+    let v: serde_json::Value =
+        serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    v.get("command_env_notice")
+        .map(|n| n.as_str().expect("a string").to_string())
 }
 
 /// Before this change the prefix in the issue was dropped without a word.
 /// Without the flags the commands still get the recorded environment, and
-/// the tick says on stderr which of the caller's values didn't reach them.
+/// the response says which of the caller's values didn't reach them.
 #[test]
-fn an_unflagged_tick_names_what_it_did_not_apply_on_stderr() {
+fn an_unflagged_tick_names_what_it_did_not_apply() {
     let env = Env::new();
     let toolchain = env.toolchain();
     env.init("wf", &env.template("observe.md", &observe_template()));
@@ -386,18 +397,25 @@ fn an_unflagged_tick_names_what_it_did_not_apply_on_stderr() {
     );
     assert!(r.success, "stdout={} stderr={}", r.stdout, r.stderr);
     assert_eq!(env.read_out("action.txt"), "unset unset other\n");
+    let named = notice(&r.stdout).expect("a notice");
     for name in ["PATH", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL"] {
-        assert!(r.stderr.contains(name), "{name} not named: {}", r.stderr);
+        assert!(named.contains(name), "{name} not named: {named}");
     }
-    assert!(r.stderr.contains("--tick-env"), "{}", r.stderr);
+    assert!(named.contains("--tick-env"), "{named}");
+    assert!(
+        !named.contains("pinned") && !named.contains("=8"),
+        "{named}"
+    );
+    assert!(!r.stderr.contains("CARGO_BUILD_JOBS"), "{}", r.stderr);
     assert!(env.of_type("wf", "command_env_override").is_empty());
 }
 
-/// The notice is on stderr only: a tick whose caller has a differing `PATH`
-/// and build settings prints the same stdout, and exits the same, as the
-/// same tick from a caller without them.
+/// The notice is the response's one added field: a tick whose caller has a
+/// differing `PATH` and build settings prints the same response plus
+/// `command_env_notice`, and exits the same, as the same tick from a caller
+/// without them, whose response has no such field.
 #[test]
-fn the_notice_leaves_stdout_and_the_exit_code_unchanged() {
+fn the_notice_adds_one_field_and_leaves_the_exit_code_unchanged() {
     let env = Env::new();
     let toolchain = env.toolchain();
     let tpl = env.template("observe.md", &observe_template());
@@ -414,14 +432,18 @@ fn the_notice_leaves_stdout_and_the_exit_code_unchanged() {
         &["--full"],
     );
     assert_eq!(plain.code, noisy.code);
-    assert_eq!(plain.stdout.replace("plain", "noisy"), noisy.stdout);
+    assert_eq!(notice(&plain.stdout), None);
+    assert!(notice(&noisy.stdout).is_some_and(|n| n.contains("CARGO_BUILD_JOBS")));
+    let mut without: serde_json::Value = serde_json::from_str(noisy.stdout.trim()).unwrap();
+    without
+        .as_object_mut()
+        .unwrap()
+        .remove("command_env_notice");
+    let plain_value: serde_json::Value =
+        serde_json::from_str(&plain.stdout.replace("plain", "noisy")).unwrap();
+    assert_eq!(plain_value, without);
     assert!(
-        !plain.stderr.contains("CARGO_BUILD_JOBS"),
-        "{}",
-        plain.stderr
-    );
-    assert!(
-        noisy.stderr.contains("CARGO_BUILD_JOBS"),
+        !noisy.stderr.contains("CARGO_BUILD_JOBS"),
         "{}",
         noisy.stderr
     );
