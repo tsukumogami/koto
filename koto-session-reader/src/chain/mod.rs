@@ -13,10 +13,17 @@
 //! held-by link names the same anchor. Each workflow's entry comes from its
 //! log and template ([`workflow_view`]), or, once it is gone, from the
 //! host's finished record of it. Nothing is written, locked or recorded.
+//!
+//! Every object the read opens is counted against one [`Budget`], built
+//! from [`Limits::requests`] and [`Limits::bytes`]. Workflows are read in
+//! the order of their earliest pointer; the first one whose reads the
+//! budget can't take is dropped with every one after it, so each entry a
+//! limited read lists is the entry an unlimited read lists for it.
 
 pub mod local;
 pub mod workflow_view;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
@@ -40,6 +47,12 @@ pub const MAX_POINTERS_PER_HOLDER: usize = 1000;
 
 /// The cap on one link or pointer body, the cap every link reader keeps.
 pub const MAX_OBJECT_BYTES: u64 = 4 * 1024;
+
+/// The most objects one read opens.
+pub const MAX_REQUESTS: usize = 4096;
+
+/// The most bytes one read takes, all objects together.
+pub const MAX_READ_BYTES: u64 = 1 << 30;
 
 /// An anchor's name is this prefix and the harness session id.
 pub const ANCHOR_PREFIX: &str = "anchor-";
@@ -100,9 +113,9 @@ impl PointerArea {
 pub enum Stop {
     /// The family had more anchors than [`Limits::hops`].
     HopCap,
-    /// An anchor's holds listing had more entries than
-    /// [`Limits::pointers_per_holder`]. A source that reads over a network
-    /// sets it too when its request budget runs out.
+    /// The read's [`Budget`] ran out ([`Limits::requests`] or
+    /// [`Limits::bytes`]), or an anchor's holds listing had more entries
+    /// than [`Limits::pointers_per_holder`].
     RequestBudget,
     /// A successor's name is held by a session that isn't an anchor.
     BrokenHop,
@@ -119,6 +132,11 @@ pub struct Limits {
     pub hops: usize,
     /// The most entries one anchor's holds listing reads.
     pub pointers_per_holder: usize,
+    /// The most objects one read opens: anchor and workflow logs, holds
+    /// listings, pointer bodies, links, templates and finished records.
+    pub requests: usize,
+    /// The most bytes one read takes, all objects together.
+    pub bytes: u64,
 }
 
 impl Default for Limits {
@@ -126,7 +144,86 @@ impl Default for Limits {
         Limits {
             hops: MAX_CHAIN_HOPS,
             pointers_per_holder: MAX_POINTERS_PER_HOLDER,
+            requests: MAX_REQUESTS,
+            bytes: MAX_READ_BYTES,
         }
+    }
+}
+
+/// What is left of one read's [`Limits::requests`] and [`Limits::bytes`].
+///
+/// A [`ChainSource`] counts every object it opens here: [`open`](Self::open)
+/// before opening it, then [`read`](Self::read) with the object's size
+/// before taking its body. A source returns an error for an object the
+/// budget refused ([`ReadError::over_budget`] says so); the read sees the
+/// budget is [`spent`](Self::spent) and stops with
+/// [`Stop::RequestBudget`], whatever the error says. Once spent, a budget
+/// refuses everything.
+#[derive(Debug)]
+pub struct Budget {
+    requests: usize,
+    bytes: u64,
+    requests_used: Cell<usize>,
+    bytes_used: Cell<u64>,
+    spent: Cell<bool>,
+}
+
+impl Budget {
+    /// A budget of `limits.requests` objects and `limits.bytes` bytes.
+    pub fn new(limits: &Limits) -> Self {
+        Budget {
+            requests: limits.requests,
+            bytes: limits.bytes,
+            requests_used: Cell::new(0),
+            bytes_used: Cell::new(0),
+            spent: Cell::new(false),
+        }
+    }
+
+    /// Counts one object about to be opened, found or not, and answers how
+    /// many bytes its body may hold. `None`, and the budget is spent, when
+    /// no request is left.
+    pub fn open(&self) -> Option<u64> {
+        if self.spent.get() || self.requests_used.get() >= self.requests {
+            self.spent.set(true);
+            return None;
+        }
+        self.requests_used.set(self.requests_used.get() + 1);
+        Some(self.bytes - self.bytes_used.get())
+    }
+
+    /// Counts `size` bytes for the object just opened, before its body is
+    /// taken. False, nothing counted and the budget spent, when `size` is
+    /// over what is left: the caller doesn't read the body.
+    pub fn read(&self, size: u64) -> bool {
+        let left = self.bytes - self.bytes_used.get();
+        if self.spent.get() || size > left {
+            self.spent.set(true);
+            return false;
+        }
+        self.bytes_used.set(self.bytes_used.get() + size);
+        true
+    }
+
+    /// Spends the budget: for a source that learns only from a refused
+    /// read that an object is over what [`open`](Self::open) said was left.
+    pub fn exhaust(&self) {
+        self.spent.set(true);
+    }
+
+    /// Whether an object was refused: the read stops at the first.
+    pub fn spent(&self) -> bool {
+        self.spent.get()
+    }
+
+    /// How many objects have been counted.
+    pub fn requests_used(&self) -> usize {
+        self.requests_used.get()
+    }
+
+    /// How many bytes have been counted.
+    pub fn bytes_used(&self) -> u64 {
+        self.bytes_used.get()
     }
 }
 
@@ -209,38 +306,63 @@ impl ReadError {
             ReadError::Unreadable { .. } => 3,
         }
     }
+
+    /// The error a source returns for an object its [`Budget`] refused,
+    /// naming the object's store-relative `path`.
+    pub fn over_budget(path: &str) -> ReadError {
+        ReadError::Unreadable {
+            category: "over the read's budget".to_string(),
+            path: path.to_string(),
+        }
+    }
 }
 
 /// What a chain read reads from a store. Every method reads and never
-/// writes.
+/// writes, and counts each object it opens against `budget` (see
+/// [`Budget`]).
 pub trait ChainSource {
     /// Which store this is.
     fn store(&self) -> StoreKind;
     /// Session `name`'s state log, or `None` when there is no session of
     /// that name. A log that is there but can't be read or parsed is an
     /// error.
-    fn log(&self, name: &str) -> Result<Option<SessionLog>, ReadError>;
+    fn log(&self, name: &str, budget: &Budget) -> Result<Option<SessionLog>, ReadError>;
     /// Session `name`'s `kind` link to `peer`, or `None` when it has none.
     /// A body that can't be read or parsed is an error.
-    fn link(&self, name: &str, kind: LinkKind, peer: &str)
-        -> Result<Option<LinkRecord>, ReadError>;
+    fn link(
+        &self,
+        name: &str,
+        kind: LinkKind,
+        peer: &str,
+        budget: &Budget,
+    ) -> Result<Option<LinkRecord>, ReadError>;
     /// Session `name`'s pointers in `area`, at most `max` entries. A
     /// missing area lists nothing. An area that can't be listed is an
-    /// error; an entry that fails a check is counted in `refused`.
+    /// error; an entry that fails a check is counted in `refused`. The
+    /// listing counts as one object and each body read as another.
     fn pointers(
         &self,
         name: &str,
         area: PointerArea,
         max: usize,
+        budget: &Budget,
     ) -> Result<PointerListing, ReadError>;
     /// The part of session `name`'s compiled template the path rule reads,
-    /// from the `template_path` its log records.
-    fn template(&self, name: &str, path: &str) -> Result<PathTemplate, ReadError>;
+    /// from the `template_path` its log records. A source opens the path
+    /// only inside koto's template cache, or the session's own copy of the
+    /// template under its content hash; any other path is an error, and
+    /// neither the path nor bytes from it appear in the error.
+    fn template(&self, name: &str, path: &str, budget: &Budget) -> Result<PathTemplate, ReadError>;
     /// The host's finished record for session `name`, which koto writes
-    /// when it removes a session itself, or `None` when there is none. A
-    /// record that can't be read, or that names another session, is an
-    /// error.
-    fn finished(&self, name: &str) -> Result<Option<FinishedRecord>, ReadError>;
+    /// when it removes a session itself, or `None` when there is none.
+    ///
+    /// A record that is there but can't be used is an error: one over its
+    /// cap, not JSON, naming another session, or reached through a
+    /// symlinked records directory. The read counts such a record in
+    /// [`WorkflowsRead::refused`], so it never reads the same as a missing
+    /// one. A record whose `session_id` differs from the one the pointer
+    /// held is not an error: it is `Ok`, and the read leaves it unused.
+    fn finished(&self, name: &str, budget: &Budget) -> Result<Option<FinishedRecord>, ReadError>;
 }
 
 /// Options for [`session_workflows`].
@@ -396,8 +518,24 @@ fn read_workflows(
     if !valid_harness_session(harness) {
         return Err(ReadError::InvalidName);
     }
+    let budget = Budget::new(limits);
     let first = format!("{ANCHOR_PREFIX}{harness}");
-    let first_holds = match src.log(&first)? {
+    let first_log = src.log(&first, &budget);
+    if budget.spent() {
+        // Not even the first anchor fit: nothing is known about the family.
+        return Ok(WorkflowsRead {
+            v: WORKFLOWS_READ_VERSION,
+            harness_session: harness.to_string(),
+            store: src.store(),
+            complete: false,
+            stop: Some(Stop::RequestBudget),
+            refused: 0,
+            anchors: Vec::new(),
+            current: None,
+            workflows: Vec::new(),
+        });
+    }
+    let first_holds = match first_log? {
         Some(log) if is_anchor(&log.header) => holds_of(&log.header),
         _ => return Err(ReadError::UnknownName(vec![harness.to_string()])),
     };
@@ -409,7 +547,12 @@ fn read_workflows(
     let mut stop = None;
     for n in 2u64.. {
         let name = format!("{first}-s{n}");
-        let Some(log) = src.log(&name)? else {
+        let log = src.log(&name, &budget);
+        if budget.spent() {
+            stop = Some(Stop::RequestBudget);
+            break;
+        }
+        let Some(log) = log? else {
             break;
         };
         if !is_anchor(&log.header) {
@@ -438,7 +581,21 @@ fn read_workflows(
     let mut refused = 0u32;
     let mut held: BTreeMap<String, Vec<(usize, Pointer)>> = BTreeMap::new();
     for (index, anchor) in family.iter().enumerate() {
-        let listing = src.pointers(anchor, PointerArea::Holds, limits.pointers_per_holder)?;
+        if budget.spent() {
+            break;
+        }
+        let listing = src.pointers(
+            anchor,
+            PointerArea::Holds,
+            limits.pointers_per_holder,
+            &budget,
+        );
+        if budget.spent() {
+            // A listing cut by the budget is left out whole.
+            stop = Some(Stop::RequestBudget);
+            break;
+        }
+        let listing = listing?;
         refused = refused.saturating_add(listing.refused);
         for pointer in listing.pointers {
             held.entry(pointer.holder.clone())
@@ -454,10 +611,31 @@ fn read_workflows(
         stop = Some(Stop::PointersPredateRecord);
     }
 
-    let mut workflows: Vec<WorkflowEntry> = held
-        .iter()
-        .filter_map(|(name, pointers)| workflow_entry(src, &family, name, pointers))
-        .collect();
+    // Each workflow is read in the order of its earliest pointer. The first
+    // one the budget can't take whole is dropped with every one after it,
+    // so no entry is returned half-read: each one listed is the entry an
+    // unlimited read lists for it, since an entry depends only on its own
+    // objects and on the anchors before it in family order.
+    let mut order: Vec<_> = held.iter().collect();
+    order.sort_by_key(|(_, pointers)| {
+        let at = clamped(pointers.first().and_then(|(_, p)| p.at.as_deref()), now);
+        (at.is_none(), at)
+    });
+    let mut workflows = Vec::new();
+    for (name, pointers) in order {
+        if budget.spent() {
+            break;
+        }
+        let entry = workflow_entry(src, &family, name, pointers, &budget);
+        if budget.spent() {
+            stop = Some(Stop::RequestBudget);
+            break;
+        }
+        if let Some((entry, record_refused)) = entry {
+            refused = refused.saturating_add(u32::from(record_refused));
+            workflows.push(entry);
+        }
+    }
     // Stable, so equal times keep name order.
     workflows.sort_by_key(|w| {
         let at = clamped(w.first_held_at.as_deref(), now);
@@ -489,24 +667,39 @@ fn clamped(at: Option<&str>, now: SystemTime) -> Option<SystemTime> {
         .map(|t| t.min(now))
 }
 
+/// A log time that may decide `current`: a time after the read's clock
+/// reads as unknown, so a move stamped in the future never outranks one
+/// that happened.
+fn not_after(at: &str, now: SystemTime) -> Option<SystemTime> {
+    parse_timestamp_to_systemtime(at).filter(|t| *t <= now)
+}
+
 /// The entry for workflow `name`, held through `pointers` (in family
-/// order), or `None` when no pointer is borne out by the workflow's own
-/// held-by link.
+/// order), and whether a finished record was there but couldn't be used;
+/// `None` when no pointer is borne out by the workflow's own held-by link.
+/// The caller drops the result when `budget` is spent.
 fn workflow_entry(
     src: &dyn ChainSource,
     family: &[String],
     name: &str,
     pointers: &[(usize, Pointer)],
-) -> Option<WorkflowEntry> {
-    let log = match src.log(name) {
+    budget: &Budget,
+) -> Option<(WorkflowEntry, bool)> {
+    let log = match src.log(name, budget) {
         Ok(Some(log)) => Ok(log),
         Ok(None) => {
-            return pointers.first().map(|(i, p)| {
-                // A record that can't be read says nothing: the entry is
-                // left as the pointer alone has it.
-                let record = src.finished(name).ok().flatten();
-                removed(name, &family[*i], p, record.as_ref())
-            });
+            let (i, p) = pointers.first()?;
+            // A record that is there but can't be used leaves the entry
+            // as the pointer alone has it, and is counted as refused, so
+            // it never reads the same as no record.
+            let (record, record_refused) = match src.finished(name, budget) {
+                Ok(record) => (record, false),
+                Err(_) => (None, true),
+            };
+            return Some((
+                removed(name, &family[*i], p, record.as_ref()),
+                record_refused,
+            ));
         }
         Err(e) => Err(e),
     };
@@ -518,7 +711,7 @@ fn workflow_entry(
     let mut verified = None;
     for (index, pointer) in pointers {
         let anchor = &family[*index];
-        match src.link(name, LinkKind::HeldBy, anchor) {
+        match src.link(name, LinkKind::HeldBy, anchor, budget) {
             Ok(Some(link)) if link.peer == *anchor => {}
             Ok(_) => continue,
             Err(_) => link_unreadable = true,
@@ -551,7 +744,7 @@ fn workflow_entry(
             let moves = workflow_view::transitions(&log.events);
             let current = workflow_view::current_state(&moves).map(str::to_string);
             let template =
-                template_path(&log.events).and_then(|path| src.template(name, path).ok());
+                template_path(&log.events).and_then(|path| src.template(name, path, budget).ok());
             if template.is_none() {
                 unreadable.push(Part::Template);
             }
@@ -563,7 +756,12 @@ fn workflow_entry(
             // A pointer written for an earlier session of this name: the
             // workflow was removed and created again since, so its first
             // hold is its own creation, after everything held before it.
-            if pointer.holder_session_id != log.header.session_id {
+            // A pointer with an empty `holder_session_id` names no session,
+            // so it is taken as written for an earlier one, whatever the
+            // header holds, an empty id included.
+            let recreated = pointer.holder_session_id.is_empty()
+                || pointer.holder_session_id != log.header.session_id;
+            if recreated {
                 entry.first_held_at = parsed(Some(log.header.created_at.as_str()));
             }
             entry.session_id = Some(log.header.session_id).filter(|id| !id.is_empty());
@@ -576,7 +774,7 @@ fn workflow_entry(
         entry.read = ReadState::Partial;
     }
     entry.unreadable = unreadable;
-    Some(entry)
+    Some((entry, false))
 }
 
 /// The entry for a workflow whose state file is gone: listed by its
@@ -591,6 +789,8 @@ fn removed(
     pointer: &Pointer,
     record: Option<&FinishedRecord>,
 ) -> WorkflowEntry {
+    // An empty `holder_session_id` names no session, so it never matches a
+    // record, even one that keeps no id or an empty one.
     let record = record.filter(|r| {
         !pointer.holder_session_id.is_empty()
             && r.session_id.as_deref() == Some(pointer.holder_session_id.as_str())
@@ -627,7 +827,9 @@ fn template_path(events: &[Event]) -> Option<&str> {
 /// Of the workflows read whole (`read: ok`) whose state isn't terminal, the
 /// one whose latest state change is newest; a tie goes to the later one in
 /// order. A workflow with any part unreadable, its held-by link included,
-/// is never current: the read can't vouch for where it stands.
+/// is never current: the read can't vouch for where it stands. A latest
+/// change stamped after the read's clock counts as unknown, which ranks
+/// below every known time.
 fn pick_current(workflows: &[WorkflowEntry], now: SystemTime) -> Option<String> {
     let mut best: Option<(Option<SystemTime>, &str)> = None;
     for w in workflows {
@@ -639,7 +841,7 @@ fn pick_current(workflows: &[WorkflowEntry], now: SystemTime) -> Option<String> 
             .transitions
             .as_ref()
             .and_then(|t| t.last())
-            .and_then(|t| clamped(Some(t.at.as_str()), now));
+            .and_then(|t| not_after(&t.at, now));
         if best.is_none_or(|(b, _)| latest >= b) {
             best = Some((latest, w.name.as_str()));
         }
@@ -668,12 +870,25 @@ mod tests {
         asked: RefCell<Vec<String>>,
     }
 
+    /// Every object [`Mem`] opens is [`MEM_OBJECT_BYTES`] long.
+    const MEM_OBJECT_BYTES: u64 = 100;
+
+    /// Counts one object of [`MEM_OBJECT_BYTES`] against `budget`, as a
+    /// source does before taking a body.
+    fn take(budget: &Budget, path: &str) -> Result<(), ReadError> {
+        match budget.open() {
+            Some(_) if budget.read(MEM_OBJECT_BYTES) => Ok(()),
+            _ => Err(ReadError::over_budget(path)),
+        }
+    }
+
     impl ChainSource for Mem {
         fn store(&self) -> StoreKind {
             StoreKind::Local
         }
-        fn log(&self, name: &str) -> Result<Option<SessionLog>, ReadError> {
+        fn log(&self, name: &str, budget: &Budget) -> Result<Option<SessionLog>, ReadError> {
             self.asked.borrow_mut().push(name.to_string());
+            take(budget, name)?;
             match self.logs.get(name) {
                 None => Ok(None),
                 Some(Ok(log)) => Ok(Some(log.clone())),
@@ -685,8 +900,10 @@ mod tests {
             name: &str,
             kind: LinkKind,
             peer: &str,
+            budget: &Budget,
         ) -> Result<Option<LinkRecord>, ReadError> {
             assert_eq!(kind, LinkKind::HeldBy);
+            take(budget, name)?;
             match self.links.get(&(name.to_string(), peer.to_string())) {
                 None => Ok(None),
                 Some(Ok(link)) => Ok(Some(link.clone())),
@@ -698,8 +915,10 @@ mod tests {
             name: &str,
             area: PointerArea,
             max: usize,
+            budget: &Budget,
         ) -> Result<PointerListing, ReadError> {
             assert_eq!(area, PointerArea::Holds);
+            take(budget, name)?;
             if let Some(e) = self.failing_holds.get(name) {
                 return Err(e.clone());
             }
@@ -711,9 +930,18 @@ mod tests {
                 listing.pointers.truncate(max);
                 listing.complete = false;
             }
+            for pointer in &listing.pointers {
+                take(budget, &pointer.holder)?;
+            }
             Ok(listing)
         }
-        fn template(&self, _name: &str, path: &str) -> Result<PathTemplate, ReadError> {
+        fn template(
+            &self,
+            name: &str,
+            path: &str,
+            budget: &Budget,
+        ) -> Result<PathTemplate, ReadError> {
+            take(budget, name)?;
             self.templates
                 .get(path)
                 .cloned()
@@ -722,7 +950,12 @@ mod tests {
                     path: path.into(),
                 })
         }
-        fn finished(&self, name: &str) -> Result<Option<FinishedRecord>, ReadError> {
+        fn finished(
+            &self,
+            name: &str,
+            budget: &Budget,
+        ) -> Result<Option<FinishedRecord>, ReadError> {
+            take(budget, name)?;
             match self.finished.get(name) {
                 None => Ok(None),
                 Some(Ok(record)) => Ok(Some(record.clone())),
@@ -1068,10 +1301,12 @@ mod tests {
         };
         let mut no_id = finished_record("w1", "w1-id", "c");
         no_id.session_id = None;
-        for record in [
-            Ok(finished_record("w1", "other-id", "c")),
-            Ok(no_id),
-            Err(unreadable),
+        // A record for another session, or one that keeps no id, is Ok and
+        // left unused; one that can't be used is counted as refused.
+        for (record, refused) in [
+            (Ok(finished_record("w1", "other-id", "c")), 0),
+            (Ok(no_id), 0),
+            (Err(unreadable), 1),
         ] {
             mem.finished.insert("w1".into(), record);
             let got = read(&mem).unwrap();
@@ -1080,6 +1315,62 @@ mod tests {
             assert_eq!(w.current_state, None);
             assert_eq!(w.terminal, None);
             assert_eq!(w.finished_at, None);
+            assert_eq!(got.refused, refused);
+        }
+    }
+
+    #[test]
+    fn a_finished_record_that_cant_be_used_makes_the_read_incomplete() {
+        let mut mem = store(&[("w1", "2026-12-01T10:00:00Z", 1, &["a"])]);
+        mem.logs.insert("anchor-h".into(), Ok(marked_anchor_log()));
+        mem.logs.remove("w1");
+        assert!(
+            read(&mem).unwrap().complete,
+            "a missing record counts nothing"
+        );
+        mem.finished.insert(
+            "w1".into(),
+            Err(ReadError::Unreadable {
+                category: "too large".into(),
+                path: ".finished/w1.json".into(),
+            }),
+        );
+        let got = read(&mem).unwrap();
+        assert_eq!(got.refused, 1);
+        assert!(!got.complete);
+        assert_eq!(got.workflows[0].finished_at, None);
+    }
+
+    #[test]
+    fn an_empty_holder_id_never_matches_a_record() {
+        let mut mem = store(&[("w1", "2026-12-01T10:00:00Z", 1, &["a"])]);
+        mem.logs.remove("w1");
+        mem.holds.get_mut("anchor-h").unwrap().pointers[0].holder_session_id = String::new();
+        let mut empty_id = finished_record("w1", "", "c");
+        let mut no_id = finished_record("w1", "", "c");
+        no_id.session_id = None;
+        empty_id.session_id = Some(String::new());
+        for record in [empty_id, no_id] {
+            mem.finished.insert("w1".into(), Ok(record));
+            let w = &read(&mem).unwrap().workflows[0];
+            assert_eq!(w.session_id, None);
+            assert_eq!(w.current_state, None);
+            assert_eq!(w.finished_at, None);
+        }
+    }
+
+    #[test]
+    fn an_empty_holder_id_reads_as_a_workflow_created_again() {
+        // The pointer names no session, so even a header whose id is empty
+        // too is taken as a later session: first held at its creation.
+        let mut mem = store(&[("w1", "2026-12-01T09:00:00Z", 1, &["a"])]);
+        mem.holds.get_mut("anchor-h").unwrap().pointers[0].holder_session_id = String::new();
+        for id in ["", "w1-id"] {
+            let mut log = workflow_log(id, 1, &["a"]);
+            log.header.created_at = "2026-12-01T11:00:00Z".into();
+            mem.logs.insert("w1".into(), Ok(log));
+            let w = &read(&mem).unwrap().workflows[0];
+            assert_eq!(w.first_held_at.as_deref(), Some("2026-12-01T11:00:00Z"));
         }
     }
 
@@ -1144,6 +1435,251 @@ mod tests {
         // Clamped to noon, the future hold sorts after 11:00.
         let names: Vec<_> = got.workflows.iter().map(|w| w.name.as_str()).collect();
         assert_eq!(names, ["now", "future"]);
+    }
+
+    /// Restamps the last event of `name`'s log at `at`.
+    fn restamp_last_move(mem: &mut Mem, name: &str, at: &str) {
+        let Some(Ok(log)) = mem.logs.get_mut(name) else {
+            panic!("{name} has no log");
+        };
+        log.events.last_mut().unwrap().timestamp = at.into();
+    }
+
+    #[test]
+    fn a_move_stamped_after_the_clock_never_makes_a_workflow_current() {
+        // `forged` moved at 10:01 by its pointer but stamps its latest move
+        // in the future; `real` moved at 10:30, before the read's noon.
+        let mut mem = store(&[
+            ("forged", "2026-12-01T10:00:00Z", 1, &["a", "b"]),
+            ("real", "2026-12-01T10:01:00Z", 30, &["a"]),
+        ]);
+        restamp_last_move(&mut mem, "forged", "2099-01-01T00:00:00Z");
+        let got = read(&mem).unwrap();
+        assert_eq!(got.current.as_deref(), Some("real"));
+        // A move stamped one millisecond past the clock is just as unknown.
+        restamp_last_move(&mut mem, "forged", "2026-12-01T12:00:00.001Z");
+        assert_eq!(read(&mem).unwrap().current.as_deref(), Some("real"));
+        // At the clock itself it is known, and newest.
+        restamp_last_move(&mut mem, "forged", "2026-12-01T12:00:00Z");
+        assert_eq!(read(&mem).unwrap().current.as_deref(), Some("forged"));
+    }
+
+    #[test]
+    fn a_future_pointer_never_sorts_a_workflow_first_or_makes_it_current() {
+        let got = read(&store(&[
+            ("future", "2099-01-01T00:00:00Z", 40, &["a"]),
+            ("past", "2026-12-01T11:00:00Z", 2, &["a"]),
+            ("garbled", "yesterday", 1, &["a"]),
+        ]))
+        .unwrap();
+        let names: Vec<_> = got.workflows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["past", "future", "garbled"]);
+        assert_eq!(got.workflows[2].first_held_at, None);
+        // `future`'s own moves are real and newest: it is current by them,
+        // not by its pointer.
+        assert_eq!(got.current.as_deref(), Some("future"));
+    }
+
+    /// A family of two anchors with five workflows: two held by
+    /// `anchor-h` (`w1` also by the successor), `w3` gone with a finished
+    /// record, `w4` held only by `anchor-h-s2`, and `w5` with no template.
+    fn family_store() -> Mem {
+        let mut mem = store(&[
+            ("w1", "2026-12-01T10:00:00Z", 1, &["a", "b"]),
+            ("w2", "2026-12-01T10:01:00Z", 5, &["a"]),
+            ("w3", "2026-12-01T10:02:00Z", 9, &["a"]),
+            ("w5", "2026-12-01T10:03:00Z", 7, &["a"]),
+        ]);
+        mem.logs.remove("w3");
+        mem.finished
+            .insert("w3".into(), Ok(finished_record("w3", "w3-id", "c")));
+        let mut no_template = workflow_log("w5-id", 7, &["a"]);
+        no_template.events[0] = event(
+            1,
+            "2026-12-01T10:00:00Z",
+            "workflow_initialized",
+            serde_json::json!({"template_path": "gone.json"}),
+        );
+        mem.logs.insert("w5".into(), Ok(no_template));
+        mem.logs.insert("anchor-h-s2".into(), Ok(anchor_log()));
+        mem.logs
+            .insert("w4".into(), Ok(workflow_log("w4-id", 20, &["a"])));
+        for w in ["w1", "w4"] {
+            mem.links
+                .insert((w.into(), "anchor-h-s2".into()), held_by("anchor-h-s2"));
+        }
+        mem.holds.insert(
+            "anchor-h-s2".into(),
+            PointerListing {
+                pointers: vec![
+                    pointer("w1", "2026-12-01T10:10:00Z"),
+                    pointer("w4", "2026-12-01T10:11:00Z"),
+                ],
+                complete: true,
+                refused: 0,
+            },
+        );
+        mem
+    }
+
+    /// Asserts each entry `limited` lists is, field for field, the entry
+    /// the unlimited read lists under the same name.
+    fn assert_entries_match(limited: &WorkflowsRead, unlimited: &WorkflowsRead) {
+        for entry in &limited.workflows {
+            let whole = unlimited
+                .workflows
+                .iter()
+                .find(|w| w.name == entry.name)
+                .unwrap_or_else(|| panic!("{} is not in the unlimited read", entry.name));
+            assert_eq!(entry, whole);
+        }
+    }
+
+    #[test]
+    fn the_family_store_reads_every_kind_of_entry_unlimited() {
+        let got = read(&family_store()).unwrap();
+        let names: Vec<_> = got.workflows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["w1", "w2", "w3", "w5", "w4"]);
+        assert_eq!(got.workflows[2].read, ReadState::Removed);
+        assert_eq!(
+            got.workflows[2].finished_at.as_deref(),
+            Some("2026-12-01T10:30:00.002Z")
+        );
+        assert_eq!(got.stop, Some(Stop::PointersPredateRecord));
+    }
+
+    #[test]
+    fn a_hop_cap_lists_each_entry_as_the_unlimited_read_does() {
+        let mem = family_store();
+        let unlimited = read(&mem).unwrap();
+        let limits = Limits {
+            hops: 1,
+            ..Limits::default()
+        };
+        let got = read_workflows(&mem, "h", &limits, now()).unwrap();
+        assert_eq!(got.stop, Some(Stop::HopCap));
+        let names: Vec<_> = got.workflows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["w1", "w2", "w3", "w5"]);
+        assert_entries_match(&got, &unlimited);
+    }
+
+    #[test]
+    fn a_pointers_per_holder_cap_lists_each_entry_as_the_unlimited_read_does() {
+        let mem = family_store();
+        let unlimited = read(&mem).unwrap();
+        // `anchor-h` lists four pointers: a cap below that cuts its listing.
+        for cap in 0..4 {
+            let limits = Limits {
+                pointers_per_holder: cap,
+                ..Limits::default()
+            };
+            let got = read_workflows(&mem, "h", &limits, now()).unwrap();
+            assert_eq!(got.stop, Some(Stop::RequestBudget), "cap {cap}");
+            assert_eq!(got.current, None);
+            assert_eq!(got.workflows.len(), cap, "cap {cap}");
+            assert_entries_match(&got, &unlimited);
+        }
+    }
+
+    #[test]
+    fn a_request_budget_lists_each_entry_as_the_unlimited_read_does() {
+        let mem = family_store();
+        let unlimited = read(&mem).unwrap();
+        let mut listed = Vec::new();
+        for requests in 0..64 {
+            let limits = Limits {
+                requests,
+                ..Limits::default()
+            };
+            let got = read_workflows(&mem, "h", &limits, now()).unwrap();
+            assert_entries_match(&got, &unlimited);
+            if got == unlimited {
+                break;
+            }
+            assert_eq!(got.stop, Some(Stop::RequestBudget), "requests {requests}");
+            assert!(!got.complete);
+            assert_eq!(got.current, None);
+            listed.push(got.workflows.len());
+        }
+        // Spending more never lists fewer, and the walk reached the end.
+        assert!(listed.windows(2).all(|w| w[0] <= w[1]), "{listed:?}");
+        assert!(listed.len() < 64);
+        assert_eq!(listed[0], 0);
+    }
+
+    #[test]
+    fn a_byte_budget_lists_each_entry_as_the_unlimited_read_does() {
+        let mem = family_store();
+        let unlimited = read(&mem).unwrap();
+        let mut reached = false;
+        for objects in 0..64u64 {
+            // One byte short of each object count, then exactly on it.
+            for bytes in [
+                (objects * MEM_OBJECT_BYTES).saturating_sub(1),
+                objects * MEM_OBJECT_BYTES,
+            ] {
+                let limits = Limits {
+                    bytes,
+                    ..Limits::default()
+                };
+                let got = read_workflows(&mem, "h", &limits, now()).unwrap();
+                assert_entries_match(&got, &unlimited);
+                if got == unlimited {
+                    reached = true;
+                    break;
+                }
+                assert_eq!(got.stop, Some(Stop::RequestBudget), "bytes {bytes}");
+                assert_eq!(got.current, None);
+            }
+            if reached {
+                break;
+            }
+        }
+        assert!(reached);
+    }
+
+    #[test]
+    fn a_budget_with_nothing_left_reads_no_anchor() {
+        let limits = Limits {
+            requests: 0,
+            ..Limits::default()
+        };
+        let got = read_workflows(&family_store(), "h", &limits, now()).unwrap();
+        assert_eq!(got.stop, Some(Stop::RequestBudget));
+        assert!(got.anchors.is_empty());
+        assert!(got.workflows.is_empty());
+        assert!(!got.complete);
+    }
+
+    #[test]
+    fn a_budget_counts_requests_and_bytes_and_refuses_once_spent() {
+        let budget = Budget::new(&Limits {
+            requests: 2,
+            bytes: 10,
+            ..Limits::default()
+        });
+        assert_eq!(budget.open(), Some(10));
+        assert!(budget.read(4));
+        assert_eq!(budget.open(), Some(6));
+        // Over what is left: refused before the body, and nothing counted.
+        assert!(!budget.read(7));
+        assert!(budget.spent());
+        assert_eq!(budget.bytes_used(), 4);
+        assert_eq!(budget.requests_used(), 2);
+        assert_eq!(budget.open(), None);
+
+        let budget = Budget::new(&Limits {
+            requests: 1,
+            ..Limits::default()
+        });
+        assert!(budget.open().is_some());
+        assert!(!budget.spent());
+        assert_eq!(budget.open(), None);
+        assert!(budget.spent());
+
+        let budget = Budget::new(&Limits::default());
+        budget.exhaust();
+        assert_eq!(budget.open(), None);
     }
 
     #[test]

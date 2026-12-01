@@ -72,13 +72,15 @@ pub(super) fn refuse_usage(err: &clap::Error) -> ! {
 }
 
 /// The sessions directory this host's koto uses, opened for reading: the
-/// local store, or the cloud backend's local mirror.
+/// local store, or the cloud backend's local mirror. Templates are read
+/// only from the cache koto itself compiles them into.
 fn open_store() -> anyhow::Result<LocalDirSource> {
     let (dir, cloud) = super::session::needed_store()?;
-    Ok(match cloud {
+    let source = match cloud {
         None => LocalDirSource::new(dir)?,
         Some(_) => LocalDirSource::mirror(dir)?,
-    })
+    };
+    Ok(source.with_template_cache(crate::cache::cache_dir()))
 }
 
 /// Handle `koto session workflows --harness-session <ID> [--json]`.
@@ -265,5 +267,52 @@ mod tests {
     fn escaped_keeps_text_and_escapes_control_characters() {
         assert_eq!(escaped("deploy-7"), "deploy-7");
         assert_eq!(escaped("a\tb\nc\u{1b}[2J"), "a\\tb\\nc\\u{1b}[2J");
+    }
+
+    /// A read whose one workflow has a control character in its name and
+    /// in its state, as a hostile store could plant.
+    fn hostile_read() -> WorkflowsRead {
+        WorkflowsRead {
+            v: chain::WORKFLOWS_READ_VERSION,
+            harness_session: "h".into(),
+            store: chain::StoreKind::Local,
+            complete: true,
+            stop: None,
+            refused: 0,
+            anchors: Vec::new(),
+            current: None,
+            workflows: vec![WorkflowEntry {
+                name: "w\u{1b}[2J".into(),
+                session_id: None,
+                anchor: "anchor-h".into(),
+                first_held_at: None,
+                read: ReadState::Ok,
+                unreadable: Vec::new(),
+                current_state: Some("s\ttab\u{7}".into()),
+                terminal: Some(false),
+                finished_at: None,
+                transitions: None,
+                position: chain::Position::UNKNOWN,
+            }],
+        }
+    }
+
+    #[test]
+    fn the_text_form_escapes_control_characters_in_names_and_states() {
+        let out = text(&hostile_read());
+        assert_eq!(out, "w\\u{1b}[2J\ts\\ttab\\u{7}\t?\tpast\n");
+        // Only the form's own tabs and newline are raw.
+        assert!(out
+            .chars()
+            .all(|c| !c.is_control() || c == '\t' || c == '\n'));
+        assert_eq!(out.matches('\t').count(), 3);
+    }
+
+    #[test]
+    fn the_json_form_escapes_control_characters() {
+        let out = serde_json::to_string(&hostile_read()).unwrap();
+        assert!(!out.chars().any(char::is_control), "{out}");
+        assert!(out.contains(r#""name":"w\u001b[2J""#), "{out}");
+        assert!(out.contains(r#""current_state":"s\ttab\u0007""#), "{out}");
     }
 }

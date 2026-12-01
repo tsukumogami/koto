@@ -428,10 +428,21 @@ The records it reads, promised as the items above are:
    from the template this read also uses `initial_state`,
    `states.<name>.failure` and `states.<name>.transitions[].target`, to
    tell whether the template is one fixed path. Those fields are
-   promised for this read alongside `states.<name>.terminal`.
+   promised for this read alongside `states.<name>.terminal`. The
+   template path the log records is opened only inside koto's template
+   cache (`LocalDirSource::with_template_cache` sets it; by default it is
+   found the way koto finds it, from `KOTO_HOME`, `XDG_CACHE_HOME` and
+   `HOME`), or as the session's own copy of the template,
+   `<workflow dir>/<64 hex>.json`, which an inline or imported session
+   keeps. A path anywhere else, or with a `..` component, is never opened
+   or echoed, and the entry reads `partial` with `template` unreadable.
 5. **Finished records.** For a workflow whose state file is gone, the
    host's `<sessions dir>/.finished/<name>.json`, at most 64 KiB, of which
-   this read uses `name`, `session_id`, `state` and `finished_at`.
+   this read uses `name`, `session_id`, `state` and `finished_at`. A
+   record that is there but can't be used (over 64 KiB, not JSON, naming
+   another workflow, or reached through a symlink) counts in `refused`;
+   a missing one, or one written for another session of the same name,
+   leaves the entry's record fields null and counts nothing.
 
 The answer is one JSON object at `"v": 1`, with exactly the keys `v`,
 `harness_session`, `store`, `complete`, `stop`, `refused`, `anchors`,
@@ -451,6 +462,19 @@ pointer, link or log is read through the same hardened read as above,
 so a symlink or an entry outside the store is refused. A workflow that
 can't be read fails only its own entry; an anchor of the family that
 can't be read fails the read.
+
+`WorkflowsOptions::limits` bounds one read: `hops` (1024 anchors),
+`pointers_per_holder` (1000), `requests` (4096 objects opened, found or
+not) and `bytes` (1 GiB, all objects together). Each object's size is
+checked against what is left before its body is read. Workflows are read
+in the order of their earliest pointer, and the first one the budget
+can't take whole is dropped with every one after it, so each entry a
+limited read lists is the entry an unlimited read lists for it. A read
+cut by `requests`, `bytes` or `pointers_per_holder` stops with
+`request_budget`; a read stopped by `hop_cap` or `request_budget` names
+no `current`. A
+`ChainSource` counts each object it opens against the `Budget` it is
+handed; embedding crates that implement the trait take on that duty.
 
 ---
 

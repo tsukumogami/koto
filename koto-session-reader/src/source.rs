@@ -449,19 +449,38 @@ pub fn count_unreadable_sessions(sessions_dir: &Path) -> usize {
 pub struct LocalDirSource {
     sessions_dir: PathBuf,
     mirror: bool,
+    template_cache: Option<PathBuf>,
 }
 
 impl LocalDirSource {
     /// Open `sessions_dir`, refusing a store whose layout marker this
     /// reader doesn't read. The directory need not exist (it lists
-    /// nothing).
+    /// nothing). A chain read takes compiled templates from the cache
+    /// [`template_cache_dir`](crate::koto_root::template_cache_dir) names;
+    /// [`with_template_cache`](Self::with_template_cache) sets another.
     pub fn new(sessions_dir: impl Into<PathBuf>) -> Result<Self, LayoutError> {
         let sessions_dir = sessions_dir.into();
         check_layout(&sessions_dir)?;
         Ok(Self {
             sessions_dir,
             mirror: false,
+            template_cache: crate::koto_root::template_cache_dir(),
         })
+    }
+
+    /// The same source, with `dir` as koto's compiled-template cache: the
+    /// one directory a chain read opens a template's recorded path in.
+    pub fn with_template_cache(self, dir: impl Into<PathBuf>) -> Self {
+        Self {
+            template_cache: Some(dir.into()),
+            ..self
+        }
+    }
+
+    /// The compiled-template cache a chain read confines template paths
+    /// to, when one is known.
+    pub fn template_cache(&self) -> Option<&Path> {
+        self.template_cache.as_deref()
     }
 
     /// Open the cloud backend's local mirror the way [`new`](Self::new)
@@ -614,6 +633,19 @@ pub fn read_session_events(
     source: &dyn SessionSource,
     id: &str,
 ) -> Result<(StateFileHeader, Vec<Event>), SessionReadError> {
+    read_session_events_capped(source, id, STATE_LOG_READ_CAP)
+        .map(|(header, events, _)| (header, events))
+}
+
+/// [`read_session_events`] with a cap of `cap` bytes, at most
+/// [`STATE_LOG_READ_CAP`], and the log's length in bytes. A log over the
+/// cap is refused as [`SessionReadCategory::TooLarge`] at the `fstat`,
+/// before any of it is read.
+pub(crate) fn read_session_events_capped(
+    source: &dyn SessionSource,
+    id: &str,
+    cap: u64,
+) -> Result<(StateFileHeader, Vec<Event>, u64), SessionReadError> {
     let path = source.session_dir(id).join(state_file_name(id));
     let refuse = |category| SessionReadError {
         category,
@@ -622,13 +654,14 @@ pub fn read_session_events(
     validate_session_id(id).map_err(|_| refuse(SessionReadCategory::InvalidId))?;
     let bytes = read_store_file(
         &path,
-        STATE_LOG_READ_CAP,
+        cap.min(STATE_LOG_READ_CAP),
         ReadMode::InStore {
             root: source.sessions_dir(),
         },
     )
     .map_err(|e| refuse(log_read_category(&e)))?;
-    parse_state_log(&bytes).map_err(|e| refuse(log_parse_category(&e)))
+    let (header, events) = parse_state_log(&bytes).map_err(|e| refuse(log_parse_category(&e)))?;
+    Ok((header, events, bytes.len() as u64))
 }
 
 // ---------------------------------------------------------------------------

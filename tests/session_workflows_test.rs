@@ -13,12 +13,19 @@ mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use assert_fs::TempDir;
+use koto_session_reader::chain::{
+    self, Budget, ChainSource, FinishedRecord, Limits, LinkKind, LinkRecord, PointerArea,
+    PointerListing, ReadError, SessionLog, StoreKind, WorkflowsOptions, WorkflowsRead,
+};
+use koto_session_reader::source::LocalDirSource;
+use koto_session_reader::template::types::PathTemplate;
 use serde_json::{json, Value};
 
 // ===== Harness =====
@@ -32,13 +39,21 @@ fn koto_cmd(dir: &Path) -> Command {
         "KOTO_DISPATCHER_ANCHOR",
         "KOTO_RETENTION_IDLE_PERIOD",
         "KOTO_WORKFLOWS_DIR",
+        "KOTO_HOME",
     ] {
         cmd.env_remove(var);
     }
     cmd.current_dir(dir);
     cmd.env("HOME", dir);
     cmd.env("KOTO_SESSIONS_BASE", dir.join("sessions"));
+    // The template cache too, so `cache` names where koto compiles to.
+    cmd.env("XDG_CACHE_HOME", dir.join("cache"));
     cmd
+}
+
+/// koto's compiled-template cache under `koto_cmd`.
+fn cache(dir: &Path) -> PathBuf {
+    dir.join("cache/koto")
 }
 
 struct Out {
@@ -1572,4 +1587,456 @@ fn bad_usage_exits_2_with_the_verbs_error_object() {
     // Help is still help.
     let out = ok(run(dir, &["session", "workflows", "--help"]), "help");
     assert!(out.stdout.contains("--harness-session"), "{}", out.stdout);
+}
+
+// ===== Hostile and oversized stores =====
+
+/// Apply `edit` to every event of `name`'s log, the header left alone.
+fn rewrite_events(dir: &Path, name: &str, edit: impl Fn(&mut Value)) {
+    let path = sessions(dir)
+        .join(name)
+        .join(format!("koto-{name}.state.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for line in lines.iter_mut().skip(1) {
+        let mut event: Value = serde_json::from_str(line).unwrap();
+        edit(&mut event);
+        *line = event.to_string();
+    }
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+}
+
+/// Record `path` as `name`'s template.
+fn set_template_path(dir: &Path, name: &str, path: &str) {
+    rewrite_events(dir, name, |event| {
+        if event["type"] == "workflow_initialized" {
+            event["payload"]["template_path"] = json!(path);
+        }
+    });
+}
+
+/// Both forms of the read of `harness`, exit 0, with stderr empty: the
+/// JSON, and the JSON and text output together.
+fn both_forms(dir: &Path, harness: &str) -> (Value, String) {
+    let read = workflows(dir, harness);
+    let text = ok(
+        run(dir, &["session", "workflows", "--harness-session", harness]),
+        "text form",
+    );
+    assert!(text.stderr.is_empty(), "{}", text.stderr);
+    (read.clone(), format!("{read}\n{}", text.stdout))
+}
+
+#[test]
+fn a_template_path_outside_the_cache_is_never_opened_or_echoed() {
+    let tmp = setup();
+    let dir = tmp.path();
+    two_held(dir);
+    let compiled = compiled_template(dir, "a");
+    assert!(compiled.starts_with(cache(dir)), "{}", compiled.display());
+    let file = compiled.file_name().unwrap().to_str().unwrap().to_string();
+    let b_before = entry(&workflows(dir, "h1"), "b").clone();
+
+    // Inside the cache, each a thing that isn't a regular file there.
+    let fifo = cache(dir).join("fifo.json");
+    let cpath = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+    let a_dir = cache(dir).join("dir.json");
+    std::fs::create_dir(&a_dir).unwrap();
+    let out = cache(dir).join("out.json");
+    std::os::unix::fs::symlink("/etc/hosts", &out).unwrap();
+    // A `..` that comes back to the real template is refused all the same.
+    let dotted = format!("{}/../koto/{file}", cache(dir).display());
+
+    for planted in [
+        "/etc/hosts".to_string(),
+        dotted,
+        out.display().to_string(),
+        fifo.display().to_string(),
+        a_dir.display().to_string(),
+        "relative/t.json".to_string(),
+    ] {
+        set_template_path(dir, "a", &planted);
+        let (read, output) = both_forms(dir, "h1");
+        let a = entry(&read, "a");
+        assert_eq!(a["read"], "partial", "{planted}: {a}");
+        assert_eq!(a["unreadable"], json!(["template"]), "{planted}");
+        assert_eq!(a["position"]["state"], "unknown", "{planted}");
+        assert_eq!(entry(&read, "b"), &b_before, "{planted}");
+        assert_eq!(read["current"], "b", "{planted}");
+        assert!(!output.contains(&planted), "{planted} echoed: {output}");
+        assert!(!output.contains("/etc/hosts"), "{output}");
+    }
+
+    set_template_path(dir, "a", compiled.to_str().unwrap());
+    assert_eq!(entry(&workflows(dir, "h1"), "a")["read"], "ok");
+}
+
+#[test]
+fn a_session_keeps_its_own_template_copy_readable() {
+    let tmp = setup();
+    let dir = tmp.path();
+    two_held(dir);
+    let compiled = compiled_template(dir, "a");
+    let file = compiled.file_name().unwrap();
+    // As an imported session keeps it: the recorded cache path is gone,
+    // and the copy sits beside the log under its content hash.
+    std::fs::copy(&compiled, sessions(dir).join("a").join(file)).unwrap();
+    std::fs::remove_file(&compiled).unwrap();
+    let a = entry(&workflows(dir, "h1"), "a").clone();
+    assert_eq!(a["read"], "ok", "{a}");
+    assert_eq!(a["position"]["state"], "with_total");
+}
+
+#[test]
+fn refused_holds_entries_are_counted_and_a_symlinked_holds_area_exits_3() {
+    let tmp = setup();
+    let dir = tmp.path();
+    two_held(dir);
+    let before = workflows(dir, "h1");
+    assert_eq!(before["complete"], true);
+
+    let holds = sessions(dir).join("anchor-h1/ctx/koto/holds");
+    let good = std::fs::read(holds.join("a")).unwrap();
+    // Names no session can have; `../x` can't be a file name at all.
+    for bad in ["has space", "9digit-first", "set~aside"] {
+        std::fs::write(holds.join(bad), &good).unwrap();
+    }
+    // Valid names whose bodies are refused.
+    std::fs::write(holds.join("big"), vec![b' '; 5 * 1024]).unwrap();
+    std::fs::write(holds.join("garbled"), "{").unwrap();
+    std::os::unix::fs::symlink(holds.join("a"), holds.join("linked")).unwrap();
+
+    let (read, _) = both_forms(dir, "h1");
+    assert_eq!(read["refused"], 6);
+    assert_eq!(read["complete"], false);
+    assert_eq!(read["stop"], Value::Null);
+    assert_eq!(read["workflows"], before["workflows"]);
+    let text = ok(
+        run(dir, &["session", "workflows", "--harness-session", "h1"]),
+        "text",
+    );
+    assert!(
+        text.stdout.ends_with("incomplete: 6 refused\n"),
+        "{}",
+        text.stdout
+    );
+
+    // A symlinked holds area is never followed: the read fails.
+    let real = sessions(dir).join("anchor-h1/ctx/koto/holds-real");
+    std::fs::rename(&holds, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &holds).unwrap();
+    for json in [true, false] {
+        let mut args = vec!["session", "workflows", "--harness-session", "h1"];
+        if json {
+            args.push("--json");
+        }
+        let out = run(dir, &args);
+        assert_eq!(out.code, 3, "{}\n{}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "stdout: {}", out.stdout);
+        let body: Value = serde_json::from_str(out.stderr.trim()).unwrap();
+        assert_eq!(keys(&body), BTreeSet::from(["error", "command"]));
+    }
+}
+
+/// `two_held`, with `b` run to its terminal and removed, leaving its
+/// finished record. The record's path.
+fn b_removed(dir: &Path) -> PathBuf {
+    two_held(dir);
+    std::fs::remove_dir_all(sessions(dir).join("b/ctx/koto/links/held-by")).unwrap();
+    for _ in 0..2 {
+        go(dir, "b");
+    }
+    ok(
+        run(dir, &["next", "b", "--with-data", r#"{"status":"go"}"#]),
+        "next to the terminal",
+    );
+    assert!(!sessions(dir).join("b").exists(), "koto kept b");
+    sessions(dir).join(".finished/b.json")
+}
+
+#[test]
+fn a_finished_record_that_cant_be_used_is_refused_and_a_missing_one_is_not() {
+    let tmp = setup();
+    let dir = tmp.path();
+    let record_path = b_removed(dir);
+    let original = std::fs::read(&record_path).unwrap();
+    let record: Value = serde_json::from_slice(&original).unwrap();
+    let records = sessions(dir).join(".finished");
+    let aside = dir.join("aside");
+    std::fs::create_dir(&aside).unwrap();
+
+    let mut big = record.clone();
+    big["pad"] = json!("x".repeat(65 * 1024));
+    let mut renamed = record.clone();
+    renamed["name"] = json!("c");
+    let plant = |what: &str| match what {
+        "over 64 KiB" => std::fs::write(&record_path, big.to_string()).unwrap(),
+        "not JSON" => std::fs::write(&record_path, "{").unwrap(),
+        "naming another workflow" => std::fs::write(&record_path, renamed.to_string()).unwrap(),
+        "a symlinked record" => {
+            std::fs::write(aside.join("b.json"), &original).unwrap();
+            std::fs::remove_file(&record_path).unwrap();
+            std::os::unix::fs::symlink(aside.join("b.json"), &record_path).unwrap();
+        }
+        _ => {
+            let real = dir.join("finished-real");
+            std::fs::rename(&records, &real).unwrap();
+            std::os::unix::fs::symlink(&real, &records).unwrap();
+        }
+    };
+    let restore = |what: &str| {
+        if what == "a symlinked .finished" {
+            std::fs::remove_file(&records).unwrap();
+            std::fs::rename(dir.join("finished-real"), &records).unwrap();
+        } else {
+            let _ = std::fs::remove_file(&record_path);
+            std::fs::write(&record_path, &original).unwrap();
+        }
+    };
+
+    for what in [
+        "over 64 KiB",
+        "not JSON",
+        "naming another workflow",
+        "a symlinked record",
+        "a symlinked .finished",
+    ] {
+        plant(what);
+        let read = workflows(dir, "h1");
+        let b = entry(&read, "b");
+        assert_eq!(b["read"], "removed", "{what}");
+        assert_eq!(b["current_state"], Value::Null, "{what}");
+        assert_eq!(b["finished_at"], Value::Null, "{what}");
+        assert_eq!(read["refused"], 1, "{what}");
+        assert_eq!(read["complete"], false, "{what}");
+        restore(what);
+    }
+
+    // A record for another session of the name is Ok, used for nothing.
+    let mut other = record.clone();
+    other["session_id"] = json!("another-session");
+    std::fs::write(&record_path, other.to_string()).unwrap();
+    let read = workflows(dir, "h1");
+    assert_eq!(entry(&read, "b")["finished_at"], Value::Null);
+    assert_eq!(read["refused"], 0);
+
+    // No record at all: nulls, nothing counted.
+    std::fs::remove_file(&record_path).unwrap();
+    let read = workflows(dir, "h1");
+    assert_eq!(entry(&read, "b")["finished_at"], Value::Null);
+    assert_eq!(read["refused"], 0);
+    assert_eq!(read["complete"], true);
+}
+
+#[test]
+fn results_payloads_and_context_values_never_reach_the_output() {
+    let tmp = setup();
+    let dir = tmp.path();
+    let record_path = b_removed(dir);
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record["result"] = json!({"summary": "RESULT-MARKER"});
+    record["execution_dir"] = json!("/EXECDIR-MARKER");
+    std::fs::write(&record_path, record.to_string()).unwrap();
+
+    std::fs::write(dir.join("note.txt"), "CONTEXT-MARKER").unwrap();
+    ok(
+        run(
+            dir,
+            &["context", "add", "a", "note", "--from-file", "note.txt"],
+        ),
+        "context add",
+    );
+    rewrite_events(dir, "a", |event| {
+        if event["type"] == "evidence_submitted" {
+            event["payload"]["fields"]["status"] = json!("EVIDENCE-MARKER");
+        }
+    });
+    assert!(log_lines(dir, "a")
+        .iter()
+        .any(|e| e["type"] == "evidence_submitted"));
+
+    let (read, output) = both_forms(dir, "h1");
+    assert_eq!(entry(&read, "b")["read"], "removed");
+    assert_eq!(entry(&read, "a")["read"], "ok");
+    for marker in [
+        "RESULT-MARKER",
+        "EXECDIR-MARKER",
+        "CONTEXT-MARKER",
+        "EVIDENCE-MARKER",
+    ] {
+        assert!(!output.contains(marker), "{marker}: {output}");
+    }
+}
+
+/// The library's read of `harness` on the store under `dir`, with
+/// `limits`.
+fn library_read(dir: &Path, harness: &str, limits: Limits) -> WorkflowsRead {
+    let source = LocalDirSource::new(sessions(dir))
+        .unwrap()
+        .with_template_cache(cache(dir));
+    let mut opts = WorkflowsOptions::default();
+    opts.limits = limits;
+    chain::session_workflows(&source, harness, opts).unwrap()
+}
+
+/// Asserts each entry `limited` lists is, field for field, the one
+/// `unlimited` lists under its name.
+fn assert_entries_match(limited: &WorkflowsRead, unlimited: &WorkflowsRead, what: &str) {
+    for entry in &limited.workflows {
+        let whole = unlimited
+            .workflows
+            .iter()
+            .find(|w| w.name == entry.name)
+            .unwrap_or_else(|| panic!("{what}: {} isn't in the unlimited read", entry.name));
+        assert_eq!(entry, whole, "{what}");
+    }
+}
+
+#[test]
+fn a_limited_library_read_lists_each_entry_as_the_unlimited_read_does() {
+    let tmp = setup();
+    let dir = tmp.path();
+    b_removed(dir);
+    pause();
+    ok(init_under(dir, "c", "anchor-h1"), "init c");
+    let unlimited = library_read(dir, "h1", Limits::default());
+    assert_eq!(unlimited.workflows.len(), 3);
+    assert_eq!(unlimited.stop, None);
+
+    // Three objects: the anchor's log, the name its successor would have,
+    // and the holds listing. No pointer body fits.
+    let mut limits = Limits::default();
+    limits.requests = 3;
+    let got = library_read(dir, "h1", limits);
+    assert_eq!(got.stop, Some(chain::Stop::RequestBudget));
+    assert_eq!(got.current, None);
+    assert!(!got.complete);
+    assert_entries_match(&got, &unlimited, "requests 3");
+
+    let mut reached = false;
+    for requests in 0..256 {
+        let mut limits = Limits::default();
+        limits.requests = requests;
+        let got = library_read(dir, "h1", limits);
+        assert_entries_match(&got, &unlimited, &format!("requests {requests}"));
+        if got == unlimited {
+            reached = true;
+            break;
+        }
+        assert_eq!(
+            got.stop,
+            Some(chain::Stop::RequestBudget),
+            "requests {requests}"
+        );
+    }
+    assert!(reached);
+
+    for shift in 0..24 {
+        let mut limits = Limits::default();
+        limits.bytes = 1 << shift;
+        let got = library_read(dir, "h1", limits);
+        assert_entries_match(&got, &unlimited, &format!("bytes {}", 1u64 << shift));
+        if got != unlimited {
+            assert_eq!(got.stop, Some(chain::Stop::RequestBudget));
+        }
+    }
+
+    let mut limits = Limits::default();
+    limits.pointers_per_holder = 1;
+    let got = library_read(dir, "h1", limits);
+    assert_eq!(got.workflows.len(), 1);
+    assert_eq!(got.stop, Some(chain::Stop::RequestBudget));
+    assert_entries_match(&got, &unlimited, "pointers_per_holder 1");
+}
+
+/// A [`ChainSource`] that counts every object the read opens through it.
+struct Counting<'a> {
+    inner: &'a LocalDirSource,
+    opened: Cell<usize>,
+}
+
+impl Counting<'_> {
+    fn bump(&self, n: usize) {
+        self.opened.set(self.opened.get() + n);
+    }
+}
+
+impl ChainSource for Counting<'_> {
+    fn store(&self) -> StoreKind {
+        self.inner.store()
+    }
+    fn log(&self, name: &str, budget: &Budget) -> Result<Option<SessionLog>, ReadError> {
+        self.bump(1);
+        self.inner.log(name, budget)
+    }
+    fn link(
+        &self,
+        name: &str,
+        kind: LinkKind,
+        peer: &str,
+        budget: &Budget,
+    ) -> Result<Option<LinkRecord>, ReadError> {
+        self.bump(1);
+        self.inner.link(name, kind, peer, budget)
+    }
+    fn pointers(
+        &self,
+        name: &str,
+        area: PointerArea,
+        max: usize,
+        budget: &Budget,
+    ) -> Result<PointerListing, ReadError> {
+        self.bump(1);
+        let listing = self.inner.pointers(name, area, max, budget)?;
+        self.bump(listing.pointers.len() + listing.refused as usize);
+        Ok(listing)
+    }
+    fn template(&self, name: &str, path: &str, budget: &Budget) -> Result<PathTemplate, ReadError> {
+        self.bump(1);
+        self.inner.template(name, path, budget)
+    }
+    fn finished(&self, name: &str, budget: &Budget) -> Result<Option<FinishedRecord>, ReadError> {
+        self.bump(1);
+        self.inner.finished(name, budget)
+    }
+}
+
+/// The read of `h1` through a [`Counting`] source, and how many objects it
+/// opened.
+fn counted_read(dir: &Path) -> (WorkflowsRead, usize) {
+    let source = LocalDirSource::new(sessions(dir))
+        .unwrap()
+        .with_template_cache(cache(dir));
+    let counting = Counting {
+        inner: &source,
+        opened: Cell::new(0),
+    };
+    let read = chain::session_workflows(&counting, "h1", WorkflowsOptions::default()).unwrap();
+    (read, counting.opened.get())
+}
+
+#[test]
+fn the_read_costs_the_same_with_ten_thousand_unrelated_sessions() {
+    let tmp = setup();
+    let dir = tmp.path();
+    b_removed(dir);
+    let (alone, opened_alone) = counted_read(dir);
+    assert!(opened_alone > 0);
+
+    // Written directly, each with a readable log of its own.
+    let head = log_lines(dir, "a").remove(0);
+    for i in 0..10_000 {
+        let name = format!("unrelated{i}");
+        let session = sessions(dir).join(&name);
+        std::fs::create_dir(&session).unwrap();
+        std::fs::write(
+            session.join(format!("koto-{name}.state.jsonl")),
+            format!("{head}\n"),
+        )
+        .unwrap();
+    }
+    let (crowded, opened_crowded) = counted_read(dir);
+    assert_eq!(opened_crowded, opened_alone);
+    assert_eq!(crowded, alone);
 }
