@@ -2,7 +2,7 @@
 schema: prd/v1
 absorbed:
   - docs/briefs/BRIEF-koto-session-workflow-read.md
-status: Accepted
+status: In Progress
 problem: |
   A program that holds an agent harness session's id can't ask koto which
   workflows that session runs or where it is in each. koto records the link
@@ -23,7 +23,7 @@ goals: |
 
 ## Status
 
-Accepted
+In Progress
 
 Absorbed [BRIEF](docs/briefs/BRIEF-koto-session-workflow-read.md); carried in Absorbed Brief.
 
