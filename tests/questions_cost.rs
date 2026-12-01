@@ -19,7 +19,8 @@
 //!
 //! The store is generated through the binary, so every file is in the
 //! format koto writes. The bounds hold for a release build, which CI runs
-//! in its own job (`cargo test --release --test questions_cost`). A debug
+//! in the `retention-cost` entry of its `release-suites` job, right after
+//! the retention cost test (`cargo test --release --test questions_cost`). A debug
 //! build runs the same code on a store a tenth the size and checks only
 //! the counts, the way `tests/retention_cost.rs` does.
 

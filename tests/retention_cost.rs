@@ -7,7 +7,9 @@
 //! pinned, 200 pins in all, which hold to the same bounds
 //! (DESIGN-session-pin.md, R28).
 //!
-//! The bounds hold for a release build, which CI runs in its own job
+//! The bounds hold for a release build, which CI runs as the
+//! `retention-cost` entry of its `release-suites` job, after the job's other
+//! entries and with nothing beside it
 //! (`cargo test --release --test retention_cost`). A debug build runs the
 //! same code on a store a tenth the size and checks only that every
 //! verdict comes out as the fixture intends, so the default suite stays

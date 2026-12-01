@@ -14,6 +14,7 @@ publish = false
 
 # One dependency, the reader, so the program's build graph is the one a
 # dependent of the reader gets: no storage, TLS, HTTP or terminal crate.
-# validate.yml's Session List Checks job checks that with cargo tree.
+# The session-list entry of validate.yml's release-suites job checks that
+# with cargo tree (scripts/ci/session-list-build-checks.sh).
 [dependencies]
 koto-session-reader = { path = "../koto-session-reader" }

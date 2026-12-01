@@ -223,9 +223,11 @@ ratatui, rust-s3, rustls, rustls-pki-types, rustls-webpki and url. `nm -u` on
 `LIST` matches none of the three socket calls, where on `MAIN` it lists
 `_connect`, `_getaddrinfo` and `_socket`.
 
-In CI, validate.yml's Session List Checks job runs both checks on the release
-build, then the ignored parity and hundred-read tests (verified by reading the
-workflow). At current main's head, 90aeaaae, validate run 45943973811 (job
+In CI, the `session-list` entry of validate.yml's `release-suites` job runs
+both checks on the release build, then the ignored parity and hundred-read
+tests (verified by reading the workflow). When this record was written that
+was a job of its own, Session List Checks, and the two runs below are of that
+job. At current main's head, 90aeaaae, validate run 45943973811 (job
 140324341367) was still queued when this record was written, so it gives no
 result here. At koto#778's merge, f6c8e275, the job passed in validate run
 45878295232 (job 140110880850):

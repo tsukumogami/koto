@@ -1,0 +1,36 @@
+# debug-suites.list - the suites of validate.yml's `debug-suites` job
+#
+# One entry per job the `debug-suites` job absorbed, named with that job's
+# former id. All three build in the debug profile and share one target
+# directory. Format (scripts/ci/run-suites.sh has the full rules):
+#
+#   <name> | <events> | <paths> | <flags> | <command>
+#
+# The entry names are pinned: adding, removing or renaming an entry, or
+# changing its events, also needs this list's line edited in the `pins` table
+# of scripts/ci/run-suites_test.sh, which fails until the two agree.
+
+# The external-consumer compile-check fixture for the frozen public surface:
+# the koto-stability-tests crate imports every promised export and exercises
+# the four frozen SessionBackend methods through a trait object, so a breaking
+# change fails here before it reaches a release. docs/STABILITY.md has the
+# bump protocol. Runs under nextest's `ci` profile like the `tests` job.
+# One of the five default checks in .claude/shirabe-extensions/work-on.md (the /work-on verification map); change both together.
+# Locally it is `bash scripts/run-tests.sh -p koto-stability-tests`, the same command where
+# cargo-nextest is installed and a serial `cargo test` where it isn't.
+stability-tests | pr,push | * | - | cargo nextest run --locked -p koto-stability-tests --profile ci
+
+# Proves koto v0.23.0, the last release before pins, keeps a session the
+# PR's koto pinned through its prunes, its terminal tick and its replace.
+# The job's setup fetched and verified the release; `run` prints its version
+# and hands the opt-in test its path.
+pin-compat-v0-23 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.23.0 cargo test --locked --test pin_compat_v0_23_test -- --nocapture
+
+# Keep this entry last: it links /bin/sh to bash for the rest of the job.
+# The exported-function reproduction from DESIGN-koto-fixed-environment.md.
+# Only a bash /bin/sh imports exported functions (BASH_FUNC_*), and the
+# runner's /bin/sh is dash, so this builds the test under the runner's own
+# /bin/sh, links /bin/sh to bash, and runs the one test the default suite
+# ignores for that reason. The test checks the vector is live on the runner
+# before it asserts anything.
+bash-sh-reproduction | pr,push | * | - | cargo test --locked --test fixed_environment_run_test --no-run && sudo ln -sf bash /bin/sh && cargo test --locked --test fixed_environment_run_test -- --ignored --exact an_exported_function_on_the_tick_does_not_reach_a_gate

@@ -1,0 +1,20 @@
+# eval-plugins.list - the suites of eval-plugins.yml's `eval-plugins` job
+#
+# One entry per job the `eval-plugins` job absorbed, named with that job's
+# former id. Neither needs a build. The workflow runs on pull requests alone,
+# so both entries are `pr`. Format (scripts/ci/run-suites.sh has the full
+# rules):
+#
+#   <name> | <events> | <paths> | <flags> | <command>
+#
+# The entry names are pinned: adding, removing or renaming an entry, or
+# changing its events, also needs this list's line edited in the `pins` table
+# of scripts/ci/run-suites_test.sh, which fails until the two agree.
+#
+# Run it locally with: bash scripts/ci/run-suites.sh --list scripts/ci/eval-plugins.list
+
+# Every skill that a model can invoke has at least one eval.
+eval-coverage | pr | * | - | bash scripts/check-evals-exist.sh
+
+# No skill directory carries a hooks.json of its own.
+no-hooks | pr | * | - | bash scripts/ci/no-hooks.sh

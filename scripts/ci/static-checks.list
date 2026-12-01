@@ -1,0 +1,71 @@
+# static-checks.list - the suites of validate.yml's `static-checks` job
+#
+# One entry per job the `static-checks` job absorbed, named with that job's
+# former id, plus `run-suites-test`, the runner's own tests, and
+# `workflow-reservations-test`. Format (scripts/ci/run-suites.sh has the full rules):
+#
+#   <name> | <events> | <paths> | <flags> | <command>
+#
+# The entry names are pinned: adding, removing or renaming an entry, or
+# changing its events, also needs this list's line edited in the `pins` table
+# of scripts/ci/run-suites_test.sh, which fails until the two agree.
+#
+# Run it locally with: bash scripts/ci/run-suites.sh --list scripts/ci/static-checks.list
+# With SUITE_EVENT unset every entry runs, and tsuku-distributed-install only
+# validates the recipe, as on a pull request.
+
+# A draft pull request may carry wip/; a ready one, and main, may not.
+check-artifacts | pr,push | * | ready-only | bash scripts/ci/check-artifacts.sh
+
+# The runner's own tests.
+run-suites-test | pr,push | * | - | bash scripts/ci/run-suites_test.sh
+
+# The tests of the check that keeps a weakened list entry or check script
+# with a person: scripts/check-workflow-reservations.sh, run in a scratch
+# repository. Needs git, yq and jq, which the runner image has.
+workflow-reservations-test | pr,push | * | - | bash scripts/check-workflow-reservations_test.sh
+
+# One of the five default checks in .claude/shirabe-extensions/work-on.md (the /work-on verification map); change both together.
+fmt | pr,push | * | - | cargo fmt --check
+
+# One of the five default checks in .claude/shirabe-extensions/work-on.md (the /work-on verification map); change both together.
+# Each package is linted under its own clippy.toml, so koto-session-reader
+# gets its write ban here as well as in the reader-write-guard entry.
+clippy | pr,push | * | - | cargo clippy -p koto -p koto-session-reader -p koto-session-list --all-targets -- -D warnings
+
+# koto-session-reader reads the session store and must never write it.
+# Clippy applies the crate's own clippy.toml ban list (every write, create,
+# remove, link, lock, spawn and socket path, and file opens outside
+# src/fs_read.rs); the script checks what the lint can't: the lib.rs
+# attributes, no lint allows outside fs_read.rs, the one custom_flags call,
+# the ban list's entries, no build script or [patch], crates.io-only
+# dependencies within an allowlist, and who may call open_plain. The
+# self-test runs after the plain check, which fills the dependency cache its
+# --offline cargo runs read.
+reader-write-guard | pr,push | * | - | cargo clippy -p koto-session-reader --all-targets --locked -- -D warnings && bash scripts/check-reader-readonly.sh && bash scripts/check-reader-readonly.sh --self-test
+
+# The decider must not pull an async HTTP stack or a second attohttpc into
+# the build, and its provider-neutral files must stay free of I/O and of
+# Jev's wire vocabulary.
+decider-checks | pr,push | * | - | bash scripts/ci/decider-dependency-tree.sh && bash scripts/check-decider-purity.sh
+
+# koto and koto-session-reader release together under the workspace version.
+# The script fails when the two versions differ or the crate declares a path
+# dependency; cargo package then packages the crate as a registry would,
+# which fails if it reaches a file outside its directory or a dependency not
+# on crates.io.
+reader-version | pr,push | * | - | bash scripts/ci/reader-version.sh && cargo package -p koto-session-reader --locked
+
+audit | pr,push | * | - | cargo install cargo-audit --locked && cargo audit
+
+# The polling gate and clear-on-entry code stay free of any forge and of
+# credentials: koto runs the command a template names and nothing else.
+poll-forge-neutral | pr,push | * | - | scripts/check-poll-forge-neutral.sh && scripts/check-poll-forge-neutral.sh --self-test
+
+# The koto-skills plugin shows evidence passed as --with-data @<file>, never
+# as inline JSON, which harnesses refuse after a token-stripping prefix. The
+# test runs the check on the tree first, then on its fixtures.
+inline-evidence | pr,push | * | - | bash scripts/check-inline-evidence_test.sh
+
+# Keep this entry last: on a push it puts a released koto on PATH.
+tsuku-distributed-install | pr,push | * | - | bash scripts/ci/tsuku-distributed-install.sh
