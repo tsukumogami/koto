@@ -1824,6 +1824,10 @@ fn an_import_refuses_an_anchor_close_session() {
 /// A template whose first state's gate notes that it started, in
 /// `gate_dir/started`, then waits for `gate_dir/release`, so a tick of it
 /// stays running until the test writes that file.
+/// The wait ends by itself once koto, the shell's parent, is gone, or after
+/// about a minute: koto runs the gate in a process group of its own, so a
+/// test that dies before it writes the release file would otherwise leave
+/// the shell spinning.
 fn paused_template(gate_dir: &Path) -> String {
     let dir = gate_dir.display();
     format!(
@@ -1836,7 +1840,7 @@ states:
     gates:
       release:
         type: command
-        command: 'touch {dir}/started; while [ ! -f {dir}/release ]; do sleep 0.05; done'
+        command: 'touch {dir}/started; i=0; while [ ! -f {dir}/release ] && kill -0 $PPID 2>/dev/null && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; [ -f {dir}/release ]'
         timeout: 60
     transitions:
       - target: work
@@ -1954,6 +1958,75 @@ impl Drop for PausedTick {
             let _ = child.wait();
         }
     }
+}
+
+/// The pids of the processes whose command line names `dir`, the test's own
+/// excluded.
+#[cfg(target_os = "linux")]
+fn processes_naming(dir: &Path) -> Vec<i32> {
+    let needle = dir.to_string_lossy().into_owned();
+    let me = std::process::id() as i32;
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if pid != me && String::from_utf8_lossy(&cmdline).contains(&needle) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// A test killed mid-tick never writes the release file, and its `koto next`
+/// dies with it. koto runs the gate in a process group of its own, so the
+/// gate shell lives on; with koto gone its timeout never fires, and the
+/// fixture's loop has to end by itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_gate_shell_ends_once_its_tick_is_killed() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    let gate = h.home.join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    std::fs::write(h.a.join("paused.md"), paused_template(&gate)).unwrap();
+    let out = h.koto(&h.a, &["init", NAME, "--template", "paused.md"], &[]);
+    assert!(out.ok(), "init: {}", out.describe());
+
+    let mut tick = PausedTick::start(&h, &gate);
+    assert!(
+        !processes_naming(&gate).is_empty(),
+        "no gate shell found while the tick held its gate"
+    );
+    // What a killed test binary leaves: koto gone, no release written.
+    let mut child = tick.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let started = std::time::Instant::now();
+    let mut left = processes_naming(&gate);
+    while !left.is_empty() && started.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        left = processes_naming(&gate);
+    }
+    for pid in &left {
+        // SAFETY: kill(2) on a pid this test found naming its own temp dir.
+        unsafe {
+            libc::kill(*pid, libc::SIGKILL);
+        }
+    }
+    assert!(
+        left.is_empty(),
+        "the gate shell outlived its test: pids {left:?} still name {}",
+        gate.display()
+    );
 }
 
 #[test]
