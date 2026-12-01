@@ -93,8 +93,8 @@ test fail on a refusal naming that id, not on an empty list.
 
 ### Reviewing a finished session's history
 
-After a harness session ends, a person or a script wants to know what it
-did in koto: it ran two workflows, one after the other. The read lists both,
+After a harness session ends, the developer who ran it wants to know what
+it did in koto: it ran two workflows, one after the other. The read lists both,
 says which is current and which ended, gives the terminal state the first
 one reached, and shows the second one's position with no total because its
 template branches.
