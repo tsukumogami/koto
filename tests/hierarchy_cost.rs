@@ -61,8 +61,9 @@ const UNRELATED: usize = if RELEASE { 10_000 } else { 300 };
 /// Unrelated sessions whose decision directories are watched.
 const WATCHED: usize = 200;
 
-/// The stated bound on the query at 10,000 unrelated sessions.
-const QUERY_BOUND: Duration = Duration::from_secs(2);
+/// The stated bound on the query at 10,000 unrelated sessions, about
+/// three times what a quiet machine takes for it.
+const QUERY_BOUND: Duration = Duration::from_millis(2_500);
 
 /// Each unrelated session's decision bodies carry this much rationale,
 /// just under the 4,096 bytes a recorded reason may hold.

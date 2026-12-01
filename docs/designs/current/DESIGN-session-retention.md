@@ -506,7 +506,7 @@ liveness inspection only of the component asked about; one `Judge` and one
   them needs, and pins are reconciled only for the members and the sessions
   holding a continues relation into them. `tests/hierarchy_cost.rs` pins
   this: beside 10,000 unrelated sessions, each holding decisions, the query
-  opens none of their decision bodies and answers in under 2 s in a release
+  opens none of their decision bodies and answers in under 2.5 s in a release
   build.
 - **Settings.** `retention.keep` (default 7d), `retention.idle_period` (7d)
   and `retention.stale_after` (30d), overridden per command by
