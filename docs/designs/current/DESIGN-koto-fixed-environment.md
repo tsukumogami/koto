@@ -710,13 +710,13 @@ Two adversaries, named because they get different answers.
 | Changing a live value (`GH_HOST`, a token, `TMPDIR`, `SSL_CERT_FILE`, a declared name) | -- | Not served by design: these carry credentials or have no reproduced bypass |
 | Writing a binary into a user-writable directory on the recorded `PATH`, or editing `~/.gitconfig` under the recorded `HOME` in place | -- | Not served: that's file tampering |
 | Editing the session header or log | -- | Not served |
-| `koto next --tick-path DIR` / `--tick-env NAME=VALUE` for one tick (koto#848) | -- | Bounded, not prevented: `DIR` must resolve under a root the host owner lists in the user config (`command_env.tick_path_roots`, empty by default) and outside the execution anchor; `NAME` is one of `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN`, and a `RUSTUP_TOOLCHAIN` holding `/` is refused. Each override is logged as a `command_env_override` event before any command runs, and reaches only that tick's commands |
+| `koto next --tick-path DIR` / `--tick-env NAME=VALUE` for one tick (koto#848) | -- | Bounded, not prevented: `DIR` must resolve under a root listed in the user config (`command_env.tick_path_roots`, empty by default) and outside the execution anchor. The roots are read from the config the ticking process's `KOTO_HOME` names, with `~/` expanded from its `HOME`, so they keep a project-supplied file or a mistake from reaching `PATH` but not the same user's own processes, which can edit that config anyway; `NAME` is one of `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN`, and a `RUSTUP_TOOLCHAIN` holding `/` is refused. Each override is logged as a `command_env_override` event before any command runs, and reaches only that tick's commands |
 
 The property this design gives is: *a session's `PATH`, `HOME` and
 `XDG_CONFIG_HOME` can't change after creation, and shell and git/gh config
 injection names never reach its commands.* A tick's `--tick-path` and
 `--tick-env` add to what one tick's commands get without changing the record,
-and only within the named set and the host owner's roots. It doesn't promise that an agent
+and only within the named set and the user config's roots. It doesn't promise that an agent
 which also creates the session can't widen it. The documentation (R17) states
 this table.
 

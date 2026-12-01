@@ -2831,8 +2831,11 @@ pub fn run(app: App) -> Result<()> {
             tick_path,
             decider,
         } => {
-            // A tick's override is checked before anything reads or writes
-            // the session, so a refused one runs nothing (koto#848).
+            // A tick's names, values and roots are checked before anything
+            // reads or writes the session (koto#848). The anchor check waits
+            // in handle_next for the execution anchor; by then a session
+            // from an earlier koto may have adopted its anchor or
+            // environment, but no command has started.
             let tick_override = match tick_override_from_flags(&tick_env, tick_path.as_deref()) {
                 Ok(o) => o,
                 Err(message) => {
@@ -7428,6 +7431,10 @@ fn handle_next(
                 exit_with_error_code(json, ne.code.exit_code());
             }
         }
+        // Logged before the gate evaluator, any --to guard or any action
+        // runs, so every command the override reaches comes after its
+        // record in the log. A tick that then starts no command still
+        // leaves the event.
         let payload = EventPayload::CommandEnvOverride(crate::engine::types::CommandEnvOverride {
             state: machine_state.current_state.clone(),
             path_prepend: tick_override.path_prepend.clone(),

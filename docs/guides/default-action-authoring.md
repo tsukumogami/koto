@@ -372,8 +372,9 @@ different values, start a new session: `koto cancel --cleanup <name>`, then `kot
 --tick-env NAME=VALUE` sets `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL` or `RUSTUP_TOOLCHAIN`, and
 `koto next --tick-path DIR` puts a directory first on `PATH`, for the gates and actions that
 tick starts and no later tick's. No other name can be passed this way, and `DIR` must resolve
-under a root the host owner lists in the user config's `command_env.tick_path_roots` (empty by
-default) and outside the execution anchor. The override is logged as a `command_env_override`
+under a root listed in the user config's `command_env.tick_path_roots` (empty by default) and
+outside the execution anchor. The roots keep a project file or a mistake off `PATH`, not the
+same user's own processes, which can edit that config. The override is logged as a `command_env_override`
 event before any command runs. A tick without the flags names on stderr the caller's `PATH` or
 build settings its commands won't get. See [Overriding one tick's toolchain or build
 settings](cli-usage.md#overriding-one-ticks-toolchain-or-build-settings).
