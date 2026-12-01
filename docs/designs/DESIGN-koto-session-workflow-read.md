@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   koto records that an agent harness session ran a workflow only inside the
   workflow, as a held-by link to the session's anchor, so nothing under the
@@ -8,14 +8,38 @@ problem: |
   has to scan every session in the store and then rebuild each workflow's
   current state, transitions and position from its log and template by hand,
   where the phase list koto already projects can't serve as a path length.
+decision: |
+  hold() writes a small pointer, ctx/koto/holds/<workflow>, under each anchor
+  it holds a workflow through, whenever the pointer is missing, and anchors
+  created as new or as successors carry holds_recorded in their header. A new
+  library function, chain::session_workflows, and the verb koto session
+  workflows --harness-session <ID> walk the anchor family by name, list each
+  anchor's holds, verify every pointer against the workflow's own held-by
+  link, and return each workflow's current state, its transitions with their
+  logged times, and its position: n of m on a fixed path by a
+  single-successor rule, route depth with no total elsewhere. Workflows are
+  ordered by first hold, one is named current, removed ones are marked, and
+  families older than the record are flagged rather than scanned.
+rationale: |
+  A pointer under the anchor makes the read's cost follow the harness session
+  instead of the store, for one stat on a tick that finds it and one write on
+  a tick that doesn't, and it doesn't touch retention, hierarchy edges or the
+  activity record. A bounded scan costs seconds per call on a large store and
+  goes silently partial at its cap; a context-store key would suppress the
+  anchor's activity record. Flagging old families keeps every poll cheap where
+  a fallback scan would charge the long-running sessions most. The read joins
+  the forward-read family's module and settles that design's open points for
+  every entry point, so koto has one read contract.
 upstream: docs/prds/PRD-koto-session-workflow-read.md
+user_visible_surface: true
+decision_provenance: inline-resolved
 ---
 
 # DESIGN: Reading a harness session's workflow and position
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
