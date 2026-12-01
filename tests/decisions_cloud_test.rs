@@ -1526,3 +1526,95 @@ fn a_session_with_no_local_id_is_resolved_at_most_once_per_read() {
         }
     }
 }
+
+/// The read-deadline refusal a run printed: its stdout is that one JSON
+/// line, `code` `read_deadline`, and nothing else.
+fn deadline_refusal(out: &Out) -> serde_json::Value {
+    match serde_json::from_str::<serde_json::Value>(out.stdout.trim_end()) {
+        Ok(v) if v["code"] == "read_deadline" => v,
+        _ => panic!(
+            "expected stdout to be only the read-deadline refusal (the bucket didn't answer \
+             for its sessions in time), exit {:?}\nstdout: {}\nstderr: {}",
+            out.code, out.stdout, out.stderr
+        ),
+    }
+}
+
+/// koto#846: a read-only decisions command ends within the bound its
+/// caller sets with `--deadline-secs`, however slowly the bucket answers.
+/// Past it the command prints only an error naming the cause, and exits 4. Before the fix nothing bounded the read as a
+/// whole: a listing the bucket never answered held `show` and `list` for
+/// as long as the transport's own timeouts and retries took, and a store's
+/// worth of slow listings for hours.
+#[test]
+fn a_read_past_its_deadline_exits_4_naming_the_unanswered_sessions() {
+    use std::time::{Duration, Instant};
+
+    let s3 = FakeS3::start(BUCKET);
+    let shared = tempfile::TempDir::new().unwrap();
+    let ws = workspace(shared.path());
+    let host = Host::new(&s3);
+    host.ok(&ws, &["init", NAME, "--template", TEMPLATE_FILE]);
+    for i in 0..UNRELATED {
+        host.ok(
+            &ws,
+            &["init", &format!("other-{i}"), "--template", TEMPLATE_FILE],
+        );
+    }
+    let out = host.record(&ws, "what=a");
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+
+    let show = ["decisions", "show", NAME, "000000000001"];
+    let list = ["decisions", "list", NAME, "--format", "v1"];
+    let open = ["decisions", "open", "--person", "owner"];
+    // Not a question's identity: the refusal is the same with the flag.
+    let content = ["decisions", "content", "read", "w/000000000001"];
+
+    // A healthy bucket: the flag changes neither the output nor the exit.
+    for args in [&show[..], &list[..], &open[..], &content[..]] {
+        let plain = host.run(&ws, args);
+        let bounded: Vec<&str> = args
+            .iter()
+            .copied()
+            .chain(["--deadline-secs", "60"])
+            .collect();
+        let bounded = host.run(&ws, &bounded);
+        assert_eq!(
+            (bounded.code, &bounded.stdout),
+            (plain.code, &plain.stdout),
+            "{args:?} with --deadline-secs\n{}",
+            bounded.stderr
+        );
+    }
+
+    // The bucket never answers a listing of the named session's decisions.
+    s3.stall(
+        "LIST",
+        &format!("{}/{NAME}/ctx/koto/decisions/", prefix_of(&ws)),
+        Duration::from_secs(60),
+    );
+    for args in [&show[..], &list[..]] {
+        let bounded: Vec<&str> = args
+            .iter()
+            .copied()
+            .chain(["--deadline-secs", "2"])
+            .collect();
+        let started = Instant::now();
+        let out = host.run(&ws, &bounded);
+        let took = started.elapsed();
+        let refusal = deadline_refusal(&out);
+        assert!(
+            took < Duration::from_secs(10),
+            "{args:?} took {took:?} under a 2 s deadline"
+        );
+        assert_eq!(out.code, Some(4), "{args:?}\n{}", out.stderr);
+        assert_eq!(refusal["command"], args[..2].join(" "), "{refusal}");
+        assert_eq!(refusal["deadline_secs"], 2, "{refusal}");
+        assert_eq!(refusal["sessions_unanswered"], 1, "{refusal}");
+        let message = refusal["error"].as_str().unwrap();
+        assert!(
+            message.contains("the bucket didn't answer for 1 of the 1 sessions"),
+            "{message}"
+        );
+    }
+}

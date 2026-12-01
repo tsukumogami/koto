@@ -200,8 +200,17 @@ impl Asked {
 const SCAN_WORKERS: usize = 16;
 
 /// Run `jobs` with [`SCAN_WORKERS`] threads at most, returning each result
-/// with its job.
+/// with its job, in the jobs' order. Each job is one session's bucket read,
+/// so it also reports them to a read's deadline, which names the sessions
+/// the bucket hadn't answered for when it passed; when no deadline is armed
+/// that reporting does nothing.
 fn concurrently<J: Sync, R: Send>(jobs: Vec<J>, run: impl Fn(&J) -> R + Sync) -> Vec<(J, R)> {
+    crate::read_deadline::sessions_asked(jobs.len());
+    let run = |j: &J| {
+        let r = run(j);
+        crate::read_deadline::session_answered();
+        r
+    };
     if jobs.len() <= 1 {
         return jobs
             .into_iter()
@@ -1392,6 +1401,24 @@ mod tests {
     use super::*;
     use crate::decisions::chain::{ChainLink, ChainSnapshot};
     use crate::decisions::decider::{Entering, Source, Sourced};
+
+    /// koto#846: the deadline's counting inside `concurrently` changes
+    /// neither what it returns nor the order, and counts nothing when no
+    /// deadline is armed (no unit test arms one).
+    #[test]
+    fn concurrently_keeps_its_results_and_order_and_counts_nothing_unarmed() {
+        let jobs: Vec<usize> = (0..40).collect();
+        let out = concurrently(jobs.clone(), |j| {
+            // Later jobs finish first, so the threads complete out of order.
+            std::thread::sleep(std::time::Duration::from_micros((40 - *j as u64) * 50));
+            j * 3
+        });
+        let expected: Vec<(usize, usize)> = jobs.iter().map(|j| (*j, j * 3)).collect();
+        assert_eq!(out, expected);
+        assert_eq!(concurrently(vec![7usize], |j| j + 1), vec![(7, 8)]);
+        assert!(concurrently(Vec::<usize>::new(), |j| *j).is_empty());
+        assert_eq!(crate::read_deadline::counts(), (0, 0));
+    }
 
     fn session_decider(s: &str) -> Decider {
         Decider::Session {
