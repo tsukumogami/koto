@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Accepted
+status: Planned
 problem: |
   koto records that an agent harness session ran a workflow only inside the
   workflow, as a held-by link to the session's anchor, so nothing under the
@@ -39,7 +39,7 @@ decision_provenance: inline-resolved
 
 ## Status
 
-Accepted
+Planned
 
 ## Context and Problem Statement
 
