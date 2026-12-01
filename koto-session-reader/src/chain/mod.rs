@@ -5,7 +5,10 @@
 //! run, and where is each one", for `koto session workflows` and for any
 //! program that links this crate, through one [`ChainSource`]. A source
 //! reads one store: [`crate::source::LocalDirSource`] reads a sessions
-//! directory, koto's own or the cloud backend's local mirror of it.
+//! directory, koto's own or the cloud backend's local mirror of it, and
+//! koto's `BucketChainSource` reads the cloud bucket. Both parse links and
+//! pointers through [`LinkRecord::parse`] and [`Pointer::parse`], so the
+//! same objects read the same from either.
 //!
 //! The read starts from the anchor `anchor-<ID>`, follows its successors
 //! `-s2`, `-s3` and on by name, lists each anchor's holds pointers
@@ -27,7 +30,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::engine::types::{
     parse_timestamp_to_systemtime, Event, EventPayload, SessionKind, StateFileHeader,
@@ -248,6 +251,30 @@ pub struct Pointer {
     pub at: Option<String>,
 }
 
+/// A pointer body: `{"v": 1, "holder_session_id": ..., "at": ...}`.
+#[derive(Deserialize)]
+struct PointerFields {
+    #[allow(dead_code)]
+    v: u32,
+    holder_session_id: String,
+    #[serde(default)]
+    at: Option<String>,
+}
+
+impl Pointer {
+    /// The pointer named `holder` whose body is `bytes`, or `None` when the
+    /// body isn't a pointer body. Every source parses a pointer here, so a
+    /// body reads the same from any store.
+    pub fn parse(holder: &str, bytes: &[u8]) -> Option<Pointer> {
+        let body: PointerFields = serde_json::from_slice(bytes).ok()?;
+        Some(Pointer {
+            holder: holder.to_string(),
+            holder_session_id: body.holder_session_id,
+            at: body.at,
+        })
+    }
+}
+
 /// One session's pointers in one area.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PointerListing {
@@ -268,6 +295,39 @@ pub struct LinkRecord {
     pub peer: String,
     pub peer_session_id: Option<String>,
     pub at: Option<String>,
+}
+
+/// A link body's fields this read uses. Every other field is ignored.
+#[derive(Deserialize)]
+struct LinkFields {
+    v: u32,
+    session: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    at: Option<String>,
+}
+
+impl LinkRecord {
+    /// The link whose body is `bytes`, or `None` when the body isn't a
+    /// link body. Every source parses a link here, so a body reads the same
+    /// from any store.
+    pub fn parse(bytes: &[u8]) -> Option<LinkRecord> {
+        let body: LinkFields = serde_json::from_slice(bytes).ok()?;
+        Some(LinkRecord {
+            v: body.v,
+            peer: body.session,
+            peer_session_id: body.session_id,
+            at: body.at,
+        })
+    }
+}
+
+/// Whether `name` can name a session: the session-name grammar, and no
+/// `~`, which marks a directory koto set aside. Every source checks a name
+/// here before it joins it into a path or a key.
+pub fn is_session_name(name: &str) -> bool {
+    crate::session::validate::validate_session_id(name).is_ok() && !name.contains('~')
 }
 
 /// The fields of the host's finished record for a removed session that

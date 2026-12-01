@@ -11,9 +11,14 @@
 use std::ffi::OsString;
 
 use koto_session_reader::chain::{
-    self, PositionState, ReadError, ReadState, Stop, WorkflowEntry, WorkflowsOptions, WorkflowsRead,
+    self, ChainSource, PositionState, ReadError, ReadState, Stop, WorkflowEntry, WorkflowsOptions,
+    WorkflowsRead,
 };
 use koto_session_reader::source::LocalDirSource;
+
+use crate::session::chain_source::BucketChainSource;
+use crate::session::cloud::CloudBackend;
+use crate::session::local::repo_id;
 
 use super::{EXIT_CALLER_ERROR, EXIT_INFRASTRUCTURE};
 
@@ -71,16 +76,23 @@ pub(super) fn refuse_usage(err: &clap::Error) -> ! {
     refuse(&message, None, EXIT_CALLER_ERROR)
 }
 
-/// The sessions directory this host's koto uses, opened for reading: the
-/// local store, or the cloud backend's local mirror. Templates are read
-/// only from the cache koto itself compiles them into.
-fn open_store() -> anyhow::Result<LocalDirSource> {
+/// The store the configured backend keeps, opened for reading: the local
+/// sessions directory, or under the cloud backend the bucket, under this
+/// directory's workspace prefix, through a read-only reader. Templates are
+/// read only from the cache koto itself compiles them into, and finished
+/// records from this host's sessions directory, on either backend.
+fn open_store() -> anyhow::Result<Box<dyn ChainSource>> {
     let (dir, cloud) = super::session::needed_store()?;
-    let source = match cloud {
-        None => LocalDirSource::new(dir)?,
-        Some(_) => LocalDirSource::mirror(dir)?,
+    let cache = crate::cache::cache_dir();
+    let Some(cloud) = cloud else {
+        return Ok(Box::new(
+            LocalDirSource::new(dir)?.with_template_cache(cache),
+        ));
     };
-    Ok(source.with_template_cache(crate::cache::cache_dir()))
+    let prefix = repo_id(&std::env::current_dir()?)?;
+    let host = LocalDirSource::mirror(dir.clone())?.with_template_cache(cache);
+    let bucket = CloudBackend::bucket_reader(dir, &cloud)?;
+    Ok(Box::new(BucketChainSource::new(bucket, prefix, host)))
 }
 
 /// Handle `koto session workflows --harness-session <ID> [--json]`.
@@ -110,7 +122,7 @@ pub fn handle(harness: Option<&str>, json: bool) -> anyhow::Result<()> {
             EXIT_INFRASTRUCTURE,
         ),
     };
-    let read = match chain::session_workflows(&source, harness, WorkflowsOptions::default()) {
+    let read = match chain::session_workflows(&*source, harness, WorkflowsOptions::default()) {
         Ok(read) => read,
         Err(ReadError::UnknownName(_)) => {
             refuse("unknown harness session", Some(harness), EXIT_UNKNOWN)

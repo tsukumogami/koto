@@ -1595,6 +1595,74 @@ fn on_the_cloud_backend_the_pointer_is_one_put_and_then_costs_nothing() {
     assert_eq!(s3.object(&key).unwrap(), body);
 }
 
+#[test]
+fn on_the_cloud_backend_the_read_lists_what_the_bucket_holds() {
+    let s3 = fake_s3::FakeS3::start(BUCKET);
+    let root = TempDir::new().unwrap();
+    let mk = |p: PathBuf| {
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::canonicalize(p).unwrap()
+    };
+    let home = mk(root.path().join("home"));
+    let ws = mk(root.path().join("ws"));
+    std::fs::write(ws.join("chain.md"), TEMPLATE).unwrap();
+    let run = |args: &[&str], anchor: &str| cloud_run(&s3, &home, &ws, args, anchor);
+    ok(
+        run(
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session",
+                "h1",
+                "--source",
+                "startup",
+            ],
+            "",
+        ),
+        "anchor open",
+    );
+    ok(
+        run(&["init", "w1", "--template", "chain.md"], "anchor-h1"),
+        "init",
+    );
+
+    // The mirror's copy of the workflow is gone: only the bucket has it.
+    std::fs::remove_dir_all(home.join(".koto/sessions/w1")).unwrap();
+    s3.clear_requests();
+    let out = ok(
+        run(
+            &["session", "workflows", "--harness-session", "h1", "--json"],
+            "",
+        ),
+        "workflows",
+    );
+    let read: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(read["store"], "bucket");
+    assert_eq!(read["complete"], true, "{read}");
+    assert_eq!(names(&read), ["w1"]);
+    assert_eq!(read["workflows"][0]["read"], "ok", "{read}");
+    assert_eq!(read["current"], "w1");
+
+    // The holds area is listed in the bucket, under this workspace's prefix,
+    // and the read writes nothing there.
+    let p = prefix_of(&ws);
+    let requests = s3.requests();
+    let holds = format!("{p}/anchor-h1/ctx/koto/holds/");
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.list_prefix.as_deref() == Some(holds.as_str())),
+        "{requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| !matches!(r.method.as_str(), "PUT" | "POST" | "DELETE")),
+        "{requests:?}"
+    );
+}
+
 // ===== Refusals =====
 
 #[test]

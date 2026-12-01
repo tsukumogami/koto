@@ -405,10 +405,15 @@ Two limits are part of the promise:
 answers which workflows the agent session with harness session id `id`
 ran, and `koto session workflows --harness-session <id> --json` prints
 the same answer. A `LocalDirSource` is a source: `LocalDirSource::new`
-for koto's sessions directory, `LocalDirSource::mirror` for the cloud
-backend's local mirror. The read follows records by name and lists no
-directory other than an anchor's holds; it writes, locks and records
-nothing.
+for koto's sessions directory (`store: "local"`), `LocalDirSource::mirror`
+for the cloud backend's local mirror (`store: "local_mirror"`). The
+command reads the store its backend keeps: the sessions directory on the
+local backend, and on the cloud backend the bucket itself, under the
+workspace prefix of the directory it runs in (`store: "bucket"`), so it
+sees what other hosts wrote there and never trails it. On either backend
+templates and finished records are this host's own files. The read
+follows records by name and lists no directory other than an anchor's
+holds; it writes, locks and records nothing.
 
 The records it reads, promised as the items above are:
 
@@ -421,7 +426,10 @@ The records it reads, promised as the items above are:
    under that successor, and the closed anchor is left as it was.
 2. **Holds pointers.** A file `<anchor dir>/ctx/koto/holds/<W>` says the
    anchor held workflow `<W>`. Its body is a JSON object with `v`,
-   `holder_session_id` and `at`, at most 4 KiB.
+   `holder_session_id` and `at`, at most 4 KiB. In the bucket the key
+   adds the writer's workspace prefix, `<anchor's prefix>/<anchor>/ctx/koto/holds/<writer's prefix>/<W>`;
+   the bucket read follows only a pointer its own workspace prefix wrote,
+   and counts any other entry in `refused` without reading under it.
 3. **Held-by links.** A file
    `<workflow dir>/ctx/koto/links/held-by/<anchor>` whose body's
    `session` names that anchor bears a pointer out. A pointer without one

@@ -7467,6 +7467,9 @@ pub mod workspace_read;
 #[path = "cloud_continues.rs"]
 mod continues;
 
+#[path = "cloud_chain.rs"]
+mod chain;
+
 #[path = "cloud_supersede.rs"]
 mod supersede;
 pub(crate) use supersede::{

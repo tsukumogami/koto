@@ -23,38 +23,16 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 use super::{
-    Budget, ChainSource, FinishedRecord, LinkKind, LinkRecord, Pointer, PointerArea,
-    PointerListing, ReadError, SessionLog, StoreKind, LISTING_PAGE, MAX_OBJECT_BYTES,
+    is_session_name, Budget, ChainSource, FinishedRecord, LinkKind, LinkRecord, Pointer,
+    PointerArea, PointerListing, ReadError, SessionLog, StoreKind, LISTING_PAGE, MAX_OBJECT_BYTES,
 };
 use crate::engine::persistence::is_template_hash;
 use crate::fs_read::{read_store_file, ReadMode};
-use crate::session::validate::validate_session_id;
 use crate::source::{
     read_session_events_capped, LocalDirSource, SessionReadCategory, SessionSource, CTX_DIR,
     STATE_LOG_READ_CAP, TEMPLATE_READ_CAP,
 };
 use crate::template::types::PathTemplate;
-
-/// A link body's fields this read uses. Every other field is ignored.
-#[derive(Deserialize)]
-struct LinkFields {
-    v: u32,
-    session: String,
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    at: Option<String>,
-}
-
-/// A pointer body: `{"v": 1, "holder_session_id": ..., "at": ...}`.
-#[derive(Deserialize)]
-struct PointerFields {
-    #[allow(dead_code)]
-    v: u32,
-    holder_session_id: String,
-    #[serde(default)]
-    at: Option<String>,
-}
 
 /// A finished record's fields this read uses. Every other field, `result`
 /// included, is ignored.
@@ -97,12 +75,6 @@ fn object_category(err: &std::io::Error) -> &'static str {
         ErrorKind::PermissionDenied => "not readable",
         _ => "unreadable",
     }
-}
-
-/// Whether `name` can name a session: the session-name grammar, and no
-/// `~`, which marks a directory koto set aside.
-fn is_session_name(name: &str) -> bool {
-    validate_session_id(name).is_ok() && !name.contains('~')
 }
 
 impl LocalDirSource {
@@ -243,14 +215,9 @@ impl ChainSource for LocalDirSource {
         let Some(bytes) = self.read_object(&rel, budget)? else {
             return Ok(None);
         };
-        let body: LinkFields =
-            serde_json::from_slice(&bytes).map_err(|_| unreadable("malformed", &rel))?;
-        Ok(Some(LinkRecord {
-            v: body.v,
-            peer: body.session,
-            peer_session_id: body.session_id,
-            at: body.at,
-        }))
+        LinkRecord::parse(&bytes)
+            .map(Some)
+            .ok_or_else(|| unreadable("malformed", &rel))
     }
 
     fn pointers(
@@ -326,19 +293,15 @@ impl ChainSource for LocalDirSource {
         let mut pointers = Vec::with_capacity(names.len());
         for holder in names {
             let path = format!("{rel}/{holder}");
-            let body = match self.read_object(&path, budget) {
+            let pointer = match self.read_object(&path, budget) {
                 // Gone since the listing: nothing to refuse.
                 Ok(None) => continue,
-                Ok(Some(bytes)) => serde_json::from_slice::<PointerFields>(&bytes).ok(),
+                Ok(Some(bytes)) => Pointer::parse(&holder, &bytes),
                 Err(_) if budget.spent() => return Err(ReadError::over_budget(&path)),
                 Err(_) => None,
             };
-            match body {
-                Some(body) => pointers.push(Pointer {
-                    holder,
-                    holder_session_id: body.holder_session_id,
-                    at: body.at,
-                }),
+            match pointer {
+                Some(pointer) => pointers.push(pointer),
                 None => refused = refused.saturating_add(1),
             }
         }
