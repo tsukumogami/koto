@@ -244,9 +244,8 @@ fn external_consumer_treats_audit_events_as_unknown() {
             "state": "dispatch",
             "fields": { "kind": kind }
         });
-        let parsed: ExternalConsumerPayload = serde_json::from_value(payload_json).expect(
-            "external consumer must deserialize reserved kinds as Unknown without panic",
-        );
+        let parsed: ExternalConsumerPayload = serde_json::from_value(payload_json)
+            .expect("external consumer must deserialize reserved kinds as Unknown without panic");
         assert_eq!(parsed, ExternalConsumerPayload::Unknown);
     }
 }
