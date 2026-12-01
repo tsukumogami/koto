@@ -414,7 +414,9 @@ The records it reads, promised as the items above are:
 
 1. **Anchors.** The anchor for `id` is the session `anchor-<id>`, whose
    header has `kind: "anchor"`. Its successors are `anchor-<id>-s2`,
-   `-s3` and on; the family ends at the first name with no session.
+   `-s3` and on; the family ends at the first name with no session. An
+   anchor whose header has `holds_recorded: true` records a pointer for
+   every workflow it holds.
 2. **Holds pointers.** A file `<anchor dir>/ctx/koto/holds/<W>` says the
    anchor held workflow `<W>`. Its body is a JSON object with `v`,
    `holder_session_id` and `at`, at most 4 KiB.
@@ -427,6 +429,9 @@ The records it reads, promised as the items above are:
    `states.<name>.failure` and `states.<name>.transitions[].target`, to
    tell whether the template is one fixed path. Those fields are
    promised for this read alongside `states.<name>.terminal`.
+5. **Finished records.** For a workflow whose state file is gone, the
+   host's `<sessions dir>/.finished/<name>.json`, at most 64 KiB, of which
+   this read uses `name`, `session_id`, `state` and `finished_at`.
 
 The answer is one JSON object at `"v": 1`, with exactly the keys `v`,
 `harness_session`, `store`, `complete`, `stop`, `refused`, `anchors`,

@@ -252,6 +252,20 @@ fn workflows(dir: &Path, harness: &str) -> Value {
     serde_json::from_str(&out.stdout).unwrap()
 }
 
+/// Take `holds_recorded` off `anchor`'s header, as a previous release
+/// would have written it.
+fn strip_holds_mark(dir: &Path, anchor: &str) {
+    let path = sessions(dir)
+        .join(anchor)
+        .join(format!("koto-{anchor}.state.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut head: Value = serde_json::from_str(&lines[0]).unwrap();
+    head.as_object_mut().unwrap().remove("holds_recorded");
+    lines[0] = head.to_string();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+}
+
 fn keys(value: &Value) -> BTreeSet<&str> {
     value
         .as_object()
@@ -301,12 +315,12 @@ fn a_workflow_reads_with_its_state_transitions_and_position() {
     assert_eq!(read["harness_session"], "h1");
     assert_eq!(read["store"], "local");
     assert_eq!(read["refused"], 0);
-    // No anchor records its holds yet, so the read can't say it's whole.
-    assert_eq!(read["complete"], false);
-    assert_eq!(read["stop"], "pointers_predate_record");
+    // An anchor opened as new records its holds, so the read is whole.
+    assert_eq!(read["complete"], true);
+    assert_eq!(read["stop"], Value::Null);
     assert_eq!(
         read["anchors"],
-        json!([{ "name": "anchor-h1", "holds": "predates_record" }])
+        json!([{ "name": "anchor-h1", "holds": "recorded" }])
     );
     assert_eq!(read["current"], "w1");
 
@@ -382,6 +396,14 @@ fn the_text_form_prints_a_line_per_workflow_and_why_it_is_incomplete() {
         "text",
     );
     assert!(out.stderr.is_empty(), "{}", out.stderr);
+    assert_eq!(out.stdout, "w1\tc\t3/5\tcurrent\n");
+
+    // An anchor a previous release opened carries no mark.
+    strip_holds_mark(dir, "anchor-h1");
+    let out = ok(
+        run(dir, &["session", "workflows", "--harness-session", "h1"]),
+        "text",
+    );
     assert_eq!(
         out.stdout,
         "w1\tc\t3/5\tcurrent\nincomplete: pointers_predate_record\n"
@@ -500,11 +522,13 @@ fn an_anchor_with_no_workflows_reads_an_empty_list() {
     assert_eq!(read["workflows"], json!([]));
     assert_eq!(read["current"], Value::Null);
 
+    assert_eq!(read["complete"], true);
+
     let out = ok(
         run(dir, &["session", "workflows", "--harness-session", "h1"]),
         "text",
     );
-    assert_eq!(out.stdout, "incomplete: pointers_predate_record\n");
+    assert_eq!(out.stdout, "");
 }
 
 // ===== The writer =====
@@ -1054,6 +1078,292 @@ fn two_harness_sessions_read_apart() {
         after["workflows"][0]["first_held_at"],
         pointer_at(dir, "anchor-other", "o1")
     );
+}
+
+// ===== Damaged, removed and earlier data =====
+//
+// Each case asserts only the fields it is about, so later work on limits
+// and on the bucket read doesn't have to rewrite them.
+
+/// The entry for `name` in `read`.
+fn entry<'a>(read: &'a Value, name: &str) -> &'a Value {
+    read["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == name)
+        .unwrap_or_else(|| panic!("{name} isn't listed: {read}"))
+}
+
+/// The compiled template `name`'s log records.
+fn compiled_template(dir: &Path, name: &str) -> PathBuf {
+    let init = log_lines(dir, name)
+        .into_iter()
+        .find(|e| e["type"] == "workflow_initialized")
+        .unwrap();
+    PathBuf::from(init["payload"]["template_path"].as_str().unwrap())
+}
+
+/// `a` and `b` held by `anchor-h1`, each on its own compiled template, with
+/// `a` ticked last so that, undamaged, it is current.
+fn two_held(dir: &Path) {
+    // A body of its own, so `a`'s compiled template isn't `b`'s.
+    let own = TEMPLATE.replace("\nA.\n", "\nA, on its own template.\n");
+    std::fs::write(dir.join("chain-a.md"), own).unwrap();
+    open(dir, "h1");
+    let template = dir.join("chain-a.md");
+    ok(
+        run_env(
+            dir,
+            &["init", "a", "--template", template.to_str().unwrap()],
+            &[("KOTO_ANCHOR", "anchor-h1")],
+        ),
+        "init a",
+    );
+    pause();
+    ok(init_under(dir, "b", "anchor-h1"), "init b");
+    pause();
+    tick(dir, "b", "anchor-h1", 1);
+    pause();
+    tick(dir, "a", "anchor-h1", 1);
+    assert_ne!(compiled_template(dir, "a"), compiled_template(dir, "b"));
+    assert_eq!(workflows(dir, "h1")["current"], "a");
+}
+
+#[test]
+fn a_family_opened_by_this_release_is_complete() {
+    let tmp = setup();
+    let dir = tmp.path();
+    two_held(dir);
+    let read = workflows(dir, "h1");
+    assert_eq!(read["anchors"][0]["holds"], "recorded");
+    assert_eq!(read["stop"], Value::Null);
+    assert_eq!(read["complete"], true);
+}
+
+#[test]
+fn a_reopened_anchor_predates_the_record() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    ok(run(dir, &["session", "cleanup", "anchor-h1"]), "cleanup");
+    ok(
+        run(
+            dir,
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session",
+                "h1",
+                "--source",
+                "compact",
+            ],
+        ),
+        "anchor open --source compact",
+    );
+    assert_eq!(header(dir, "anchor-h1").get("holds_recorded"), None);
+    let read = workflows(dir, "h1");
+    assert_eq!(read["anchors"][0]["holds"], "predates_record");
+    assert_eq!(read["stop"], "pointers_predate_record");
+    assert_eq!(read["complete"], false);
+}
+
+#[test]
+fn a_damaged_template_lists_the_workflow_partial_and_leaves_the_rest() {
+    let tmp = setup();
+    let dir = tmp.path();
+    two_held(dir);
+    let b_before = entry(&workflows(dir, "h1"), "b").clone();
+    let compiled = compiled_template(dir, "a");
+    let original = std::fs::read(&compiled).unwrap();
+
+    for what in ["deleted", "invalid JSON", "over 32 MiB"] {
+        match what {
+            "deleted" => std::fs::remove_file(&compiled).unwrap(),
+            "invalid JSON" => std::fs::write(&compiled, "{").unwrap(),
+            _ => {
+                let mut big = original.clone();
+                big.resize((32 << 20) + 1, b' ');
+                std::fs::write(&compiled, big).unwrap()
+            }
+        }
+        let read = workflows(dir, "h1");
+        let a = entry(&read, "a");
+        assert_eq!(a["read"], "partial", "{what}: {a}");
+        assert_eq!(a["unreadable"], json!(["template"]), "{what}");
+        assert_eq!(a["current_state"], "b", "{what}");
+        assert_eq!(a["transitions"].as_array().map(Vec::len), Some(2), "{what}");
+        assert_eq!(a["position"]["state"], "unknown", "{what}");
+        assert_eq!(entry(&read, "b"), &b_before, "{what}");
+        assert_eq!(read["current"], "b", "{what}");
+        std::fs::write(&compiled, &original).unwrap();
+    }
+}
+
+#[test]
+fn a_damaged_log_or_link_names_the_part_and_is_never_current() {
+    let tmp = setup();
+    let dir = tmp.path();
+    two_held(dir);
+    let b_before = entry(&workflows(dir, "h1"), "b").clone();
+
+    let link = sessions(dir).join("a/ctx/koto/links/held-by/anchor-h1");
+    let link_body = std::fs::read(&link).unwrap();
+    std::fs::write(&link, "{").unwrap();
+    let read = workflows(dir, "h1");
+    let a = entry(&read, "a");
+    assert_eq!(a["read"], "partial");
+    assert_eq!(a["unreadable"], json!(["link"]));
+    assert_eq!(entry(&read, "b"), &b_before);
+    assert_eq!(read["current"], "b");
+    std::fs::write(&link, link_body).unwrap();
+
+    let log = sessions(dir).join("a/koto-a.state.jsonl");
+    std::fs::write(&log, "not a log\n").unwrap();
+    let read = workflows(dir, "h1");
+    let a = entry(&read, "a");
+    assert_eq!(a["read"], "partial");
+    assert_eq!(a["unreadable"], json!(["log"]));
+    assert_eq!(entry(&read, "b"), &b_before);
+    assert_eq!(read["current"], "b");
+}
+
+#[test]
+fn a_removed_workflow_takes_its_finished_record_only_when_it_names_the_held_session() {
+    let tmp = setup();
+    let dir = tmp.path();
+    two_held(dir);
+    // Lone, so koto removes it at its terminal: its held-by link is the
+    // only edge it has.
+    std::fs::remove_dir_all(sessions(dir).join("b/ctx/koto/links/held-by")).unwrap();
+    // From `b` to `d`, kept; then to `e`, the terminal, without the flag.
+    for _ in 0..2 {
+        go(dir, "b");
+    }
+    ok(
+        run(dir, &["next", "b", "--with-data", r#"{"status":"go"}"#]),
+        "next to the terminal",
+    );
+    assert!(!sessions(dir).join("b").exists(), "koto kept b");
+    let record_path = sessions(dir).join(".finished/b.json");
+    let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+
+    let read = workflows(dir, "h1");
+    let b = entry(&read, "b");
+    assert_eq!(b["read"], "removed");
+    assert_eq!(b["current_state"], "e");
+    assert_eq!(b["terminal"], true);
+    assert_eq!(b["finished_at"], record["finished_at"]);
+    assert_ne!(read["current"], "b");
+
+    // A record for another session of the name, or one naming another
+    // name, says nothing about the session the pointer held.
+    let original = std::fs::read(&record_path).unwrap();
+    let mut other = record.clone();
+    other["session_id"] = json!("another-session");
+    let mut renamed = record.clone();
+    renamed["name"] = json!("c");
+    for planted in [other, renamed] {
+        std::fs::write(&record_path, planted.to_string()).unwrap();
+        let b = entry(&workflows(dir, "h1"), "b").clone();
+        assert_eq!(b["read"], "removed");
+        assert_eq!(b["current_state"], Value::Null);
+        assert_eq!(b["terminal"], Value::Null);
+        assert_eq!(b["finished_at"], Value::Null);
+    }
+    std::fs::write(&record_path, original).unwrap();
+
+    // No record at all.
+    std::fs::remove_file(&record_path).unwrap();
+    let b = entry(&workflows(dir, "h1"), "b").clone();
+    assert_eq!(b["read"], "removed");
+    assert_eq!(b["current_state"], Value::Null);
+    assert_eq!(b["terminal"], Value::Null);
+    assert_eq!(b["finished_at"], Value::Null);
+}
+
+#[test]
+fn a_workflow_created_again_under_its_name_is_held_from_its_creation() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    ok(init_under(dir, "w", "anchor-h1"), "init w");
+    let first_id = header(dir, "w")["session_id"].clone();
+    pause();
+    ok(init_under(dir, "x", "anchor-h1"), "init x");
+    pause();
+    ok(run(dir, &["session", "cleanup", "w"]), "cleanup w");
+    pause();
+    ok(init_under(dir, "w", "anchor-h1"), "init w again");
+    let again = header(dir, "w");
+    assert_ne!(again["session_id"], first_id);
+    // The tick found the old pointer and left it: it still names the first
+    // session.
+    let pointer: Value =
+        serde_json::from_slice(&std::fs::read(pointer_path(dir, "anchor-h1", "w")).unwrap())
+            .unwrap();
+    assert_eq!(pointer["holder_session_id"], first_id);
+
+    let read = workflows(dir, "h1");
+    assert_eq!(names(&read), ["x", "w"]);
+    assert_eq!(entry(&read, "w")["first_held_at"], again["created_at"]);
+    assert_eq!(entry(&read, "w")["session_id"], again["session_id"]);
+}
+
+#[test]
+fn a_store_the_previous_release_left_reads_the_stop_until_a_tick_records_a_hold() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    ok(init_under(dir, "r", "anchor-h1"), "init r");
+    ok(init_under(dir, "f", "anchor-h1"), "init f");
+    for _ in 0..4 {
+        go(dir, "f");
+    }
+    // As the previous release left it: an unmarked anchor and no pointers.
+    strip_holds_mark(dir, "anchor-h1");
+    std::fs::remove_dir_all(sessions(dir).join("anchor-h1/ctx/koto/holds")).unwrap();
+
+    let read = workflows(dir, "h1");
+    assert_eq!(read["complete"], false);
+    assert_eq!(read["stop"], "pointers_predate_record");
+    assert_eq!(read["workflows"], json!([]));
+
+    ok(next_under(dir, "r", "anchor-h1"), "next r");
+    let read = workflows(dir, "h1");
+    // r is listed; f, never ticked again, is still only covered by the stop.
+    assert_eq!(names(&read), ["r"]);
+    assert_eq!(read["stop"], "pointers_predate_record");
+
+    // An anchor opened under this release has no stop.
+    open(dir, "h2");
+    ok(init_under(dir, "s", "anchor-h2"), "init s");
+    assert_eq!(workflows(dir, "h2")["stop"], Value::Null);
+}
+
+#[test]
+fn an_anchor_whose_log_is_invalid_exits_3() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "h1");
+    std::fs::write(
+        sessions(dir).join("anchor-h1/koto-anchor-h1.state.jsonl"),
+        "not a log\n",
+    )
+    .unwrap();
+    for json in [true, false] {
+        let mut args = vec!["session", "workflows", "--harness-session", "h1"];
+        if json {
+            args.push("--json");
+        }
+        let out = run(dir, &args);
+        assert_eq!(out.code, 3, "{}\n{}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "stdout: {}", out.stdout);
+        let body: Value = serde_json::from_str(out.stderr.trim()).unwrap();
+        assert_eq!(keys(&body), BTreeSet::from(["error", "command"]));
+        assert_eq!(body["command"], "session workflows");
+    }
 }
 
 // ===== The writer on the cloud backend =====

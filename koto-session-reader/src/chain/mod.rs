@@ -11,8 +11,8 @@
 //! `-s2`, `-s3` and on by name, lists each anchor's holds pointers
 //! (`ctx/koto/holds/<W>`), and keeps a pointer only when the workflow's own
 //! held-by link names the same anchor. Each workflow's entry comes from its
-//! log and template alone ([`workflow_view`]). Nothing is written, locked or
-//! recorded.
+//! log and template ([`workflow_view`]), or, once it is gone, from the
+//! host's finished record of it. Nothing is written, locked or recorded.
 
 pub mod local;
 pub mod workflow_view;
@@ -164,6 +164,18 @@ pub struct LinkRecord {
     pub at: Option<String>,
 }
 
+/// The fields of the host's finished record for a removed session that
+/// this read uses. Every other field, its `result` included, is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedRecord {
+    pub name: String,
+    /// The removed session's id, when its record kept one.
+    pub session_id: Option<String>,
+    /// The state it was in when it was removed.
+    pub state: String,
+    pub finished_at: String,
+}
+
 /// A session's state log, parsed.
 #[derive(Debug, Clone)]
 pub struct SessionLog {
@@ -224,6 +236,11 @@ pub trait ChainSource {
     /// The part of session `name`'s compiled template the path rule reads,
     /// from the `template_path` its log records.
     fn template(&self, name: &str, path: &str) -> Result<PathTemplate, ReadError>;
+    /// The host's finished record for session `name`, which koto writes
+    /// when it removes a session itself, or `None` when there is none. A
+    /// record that can't be read, or that names another session, is an
+    /// error.
+    fn finished(&self, name: &str) -> Result<Option<FinishedRecord>, ReadError>;
 }
 
 /// Options for [`session_workflows`].
@@ -233,8 +250,10 @@ pub struct WorkflowsOptions {
     pub limits: Limits,
 }
 
-/// Whether an anchor records its holds. Every anchor reads
-/// `predates_record` until koto marks the anchors it creates.
+/// Whether an anchor records its holds: `recorded` when its header carries
+/// `holds_recorded: true`, which koto sets on an anchor it opens as new or
+/// as a successor, else `predates_record`. A reopened anchor, and one a
+/// previous release opened, may hold a workflow with no pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Holds {
@@ -278,15 +297,18 @@ pub struct WorkflowEntry {
     pub session_id: Option<String>,
     /// The earliest anchor of the family that holds it.
     pub anchor: String,
-    /// That anchor's pointer's `at`, as written; null when it doesn't parse
-    /// as a time.
+    /// That anchor's pointer's `at`, as written, or the workflow's own
+    /// header `created_at` when the pointer was written for an earlier
+    /// session of the same name; null when it doesn't parse as a time.
     pub first_held_at: Option<String>,
     pub read: ReadState,
     pub unreadable: Vec<Part>,
+    /// For a removed workflow, the state its finished record kept, when
+    /// that record names the session the pointer held.
     pub current_state: Option<String>,
     pub terminal: Option<bool>,
-    /// When a removed workflow finished, from the record koto keeps of it.
-    /// Null until that record is read.
+    /// When a removed workflow finished, from the finished record koto
+    /// keeps of it, when that record names the session the pointer held.
     pub finished_at: Option<String>,
     pub transitions: Option<Vec<Transition>>,
     pub position: Position,
@@ -306,9 +328,9 @@ pub struct WorkflowsRead {
     pub stop: Option<Stop>,
     pub refused: u32,
     pub anchors: Vec<AnchorEntry>,
-    /// The workflow the agent session is in now: of those whose log and
-    /// template read and whose state isn't terminal, the one with the
-    /// newest state change.
+    /// The workflow the agent session is in now: of those read whole
+    /// (`read: ok`) whose state isn't terminal, the one with the newest
+    /// state change.
     pub current: Option<String>,
     /// By first hold, then by name.
     pub workflows: Vec<WorkflowEntry>,
@@ -341,6 +363,15 @@ fn is_anchor(header: &StateFileHeader) -> bool {
     SessionKind::of(header.kind.as_deref()) == SessionKind::Anchor
 }
 
+/// Whether an anchor's header says it records every workflow it holds.
+fn holds_of(header: &StateFileHeader) -> Holds {
+    if header.holds_recorded == Some(true) {
+        Holds::Recorded
+    } else {
+        Holds::PredatesRecord
+    }
+}
+
 /// The workflows harness session `harness` held, read through `src`.
 ///
 /// Refuses a malformed id ([`ReadError::InvalidName`]) and an id with no
@@ -366,14 +397,15 @@ fn read_workflows(
         return Err(ReadError::InvalidName);
     }
     let first = format!("{ANCHOR_PREFIX}{harness}");
-    match src.log(&first)? {
-        Some(log) if is_anchor(&log.header) => {}
+    let first_holds = match src.log(&first)? {
+        Some(log) if is_anchor(&log.header) => holds_of(&log.header),
         _ => return Err(ReadError::UnknownName(vec![harness.to_string()])),
-    }
+    };
 
     // The family: the first anchor, then its successors by name until the
     // first name nothing holds.
     let mut family = vec![first.clone()];
+    let mut holds = vec![first_holds];
     let mut stop = None;
     for n in 2u64.. {
         let name = format!("{first}-s{n}");
@@ -389,15 +421,15 @@ fn read_workflows(
             break;
         }
         family.push(name);
+        holds.push(holds_of(&log.header));
     }
 
-    // No anchor carries the mark that says it records every hold yet, so
-    // each reads as predating the record.
     let anchors: Vec<AnchorEntry> = family
         .iter()
-        .map(|name| AnchorEntry {
+        .zip(holds)
+        .map(|(name, holds)| AnchorEntry {
             name: name.clone(),
-            holds: Holds::PredatesRecord,
+            holds,
         })
         .collect();
 
@@ -468,7 +500,14 @@ fn workflow_entry(
 ) -> Option<WorkflowEntry> {
     let log = match src.log(name) {
         Ok(Some(log)) => Ok(log),
-        Ok(None) => return pointers.first().map(|(i, p)| removed(name, &family[*i], p)),
+        Ok(None) => {
+            return pointers.first().map(|(i, p)| {
+                // A record that can't be read says nothing: the entry is
+                // left as the pointer alone has it.
+                let record = src.finished(name).ok().flatten();
+                removed(name, &family[*i], p, record.as_ref())
+            });
+        }
         Err(e) => Err(e),
     };
 
@@ -521,6 +560,12 @@ fn workflow_entry(
                 _ => None,
             };
             entry.position = workflow_view::position(template.as_ref(), &moves);
+            // A pointer written for an earlier session of this name: the
+            // workflow was removed and created again since, so its first
+            // hold is its own creation, after everything held before it.
+            if pointer.holder_session_id != log.header.session_id {
+                entry.first_held_at = parsed(Some(log.header.created_at.as_str()));
+            }
             entry.session_id = Some(log.header.session_id).filter(|id| !id.is_empty());
             entry.current_state = current;
             entry.transitions = Some(moves);
@@ -535,11 +580,21 @@ fn workflow_entry(
 }
 
 /// The entry for a workflow whose state file is gone: listed by its
-/// pointer alone, never current. Its held-by link lived in its own
-/// directory and went with it, so nothing is left to bear the pointer out
-/// until koto keeps a finished record to check it against; the entry says
-/// `removed` and claims nothing the pointer doesn't.
-fn removed(name: &str, anchor: &str, pointer: &Pointer) -> WorkflowEntry {
+/// pointer, never current. Its held-by link lived in its own directory and
+/// went with it, so only the host's finished record is left to say how it
+/// ended. That record counts only when it names the session the pointer
+/// held; a record for another session of the same name, or none, leaves
+/// the state, `terminal` and `finished_at` null.
+fn removed(
+    name: &str,
+    anchor: &str,
+    pointer: &Pointer,
+    record: Option<&FinishedRecord>,
+) -> WorkflowEntry {
+    let record = record.filter(|r| {
+        !pointer.holder_session_id.is_empty()
+            && r.session_id.as_deref() == Some(pointer.holder_session_id.as_str())
+    });
     WorkflowEntry {
         name: name.to_string(),
         session_id: Some(pointer.holder_session_id.clone()).filter(|id| !id.is_empty()),
@@ -547,9 +602,9 @@ fn removed(name: &str, anchor: &str, pointer: &Pointer) -> WorkflowEntry {
         first_held_at: parsed(pointer.at.as_deref()),
         read: ReadState::Removed,
         unreadable: Vec::new(),
-        current_state: None,
-        terminal: None,
-        finished_at: None,
+        current_state: record.map(|r| r.state.clone()),
+        terminal: record.map(|_| true),
+        finished_at: record.map(|r| r.finished_at.clone()),
         transitions: None,
         position: Position::UNKNOWN,
     }
@@ -569,16 +624,14 @@ fn template_path(events: &[Event]) -> Option<&str> {
     })
 }
 
-/// Of the workflows whose log and template read and whose state isn't
-/// terminal, the one whose latest state change is newest; a tie goes to the
-/// later one in order.
+/// Of the workflows read whole (`read: ok`) whose state isn't terminal, the
+/// one whose latest state change is newest; a tie goes to the later one in
+/// order. A workflow with any part unreadable, its held-by link included,
+/// is never current: the read can't vouch for where it stands.
 fn pick_current(workflows: &[WorkflowEntry], now: SystemTime) -> Option<String> {
     let mut best: Option<(Option<SystemTime>, &str)> = None;
     for w in workflows {
-        let eligible = w.read != ReadState::Removed
-            && !w.unreadable.contains(&Part::Log)
-            && !w.unreadable.contains(&Part::Template)
-            && w.terminal == Some(false);
+        let eligible = w.read == ReadState::Ok && w.terminal == Some(false);
         if !eligible {
             continue;
         }
@@ -609,6 +662,9 @@ mod tests {
         links: HashMap<(String, String), Result<LinkRecord, ReadError>>,
         holds: HashMap<String, PointerListing>,
         templates: HashMap<String, PathTemplate>,
+        finished: HashMap<String, Result<FinishedRecord, ReadError>>,
+        /// Anchors whose holds listing fails.
+        failing_holds: HashMap<String, ReadError>,
         asked: RefCell<Vec<String>>,
     }
 
@@ -644,6 +700,9 @@ mod tests {
             max: usize,
         ) -> Result<PointerListing, ReadError> {
             assert_eq!(area, PointerArea::Holds);
+            if let Some(e) = self.failing_holds.get(name) {
+                return Err(e.clone());
+            }
             let mut listing = self.holds.get(name).cloned().unwrap_or(PointerListing {
                 complete: true,
                 ..Default::default()
@@ -662,6 +721,13 @@ mod tests {
                     category: "not found".into(),
                     path: path.into(),
                 })
+        }
+        fn finished(&self, name: &str) -> Result<Option<FinishedRecord>, ReadError> {
+            match self.finished.get(name) {
+                None => Ok(None),
+                Some(Ok(record)) => Ok(Some(record.clone())),
+                Some(Err(e)) => Err(e.clone()),
+            }
         }
     }
 
@@ -711,10 +777,27 @@ mod tests {
         }
     }
 
+    /// An anchor a previous release opened: no `holds_recorded` mark.
     fn anchor_log() -> SessionLog {
         SessionLog {
             header: header(Some("anchor"), "anchor-id"),
             events: Vec::new(),
+        }
+    }
+
+    /// An anchor this release opened as new or as a successor.
+    fn marked_anchor_log() -> SessionLog {
+        let mut log = anchor_log();
+        log.header.holds_recorded = Some(true);
+        log
+    }
+
+    fn finished_record(name: &str, session_id: &str, state: &str) -> FinishedRecord {
+        FinishedRecord {
+            name: name.into(),
+            session_id: Some(session_id.into()),
+            state: state.into(),
+            finished_at: "2026-12-01T10:30:00.002Z".into(),
         }
     }
 
@@ -904,7 +987,30 @@ mod tests {
         let got = read(&mem).unwrap();
         assert_eq!(got.workflows[0].read, ReadState::Partial);
         assert_eq!(got.workflows[0].unreadable, vec![Part::Link]);
-        // Its log and template read, so it can still be current.
+        // Its state still reads, but nothing vouches that the anchor held
+        // it, so it is never current.
+        assert_eq!(got.workflows[0].current_state.as_deref(), Some("a"));
+        assert_eq!(got.current, None);
+    }
+
+    #[test]
+    fn an_unreadable_log_names_the_part_and_is_never_current() {
+        let mut mem = store(&[
+            ("w1", "2026-12-01T10:00:00Z", 1, &["a"]),
+            ("w2", "2026-12-01T10:01:00Z", 50, &["a"]),
+        ]);
+        mem.logs.insert(
+            "w2".into(),
+            Err(ReadError::Unreadable {
+                category: "malformed".into(),
+                path: "w2".into(),
+            }),
+        );
+        let got = read(&mem).unwrap();
+        let w2 = &got.workflows[1];
+        assert_eq!(w2.read, ReadState::Partial);
+        assert_eq!(w2.unreadable, vec![Part::Log]);
+        assert_eq!(w2.transitions, None);
         assert_eq!(got.current.as_deref(), Some("w1"));
     }
 
@@ -931,7 +1037,71 @@ mod tests {
         assert_eq!(w.session_id.as_deref(), Some("w1-id"));
         assert_eq!(w.transitions, None);
         assert_eq!(w.position, Position::UNKNOWN);
+        assert_eq!(w.current_state, None);
+        assert_eq!(w.terminal, None);
+        assert_eq!(w.finished_at, None);
         assert_eq!(got.current, None);
+    }
+
+    #[test]
+    fn a_gone_workflow_takes_its_finished_record_when_the_ids_match() {
+        let mut mem = store(&[("w1", "2026-12-01T10:00:00Z", 1, &["a"])]);
+        mem.logs.remove("w1");
+        mem.finished
+            .insert("w1".into(), Ok(finished_record("w1", "w1-id", "c")));
+        let got = read(&mem).unwrap();
+        let w = &got.workflows[0];
+        assert_eq!(w.read, ReadState::Removed);
+        assert_eq!(w.current_state.as_deref(), Some("c"));
+        assert_eq!(w.terminal, Some(true));
+        assert_eq!(w.finished_at.as_deref(), Some("2026-12-01T10:30:00.002Z"));
+        assert_eq!(got.current, None);
+    }
+
+    #[test]
+    fn a_finished_record_for_another_session_or_unreadable_says_nothing() {
+        let mut mem = store(&[("w1", "2026-12-01T10:00:00Z", 1, &["a"])]);
+        mem.logs.remove("w1");
+        let unreadable = ReadError::Unreadable {
+            category: "malformed".into(),
+            path: ".finished/w1.json".into(),
+        };
+        let mut no_id = finished_record("w1", "w1-id", "c");
+        no_id.session_id = None;
+        for record in [
+            Ok(finished_record("w1", "other-id", "c")),
+            Ok(no_id),
+            Err(unreadable),
+        ] {
+            mem.finished.insert("w1".into(), record);
+            let got = read(&mem).unwrap();
+            let w = &got.workflows[0];
+            assert_eq!(w.read, ReadState::Removed);
+            assert_eq!(w.current_state, None);
+            assert_eq!(w.terminal, None);
+            assert_eq!(w.finished_at, None);
+        }
+    }
+
+    #[test]
+    fn a_workflow_created_again_under_its_name_is_held_from_its_creation() {
+        // w1's pointer was written for an earlier session named w1; the
+        // one there now was created at 11:00, after w2 was first held.
+        let mut mem = store(&[
+            ("w1", "2026-12-01T09:00:00Z", 1, &["a"]),
+            ("w2", "2026-12-01T10:30:00Z", 2, &["a"]),
+        ]);
+        let mut again = workflow_log("w1-new-id", 1, &["a"]);
+        again.header.created_at = "2026-12-01T11:00:00Z".into();
+        mem.logs.insert("w1".into(), Ok(again));
+        let got = read(&mem).unwrap();
+        let names: Vec<_> = got.workflows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["w2", "w1"]);
+        assert_eq!(
+            got.workflows[1].first_held_at.as_deref(),
+            Some("2026-12-01T11:00:00Z")
+        );
+        assert_eq!(got.workflows[1].session_id.as_deref(), Some("w1-new-id"));
     }
 
     #[test]
@@ -1051,11 +1221,71 @@ mod tests {
     }
 
     #[test]
-    fn every_anchor_predates_the_record_for_now() {
+    fn an_unmarked_anchor_predates_the_record() {
         let got = read(&store(&[])).unwrap();
         assert_eq!(got.anchors[0].holds, Holds::PredatesRecord);
         assert_eq!(got.stop, Some(Stop::PointersPredateRecord));
         assert!(!got.complete);
+    }
+
+    #[test]
+    fn a_family_of_marked_anchors_is_complete() {
+        let mut mem = store(&[("w1", "2026-12-01T10:00:00Z", 1, &["a"])]);
+        mem.logs.insert("anchor-h".into(), Ok(marked_anchor_log()));
+        mem.logs
+            .insert("anchor-h-s2".into(), Ok(marked_anchor_log()));
+        let got = read(&mem).unwrap();
+        let holds: Vec<_> = got.anchors.iter().map(|a| a.holds).collect();
+        assert_eq!(holds, [Holds::Recorded, Holds::Recorded]);
+        assert_eq!(got.stop, None);
+        assert!(got.complete);
+        assert_eq!(got.current.as_deref(), Some("w1"));
+    }
+
+    #[test]
+    fn one_unmarked_anchor_in_the_family_stops_the_read() {
+        let mut mem = store(&[]);
+        mem.logs.insert("anchor-h".into(), Ok(marked_anchor_log()));
+        mem.logs.insert("anchor-h-s2".into(), Ok(anchor_log()));
+        let got = read(&mem).unwrap();
+        let holds: Vec<_> = got.anchors.iter().map(|a| a.holds).collect();
+        assert_eq!(holds, [Holds::Recorded, Holds::PredatesRecord]);
+        assert_eq!(got.stop, Some(Stop::PointersPredateRecord));
+        assert!(!got.complete);
+    }
+
+    #[test]
+    fn a_limit_stop_comes_before_the_predates_stop() {
+        let mut mem = store(&[
+            ("w1", "2026-12-01T10:00:00Z", 1, &["a"]),
+            ("w2", "2026-12-01T10:01:00Z", 2, &["a"]),
+        ]);
+        mem.logs.insert("anchor-h-s2".into(), Ok(anchor_log()));
+        let budget = Limits {
+            pointers_per_holder: 1,
+            ..Limits::default()
+        };
+        let got = read_workflows(&mem, "h", &budget, now()).unwrap();
+        assert_eq!(got.stop, Some(Stop::RequestBudget));
+        let hops = Limits {
+            hops: 1,
+            ..Limits::default()
+        };
+        let got = read_workflows(&mem, "h", &hops, now()).unwrap();
+        assert_eq!(got.stop, Some(Stop::HopCap));
+    }
+
+    #[test]
+    fn a_source_that_fails_a_holds_listing_fails_the_read_with_exit_3() {
+        let mut mem = store(&[("w1", "2026-12-01T10:00:00Z", 1, &["a"])]);
+        let fault = ReadError::Unreadable {
+            category: "unreadable".into(),
+            path: "anchor-h/ctx/koto/holds".into(),
+        };
+        mem.failing_holds.insert("anchor-h".into(), fault.clone());
+        let got = read(&mem);
+        assert_eq!(got, Err(fault));
+        assert_eq!(got.unwrap_err().exit_code(), 3);
     }
 
     #[test]

@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::{
-    ChainSource, LinkKind, LinkRecord, Pointer, PointerArea, PointerListing, ReadError, SessionLog,
-    StoreKind, MAX_OBJECT_BYTES,
+    ChainSource, FinishedRecord, LinkKind, LinkRecord, Pointer, PointerArea, PointerListing,
+    ReadError, SessionLog, StoreKind, MAX_OBJECT_BYTES,
 };
 use crate::engine::persistence::resolve_template_path_in_session;
 use crate::fs_read::{read_store_file, ReadMode};
@@ -47,6 +47,24 @@ struct PointerFields {
     at: Option<String>,
 }
 
+/// A finished record's fields this read uses. Every other field, `result`
+/// included, is ignored.
+#[derive(Deserialize)]
+struct FinishedFields {
+    name: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    state: String,
+    finished_at: String,
+}
+
+/// Where koto keeps a removed session's finished record, under the
+/// sessions directory.
+const FINISHED_DIR: &str = ".finished";
+
+/// The cap on a finished record, the cap koto writes it under.
+const MAX_FINISHED_BYTES: u64 = 64 * 1024;
+
 fn unreadable(category: &str, path: &str) -> ReadError {
     ReadError::Unreadable {
         category: category.to_string(),
@@ -66,7 +84,7 @@ fn object_category(err: &std::io::Error) -> &'static str {
     }
     match err.kind() {
         ErrorKind::InvalidInput => "not a regular file",
-        ErrorKind::InvalidData => "larger than 4 KiB",
+        ErrorKind::InvalidData => "over its size cap",
         ErrorKind::PermissionDenied => "not readable",
         _ => "unreadable",
     }
@@ -85,9 +103,15 @@ impl LocalDirSource {
     }
 
     fn read_object(&self, rel: &str) -> Result<Option<Vec<u8>>, ReadError> {
+        self.read_capped(rel, MAX_OBJECT_BYTES)
+    }
+
+    /// The regular file at `rel` in the store, at most `cap` bytes, or
+    /// `None` when there is none.
+    fn read_capped(&self, rel: &str, cap: u64) -> Result<Option<Vec<u8>>, ReadError> {
         match read_store_file(
             &self.in_store(rel),
-            MAX_OBJECT_BYTES,
+            cap,
             ReadMode::InStore {
                 root: self.sessions_dir(),
             },
@@ -222,5 +246,39 @@ impl ChainSource for LocalDirSource {
         let bytes = read_store_file(Path::new(&resolved), TEMPLATE_READ_CAP, ReadMode::Template)
             .map_err(|_| unreadable("template unreadable", name))?;
         PathTemplate::parse(&bytes).ok_or_else(|| unreadable("template malformed", name))
+    }
+
+    fn finished(&self, name: &str) -> Result<Option<FinishedRecord>, ReadError> {
+        if !is_session_name(name) {
+            return Err(unreadable("not a session name", name));
+        }
+        // koto refuses a symlinked records directory; so does this read.
+        match std::fs::symlink_metadata(self.in_store(FINISHED_DIR)) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(unreadable(
+                    "a symlink on the way to the record",
+                    FINISHED_DIR,
+                ))
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(unreadable("not a directory", FINISHED_DIR)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(unreadable("unreadable", FINISHED_DIR)),
+        }
+        let rel = format!("{FINISHED_DIR}/{name}.json");
+        let Some(bytes) = self.read_capped(&rel, MAX_FINISHED_BYTES)? else {
+            return Ok(None);
+        };
+        let body: FinishedFields =
+            serde_json::from_slice(&bytes).map_err(|_| unreadable("malformed", &rel))?;
+        if body.name != name {
+            return Err(unreadable("names another session", &rel));
+        }
+        Ok(Some(FinishedRecord {
+            name: body.name,
+            session_id: body.session_id,
+            state: body.state,
+            finished_at: body.finished_at,
+        }))
     }
 }
