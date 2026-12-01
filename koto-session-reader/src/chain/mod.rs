@@ -72,6 +72,7 @@ const CLOSED_SUFFIX: &str = "-closed";
 /// Which store a read came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum StoreKind {
     /// The local backend's sessions directory.
     Local,
@@ -83,6 +84,7 @@ pub enum StoreKind {
 
 /// A link kind, as its key component reads under `koto/links/<kind>/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LinkKind {
     Continues,
     DispatchedBy,
@@ -102,6 +104,7 @@ impl LinkKind {
 
 /// An area of pointers a session keeps to other sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PointerArea {
     /// `koto/holds/<W>` under an anchor: one per workflow it held.
     Holds,
@@ -119,6 +122,7 @@ impl PointerArea {
 /// Why a read stopped short of everything it would otherwise have read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Stop {
     /// The family had more anchors than [`Limits::hops`].
     HopCap,
@@ -131,6 +135,18 @@ pub enum Stop {
     /// An anchor of the family was created before koto recorded holds, so
     /// a workflow it held may have no pointer.
     PointersPredateRecord,
+}
+
+impl Stop {
+    /// The stop's name, as the JSON spells it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Stop::HopCap => "hop_cap",
+            Stop::RequestBudget => "request_budget",
+            Stop::BrokenHop => "broken_hop",
+            Stop::PointersPredateRecord => "pointers_predate_record",
+        }
+    }
 }
 
 /// How much one read may read.
@@ -352,6 +368,7 @@ pub struct SessionLog {
 /// Why a read failed as a whole. A reason is a fixed category and a path
 /// relative to the store, never bytes from a file or a parser's message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ReadError {
     /// No session, or no session of the expected kind, for a name or id
     /// asked for.
@@ -447,6 +464,7 @@ pub struct WorkflowsOptions {
 /// previous release opened, may hold a workflow with no pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Holds {
     Recorded,
     PredatesRecord,
@@ -454,6 +472,7 @@ pub enum Holds {
 
 /// One anchor of the family, in family order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct AnchorEntry {
     pub name: String,
     pub holds: Holds,
@@ -462,6 +481,7 @@ pub struct AnchorEntry {
 /// How much of a workflow could be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ReadState {
     /// Everything read.
     Ok,
@@ -474,6 +494,7 @@ pub enum ReadState {
 /// A part of a workflow that couldn't be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Part {
     Template,
     Log,
@@ -483,6 +504,7 @@ pub enum Part {
 /// One workflow the harness session held. Every field is always present,
 /// null where it doesn't apply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct WorkflowEntry {
     pub name: String,
     pub session_id: Option<String>,
@@ -508,6 +530,7 @@ pub struct WorkflowEntry {
 /// What [`session_workflows`] answers, and `koto session workflows --json`
 /// prints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct WorkflowsRead {
     /// [`WORKFLOWS_READ_VERSION`].
     pub v: u32,
@@ -528,6 +551,48 @@ pub struct WorkflowsRead {
     /// unless a clock was wrong or the pointer's time was forged. A read
     /// the budget cut lists the start of the unlimited read's list.
     pub workflows: Vec<WorkflowEntry>,
+}
+
+impl WorkflowsRead {
+    /// A complete read of `store` for `harness_session` that found no
+    /// anchor and no workflow. Since the type is `#[non_exhaustive]`, this
+    /// is how code outside this crate starts one, for a test or a fixture,
+    /// and then sets the fields it needs.
+    pub fn new(harness_session: impl Into<String>, store: StoreKind) -> Self {
+        WorkflowsRead {
+            v: WORKFLOWS_READ_VERSION,
+            harness_session: harness_session.into(),
+            store,
+            complete: true,
+            stop: None,
+            refused: 0,
+            anchors: Vec::new(),
+            current: None,
+            workflows: Vec::new(),
+        }
+    }
+}
+
+impl WorkflowEntry {
+    /// Workflow `name` held by `anchor`, read `ok` with nothing else known:
+    /// every optional field null, no unreadable part and an unknown
+    /// position. Since the type is `#[non_exhaustive]`, this is how code
+    /// outside this crate starts one and then sets the fields it needs.
+    pub fn new(name: impl Into<String>, anchor: impl Into<String>) -> Self {
+        WorkflowEntry {
+            name: name.into(),
+            session_id: None,
+            anchor: anchor.into(),
+            first_held_at: None,
+            read: ReadState::Ok,
+            unreadable: Vec::new(),
+            current_state: None,
+            terminal: None,
+            finished_at: None,
+            transitions: None,
+            position: Position::UNKNOWN,
+        }
+    }
 }
 
 /// Whether `id` is a harness session id an anchor can be opened for:

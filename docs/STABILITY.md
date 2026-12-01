@@ -454,9 +454,9 @@ The records it reads, promised as the items above are:
    a missing one, or one written for another session of the same name,
    leaves the entry's record fields null and counts nothing.
 
-The answer is one JSON object at `"v": 1`, with exactly the keys `v`,
+The answer is one JSON object at `"v": 1`, with at least the keys `v`,
 `harness_session`, `store`, `complete`, `stop`, `refused`, `anchors`,
-`current` and `workflows`; each workflow has exactly `name`,
+`current` and `workflows`; each workflow has at least `name`,
 `session_id`, `anchor`, `first_held_at`, `read`, `unreadable`,
 `current_state`, `terminal`, `finished_at`, `transitions` and
 `position`. A field that doesn't apply is `null`, never left out. A new

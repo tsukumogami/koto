@@ -1746,9 +1746,10 @@ pub struct HoldOutcome {
     pub linked: Vec<String>,
     /// The anchor that got an `anchor_activity` event.
     pub activity: Option<String>,
-    /// The anchor this call wrote a holds pointer under: the live anchor,
-    /// the one `activity` names when the throttle lets an event through,
-    /// when it had none ([`ensure_holds_pointer`]).
+    /// The anchor this call wrote a holds pointer under, when it wrote one.
+    /// That is always the live anchor, the same one that gets the activity
+    /// event. It is `None` when the live anchor already had the pointer or
+    /// the write failed ([`ensure_holds_pointer`]).
     pub pointer: Option<String>,
 }
 

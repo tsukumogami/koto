@@ -11,7 +11,7 @@
 use std::ffi::OsString;
 
 use koto_session_reader::chain::{
-    self, ChainSource, PositionState, ReadError, ReadState, Stop, WorkflowEntry, WorkflowsOptions,
+    self, ChainSource, PositionState, ReadError, ReadState, WorkflowEntry, WorkflowsOptions,
     WorkflowsRead,
 };
 use koto_session_reader::source::LocalDirSource;
@@ -159,7 +159,7 @@ fn text(read: &WorkflowsRead) -> String {
     }
     if !read.complete {
         let reason = match read.stop {
-            Some(stop) => stop_name(stop).to_string(),
+            Some(stop) => stop.as_str().to_string(),
             None => format!("{} refused", read.refused),
         };
         out.push_str(&format!("incomplete: {reason}\n"));
@@ -172,16 +172,6 @@ fn position(w: &WorkflowEntry) -> String {
         (PositionState::WithTotal, Some(n), Some(m)) => format!("{n}/{m}"),
         (PositionState::WithoutTotal, Some(n), _) => n.to_string(),
         _ => "?".to_string(),
-    }
-}
-
-/// A stop's name, as the JSON spells it.
-fn stop_name(stop: Stop) -> &'static str {
-    match stop {
-        Stop::HopCap => "hop_cap",
-        Stop::RequestBudget => "request_budget",
-        Stop::BrokenHop => "broken_hop",
-        Stop::PointersPredateRecord => "pointers_predate_record",
     }
 }
 
@@ -202,6 +192,7 @@ fn escaped(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koto_session_reader::chain::Stop;
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
@@ -237,7 +228,7 @@ mod tests {
         ] {
             assert_eq!(
                 serde_json::to_value(stop).unwrap(),
-                serde_json::Value::from(stop_name(stop))
+                serde_json::Value::from(stop.as_str())
             );
         }
     }
@@ -284,29 +275,12 @@ mod tests {
     /// A read whose one workflow has a control character in its name and
     /// in its state, as a hostile store could plant.
     fn hostile_read() -> WorkflowsRead {
-        WorkflowsRead {
-            v: chain::WORKFLOWS_READ_VERSION,
-            harness_session: "h".into(),
-            store: chain::StoreKind::Local,
-            complete: true,
-            stop: None,
-            refused: 0,
-            anchors: Vec::new(),
-            current: None,
-            workflows: vec![WorkflowEntry {
-                name: "w\u{1b}[2J".into(),
-                session_id: None,
-                anchor: "anchor-h".into(),
-                first_held_at: None,
-                read: ReadState::Ok,
-                unreadable: Vec::new(),
-                current_state: Some("s\ttab\u{7}".into()),
-                terminal: Some(false),
-                finished_at: None,
-                transitions: None,
-                position: chain::Position::UNKNOWN,
-            }],
-        }
+        let mut entry = WorkflowEntry::new("w\u{1b}[2J", "anchor-h");
+        entry.current_state = Some("s\ttab\u{7}".into());
+        entry.terminal = Some(false);
+        let mut read = WorkflowsRead::new("h", chain::StoreKind::Local);
+        read.workflows = vec![entry];
+        read
     }
 
     #[test]

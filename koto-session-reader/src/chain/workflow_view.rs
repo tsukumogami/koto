@@ -15,6 +15,7 @@ use crate::template::types::PathTemplate;
 /// How a workflow moved into a state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum MoveKind {
     /// A `transitioned` event: the initial entry, an evidence or gate
     /// transition, or a `skip_if` skip.
@@ -27,6 +28,7 @@ pub enum MoveKind {
 
 /// One state change, as the workflow's log records it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct Transition {
     /// The state left; null for the initial entry.
     pub from: Option<String>,
@@ -40,6 +42,7 @@ pub struct Transition {
 /// Which kind of position a workflow has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PositionState {
     /// The template is a fixed path and the current state is on it: `n` of
     /// `m`.
@@ -53,6 +56,7 @@ pub enum PositionState {
 
 /// How far along a workflow is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct Position {
     pub state: PositionState,
     pub n: Option<u32>,

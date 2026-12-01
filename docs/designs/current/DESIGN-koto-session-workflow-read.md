@@ -1134,7 +1134,10 @@ PUT and the read's GETs and LISTs go through the same client and
 credentials as every other koto bucket call. Since one credential can reach
 more than one workspace, the read follows a pointer's `<Wp>` only when it's
 the host's own workspace prefix or one its koto configuration lists; any
-other prefix is refused and counted, and nothing under it is read. A
+other prefix is refused and counted, and nothing under it is read. For
+now the cloud backend follows only the host's own workspace prefix: the
+configuration-listed prefixes aren't read yet
+([#870](https://github.com/tsukumogami/koto/issues/870)). A
 pointer naming a prefix the bucket refuses reads as an unreadable link on
 that workflow (R8), not as exit 3.
 
