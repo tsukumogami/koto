@@ -103,7 +103,23 @@ the writer nor the read is useful alone, so nothing argues for a split.
 
 ### Step 3: several workflows list in first-hold order with one named current
 
-A session's workflows, including those held through a successor anchor, list in first-hold order with one current and two families kept apart, and a planted pointer with no held-by link naming its anchor lists nothing.
+**Goal**: `koto session workflows --harness-session <ID>` reads a session that holds several workflows, across its anchor family, the way a person running them would expect: every workflow once, in the order the session first held it, with exactly one named current when any is live, and nothing from another session's family. Step 2 made `koto init` and `koto next` write the holds pointer under each anchor they hold through (under both a closed anchor and its family's current successor when the tick names the closed one), so this step's end-to-end cases plant no pointer except where a case is about a pointer with nothing behind it. The read side already dedups a workflow's pointers by family order, sorts by the clamped `first_held_at` with name order on ties, and picks current by the latest transition among live, readable, non-terminal entries (`koto-session-reader/src/chain/mod.rs`); this step proves that end to end, fixes whatever the cases show, and changes nothing koto writes.
+
+**Acceptance Criteria**:
+
+- [ ] Three workflows started in sequence under `KOTO_ANCHOR=anchor-<ID>`, named against their start order (for example `zeta`, `mid`, `alpha`), list in start order in `workflows`, each `first_held_at` equal to the `at` in its own pointer under `anchor-<ID>`, with no pointer planted by the test.
+- [ ] `current` names the workflow with the newest transition among those that are not terminal: after ticking the first-started one last it is current; once it reaches its success terminal with `koto next --no-cleanup`, `current` moves to the live workflow with the next newest transition; with every workflow terminal, `current` is null.
+- [ ] A session whose anchor has a successor `anchor-<ID>-s2` (opened as `koto session anchor open` opens a successor, with the first anchor closed by `koto session anchor close`) lists both anchors in `anchors`, in family order. A workflow started under the first anchor and ticked again after the close with `KOTO_ANCHOR=anchor-<ID>` (so it holds pointers under both) lists once, with `anchor` naming `anchor-<ID>` and `first_held_at` the pointer under that first anchor. A workflow started only under `anchor-<ID>-s2` lists with `anchor` naming `anchor-<ID>-s2`. Both sort together by first hold.
+- [ ] Two harness sessions, each with its own anchor and workflows, read apart: neither read lists the other's workflows, and neither's `current` names the other's, including when the other's workflow moved most recently.
+- [ ] A pointer planted under `anchor-<ID>` for a workflow that holds no held-by link to that anchor (it is held only by another session's anchor) lists nothing for `<ID>`, and the other session's read still lists the workflow under its own anchor.
+- [ ] Where two workflows' `first_held_at` are equal to the millisecond, they keep name order, as a unit case in `koto-session-reader/src/chain/mod.rs` shows; no end-to-end case depends on two separate processes landing in different milliseconds without an ordering they control.
+- [ ] `cargo check --all-targets` and `cargo clippy --all-targets -- -D warnings` pass on the step's head.
+
+**Check**: In an empty scratch `KOTO_HOME`, open `anchor-demo`, then run `KOTO_ANCHOR=anchor-demo koto init zeta --template <small template>` and the same for `alpha`. `koto session workflows --harness-session demo --json` lists `zeta` then `alpha`. Run `KOTO_ANCHOR=anchor-demo koto next zeta --with-data <evidence>` and see `current` read `zeta`. Open a second harness session `other`, start a workflow under `anchor-other`, tick it, and see the `demo` read unchanged.
+
+**Dependencies**: Step 2
+
+**Files**: `tests/session_workflows_test.rs`, `koto-session-reader/src/chain/mod.rs` (unit cases, and a fix only if a case shows the read wrong)
 
 ### Step 4: damaged, removed and pre-release data read as partial, removed or flagged
 
