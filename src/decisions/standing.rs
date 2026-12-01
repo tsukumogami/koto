@@ -36,7 +36,9 @@ use super::body::{self, BasisRef, DecisionBody, PathStep, Refusal, Request, Sess
 use super::decider::{Authority, Decider};
 use super::read::{self, Entry};
 use super::store::{self, Area};
-use super::{chain, codes, marker, DecisionError, FORMAT_VERSION};
+use super::{
+    chain, codes, marker, DecisionError, AIMED_AREA, DECISIONS_AREA, FORMAT_VERSION, PACKS_AREA,
+};
 use crate::session::{Backend, SessionBackend};
 
 /// The standing a recorded reversal carries.
@@ -135,6 +137,89 @@ pub struct Index {
     readdresses: BTreeMap<(String, String), Vec<DecisionBody>>,
     /// Each fenced session's `decisions_through`, by session name (R37).
     cutoffs: BTreeMap<String, Option<String>>,
+    /// Sessions this host holds no copy of, already read from the bucket:
+    /// answered by [`Index::entries`], never folded, as before.
+    extra: BTreeMap<String, Vec<Entry>>,
+    /// Set on an index [`Index::printing`] builds: what it has read from
+    /// the bucket so far, and what a lookup asked for beyond that.
+    lazy: Option<Lazy>,
+}
+
+/// What a lazy index holds from the bucket, and the lookups that needed more.
+struct Lazy {
+    /// Sessions read from the bucket in full.
+    full: std::collections::BTreeSet<String>,
+    /// The aimed area of every local session not already read in full
+    /// listed, so every target's records are held wherever they are.
+    swept: bool,
+    /// Every local session read in full.
+    all: bool,
+    asked: std::cell::RefCell<Asked>,
+}
+
+/// The bucket listings [`Index::printing`] has made so far.
+#[derive(Default)]
+struct Got {
+    /// Each session read in full, by name: one listing of its three areas,
+    /// or, for a session the sweep listed first, its `koto/decisions` and
+    /// `koto/packs` listings, read beside the aimed one held in `aimed`.
+    full: BTreeMap<String, Vec<store::Chunk>>,
+    /// The sweep's `koto/aimed` listing of each local session not read in
+    /// full when it ran, by session name.
+    aimed: BTreeMap<String, store::Chunk>,
+    swept: bool,
+    all: bool,
+}
+
+/// The bucket reads a lazy index's lookups asked for and it didn't hold.
+#[derive(Default)]
+struct Asked {
+    sessions: std::collections::BTreeSet<String>,
+    targets: std::collections::BTreeSet<String>,
+    all: bool,
+}
+
+impl Asked {
+    fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.targets.is_empty() && !self.all
+    }
+}
+
+/// How many bucket listings [`Index::printing`] makes at once, so one read
+/// doesn't send a store's worth of listings together.
+const SCAN_WORKERS: usize = 16;
+
+/// Run `jobs` with [`SCAN_WORKERS`] threads at most, returning each result
+/// with its job.
+fn concurrently<J: Sync, R: Send>(jobs: Vec<J>, run: impl Fn(&J) -> R + Sync) -> Vec<(J, R)> {
+    if jobs.len() <= 1 {
+        return jobs
+            .into_iter()
+            .map(|j| {
+                let r = run(&j);
+                (j, r)
+            })
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..SCAN_WORKERS.min(jobs.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(job) = jobs.get(i) else { break };
+                let r = run(job);
+                done.lock().unwrap_or_else(|p| p.into_inner()).push((i, r));
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap_or_else(|p| p.into_inner());
+    done.sort_by_key(|(i, _)| *i);
+    let mut results: Vec<Option<R>> = done.into_iter().map(|(_, r)| Some(r)).collect();
+    jobs.into_iter()
+        .zip(results.iter_mut())
+        .map(|(j, r)| (j, r.take().expect("every job ran")))
+        .collect()
 }
 
 /// Whether `body` sits in a fenced session whose marker's
@@ -164,6 +249,171 @@ impl Index {
             })
             .collect();
         Self::from_sessions_cut(sessions, cutoffs)
+    }
+
+    /// What `print` makes of the index [`Self::scan`] with `remote` set
+    /// would give it, reading from the bucket only what `print` looks up
+    /// (koto#837). Under the cloud backend `print` first runs over the
+    /// local copies; each session a lookup needs is then read from the
+    /// bucket in full, and the first lookup of any target's reversals,
+    /// answers or pass-ups sweeps every other local session's whole
+    /// `koto/aimed/` area, one listing each however many targets are
+    /// asked for, since such a record counts wherever it is held. A
+    /// session swept and then needed in full has only its other two areas
+    /// listed, so no area is listed twice and a call costs at most the
+    /// full scan's listings, never more per target.
+    /// `print` runs again until it asks for nothing more. On valid data
+    /// its answer is the full scan's; a session it reads only the aimed
+    /// area of can't be marked unreadable by its other areas (a failed
+    /// listing there, or an id duplicated across areas in the bucket),
+    /// which the full scan would show. Each read happens once per call,
+    /// [`SCAN_WORKERS`] at a time, and nothing is kept after it.
+    ///
+    /// The index's lookups (`entries`, `find`, `reversals_of`,
+    /// `answers_of`, `readdresses_of`, `holders`, `sessions`) record what
+    /// they lacked through the `need_*` hooks; a new lookup that reads the
+    /// index's maps must call one too, or a lazy answer can miss records.
+    pub fn printing<T>(backend: &Backend, print: impl Fn(&Index) -> T) -> T {
+        let Backend::Cloud(cloud) = backend else {
+            return print(&Self::scan(backend, true));
+        };
+        let local = read::local_sessions(backend);
+        let mut cutoffs = BTreeMap::new();
+        for s in &local {
+            if let Ok(Some(m)) = marker::read(&backend.session_dir(s).join("ctx")) {
+                cutoffs.insert(s.clone(), m.decisions_through);
+            }
+        }
+        let mut got = Got::default();
+        loop {
+            let index = Self::assemble(&local, &cutoffs, &got, backend);
+            let out = print(&index);
+            let asked = index.lazy.map(|l| l.asked.into_inner()).unwrap_or_default();
+            if asked.is_empty() {
+                return out;
+            }
+            let before = (got.full.len(), got.swept, got.all);
+            let sessions: Vec<String> = if asked.all {
+                got.all = true;
+                local.iter().chain(&asked.sessions).cloned().collect()
+            } else {
+                asked.sessions.into_iter().collect()
+            };
+            let sessions: Vec<String> = sessions
+                .into_iter()
+                .filter(|s| !got.full.contains_key(s))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let fail = |e: anyhow::Error| format!("{e:#}");
+            let aimed = &got.aimed;
+            let listed = concurrently(sessions, |s| {
+                if aimed.contains_key(s) {
+                    // The sweep already listed its aimed area, so each
+                    // session is listed at most once per area.
+                    Vec::from(
+                        [DECISIONS_AREA, PACKS_AREA]
+                            .map(|a| cloud.area_objects(s, a).map_err(fail)),
+                    )
+                } else {
+                    vec![cloud.decision_objects(s).map_err(fail)]
+                }
+            });
+            got.full.extend(listed);
+            if !asked.targets.is_empty() && !got.swept {
+                got.swept = true;
+                if !got.all {
+                    let jobs: Vec<String> = local
+                        .iter()
+                        .filter(|s| !got.full.contains_key(*s))
+                        .cloned()
+                        .collect();
+                    let listed =
+                        concurrently(jobs, |s| cloud.area_objects(s, AIMED_AREA).map_err(fail));
+                    got.aimed.extend(listed);
+                }
+            }
+            // Each pass that asks for more grows one of these, and each
+            // is bounded (every session read in full, the sweep done), so
+            // the loop ends; a pass that grows none asked only for what
+            // can't be read, and its answer is the last.
+            if before == (got.full.len(), got.swept, got.all) {
+                return out;
+            }
+        }
+    }
+
+    /// Every local session read from its local copy plus the bucket
+    /// listings held so far, as a lazy index that records what its lookups
+    /// ask for beyond them.
+    fn assemble(
+        local: &[String],
+        cutoffs: &BTreeMap<String, Option<String>>,
+        got: &Got,
+        backend: &Backend,
+    ) -> Self {
+        let read = |s: &String, chunks: &[&store::Chunk]| {
+            read::read_listed(backend, s, store::list_merged(backend, s, chunks), true)
+        };
+        let sessions = local
+            .iter()
+            .map(|s| {
+                // Merged in the full scan's area order, decisions, aimed
+                // and packs, so the entries and any failure read as it
+                // reads them.
+                let chunks: Vec<&store::Chunk> = match (got.full.get(s), got.aimed.get(s)) {
+                    (Some(full), Some(aimed)) => match full.as_slice() {
+                        [decisions, packs] => vec![decisions, aimed, packs],
+                        other => other.iter().collect(),
+                    },
+                    (Some(full), None) => full.iter().collect(),
+                    (None, aimed) => aimed.into_iter().collect(),
+                };
+                (s.clone(), read(s, &chunks))
+            })
+            .collect();
+        let mut index = Self::from_sessions_cut(sessions, cutoffs.clone());
+        index.extra = got
+            .full
+            .iter()
+            .filter(|(s, _)| !local.contains(s))
+            .map(|(s, c)| (s.clone(), read(s, &c.iter().collect::<Vec<_>>())))
+            .collect();
+        index.lazy = Some(Lazy {
+            full: got.full.keys().cloned().collect(),
+            swept: got.swept,
+            all: got.all,
+            asked: Default::default(),
+        });
+        index
+    }
+
+    /// Note that a lookup needed `session` read from the bucket in full.
+    fn need_session(&self, session: &str) {
+        if let Some(l) = &self.lazy {
+            if !l.full.contains(session) {
+                l.asked.borrow_mut().sessions.insert(session.to_string());
+            }
+        }
+    }
+
+    /// Note that a lookup needed every record aimed at `target` (a session
+    /// id), wherever it is held.
+    fn need_target(&self, target: &str) {
+        if let Some(l) = &self.lazy {
+            if !l.all && !l.swept {
+                l.asked.borrow_mut().targets.insert(target.to_string());
+            }
+        }
+    }
+
+    /// Note that a lookup needed every local session read in full.
+    fn need_all(&self) {
+        if let Some(l) = &self.lazy {
+            if !l.all {
+                l.asked.borrow_mut().all = true;
+            }
+        }
     }
 
     /// An index over sessions already read.
@@ -205,6 +455,8 @@ impl Index {
             answers,
             readdresses,
             cutoffs,
+            extra: BTreeMap::new(),
+            lazy: None,
         }
     }
 
@@ -215,17 +467,24 @@ impl Index {
     }
 
     /// `session`'s entries: from the scan, or read now (bucket included)
-    /// for a session this host holds no copy of.
+    /// for a session this host holds no copy of. A lazy index
+    /// ([`Index::printing`]) holds only what it has read so far: it
+    /// answers from that and reads the rest on its next pass.
     pub fn entries(&self, backend: &Backend, session: &str) -> Vec<Entry> {
-        match self.sessions.get(session) {
+        self.need_session(session);
+        match self.sessions.get(session).or(self.extra.get(session)) {
             Some(entries) => entries.clone(),
+            // A lazy index reads it on its next pass.
+            None if self.lazy.is_some() => Vec::new(),
             None => read::read_session(backend, session),
         }
     }
 
     /// The decision `id` in `session` as the scan read it.
     pub fn find(&self, session: &str, id: &str) -> Option<&Entry> {
-        self.sessions.get(session)?.iter().find(|e| match e {
+        let entries = self.sessions.get(session)?;
+        self.need_session(session);
+        entries.iter().find(|e| match e {
             Entry::Decision(b) => b.id == id,
             Entry::Unreadable { id: Some(i), .. } => i == id,
             Entry::Unreadable { id: None, .. } => false,
@@ -235,6 +494,7 @@ impl Index {
     /// Every reversal aimed at decision `id` of the session whose id is
     /// `session_id`.
     pub fn reversals_of(&self, session_id: &str, id: &str) -> &[DecisionBody] {
+        self.need_target(session_id);
         self.reversals
             .get(&(session_id.to_string(), id.to_string()))
             .map(Vec::as_slice)
@@ -248,6 +508,7 @@ impl Index {
     /// recording session's name, then id. Whether each counts, and which
     /// one is in effect, is [`super::questions::resolve`]'s to say.
     pub fn answers_of(&self, session_id: &str, id: &str) -> Vec<&DecisionBody> {
+        self.need_target(session_id);
         let mut out: Vec<&DecisionBody> = self
             .answers
             .get(&(session_id.to_string(), id.to_string()))
@@ -262,6 +523,15 @@ impl Index {
     /// The sessions whose directories this scan read `body` from: its
     /// recording session, and any copy of it this host holds.
     pub fn holders(&self, body: &DecisionBody) -> Vec<&str> {
+        // A copy of an aimed body sits under `koto/aimed/<target id>/` in
+        // every holder, so its target's sweep finds them all; any other
+        // body may be held anywhere.
+        match &body.target {
+            Some(t) if matches!(body.kind.as_str(), "reverse" | "answer" | "readdress") => {
+                self.need_target(&t.id)
+            }
+            _ => self.need_all(),
+        }
         self.sessions
             .iter()
             .filter(|(_, entries)| {
@@ -279,6 +549,7 @@ impl Index {
     /// time, then the recording session's name, then id: the order the
     /// addressee history is built in.
     pub fn readdresses_of(&self, session_id: &str, id: &str) -> Vec<&DecisionBody> {
+        self.need_target(session_id);
         let mut out: Vec<&DecisionBody> = self
             .readdresses
             .get(&(session_id.to_string(), id.to_string()))
@@ -290,8 +561,10 @@ impl Index {
         out
     }
 
-    /// Every session the scan read, with its entries.
+    /// Every session the scan read, with its entries; on a lazy index,
+    /// what it has read so far, all of it read in full on its next pass.
     pub fn sessions(&self) -> &BTreeMap<String, Vec<Entry>> {
+        self.need_all();
         &self.sessions
     }
 
@@ -497,14 +770,27 @@ impl<'a> Scope<'a> {
 
 /// `koto decisions list <session> --format v1`, or with `below` the
 /// decisions of every session below `session`. Each status comes from the
-/// reversals found anywhere in the local store (R19, R20).
+/// reversals found anywhere in the local store (R19, R20), read from the
+/// bucket as far as the printed entries look ([`Index::printing`]).
 pub fn list(backend: &Backend, session: &str, below: bool, filters: &read::Filters) -> Value {
-    let index = Index::scan(backend, true);
     let sessions = if below {
         read::sessions_below(backend, session)
     } else {
         vec![session.to_string()]
     };
+    Index::printing(backend, |index| {
+        list_from(index, backend, session, &sessions, below, filters)
+    })
+}
+
+fn list_from(
+    index: &Index,
+    backend: &Backend,
+    session: &str,
+    sessions: &[String],
+    below: bool,
+    filters: &read::Filters,
+) -> Value {
     let mut entries: Vec<(String, Entry)> = sessions
         .iter()
         .flat_map(|s| {
@@ -538,7 +824,19 @@ pub fn list(backend: &Backend, session: &str, below: bool, filters: &read::Filte
 /// `koto decisions show <session> <id>`: the entry for `id`, or `None`
 /// when the session holds no file of that name in either area.
 pub fn show(backend: &Backend, session: &str, id: &str) -> Option<Value> {
-    let index = Index::scan(backend, true);
+    let local = OnceCell::new();
+    Index::printing(backend, |index| {
+        show_from(index, &local, backend, session, id)
+    })
+}
+
+fn show_from(
+    index: &Index,
+    local: &OnceCell<Index>,
+    backend: &Backend,
+    session: &str,
+    id: &str,
+) -> Option<Value> {
     let entries = index.entries(backend, session);
     let found = entries.iter().find(|e| match e {
         Entry::Decision(body) => body.id == id,
@@ -557,14 +855,12 @@ pub fn show(backend: &Backend, session: &str, id: &str) -> Option<Value> {
             // The review comes from the local store, as `decisions
             // attempts` reads it, so the two never disagree; whether it is
             // reversed follows the `status` this response prints.
-            let local;
             let reading = if matches!(backend, Backend::Cloud(_)) {
-                local = Index::scan(backend, false);
-                &local
+                local.get_or_init(|| Index::scan(backend, false))
             } else {
-                &index
+                index
             };
-            out["review"] = super::attempts::review(backend, &index, reading, body);
+            out["review"] = super::attempts::review(backend, index, reading, body);
         }
     }
     Some(out)

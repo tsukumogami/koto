@@ -320,6 +320,31 @@ pub fn list_with(backend: &Backend, session: &str, remote: bool) -> Listing {
     listing
 }
 
+/// A bucket listing already made, kept so a read lists each part of a
+/// session once: the objects, or the message of the listing's failure.
+pub type Chunk = Result<Vec<RemoteObject>, String>;
+
+/// `session`'s local listing with the bucket `chunks` merged in, as
+/// [`list_with`] merges its one listing.
+pub fn list_merged(backend: &Backend, session: &str, chunks: &[&Chunk]) -> Listing {
+    let local_dir = match backend {
+        Backend::Local(l) => l.ctx_path(session),
+        Backend::Cloud(c) => c.local().ctx_path(session),
+    };
+    let mut listing = list_local(&local_dir);
+    for chunk in chunks {
+        match chunk {
+            Ok(objects) => merge_remote(&mut listing, objects.clone()),
+            Err(e) => {
+                if listing.problem.is_none() {
+                    listing.problem = Some(format!("the bucket's decisions can't be listed: {e}"));
+                }
+            }
+        }
+    }
+    listing
+}
+
 /// Record a decision in `session`: allocate the next id under the
 /// session's manifest lock, build the body for it with `build`, and publish
 /// it create-only. Returns the body as stored.
