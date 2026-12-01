@@ -448,6 +448,7 @@ pub fn count_unreadable_sessions(sessions_dir: &Path) -> usize {
 #[derive(Debug, Clone)]
 pub struct LocalDirSource {
     sessions_dir: PathBuf,
+    mirror: bool,
 }
 
 impl LocalDirSource {
@@ -457,7 +458,25 @@ impl LocalDirSource {
     pub fn new(sessions_dir: impl Into<PathBuf>) -> Result<Self, LayoutError> {
         let sessions_dir = sessions_dir.into();
         check_layout(&sessions_dir)?;
-        Ok(Self { sessions_dir })
+        Ok(Self {
+            sessions_dir,
+            mirror: false,
+        })
+    }
+
+    /// Open the cloud backend's local mirror the way [`new`](Self::new)
+    /// opens a sessions directory. It reads the same; a chain read over it
+    /// says its store is the mirror, which can trail the bucket.
+    pub fn mirror(sessions_dir: impl Into<PathBuf>) -> Result<Self, LayoutError> {
+        Ok(Self {
+            mirror: true,
+            ..Self::new(sessions_dir)?
+        })
+    }
+
+    /// Whether this is the cloud backend's local mirror.
+    pub fn is_mirror(&self) -> bool {
+        self.mirror
     }
 }
 

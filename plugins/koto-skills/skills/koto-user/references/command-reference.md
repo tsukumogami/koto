@@ -33,6 +33,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session hierarchy` | Runner and operator — why a session is kept, and when its hierarchy is released |
 | `koto session identity` | Tooling and runner — a session's id, its run's id and its run's template, as JSON |
 | `koto session origin` | Operator and reviewer — which session dispatched a session or an anchor |
+| `koto session workflows` | Operator and reviewer — the workflows an agent session ran, each with its state, transitions and position |
 | `koto session pin/unpin` | Runner and operator — keeping a finished session's record past every removal, and releasing it |
 | `koto session import` | Runner — cloud backend only, after a session moves to another host or workspace |
 | `koto session resolve` | Runner — cloud backend only |
@@ -1185,6 +1186,22 @@ Says which session dispatched `<name>`, a workflow session or an anchor. Read-on
 - **A workflow session** reports its own dispatched-by link first (`dispatcher_kind: "workflow"`, `via: null`), else the origin of the anchor its first held-by link names (`via` names it; `unrecorded` with `anchor not found` when that anchor is gone or the link names a session that isn't an anchor), else `none`.
 
 `dispatched` is what the starting environment claimed, not an authenticated fact.
+
+---
+
+## koto session workflows
+
+```
+koto session workflows --harness-session <id> [--json]
+```
+
+Lists the workflows an agent session ran: the ones its anchor `anchor-<id>` and that anchor's successors hold, ordered by when each was first held. Read-only: it reads this host's session store and writes nothing. It answers "what did that agent session run, and where is each workflow now?" afterwards; while driving a workflow, `koto status` is the read you want.
+
+`--json` prints one object at `"v": 1` with `v`, `harness_session`, `store`, `complete`, `stop`, `refused`, `anchors`, `current` and `workflows`. Each workflow carries `name`, `session_id`, `anchor`, `first_held_at`, `read` (`ok`, `partial` or `removed`), `unreadable`, `current_state`, `terminal`, `finished_at`, `transitions` (every state change, each with `from`, `to`, `at` and `kind`: `ordinary`, `directed` or `rewind`) and `position` (`with_total` with `n` of `m` on a fixed-path template, `without_total` with the route depth `n`, or `unknown`). `current` is the non-terminal workflow with the newest state change. Every key is always present, `null` where it doesn't apply. `complete: false` with a `stop` means the list may be missing workflows; today every anchor reads `predates_record`, so `stop` is `pointers_predate_record`.
+
+Without `--json`: one tab-separated line per workflow (name, state, `3/5`, `3` or `?`, and `current`, `past` or `removed`), then `incomplete: <stop>`.
+
+Exits 0 when it printed (an empty list included), 2 for a missing or malformed id or bad usage, 3 when the store or an anchor can't be read, and 4 when no anchor was opened for the id. Unlike `koto session origin`, every refusal prints nothing on stdout and a JSON object on stderr: `{"error", "command": "session workflows"}`, plus `"unknown": ["<id>"]` on exit 4.
 
 ---
 

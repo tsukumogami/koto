@@ -306,8 +306,11 @@ its layout marker passes.
    absolute path that doesn't exist, whose file name is 64 lowercase hex
    digits plus `.json`, falls back to the file of that name in the
    session directory when one is there, which is how an imported session
-   runs. From the template a reader uses only `states.<name>.terminal`,
-   so that is the only part of the template's shape promised here.
+   runs. From the template the scan uses only `states.<name>.terminal`.
+   The workflows read below also uses `initial_state`,
+   `states.<name>.failure` and `states.<name>.transitions[].target`, to
+   tell whether the template is one fixed path. Those fields are the
+   only part of the template's shape promised here.
 5. **The events that set a context key.** Exactly four event types set or
    supersede a key: a `transitioned` event's `context_assignments` set
    keys, and `context_added`, `context_removed` and `context_cleared`
@@ -398,6 +401,50 @@ Two limits are part of the promise:
 - Under the cloud backend the read returns this host's local mirror of
   the value. That matches the dashboard's local rows, and can trail a
   write made on another host.
+
+### Reading an agent session's workflows
+
+`koto_session_reader::chain::session_workflows(source, id, options)`
+answers which workflows the agent session with harness session id `id`
+ran, and `koto session workflows --harness-session <id> --json` prints
+the same answer. A `LocalDirSource` is a source: `LocalDirSource::new`
+for koto's sessions directory, `LocalDirSource::mirror` for the cloud
+backend's local mirror. The read follows records by name and lists no
+directory other than an anchor's holds; it writes, locks and records
+nothing.
+
+The records it reads, promised as the items above are:
+
+1. **Anchors.** The anchor for `id` is the session `anchor-<id>`, whose
+   header has `kind: "anchor"`. Its successors are `anchor-<id>-s2`,
+   `-s3` and on; the family ends at the first name with no session.
+2. **Holds pointers.** A file `<anchor dir>/ctx/koto/holds/<W>` says the
+   anchor held workflow `<W>`. Its body is a JSON object with `v`,
+   `holder_session_id` and `at`, at most 4 KiB.
+3. **Held-by links.** A file
+   `<workflow dir>/ctx/koto/links/held-by/<anchor>` whose body's
+   `session` names that anchor bears a pointer out. A pointer without one
+   isn't counted.
+4. **The workflow's own log and template**, read as above.
+
+The answer is one JSON object at `"v": 1`, with exactly the keys `v`,
+`harness_session`, `store`, `complete`, `stop`, `refused`, `anchors`,
+`current` and `workflows`; each workflow has exactly `name`,
+`session_id`, `anchor`, `first_held_at`, `read`, `unreadable`,
+`current_state`, `terminal`, `finished_at`, `transitions` and
+`position`. A field that doesn't apply is `null`, never left out. A new
+field, or a new value of `stop`, `read` or a transition's `kind`, is
+additive and leaves `v` at 1; a field that is renamed, removed or
+changes meaning raises it. The
+[CLI guide](guides/cli-usage.md#session-workflows) describes each field.
+
+The read never claims more than it saw. `complete` is false when the
+read stopped (`stop` says why) or refused an entry, and true does not
+prove nothing is missing, since a deleted pointer leaves no trace. A
+pointer, link or log is read through the same hardened read as above,
+so a symlink or an entry outside the store is refused. A workflow that
+can't be read fails only its own entry; an anchor of the family that
+can't be read fails the read.
 
 ---
 

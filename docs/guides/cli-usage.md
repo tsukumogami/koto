@@ -1069,6 +1069,53 @@ For a workflow session, a dispatched-by link of its own comes first, with `via` 
 
 The command reads through the configured store backend, as `koto status` does, and writes nothing to it. Under the cloud backend it may refresh this host's copy of what it reads, as every read does, but it never pushes to the bucket: where `koto context get` would push this host's newer copy of a key, this command leaves it. A malformed name or a name with no session exits 2; a read that fails otherwise exits 3, a held-by anchor whose log is there but can't be read included, so a store that can't be read is never reported as a lost dispatcher.
 
+#### session workflows
+
+Lists the workflows an agent session ran, each with the state it's in, the state changes it made, and how far along it is.
+
+```bash
+koto session workflows --harness-session <id> [--json]
+```
+
+The read starts at the anchor `koto session anchor open` made for `<id>` (`anchor-<id>`), follows its successors (`-s2`, `-s3` and on) by name, and lists the workflows those anchors hold. An anchor holds a workflow through a pointer under its own `ctx/koto/holds/`, and a pointer counts only when the workflow's held-by link names the same anchor; one with no such link is dropped. A workflow held by several anchors of the family is listed once, under the earliest. The list is ordered by when each workflow was first held, then by name.
+
+`--json` prints one object, at `"v": 1`:
+
+```json
+{"v": 1, "harness_session": "1f3c", "store": "local",
+ "complete": false, "stop": "pointers_predate_record", "refused": 0,
+ "anchors": [{"name": "anchor-1f3c", "holds": "predates_record"}],
+ "current": "deploy",
+ "workflows": [{"name": "deploy", "session_id": "5a1c0f6e-...", "anchor": "anchor-1f3c",
+                "first_held_at": "2026-11-30T09:12:00Z", "read": "ok", "unreadable": [],
+                "current_state": "verify", "terminal": false, "finished_at": null,
+                "transitions": [{"from": null, "to": "plan", "at": "2026-11-30T09:12:00.120Z", "kind": "ordinary"},
+                                {"from": "plan", "to": "verify", "at": "2026-11-30T09:20:41.003Z", "kind": "ordinary"}],
+                "position": {"state": "with_total", "n": 2, "m": 5}}]}
+```
+
+- `store` is `local`, or `local_mirror` under the cloud backend: the read uses this host's copy of the store, which can trail the bucket.
+- `transitions` is every state change the workflow's log holds, in order, with `at` exactly as the log records it. `kind` is `ordinary` (the initial entry, an evidence or gate transition, a skip), `directed` (`koto next --to`) or `rewind` (`koto rewind`).
+- `position` is `with_total` when the template is one fixed path from its initial state to a single terminal and the workflow is on it: state `n` of `m`. Otherwise it's `without_total`, with `n` the number of states on the route the workflow took (a rewind cuts the route back), or `unknown`, with both null, when the template or the log can't be read.
+- `read` is `ok`, `partial` when something couldn't be read (`unreadable` names it: `template`, `log` or `link`), or `removed` when the workflow's state file is gone and only the anchor's pointer is left. A removed workflow has a null state, transitions and terminal.
+- `current` is the workflow the agent session is in now: of the workflows whose log and template read and whose state isn't terminal, the one with the newest state change. It's null when there is none, and when the read stopped at a limit.
+- `complete` is true only when the read has no `stop` and `refused` is 0. `stop` says why it isn't: `hop_cap` (more than 1024 anchors in the family), `request_budget` (an anchor holds more than 1000 pointers), `broken_hop` (a successor's name is held by a session that isn't an anchor) or `pointers_predate_record`. Each anchor's `holds` says whether it records every workflow it holds; until koto marks the anchors it creates, every anchor reads `predates_record`, so a workflow it held may have no pointer and the read says `pointers_predate_record`. `refused` counts pointers that couldn't be read or had a malformed name or body. A complete read doesn't prove nothing is missing: a deleted pointer leaves no trace.
+
+Without `--json` it prints one tab-separated line per workflow (its name, its state or `?`, its position as `3/5`, `3` or `?`, and `current`, `past` or `removed`), then `incomplete: <stop>` when the read isn't complete. Control characters in a name or state are escaped. The text form isn't a stable shape; the JSON is.
+
+Every field is always present, `null` where it doesn't apply. A new field, or a new value of an enumerated field, leaves `v` at 1; a field that is renamed, removed or changes meaning raises it.
+
+The command reads this host's session store directly and writes nothing.
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Printed, an empty list included |
+| 2 | A missing, empty or malformed id (the rule `session anchor open` applies), or bad usage |
+| 3 | The store, or an anchor of the family or its holds, can't be read |
+| 4 | No anchor was opened for `<id>` |
+
+Every refusal prints nothing on stdout and one JSON object on stderr, `{"error": "...", "command": "session workflows"}`, with `"unknown": ["<id>"]` added for exit 4. That differs from the older `koto session` reads such as `session identity` and `session origin`, which print their refusals on stdout. A workflow that can't be read never fails the command; its entry says what's missing.
+
 #### session rebind
 
 Moves a session's binding to a directory on this host.
