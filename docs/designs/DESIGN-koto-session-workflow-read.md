@@ -19,6 +19,13 @@ Draft
 
 ## Context and Problem Statement
 
+Two answers come first. A pointer under the anchor doesn't reopen the
+forward-read design's Decision 2: that decision's reasons are about the
+reports read and don't carry over to this one (Decision 1 takes them one by
+one). And data written before any pointer existed is flagged, not scanned
+for: an anchor that predates the record reads `predates_record`, and the
+answer says it may be missing workflows (Decision 2).
+
 A harness session reaches koto through its anchor. The session-start hook
 runs `koto session anchor open --harness-session <ID>`, which creates the
 anchor session `anchor-<ID>`, or a successor `anchor-<ID>-s2`, `-s3` when an
@@ -83,39 +90,6 @@ reports output; several helper types are named but never sketched; and its
 cost table prices reads at 4 KiB while `Limits.object_bytes` allows 64 KiB.
 This design settles each the same way for its own read and says what the
 family's other entry points take from it (R12 to R15, R18).
-
-Two questions frame everything below, and the answers come first.
-
-**Does a pointer under the anchor reopen the forward-read design's Decision
-2?** No. That decision rejected keying a seat's *direct reports* by the
-dispatcher's anchor, written at anchor open or in `hold()`, for five reasons.
-Each one is about the reports read, and none carries over. Over-attribution
-when one assistant session holds several workflow sessions is a defect when
-the question is "which sessions did this seat dispatch"; here the set of
-workflows the assistant session held is the answer. The added write in a hook
-already over budget doesn't arise: this record is written in `hold()`, inside
-`koto init` and `koto next`, and the hook and `koto session anchor open` write
-nothing new. Picking up `-sN` successors is the scope R1 asks for, not a leak.
-Verification costs one read, the workflow's own held-by link to that anchor,
-and the read opens that workflow's state file anyway. The remaining reason,
-that legs already give the main workers a workflow-level link, has no
-counterpart, since nothing links a workflow to the harness session it ran
-under except the held-by link itself. Decision 2 stands for the reports read
-as written. This design adds a third pointer area beside its two and compares
-it against a bounded scan in Decision 1 below.
-
-**What does the read return for data written before any pointer existed?**
-It flags it and doesn't scan. Every anchor created by a release that writes
-the pointer carries a `holds_recorded` mark in the header that creation
-already writes. An anchor without the mark (opened before the release, or
-reopened under a name an older anchor used) reads `predates_record`, and the
-whole answer then carries `complete: false` with
-`stop: "pointers_predate_record"`: some workflows that anchor held may be
-missing. Live workflows need no migration. `hold()` writes the pointer
-whenever it finds it absent, not only when the held-by link is new, so a
-pre-release workflow gains it on its next `koto init` or `koto next` and is
-listed from then on; one never ticked again stays covered by the flag.
-Decision 2 below weighs this against a fallback scan.
 
 ## Decision Drivers
 
@@ -193,9 +167,16 @@ After `hold()` has made sure of the held-by link to an anchor A, it stats
 `{"v":1,"holder_session_id":"<W's session_id>","at":"<RFC 3339 ms>"}`. On
 the cloud backend the key is `<Ap>/<A>/ctx/koto/holds/<Wp>/<W>`, written by
 the same checked cross-prefix PUT the forward-read design uses for its
-dispatched pointer, and the tick's check reads the host mirror's copy. A
-reader trusts a pointer only when W's own `koto/links/held-by/<A>` link
-exists and names A. The area sits under `ctx/koto/` (so `koto context`
+dispatched pointer, and the tick's check reads the host mirror's copy.
+After a PUT succeeds, the tick writes the same body into the mirror, so the
+next tick's `stat` finds it without waiting for a pull. A reader trusts a
+pointer only when W's own `koto/links/held-by/<A>` link exists and names A,
+and takes its `at` as W's first hold only when its `holder_session_id`
+equals W's `session_id`. When they differ, W was removed and created again
+under the same name after the pointer was written; the tick's `stat` can't
+see that within R22's one existence check, so the read handles it: it uses
+W's own header `created_at` as the first hold, which places the new
+workflow after everything held before it. The area sits under `ctx/koto/` (so `koto context`
 can't touch it) and outside `koto/links/` (so retention and `hierarchy`
 never read it as an edge), and the write appends nothing to A's log (so the
 activity throttle is unaffected).
@@ -208,10 +189,27 @@ workflow held before the release picks the pointer up on its next tick with
 no migration (R16, R17).
 
 This doesn't reopen the forward-read design's Decision 2. That decision
-rejected anchor-keyed *report* records; its reasons are tied to the reports
-read and are answered one by one in Context and Problem Statement above. The
-pointer is a third area beside its `continued-by` and `dispatched` areas,
-with the same body shape plus `at`.
+rejected keying a seat's *direct reports* by the dispatcher's anchor,
+written at anchor open or in `hold()`, for five reasons, and each one is
+about the reports read:
+
+- Over-attribution when one assistant session holds several workflow
+  sessions is a defect when the question is "which sessions did this seat
+  dispatch". Here the set of workflows the assistant session held is the
+  answer.
+- An added write in a hook that's already over budget doesn't arise. This
+  record is written in `hold()`, inside `koto init` and `koto next`; the
+  hook and `koto session anchor open` write nothing new.
+- Picking up `-sN` successors is the scope R1 asks for, not a leak.
+- Verification costs one read, the workflow's own held-by link to that
+  anchor, and the read opens that workflow's state file anyway.
+- Legs already give the main workers a workflow-level link, but nothing
+  links a workflow to the harness session it ran under except the held-by
+  link itself, so this reason has no counterpart.
+
+Decision 2 stands for the reports read as written. The pointer is a third
+area beside its `continued-by` and `dispatched` areas, with the same body
+shape plus `at`.
 
 #### Alternatives Considered
 
@@ -416,9 +414,14 @@ one appends at the end, so a page doesn't reorder as the agent ticks. The
 current workflow is named once, in a top-level `current` field: among the
 workflows whose log and template read and whose state isn't terminal, the
 one whose latest state-changing event is newest (timestamps parsed, ties to
-the later entry in order). It's null when every workflow is terminal or
-unreadable, and null when a limit stopped the walk, since the true current
-one might not have been read.
+the later entry in order). Timestamps later than the read's own clock are
+taken as the read's clock for this pick and for ordering, so a forged
+future time can't pin a workflow as current; the transitions list still
+prints them byte for byte. `current` is null when every workflow is
+terminal or unreadable, and null when the stop is `hop_cap` or
+`request_budget`, since a limit means the true current one might not have
+been read. Under `pointers_predate_record` or `broken_hop` the walk read
+everything it could reach, so `current` is the pick among those workflows.
 
 A workflow that's gone from the store is listed with `"read": "removed"`,
 never current. When the host's finished record for its name exists and its
@@ -496,10 +499,13 @@ finished record. The four open points are settled for the whole family:
    including a `hop_cap` or `request_budget` stop", for every verb in the
    family, and a reports read carries `stop` beside `complete` so a spent
    budget has somewhere to say so.
-3. **Type sketches.** Every type the family names is sketched in Solution
-   Architecture: `Want`, `NameListing`, `ChainOptions`, `ChainRead`,
-   `ReportScope`, `ReportsOptions`, `ReportsRead`, `SupersedeMarker`, and this
-   read's own types.
+3. **Type sketches.** The helper types the forward-read design names but
+   never sketches are sketched in Solution Architecture: `Want`,
+   `NameListing`, `ChainOptions`, `ChainRead`, `ReportScope`,
+   `ReportsOptions`, `ReportsRead` and `SupersedeMarker`, along with
+   `LinkRecord`, `FinishedRecord`, `PathTemplate` and this read's own types.
+   `Stretch` and `HolderReports` keep the shapes that design draws, and
+   they're its verbs' to add.
 4. **4 KiB against `object_bytes`.** `Limits.object_bytes` defaults to 4 KiB,
    `MAX_LINK_BODY_BYTES`, the cap every link reader enforces today
    (`hierarchy`, `origin`, the continues bucket reader). Pointers and links
@@ -641,8 +647,12 @@ reads
   each held-by link it makes sure of. It shares the forward-read design's
   pointer writer, so the local and cloud write rules live in one place. It
   publishes without replacing: when two ticks race on the first write, the
-  first pointer and its `at` stay. A failed pointer write doesn't fail the
-  tick: the next tick finds the pointer missing and writes it.
+  first pointer and its `at` stay. On the cloud backend it also writes the
+  mirror's copy after the PUT succeeds. The held-by link keeps its `?` in
+  `hold()`, so a link failure still fails the tick as today; every error
+  from `ensure_holds_pointer` is dropped without output, so a failed pointer
+  write doesn't fail the tick, and the next tick finds the pointer missing
+  and tries again.
 - **Anchor header mark** (`create_anchor` in `src/session/anchor.rs`).
   Sets `holds_recorded: true` when the open is `new` or `successor`.
   `StateFileHeader` gains the optional field, omitted when absent, so older
@@ -679,14 +689,27 @@ pub struct Pointer { pub holder: String, pub prefix: Option<String>,
     pub holder_session_id: String, pub at: Option<String> }   // `at` is new, optional
 pub struct SupersedeMarker { pub by: String, pub at: Option<String> }
 pub struct PointerListing { pub pointers: Vec<Pointer>,
-    pub superseded_by: Option<SupersedeMarker> }
+    pub superseded_by: Option<SupersedeMarker>,
+    pub complete: bool,             // new: false when cut at pointers_per_holder
+    pub refused: u32 }              // new: names or prefixes that failed the checks
 pub struct NameListing { pub names: Vec<String>, pub complete: bool }
+pub struct LinkRecord { pub v: u32, pub peer: String,
+    pub peer_session_id: Option<String>, pub at: Option<String> }  // a held-by link body
+pub struct FinishedRecord { pub name: String, pub session_id: String,
+    pub state: String, pub finished_at: String }  // the fields this read uses
+pub struct PathTemplate { pub initial_state: String,
+    pub states: BTreeMap<String, PathState> }
+pub struct PathState { pub terminal: bool, pub failure: bool,
+    pub targets: Vec<String> }      // transitions[].target, in template order
+pub struct StateChange { pub kind: MoveKind, pub from: Option<String>,
+    pub to: String, pub at: String }
 
 pub enum Want {                     // one read a round names up front
     Header(String),
     Link { name: String, kind: LinkKind, peer: String },
     Pointers { name: String, area: PointerArea },
     Events(String),
+    StateChanges(String),           // new
     Template { name: String, path: String },
     Finished(String),
 }
@@ -698,6 +721,7 @@ pub trait ChainSource {
     fn link_peers(&self, name: &str, kind: LinkKind) -> Result<Vec<String>, ReadError>;
     fn pointers(&self, name: &str, area: PointerArea) -> Result<PointerListing, ReadError>;
     fn events(&self, name: &str) -> Result<Vec<Event>, ReadError>;
+    fn state_changes(&self, name: &str) -> Result<Vec<StateChange>, ReadError>;  // new
     fn names_with_prefix(&self, prefix: &str) -> Result<NameListing, ReadError>;
     fn stamp(&self, area: PointerArea, prefix: Option<&str>) -> Result<Option<String>, ReadError>;
     fn template(&self, name: &str, path: &str) -> Result<PathTemplate, ReadError>;      // new
@@ -728,8 +752,9 @@ pub struct WorkflowsRead {
     pub v: u32,                       // 1
     pub harness_session: String,
     pub store: StoreKind,
-    pub complete: bool,               // stop.is_none()
+    pub complete: bool,               // stop.is_none() && refused == 0
     pub stop: Option<Stop>,
+    pub refused: u32,                 // listed names or prefixes refused
     pub anchors: Vec<AnchorEntry>,
     pub current: Option<String>,
     pub workflows: Vec<WorkflowEntry>,
@@ -757,12 +782,17 @@ pub struct Position { pub state: PositionState,   // WithTotal | WithoutTotal | 
 The output types derive `Serialize` with snake_case names, and the verb
 prints them with `serde_json`, so the field names are the JSON contract and
 the library and the command can't drift. `PathTemplate` is the parsed
-subset the path rule reads.
+subset the path rule reads. `state_changes` streams a workflow's log and
+keeps only the three state-changing event types, so a large log costs read
+time but not memory beyond its transitions; `events` stays for the other
+verbs. Every read checks an object's size (`fstat` locally, the response
+length on the bucket) before taking its body, so `Limits.bytes` stops a
+read before an object that would overshoot it, never after.
 
 ### The output
 
 ```json
-{"v": 1, "harness_session": "c41a", "store": "local", "complete": true, "stop": null,
+{"v": 1, "harness_session": "c41a", "store": "local", "complete": true, "stop": null, "refused": 0,
  "anchors": [{"name": "anchor-c41a", "holds": "recorded"}],
  "current": "deploy-7",
  "workflows": [
@@ -807,10 +837,15 @@ of. The anchor's log gets the `anchor_activity` it got before, under the
 same throttle.
 
 **At a read.** Round 1: the first anchor's state file, header and log
-(missing or not an anchor means exit 4; unparseable means exit 3). Round 2:
-successor state files, probed by name in batches of `fan_out`, until the
-first missing one or the cap. Round 3: each anchor's holds listing. Round 4:
-for each distinct workflow, its state file and its held-by link to the
+(missing or not an anchor means exit 4; unparseable means exit 3). The log
+is parsed only to confirm it's a valid event log, which AC19 needs for its
+exit 3, and nothing in the answer comes from it. Round 2: successor state
+files, probed by name until the first missing one or the cap; the local
+source probes one at a time, and the bucket source probes in batches of
+`fan_out`, so it can spend up to `fan_out - 1` requests past the gap.
+Round 3: each anchor's holds listing and each listed pointer's body, after
+which every workflow has its `first_held_at` and the order is fixed. Round
+4: for each distinct workflow, its state file and its held-by link to the
 earliest anchor whose pointer names it (then the next such anchor, if that
 link is missing); a missing state file adds a `finished` read. Round 5: each
 distinct template once, by path. The projection then runs in memory. A
@@ -821,11 +856,13 @@ dropped; one whose link body won't parse lists the workflow with
 `fan_out`.
 
 **When a limit bites.** Each request counts against `Limits.requests` and
-each object's size against `Limits.bytes`.
-A workflow whose reads can't all be made is dropped whole, never returned
-half-read, the walk stops with `request_budget`, and `current` is null. So
-every workflow returned equals its entry in an unlimited read (R15), because
-each entry's fields depend only on its own objects and on the anchors before
+each object's size against `Limits.bytes`. Rounds 4 and 5 admit workflows
+in output order, and a workflow is kept only when all its reads fit in what
+remains. At the first one that doesn't fit, it and every workflow after it
+are dropped whole, never returned half-read, the walk stops with
+`request_budget`, and `current` is null. So the entries returned are a
+prefix of the unlimited read's list, and each equals its entry there (R15):
+an entry's fields depend only on its own objects and on the anchors before
 it in family order, which are read first.
 
 ### Read cost
@@ -837,14 +874,14 @@ through two anchors), and t the distinct templates.
 | Read | Local store | Cloud bucket |
 |------|-------------|--------------|
 | Unknown id | 1 state-file read | 1 GET |
-| Family walk | a state-file reads + 1 `stat` for the missing successor | a + 1 requests, in ceil(a / 32) rounds |
-| Holds listings | a directory listings | a LISTs, one round |
+| Family walk | a state-file reads + 1 `stat` for the missing successor | at most a + 32 requests, in ceil((a + 1) / 32) rounds |
+| Holds listings | a directory listings + p pointer reads (4 KiB cap) | a LISTs, then p GETs |
 | Workflows | w link reads (4 KiB cap) + w state files + removed workflows' finished records | 2w GETs, one round, plus local finished records |
 | Templates | t template reads (32 MiB cap) | t local template reads |
-| Total | O(a + w + t) objects | about 5 rounds of O(a + w) requests |
+| Total | O(a + p + t) objects | about 6 rounds of O(a + p) requests |
 
 None of it depends on how many other sessions the store holds. A typical
-harness session with one anchor, three workflows and two templates opens 11
+harness session with one anchor, three workflows and two templates opens 14
 objects; today's alternative reads every session's header and `ctx/koto/`,
 3.1 to 6.0 s at 9,565 sessions. A tick adds one `stat` per holding anchor
 when the pointer is there and one write when it isn't.
@@ -860,9 +897,13 @@ before the rest.
 Pure functions in `chain::workflow_view`: the transitions list, the current
 state, the fixed-path rule with n and m, and route depth, plus the template
 subset parse through the hardened template read. If the forward-read
-design's module isn't in the crate yet, this phase also adds the family's
-shared types exactly as sketched above. Nothing in koto calls it yet, so it
-changes no behaviour. It's independent of Phase 2.
+design's module isn't in the crate yet, this phase adds only the shared
+types this read uses, as sketched above: `Limits`, `Stop`, `StoreKind`,
+`LinkKind`, `PointerArea`, `Pointer`, `PointerListing`, `LinkRecord`,
+`FinishedRecord`, `PathTemplate`, `StateChange`, `ReadError` and the
+`ChainSource` methods this read calls. `ChainRead`, `ReportsRead` and
+`ReportsOptions` come with the verbs that return them. Nothing in koto
+calls it yet, so it changes no behaviour. It's independent of Phase 2.
 
 Deliverables:
 - `koto-session-reader/src/chain/` (module, shared types) and
@@ -872,16 +913,20 @@ Deliverables:
 ### Phase 2: The holds pointer and the anchor mark
 
 `ensure_holds_pointer` in `hold()`, the shared pointer writer if it isn't
-there, and `holds_recorded` in `create_anchor`. This is the only phase that
-changes what a koto command writes, so it stands alone. It's independent of
-Phase 1.
+there, and `holds_recorded` in `create_anchor`, on both backends: the local
+write, and on the cloud backend the mirror check, the checked cross-prefix
+PUT and the mirror update. This is the only phase that changes what a koto
+command writes, so it stands alone. It's independent of Phase 1.
 
 Deliverables:
 - `src/session/anchor.rs` changes and their tests: the pointer appears on
   the first hold and on the first tick of a workflow that lacks it (AC22);
-  write and existence-check counts through a counting store (AC27);
-  retention verdicts, hierarchy edges and the first hold's activity event
-  are unchanged (AC28).
+  write and existence-check counts through a counting store, on the local
+  backend and on the cloud backend after a PUT (AC27); retention verdicts,
+  prune, hierarchy edges and the first hold's activity event are unchanged
+  (AC28), including for a closed anchor that gains a pointer after it
+  closed; a planted symlinked `holds` directory is refused; two racing first
+  writes leave the first pointer.
 
 ### Phase 3: The minimum read
 
@@ -896,7 +941,8 @@ Deliverables:
 - `src/cli/session_chain.rs` (or the subcommand beside the family's verbs),
   `docs/guides/cli-usage.md`, `docs/STABILITY.md` (the verb's JSON, the
   holds area, the header mark, the template fields the path rule reads).
-- Integration tests for AC1, AC2, AC4, AC6, AC17, AC18, AC25, AC26.
+- Integration tests for AC1, AC2, AC4, AC6, AC17, AC18, AC25, AC26, and
+  AC19's three exit 2 cases.
 
 ### Phase 4: Several workflows, damage, removal and old data
 
@@ -904,8 +950,11 @@ The cases that make the answer trustworthy beyond one clean workflow:
 damaged templates, logs and links (AC9, AC10), removed workflows with and
 without a finished record (AC11), several workflows and two families
 (AC12 to AC16), the predating flag on a store written by the previous
-release (AC23), the exits 2 and 3 paths (AC19), and the object count with
-10,000 unrelated sessions (AC24). Needs Phase 3.
+release (AC23), AC19's two exit 3 cases, and the object count with 10,000
+unrelated sessions (AC24). Its damage tests also plant a holds name that
+fails the grammar, a template path that leads outside the template roots
+or to a FIFO, a future timestamp, and 1,001 junk pointers beside a real
+one. Needs Phase 3.
 
 ### Phase 5: Library parity on the bucket, and limits
 
@@ -931,70 +980,91 @@ On top of that:
 
 - A name from a holds listing, and a bucket prefix, is checked against the
   session-name grammar before it's joined into a path or a key. One that
-  fails is dropped and counted, and the answer reads incomplete; it's never
-  a reason to read outside the store. The local source also refuses a
-  `holds` directory, or any directory on the way to it, that is a symlink.
-- A template is the file the template path rule names for that workflow,
-  exactly what `koto status` reads, and it must be a regular file. The path
-  and the file's bytes never appear in the output or in an error, which
-  carries a fixed category and a store-relative path, the rule STABILITY.md
-  already sets for the crate.
+  fails is refused: it's counted in `refused`, the answer reads
+  `complete: false`, and it's never a reason to read outside the store. The
+  local source also refuses a `holds` directory, or any directory on the
+  way to it, that is a symlink.
+- A template path comes from the workflow's header, so the read confines
+  it: the path must resolve, with no `..` component, inside koto's template
+  cache directory, where `koto init` compiles every template it starts, and
+  name a regular file. Anything else makes the template `unreadable`. The
+  path and the file's bytes never appear in the output or in an error,
+  which carries a fixed category and a store-relative path, the rule
+  STABILITY.md already sets for the crate.
 - Pointer bodies are compared and sorted on, never printed. An `at` that
   doesn't parse as an RFC 3339 time reads as absent and sorts last, and
   `holder_session_id` is held to the 4 KiB object cap like the rest of the
-  body.
+  body. Every parsed time, from a pointer or a log, is clamped to the
+  read's own clock before it orders workflows or picks `current`.
 - The output is a fixed list of fields: names, session ids, states,
   transition times, `first_held_at`, `finished_at` and a removed workflow's
   last state. Event payloads, evidence, context values, directives,
   `execution_dir` and a finished record's `result` never reach it. The text
   form escapes control characters in names and states; the JSON form is
-  escaped by `serde_json`.
+  escaped by `serde_json`. State names come from template authors, and the
+  guide says so: a page or an agent that consumes the output treats every
+  string in it as data, never as markup or instructions.
 
 **Bounded work.** `Limits.requests` counts objects, so the read also honours
 `Limits.bytes` and `pointers_per_holder`, and stops with `request_budget`
-when either runs out. The route replay keeps each state's last place in a
-map, so it's linear in the log, and the fixed-path check is linear in the
-template's states, since each state has at most one forward target once the
-first condition holds. A hostile pointer count costs bounded time and
-memory.
+when either runs out, checking each object's size before taking its body.
+`state_changes` streams a log and keeps only its transitions, so peak memory
+follows the transitions, not the log's size. The route replay keeps each
+state's last place in a map, so it's linear in the log, and the fixed-path
+check is linear in the template's states, since each state has at most one
+forward target once the first condition holds. A hostile pointer count
+costs bounded time and memory.
 
-**The write.** `ensure_holds_pointer` opens each directory down to
-`ctx/koto/holds/` from a directory handle with `O_NOFOLLOW | O_DIRECTORY`,
-refuses a directory or target owned by another OS user, creates its
-temporary file with `O_EXCL` under a random name and mode 0600, and
-publishes it without replacing an existing pointer. These are the
-forward-read design's pointer rules, stated here so this design doesn't
-depend on that one landing first. Phase 2's tests plant a symlinked
-`holds` and race two first writes; Phase 4's plant a hostile listed name
-and a template path that leads to a FIFO.
+**The write.** `ensure_holds_pointer` opens the anchor's directory by name
+from the sessions directory's handle and never creates it: a missing anchor
+directory or state file ends the write, so a tick racing retention can't
+recreate a removed anchor. Below the anchor it opens or creates each
+directory down to `ctx/koto/holds/` from a directory handle with
+`O_NOFOLLOW | O_DIRECTORY`, refuses a directory or target owned by another
+OS user, creates its temporary file with `O_EXCL` under a random name and
+mode 0600, and publishes it without replacing an existing pointer. These
+are the forward-read design's pointer rules, stated here so this design
+doesn't depend on that one landing first. The tests that plant each case
+are in Phases 2 and 4.
 
-**Attribution is a claim.** `KOTO_ANCHOR` is an environment value any process
-of the user can set, and koto checks only that it names an anchor. The
-pointer and the workflow's held-by link are written by the same caller, so
-checking one against the other catches stale and damaged pointers, not a
-deliberate false claim. The answer lists the workflows that say they ran
-under this harness session, and `current` is the one of those with the
-newest state change; a program that acts on `current` should treat it as
-that. In the other direction, someone who can delete a pointer or edit an
+**Attribution is a claim.** `KOTO_ANCHOR` is an environment value, and koto
+checks only that it names an anchor. The pointer and the workflow's held-by
+link are written by the same caller, so checking one against the other
+catches stale and damaged pointers, not a deliberate false claim. The answer
+lists the workflows that say they ran under this harness session, and
+`current` is the one of those with the newest state change; a program that
+acts on `current` should treat it as that.
+
+Two things follow that a caller should know. A process that runs koto many
+times under one anchor can fill its holds listing past `pointers_per_holder`;
+the read then stops with `request_budget`, keeps the workflows that fit and
+says it's incomplete, so a flood can push real workflows out of an answer
+but can't do it silently. And someone who can delete a pointer or edit an
 anchor header can hide a workflow while the answer still reads
-`complete: true`. `complete` means no limit stopped the walk and every
-anchor carries the mark, not that the store is tamper-proof. koto's local
-store is a single-user directory, and these are powers that user already
-has over their own sessions; the same holds for today's `hierarchy`.
+`complete: true`. So `complete` means no stop and no refused name, not that
+nothing is missing; the guide and STABILITY.md word it that way. Setting
+`KOTO_ANCHOR` takes running koto as the store's user, which already means
+writing that user's session files. koto's local store is a single-user
+directory, so a flood or a forged time needs no power that user's own
+processes lack, the same footing today's `hierarchy` stands on.
 
-**Cloud backend.** The bucket's credentials are the boundary. The pointer
+**Cloud backend.** The bucket's credentials are the boundary for what can
+be reached, and the workspace is the boundary for what's read. The pointer
 PUT and the read's GETs and LISTs go through the same client and
-credentials as every other koto bucket call, so neither reaches a prefix the
-caller couldn't already read or write. A pointer naming a prefix the bucket
-refuses reads as an unreadable link on that workflow (R8), not as exit 3.
+credentials as every other koto bucket call. Since one credential can reach
+more than one workspace, the read follows a pointer's `<Wp>` only when it's
+the host's own workspace prefix or one its koto configuration lists; any
+other prefix is refused and counted, and nothing under it is read. A
+pointer naming a prefix the bucket refuses reads as an unreadable link on
+that workflow (R8), not as exit 3.
 
 **Residual risk accepted.** An older koto binary ticking under a marked anchor
 writes no pointer, and the answer doesn't flag it. A family with an anchor
 from before the release reads incomplete until that anchor is removed.
 Exit 4 against exit 0 reveals whether an anchor exists for an id, as
 `session origin` does for a session name today. Session ids appear in the
-output as they do in `koto status`; they identify a session and grant
-nothing.
+output as they do in `koto status`; on every backend they identify a
+session and are never accepted as a credential.
 
 ## Consequences
 
@@ -1032,11 +1102,18 @@ nothing.
   pointer, and the answer doesn't flag it.
 - The verb's refusals go to stderr while the older session reads' go to
   stdout, so koto has two refusal streams by command family.
+- Attribution is by claim: a process that sets `KOTO_ANCHOR` can add a
+  workflow to an answer, or flood the holds listing until real workflows
+  fall past the cap.
 
 ### Mitigations
 
 - The `stat` is local on both backends (the cloud backend checks its
-  mirror), so it adds no network request to a tick.
+  mirror and updates it after its one PUT), so a tick that finds the
+  pointer adds no network request.
+- A flooded listing stops the read with `request_budget` and `complete:
+  false`, so the loss is always reported, and the guide tells consumers to
+  treat `current` as the claimed workflow with the newest change.
 - The flag is the family's own stop value, so a caller already handling the
   forward-read verbs handles it, and `hierarchy` remains for a one-off full
   view of an old session.
