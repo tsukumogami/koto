@@ -217,7 +217,9 @@ fn aimed_pointer(session_prefix: &str, key: &str) -> Option<String> {
     if target.is_empty() || record.is_empty() || record.contains('/') {
         return None;
     }
-    Some(format!("{AIMED_INDEX_ROOT}{target}/{session_prefix}{record}"))
+    Some(format!(
+        "{AIMED_INDEX_ROOT}{target}/{session_prefix}{record}"
+    ))
 }
 
 /// Whether `prefix` has the shape of a workspace prefix koto derives: 16

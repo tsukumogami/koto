@@ -1390,7 +1390,9 @@ fn an_import_writes_the_pointers_of_the_aimed_records_it_carries() {
     let from = a.ws.to_str().unwrap();
     let out = a.host.run(
         &ws2,
-        &["session", "import", "director", "--from", from, "--as", "copy"],
+        &[
+            "session", "import", "director", "--from", from, "--as", "copy",
+        ],
     );
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     let p2 = prefix_of(&ws2);
