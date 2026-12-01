@@ -541,11 +541,16 @@ fn pointer_path(dir: &Path, anchor: &str, workflow: &str) -> PathBuf {
 }
 
 fn init_under(dir: &Path, name: &str, anchor: &str) -> Out {
+    init_with(dir, name, &[("KOTO_ANCHOR", anchor)])
+}
+
+/// `koto init` of `name` from the chain template with `env` set.
+fn init_with(dir: &Path, name: &str, env: &[(&str, &str)]) -> Out {
     let template = dir.join("chain.md");
     run_env(
         dir,
         &["init", name, "--template", template.to_str().unwrap()],
-        &[("KOTO_ANCHOR", anchor)],
+        env,
     )
 }
 
@@ -574,11 +579,10 @@ fn koto_init_under_an_anchor_writes_the_pointer_the_read_lists() {
     // throttle) once the open is 300ms old, and the first hold's activity
     // goes through.
     std::thread::sleep(std::time::Duration::from_millis(300));
-    let template = dir.join("chain.md");
     ok(
-        run_env(
+        init_with(
             dir,
-            &["init", "w1", "--template", template.to_str().unwrap()],
+            "w1",
             &[
                 ("KOTO_ANCHOR", "anchor-h1"),
                 ("KOTO_RETENTION_IDLE_PERIOD", "1s"),

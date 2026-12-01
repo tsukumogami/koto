@@ -490,6 +490,9 @@ fn a_closed_anchor_with_a_successor_holds_through_the_successor_too() {
     // for a closed anchor ticked through after it closed; outside its holds
     // area it is untouched.
     assert!(sessions(dir).join("anchor-h1/ctx/koto/holds/wf").is_file());
+    assert!(sessions(dir)
+        .join("anchor-h1-s2/ctx/koto/holds/wf")
+        .is_file());
     let after: BTreeMap<String, BTreeMap<PathBuf, String>> =
         store_hashes(dir, &["wf", "anchor-h1-s2"])
             .into_iter()
