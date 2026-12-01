@@ -1,5 +1,7 @@
 ---
 schema: prd/v1
+absorbed:
+  - docs/briefs/BRIEF-koto-session-workflow-read.md
 status: Accepted
 problem: |
   A program that holds an agent harness session's id can't ask koto which
@@ -15,7 +17,6 @@ goals: |
   session with nothing running reads as empty, an unknown one as a refusal,
   the read's cost follows that session's own workflows, and nothing koto
   prints today changes.
-upstream: docs/briefs/BRIEF-koto-session-workflow-read.md
 ---
 
 # PRD: Reading a harness session's workflow and position
@@ -23,6 +24,33 @@ upstream: docs/briefs/BRIEF-koto-session-workflow-read.md
 ## Status
 
 Accepted
+
+Absorbed [BRIEF](docs/briefs/BRIEF-koto-session-workflow-read.md); carried in Absorbed Brief.
+
+## Absorbed Brief
+
+The framing behind these requirements: a program that holds a harness
+session's id should be able to ask koto, once, what that session is doing in
+koto, and get the answer by field rather than by scanning the store and
+rebuilding state by hand. The user outcome is the one in Goals: which
+workflows the session runs, each one's state, the transitions it passed with
+the times koto's log records, and how far along it is, as "step 3 of 7" where
+the template fixes the path and "step 3" where it branches, never with a total
+someone had to guess. A known session with nothing running reads as empty and
+an unknown id as a refusal, so a caller can tell "nothing yet" from "wrong
+id", and nothing that reads koto today sees a change.
+
+Three journeys tested that outcome, and each became stories and criteria
+below: a task page showing where its agent is (story 1; AC1, AC4, AC17), a
+test asserting on the state a run reached and failing on a mistyped id (story
+2; AC1, AC2, AC18), and a developer reviewing a finished session that ran two
+workflows (story 3; AC12, AC6). The scope boundary drew the line at the
+reverse read itself and whatever koto must record inside calls it already
+makes; the forward reads, the consumer's rendering, titles, estimates and
+the current state's gates and directives stayed out, as Out of Scope lists.
+The questions the framing left to this document were how old data reads, how
+several workflows are ordered and marked, and which states count toward m;
+R17, R10 and R5 with R6 answer them, with the mechanism left to the design.
 
 ## Problem Statement
 
