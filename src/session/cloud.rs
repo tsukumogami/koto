@@ -185,9 +185,6 @@ impl TargetStatus {
     }
 }
 
-/// Whether `prefix` has the shape of a workspace prefix koto derives: 16
-/// lowercase hex digits. A marker's `target.prefix` comes from the bucket,
-/// so it is checked before any key is built from it.
 /// The bucket-level index of aimed records (koto#841). Each reversal,
 /// answer and pass-up gets a pointer,
 /// `koto-aimed/<target session id>/<holder's prefix>/<holder>/<record id>`,
@@ -212,6 +209,20 @@ pub(crate) struct AimedBackfill {
     pub written: usize,
 }
 
+/// The index pointer of decision `key`, held by the session whose bucket
+/// prefix is `session_prefix` (`<workspace>/<name>/`), when `key` is an
+/// aimed record, `koto/aimed/<target>/<record>`: see [`AIMED_INDEX_ROOT`].
+fn aimed_pointer(session_prefix: &str, key: &str) -> Option<String> {
+    let (target, record) = key.strip_prefix("koto/aimed/")?.split_once('/')?;
+    if target.is_empty() || record.is_empty() || record.contains('/') {
+        return None;
+    }
+    Some(format!("{AIMED_INDEX_ROOT}{target}/{session_prefix}{record}"))
+}
+
+/// Whether `prefix` has the shape of a workspace prefix koto derives: 16
+/// lowercase hex digits. A marker's `target.prefix` comes from the bucket,
+/// so it is checked before any key is built from it.
 pub(crate) fn is_workspace_prefix(prefix: &str) -> bool {
     prefix.len() == 16
         && prefix
@@ -3541,7 +3552,7 @@ impl CloudBackend {
         // The pointer goes first, so no aimed record is ever in the
         // bucket without one; a pointer whose record never lands is
         // harmless, since a reader lists the holder's area itself.
-        if let Some(pointer) = self.aimed_pointer(id, key) {
+        if let Some(pointer) = aimed_pointer(&self.session_prefix(id), key) {
             self.put_pointer(&pointer).map_err(failed)?;
         }
         let object = format!("{}ctx/{}", self.session_prefix(id), key);
@@ -3565,20 +3576,6 @@ impl CloudBackend {
                 without_url_userinfo(&e.to_string())
             ))),
         }
-    }
-
-    /// The index pointer of decision `key` of session `id` when `key` is
-    /// an aimed record, `koto/aimed/<target>/<record>`: see
-    /// [`AIMED_INDEX_ROOT`].
-    fn aimed_pointer(&self, id: &str, key: &str) -> Option<String> {
-        let (target, record) = key.strip_prefix("koto/aimed/")?.split_once('/')?;
-        if target.is_empty() || record.is_empty() || record.contains('/') {
-            return None;
-        }
-        Some(format!(
-            "{AIMED_INDEX_ROOT}{target}/{}{record}",
-            self.session_prefix(id)
-        ))
     }
 
     /// PUT an index object with an empty body, create-only; one already
@@ -3645,7 +3642,9 @@ impl CloudBackend {
     }
 
     /// Whether this host's session `name` is the one the bucket keeps at
-    /// `prefix`, so an index pointer naming `(prefix, name)` is its.
+    /// `prefix`, so an index pointer naming `(prefix, name)` is its. A
+    /// session of the same name in another workspace is a different
+    /// session, whose area the sweep never lists either.
     pub(crate) fn holds_at(&self, prefix: &str, name: &str) -> bool {
         self.session_prefix(name) == format!("{prefix}/{name}/")
     }
@@ -8588,6 +8587,16 @@ impl CloudBackend {
         self.refuse_if_read_only(&format!("S3 PUT of {}", self.own_state_key(target)))
             .and_then(|()| self.write_entry(target, &self.prefix))
             .map_err(failed)?;
+        // So do the index pointers of the aimed records the import
+        // carries, as `put_decision_object` writes them, so none lands
+        // unindexed (koto#841). Like the name entry, they're never taken
+        // back: a pointer whose record never landed is harmless.
+        for key in staged_decision_records(&ctx_dir) {
+            if let Some(pointer) = aimed_pointer(&prefix, &key) {
+                self.put_pointer(&pointer)
+                    .map_err(|e| failed(anyhow::anyhow!(e)))?;
+            }
+        }
 
         let mut pushed = Vec::new();
         for (key, path) in uploads {

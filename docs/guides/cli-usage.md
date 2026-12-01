@@ -1915,6 +1915,8 @@ koto decisions backfill-aimed-index
 
 It lists every workspace in the bucket, writes the pointer of each aimed record that lacks one, and then writes `koto-aimed/_complete`, which tells readers to trust the index. Every write is create-only, so running it again writes nothing new. A failure stops it before the marker and exits 3; running it again picks up where it stopped. Under the local backend it exits 2, since there's no bucket. Output is the same with or without the index; only the number of bucket requests changes.
 
+The index is bucket-wide because a host may hold sessions from several workspaces of one bucket, so the backfill walks every workspace in it. A koto older than the index still records reversals, answers and pass-ups, but without pointers, and once the marker exists readers won't see those records. Upgrade every host that writes to the bucket before running the backfill, and if an older host wrote after it anyway, run it again: it only adds the missing pointers.
+
 ### decisions open
 
 Lists open questions across every session in this host's store, for a person or for a position. A question is an `escalate` decision with a typed recipient; it is open while it is in effect and no closing entry that counts targets it (see [decisions answer](#decisions-answer)). Open, and who a question waits on, are worked out each time the command runs, and the command records nothing. It takes exactly one of `--person` and `--at`; both or neither is a usage error (exit 2).

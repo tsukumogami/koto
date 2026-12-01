@@ -1378,6 +1378,33 @@ fn a_backfilled_store_reads_no_unrelated_session_and_prints_the_same() {
     );
 }
 
+/// An import carries the source's aimed records into the bucket under
+/// the new copy, and writes their pointers too, so a backfilled store's
+/// reads find them as the sweep does.
+#[test]
+fn an_import_writes_the_pointers_of_the_aimed_records_it_carries() {
+    let a = Aimed::new();
+    a.backfill();
+    let ws2 = mk(a._shared.path().join("ws2"));
+    std::fs::write(ws2.join(TEMPLATE_FILE), TEMPLATE).unwrap();
+    let from = a.ws.to_str().unwrap();
+    let out = a.host.run(
+        &ws2,
+        &["session", "import", "director", "--from", from, "--as", "copy"],
+    );
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let p2 = prefix_of(&ws2);
+    let mut want = vec![
+        pointer_key(&a.name_id, &p2, "copy", &a.reversal),
+        pointer_key(&a.name_id, &p2, "copy", &a.answer),
+    ];
+    want.sort();
+    assert_eq!(
+        a.s3.keys_under(&format!("{INDEX_ROOT}{}/{p2}/", a.name_id)),
+        want
+    );
+}
+
 /// A pointer whose record never landed (its PUT failed after the pointer
 /// was written) or whose holder this host doesn't hold changes nothing a
 /// read prints.
