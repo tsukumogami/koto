@@ -8,8 +8,9 @@
 //! binary; without it the test passes having checked nothing, and says so.
 //! The binary must match one of the SHA-256 digests in
 //! `tests/fixtures/koto-v0.23.0.sha256`, the release's own `checksums.txt`.
-//! CI's `pin-compat-v0-23` job downloads the release asset and sets the
-//! variable, so a run that should have opted in and didn't shows there.
+//! CI's `debug-suites` job downloads the release asset, and its
+//! `pin-compat-v0-23` entry sets the variable, so a run that should have
+//! opted in and didn't shows there.
 //! Both binaries run in a scratch HOME on the local backend, every
 //! `KOTO_SESSION_*` variable removed.
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs koto's tests the way CI's `tests` and `stability-tests` jobs do: under
+# Runs koto's tests the way CI's `tests` job and the `stability-tests` entry
+# of its `debug-suites` job do: under
 # cargo-nextest's `ci` profile, one process per test, so process-wide state
 # (environment variables, the current directory, HOME) set by one test can't
 # leak into another.

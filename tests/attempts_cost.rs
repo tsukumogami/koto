@@ -10,7 +10,9 @@
 //!
 //! `koto decisions attempts --at top` and `koto decisions attempts --in` a
 //! worker each answer within five seconds on a release build, which CI
-//! runs in its own job (`cargo test --release --test attempts_cost`). A
+//! runs as the `attempts-cost` entry of its `release-suites` job, after the
+//! job's other entries and with nothing beside it
+//! (`cargo test --release --test attempts_cost`). A
 //! debug build runs the same code on a store a tenth the size and checks
 //! only the counts, so the default suite stays fast.
 //!

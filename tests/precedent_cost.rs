@@ -10,7 +10,9 @@
 //! the in-process endpoint in `support/fake_s3.rs`: the reads return the
 //! same counts and the endpoint records no request.
 //!
-//! The bound holds for a release build, which CI runs in its own job
+//! The bound holds for a release build, which CI runs as the
+//! `precedent-cost` entry of its `release-suites` job, after the job's other
+//! entries and with nothing beside it
 //! (`cargo test --release --test precedent_cost`). A debug build runs the
 //! same code on a store a tenth the size and checks only the counts. The
 //! sessions holding no decision are written straight to the store, the way
