@@ -1885,6 +1885,23 @@ koto dashboard --once my-workflow
 koto dashboard --interval 200
 ```
 
+### The decisions read deadline
+
+`koto decisions list`, `show`, `open` and `content read` each finish within an overall deadline, 120 seconds by default from the moment the command starts. `--deadline-secs <n>` sets it for one call, at least 1. It matters under the cloud backend, where a read makes many bucket requests and a bucket that answers slowly or stops answering could otherwise hold it far longer; the [cloud sync guide](cloud-sync-setup.md#the-deadline-of-a-decisions-read) says what it covers and why the default is 120.
+
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | The read finished; its output is the same with or without the flag |
+| 2 | A caller error, as without the flag (including `--deadline-secs 0`) |
+| 3 | An infrastructure error, as without the flag |
+| 4 | The deadline passed first: nothing on stdout, one `read_deadline` error on stderr |
+
+```
+{"error":"koto decisions show didn't finish within its 2 s deadline: the bucket didn't answer for 1 of the 1 sessions it was asked about; pass a larger --deadline-secs to wait longer","code":"read_deadline","command":"decisions show","deadline_secs":2,"sessions_asked":1,"sessions_unanswered":1}
+```
+
+`command` names the read, `deadline_secs` the deadline it had, and `sessions_asked` and `sessions_unanswered` the session reads sent to the bucket and those still unanswered when it passed. Exit 4 means this and nothing else. `decisions chain`, `history`, `precedent` and `attempts` read only this host's copies and take no deadline.
+
 ### decisions chain
 
 Prints a session's chain as koto would walk it now, and records nothing: each session above it, in the order a decision's chain lists them, with the kind of link that reached it, and from each one the supersede hops its [supersede marker](#superseding-a-session) leads to. A hop is `confirmed` when the successor is on this host and its header carries the session id the marker names; an unconfirmed hop ends the step there. The upward walk follows the chain sessions' own links, never a successor's. The read also reports the session's own marker, or `null` when it has none.

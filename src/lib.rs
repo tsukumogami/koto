@@ -17,6 +17,7 @@ pub(crate) mod host_env;
 pub(crate) mod koto_home;
 pub(crate) mod names;
 pub mod pool;
+pub mod read_deadline;
 pub use koto_session_reader::redact;
 pub mod session;
 pub mod session_view;

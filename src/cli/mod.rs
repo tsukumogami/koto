@@ -94,6 +94,8 @@ use crate::action::MAX_ACTION_OUTPUT_BYTES;
 /// - 1: transient / retryable errors (gate_blocked, integration_unavailable, engine errors)
 /// - 2: caller errors (invalid_submission, precondition_failed, terminal_state, etc.)
 /// - 3: infrastructure / config errors (corrupted state, template hash mismatch, parse failures)
+/// - 4: a read-only decisions command passed its `--deadline-secs` deadline
+///   (`read_deadline`, [`crate::read_deadline::EXIT_READ_DEADLINE`])
 ///
 /// `NextErrorCode::exit_code()` handles codes 1 and 2 for domain errors.
 /// `exit_code_for_engine_error()` and this constant handle code 3.
@@ -1459,6 +1461,8 @@ pub enum DecisionsSubcommand {
         name: String,
         #[command(flatten)]
         filters: decisions::ListArgs,
+        #[command(flatten)]
+        deadline: crate::read_deadline::DeadlineArgs,
     },
     /// Show one decision, by session name and id, with its status
     Show {
@@ -1466,6 +1470,8 @@ pub enum DecisionsSubcommand {
         name: String,
         /// Decision id
         id: String,
+        #[command(flatten)]
+        deadline: crate::read_deadline::DeadlineArgs,
     },
     /// Print a session's chain as koto would walk it now: each link and its
     /// kind, each supersede hop and whether it was confirmed, and the
@@ -1520,6 +1526,8 @@ pub enum DecisionsSubcommand {
         /// The session or anchor whose position to read
         #[arg(long, value_name = "SESSION_OR_ANCHOR")]
         at: Option<String>,
+        #[command(flatten)]
+        deadline: crate::read_deadline::DeadlineArgs,
     },
     /// List the verified person answers of `--person` in effect in the
     /// chain of `--chain`: every session and anchor linked to it as
@@ -1621,6 +1629,9 @@ fn exit_with_error(error: serde_json::Value) -> ! {
 
 /// Print a JSON error and exit with a specific exit code.
 pub(super) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
+    // A read with a deadline refuses only while the deadline hasn't
+    // passed; past it the read-deadline error is the only output.
+    crate::read_deadline::settle();
     println!("{}", serde_json::to_string(&error).unwrap_or_default());
     crate::exit::exit(code);
 }
@@ -1924,6 +1935,7 @@ fn hold_tick_lock(backend: &Backend, name: &str) {
 /// the refusal's own text, for a write a superseded session's log refused
 /// (`session_superseded`), and 1 with the error's text for anything else.
 pub fn report_failure(e: &anyhow::Error) -> i32 {
+    crate::read_deadline::settle();
     match crate::engine::persistence::session_superseded(e) {
         Some(refused) => {
             eprintln!("{refused}");
@@ -2454,7 +2466,36 @@ where
     }
 }
 
+/// The read-only decisions command `command` is, with its deadline in
+/// seconds, when it is one that takes `--deadline-secs` (koto#846).
+fn read_deadline_of(command: &Command) -> Option<(&'static str, u64)> {
+    let Command::Decisions { subcommand } = command else {
+        return None;
+    };
+    match subcommand {
+        DecisionsSubcommand::List { deadline, .. } => {
+            Some(("decisions list", deadline.deadline_secs))
+        }
+        DecisionsSubcommand::Show { deadline, .. } => {
+            Some(("decisions show", deadline.deadline_secs))
+        }
+        DecisionsSubcommand::Open { deadline, .. } => {
+            Some(("decisions open", deadline.deadline_secs))
+        }
+        DecisionsSubcommand::Content {
+            action: decisions::ContentAction::Read { deadline, .. },
+        } => Some(("decisions content read", deadline.deadline_secs)),
+        _ => None,
+    }
+}
+
 pub fn run(app: App) -> Result<()> {
+    // Armed before anything else the command does, so the bound covers
+    // all of it: connecting and name resolution, the sync pull, the locate
+    // lookup and every bucket read, with or without `--workspace`.
+    if let Some((command, secs)) = read_deadline_of(&app.command) {
+        crate::read_deadline::arm(command, secs);
+    }
     if let Some(workspace) = app.workspace.as_deref() {
         return workspace_read::run(workspace, app.command);
     }
@@ -3579,7 +3620,11 @@ pub fn run(app: App) -> Result<()> {
                         None => decisions::handle_record(&backend, &name, decision),
                     }
                 }
-                DecisionsSubcommand::List { name, filters } => {
+                DecisionsSubcommand::List {
+                    name,
+                    filters,
+                    deadline,
+                } => {
                     // A read of decision keys reads files only; under the
                     // cloud backend it still goes through the locate check,
                     // which answers for a session imported elsewhere.
@@ -3589,6 +3634,7 @@ pub fn run(app: App) -> Result<()> {
                             subcommand: DecisionsSubcommand::List {
                                 name: name.clone(),
                                 filters: filters.clone(),
+                                deadline: deadline.clone(),
                             },
                         };
                         if let Some(served) =
@@ -3603,12 +3649,13 @@ pub fn run(app: App) -> Result<()> {
                         handle_decisions_list(&backend, name)
                     }
                 }
-                DecisionsSubcommand::Show { name, id } => {
+                DecisionsSubcommand::Show { name, id, deadline } => {
                     if matches!(backend, Backend::Cloud(_)) {
                         let read = || Command::Decisions {
                             subcommand: DecisionsSubcommand::Show {
                                 name: name.clone(),
                                 id: id.clone(),
+                                deadline: deadline.clone(),
                             },
                         };
                         if let Some(served) =
@@ -3652,7 +3699,7 @@ pub fn run(app: App) -> Result<()> {
                     refuse_if_superseded(&backend, &recorder, "decisions readdress");
                     decisions::handle_readdress(&backend, &name, &id, readdress)
                 }
-                DecisionsSubcommand::Open { person, at } => match (person, at) {
+                DecisionsSubcommand::Open { person, at, .. } => match (person, at) {
                     (Some(person), _) => decisions::handle_open(&backend, &person),
                     (None, Some(at)) => decisions::handle_open_at(&backend, &at),
                     (None, None) => unreachable!("clap requires --person or --at"),
@@ -3674,7 +3721,7 @@ pub fn run(app: App) -> Result<()> {
                         refuse_if_superseded(&backend, &name, "decisions content write");
                         decisions::handle_content_write(&backend, &name, &id, &file)
                     }
-                    decisions::ContentAction::Read { identity } => {
+                    decisions::ContentAction::Read { identity, .. } => {
                         decisions::handle_content_read(&backend, &identity)
                     }
                 },
@@ -10185,6 +10232,8 @@ fn handle_decisions_list(backend: &Backend, name: String) -> Result<()> {
                 subcommand: DecisionsSubcommand::List {
                     name,
                     filters: Default::default(),
+                    // Armed already, when this command started.
+                    deadline: Default::default(),
                 },
             };
             return workspace_read::serve_migrated_source(backend, read, err);
@@ -10212,6 +10261,7 @@ fn handle_decisions_list(backend: &Backend, name: String) -> Result<()> {
         })
         .collect();
 
+    crate::read_deadline::settle();
     println!(
         "{}",
         serde_json::to_string(&serde_json::json!({

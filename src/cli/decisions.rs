@@ -583,10 +583,9 @@ pub fn handle_list(backend: &Backend, name: &str, args: &ListArgs) -> Result<()>
         defaulted: args.defaulted,
         fenced: args.fenced.clone(),
     };
-    println!(
-        "{}",
-        serde_json::to_string(&standing::list(backend, name, args.below, &filters))?
-    );
+    let out = serde_json::to_string(&standing::list(backend, name, args.below, &filters))?;
+    crate::read_deadline::settle();
+    println!("{out}");
     Ok(())
 }
 
@@ -615,7 +614,11 @@ pub fn handle_show(backend: &Backend, name: &str, id: &str) -> Result<()> {
         );
     }
     match standing::show(backend, name, id) {
-        Some(out) => println!("{}", serde_json::to_string(&out)?),
+        Some(out) => {
+            let out = serde_json::to_string(&out)?;
+            crate::read_deadline::settle();
+            println!("{out}");
+        }
         None => refuse(
             COMMAND,
             &DecisionError::new(
@@ -2101,10 +2104,9 @@ pub fn handle_open_at(backend: &Backend, at: &str) -> Result<()> {
             ),
         );
     }
-    println!(
-        "{}",
-        serde_json::to_string(&crate::decisions::questions::open_at(backend, at))?
-    );
+    let out = serde_json::to_string(&crate::decisions::questions::open_at(backend, at))?;
+    crate::read_deadline::settle();
+    println!("{out}");
     Ok(())
 }
 
@@ -2153,10 +2155,9 @@ pub fn handle_open(backend: &Backend, person: &str) -> Result<()> {
             ),
         );
     }
-    println!(
-        "{}",
-        serde_json::to_string(&crate::decisions::questions::open(backend, person))?
-    );
+    let out = serde_json::to_string(&crate::decisions::questions::open(backend, person))?;
+    crate::read_deadline::settle();
+    println!("{out}");
     Ok(())
 }
 
@@ -2282,6 +2283,8 @@ pub enum ContentAction {
     Read {
         /// The question's identity
         identity: String,
+        #[command(flatten)]
+        deadline: crate::read_deadline::DeadlineArgs,
     },
 }
 
@@ -2426,6 +2429,7 @@ pub fn handle_content_read(backend: &Backend, identity: &str) -> Result<()> {
             ),
         ),
     };
+    crate::read_deadline::settle();
     let mut out = std::io::stdout().lock();
     out.write_all(&bytes)?;
     out.flush()?;

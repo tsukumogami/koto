@@ -760,6 +760,8 @@ Lists decisions recorded in the current epoch.
 
 Returns decisions for the current epoch only. Decisions recorded before the last state reset (rewind) are excluded. After `koto rewind`, `decisions.count` resets to 0.
 
+**Deadline.** `koto decisions list`, `show`, `open` and `content read` finish within `--deadline-secs <n>` seconds, 120 by default. Under the cloud backend, a bucket too slow to answer within it makes the command print nothing on stdout and exit 4 with one JSON error on stderr, `code` `read_deadline`, whose `sessions_unanswered` and `sessions_asked` say how many session reads the bucket left unanswered. Retry later or pass a larger `--deadline-secs`; don't read exit 4 as an empty result.
+
 ---
 
 ## koto decisions attempts
