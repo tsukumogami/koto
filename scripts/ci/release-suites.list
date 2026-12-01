@@ -1,0 +1,92 @@
+# release-suites.list - the suites of validate.yml's `release-suites` job
+#
+# One entry per job the `release-suites` job absorbed, named with that job's
+# former id, plus `release-test-binaries`, which only builds. The job's setup installs koto v0.12.2, v0.14.1 and v0.38.0, each
+# in its own directory, and builds the PR's koto and koto-session-list once in
+# release mode (KOTO_NEW_BIN, SESSION_LIST_BIN). `floor-koto.sh run <version>`
+# prints the old release's version and sets KOTO_FLOOR_BIN for the entry.
+# No secret is needed by any entry, so forks can run them. Format
+# (scripts/ci/run-suites.sh has the full rules):
+#
+#   <name> | <events> | <paths> | <flags> | <command>
+
+# koto v0.12.2 ignores field-level `decider` blocks without changing
+# transitions, and reads session logs that hold `decider_consulted` events
+# and `source: "decider"` evidence. The script requires mikefarah yq v4.
+decider-compat-v0-12-2 | pr,push | * | - | yq --version && bash scripts/ci/floor-koto.sh run v0.12.2 test/compat/decider-v0_12_2.sh && bash scripts/ci/floor-koto.sh run v0.12.2 test/compat/decider-v0_12_2.sh --self-test
+
+# koto v0.14.1 compiles every fixture template to the same template hash as
+# the PR's koto, and reads a session log the PR's koto writes through failing
+# and passing gates, a default_action and `koto context add`.
+failure-reporting-compat-v0-14-1 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/failure-reporting-v0_14_1.sh && bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/failure-reporting-v0_14_1.sh --self-test
+
+# koto v0.14.1 reads a session log the PR's koto writes while a template
+# clears keys on entry and polls a command gate, and never brings a cleared
+# key back.
+ci-wait-stale-keys-compat-v0-14-1 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/ci-wait-stale-keys-v0_14_1.sh && bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/ci-wait-stale-keys-v0_14_1.sh --self-test
+
+# koto v0.14.1 reads a session and a decider ledger the PR's koto writes
+# while a template uses a decider check, single-slice and in unit mode with a
+# rule delivery, and the PR's koto reads a log and ledger v0.14.1 wrote,
+# against the loopback stub (no provider).
+decider-checks-compat-v0-14-1 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/decider-checks-v0_14_1.sh && bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/decider-checks-v0_14_1.sh --self-test
+
+# koto v0.14.1 reads a session log the PR's koto writes while a template
+# routes on variable values: value routes in `when` and `skip_if`, their
+# `vars_matched` records, and a rebind's `previous` value.
+value-routing-compat-v0-14-1 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/value-routing-v0_14_1.sh && bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/value-routing-v0_14_1.sh --self-test
+
+# koto v0.14.1 reads a session log the PR's koto writes once a passing gate
+# logs warning findings and an agent disputes one with `koto disputes
+# record`, and reports the same current state.
+check-lifecycle-compat-v0-14-1 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/check-lifecycle-v0_14_1.sh && bash scripts/ci/floor-koto.sh run v0.14.1 test/compat/check-lifecycle-v0_14_1.sh --self-test
+
+# koto v0.38.0, the release before host resource pools, compiles and runs a
+# template with `pool: test-suite` unthrottled while the PR's koto holds that
+# pool's only slot, and reads with `koto status` a session log holding all
+# five pool and background event types.
+pool-compat-v0-38-0 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.38.0 test/compat/pool-v0_38_0.sh && bash scripts/ci/floor-koto.sh run v0.38.0 test/compat/pool-v0_38_0.sh --self-test
+
+# Not a suite of its own: builds the six release test binaries the entries
+# below run, in one cargo invocation. Each links under LTO for minutes, and
+# one invocation links them side by side, where six `cargo test` calls would
+# link them one after another. It also keeps compiling out of the cost
+# entries. It sits after the compatibility entries, so they report before
+# this build starts. A `--test` the entries below name and this line doesn't
+# still runs; its entry just compiles it first.
+release-test-binaries | pr,push | * | - | cargo test --locked --release --no-run --test koto_session_list_test --test retention_cost --test questions_cost --test attempts_cost --test precedent_cost --test pool_compat
+
+# koto-session-list reads koto's session store through koto-session-reader
+# alone. On the release build this checks that nothing in its build can reach
+# storage or the network, that its rows match koto dashboard's and its values
+# koto context get's, and that a hundred of its reads on a cloud host change
+# no file and send no request. tests/koto_session_list_test.rs says what each
+# test proves.
+session-list | pr,push | * | - | bash scripts/ci/session-list-build-checks.sh "$KOTO_NEW_BIN" "$SESSION_LIST_BIN" && cargo test --locked --release --test koto_session_list_test -- --ignored
+
+# The four entries below assert wall-clock bounds that hold for a release
+# build only, so each is flagged `alone`: they run after every other entry,
+# one at a time, with nothing else on the machine.
+
+# The retention engine's cost bound: on a generated store of 2,000 sessions,
+# `koto session hierarchy` answers within 1 second and a full scan and
+# judgment within 10. The questions cost test runs beside it, as before.
+retention-cost | pr,push | * | alone | cargo test --locked --release --test retention_cost -- --nocapture && cargo test --locked --release --test questions_cost -- --nocapture
+
+# The attempts read's cost bound: on a generated store of 1,000 sessions in
+# chains four deep, `koto decisions attempts --at` the top coordinator and
+# `--in` a worker each answer within 5 seconds.
+attempts-cost | pr,push | * | alone | cargo test --locked --release --test attempts_cost -- --nocapture
+
+# The question reads' cost bound: on a generated store of 1,001 sessions,
+# `koto decisions precedent` and `koto decisions history` each answer within
+# 5 seconds, locally and as the cloud backend's local copy, with no request
+# to the bucket.
+precedent-cost | pr,push | * | alone | cargo test --locked --release --test precedent_cost -- --nocapture
+
+# Host resource pools' cost bound (PRD-host-resource-pools.md R28): the
+# median of 50 ticks on a state whose action names an undefined pool is at
+# most 5 ms above the median of 50 on the same state without `pool`. The
+# debug suite runs the same test; this times a release build and prints both
+# medians.
+pool-tick-cost | pr,push | * | alone | cargo test --locked --release --test pool_compat -- --nocapture
