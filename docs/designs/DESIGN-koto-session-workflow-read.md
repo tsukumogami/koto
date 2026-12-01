@@ -216,7 +216,12 @@ equals W's `session_id`. When they differ, W was removed and created again
 under the same name after the pointer was written; the tick's `stat` can't
 see that within R22's one existence check, so the read handles it: it uses
 W's own header `created_at` as the first hold, which places the new
-workflow after everything held before it. The area sits under `ctx/koto/` (so `koto context`
+workflow after everything held before it. It sorts at the later of the
+pointer's `at` and `created_at`; the two differ only when a clock was wrong
+or the pointer's time was forged, and the shown first hold stays
+`created_at`. A read the budget cuts keeps only entries that sort strictly
+before the pointer time of the first workflow it couldn't read (see "When a
+limit bites"). The area sits under `ctx/koto/` (so `koto context`
 can't touch it) and outside `koto/links/` (so retention and `hierarchy`
 never read it as an edge), and the write appends nothing to A's log (so the
 activity throttle is unaffected).
@@ -920,13 +925,18 @@ dropped; one whose link body won't parse lists the workflow with
 
 **When a limit bites.** Each request counts against `Limits.requests` and
 each object's size against `Limits.bytes`. Rounds 4 and 5 admit workflows
-in output order, and a workflow is kept only when all its reads fit in what
-remains. At the first one that doesn't fit, it and every workflow after it
-are dropped whole, never returned half-read, the walk stops with
-`request_budget`, and `current` is null. So the entries returned are a
-prefix of the unlimited read's list, and each equals its entry there (R15):
-an entry's fields depend only on its own objects and on the anchors before
-it in family order, which are read first.
+in order of their earliest pointer's `at`, then by name, and a workflow is
+kept only when all its reads fit in what remains. At the first one that
+doesn't fit, it and every workflow after it are dropped whole, never
+returned half-read, the walk stops with `request_budget`, and `current` is
+null. A workflow sorts by its first hold, but never before its own pointer's
+time, so every workflow not read sorts at or after the first one not read.
+The cut therefore keeps only the read entries that sort strictly before that
+workflow's pointer time; one that ties with it is dropped too, since an
+unread workflow could tie and come first by name. So the entries returned
+are a prefix of the unlimited read's list, and each equals its entry there
+(R15): an entry's fields depend only on its own objects and on the anchors
+before it in family order, which are read first.
 
 ### Read cost
 
