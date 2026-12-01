@@ -714,6 +714,107 @@ fn a_hold_never_brings_back_a_removed_anchor_directory() {
     assert!(!sessions(dir).join("anchor-h1").exists());
 }
 
+/// What retention and `hierarchy` say about the store: the prune preview's
+/// plan, what it would remove and each kept session's rule, and for each
+/// named session its keepers and its members' edges.
+fn retention_view(dir: &Path, names: &[&str]) -> Value {
+    let prune: Value =
+        serde_json::from_str(&ok(run(dir, &["session", "prune", "--all"]), "prune preview").stdout)
+            .unwrap();
+    let kept: Vec<Value> = prune["kept"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|k| json!([k["name"], k["rule"]]))
+        .collect();
+    let hierarchies: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            let h: Value = serde_json::from_str(
+                &ok(
+                    run(dir, &["session", "hierarchy", name, "--json"]),
+                    "hierarchy",
+                )
+                .stdout,
+            )
+            .unwrap();
+            let members: Vec<Value> = h["members"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|m| json!([m["name"], m["alive"], m["close_kind"], m["joined_by"]]))
+                .collect();
+            json!({ "kept": h["kept"], "keepers": h["keepers"], "members": members })
+        })
+        .collect();
+    json!({
+        "plan": prune["plan"],
+        "remove": prune["remove"],
+        "kept": kept,
+        "hierarchies": hierarchies,
+    })
+}
+
+#[test]
+fn pointers_change_no_retention_verdict_prune_set_or_hierarchy_edge() {
+    let tmp = setup();
+    let dir = tmp.path();
+    ok(
+        run(
+            dir,
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session",
+                "h1",
+                "--source",
+                "startup",
+                "--observed-key",
+                "k1",
+            ],
+        ),
+        "anchor open",
+    );
+    open(dir, "h2");
+    ok(init_under(dir, "w1", "anchor-h1"), "init w1");
+    ok(init_under(dir, "w2", "anchor-h2"), "init w2");
+    ok(
+        run(
+            dir,
+            &[
+                "session",
+                "anchor",
+                "close",
+                "--key=k1",
+                "--harness-session=h1",
+            ],
+        ),
+        "close",
+    );
+    // The closed anchor gains its pointer again from a tick after it closed.
+    std::fs::remove_file(pointer_path(dir, "anchor-h1", "w1")).unwrap();
+    ok(
+        run_env(
+            dir,
+            &["next", "w1", "--no-cleanup"],
+            &[("KOTO_ANCHOR", "anchor-h1")],
+        ),
+        "next after close",
+    );
+    assert!(pointer_path(dir, "anchor-h1", "w1").is_file());
+    assert!(pointer_path(dir, "anchor-h2", "w2").is_file());
+
+    let names = ["w1", "w2", "anchor-h1", "anchor-h2"];
+    let with_pointers = retention_view(dir, &names);
+    for (anchor, wf) in [("anchor-h1", "w1"), ("anchor-h2", "w2")] {
+        std::fs::remove_file(pointer_path(dir, anchor, wf)).unwrap();
+    }
+    assert_eq!(retention_view(dir, &names), with_pointers);
+}
+
 // ===== The writer on the cloud backend =====
 
 const BUCKET: &str = "koto-holds";
