@@ -8,23 +8,25 @@
 //! hold it for as long as every request's timeout and retry took.
 //!
 //! [`arm`] starts one watchdog thread when the command starts. If the
-//! command hasn't [`settle`]d when the deadline passes, the watchdog writes
-//! one JSON error to stderr (`code` `read_deadline`) naming how many of the
-//! sessions the read asked the bucket about went unanswered, and exits
-//! [`EXIT_READ_DEADLINE`] through [`crate::exit::exit`]. stdout gets
-//! nothing.
+//! command hasn't [`settle`]d when the deadline passes, the watchdog prints
+//! one JSON error on stdout (`code` `read_deadline`), where koto's other
+//! refusals go, naming how many of the sessions the read asked the bucket
+//! about went unanswered, and exits [`EXIT_READ_DEADLINE`] through
+//! [`crate::exit::exit`].
 //!
 //! The command settles right before it prints its answer or a refusal of
 //! its own. Settling and firing take the same lock, and the watchdog never
 //! releases it, so exactly one of them speaks: a command that settled
 //! prints and exits as usual, and one that tries to settle after the
 //! watchdog fired waits there while the process exits 4. A caller never
-//! sees output together with exit 4.
+//! sees the command's output together with exit 4: stdout holds the
+//! answer or the refusal, never both.
 //!
 //! The progress counts come from the session listings
 //! [`crate::decisions::standing`] makes. Counting is a no-op unless a
 //! deadline is armed.
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -39,16 +41,16 @@ pub const DEFAULT_DEADLINE_SECS: u64 = 120;
 /// the exit code space in `src/cli/mod.rs`).
 pub const EXIT_READ_DEADLINE: i32 = 4;
 
-/// The `code` of the error a read past its deadline writes to stderr.
+/// The `code` of the error a read past its deadline prints.
 pub const CODE: &str = "read_deadline";
 
 /// `--deadline-secs`, flattened into each read-only decisions command that
 /// can reach the bucket.
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct DeadlineArgs {
-    /// Seconds the whole read may take. Past it the command prints nothing
-    /// on stdout, writes a `read_deadline` error on stderr naming the
-    /// sessions the bucket didn't answer for, and exits 4
+    /// Seconds the whole read may take. Past it the command prints only a
+    /// `read_deadline` error naming the sessions the bucket didn't answer
+    /// for, and exits 4
     #[arg(
         long = "deadline-secs",
         value_name = "SECS",
@@ -139,7 +141,15 @@ fn fire(command: &'static str, secs: u64) {
         "sessions_asked": asked,
         "sessions_unanswered": unanswered,
     });
-    eprintln!("{error}");
+    // A failed write is ignored rather than allowed to panic: a watchdog
+    // that panicked here would drop the lock and leave the read unbounded.
+    // Taking stdout's lock can't wait on the command, which prints only
+    // after settling and so hasn't printed yet.
+    {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{error}");
+        let _ = out.flush();
+    }
     // The lock stays held until the process ends, so the command can't
     // start printing while koto exits.
     std::mem::forget(settled);

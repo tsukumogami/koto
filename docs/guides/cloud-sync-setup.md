@@ -213,13 +213,13 @@ The deadlines above bound one lookup. A read-only decisions command (`koto decis
 
 Each of these commands has an overall deadline of 120 seconds, from the moment it starts, covering everything it does: connecting and resolving the endpoint's name, the pull, the lookup and every listing. `--deadline-secs <n>` sets it for one call, at least 1. The default is twice the longest timeout koto gives a single request (60 seconds), so one slow request that still answers doesn't fail the read.
 
-A read that hasn't finished when its deadline passes prints nothing on stdout and exits 4 with one JSON error on stderr:
+A read that hasn't finished when its deadline passes exits 4, and its stdout holds only one JSON error, where koto's other refusals go:
 
 ```
 {"error":"koto decisions show didn't finish within its 120 s deadline: the bucket didn't answer for 2 of the 9 sessions it was asked about; pass a larger --deadline-secs to wait longer","code":"read_deadline","command":"decisions show","deadline_secs":120,"sessions_asked":9,"sessions_unanswered":2}
 ```
 
-`sessions_asked` counts the session reads the command sent to the bucket and `sessions_unanswered` the ones still waiting when the deadline passed. A read that finished before its deadline prints exactly what it would without one. Exit 4 is used for this alone; 0 to 3 keep their meanings (see [the decisions read deadline](cli-usage.md#the-decisions-read-deadline)). `koto decisions chain`, `history`, `precedent` and `attempts` read only this host's copies and take no deadline.
+`sessions_asked` counts the session reads the command set out to make and `sessions_unanswered` the ones not answered when the deadline passed, including any still queued behind a slow one. A read that finished before its deadline prints exactly what it would without one. Exit 4 is used for this alone; 0 to 3 keep their meanings (see [the decisions read deadline](cli-usage.md#the-decisions-read-deadline)). `koto decisions chain`, `history`, `precedent` and `attempts` read only this host's copies and take no deadline.
 
 ### Indexing the bucket's older sessions
 

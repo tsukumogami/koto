@@ -1010,26 +1010,22 @@ fn show_judges_an_answer_by_a_pass_up_held_only_in_the_bucket() {
     assert_eq!(shown, held);
 }
 
-/// The read-deadline refusal on a run's stderr: the one JSON line whose
-/// `code` is `read_deadline`.
+/// The read-deadline refusal a run printed: its stdout is that one JSON
+/// line, `code` `read_deadline`, and nothing else.
 fn deadline_refusal(out: &Out) -> serde_json::Value {
-    out.stderr
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .find(|v| v["code"] == "read_deadline")
-        .unwrap_or_else(|| {
-            panic!(
-                "expected the read-deadline refusal on stderr (the bucket didn't answer for \
-                 its sessions in time), exit {:?}\nstdout: {}\nstderr: {}",
-                out.code, out.stdout, out.stderr
-            )
-        })
+    match serde_json::from_str::<serde_json::Value>(out.stdout.trim_end()) {
+        Ok(v) if v["code"] == "read_deadline" => v,
+        _ => panic!(
+            "expected stdout to be only the read-deadline refusal (the bucket didn't answer \
+             for its sessions in time), exit {:?}\nstdout: {}\nstderr: {}",
+            out.code, out.stdout, out.stderr
+        ),
+    }
 }
 
 /// koto#846: a read-only decisions command ends within the bound its
 /// caller sets with `--deadline-secs`, however slowly the bucket answers.
-/// Past it the command prints nothing on stdout, names the cause on
-/// stderr, and exits 4. Before the fix nothing bounded the read as a
+/// Past it the command prints only an error naming the cause, and exits 4. Before the fix nothing bounded the read as a
 /// whole: a listing the bucket never answered held `show` and `list` for
 /// as long as the transport's own timeouts and retries took, and a store's
 /// worth of slow listings for hours.
@@ -1095,7 +1091,6 @@ fn a_read_past_its_deadline_exits_4_naming_the_unanswered_sessions() {
             "{args:?} took {took:?} under a 2 s deadline"
         );
         assert_eq!(out.code, Some(4), "{args:?}\n{}", out.stderr);
-        assert!(out.stdout.is_empty(), "{args:?} printed {}", out.stdout);
         assert_eq!(refusal["command"], args[..2].join(" "), "{refusal}");
         assert_eq!(refusal["deadline_secs"], 2, "{refusal}");
         assert_eq!(refusal["sessions_unanswered"], 1, "{refusal}");

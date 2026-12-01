@@ -1894,13 +1894,13 @@ koto dashboard --interval 200
 | 0 | The read finished; its output is the same with or without the flag |
 | 2 | A caller error, as without the flag (including `--deadline-secs 0`) |
 | 3 | An infrastructure error, as without the flag |
-| 4 | The deadline passed first: nothing on stdout, one `read_deadline` error on stderr |
+| 4 | The deadline passed first: stdout holds only one `read_deadline` error |
 
 ```
 {"error":"koto decisions show didn't finish within its 2 s deadline: the bucket didn't answer for 1 of the 1 sessions it was asked about; pass a larger --deadline-secs to wait longer","code":"read_deadline","command":"decisions show","deadline_secs":2,"sessions_asked":1,"sessions_unanswered":1}
 ```
 
-`command` names the read, `deadline_secs` the deadline it had, and `sessions_asked` and `sessions_unanswered` the session reads sent to the bucket and those still unanswered when it passed. Exit 4 means this and nothing else. `decisions chain`, `history`, `precedent` and `attempts` read only this host's copies and take no deadline.
+`command` names the read, `deadline_secs` the deadline it had, and `sessions_asked` and `sessions_unanswered` the session reads the command set out to make and those not answered when it passed, including any still queued behind a slow one. The error goes to stdout, where koto's other refusals go, and the command prints nothing else. Exit 4 means this and nothing else. `decisions chain`, `history`, `precedent` and `attempts` read only this host's copies and take no deadline.
 
 ### decisions chain
 
