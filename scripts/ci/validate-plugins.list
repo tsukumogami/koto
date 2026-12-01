@@ -8,6 +8,10 @@
 #
 #   <name> | <events> | <paths> | <flags> | <command>
 #
+# The entry names are pinned: adding, removing or renaming an entry, or
+# changing its events, also needs this list's line edited in the `pins` table
+# of scripts/ci/run-suites_test.sh, which fails until the two agree.
+#
 # Run it locally with: cargo build --release && bash scripts/ci/run-suites.sh --list scripts/ci/validate-plugins.list
 
 # Every template under plugins/koto-skills/skills/ compiles with the PR's koto.

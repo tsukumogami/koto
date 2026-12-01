@@ -5,6 +5,10 @@
 # directory. Format (scripts/ci/run-suites.sh has the full rules):
 #
 #   <name> | <events> | <paths> | <flags> | <command>
+#
+# The entry names are pinned: adding, removing or renaming an entry, or
+# changing its events, also needs this list's line edited in the `pins` table
+# of scripts/ci/run-suites_test.sh, which fails until the two agree.
 
 # The external-consumer compile-check fixture for the frozen public surface:
 # the koto-stability-tests crate imports every promised export and exercises

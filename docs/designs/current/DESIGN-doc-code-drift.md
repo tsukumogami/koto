@@ -206,7 +206,9 @@ it resolves from `CARGO_MANIFEST_DIR`.
 
 The workspace-crate alternative is ruled out by evidence in the repository
 rather than by argument. `koto-stability-tests` is a workspace member the root
-`cargo test` does not reach, which is why `validate.yml` runs it as its own job.
+`cargo test` does not reach, which is why `validate.yml` runs it with a command
+of its own (a separate job when this was written, now the `stability-tests`
+entry of the `debug-suites` job).
 Putting the check there would reintroduce the CI-wiring problem D2 exists to
 avoid.
 

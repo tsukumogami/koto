@@ -16,7 +16,7 @@ together.** The JSON carries only the commands PR CI runs, plus the decider puri
 source changes. It has no entry for `.github/**`, `scripts/**` outside the files entries below name, `test/functional/**`,
 `.tsuku-recipes/**` or `benches/**`-only checks, so a change confined to those paths falls to its
 default list and passes the gate without the checks this file names for them: run those by hand.
-For `scripts/ci/**` it runs the two test scripts and not `scripts/check-workflow-reservations.sh`, whose exit 1 it can't read as cannot-verify.
+For `scripts/ci/**` the JSON runs the first two commands of that entry below, the two test scripts. The third, `scripts/check-workflow-reservations.sh`, is run by hand like the rest: the JSON can't read its exit 1 as cannot-verify.
 Each JSON command runs through `scripts/without-session-env.sh`, which removes `KOTO_SESSIONS_BASE`,
 every `KOTO_SESSION_*` variable, `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR` and `KOTO_AUTHORITY` and
 refuses to start the command while any is still set, since the koto driving the gate or the session

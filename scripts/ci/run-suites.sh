@@ -31,6 +31,12 @@
 # Blank lines and lines starting with '#' are ignored. The whole list is
 # checked before any entry runs: a malformed line exits 2 with nothing run.
 #
+# Changing a committed list: scripts/ci/run-suites_test.sh pins the entry
+# names of every list under scripts/ci/ on each event, so adding, removing or
+# renaming an entry, or changing its events, fails that test until the list's
+# line in its `pins` table is edited in the same change. A new list needs a
+# line there too.
+#
 # Environment:
 #   SUITE_EVENT          pr, push, schedule or dispatch. Entries for other
 #                        events are left out of the run and of the table,

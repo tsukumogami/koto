@@ -9,6 +9,10 @@
 # (scripts/ci/run-suites.sh has the full rules):
 #
 #   <name> | <events> | <paths> | <flags> | <command>
+#
+# The entry names are pinned: adding, removing or renaming an entry, or
+# changing its events, also needs this list's line edited in the `pins` table
+# of scripts/ci/run-suites_test.sh, which fails until the two agree.
 
 # koto v0.12.2 ignores field-level `decider` blocks without changing
 # transitions, and reads session logs that hold `decider_consulted` events

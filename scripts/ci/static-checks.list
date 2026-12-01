@@ -6,6 +6,10 @@
 #
 #   <name> | <events> | <paths> | <flags> | <command>
 #
+# The entry names are pinned: adding, removing or renaming an entry, or
+# changing its events, also needs this list's line edited in the `pins` table
+# of scripts/ci/run-suites_test.sh, which fails until the two agree.
+#
 # Run it locally with: bash scripts/ci/run-suites.sh --list scripts/ci/static-checks.list
 # With SUITE_EVENT unset every entry runs, and tsuku-distributed-install only
 # validates the recipe, as on a pull request.
