@@ -1746,9 +1746,10 @@ pub struct HoldOutcome {
     pub linked: Vec<String>,
     /// The anchor that got an `anchor_activity` event.
     pub activity: Option<String>,
-    /// The anchors this call wrote a holds pointer under: each one it holds
-    /// `session` through that had none ([`ensure_holds_pointer`]).
-    pub pointers: Vec<String>,
+    /// The anchor this call wrote a holds pointer under: the live anchor,
+    /// the one `activity` names when the throttle lets an event through,
+    /// when it had none ([`ensure_holds_pointer`]).
+    pub pointer: Option<String>,
 }
 
 /// The anchor `KOTO_ANCHOR` names, when it is set to a session name.
@@ -1762,11 +1763,15 @@ pub fn anchor_from_env() -> Option<String> {
 /// Record that the agent session whose anchor is `anchor` opened or ticked
 /// `session` (`command` is `init` or `next`): a held-by link in `session`
 /// when it has none, and, when `anchor` reads closed by an observed close
-/// and its family has a later anchor, a held-by link to that one too. After
-/// each link, a holds pointer naming `session` under that anchor when it
-/// has none ([`ensure_holds_pointer`]). Then an `anchor_activity` event in
-/// the live anchor, at most once per tenth of the idle period. A name that
-/// isn't an anchor, or is `session` itself, writes nothing.
+/// and its family has a later anchor, a held-by link to that one too. Then,
+/// in the live anchor only, a holds pointer naming `session` when it has
+/// none ([`ensure_holds_pointer`]) and an `anchor_activity` event, at most
+/// once per tenth of the idle period. The live anchor is `anchor` itself,
+/// unless it reads closed and its family has a later anchor: then it is
+/// that later anchor, and the closed one is left as it is. A closed anchor
+/// with no later anchor is the live one, so it gets the pointer beside its
+/// activity. A name that isn't an anchor, or is `session` itself, writes
+/// nothing.
 ///
 /// A failed link fails the call, as it always has; a failed pointer write
 /// doesn't, and prints nothing: the next call finds the pointer missing and
@@ -1795,9 +1800,6 @@ pub fn hold<S: ContextStore + SessionBackend>(
         if links::write_link(store, session, LinkKind::HeldBy, peer, &hints)?.written() {
             outcome.linked.push(peer.to_string());
         }
-        if let Ok(PointerWrite::Written) = ensure_holds_pointer(store, peer, session, &session_id) {
-            outcome.pointers.push(peer.to_string());
-        }
         Ok(())
     };
     link(anchor, &mut outcome)?;
@@ -1813,6 +1815,10 @@ pub fn hold<S: ContextStore + SessionBackend>(
             link(&current, &mut outcome)?;
             live = current;
         }
+    }
+    // The pointer goes where the activity goes, and nowhere else.
+    if let Ok(PointerWrite::Written) = ensure_holds_pointer(store, &live, session, &session_id) {
+        outcome.pointer = Some(live.clone());
     }
     if record_activity(
         store,

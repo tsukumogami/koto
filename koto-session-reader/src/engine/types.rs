@@ -575,8 +575,9 @@ pub struct StateFileHeader {
     pub kind: Option<String>,
 
     /// Set on an anchor that koto opened as `new` or as a successor, by a
-    /// build that records a holds pointer under each anchor a workflow is
-    /// held through (DESIGN-koto-session-workflow-read.md, Decision 2). A
+    /// build that records a holds pointer for each workflow it holds, under
+    /// the live anchor of the hold (DESIGN-koto-session-workflow-read.md,
+    /// Decisions 1 and 2). A
     /// reopened anchor, an anchor opened before the record existed, and
     /// every other session carry no value.
     ///

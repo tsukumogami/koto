@@ -853,7 +853,8 @@ fn pointers_change_no_retention_verdict_prune_set_or_hierarchy_edge() {
         ),
         "close",
     );
-    // The closed anchor gains its pointer again from a tick after it closed.
+    // The closed anchor has no successor, so it is still the live anchor and
+    // a tick after it closed writes its pointer again.
     std::fs::remove_file(pointer_path(dir, "anchor-h1", "w1")).unwrap();
     ok(
         run_env(
@@ -1007,8 +1008,9 @@ fn a_successor_anchor_lists_with_the_one_before_it_in_family_order() {
         .join("anchor-h1-s2/koto-anchor-h1-s2.state.jsonl")
         .is_file());
 
-    // A shell that still names the closed anchor holds through it and
-    // through its successor, so `zeta` has a pointer under each.
+    // A shell that still names the closed anchor holds through its
+    // successor, the live anchor, so `zeta` gains a pointer there; the
+    // closed anchor keeps the one it got before it closed and gains nothing.
     pause();
     tick(dir, "zeta", "anchor-h1", 1);
     assert!(pointer_path(dir, "anchor-h1-s2", "zeta").is_file());
@@ -1039,6 +1041,77 @@ fn a_successor_anchor_lists_with_the_one_before_it_in_family_order() {
         pointer_at(dir, "anchor-h1-s2", "alpha")
     );
     assert_eq!(read["current"], "alpha");
+}
+
+#[test]
+fn a_workflow_first_held_by_a_closed_anchor_with_no_successor_lists_complete() {
+    let tmp = setup();
+    let dir = tmp.path();
+    ok(
+        run(
+            dir,
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session",
+                "h1",
+                "--source",
+                "startup",
+                "--observed-key",
+                "k1",
+            ],
+        ),
+        "anchor open",
+    );
+    ok(
+        run(
+            dir,
+            &[
+                "session",
+                "anchor",
+                "close",
+                "--key=k1",
+                "--harness-session=h1",
+            ],
+        ),
+        "close",
+    );
+    // No open follows the close, so the closed anchor is the family's only
+    // one and the live anchor for a shell that still names it.
+    assert!(!sessions(dir).join("anchor-h1-s2").exists());
+    let anchor_log = log_lines(dir, "anchor-h1").len();
+    // As in the first case above: a 1s idle period (a 100ms throttle) once
+    // the open is 300ms old, so the hold's activity goes through.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    ok(
+        init_with(
+            dir,
+            "w1",
+            &[
+                ("KOTO_ANCHOR", "anchor-h1"),
+                ("KOTO_RETENTION_IDLE_PERIOD", "1s"),
+            ],
+        ),
+        "init",
+    );
+
+    // The pointer sits beside the activity event, in the closed anchor.
+    assert!(pointer_path(dir, "anchor-h1", "w1").is_file());
+    let lines = log_lines(dir, "anchor-h1");
+    assert_eq!(lines.len(), anchor_log + 1);
+    assert_eq!(lines.last().unwrap()["type"], "anchor_activity");
+
+    let read = workflows(dir, "h1");
+    assert_eq!(names(&read), ["w1"]);
+    assert_eq!(read["workflows"][0]["anchor"], "anchor-h1");
+    assert_eq!(
+        read["workflows"][0]["first_held_at"],
+        pointer_at(dir, "anchor-h1", "w1")
+    );
+    assert_eq!(read["anchors"][0]["holds"], "recorded");
+    assert_eq!(read["stop"], Value::Null);
+    assert_eq!(read["complete"], true);
 }
 
 #[test]
