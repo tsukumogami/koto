@@ -1,0 +1,120 @@
+---
+schema: plan/v2
+status: Active
+execution_mode: single-pr
+split_mode_source: none
+tracking_level: none
+upstream: docs/designs/DESIGN-koto-session-workflow-read.md
+milestone: "Reading a harness session's workflow and position"
+step_count: 6
+---
+
+# PLAN: Reading a harness session's workflow and position
+
+## Status
+
+Active
+
+## Scope Summary
+
+A harness session id leads to the workflows it ran. `koto session workflows
+--harness-session <ID>` and the crate call `chain::session_workflows` return
+each workflow's current state, its transitions with the times its log
+recorded, and its position: n of m on a fixed path, and n with no total where
+the template branches. The read finds a session's workflows through a small
+holds pointer that `hold()` writes under each anchor that holds one, so its
+cost follows the session's own data and not the store's size.
+
+## Decomposition Strategy
+
+**Walking skeleton.** Step 1 crosses the whole read on one input: the verb,
+the crate walk, the local source's holds listing and the per-workflow
+projection, run on a single workflow started under an anchor from a
+fixed-path template and advanced twice. It answers the minimum read (current
+state, transitions, position) and is read-only: the test plants the holds
+pointer by hand, so nothing koto writes changes in that step.
+
+Step 2 is the only step that changes what a koto command writes: `hold()`
+records the pointer and new anchors carry a header mark. It stays apart from
+the read-only steps so its behaviour change is reviewed on its own, and once
+it lands step 1's read finds a ticked workflow unaided. Steps 3 to 6 thicken
+the read without touching the writer: several workflows and the current pick,
+damaged, removed and pre-release data, hostile input and limits, and the same
+answer from the library call on a bucket store.
+
+The work lands as one pull request. The repository declares no delivery
+preference, everything is in one repository with no merge gate, and neither
+the writer nor the read is useful alone, so nothing argues for a split.
+
+## Steps
+
+### Step 1: a harness session id reads back its workflow's state, transitions and position
+
+**Goal**: `koto session workflows --harness-session <ID> --json` runs end to end on the local backend: the command line calls the crate walk `chain::session_workflows`, which reads the anchor family and each anchor's holds listing through `LocalDirSource` and builds every workflow's entry with the per-workflow projection (current state, transitions, position). It runs on one workflow started under an anchor from a fixed-path template and advanced twice, with the anchor's holds pointer planted by hand; the pointer writer is Step 2, so this step changes nothing koto writes.
+
+**Acceptance Criteria**:
+
+- [ ] With an anchor opened by `koto session anchor open --harness-session <ID>`, a workflow W started by `koto init` under `KOTO_ANCHOR=anchor-<ID>` and advanced two states by `koto next`, and a pointer written by hand at `<sessions>/anchor-<ID>/ctx/koto/holds/<W>`, `koto session workflows --harness-session <ID> --json` exits 0 and prints one JSON object with `"v": 1`, `"harness_session": "<ID>"`, `"store": "local"` and an `anchors` list naming `anchor-<ID>`. The top level carries exactly the keys `v`, `harness_session`, `store`, `complete`, `stop`, `refused`, `anchors`, `current` and `workflows`, and each workflow exactly `name`, `session_id`, `anchor`, `first_held_at`, `read`, `unreadable`, `current_state`, `terminal`, `finished_at`, `transitions` and `position`, with null where a value doesn't apply and no key left out. (AC1)
+- [ ] `workflows` holds exactly one entry: `name` is W, `session_id` is W's session id, `anchor` is `anchor-<ID>`, `first_held_at` is the planted pointer's `at`, `read` is `"ok"` with `"unreadable": []`, `current_state` equals the `current_state` that `koto status W` reports, and `terminal` is false. The top-level `current` is W. After W is advanced to its success terminal with `koto next --no-cleanup`, so its state file stays and the removed-workflow read (Step 4) isn't involved, the same read shows `"terminal": true` and `"current": null`. (AC1)
+- [ ] W's `transitions` has one entry per `transitioned`, `directed_transition` or `rewound` event in W's event log, in log order: three entries after `koto init` and two ticks, the first with `"from": null` and `to` the initial state, each with `"kind": "ordinary"`, and each `at` byte-equal to that event's `timestamp` string in the log. Events that don't change state (evidence, gates, context writes) don't appear. (AC2)
+- [ ] A workflow that makes one ordinary transition, one directed jump and one rewind lists three entries after its initial one, with `kind` reading `ordinary`, `directed` and `rewind` in that order. (AC3)
+- [ ] On a template whose five states form one chain to a single success terminal, W reads `"position": {"state": "with_total", "n": 3, "m": 5}` after two ticks. A workflow at the initial state reads n 1 of 5, one at the success terminal reads 5 of 5, and one rewound from the third state to the second reads 2 of 5. Adding self-loops, edges into terminals marked `failure`, or several conditional edges to the same next state leaves the read at `with_total` with the same m; a directed jump to a state off the chain reads `"m": null`. (AC4, AC5, AC7)
+- [ ] A workflow held the same way but started from a template where one state has two distinct forward targets reads `"state": "without_total"` with `"m": null` at every state, and its `n` counts the states on its route (2 after one tick off the initial state). Each of the other template shapes AC6 names (a loop between two distinct states, two success terminals, no success terminal, a failure exit whose terminal isn't marked `failure`) also reads `"m": null` at every state. (AC6)
+- [ ] For an id whose anchor is open and which has run no `koto init` or `koto next`, the read exits 0 and prints the `"v": 1` object with `"workflows": []` and `"current": null`. (AC17)
+- [ ] For an id koto never opened an anchor for, the read exits 4, prints nothing on stdout, and writes `{"error":"unknown harness session","command":"session workflows","unknown":["<ID>"]}` to stderr. (AC18)
+- [ ] An id that fails the anchor id grammar (`bad/id`, or one ending in `-s2` or `-closed`), a call with no `--harness-session`, and a call with an unknown flag each exit 2, print nothing on stdout, and write a JSON object with `error` and `command`, and no `unknown`, to stderr. (AC19, its exit 2 cases)
+- [ ] At the end of this step, before any writer exists, `koto init` and both `koto next` calls leave nothing under `anchor-<ID>/ctx/koto/holds/` and no `holds_recorded` field in the anchor's header, so the read above found W only through the planted pointer. Step 2 replaces this with its writer criteria; no lasting test asserts the absence.
+- [ ] Without `--json`, the read prints one tab-separated line for W: its name, its state, `3/5`, and `current`.
+- [ ] The existing CLI snapshot and golden-output tests pass unchanged, and no existing command's exit codes change. (AC25)
+- [ ] A reader looking up `koto session workflows` in the CLI usage guide finds its JSON output shown at `"v": 1` with every field, explains the three position states, gives the exit table (0, 2, 3, 4), says that adding a field leaves `v` at 1, and says this verb's refusals go to stderr while the older `koto session` reads print theirs on stdout. docs/STABILITY.md lists the output at `"v": 1` with its fields beside the read family's other outputs, and says adding a field leaves `v` unchanged. (AC26)
+
+**Check**: In a scratch local store, run `koto session anchor open --harness-session demo-1`. With `KOTO_ANCHOR=anchor-demo-1` set, run `koto init` for a workflow `w1` from a template whose five states form one chain to a single success terminal, then advance it two states with `koto next`. Take `w1`'s session id from `koto status w1`, and write the file `<sessions>/anchor-demo-1/ctx/koto/holds/w1` by hand, mode 0600, with the body `{"v":1,"holder_session_id":"<w1's session_id>","at":"2026-12-01T10:21:10.540Z"}`. Run `koto session workflows --harness-session demo-1 --json` and note its exit code. Look for exit 0, `"v": 1`, one workflow `w1` whose `current_state` matches `koto status w1`, three transitions with the first `from` null and each `at` matching the `timestamp` of the same event in `w1`'s log byte for byte, `"position": {"state": "with_total", "n": 3, "m": 5}`, `first_held_at` equal to the planted `at`, and `"current": "w1"`. Then run the same command for `never-opened` (exit 4, empty stdout, the refusal object naming `never-opened` on stderr) and for `bad/id` (exit 2, the error object on stderr). The `anchors[].holds`, `complete` and `stop` values aren't checked here, since the anchor header mark that settles them is written in Step 2 and read in Step 4.
+
+**Dependencies**: None
+
+**Files**: `koto-session-reader/src/chain/`, `koto-session-reader/src/chain/workflow_view.rs`, `koto-session-reader/src/template/types.rs`, `src/cli/session_chain.rs`, `docs/guides/cli-usage.md`, `docs/STABILITY.md`
+
+### Step 2: running koto under an anchor records the workflow so the read finds it unaided
+
+**Goal**: A `koto init` or `koto next` run with `KOTO_ANCHOR` set now leaves a small holds pointer under each anchor it holds the workflow through, written only when it's missing, and anchors opened as new or as successors say in their header that they were created by a build that records holds. Step 1's read then lists a workflow that was simply ticked, with nothing planted, on the local and the cloud backend. This is the only step that changes what a koto command writes, and it touches nothing on the read side.
+
+**Acceptance Criteria**:
+
+- [ ] After `koto session anchor open --harness-session H` and a `koto init W` under `KOTO_ANCHOR=anchor-H`, the anchor's `ctx/koto/holds/W` exists with mode 0600 and a body of `v` 1, `holder_session_id` equal to W's session id and an RFC 3339 `at` with milliseconds, and `koto session workflows --harness-session H --json` lists W with no hand-planted file (AC22).
+- [ ] A workflow whose held-by link to the anchor exists but whose pointer doesn't (deleted by hand, or ticked only by the previous release) has the pointer again after its next `koto next`, and the read lists it (AC22).
+- [ ] Running the read, `koto session anchor open` (new, successor, reopened and continued opens) and the session-start hook leaves every anchor with no `ctx/koto/holds/` entry and no holds directory (AC22).
+- [ ] Counted through the counting store, a `koto next` on a workflow whose pointer exists under its one holding anchor does the same number of writes as before this step and at most one more existence check; the `koto init` that first holds a workflow, and the first `koto next` on one that lacks the pointer, each do at most one more write per holding anchor (AC27).
+- [ ] On the cloud backend, against the test bucket, the first hold makes one PUT to `<Ap>/<A>/ctx/koto/holds/<Wp>/<W>`, the host mirror then holds the same body at the matching path, and the next tick makes no bucket request and no write for the pointer (AC27).
+- [ ] For a store with open and closed anchors and held workflows, the retention verdicts, what `koto session prune` removes, and the edges `koto session hierarchy` reports are the same before and after pointers are written, including for a closed anchor that gains a pointer from a tick after it closed (AC28).
+- [ ] The pointer write appends nothing to the anchor's event log, and the first hold of a workflow under a freshly opened anchor still appends the anchor's `anchor_activity` event, as before this step (AC28).
+- [ ] An anchor opened as new or as a successor carries `"holds_recorded": true` in its state-file header; a reopened anchor has no such field, a continued anchor's header is byte-for-byte what it was, and `koto status` and `koto session origin` print the same output for an anchor with the field as without it.
+- [ ] With the anchor's `ctx/koto/holds` planted as a symlink to another directory, a tick exits 0 with the same stdout as without the symlink, nothing is written through the link, and the anchor stays without a pointer; with the anchor's directory removed, a tick doesn't recreate it.
+- [ ] When two ticks race on a workflow's first pointer, exactly one pointer remains, its body is the one published first with that write's `at`, and no temporary file is left in the holds directory.
+
+**Check**: With `KOTO_HOME` set to an empty scratch directory, run `koto session anchor open --harness-session demo`, then `ls "$KOTO_HOME/sessions/anchor-demo/ctx/koto"` and see no `holds` entry. Run `KOTO_ANCHOR=anchor-demo koto init wf-1 --template <any small template>` and see `ctx/koto/holds/wf-1` appear under the anchor with a JSON body naming wf-1's session id. Run `koto session workflows --harness-session demo --json` and see wf-1 listed. Note the pointer's body and modification time with `stat`, run `KOTO_ANCHOR=anchor-demo koto next wf-1`, and see the body and modification time unchanged: no second write.
+
+**Dependencies**: Step 1
+
+**Files**: `src/session/anchor.rs`, `src/session/links.rs`, `src/session/cloud.rs`, `koto-session-reader/src/engine/types.rs`
+
+### Step 3: several workflows list in first-hold order with one named current
+
+A session's workflows, including those held through a successor anchor, list in first-hold order with one current and two families kept apart, and a planted pointer with no held-by link naming its anchor lists nothing.
+
+### Step 4: damaged, removed and pre-release data read as partial, removed or flagged
+
+A bad template, log or link marks only its workflow, a removed workflow shows its finished record, a re-created workflow takes its own created_at, and an anchor reads holds recorded when marked and predates_record when old.
+
+### Step 5: hostile and oversized input stays bounded and reported
+
+Refused names, confined template paths, clamped times and limit stops return a reported prefix of the unlimited answer at a cost that ignores unrelated sessions.
+
+### Step 6: the library call matches the command on a local and a bucket store
+
+chain::session_workflows on BucketChainSource returns what the command prints, for the same sessions on either backend.
+
+## Implementation Sequence
+
+The steps run in order, each on the one before. Step 6's bucket source could
+start beside Step 3 once Step 1's walk exists, but it stays last so parity is
+checked against the finished local read.
