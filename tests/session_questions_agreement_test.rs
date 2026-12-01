@@ -540,6 +540,30 @@ fn agree(env: &Env, q: &sq::Question) {
     }
 }
 
+const WORDS: [&str; 7] = [
+    "symlink",
+    "not_regular",
+    "too_large",
+    "unreadable",
+    "malformed",
+    "inconsistent",
+    "unlistable",
+];
+
+/// What the read reported as unreadable or missing is a fixed word with no
+/// path and none of the bytes of the file it couldn't use.
+fn fixed_word(env: &Env, reason: Reason, reported: &str, content: &[u8]) {
+    assert!(WORDS.contains(&reason.as_str()), "{}", reason.as_str());
+    let root = env.root.to_string_lossy();
+    assert!(!reported.contains(root.as_ref()), "a path: {reported}");
+    assert!(!reported.contains('/'), "a path: {reported}");
+    let content = String::from_utf8_lossy(content);
+    assert!(
+        content.is_empty() || !reported.contains(content.as_ref()),
+        "file content: {reported}"
+    );
+}
+
 fn find<'a>(qs: &'a [sq::Question], q: &Q) -> &'a sq::Question {
     qs.iter()
         .find(|x| x.identity == q.identity())
@@ -757,6 +781,12 @@ fn a_symlinked_aimed_entry_is_unreadable_and_counts_for_nothing() {
         }]
     );
     assert!(!files.contains(&elsewhere));
+    fixed_word(
+        &env,
+        got.unreadable[0].reason,
+        &format!("{:?}", got.unreadable),
+        &std::fs::read(&elsewhere).unwrap(),
+    );
     agree(&env, got);
 }
 
@@ -788,6 +818,12 @@ fn a_fifo_aimed_entry_does_not_block_the_read() {
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].unreadable.len(), 1);
     assert_eq!(questions[0].unreadable[0].reason, Reason::NotRegular);
+    fixed_word(
+        &env,
+        questions[0].unreadable[0].reason,
+        &format!("{:?}", questions[0].unreadable),
+        b"",
+    );
     agree(&env, &questions[0]);
 }
 
@@ -808,18 +844,7 @@ fn reasons_are_fixed_words() {
     .iter()
     .map(|r| r.as_str())
     .collect();
-    assert_eq!(
-        words,
-        vec![
-            "symlink",
-            "not_regular",
-            "too_large",
-            "unreadable",
-            "malformed",
-            "inconsistent",
-            "unlistable",
-        ]
-    );
+    assert_eq!(words, WORDS);
 }
 
 #[test]
@@ -837,6 +862,9 @@ fn a_session_dir_that_cannot_be_stated_makes_the_read_missing() {
     std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
     let read = sq::read(&env.sessions(), "worker");
     std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if let QuestionsRead::Missing { reason } = &read {
+        fixed_word(&env, *reason, &format!("{read:?}"), b"");
+    }
     assert_eq!(
         read,
         QuestionsRead::Missing {
