@@ -306,11 +306,8 @@ its layout marker passes.
    absolute path that doesn't exist, whose file name is 64 lowercase hex
    digits plus `.json`, falls back to the file of that name in the
    session directory when one is there, which is how an imported session
-   runs. From the template the scan uses only `states.<name>.terminal`.
-   The workflows read below also uses `initial_state`,
-   `states.<name>.failure` and `states.<name>.transitions[].target`, to
-   tell whether the template is one fixed path. Those fields are the
-   only part of the template's shape promised here.
+   runs. From the template a reader uses only `states.<name>.terminal`,
+   so that is the only part of the template's shape promised here.
 5. **The events that set a context key.** Exactly four event types set or
    supersede a key: a `transitioned` event's `context_assignments` set
    keys, and `context_added`, `context_removed` and `context_cleared`
@@ -425,7 +422,11 @@ The records it reads, promised as the items above are:
    `<workflow dir>/ctx/koto/links/held-by/<anchor>` whose body's
    `session` names that anchor bears a pointer out. A pointer without one
    isn't counted.
-4. **The workflow's own log and template**, read as above.
+4. **The workflow's own log and template**, read as above, except that
+   from the template this read also uses `initial_state`,
+   `states.<name>.failure` and `states.<name>.transitions[].target`, to
+   tell whether the template is one fixed path. Those fields are
+   promised for this read alongside `states.<name>.terminal`.
 
 The answer is one JSON object at `"v": 1`, with exactly the keys `v`,
 `harness_session`, `store`, `complete`, `stop`, `refused`, `anchors`,

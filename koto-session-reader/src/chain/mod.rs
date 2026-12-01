@@ -100,7 +100,9 @@ impl PointerArea {
 pub enum Stop {
     /// The family had more anchors than [`Limits::hops`].
     HopCap,
-    /// A listing or the call's budget ran out.
+    /// An anchor's holds listing had more entries than
+    /// [`Limits::pointers_per_holder`]. A source that reads over a network
+    /// sets it too when its request budget runs out.
     RequestBudget,
     /// A successor's name is held by a session that isn't an anchor.
     BrokenHop,
@@ -283,6 +285,8 @@ pub struct WorkflowEntry {
     pub unreadable: Vec<Part>,
     pub current_state: Option<String>,
     pub terminal: Option<bool>,
+    /// When a removed workflow finished, from the record koto keeps of it.
+    /// Null until that record is read.
     pub finished_at: Option<String>,
     pub transitions: Option<Vec<Transition>>,
     pub position: Position,
