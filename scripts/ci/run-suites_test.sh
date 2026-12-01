@@ -243,7 +243,7 @@ RUN_ENV="" run "$work/ok.list" --verbose
 expect_rc "an unknown option" 2
 
 # --- the committed lists parse ------------------------------------------------
-for name in static-checks debug-suites release-suites; do
+for name in static-checks debug-suites release-suites validate-plugins eval-plugins; do
   RUN_ENV="SUITE_EVENT=pr" run "$here/$name.list" --report-not-run
   expect_rc "$name.list parses" 0
 done

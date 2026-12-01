@@ -2,8 +2,9 @@
 
 koto's verification map for shirabe's `/work-on` definition-of-done gate. Schema:
 `skills/work-on/references/verification-map.md` in the shirabe repo. The default runs only when
-no entry matches any changed file. The plugin checks copy step bodies from `validate-plugins.yml`,
-`eval-plugins.yml` and `run-evals.yml`, which point back here: change each pair together. Deliberate differences, and
+no entry matches any changed file. The plugin checks copy the bodies of the scripts under `scripts/ci/` that
+`validate-plugins.yml` and `eval-plugins.yml` run through their lists (`scripts/ci/validate-plugins.list`,
+`scripts/ci/eval-plugins.list`), and step bodies from `run-evals.yml`; each points back here: change each pair together. Deliberate differences, and
 checks PR CI does not run, are marked. Paths that carry behavior where no command here checks
 what they do have their own entry at the end, which makes the gate cannot-verify rather than
 letting the default pass them; this file is knowingly left to the default, since halting every
@@ -32,13 +33,13 @@ commands below are listed without either prefix.
   `scripts/check-inline-evidence_test.sh` -> all of:
   - `cargo test --locked --test doc_names` and `cargo test --locked --test plugin_hooks_shape` (the two Rust tests that read `plugins/`, two map commands)
   - `bash scripts/check-evals-exist.sh`
-  - `bash scripts/check-inline-evidence_test.sh` (`validate.yml`'s `inline-evidence` job)
+  - `bash scripts/check-inline-evidence_test.sh` (the `inline-evidence` entry of `validate.yml`'s `static-checks` job)
   - `for d in $(find plugins/*/skills/*/ -maxdepth 0 -type d 2>/dev/null); do test ! -f "$d/hooks.json" || exit 1; done`
   - `P=plugins/koto-skills/.claude-plugin/plugin.json && test -f "$P" && jq -e ".name and (.name | length > 0)" "$P" >/dev/null && jq -e ".version and (.version | length > 0)" "$P" >/dev/null && jq -e ".skills and (.skills | length > 0)" "$P" >/dev/null`
   - `M=.claude-plugin/marketplace.json && test -f "$M" && jq -e ".name and (.name | length > 0)" "$M" >/dev/null && jq -e ".owner and (.owner | length > 0)" "$M" >/dev/null && jq -e ".plugins and (.plugins | length > 0)" "$M" >/dev/null`
-  - `cargo build --release && K="${CARGO_TARGET_DIR:-target}/release/koto" && { test -x "$K" || { echo "no koto binary at $K" >&2; exit 1; }; } && T=$(find plugins/koto-skills/skills/ -path "*/koto-templates/*.md" ! -name "*.mermaid.md" -type f) && test -n "$T" && printf "%s\n" "$T" | xargs -r -n1 "$K" template compile` (unlike CI: fails on an empty list, so it can't pass having compiled nothing, and finds the binary through `CARGO_TARGET_DIR`)
-  - `cargo build --release -q && ( K="${CARGO_TARGET_DIR:-target}/release" && { test -x "$K/koto" || { echo "no koto binary at $K/koto" >&2; exit 1; }; } && S=$(mktemp -d) && mkdir -p "$S/mock" && printf '{"schema_version":1,"workflow":"mock","template_hash":"abc123","created_at":"2025-01-01T00:00:00Z"}\n{"seq":1,"timestamp":"2025-01-01T00:00:00Z","type":"workflow_initialized","payload":{"template_path":"mock","variables":{}}}\n{"seq":2,"timestamp":"2025-01-01T00:00:00Z","type":"transitioned","payload":{"from":null,"to":"test-state","condition_type":"auto"}}\n' > "$S/mock/koto-mock.state.jsonl" && export PATH="$(cd "$K" && pwd):$PATH" && export KOTO_SESSIONS_BASE="$S" && bash plugins/koto-skills/hooks/stop-workflows.sh 2>/dev/null | grep -q "Active koto workflow detected" && export KOTO_SESSIONS_BASE=$(mktemp -d) && test -z "$(bash plugins/koto-skills/hooks/stop-workflows.sh 2>/dev/null || true)" )` (unlike CI, finds the binary through `CARGO_TARGET_DIR` and fails if none was built, so it can't test an installed koto)
-  - `cargo build --release -q && K="${CARGO_TARGET_DIR:-target}/release" && { test -x "$K/koto" || { echo "no koto binary at $K/koto" >&2; exit 1; }; } && PATH="$(cd "$K" && pwd):$PATH" bash plugins/koto-skills/hooks/test/session-start.test.sh` (unlike CI, finds the binary through `CARGO_TARGET_DIR`, and reports the hook's 95th-percentile time without enforcing the 300 ms bound unless `CI` or `KOTO_HOOK_TIMING=enforce` is set)
+  - `cargo build --release && K="${CARGO_TARGET_DIR:-target}/release/koto" && { test -x "$K" || { echo "no koto binary at $K" >&2; exit 1; }; } && T=$(find plugins/koto-skills/skills/ -path "*/koto-templates/*.md" ! -name "*.mermaid.md" -type f) && test -n "$T" && printf "%s\n" "$T" | xargs -r -n1 "$K" template compile` (unlike CI: fails on an empty list, so it can't pass having compiled nothing)
+  - `cargo build --release -q && ( K="${CARGO_TARGET_DIR:-target}/release" && { test -x "$K/koto" || { echo "no koto binary at $K/koto" >&2; exit 1; }; } && S=$(mktemp -d) && mkdir -p "$S/mock" && printf '{"schema_version":1,"workflow":"mock","template_hash":"abc123","created_at":"2025-01-01T00:00:00Z"}\n{"seq":1,"timestamp":"2025-01-01T00:00:00Z","type":"workflow_initialized","payload":{"template_path":"mock","variables":{}}}\n{"seq":2,"timestamp":"2025-01-01T00:00:00Z","type":"transitioned","payload":{"from":null,"to":"test-state","condition_type":"auto"}}\n' > "$S/mock/koto-mock.state.jsonl" && export PATH="$(cd "$K" && pwd):$PATH" && export KOTO_SESSIONS_BASE="$S" && bash plugins/koto-skills/hooks/stop-workflows.sh 2>/dev/null | grep -q "Active koto workflow detected" && export KOTO_SESSIONS_BASE=$(mktemp -d) && test -z "$(bash plugins/koto-skills/hooks/stop-workflows.sh 2>/dev/null || true)" )` (like CI, finds the binary through `CARGO_TARGET_DIR` and fails if none was built, so it can't test an installed koto)
+  - `cargo build --release -q && K="${CARGO_TARGET_DIR:-target}/release" && { test -x "$K/koto" || { echo "no koto binary at $K/koto" >&2; exit 1; }; } && PATH="$(cd "$K" && pwd):$PATH" bash plugins/koto-skills/hooks/test/session-start.test.sh` (unlike CI, reports the hook's 95th-percentile time without enforcing the 300 ms bound unless `CI` or `KOTO_HOOK_TIMING=enforce` is set)
   - `bash plugins/koto-skills/hooks/test/session-start-workflows.test.sh` (needs `jq` on the PATH)
   - `bash plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh` (needs `jq` on the PATH; brings its own stub koto, so no build)
 - `docs/**` -> all of:
@@ -69,7 +70,7 @@ commands below are listed without either prefix.
   A workflow qualifies for this entry when its `pull_request` trigger has no `paths:` filter, or
   one that lists its own file. Every pull request to `main` that changes it then runs the changed
   version in that PR's CI, which is what exercises its logic. A PR against another base runs
-  neither workflow, and `validate.yml`'s `check-artifacts` and `cloud-integration` jobs skip drafts.
+  neither workflow, and `validate.yml`'s `cloud-integration` job and the `check-artifacts` entry of its `static-checks` job skip drafts.
   `validate.yml` passes storage secrets to `cloud-integration`, and a same-repository branch's
   run uses the edited file, so the check keeps any change to that job with a person.
   `lifecycle.yml` and `validate-pr-body.yml` don't qualify: they call shirabe's reusable
@@ -91,10 +92,10 @@ commands below are listed without either prefix.
 ### Default verification command (when no map entry matches; all must pass)
 
 Five of the checks `.github/workflows/validate.yml` runs on every PR, which point back here;
-change both together. Its other jobs (audit, the tsuku install, cloud integration,
+change both together. Its other checks (audit, the tsuku install, cloud integration,
 leftover-artifact checks) are left out on purpose. The two test commands run through
 `scripts/run-tests.sh`, which uses cargo-nextest's `ci` profile from `.config/nextest.toml` (one
-process per test, as the `tests` and `stability-tests` jobs do) when a cargo-nextest at or above
+process per test, as the `tests` job and the `stability-tests` entry of the `debug-suites` job do) when a cargo-nextest at or above
 that file's `nextest-version` is installed, and otherwise says so on stderr and falls back to
 `cargo test --locked ... -- --test-threads=1`. CI's `tests` job also adds coverage and
 `--all-features`; locally the suite runs without either. Like CI, the test, doctest and clippy

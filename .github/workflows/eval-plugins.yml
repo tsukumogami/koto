@@ -11,49 +11,25 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# One job runs what three did. scripts/ci/eval-plugins.list has one entry per
+# check and scripts/ci/run-suites.sh runs both, the second also when the first
+# fails, and names each one in the step summary. To add a check, add a line
+# to the list; the header of scripts/ci/run-suites.sh has the format.
 jobs:
-  eval-coverage:
-    name: Eval Coverage Check
-    if: ${{ github.event.pull_request.draft != true }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Check all skills have evals
-        run: bash scripts/check-evals-exist.sh
-
-  no-hooks:
-    name: No Hooks in Skills
-    if: ${{ github.event.pull_request.draft != true }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      # Copied into .claude/shirabe-extensions/work-on.md (the /work-on verification map), with any deliberate differences noted there; change both together.
-      - name: Verify no hooks.json in skill directories
-        run: |
-          failed=0
-          while IFS= read -r skill_dir; do
-            if [ -f "$skill_dir/hooks.json" ]; then
-              echo "::error::hooks.json found in skill directory: $skill_dir"
-              failed=1
-            fi
-          done < <(find plugins/*/skills/*/ -maxdepth 0 -type d 2>/dev/null)
-          if [ "$failed" -eq 1 ]; then
-            echo "A plugin's hooks belong in its hooks/hooks.json, not in individual skill directories."
-            exit 1
-          fi
-          echo "No hooks.json found in skill directories."
-
+  # A draft pull request skips the job, as it skipped the two check jobs this
+  # one replaced; marking the draft ready starts a run.
   eval-plugins:
     name: eval-plugins
-    needs: [eval-coverage, no-hooks]
-    if: always()
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-latest
+    # Bounds a hung entry; both checks take seconds.
+    timeout-minutes: 10
     steps:
-      - name: Check results
-        run: |
-          if [ "${{ needs.eval-coverage.result }}" = "failure" ] || \
-             [ "${{ needs.no-hooks.result }}" = "failure" ]; then
-            exit 1
-          fi
+      - uses: actions/checkout@v4
+
+      # The checkout is the only setup, and without it there is no runner
+      # script to report with, so this job has no `not run` step.
+      - name: Run the eval checks
+        env:
+          SUITE_EVENT: pr
+        run: bash scripts/ci/run-suites.sh --list scripts/ci/eval-plugins.list

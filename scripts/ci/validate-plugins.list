@@ -1,0 +1,21 @@
+# validate-plugins.list - the suites of validate-plugins.yml's `validate-plugins` job
+#
+# One entry per job the `validate-plugins` job absorbed, named with that job's
+# former id. The job's setup builds koto once in release mode; the first two
+# entries use that build and the third needs only jq. The workflow runs on
+# pull requests alone, so every entry is `pr`. Format
+# (scripts/ci/run-suites.sh has the full rules):
+#
+#   <name> | <events> | <paths> | <flags> | <command>
+#
+# Run it locally with: cargo build --release && bash scripts/ci/run-suites.sh --list scripts/ci/validate-plugins.list
+
+# Every template under plugins/koto-skills/skills/ compiles with the PR's koto.
+template-compilation | pr | * | - | bash scripts/ci/template-compilation.sh
+
+# The Stop reminder script, the two session-start hooks and the PreToolUse
+# agent hook, each through its own check or test file.
+hook-smoke-test | pr | * | - | bash scripts/ci/hook-smoke-test.sh
+
+# plugin.json and marketplace.json carry their required fields.
+schema-validation | pr | * | - | bash scripts/ci/schema-validation.sh

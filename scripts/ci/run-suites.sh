@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # run-suites.sh - run every suite a CI job is responsible for, from a list
 #
-# One job of .github/workflows/validate.yml runs many suites. This runner
-# reads the job's list file, runs each entry in turn, keeps going after a
+# One job of .github/workflows/validate.yml, validate-plugins.yml or
+# eval-plugins.yml runs many suites. This runner reads the job's list file, runs each entry in turn, keeps going after a
 # failure, and reports every entry by name: a log group per entry, an error
 # annotation per failed entry, and one summary table.
 #
