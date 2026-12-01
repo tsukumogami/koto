@@ -3657,14 +3657,12 @@ impl CloudBackend {
     pub(crate) fn backfill_aimed_index(&self) -> anyhow::Result<AimedBackfill> {
         self.refuse_if_read_only("backfilling the index of aimed decisions")?;
         let list = |prefix: String, delimiter: Option<String>| {
-            self.bucket
-                .list(prefix.clone(), delimiter)
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "listing {prefix} failed: {}",
-                        without_url_userinfo(&e.to_string())
-                    )
-                })
+            self.bucket.list(prefix.clone(), delimiter).map_err(|e| {
+                anyhow::anyhow!(
+                    "listing {prefix} failed: {}",
+                    without_url_userinfo(&e.to_string())
+                )
+            })
         };
         let below = |prefix: &str| -> anyhow::Result<Vec<String>> {
             Ok(list(prefix.to_string(), Some("/".to_string()))?

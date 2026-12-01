@@ -1074,7 +1074,14 @@ impl Aimed {
         for (s, by) in [("manager", "director"), (NAME, "manager")] {
             host.ok(
                 &ws,
-                &["init", s, "--template", TEMPLATE_FILE, "--dispatched-by", by],
+                &[
+                    "init",
+                    s,
+                    "--template",
+                    TEMPLATE_FILE,
+                    "--dispatched-by",
+                    by,
+                ],
             );
         }
         let others: Vec<String> = (0..MANY).map(|i| format!("other-{i}")).collect();
@@ -1084,8 +1091,17 @@ impl Aimed {
         let d = host.ok(
             &ws,
             &[
-                "decisions", "record", NAME, "--kind", "judgment", "--outcome", "settled",
-                "--subject", "what=d", "--by", "session",
+                "decisions",
+                "record",
+                NAME,
+                "--kind",
+                "judgment",
+                "--outcome",
+                "settled",
+                "--subject",
+                "what=d",
+                "--by",
+                "session",
             ],
         );
         let judgment = d["id"].as_str().unwrap().to_string();
@@ -1093,33 +1109,69 @@ impl Aimed {
         let q = host.ok(
             &ws,
             &[
-                "decisions", "record", NAME, "--kind", "escalate", "--outcome", "escalated",
-                "--subject", "question=q1", "--subject", "text=what about q1?",
-                "--subject", "recipient=session:manager", "--by", "session",
+                "decisions",
+                "record",
+                NAME,
+                "--kind",
+                "escalate",
+                "--outcome",
+                "escalated",
+                "--subject",
+                "question=q1",
+                "--subject",
+                "text=what about q1?",
+                "--subject",
+                "recipient=session:manager",
+                "--by",
+                "session",
             ],
         );
         let question = q["id"].as_str().unwrap().to_string();
         let r = host.ok(
             &ws,
             &[
-                "decisions", "reverse", NAME, &judgment, "--in", "director", "--by", "session",
-                "--reason", "wrong call",
+                "decisions",
+                "reverse",
+                NAME,
+                &judgment,
+                "--in",
+                "director",
+                "--by",
+                "session",
+                "--reason",
+                "wrong call",
             ],
         );
         let reversal = r["id"].as_str().unwrap().to_string();
         let p = host.ok(
             &ws,
             &[
-                "decisions", "readdress", NAME, &question, "--in", "manager", "--to",
-                "session:director", "--by", "session",
+                "decisions",
+                "readdress",
+                NAME,
+                &question,
+                "--in",
+                "manager",
+                "--to",
+                "session:director",
+                "--by",
+                "session",
             ],
         );
         let passup = p["decision"]["id"].as_str().unwrap().to_string();
         let a = host.ok(
             &ws,
             &[
-                "decisions", "answer", NAME, &question, "--in", "director", "--text", "yes",
-                "--by", "session",
+                "decisions",
+                "answer",
+                NAME,
+                &question,
+                "--in",
+                "director",
+                "--text",
+                "yes",
+                "--by",
+                "session",
             ],
         );
         let answer = a["id"].as_str().unwrap().to_string();
@@ -1148,10 +1200,30 @@ impl Aimed {
             &["decisions", "show", NAME, &self.judgment],
             &["decisions", "show", NAME, &self.question],
             &["decisions", "show", "director", &self.answer],
-            &["decisions", "list", NAME, "--kind", "escalate", "--format", "v1"],
-            &["decisions", "list", "manager", "--below", "--kind", "escalate", "--format", "v1"],
+            &[
+                "decisions",
+                "list",
+                NAME,
+                "--kind",
+                "escalate",
+                "--format",
+                "v1",
+            ],
+            &[
+                "decisions",
+                "list",
+                "manager",
+                "--below",
+                "--kind",
+                "escalate",
+                "--format",
+                "v1",
+            ],
         ];
-        reads.iter().map(|args| self.host.ok(&self.ws, args)).collect()
+        reads
+            .iter()
+            .map(|args| self.host.ok(&self.ws, args))
+            .collect()
     }
 
     /// Leave every aimed record in the bucket alone, so only a bucket read
@@ -1163,7 +1235,8 @@ impl Aimed {
     }
 
     fn backfill(&self) -> serde_json::Value {
-        self.host.ok(&self.ws, &["decisions", "backfill-aimed-index"])
+        self.host
+            .ok(&self.ws, &["decisions", "backfill-aimed-index"])
     }
 
     /// Record another judgment in `NAME`, returning its id.
@@ -1172,8 +1245,17 @@ impl Aimed {
         let d = self.host.ok(
             &self.ws,
             &[
-                "decisions", "record", NAME, "--kind", "judgment", "--outcome", "settled",
-                "--subject", &subject, "--by", "session",
+                "decisions",
+                "record",
+                NAME,
+                "--kind",
+                "judgment",
+                "--outcome",
+                "settled",
+                "--subject",
+                &subject,
+                "--by",
+                "session",
             ],
         );
         d["id"].as_str().unwrap().to_string()
@@ -1184,8 +1266,16 @@ impl Aimed {
         self.host.run(
             &self.ws,
             &[
-                "decisions", "reverse", NAME, id, "--in", "director", "--by", "session",
-                "--reason", "wrong call",
+                "decisions",
+                "reverse",
+                NAME,
+                id,
+                "--in",
+                "director",
+                "--by",
+                "session",
+                "--reason",
+                "wrong call",
             ],
         )
     }
@@ -1214,12 +1304,11 @@ fn recording_an_aimed_record_writes_its_pointer_first() {
     let id = out.json()["id"].as_str().unwrap().to_string();
     let pointer = pointer_key(&a.name_id, &p, "director", &id);
     let object = format!("{p}/director/ctx/koto/aimed/{}/{id}", a.name_id);
-    let puts: Vec<_> = a
-        .s3
-        .requests()
-        .into_iter()
-        .filter(|r| r.method == "PUT" && (r.key == pointer || r.key == object))
-        .collect();
+    let puts: Vec<_> =
+        a.s3.requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && (r.key == pointer || r.key == object))
+            .collect();
     assert_eq!(
         puts.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
         [pointer.as_str(), object.as_str()],
@@ -1244,11 +1333,17 @@ fn a_backfill_writes_every_missing_pointer_then_its_marker() {
     }
     assert!(a.s3.object(INDEX_COMPLETE).is_none());
     a.backfill();
-    assert_eq!(a.s3.keys_under(&format!("{INDEX_ROOT}{}/", a.name_id)), written);
+    assert_eq!(
+        a.s3.keys_under(&format!("{INDEX_ROOT}{}/", a.name_id)),
+        written
+    );
     assert!(a.s3.object(INDEX_COMPLETE).is_some(), "no marker");
     // A second run writes nothing new and keeps the marker.
     a.backfill();
-    assert_eq!(a.s3.keys_under(&format!("{INDEX_ROOT}{}/", a.name_id)), written);
+    assert_eq!(
+        a.s3.keys_under(&format!("{INDEX_ROOT}{}/", a.name_id)),
+        written
+    );
     assert!(a.s3.object(INDEX_COMPLETE).is_some());
 }
 
@@ -1316,7 +1411,11 @@ fn a_failed_record_put_after_its_pointer_prints_as_before() {
     // takes the id after the later of them.
     let last: u64 = a.reversal.clone().max(a.answer.clone()).parse().unwrap();
     let next = format!("{:012}", last + 1);
-    let object = format!("{}/director/ctx/koto/aimed/{}/{next}", a.prefix(), a.name_id);
+    let object = format!(
+        "{}/director/ctx/koto/aimed/{}/{next}",
+        a.prefix(),
+        a.name_id
+    );
     a.s3.fail("PUT", &object, 500);
     let out = a.reverse_in_director(&j2);
     assert_ne!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
@@ -1368,18 +1467,25 @@ fn a_session_with_no_local_id_is_resolved_at_most_once_per_read() {
         let p = a.prefix();
         let reads: [&[&str]; 2] = [
             &["decisions", "show", NAME, &a.judgment],
-            &["decisions", "list", NAME, "--kind", "escalate", "--format", "v1"],
+            &[
+                "decisions",
+                "list",
+                NAME,
+                "--kind",
+                "escalate",
+                "--format",
+                "v1",
+            ],
         ];
         for (args, want) in reads.iter().zip([&held[0], &held[3]]) {
             a.s3.clear_requests();
             assert_eq!(&a.host.ok(&a.ws, args), want, "{args:?}");
-            let gets: Vec<String> = a
-                .s3
-                .requests()
-                .into_iter()
-                .filter(|r| r.method == "GET" && r.list_prefix.is_none())
-                .map(|r| r.key)
-                .collect();
+            let gets: Vec<String> =
+                a.s3.requests()
+                    .into_iter()
+                    .filter(|r| r.method == "GET" && r.list_prefix.is_none())
+                    .map(|r| r.key)
+                    .collect();
             for s in &blank {
                 let n = gets.iter().filter(|k| **k == state_key(&p, s)).count();
                 assert!(n <= 1, "{args:?}: {s}'s state object read {n} times");
