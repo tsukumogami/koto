@@ -275,7 +275,7 @@ fn read(src: &dyn ChainSource, options: WorkflowsOptions) -> WorkflowsRead {
 }
 
 /// The bucket read and the local read under `limits`, which must be equal
-/// apart from `store`. The bucket read.
+/// apart from `store`. Returns the bucket read.
 fn parity(
     family: &Family,
     bucket: &BucketChainSource<MemBucket>,
@@ -401,7 +401,8 @@ fn a_holds_listing_past_a_page_costs_one_request_a_page() {
 
     let mut junk = family.bucket();
     for i in 0..2_500 {
-        // A name no session can have, sorted after every real one.
+        // A name no session can have: it starts with a digit, so it sorts
+        // before every real one and the grammar refuses it.
         junk.objects
             .insert(format!("{holds}{PREFIX}/9junk-{i:04}"), b"{}".to_vec());
     }
