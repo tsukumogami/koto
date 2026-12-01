@@ -197,8 +197,8 @@ pub struct SpawnRequest {
 
 /// Pluggable substrate primitive abstraction.
 ///
-/// The concrete implementation (Claude Code Task tool, bunki BK2 hosted
-/// dispatch, etc.) lives outside this module. Tests use a mock that
+/// The concrete implementation (Claude Code Task tool, an embedding
+/// crate's hosted dispatch, etc.) lives outside this module. Tests use a mock that
 /// records every spawn request so the dispatch contract can be asserted
 /// without touching a real substrate.
 pub trait SubstrateSpawner {

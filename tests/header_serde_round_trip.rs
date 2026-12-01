@@ -1,10 +1,10 @@
 //! Round-trip + pre-request-store back-compat coverage for the
 //! request-store fields added to [`StateFileHeader`] in Issue 1.
 //!
-//! Anchors Decision 1 (wire vocabulary) and Decision 5 (bunki
-//! compatibility): the new fields must serialize via additive,
+//! Anchors Decision 1 (wire vocabulary) and Decision 5 (external
+//! consumer compatibility): the new fields must serialize via additive,
 //! `skip_serializing_if`-guarded keys, and pre-request-store fixture
-//! headers (the JSON form that bunki BK2 already writes) must
+//! headers (the JSON form external consumers already write) must
 //! deserialize cleanly with all new fields defaulted to `None` / `0`.
 
 #[path = "support/host_session.rs"]
@@ -80,8 +80,8 @@ fn full_header_round_trips() {
 
 #[test]
 fn pre_request_store_fixture_header_deserializes_with_defaults() {
-    // Frozen pre-request-store fixture: exactly the keys bunki BK2
-    // writes today. None of the seven additive or four reserved
+    // Frozen pre-request-store fixture: exactly the keys external
+    // consumers write today. None of the seven additive or four reserved
     // request-store keys may be required for deserialization, and
     // `dispatch_epoch` must default to 0 when absent.
     let pre_request_store_json = r#"{
@@ -147,7 +147,7 @@ fn needs_agent_alone_deserializes() {
 
 #[test]
 fn none_valued_request_store_fields_produce_no_keys_on_the_wire() {
-    // Bunki compatibility contract (Decision 5): a header whose
+    // External consumer compatibility contract (Decision 5): a header whose
     // request-store fields are all `None` must serialize without
     // introducing any of the new keys, so pre-request-store readers
     // see byte-identical output.
