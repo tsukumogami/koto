@@ -12,8 +12,11 @@
 # .config/nextest.toml it runs `cargo nextest run --locked --profile ci`, then,
 # only when called with no arguments, the doctests nextest doesn't run. With
 # no cargo-nextest, or an older one, it says so on stderr and runs
-# `cargo test --locked ... -- --test-threads=1`, the serial run that keeps
-# tests from sharing process-wide state.
+# `cargo test --locked --no-fail-fast ... -- --test-threads=1`, the serial run
+# that keeps tests from sharing process-wide state. --no-fail-fast runs every
+# test binary even after one fails, as the `ci` profile's fail-fast = false
+# does, so one run reports every failure; the exit status is still non-zero
+# when any test fails. scripts/run-tests_test.sh checks this fallback.
 #
 # The verification map (.claude/shirabe-extensions/verification-map.json)
 # runs its cargo-test and stability-tests commands through this script. The
@@ -54,5 +57,5 @@ if [ "$nextest_ok" = true ]; then
   fi
 else
   echo "run-tests: cargo-nextest not found; running cargo test serially (--test-threads=1)" >&2
-  cargo test --locked "$@" -- --test-threads=1
+  cargo test --locked --no-fail-fast "$@" -- --test-threads=1
 fi

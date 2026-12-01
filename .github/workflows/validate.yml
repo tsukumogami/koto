@@ -897,6 +897,22 @@ jobs:
       - name: Check no skill passes koto evidence inline
         run: bash scripts/check-inline-evidence_test.sh
 
+  run-tests-script:
+    # scripts/run-tests.sh falls back to cargo test when no cargo-nextest is
+    # installed. The test runs that fallback over a throwaway crate whose
+    # first test binary fails and checks the later binary still ran and the
+    # script exited non-zero. It hides nextest itself, so the runner needs
+    # only a Rust toolchain.
+    name: Run Tests Script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check the cargo test fallback runs every test binary
+        run: bash scripts/run-tests_test.sh
+
   session-list:
     # koto-session-list reads koto's session store through
     # koto-session-reader alone. On the release build this checks that its
@@ -1027,7 +1043,7 @@ jobs:
 
   validate:
     name: validate
-    needs: [check-artifacts, tests, retention-cost, attempts-cost, precedent-cost, pool-tick-cost, pin-compat-v0-23, stability-tests, msrv, fmt, clippy, decider-checks, reader-write-guard, reader-version, decider-compat-v0-12-2, failure-reporting-compat-v0-14-1, ci-wait-stale-keys-compat-v0-14-1, decider-checks-compat-v0-14-1, value-routing-compat-v0-14-1, check-lifecycle-compat-v0-14-1, pool-compat-v0-38-0, poll-forge-neutral, inline-evidence, session-list, audit, tsuku-distributed-install, cloud-integration]
+    needs: [check-artifacts, tests, retention-cost, attempts-cost, precedent-cost, pool-tick-cost, pin-compat-v0-23, stability-tests, msrv, fmt, clippy, decider-checks, reader-write-guard, reader-version, decider-compat-v0-12-2, failure-reporting-compat-v0-14-1, ci-wait-stale-keys-compat-v0-14-1, decider-checks-compat-v0-14-1, value-routing-compat-v0-14-1, check-lifecycle-compat-v0-14-1, pool-compat-v0-38-0, poll-forge-neutral, inline-evidence, run-tests-script, session-list, audit, tsuku-distributed-install, cloud-integration]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -1060,6 +1076,7 @@ jobs:
              [ "${{ needs.pool-compat-v0-38-0.result }}" = "failure" ] || \
              [ "${{ needs.poll-forge-neutral.result }}" = "failure" ] || \
              [ "${{ needs.inline-evidence.result }}" = "failure" ] || \
+             [ "${{ needs.run-tests-script.result }}" = "failure" ] || \
              [ "${{ needs.session-list.result }}" != "success" ] || \
              [ "${{ needs.audit.result }}" = "failure" ] || \
              [ "${{ needs.cloud-integration.result }}" = "failure" ] || \

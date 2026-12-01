@@ -13,11 +13,12 @@
     "evals-exist": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-evals-exist.sh"]},
     "inline-evidence": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-inline-evidence_test.sh"]},
     "session-start-workflows-hook": {"run": ["bash", "scripts/without-session-env.sh", "bash", "plugins/koto-skills/hooks/test/session-start-workflows.test.sh"]},
-    "run-evals-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/run-evals_test.sh"]}
+    "run-evals-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/run-evals_test.sh"]},
+    "run-tests-test": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "bash", "scripts/run-tests_test.sh"], "timeout_secs": 600, "max_procs": 2048}
   },
   "entries": [
     {
-      "paths": ["src/**", "tests/**", "test/functional/fixtures/**", "benches/**", "koto-stability-tests/**", "koto-session-reader/**", "koto-session-list/**", "build.rs", "Cargo.toml", "Cargo.lock", "README.md", "CLAUDE.md", "scripts/without-session-env.sh", "scripts/run-tests.sh", ".config/nextest.toml"],
+      "paths": ["src/**", "tests/**", "test/functional/fixtures/**", "benches/**", "koto-stability-tests/**", "koto-session-reader/**", "koto-session-list/**", "build.rs", "Cargo.toml", "Cargo.lock", "README.md", "CLAUDE.md", "scripts/without-session-env.sh", "scripts/run-tests.sh", "scripts/run-tests_test.sh", ".config/nextest.toml"],
       "commands": ["cargo-test", "doctests", "stability-tests", "fmt", "clippy", "decider-purity"]
     },
     {
@@ -31,6 +32,10 @@
     {
       "paths": ["scripts/run-evals.sh", "scripts/run-evals_test.sh", "scripts/classify-eval-session.py"],
       "commands": ["run-evals-test"]
+    },
+    {
+      "paths": ["scripts/run-tests.sh", "scripts/run-tests_test.sh"],
+      "commands": ["run-tests-test"]
     }
   ],
   "default": ["cargo-test", "doctests", "stability-tests", "fmt", "clippy"],
