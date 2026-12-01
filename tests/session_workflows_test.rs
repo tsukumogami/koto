@@ -988,32 +988,54 @@ fn two_harness_sessions_read_apart() {
     let dir = tmp.path();
     open(dir, "demo");
     open(dir, "other");
+    // Demo's two are named against the order they start in, so a sort by
+    // name fails here too.
     for (name, anchor) in [
-        ("d1", "anchor-demo"),
+        ("dz", "anchor-demo"),
         ("o1", "anchor-other"),
-        ("d2", "anchor-demo"),
+        ("da", "anchor-demo"),
     ] {
         pause();
         ok(init_under(dir, name, anchor), "init");
     }
     pause();
-    tick(dir, "d1", "anchor-demo", 1);
+    tick(dir, "dz", "anchor-demo", 1);
     // The other session's workflow moves last.
     pause();
     tick(dir, "o1", "anchor-other", 1);
 
-    let demo = workflows(dir, "demo");
-    assert_eq!(names(&demo), ["d1", "d2"]);
-    assert_eq!(demo["current"], "d1");
-    assert_eq!(demo["anchors"].as_array().unwrap().len(), 1);
-    assert_eq!(demo["anchors"][0]["name"], "anchor-demo");
-    let other = workflows(dir, "other");
+    // Which workflows a read lists, in what order, which is current and
+    // which anchors it walked. The anchors' `holds` and the read's
+    // completeness are left out: they describe the anchors, not which
+    // session a workflow belongs to.
+    let listing = |read: &Value| -> Value {
+        let anchors: Vec<Value> = read["anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].clone())
+            .collect();
+        json!({
+            "workflows": read["workflows"],
+            "current": read["current"],
+            "anchors": anchors,
+        })
+    };
+    let demo = listing(&workflows(dir, "demo"));
+    assert_eq!(names(&demo), ["dz", "da"]);
+    assert_eq!(demo["current"], "dz");
+    assert_eq!(demo["anchors"], json!(["anchor-demo"]));
+    let other = listing(&workflows(dir, "other"));
     assert_eq!(names(&other), ["o1"]);
     assert_eq!(other["current"], "o1");
+    assert_eq!(other["anchors"], json!(["anchor-other"]));
 
-    // A pointer under demo's anchor for a workflow only the other session
-    // holds, dated before anything demo held, has no held-by link behind it
-    // and changes nothing in either read.
+    // The case about a pointer with nothing behind it, the one pointer
+    // these cases plant. It sits here because it needs a workflow another
+    // session holds. A pointer under demo's anchor for `o1`, dated before
+    // anything demo held, has no held-by link behind it: demo still lists
+    // none of it, and the other session still lists `o1` under its own
+    // anchor.
     assert!(!sessions(dir)
         .join("o1/ctx/koto/links/held-by/anchor-demo")
         .exists());
@@ -1022,8 +1044,10 @@ fn two_harness_sessions_read_apart() {
         .unwrap()
         .to_string();
     plant_pointer(dir, "anchor-demo", "o1", &o1_id, "2026-01-01T00:00:00.000Z");
-    assert_eq!(workflows(dir, "demo"), demo);
-    let after = workflows(dir, "other");
+    let after = listing(&workflows(dir, "demo"));
+    assert!(!names(&after).contains(&"o1"));
+    assert_eq!(after, demo);
+    let after = listing(&workflows(dir, "other"));
     assert_eq!(after, other);
     assert_eq!(after["workflows"][0]["anchor"], "anchor-other");
     assert_eq!(
