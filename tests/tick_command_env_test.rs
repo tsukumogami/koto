@@ -45,6 +45,35 @@ impl Env {
         Env { home, cwd }
     }
 
+    /// Every background run's runner, as `(pid, start token)` from its
+    /// `run.json`.
+    fn runners(&self) -> Vec<(u32, u64)> {
+        let mut found = Vec::new();
+        let Ok(sessions) = std::fs::read_dir(self.home().join("sessions")) else {
+            return found;
+        };
+        for session in sessions.flatten() {
+            let Ok(runs) = std::fs::read_dir(session.path().join("runs")) else {
+                continue;
+            };
+            for run in runs.flatten() {
+                let Ok(text) = std::fs::read_to_string(run.path().join("run.json")) else {
+                    continue;
+                };
+                let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if let (Some(pid), Some(start)) = (
+                    record["runner_pid"].as_u64(),
+                    record["runner_start"].as_u64(),
+                ) {
+                    found.push((pid as u32, start));
+                }
+            }
+        }
+        found
+    }
+
     fn home(&self) -> &Path {
         self.home.path()
     }
@@ -153,6 +182,36 @@ impl Env {
             .unwrap_or_default();
         runs.sort();
         runs
+    }
+}
+
+/// Nothing a test started outlives it, passed or panicked: each background
+/// runner still alive is killed with its process group (the runner calls
+/// `setsid`, so the group id is its pid), and the drop waits until it is
+/// gone before the temporary directory goes. A pid is signalled only while
+/// it still has the start time `run.json` recorded, so a reused pid is left
+/// alone.
+impl Drop for Env {
+    fn drop(&mut self) {
+        let alive = |pid: u32, start: u64| {
+            koto::engine::background::process_start_token(pid) == Some(start)
+        };
+        let runners = self.runners();
+        for &(pid, start) in &runners {
+            if pid > 1 && pid <= i32::MAX as u32 && alive(pid, start) {
+                // SAFETY: SIGKILL to a process group whose leader was just
+                // checked to be the runner this test started.
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+        }
+        let started = Instant::now();
+        while runners.iter().any(|&(pid, start)| alive(pid, start))
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

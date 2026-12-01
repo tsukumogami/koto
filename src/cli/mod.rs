@@ -358,6 +358,18 @@ pub enum Command {
         #[arg(long = "dispatch-epoch")]
         dispatch_epoch: Option<u32>,
 
+        /// Set NAME=VALUE for the gates and actions this tick starts, and no
+        /// later tick's (repeatable). NAME is one of CARGO_BUILD_JOBS,
+        /// CARGO_INCREMENTAL, RUSTUP_TOOLCHAIN.
+        #[arg(long = "tick-env", value_name = "NAME=VALUE")]
+        tick_env: Vec<String>,
+
+        /// Put DIR first on PATH for the gates and actions this tick starts,
+        /// and no later tick's. DIR must be under a directory the user
+        /// config's command_env.tick_path_roots lists.
+        #[arg(long = "tick-path", value_name = "DIR")]
+        tick_path: Option<std::path::PathBuf>,
+
         /// Who let a `--to` past a gate that hasn't passed (the decision
         /// record's decider flags)
         #[command(flatten)]
@@ -1614,6 +1626,26 @@ pub fn flush_session_records() {
     crate::telemetry::flush();
 }
 
+/// The `koto next --tick-env` and `--tick-path` flags as a checked
+/// override, or why they're refused (koto#848). The roots come from the
+/// user config file only.
+fn tick_override_from_flags(
+    tick_env: &[String],
+    tick_path: Option<&Path>,
+) -> std::result::Result<crate::engine::command_env::TickOverride, String> {
+    use crate::engine::command_env as ce;
+    let vars = ce::parse_tick_env(tick_env)?;
+    let path_prepend = match tick_path {
+        Some(dir) => {
+            let config = crate::config::resolve::user_config_path();
+            let roots = ce::tick_path_roots(config.as_deref())?;
+            Some(ce::check_tick_path(dir, &roots)?)
+        }
+        None => None,
+    };
+    Ok(ce::TickOverride { path_prepend, vars })
+}
+
 /// Print a JSON error and exit with the given code.
 fn exit_with_error(error: serde_json::Value) -> ! {
     exit_with_error_code(error, 1)
@@ -2795,8 +2827,24 @@ pub fn run(app: App) -> Result<()> {
             rationale,
             redelegation_cap,
             dispatch_epoch,
+            tick_env,
+            tick_path,
             decider,
         } => {
+            // A tick's override is checked before anything reads or writes
+            // the session, so a refused one runs nothing (koto#848).
+            let tick_override = match tick_override_from_flags(&tick_env, tick_path.as_deref()) {
+                Ok(o) => o,
+                Err(message) => {
+                    let ne = crate::cli::next_types::NextError {
+                        code: crate::cli::next_types::NextErrorCode::PreconditionFailed,
+                        message,
+                        details: vec![],
+                    };
+                    let code = ne.code.exit_code();
+                    exit_with_error_code(serde_json::json!({ "error": ne }), code);
+                }
+            };
             // Leaked so the exit hook below can reach it from any exit
             // path. One per process, which ends.
             let backend: &'static Backend = Box::leak(Box::new(build_backend()?));
@@ -2853,6 +2901,7 @@ pub fn run(app: App) -> Result<()> {
                 redelegation_cap,
                 dispatch_epoch,
                 decider,
+                tick_override,
             )
         }
         Command::Cancel { name, cleanup } => {
@@ -6540,6 +6589,9 @@ fn handle_next(
     redelegation_cap: Option<u32>,
     dispatch_epoch: Option<u32>,
     decider_args: decisions::DeciderArgs,
+    // The tick's `--tick-env` / `--tick-path` override, already checked
+    // against the allowed names and the configured roots.
+    tick_override: crate::engine::command_env::TickOverride,
 ) -> Result<()> {
     use crate::cli::next::dispatch_next;
     use crate::cli::next_types::{
@@ -7345,6 +7397,53 @@ fn handle_next(
             let json = serde_json::json!({"error": ne});
             exit_with_error_code(json, ne.code.exit_code());
         }
+    };
+
+    // This tick's `--tick-env` / `--tick-path` override (koto#848): checked
+    // against the execution anchor, recorded as an event, then applied to
+    // the commands this tick starts and no later tick's. Without one, the
+    // caller's values that won't reach the commands are named on stderr;
+    // stdout and the exit code don't change.
+    let command_env = if tick_override.is_empty() {
+        if let Some(record) = header.command_environment.as_ref() {
+            let names = crate::engine::command_env::unapplied(record, &compiled.pass_env, |n| {
+                std::env::var(n).ok()
+            });
+            if !names.is_empty() {
+                eprintln!("{}", crate::engine::command_env::unapplied_notice(&names));
+            }
+        }
+        command_env
+    } else {
+        if let Some(dir) = &tick_override.path_prepend {
+            if let Err(message) =
+                crate::engine::command_env::check_outside_anchor(dir, &execution_dir)
+            {
+                let ne = NextError {
+                    code: NextErrorCode::PreconditionFailed,
+                    message,
+                    details: vec![],
+                };
+                let json = serde_json::json!({"error": ne});
+                exit_with_error_code(json, ne.code.exit_code());
+            }
+        }
+        let payload = EventPayload::CommandEnvOverride(crate::engine::types::CommandEnvOverride {
+            state: machine_state.current_state.clone(),
+            path_prepend: tick_override.path_prepend.clone(),
+            vars: tick_override.vars.iter().cloned().collect(),
+        });
+        if let Err(e) = backend.append_event(&name, &payload, &now_iso8601()) {
+            let ne = NextError {
+                code: NextErrorCode::PersistenceError,
+                message: format!("session '{}': recording the tick's override: {:#}", name, e),
+                details: vec![],
+            };
+            let json = serde_json::json!({"error": ne});
+            exit_with_error_code(json, ne.code.exit_code());
+        }
+        eprintln!("{}", tick_override.notice());
+        tick_override.apply(&command_env)
     };
 
     let check_evaluator = check_provider.map(|provider| {
@@ -9905,6 +10004,7 @@ fn handle_next(
     _redelegation_cap: Option<u32>,
     _dispatch_epoch: Option<u32>,
     _decider_args: decisions::DeciderArgs,
+    _tick_override: crate::engine::command_env::TickOverride,
 ) -> Result<()> {
     exit_with_error_code(
         serde_json::json!({

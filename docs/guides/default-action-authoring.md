@@ -368,6 +368,16 @@ a shell with different values records those. See [session rebind](cli-usage.md#s
 for the rest of what the move does. Outside a takeover, to run a session's commands with
 different values, start a new session: `koto cancel --cleanup <name>`, then `koto init` again.
 
+**One tick can carry a toolchain or build setting without changing the record.** `koto next
+--tick-env NAME=VALUE` sets `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL` or `RUSTUP_TOOLCHAIN`, and
+`koto next --tick-path DIR` puts a directory first on `PATH`, for the gates and actions that
+tick starts and no later tick's. No other name can be passed this way, and `DIR` must resolve
+under a root the host owner lists in the user config's `command_env.tick_path_roots` (empty by
+default) and outside the execution anchor. The override is logged as a `command_env_override`
+event before any command runs. A tick without the flags names on stderr the caller's `PATH` or
+build settings its commands won't get. See [Overriding one tick's toolchain or build
+settings](cli-usage.md#overriding-one-ticks-toolchain-or-build-settings).
+
 #### Opting out for this release: `--legacy-environment`
 
 `koto init --legacy-environment` creates a session whose commands run with the ticking process's

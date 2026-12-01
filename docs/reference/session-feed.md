@@ -527,6 +527,19 @@ events:
         type: array
         required: false
 
+  command_env_override:
+    tier: 2
+    fields:
+      state:
+        type: string
+        required: true
+      path_prepend:
+        type: string
+        required: false
+      vars:
+        type: object
+        required: false
+
   session_imported:
     tier: 2
     fields:

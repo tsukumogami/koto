@@ -105,6 +105,24 @@ When recording drops a `PATH` entry, or leaves a value unset because it was rela
 
 One command changes the record once it's there: `koto session rebind <name> --whole`, run by the agent session taking the session over, records a new one from its own process and logs `environment_rerecorded` (see [session rebind](#session-rebind)). Otherwise, if a tool moves off the recorded `PATH`, or you need different values, start a new session: `koto cancel --cleanup <name>`, then `koto init` again. To keep the old run's log and context readable instead, start the new session under another name with `koto init <new> --template <path> --replaces <name>`, which closes the old run in favour of it (see [Replacing a run](#replacing-a-run)). When a gate or action fails and a recorded value no longer exists, or the command wasn't found, the `koto next` response's `directive` opens with a note naming the gate or action, the missing values, and that remedy.
 
+##### Overriding one tick's toolchain or build settings
+
+Two `koto next` flags change the environment of the gates and actions one tick starts, and no other tick's. They don't change the record, and nothing else from the caller's shell gets through them:
+
+- `--tick-env NAME=VALUE` (repeatable) sets one of `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL` or `RUSTUP_TOOLCHAIN`. Any other name, a name given twice, or an argument without `=` is refused with `precondition_failed` (exit 2), and the message lists the names it accepts. A `RUSTUP_TOOLCHAIN` value with a `/` in it is refused, since rustup reads that as a toolchain directory; put the directory on `PATH` with `--tick-path` instead.
+- `--tick-path DIR` puts `DIR` first on `PATH`. `DIR` must be an absolute, existing directory, outside the session's execution anchor, and under one of the roots listed in the user config file (`$KOTO_HOME/config.toml`, never a project file):
+
+  ```toml
+  [command_env]
+  tick_path_roots = ["~/.rustup/toolchains"]
+  ```
+
+  The path is resolved first, so a `..` or a symbolic link that leaves a root is outside it. No roots are configured by default, and with none the flag is refused with a message naming `command_env.tick_path_roots`. `~/.rustup/toolchains` is only an example.
+
+A refused flag runs nothing. An accepted override is appended to the log as a `command_env_override` event (the state, `path_prepend` and `vars`, values as given) before any command starts, and the tick says on stderr what it applied. A background action the tick starts carries `tick_override: true` on its `background_started` event; a relaunch on a later tick without the flags gets the recorded environment. A session created with `--legacy-environment` applies the override on top of the caller's environment.
+
+A tick without the flags runs its commands with exactly the recorded environment. When the caller's `PATH` differs from the recorded one, or the caller sets one of the three names above that neither the record nor the template's `pass_env:` passes, the tick names them (names only, never values) in one line on stderr. Stdout and the exit code are unchanged.
+
 - `--legacy-environment` -- Run this session's commands with the caller's whole environment, plus `KOTO_TICK_SESSION`, as koto did before it recorded one. It's recorded in the session at creation, children copy it, and no later command can set or clear it, so it has no effect when `--attach-live` attaches to an existing session. It's refused with `--parent`, since a child takes its parent's record. **Temporary:** it will be removed in the next release, once the test harnesses of shirabe (a workflow skills plugin built on koto) have migrated off it. Declare what your commands need in the template's `pass_env:` instead.
 
 A session created by an earlier koto has no record. Its first `koto next` adopts one from the ticking process, appends an `environment_adopted` event, and opens that response's `directive` with a one-time notice showing the recorded `PATH`, `HOME` and `XDG_CONFIG_HOME` and any dropped entries.
@@ -1711,6 +1729,7 @@ The output says whether the directory's project config applied. With `--json` th
 | `pools.<name>.wait_secs` | Seconds a tick waits for a slot before it reports the session queued, 0 to 60 | `10` | no (user config only) |
 | `background.enabled` | `true`, `false` | `true` | no (user config only) |
 | `background.max_timeout_secs` | Longest a background action may run, 1 to 86400 | `7200` | no (user config only) |
+| `command_env.tick_path_roots` | Directories a `koto next --tick-path` directory must be under, as a list of absolute paths or `~/` paths; edit the file, `koto config set` doesn't take it | empty (the flag is refused) | no (user config only) |
 
 The `pools` and `background` keys size host resource pools and switch background actions on this machine; a project file that sets them is ignored for those keys, and `koto config list` lists them among its dropped keys. A pool's values are judged only when a tick reaches an action on that pool, never when config loads. The [host pools guide](host-pools.md) covers both tables.
 
