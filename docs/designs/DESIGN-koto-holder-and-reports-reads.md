@@ -712,8 +712,10 @@ chain with `--chain`, and prints only verified children. A holder's `state` is
 | 3 | The store, its layout marker or the bucket can't be read |
 | 4 | Unknown name: any `chain` or `reports` argument with no session, or a `names` prefix nothing matches |
 
-Exit 4 prints `{"error", "command", "unknown": [...]}` on stderr, the shape
-`session origin` uses, naming every miss. On a bucket whose name index isn't
+Exit 4 prints `{"error", "command", "unknown": [...]}` on stderr, naming
+every miss. The object has the shape `session origin`'s refusals use, but
+`session origin` prints its refusals on stdout; the verbs of this read family
+print every refusal on stderr and nothing on stdout. On a bucket whose name index isn't
 declared complete, a `names` miss adds `"index_complete": false` and says the
 miss isn't proof.
 

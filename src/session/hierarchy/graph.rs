@@ -534,6 +534,34 @@ impl Graph {
         &self.store_problems
     }
 
+    /// Every session a judgment of `name`'s hierarchy under `scope` looks
+    /// at the pin of: its members, and each session a walk back along the
+    /// continues links from them reaches (a later session's standing keeps
+    /// an earlier one). Empty for a name not in the store.
+    pub fn reach(&self, name: &str, scope: &Scope) -> BTreeSet<String> {
+        let components = self.components(scope);
+        let Some(root) = components.root_of(name) else {
+            return BTreeSet::new();
+        };
+        let mut holders_of: HashMap<&str, Vec<&str>> = HashMap::new();
+        for d in &self.directed {
+            holders_of
+                .entry(d.target.as_str())
+                .or_default()
+                .push(d.holder.as_str());
+        }
+        let mut out: BTreeSet<String> = components.members(root).map(str::to_string).collect();
+        let mut queue: Vec<String> = out.iter().cloned().collect();
+        while let Some(node) = queue.pop() {
+            for h in holders_of.get(node.as_str()).into_iter().flatten() {
+                if out.insert(h.to_string()) {
+                    queue.push(h.to_string());
+                }
+            }
+        }
+        out
+    }
+
     /// The components under `scope`.
     pub fn components(&self, scope: &Scope) -> Components {
         let names: Vec<&str> = self.facts.keys().map(String::as_str).collect();

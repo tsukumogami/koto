@@ -1,5 +1,6 @@
 pub mod anchor;
 pub mod batch;
+pub mod chain_source;
 pub mod cloud;
 pub mod context;
 pub mod context_log;
@@ -524,7 +525,7 @@ pub trait SessionBackend: Send + Sync {
     /// # Stability: Stage 1 — Frozen (Issue 19 / Decision 5)
     ///
     /// `create` is part of the four-method `SessionBackend` surface
-    /// bunki BK2 imports. Breaking changes — signature changes,
+    /// external Rust consumers import. Breaking changes — signature changes,
     /// removal, or rename — require a 6-week deprecation window per
     /// `docs/STABILITY.md`. Adding NEW methods to the trait is
     /// permitted in minor releases (additive-only policy).
@@ -560,7 +561,7 @@ pub trait SessionBackend: Send + Sync {
     /// # Stability: Stage 1 — Frozen (Issue 19 / Decision 5)
     ///
     /// `list` is part of the four-method `SessionBackend` surface
-    /// bunki BK2 imports. Breaking changes require a 6-week
+    /// external Rust consumers import. Breaking changes require a 6-week
     /// deprecation window per `docs/STABILITY.md`.
     ///
     /// List all sessions with metadata extracted from state file headers.
@@ -694,7 +695,7 @@ pub trait SessionBackend: Send + Sync {
     /// # Stability: Stage 1 — Frozen (Issue 19 / Decision 5)
     ///
     /// `init_state_file` is part of the four-method `SessionBackend`
-    /// surface bunki BK2 imports. Breaking changes — signature
+    /// surface external Rust consumers import. Breaking changes — signature
     /// changes, removal, or rename — require a 6-week deprecation
     /// window per `docs/STABILITY.md`.
     fn init_state_file(
@@ -707,7 +708,7 @@ pub trait SessionBackend: Send + Sync {
     /// # Stability: Stage 1 — Frozen (Issue 19 / Decision 5)
     ///
     /// `read_events` is part of the four-method `SessionBackend`
-    /// surface bunki BK2 imports. Breaking changes require a 6-week
+    /// surface external Rust consumers import. Breaking changes require a 6-week
     /// deprecation window per `docs/STABILITY.md`.
     ///
     /// Read all events from the state file.

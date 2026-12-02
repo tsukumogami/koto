@@ -1089,6 +1089,56 @@ For a workflow session, a dispatched-by link of its own comes first, with `via` 
 
 The command reads through the configured store backend, as `koto status` does, and writes nothing to it. Under the cloud backend it may refresh this host's copy of what it reads, as every read does, but it never pushes to the bucket: where `koto context get` would push this host's newer copy of a key, this command leaves it. A malformed name or a name with no session exits 2; a read that fails otherwise exits 3, a held-by anchor whose log is there but can't be read included, so a store that can't be read is never reported as a lost dispatcher.
 
+#### session workflows
+
+Lists the workflows an agent session ran, each with the state it's in, the state changes it made, and how far along it is.
+
+```bash
+koto session workflows --harness-session <id> [--json]
+```
+
+The read starts at the anchor `koto session anchor open` made for `<id>` (`anchor-<id>`), follows its successors (`-s2`, `-s3` and on) by name, and lists the workflows those anchors hold. An anchor holds a workflow through a pointer under its own `ctx/koto/holds/`, and a pointer counts only when the workflow's held-by link names the same anchor; one with no such link is dropped. A workflow held by several anchors of the family is listed once, under the earliest. The list is ordered by when each workflow was first held, then by name.
+
+`--json` prints one object, at `"v": 1`:
+
+```json
+{"v": 1, "harness_session": "1f3c", "store": "local",
+ "complete": true, "stop": null, "refused": 0,
+ "anchors": [{"name": "anchor-1f3c", "holds": "recorded"}],
+ "current": "deploy",
+ "workflows": [{"name": "deploy", "session_id": "5a1c0f6e-...", "anchor": "anchor-1f3c",
+                "first_held_at": "2026-11-30T09:12:00Z", "read": "ok", "unreadable": [],
+                "current_state": "verify", "terminal": false, "finished_at": null,
+                "transitions": [{"from": null, "to": "plan", "at": "2026-11-30T09:12:00.120Z", "kind": "ordinary"},
+                                {"from": "plan", "to": "verify", "at": "2026-11-30T09:20:41.003Z", "kind": "ordinary"}],
+                "position": {"state": "with_total", "n": 2, "m": 5}}]}
+```
+
+- `store` says what the read listed and read. It's `local` on the local backend, the sessions directory on this host. Under the cloud backend it's `bucket`: anchors, holds, links and logs come from the bucket itself, under the workspace prefix of the directory the command runs in, so workflows another host ticked show as the bucket has them. A program that links the reader crate and reads the cloud backend's local copy gets `local_mirror`, which can trail the bucket. On either backend the template and a removed workflow's finished record are this host's own files.
+- `transitions` is every state change the workflow's log holds, in order, with `at` exactly as the log records it. `kind` is `ordinary` (the initial entry, an evidence or gate transition, a skip), `directed` (`koto next --to`) or `rewind` (`koto rewind`).
+- `position` is `with_total` when the template is one fixed path from its initial state to a single terminal and the workflow is on it: state `n` of `m`. Otherwise it's `without_total`, with `n` the number of states on the route the workflow took (a rewind cuts the route back), or `unknown`, with both null, when the template or the log can't be read.
+- `read` is `ok`, `partial` when something couldn't be read (`unreadable` names it: `template`, `log` or `link`), or `removed` when the workflow's state file is gone and only the anchor's pointer is left. A partial entry carries whatever still read: with only the template missing, its state and transitions are there and its position is `unknown`.
+- The template is read only from koto's template cache, the one `koto init` compiles into, or from the session's own copy under its content hash, which an inline or imported session keeps. A log that records a template path anywhere else, or one with `..` in it, gets `template` unreadable; that path is never opened and never printed.
+- A removed workflow has null transitions. When koto removed it at its terminal and the finished record it wrote then (the one `koto status` answers from) names the session the pointer held, the entry carries that record's state as `current_state`, `terminal: true` and its `finished_at`. With no record, or one written for another session of the same name, those three are null. A record that's there but can't be used (over 64 KiB, not JSON, naming another workflow, or reached through a symlink) leaves them null too, and counts in `refused`. Finished records stay on the host that wrote them, and the read takes nothing else from them: a record's `result` and `execution_dir` never appear, nor do event payloads or context values.
+- `first_held_at` is the time the anchor's pointer recorded. A workflow removed and created again under the same name keeps the old pointer, so when the pointer names an earlier session, or names none, `first_held_at` is the new session's own creation time instead, which lists it after everything held before it. Such a workflow never sorts before its old pointer's time, which only matters when a clock was wrong or the pointer's time was forged. A time later than the read's clock sorts as the read's clock, and one that doesn't parse is null and sorts last.
+- `current` is the workflow the agent session is in now: of the workflows that read whole (`read: ok`) and whose state isn't terminal, the one with the newest state change. A state change stamped later than the read's clock counts as unknown, so it never outranks one that happened. A partial or removed workflow is never current. It's null when there is none, and when the read stopped at a limit.
+- `complete` is true only when the read has no `stop` and `refused` is 0. `stop` says why it isn't: `hop_cap` (more than 1024 anchors in the family), `request_budget` (an anchor holds more than 1000 pointers, or the read reached 4096 objects or 1 GiB in all), `broken_hop` (a successor's name is held by a session that isn't an anchor) or `pointers_predate_record`. A read cut at 4096 objects or 1 GiB lists the start of the list a read with no limit gives, in the same order, and each workflow it lists reads exactly as it would with no limit. Each anchor's `holds` says whether it records every workflow it holds: `recorded` for an anchor koto opened as new or as a successor, `predates_record` for one opened by an earlier release or reopened after it was removed. A workflow such an anchor held may have no pointer until it's ticked again under the anchor, so the read says `pointers_predate_record` unless a limit stopped it first. `refused` counts holds entries with a name no session can have, pointers that couldn't be read or had a malformed body (over 4 KiB, not JSON, a symlink), and finished records that couldn't be used. In the bucket it also counts a pointer written under another workspace's prefix, which the read never follows. A complete read doesn't prove nothing is missing: a deleted pointer leaves no trace.
+
+Without `--json` it prints one tab-separated line per workflow (its name, its state or `?`, its position as `3/5`, `3` or `?`, and `current`, `past` or `removed`), then `incomplete: <stop>` when the read isn't complete. Control characters in a name or state are escaped. The text form isn't a stable shape; the JSON is.
+
+Every field is always present, `null` where it doesn't apply. A new field, or a new value of an enumerated field, leaves `v` at 1; a field that is renamed, removed or changes meaning raises it.
+
+The command reads the store directly and writes nothing: this host's sessions directory on the local backend, the bucket on the cloud backend, which it only lists and reads (one request per listing page of 1000 entries and one per object, each counted against the 4096).
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Printed, an empty list included |
+| 2 | A missing, empty or malformed id (the rule `session anchor open` applies), or bad usage |
+| 3 | The store, or an anchor of the family or its holds, can't be read (a symlinked holds directory included) |
+| 4 | No anchor was opened for `<id>` |
+
+Every refusal prints nothing on stdout and one JSON object on stderr, `{"error": "...", "command": "session workflows"}`, with `"unknown": ["<id>"]` added for exit 4. That differs from the older `koto session` reads such as `session identity` and `session origin`, which print their refusals on stdout. A workflow that can't be read never fails the command; its entry says what's missing.
+
 #### session rebind
 
 Moves a session's binding to a directory on this host.

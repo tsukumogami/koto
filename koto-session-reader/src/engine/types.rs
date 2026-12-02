@@ -486,8 +486,8 @@ pub struct StateFileHeader {
     // ===== Request-store fields (Decision 1) =====
     //
     // The seven additive + four reserved fields below land the
-    // dispatch-request marker that bunki BK2 and downstream
-    // request-store components read from the on-disk header. All are
+    // dispatch-request marker that external Rust consumers and
+    // downstream request-store components read from the on-disk header. All are
     // `#[serde(default, skip_serializing_if = "Option::is_none")]` so
     // pre-request-store state files round-trip unchanged.
     /// Whether this workflow is requesting agent assignment.
@@ -573,6 +573,18 @@ pub struct StateFileHeader {
     /// omitted when `None`, defaults to `None` on old state files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+
+    /// Set on an anchor that koto opened as `new` or as a successor, by a
+    /// build that records a holds pointer for each workflow it holds, under
+    /// the live anchor of the hold (DESIGN-koto-session-workflow-read.md,
+    /// Decisions 1 and 2). A
+    /// reopened anchor, an anchor opened before the record existed, and
+    /// every other session carry no value.
+    ///
+    /// Additive field: omitted when `None`, defaults to `None` on old state
+    /// files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds_recorded: Option<bool>,
 }
 
 /// What a session's header says it is, from [`StateFileHeader::kind`].
@@ -3984,6 +3996,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4021,6 +4034,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4070,6 +4084,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4112,6 +4127,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4152,6 +4168,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -5134,6 +5151,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,

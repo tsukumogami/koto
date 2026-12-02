@@ -1109,6 +1109,126 @@ fn reversal_world(reverse: bool) -> (Value, Value, Vec<String>, Vec<String>) {
     (w_end, coord_end, vias(&h), names_of(&preview["remove"]))
 }
 
+/// `hierarchy` reads decisions only for the hierarchy it judges and what
+/// judging it needs (koto#843); `prune` reads every session's. `coord`
+/// dispatched `w`. `others` are made next, each `(name, dispatcher)`,
+/// then `w` raises a question to `recipient`, and `close` closes it, or
+/// keeps it open, from wherever it does. Returns `hierarchy`'s answer for
+/// `coord` once every session has finished and retention has passed, and
+/// the sessions `prune` would remove.
+fn closed_from_outside(
+    recipient: &str,
+    others: &[(&str, Option<&str>)],
+    close: impl Fn(&Env, &Rec),
+) -> (Value, Vec<String>) {
+    let env = Env::new();
+    env.init("coord", &[]);
+    env.init("w", &["--dispatched-by", "coord"]);
+    for (name, by) in others {
+        match by {
+            Some(by) => env.init(name, &["--dispatched-by", by]),
+            None => env.init(name, &[]),
+        }
+    }
+    let q = env.escalate("w", "q1", recipient);
+    close(&env, &q);
+    let others: Vec<&str> = others.iter().map(|(n, _)| *n).collect();
+    for name in ["w", "coord"].iter().chain(&others) {
+        // A superseded session is finished by its successor's run.
+        let superseded = env
+            .sessions()
+            .join(name)
+            .join("ctx/koto/superseded-by")
+            .exists();
+        if !superseded {
+            env.finish_env(&FAST, name);
+        }
+    }
+    settle();
+    let h = env
+        .ok_env(&FAST, &["session", "hierarchy", "coord", "--json"])
+        .json();
+    (h, names_of(&env.prune(&[])["remove"]))
+}
+
+#[test]
+fn a_question_closed_from_outside_the_hierarchy_reads_closed_as_prune_reads_it() {
+    // Left open: kept, and so says prune.
+    let (h, removed) = closed_from_outside("person:owner", &[], |_, _| {});
+    assert_eq!(h["kept"], true, "{h:#}");
+    assert_eq!(names_of(&h["members"]), vec!["coord", "w"], "{h:#}");
+    assert!(removed.is_empty(), "{removed:?}");
+
+    // Reversed by the hierarchy's own coordinator: a reversal joins
+    // nothing, and the read finds it through the question's target.
+    let (h, removed) = closed_from_outside("person:owner", &[], |env, q| env.reverse(q, "coord"));
+    assert_eq!(h["kept"], false, "{h:#}");
+    assert_eq!(names_of(&h["members"]), vec!["coord", "w"], "{h:#}");
+    assert_eq!(removed, vec!["coord", "w"]);
+
+    // Raised to a session of another hierarchy, which passes it up to a
+    // person (still open) or answers it (closed). Either record is aimed
+    // at the question, so it joins that hierarchy to this one, and the
+    // answer that closes the question is held in the other hierarchy.
+    let other = [("coord2", None), ("p", Some("coord2"))];
+    let (h, removed) = closed_from_outside("session:p", &other, |env, q| {
+        env.readdress(q, "p", "person:owner");
+    });
+    assert_eq!(h["kept"], true, "{h:#}");
+    assert!(removed.is_empty(), "{removed:?}");
+    let (h, removed) = closed_from_outside("session:p", &other, |env, q| {
+        env.answer(q, "p", "yes");
+    });
+    assert_eq!(h["kept"], false, "{h:#}");
+    assert_eq!(
+        names_of(&h["members"]),
+        vec!["coord", "coord2", "p", "w"],
+        "{h:#}"
+    );
+    assert_eq!(removed, vec!["coord", "coord2", "p", "w"]);
+
+    // Reversed by the session continuing `w`: neither the continues link
+    // nor a reversal is an edge, so the reversal that closes the question
+    // is held outside the hierarchy, and only a read of the records aimed
+    // at `w` finds it.
+    let (h, removed) = closed_from_outside("person:owner", &[], |env, q| {
+        env.init("succ", &["--continues", "w", "--supersede"]);
+        env.reverse(q, "succ");
+        env.finish_env(&FAST, "succ");
+    });
+    assert_eq!(names_of(&h["members"]), vec!["coord", "w"], "{h:#}");
+    let keepers = h["keepers"].as_array().unwrap();
+    assert!(
+        keepers.iter().all(|k| k.get("open_questions").is_none()),
+        "{h:#}"
+    );
+    assert_eq!(
+        h["kept"] == true,
+        !removed.contains(&"coord".to_string()),
+        "{h:#} {removed:?}"
+    );
+
+    // Settled, on evidence, by the session continuing `w`. The continues
+    // link joins nothing; the settle, aimed at the question, joins it.
+    let (h, removed) = closed_from_outside("session:coord", &[], |env, q| {
+        env.init("succ", &["--continues", "w", "--supersede"]);
+        env.settle_q(q, "succ");
+        env.finish_env(&FAST, "succ");
+    });
+    assert_eq!(names_of(&h["members"]), vec!["coord", "succ", "w"], "{h:#}");
+    // Whatever else keeps `w` (its successor's standing), no question does.
+    let keepers = h["keepers"].as_array().unwrap();
+    assert!(
+        keepers.iter().all(|k| k.get("open_questions").is_none()),
+        "{h:#}"
+    );
+    assert_eq!(
+        h["kept"] == true,
+        !removed.contains(&"coord".to_string()),
+        "{h:#} {removed:?}"
+    );
+}
+
 #[test]
 fn a_reversal_aimed_elsewhere_keeps_its_holder_exactly_as_before() {
     let with_reversal = reversal_world(true);

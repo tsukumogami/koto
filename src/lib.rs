@@ -32,8 +32,8 @@ mod test_home;
 
 // ===== Stage 1 frozen public surface (Issue 19 / Decision 5) =====
 //
-// The re-exports below pin the canonical paths bunki BK2 imports
-// against. Breaking changes to these names — renames, removals, or
+// The re-exports below pin the canonical paths external Rust consumers
+// import against. Breaking changes to these names — renames, removals, or
 // type-shape changes — require a 6-week deprecation window and a
 // migration tool per `docs/STABILITY.md`. Additive evolution
 // (new fields on `StateFileHeader`, new variants on `EventPayload`,
@@ -49,8 +49,8 @@ mod test_home;
 // inside `koto-session-reader/src/engine/types.rs`, the module
 // `koto::engine::types` re-exports. The alias decouples the canonical
 // export path from the implementation module so a future refactor
-// that moves the function does not surface as a visible-to-bunki
-// change.
+// that moves the function does not surface as a change external
+// consumers can see.
 
 /// Stage 1 frozen error surface — re-exports
 /// [`crate::engine::errors::EngineError`] as `koto::error::Error` per
@@ -65,7 +65,7 @@ pub mod error {
     /// Stage 1 frozen error type for the koto crate's public surface.
     ///
     /// See [`crate::engine::errors::EngineError`] for the underlying
-    /// definition. This re-export is the canonical name bunki BK2
-    /// and other downstream consumers import.
+    /// definition. This re-export is the canonical name external
+    /// Rust consumers import.
     pub use crate::engine::errors::EngineError as Error;
 }

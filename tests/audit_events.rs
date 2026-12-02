@@ -4,7 +4,7 @@
 //! Exercises the four reserved-kind constants, the parser-rejection
 //! contract (template authors cannot submit a reserved `fields.kind`
 //! via `koto next --with-data`), the `request_store.` prefix gate, the
-//! `wake_payload_summary` count-only narrative, and a bunki-shaped
+//! `wake_payload_summary` count-only narrative, and an external
 //! consumer that omits `EvidenceSubmitted` and falls through to an
 //! `Unknown` catch-all on the wire payload.
 
@@ -214,17 +214,17 @@ fn wake_payload_summary_never_quotes_session_ids() {
     assert_eq!(summary, "2 children completed");
 }
 
-// ----- Bunki-shaped consumer (Unknown catch-all) -----
+// ----- External consumer (Unknown catch-all) -----
 
 /// Stripped-down EventPayload mirror with NO `EvidenceSubmitted`
-/// variant, plus an `#[serde(other)] Unknown` catch-all. Bunki BK2
-/// is intentionally smaller than koto; this fixture mimics the
+/// variant, plus an `#[serde(other)] Unknown` catch-all. An external
+/// consumer's mirror can be smaller than koto's; this fixture mimics the
 /// "external-crate consumer" shape so we can prove that an audit
 /// event written by koto deserializes as `Unknown` (not as a panic
 /// or hard error) on a consumer that doesn't model `EvidenceSubmitted`.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum BunkiPayload {
+enum ExternalConsumerPayload {
     Transitioned {
         from: Option<String>,
         to: String,
@@ -234,7 +234,7 @@ enum BunkiPayload {
 }
 
 #[test]
-fn bunki_shaped_consumer_treats_audit_events_as_unknown() {
+fn external_consumer_treats_audit_events_as_unknown() {
     // Direct payload form (not the full Event envelope) so we can
     // model a consumer that uses serde's tagged-enum dispatch and
     // an Unknown catch-all.
@@ -244,10 +244,9 @@ fn bunki_shaped_consumer_treats_audit_events_as_unknown() {
             "state": "dispatch",
             "fields": { "kind": kind }
         });
-        let parsed: BunkiPayload = serde_json::from_value(payload_json).expect(
-            "bunki-shaped consumer must deserialize reserved kinds as Unknown without panic",
-        );
-        assert_eq!(parsed, BunkiPayload::Unknown);
+        let parsed: ExternalConsumerPayload = serde_json::from_value(payload_json)
+            .expect("external consumer must deserialize reserved kinds as Unknown without panic");
+        assert_eq!(parsed, ExternalConsumerPayload::Unknown);
     }
 }
 
