@@ -20,15 +20,35 @@
 //! ## Where the home lives
 //!
 //! Discovery refuses a sink under a directory that group or others can
-//! write, and on most hosts the system temporary directory is exactly that
-//! (`/tmp` is mode 1777). A home under it would fail the check, and every
-//! test would quietly exercise the no-sink path. So the home is made under
-//! `CARGO_TARGET_TMPDIR`, the build directory's scratch space, with its own
-//! directories mode 0700, and [`SinkHome::new`] checks the whole chain of
-//! ancestors up to `/` before the test goes on. When the build directory
-//! itself sits under a path discovery refuses, the check fails with a
-//! message naming the directory and what is wrong with it, instead of
-//! letting the tests pass without a sink.
+//! write, or that someone other than the user or root owns, and it checks
+//! every ancestor up to `/`. A home under such a directory would fail that
+//! check, and every test would quietly exercise the no-sink path. The system
+//! temporary directory always fails it (`/tmp` is mode 1777), and the build
+//! directory fails it on a host whose umask is 0002: `target/`, `target/tmp`
+//! and often the checkout above them come out mode 775.
+//!
+//! So [`SinkHome::new`] tries these bases in order and takes the first whose
+//! canonical path passes the same check discovery makes ([`pick_base`]):
+//!
+//! 1. `CARGO_TARGET_TMPDIR`, the build directory's scratch space. It passes
+//!    under umask 0022, as on CI.
+//! 2. `$XDG_RUNTIME_DIR`, when it is set and absolute.
+//! 3. `/run/user/<euid>`, where systemd makes that directory, for a process
+//!    that didn't inherit the variable.
+//!
+//! The runtime directory is the user's own, mode 0700, under root-owned 755
+//! directories, so it passes whatever the umask. A base that doesn't exist is
+//! passed over. Under the base, each home gets a fresh directory of its own,
+//! with every directory in it mode 0700, and the check runs again over the
+//! whole chain from the sink's directory to `/` before the test goes on.
+//! Dropping the home removes that directory and everything in it.
+//!
+//! macOS and containers without a systemd user session have no runtime
+//! directory. There, and wherever no base passes, `SinkHome::new` panics
+//! before the test body runs. The message names each base and the ancestor
+//! that failed it, and how to fix the host: build under umask 022 with a
+//! `CARGO_TARGET_DIR` whose ancestors are all mode 755 or tighter. The tests
+//! never pass without a sink.
 
 #![allow(dead_code)]
 
@@ -47,7 +67,8 @@ pub const SINK_FILE: &str = "event-sink";
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// A scratch home under the build directory, removed when dropped.
+/// A scratch home under the first base that passes discovery's check,
+/// removed when dropped.
 pub struct SinkHome {
     root: PathBuf,
     /// The `HOME` koto runs with.
@@ -85,15 +106,67 @@ fn untrusted_ancestor(dir: &Path) -> Option<String> {
     None
 }
 
+/// The bases a home may be made under, in the order they're tried, each
+/// with the name the panic message gives it.
+pub fn candidate_bases() -> Vec<(String, PathBuf)> {
+    let mut bases = vec![(
+        "CARGO_TARGET_TMPDIR".to_string(),
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+    )];
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        if dir.is_absolute() {
+            bases.push(("XDG_RUNTIME_DIR".to_string(), dir));
+        }
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    bases.push((
+        "the runtime directory".to_string(),
+        PathBuf::from(format!("/run/user/{uid}")),
+    ));
+    bases
+}
+
+/// The canonical path of the first of `bases` that is a directory discovery
+/// would accept a sink under, or why each one was refused.
+pub fn pick_base(bases: &[(String, PathBuf)]) -> Result<PathBuf, Vec<String>> {
+    let mut refused = Vec::new();
+    for (name, dir) in bases {
+        let why = match std::fs::canonicalize(dir) {
+            Err(e) => format!("{e}"),
+            Ok(canon) if !canon.is_dir() => "not a directory".to_string(),
+            Ok(canon) => match untrusted_ancestor(&canon) {
+                None => return Ok(canon),
+                Some(why) => why,
+            },
+        };
+        refused.push(format!("{name} ({}): {why}", dir.display()));
+    }
+    Err(refused)
+}
+
+/// What [`SinkHome::new`] panics with when no base passes.
+pub fn no_base_message(refused: &[String]) -> String {
+    format!(
+        "no directory here can hold a sink that koto's discovery accepts. Every directory \
+         from the sink up to / must be owned by this user or root and writable by nobody \
+         else, and each base failed that: {}. Build under umask 022 with a CARGO_TARGET_DIR \
+         whose ancestors are all mode 755 or tighter, or run where the per-user runtime \
+         directory ($XDG_RUNTIME_DIR, /run/user/<uid>) exists.",
+        refused.join("; ")
+    )
+}
+
 impl SinkHome {
     /// A home with the sink's directory in place and no sink in it.
     ///
-    /// Panics, naming the offending directory, when the build directory's
-    /// own ancestors would make discovery refuse any sink under it.
+    /// Panics, naming each base and the ancestor that failed it, when no
+    /// base would let discovery accept a sink under it.
     pub fn new(label: &str) -> SinkHome {
-        let base = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let base = pick_base(&candidate_bases())
+            .unwrap_or_else(|refused| panic!("{}", no_base_message(&refused)));
         let root = base.join(format!(
-            "event-sink-{label}-{}-{}",
+            "koto-event-sink-{label}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -116,13 +189,17 @@ impl SinkHome {
         if let Some(why) = untrusted_ancestor(&home.join(SINK_DIR)) {
             let _ = std::fs::remove_dir_all(&root);
             panic!(
-                "the build directory can't hold a sink that koto's discovery accepts: {why}. \
-                 Every directory from the sink up to / must be owned by this user or root and \
-                 writable by nobody else; build into a directory where that holds \
-                 (CARGO_TARGET_DIR) or fix the mode."
+                "the scratch home under {} can't hold a sink that koto's discovery accepts: \
+                 {why}",
+                base.display()
             );
         }
         SinkHome { root, home, work }
+    }
+
+    /// The home's own directory under the base, which dropping it removes.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// A home with a stub sink installed at the fixed path.
