@@ -122,7 +122,7 @@ impl Env {
     /// `CLAUDE*` would reach the child, so no run can reach a live store or
     /// a host session.
     fn run_env(&self, envs: &[(&str, &str)], args: &[&str]) -> Out {
-        let mut cmd = std::process::Command::new(koto_command::koto_bin());
+        let mut cmd = koto_command::koto_std();
         cmd.env_clear();
         if let Some(path) = std::env::var_os("PATH") {
             cmd.env("PATH", path);
