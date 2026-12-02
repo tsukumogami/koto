@@ -29,7 +29,7 @@ commands below are listed without either prefix.
 
 - `src/**`, `tests/**`, `test/functional/fixtures/**`, `benches/**`, `koto-stability-tests/**`,
   `koto-session-reader/**`, `koto-session-list/**`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `README.md`, `CLAUDE.md`, `scripts/without-session-env.sh`,
-  `scripts/run-tests.sh`, `.config/nextest.toml` -> every default command below
+  `scripts/run-tests.sh`, `scripts/run-tests_test.sh`, `.config/nextest.toml` -> every default command below
 - `plugins/**`, `.claude-plugin/**`, `scripts/check-evals-exist.sh`, `scripts/check-inline-evidence.sh`,
   `scripts/check-inline-evidence_test.sh` -> all of:
   - `cargo test --locked --test doc_names` and `cargo test --locked --test plugin_hooks_shape` (the two Rust tests that read `plugins/`, two map commands)
@@ -49,6 +49,8 @@ commands below are listed without either prefix.
   - `shirabe validate --visibility=public --lifecycle . --mode=draft` (not `ready`: an in-flight `/execute` chain keeps its PLAN, which the ready posture rejects)
 - `scripts/run-evals.sh`, `scripts/run-evals_test.sh`, `scripts/classify-eval-session.py` ->
   `scripts/run-evals_test.sh` (the `run-evals` workflow's step)
+- `scripts/run-tests.sh`, `scripts/run-tests_test.sh` -> `bash scripts/run-tests_test.sh`
+  (the `run-tests-test` entry of `scripts/ci/static-checks.list`; builds a throwaway crate offline, so it needs cargo)
 - `test/functional/**` -> `make -C test/functional test-functional` (not in PR CI: the Go feature suite)
 - `benches/**`, `Cargo.toml`, `Cargo.lock` -> `cargo bench --no-run` (not in PR CI: `cargo test` does not build bench targets)
 - `.tsuku-recipes/**` -> `tsuku validate .tsuku-recipes/koto.toml` (not in PR CI: CI's step calls `tsuku recipe validate`, a subcommand tsuku does not have, and skips; it checks structure only, so a download or checksum change passes it)
@@ -96,8 +98,8 @@ commands below are listed without either prefix.
   These paths are also in the next entry: the commands above check that no check was dropped or made to pass
   without working, not what each check script does.
 - `.github/**` (except `.github/pull_request_template.md` and the two workflows in the previous
-  entry); `install.sh`; `scripts/**` (except `scripts/check-evals-exist.sh`, `scripts/without-session-env.sh`, `scripts/run-tests.sh`, the two
-  inline-evidence files and the three run-evals files above); `.release/**`; `.goreleaser.yaml`; `.cargo/**`;
+  entry); `install.sh`; `scripts/**` (except `scripts/check-evals-exist.sh`, `scripts/without-session-env.sh`, the two
+  run-tests files, the two inline-evidence files and the three run-evals files above); `.release/**`; `.goreleaser.yaml`; `.cargo/**`;
   `plugins/koto-skills/hooks/*.sh` (except `session-start.sh`, `session-start-workflows.sh` and `pre-tool-use-agent.sh`, which the session-start and agent-hook suites in the `plugins/**` entry run); `.claude/settings.json` -> no local check exists. Still run
   every other selected command; if one fails the outcome is failed, otherwise it is cannot-verify:
   no command here checks what these files do and most are not read by PR CI either, so the run
@@ -112,7 +114,8 @@ leftover-artifact checks) are left out on purpose. The two test commands run thr
 `scripts/run-tests.sh`, which uses cargo-nextest's `ci` profile from `.config/nextest.toml` (one
 process per test, as the `tests` job and the `stability-tests` entry of the `debug-suites` job do) when a cargo-nextest at or above
 that file's `nextest-version` is installed, and otherwise says so on stderr and falls back to
-`cargo test --locked ... -- --test-threads=1`. CI's `tests` job also adds coverage and
+`cargo test --locked --no-fail-fast ... -- --test-threads=1`, which runs every test binary even
+after one fails. CI's `tests` job also adds coverage and
 `--all-features`; locally the suite runs without either. Like CI, the test, doctest and clippy
 commands name `koto` and `koto-session-reader`, since cargo without `-p` runs only the root
 package, and the test and clippy commands name `koto-session-list` too, which has no library and

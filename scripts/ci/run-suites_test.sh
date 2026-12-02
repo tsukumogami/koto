@@ -297,7 +297,7 @@ done
 # edits this table in the same commit, where a reviewer sees it. The three
 # validate.yml lists run on pull requests and on pushes to main, the two
 # plugin lists on pull requests alone.
-static_names="check-artifacts run-suites-test workflow-reservations-test fmt clippy reader-write-guard decider-checks reader-version audit poll-forge-neutral inline-evidence tsuku-distributed-install"
+static_names="check-artifacts run-suites-test workflow-reservations-test fmt clippy reader-write-guard decider-checks reader-version audit poll-forge-neutral inline-evidence run-tests-test tsuku-distributed-install"
 debug_names="stability-tests pin-compat-v0-23 bash-sh-reproduction"
 release_names="decider-compat-v0-12-2 failure-reporting-compat-v0-14-1 ci-wait-stale-keys-compat-v0-14-1 decider-checks-compat-v0-14-1 value-routing-compat-v0-14-1 check-lifecycle-compat-v0-14-1 pool-compat-v0-38-0 release-test-binaries session-list retention-cost attempts-cost precedent-cost pool-tick-cost"
 pins() {
