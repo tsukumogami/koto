@@ -259,6 +259,79 @@ fn a_branch_only_in_packed_refs_is_covered_by_packed_refs() {
     );
 }
 
+/// Whether a file the next commit writes lies inside a watched directory.
+fn in_a_watched_dir(watched: &Watched, written: &Path) -> bool {
+    let written = written
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("{} should exist: {e}", written.display()));
+    watched
+        .canonical()
+        .into_iter()
+        .any(|p| p.is_dir() && written.starts_with(&p))
+}
+
+#[test]
+fn a_packed_nested_branch_watches_the_narrowest_existing_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let repo = repo_with_commit(&root);
+    git(&repo, &root, &["checkout", "-q", "-b", "fix/x"]);
+    let heads = repo.join(".git/refs/heads");
+    let prefix = heads.join("fix");
+    let loose = prefix.join("x");
+
+    // Packed, with no other branch under fix/: the prefix directory is gone
+    // too (git prunes empty ref directories; remove it if this git didn't),
+    // so refs/heads is the narrowest directory that will hold the ref.
+    git(&repo, &root, &["pack-refs", "--all"]);
+    assert!(!loose.exists(), "pack-refs --all should remove {loose:?}");
+    if prefix.exists() {
+        std::fs::remove_dir(&prefix).expect("the packed prefix directory is empty");
+    }
+    let watched = run_build_script(&repo, &root);
+    watched.assert_all_exist();
+    watched.assert_watches(&heads);
+    git(
+        &repo,
+        &root,
+        &["commit", "-q", "--allow-empty", "-m", "after packing"],
+    );
+    assert!(
+        in_a_watched_dir(&watched, &loose),
+        "the loose ref the commit writes ({}) is in no watched directory; watched {:?}",
+        loose.display(),
+        watched.paths
+    );
+
+    // Packed again, with another branch loose under fix/: refs/heads/fix
+    // exists, and it, not all of refs/heads, is what's watched.
+    git(&repo, &root, &["pack-refs", "--all"]);
+    assert!(!loose.exists(), "pack-refs --all should remove {loose:?}");
+    git(&repo, &root, &["branch", "fix/y"]);
+    assert!(prefix.is_dir(), "git branch fix/y should create {prefix:?}");
+    let watched = run_build_script(&repo, &root);
+    watched.assert_all_exist();
+    watched.assert_watches(&prefix);
+    let heads_canonical = heads.canonicalize().unwrap();
+    assert!(
+        !watched.canonical().contains(&heads_canonical),
+        "with {} present, refs/heads as a whole shouldn't be watched; watched {:?}",
+        prefix.display(),
+        watched.paths
+    );
+    git(
+        &repo,
+        &root,
+        &["commit", "-q", "--allow-empty", "-m", "after packing again"],
+    );
+    assert!(
+        in_a_watched_dir(&watched, &loose),
+        "the loose ref the commit writes ({}) is in no watched directory; watched {:?}",
+        loose.display(),
+        watched.paths
+    );
+}
+
 #[test]
 fn a_detached_head_watches_head_and_no_branch() {
     let root = tempfile::tempdir().unwrap();
