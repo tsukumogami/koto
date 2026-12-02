@@ -7,7 +7,7 @@
 //! command behaves as it does with no sink. `FLEET_EVENT_SINK=off` turns
 //! sending off; no other value of it is read.
 //!
-//! Each test builds a scratch home under the build directory
+//! Each test builds a scratch home under a base that passes the same check
 //! (`tests/support/event_sink.rs`), installs the stub sink, breaks one
 //! thing, runs a short session and counts the stub's calls. The owner check
 //! can't be exercised here without `chown`; it is unit-tested through
@@ -223,6 +223,59 @@ fn home_under_sticky_tmp_refused() {
         "a sink under a sticky directory was called"
     );
     set_mode(&sticky, 0o700);
+}
+
+#[test]
+fn the_scratch_home_is_removed_on_drop() {
+    let (home, _stub) = SinkHome::with_stub("dropped");
+    let root = home.root().to_path_buf();
+    assert!(home.sink_path().is_file(), "the stub isn't installed");
+    drop(home);
+    assert!(!root.exists(), "{} was left behind", root.display());
+}
+
+#[test]
+fn a_base_others_can_write_is_passed_over() {
+    let home = SinkHome::new("bases");
+    let missing = home.work.join("missing");
+    let open = home.work.join("open");
+    let closed = home.work.join("closed");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::create_dir(&closed).unwrap();
+    set_mode(&open, 0o775);
+    set_mode(&closed, 0o700);
+    let picked = event_sink::pick_base(&[
+        ("missing".to_string(), missing),
+        ("open".to_string(), open),
+        ("closed".to_string(), closed.clone()),
+    ])
+    .unwrap();
+    assert_eq!(picked, std::fs::canonicalize(&closed).unwrap());
+}
+
+#[test]
+fn no_base_passing_names_each_and_the_fix() {
+    let home = SinkHome::new("no-base");
+    let missing = home.work.join("missing");
+    let open = home.work.join("open");
+    std::fs::create_dir(&open).unwrap();
+    set_mode(&open, 0o775);
+    let refused = event_sink::pick_base(&[
+        ("missing".to_string(), missing.clone()),
+        ("open".to_string(), open.clone()),
+    ])
+    .unwrap_err();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    let message = event_sink::no_base_message(&refused);
+    for want in [
+        format!("missing ({})", missing.display()),
+        format!("open ({})", open.display()),
+        "mode 775, writable by group or others".to_string(),
+        "umask 022".to_string(),
+        "CARGO_TARGET_DIR".to_string(),
+    ] {
+        assert!(message.contains(&want), "{want:?} isn't in: {message}");
+    }
 }
 
 #[test]
