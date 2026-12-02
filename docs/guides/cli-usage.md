@@ -109,6 +109,26 @@ One command changes the record once it's there: `koto session rebind <name> --wh
 
 A session created by an earlier koto has no record. Its first `koto next` adopts one from the ticking process, appends an `environment_adopted` event, and opens that response's `directive` with a one-time notice showing the recorded `PATH`, `HOME` and `XDG_CONFIG_HOME` and any dropped entries.
 
+##### Overriding one tick's toolchain or build settings
+
+Two `koto next` flags change the environment of the gates and actions one tick starts, and no other tick's. They don't change the record, and nothing else from the caller's shell gets through them:
+
+- `--tick-env NAME=VALUE` (repeatable) sets one of `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL` or `RUSTUP_TOOLCHAIN`. Any other name, a name given twice, or an argument without `=` is refused with `precondition_failed` (exit 2), and the message lists the names it accepts. A `RUSTUP_TOOLCHAIN` value with a `/` in it is refused, since rustup reads that as a toolchain directory; put the directory on `PATH` with `--tick-path` instead.
+- `--tick-path DIR` puts `DIR` first on `PATH`. `DIR` must be an absolute, existing directory, outside the session's execution anchor, and under one of the roots listed in the user config file (`$KOTO_HOME/config.toml`, never a project file):
+
+  ```toml
+  [command_env]
+  tick_path_roots = ["~/.rustup/toolchains"]
+  ```
+
+  The path is resolved first, so a `..` or a symbolic link that leaves a root is outside it. No roots are configured by default, and with none the flag is refused with a message naming `command_env.tick_path_roots`. `~/.rustup/toolchains` is only an example.
+
+  The roots come from the config file the ticking process's `KOTO_HOME` names, and a `~/` root is expanded with that process's `HOME`. They keep a project-supplied file, or a mistyped directory, from putting something on `PATH`. They don't guard against the same user's own processes: a caller that can set `KOTO_HOME` or `HOME` can edit that config file too.
+
+A refused flag starts no command and records no override. A name, a value or a root is refused before the session is read; a directory inside the execution anchor is refused once the tick knows the anchor, so a session from an earlier koto may already have recorded its anchor or environment by then. An accepted override is appended to the log as a `command_env_override` event (the state the tick started in, `path_prepend` as the resolved directory, and `vars` as given; the override applies to every state the tick passes through) before any command starts, and the response's `command_env_notice` field says what it applied. A background action the tick starts carries `tick_override: true` on its `background_started` event; a relaunch on a later tick without the flags gets the recorded environment. A session created with `--legacy-environment` applies the override on top of the caller's environment.
+
+A tick without the flags runs its commands with exactly the recorded environment. When the caller's `PATH` differs from the recorded one, or the caller sets one of the three names above that neither the record nor the template's `pass_env:` passes, the response names them (names only, never values) in a `command_env_notice` field. A response with nothing to say has no such field, and the exit code is unchanged either way. The notice is part of the JSON, not a stderr line, so a caller that merges stderr into the output it parses still reads one JSON document.
+
 #### Entry flags
 
 A skill that enters the same session on every invocation passes these flags instead of reading the session first and deciding what to do. With any of them, or with `--vars-file`, one `koto init` call ends in one of four outcomes:
@@ -1069,6 +1089,56 @@ For a workflow session, a dispatched-by link of its own comes first, with `via` 
 
 The command reads through the configured store backend, as `koto status` does, and writes nothing to it. Under the cloud backend it may refresh this host's copy of what it reads, as every read does, but it never pushes to the bucket: where `koto context get` would push this host's newer copy of a key, this command leaves it. A malformed name or a name with no session exits 2; a read that fails otherwise exits 3, a held-by anchor whose log is there but can't be read included, so a store that can't be read is never reported as a lost dispatcher.
 
+#### session workflows
+
+Lists the workflows an agent session ran, each with the state it's in, the state changes it made, and how far along it is.
+
+```bash
+koto session workflows --harness-session <id> [--json]
+```
+
+The read starts at the anchor `koto session anchor open` made for `<id>` (`anchor-<id>`), follows its successors (`-s2`, `-s3` and on) by name, and lists the workflows those anchors hold. An anchor holds a workflow through a pointer under its own `ctx/koto/holds/`, and a pointer counts only when the workflow's held-by link names the same anchor; one with no such link is dropped. A workflow held by several anchors of the family is listed once, under the earliest. The list is ordered by when each workflow was first held, then by name.
+
+`--json` prints one object, at `"v": 1`:
+
+```json
+{"v": 1, "harness_session": "1f3c", "store": "local",
+ "complete": true, "stop": null, "refused": 0,
+ "anchors": [{"name": "anchor-1f3c", "holds": "recorded"}],
+ "current": "deploy",
+ "workflows": [{"name": "deploy", "session_id": "5a1c0f6e-...", "anchor": "anchor-1f3c",
+                "first_held_at": "2026-11-30T09:12:00Z", "read": "ok", "unreadable": [],
+                "current_state": "verify", "terminal": false, "finished_at": null,
+                "transitions": [{"from": null, "to": "plan", "at": "2026-11-30T09:12:00.120Z", "kind": "ordinary"},
+                                {"from": "plan", "to": "verify", "at": "2026-11-30T09:20:41.003Z", "kind": "ordinary"}],
+                "position": {"state": "with_total", "n": 2, "m": 5}}]}
+```
+
+- `store` says what the read listed and read. It's `local` on the local backend, the sessions directory on this host. Under the cloud backend it's `bucket`: anchors, holds, links and logs come from the bucket itself, under the workspace prefix of the directory the command runs in, so workflows another host ticked show as the bucket has them. A program that links the reader crate and reads the cloud backend's local copy gets `local_mirror`, which can trail the bucket. On either backend the template and a removed workflow's finished record are this host's own files.
+- `transitions` is every state change the workflow's log holds, in order, with `at` exactly as the log records it. `kind` is `ordinary` (the initial entry, an evidence or gate transition, a skip), `directed` (`koto next --to`) or `rewind` (`koto rewind`).
+- `position` is `with_total` when the template is one fixed path from its initial state to a single terminal and the workflow is on it: state `n` of `m`. Otherwise it's `without_total`, with `n` the number of states on the route the workflow took (a rewind cuts the route back), or `unknown`, with both null, when the template or the log can't be read.
+- `read` is `ok`, `partial` when something couldn't be read (`unreadable` names it: `template`, `log` or `link`), or `removed` when the workflow's state file is gone and only the anchor's pointer is left. A partial entry carries whatever still read: with only the template missing, its state and transitions are there and its position is `unknown`.
+- The template is read only from koto's template cache, the one `koto init` compiles into, or from the session's own copy under its content hash, which an inline or imported session keeps. A log that records a template path anywhere else, or one with `..` in it, gets `template` unreadable; that path is never opened and never printed.
+- A removed workflow has null transitions. When koto removed it at its terminal and the finished record it wrote then (the one `koto status` answers from) names the session the pointer held, the entry carries that record's state as `current_state`, `terminal: true` and its `finished_at`. With no record, or one written for another session of the same name, those three are null. A record that's there but can't be used (over 64 KiB, not JSON, naming another workflow, or reached through a symlink) leaves them null too, and counts in `refused`. Finished records stay on the host that wrote them, and the read takes nothing else from them: a record's `result` and `execution_dir` never appear, nor do event payloads or context values.
+- `first_held_at` is the time the anchor's pointer recorded. A workflow removed and created again under the same name keeps the old pointer, so when the pointer names an earlier session, or names none, `first_held_at` is the new session's own creation time instead, which lists it after everything held before it. Such a workflow never sorts before its old pointer's time, which only matters when a clock was wrong or the pointer's time was forged. A time later than the read's clock sorts as the read's clock, and one that doesn't parse is null and sorts last.
+- `current` is the workflow the agent session is in now: of the workflows that read whole (`read: ok`) and whose state isn't terminal, the one with the newest state change. A state change stamped later than the read's clock counts as unknown, so it never outranks one that happened. A partial or removed workflow is never current. It's null when there is none, and when the read stopped at a limit.
+- `complete` is true only when the read has no `stop` and `refused` is 0. `stop` says why it isn't: `hop_cap` (more than 1024 anchors in the family), `request_budget` (an anchor holds more than 1000 pointers, or the read reached 4096 objects or 1 GiB in all), `broken_hop` (a successor's name is held by a session that isn't an anchor) or `pointers_predate_record`. A read cut at 4096 objects or 1 GiB lists the start of the list a read with no limit gives, in the same order, and each workflow it lists reads exactly as it would with no limit. Each anchor's `holds` says whether it records every workflow it holds: `recorded` for an anchor koto opened as new or as a successor, `predates_record` for one opened by an earlier release or reopened after it was removed. A workflow such an anchor held may have no pointer until it's ticked again under the anchor, so the read says `pointers_predate_record` unless a limit stopped it first. `refused` counts holds entries with a name no session can have, pointers that couldn't be read or had a malformed body (over 4 KiB, not JSON, a symlink), and finished records that couldn't be used. In the bucket it also counts a pointer written under another workspace's prefix, which the read never follows. A complete read doesn't prove nothing is missing: a deleted pointer leaves no trace.
+
+Without `--json` it prints one tab-separated line per workflow (its name, its state or `?`, its position as `3/5`, `3` or `?`, and `current`, `past` or `removed`), then `incomplete: <stop>` when the read isn't complete. Control characters in a name or state are escaped. The text form isn't a stable shape; the JSON is.
+
+Every field is always present, `null` where it doesn't apply. A new field, or a new value of an enumerated field, leaves `v` at 1; a field that is renamed, removed or changes meaning raises it.
+
+The command reads the store directly and writes nothing: this host's sessions directory on the local backend, the bucket on the cloud backend, which it only lists and reads (one request per listing page of 1000 entries and one per object, each counted against the 4096).
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Printed, an empty list included |
+| 2 | A missing, empty or malformed id (the rule `session anchor open` applies), or bad usage |
+| 3 | The store, or an anchor of the family or its holds, can't be read (a symlinked holds directory included) |
+| 4 | No anchor was opened for `<id>` |
+
+Every refusal prints nothing on stdout and one JSON object on stderr, `{"error": "...", "command": "session workflows"}`, with `"unknown": ["<id>"]` added for exit 4. That differs from the older `koto session` reads such as `session identity` and `session origin`, which print their refusals on stdout. A workflow that can't be read never fails the command; its entry says what's missing.
+
 #### session rebind
 
 Moves a session's binding to a directory on this host.
@@ -1711,6 +1781,7 @@ The output says whether the directory's project config applied. With `--json` th
 | `pools.<name>.wait_secs` | Seconds a tick waits for a slot before it reports the session queued, 0 to 60 | `10` | no (user config only) |
 | `background.enabled` | `true`, `false` | `true` | no (user config only) |
 | `background.max_timeout_secs` | Longest a background action may run, 1 to 86400 | `7200` | no (user config only) |
+| `command_env.tick_path_roots` | Directories a `koto next --tick-path` directory must be under, as a list of absolute paths or `~/` paths; edit the file, `koto config set` doesn't take it | empty (the flag is refused) | no (user config only) |
 
 The `pools` and `background` keys size host resource pools and switch background actions on this machine; a project file that sets them is ignored for those keys, and `koto config list` lists them among its dropped keys. A pool's values are judged only when a tick reaches an action on that pool, never when config loads. The [host pools guide](host-pools.md) covers both tables.
 
@@ -1915,6 +1986,24 @@ koto decisions chain <session>
 ```
 
 It fails closed. A marker koto can't read (a symlink, not a regular file, over 4 KiB, or a body that doesn't parse) ends the step at that session, adds `"unreadable": "<reason>"` to its link and sets `incomplete`; the session's own unreadable marker reads as `"marker": null` with `"marker_unreadable": "<reason>"`. A successor already met on the step, or more than 64 hops, also sets `incomplete`. The read reaches only sessions this host holds a copy of, and a session this host doesn't hold exits 2.
+
+### decisions backfill-aimed-index
+
+Under the cloud backend, each reversal, answer and pass-up is recorded in the session that made it, so a `show` or `list` that needs the records aimed at one session used to list the aimed area of every session on the host. koto now keeps an index in the bucket: before each such record it writes, create-only and empty, a pointer `koto-aimed/<target session id>/<holder's prefix>/<holder>/<record id>`. A read lists the target's pointers and then only the holders they name.
+
+Records written before the index have no pointer, so readers keep listing every session until a backfill has run once per bucket:
+
+```bash
+koto decisions backfill-aimed-index
+```
+
+```json
+{"workspaces":2,"records":14,"written":14}
+```
+
+It lists every workspace in the bucket, writes the pointer of each aimed record that lacks one, and then writes `koto-aimed/_complete`, which tells readers to trust the index. Every write is create-only, so running it again writes nothing new. A failure stops it before the marker and exits 3; running it again picks up where it stopped. Under the local backend it exits 2, since there's no bucket. Output is the same with or without the index; only the number of bucket requests changes.
+
+The index is bucket-wide because a host may hold sessions from several workspaces of one bucket, so the backfill walks every workspace in it. A koto older than the index still records reversals, answers and pass-ups, but without pointers, and once the marker exists readers won't see those records. Upgrade every host that writes to the bucket before running the backfill, and if an older host wrote after it anyway, run it again: it only adds the missing pointers.
 
 ### decisions open
 

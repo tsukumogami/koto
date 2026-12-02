@@ -1140,6 +1140,7 @@ fn start_run(req: &TickRequest<'_>) -> TickStep {
                 machine: record.machine.clone(),
                 boot_id: record.boot_id.clone(),
                 pool: record.pool.clone(),
+                tick_override: req.env.overridden(),
             }));
             TickStep::Stop(ActionResult::WithEvents {
                 events,

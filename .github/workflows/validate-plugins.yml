@@ -12,183 +12,52 @@ on:
       - 'src/session/anchor.rs'
       - 'src/session/anchor/**'
       - 'src/cli/session_anchor.rs'
+      # This workflow and the runner, list and check scripts its job runs,
+      # so a change to any of them runs the changed version.
+      - '.github/workflows/validate-plugins.yml'
+      - 'scripts/ci/**'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# One job runs what four did. scripts/ci/validate-plugins.list has one entry
+# per check and scripts/ci/run-suites.sh runs them all, keeps going after a
+# failure, and names each one in the step summary. To add a check, add a line
+# to the list; the header of scripts/ci/run-suites.sh has the format.
 jobs:
-  template-compilation:
-    name: Template Compilation
-    if: ${{ github.event.pull_request.draft != true }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build koto
-        run: cargo build --release
-
-      # Copied into .claude/shirabe-extensions/work-on.md (the /work-on verification map), with any deliberate differences noted there; change both together.
-      - name: Compile all templates
-        run: |
-          failed=0
-          # Find template .md files in koto-templates/ directories, skipping generated artifacts
-          while IFS= read -r template; do
-            case "$template" in *.mermaid.md) continue ;; esac
-            echo "--- Compiling: $template"
-            if ./target/release/koto template compile "$template"; then
-              echo "PASS: $template"
-            else
-              echo "::error::Template compilation failed: $template"
-              failed=1
-            fi
-          done < <(find plugins/koto-skills/skills/ -path '*/koto-templates/*.md' -type f)
-
-          if [ "$failed" -eq 1 ]; then
-            echo "::error::One or more templates failed compilation"
-            exit 1
-          fi
-          echo "All templates compiled successfully."
-
-  hook-smoke-test:
-    name: Hook Smoke Test
-    if: ${{ github.event.pull_request.draft != true }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build koto
-        run: cargo build --release
-
-      # Copied into .claude/shirabe-extensions/work-on.md (the /work-on verification map), with any deliberate differences noted there; change both together.
-      - name: Test Stop hook with active workflow
-        run: |
-          # Create a mock state file in a session directory.
-          # koto discovers workflows by scanning session directories under KOTO_SESSIONS_BASE.
-          SESSIONS_BASE=$(mktemp -d)
-          SESSION_DIR="$SESSIONS_BASE/mock"
-          mkdir -p "$SESSION_DIR"
-          printf '{"schema_version":1,"workflow":"mock","template_hash":"abc123","created_at":"2025-01-01T00:00:00Z"}\n{"seq":1,"timestamp":"2025-01-01T00:00:00Z","type":"workflow_initialized","payload":{"template_path":"mock","variables":{}}}\n{"seq":2,"timestamp":"2025-01-01T00:00:00Z","type":"transitioned","payload":{"from":null,"to":"test-state","condition_type":"auto"}}\n' > "$SESSION_DIR/koto-mock.state.jsonl"
-
-          # The Stop reminder is kept on disk, unregistered, as
-          # plugins/koto-skills/hooks/stop-workflows.sh; run it directly.
-          # It references 'koto' on PATH -- put our built binary on PATH.
-          export PATH="$PWD/target/release:$PATH"
-          export KOTO_SESSIONS_BASE="$SESSIONS_BASE"
-
-          # Run the script and capture output.
-          OUTPUT=$(bash plugins/koto-skills/hooks/stop-workflows.sh 2>/dev/null || true)
-          if echo "$OUTPUT" | grep -q 'Active koto workflow detected'; then
-            echo "PASS: Stop reminder script produced reminder with active workflow"
-          else
-            echo "::error::Stop reminder script did not produce expected reminder text"
-            echo "Got: '$OUTPUT'"
-            exit 1
-          fi
-
-      # Copied into .claude/shirabe-extensions/work-on.md (the /work-on verification map), with any deliberate differences noted there; change both together.
-      - name: Test Stop hook with no active workflow
-        run: |
-          # Use an empty sessions directory so no workflows are active.
-          SESSIONS_BASE=$(mktemp -d)
-
-          export PATH="$PWD/target/release:$PATH"
-          export KOTO_SESSIONS_BASE="$SESSIONS_BASE"
-
-          OUTPUT=$(bash plugins/koto-skills/hooks/stop-workflows.sh 2>/dev/null || true)
-          if [ -z "$OUTPUT" ]; then
-            echo "PASS: Stop reminder script is silent with no active workflows"
-          else
-            echo "::error::Stop reminder script produced unexpected output when no workflows are active"
-            echo "Got: '$OUTPUT'"
-            exit 1
-          fi
-
-      # Copied into .claude/shirabe-extensions/work-on.md (the /work-on verification map), with any deliberate differences noted there; change both together.
-      - name: Test the session-start anchor hook
-        run: |
-          # The suite enforces the 300 ms bound on the hook's synchronous
-          # part because CI is set here.
-          export PATH="$PWD/target/release:$PATH"
-          bash plugins/koto-skills/hooks/test/session-start.test.sh
-
-      # Copied into .claude/shirabe-extensions/work-on.md (the /work-on verification map), with any deliberate differences noted there; change both together.
-      - name: Test the session-start workflows hook with and without jq
-        run: |
-          # The suite runs every payload twice: with jq on the PATH, and with
-          # a PATH of symlinks to only the commands the hook needs.
-          bash plugins/koto-skills/hooks/test/session-start-workflows.test.sh
-
-      # Copied into .claude/shirabe-extensions/work-on.md (the /work-on verification map), with any deliberate differences noted there; change both together.
-      - name: Test the PreToolUse agent hook
-        run: |
-          # The suite brings its own stub koto and runs the hook under
-          # env -i, so it needs no build and no harness variables.
-          bash plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh
-
-  schema-validation:
-    name: Schema Validation
-    if: ${{ github.event.pull_request.draft != true }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      # Copied into .claude/shirabe-extensions/work-on.md (the /work-on verification map), with any deliberate differences noted there; change both together.
-      - name: Validate plugin.json
-        run: |
-          PLUGIN_JSON="plugins/koto-skills/.claude-plugin/plugin.json"
-          echo "--- Validating: $PLUGIN_JSON"
-
-          # Check file exists
-          test -f "$PLUGIN_JSON" || { echo "::error::$PLUGIN_JSON not found"; exit 1; }
-
-          # Check required fields are present and non-empty
-          jq -e '.name and (.name | length > 0)' "$PLUGIN_JSON" > /dev/null || {
-            echo "::error::plugin.json: 'name' field is missing or empty"; exit 1;
-          }
-          jq -e '.version and (.version | length > 0)' "$PLUGIN_JSON" > /dev/null || {
-            echo "::error::plugin.json: 'version' field is missing or empty"; exit 1;
-          }
-          jq -e '.skills and (.skills | length > 0)' "$PLUGIN_JSON" > /dev/null || {
-            echo "::error::plugin.json: 'skills' field is missing or empty"; exit 1;
-          }
-          echo "PASS: plugin.json has required fields (name, version, skills)"
-
-      # Copied into .claude/shirabe-extensions/work-on.md (the /work-on verification map), with any deliberate differences noted there; change both together.
-      - name: Validate marketplace.json
-        run: |
-          MARKETPLACE_JSON=".claude-plugin/marketplace.json"
-          echo "--- Validating: $MARKETPLACE_JSON"
-
-          # Check file exists
-          test -f "$MARKETPLACE_JSON" || { echo "::error::$MARKETPLACE_JSON not found"; exit 1; }
-
-          # Check required fields are present and non-empty
-          jq -e '.name and (.name | length > 0)' "$MARKETPLACE_JSON" > /dev/null || {
-            echo "::error::marketplace.json: 'name' field is missing or empty"; exit 1;
-          }
-          jq -e '.owner and (.owner | length > 0)' "$MARKETPLACE_JSON" > /dev/null || {
-            echo "::error::marketplace.json: 'owner' field is missing or empty"; exit 1;
-          }
-          jq -e '.plugins and (.plugins | length > 0)' "$MARKETPLACE_JSON" > /dev/null || {
-            echo "::error::marketplace.json: 'plugins' field is missing or empty"; exit 1;
-          }
-          echo "PASS: marketplace.json has required fields (name, owner, plugins)"
-
+  # A draft pull request skips the job, as it skipped the three check jobs
+  # this one replaced, so the check reports skipped there, where the
+  # aggregator that is gone reported a pass with nothing run. Marking the
+  # draft ready starts a run.
   validate-plugins:
     name: validate-plugins
-    needs: [template-compilation, hook-smoke-test, schema-validation]
-    if: always()
+    if: ${{ github.event.pull_request.draft != true }}
     runs-on: ubuntu-latest
+    # Bounds a hung entry. The jobs this one replaced set no timeout and ran
+    # a few minutes each; thirty minutes is well above their sum.
+    timeout-minutes: 30
     steps:
-      - name: Check results
-        run: |
-          if [ "${{ needs.template-compilation.result }}" = "failure" ] || \
-             [ "${{ needs.hook-smoke-test.result }}" = "failure" ] || \
-             [ "${{ needs.schema-validation.result }}" = "failure" ]; then
-            exit 1
-          fi
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The one release build: the template compilation and the hook checks
+      # both run this binary.
+      - name: Build koto
+        run: cargo build --release
+
+      - name: Run the plugin checks
+        id: suites
+        env:
+          SUITE_EVENT: pr
+        run: bash scripts/ci/run-suites.sh --list scripts/ci/validate-plugins.list
+
+      # A setup step failed, so the runner never started: say so per suite.
+      - name: Report the suites as not run
+        if: ${{ failure() && steps.suites.conclusion == 'skipped' }}
+        env:
+          SUITE_EVENT: pr
+        run: bash scripts/ci/run-suites.sh --list scripts/ci/validate-plugins.list --report-not-run

@@ -31,6 +31,7 @@ pub mod review;
 pub mod run_action;
 pub mod session;
 pub mod session_anchor;
+pub mod session_chain;
 pub mod session_index;
 pub(crate) mod session_inventory;
 #[cfg(unix)]
@@ -359,6 +360,18 @@ pub enum Command {
         /// (`koto next <coord_workflow>`) do NOT require the flag.
         #[arg(long = "dispatch-epoch")]
         dispatch_epoch: Option<u32>,
+
+        /// Set NAME=VALUE for the gates and actions this tick starts, and no
+        /// later tick's (repeatable). NAME is one of CARGO_BUILD_JOBS,
+        /// CARGO_INCREMENTAL, RUSTUP_TOOLCHAIN.
+        #[arg(long = "tick-env", value_name = "NAME=VALUE")]
+        tick_env: Vec<String>,
+
+        /// Put DIR first on PATH for the gates and actions this tick starts,
+        /// and no later tick's. DIR must be under a directory the user
+        /// config's command_env.tick_path_roots lists.
+        #[arg(long = "tick-path", value_name = "DIR")]
+        tick_path: Option<std::path::PathBuf>,
 
         /// Who let a `--to` past a gate that hasn't passed (the decision
         /// record's decider flags)
@@ -1059,6 +1072,33 @@ pub enum SessionCommand {
         name: String,
     },
 
+    /// List the workflows an agent session ran, each with its state, its
+    /// transitions and how far along it is.
+    ///
+    /// Starts from the anchor `koto session anchor open` made for the
+    /// harness session id, follows its successor anchors, and lists the
+    /// workflows they hold, ordered by when each was first held. With
+    /// `--json`, one JSON object at `"v": 1`; without it, one
+    /// tab-separated line per workflow: name, state, position (`3/5`, `3`
+    /// or `?`) and `current`, `past` or `removed`, then `incomplete:` and a
+    /// reason when the read is incomplete. Reads this host's session store
+    /// and writes nothing.
+    ///
+    /// Exits 0 when it printed, the empty list included; 2 for a malformed
+    /// or missing id or bad usage; 3 when the store or an anchor of the
+    /// family can't be read; 4 when no anchor was opened for the id. Every
+    /// refusal prints nothing on stdout and one JSON object on stderr.
+    Workflows {
+        /// The harness session id the agent session's anchor was opened
+        /// for
+        #[arg(long, value_name = "ID")]
+        harness_session: Option<String>,
+
+        /// Print one JSON object instead of a line per workflow
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Open, observe and close agent-session anchors.
     ///
     /// An anchor is the session koto keeps for one agent session, so that
@@ -1480,6 +1520,10 @@ pub enum DecisionsSubcommand {
         /// Session name
         name: String,
     },
+    /// Give every reversal, answer and pass-up already in the bucket its
+    /// pointer in the bucket's index of aimed records, then mark the index
+    /// complete. Create-only; a second run writes nothing new
+    BackfillAimedIndex,
     /// Reverse a decision, by session name and id, recording the reversal
     /// in the session named by `--in` or its anchor
     Reverse {
@@ -1620,6 +1664,26 @@ fn context_write_exit_code(e: &anyhow::Error) -> i32 {
 /// `telemetry::flush` lists the others.
 pub fn flush_session_records() {
     crate::telemetry::flush();
+}
+
+/// The `koto next --tick-env` and `--tick-path` flags as a checked
+/// override, or why they're refused (koto#848). The roots come from the
+/// user config file only.
+fn tick_override_from_flags(
+    tick_env: &[String],
+    tick_path: Option<&Path>,
+) -> std::result::Result<crate::engine::command_env::TickOverride, String> {
+    use crate::engine::command_env as ce;
+    let vars = ce::parse_tick_env(tick_env)?;
+    let path_prepend = match tick_path {
+        Some(dir) => {
+            let config = crate::config::resolve::user_config_path();
+            let roots = ce::tick_path_roots(config.as_deref())?;
+            Some(ce::check_tick_path(dir, &roots)?)
+        }
+        None => None,
+    };
+    Ok(ce::TickOverride { path_prepend, vars })
 }
 
 /// Print a JSON error and exit with the given code.
@@ -1929,6 +1993,30 @@ fn hold_tick_lock(backend: &Backend, name: &str) {
             return;
         }
     }
+}
+
+/// Parse the process's arguments as `App::parse` does, except that a usage
+/// error under `koto session workflows` (an unknown flag, a flag with no
+/// value) exits 2 with that verb's JSON error object on stderr instead of
+/// clap's usage text, so every refusal of the verb reads the same. Help and
+/// version requests, and every other command's usage errors, go to clap as
+/// before.
+pub fn parse_app() -> App {
+    use clap::error::ErrorKind;
+    let err = match App::try_parse() {
+        Ok(app) => return app,
+        Err(err) => err,
+    };
+    let help = matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    if !help && session_chain::names_this_verb(std::env::args_os().skip(1)) {
+        session_chain::refuse_usage(&err);
+    }
+    err.exit()
 }
 
 /// Report a command's failure on stderr and return its exit code: 2, with
@@ -2836,8 +2924,27 @@ pub fn run(app: App) -> Result<()> {
             rationale,
             redelegation_cap,
             dispatch_epoch,
+            tick_env,
+            tick_path,
             decider,
         } => {
+            // A tick's names, values and roots are checked before anything
+            // reads or writes the session (koto#848). The anchor check waits
+            // in handle_next for the execution anchor; by then a session
+            // from an earlier koto may have adopted its anchor or
+            // environment, but no command has started.
+            let tick_override = match tick_override_from_flags(&tick_env, tick_path.as_deref()) {
+                Ok(o) => o,
+                Err(message) => {
+                    let ne = crate::cli::next_types::NextError {
+                        code: crate::cli::next_types::NextErrorCode::PreconditionFailed,
+                        message,
+                        details: vec![],
+                    };
+                    let code = ne.code.exit_code();
+                    exit_with_error_code(serde_json::json!({ "error": ne }), code);
+                }
+            };
             // Leaked so the exit hook below can reach it from any exit
             // path. One per process, which ends.
             let backend: &'static Backend = Box::leak(Box::new(build_backend()?));
@@ -2894,6 +3001,7 @@ pub fn run(app: App) -> Result<()> {
                 redelegation_cap,
                 dispatch_epoch,
                 decider,
+                tick_override,
             )
         }
         Command::Cancel { name, cleanup } => {
@@ -2992,6 +3100,15 @@ pub fn run(app: App) -> Result<()> {
         Command::Session {
             subcommand: SessionCommand::Index { action },
         } => session_index::handle(action),
+        // Reads the store directly, so it needs no backend: refusing before
+        // one is built keeps every exit on its own stderr object.
+        Command::Session {
+            subcommand:
+                SessionCommand::Workflows {
+                    harness_session,
+                    json,
+                },
+        } => session_chain::handle(harness_session.as_deref(), json),
         Command::Session { subcommand } => {
             let backend = build_backend()?;
             match subcommand {
@@ -3021,6 +3138,7 @@ pub fn run(app: App) -> Result<()> {
                 }
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Index { .. } => unreachable!("handled before the backend"),
+                SessionCommand::Workflows { .. } => unreachable!("handled before the backend"),
                 SessionCommand::List {
                     pinned: true, json, ..
                 } => session::handle_list_pinned(&backend, json),
@@ -3676,6 +3794,9 @@ pub fn run(app: App) -> Result<()> {
                         refuse_unlocated(&e, "decisions chain");
                     }
                     decisions::handle_chain(&backend, &name)
+                }
+                DecisionsSubcommand::BackfillAimedIndex => {
+                    decisions::handle_backfill_aimed_index(&backend)
                 }
                 DecisionsSubcommand::Reverse { name, id, reversal } => {
                     let reverser = reversal.in_session.clone();
@@ -6587,6 +6708,9 @@ fn handle_next(
     redelegation_cap: Option<u32>,
     dispatch_epoch: Option<u32>,
     decider_args: decisions::DeciderArgs,
+    // The tick's `--tick-env` / `--tick-path` override, already checked
+    // against the allowed names and the configured roots.
+    tick_override: crate::engine::command_env::TickOverride,
 ) -> Result<()> {
     use crate::cli::next::dispatch_next;
     use crate::cli::next_types::{
@@ -7394,6 +7518,61 @@ fn handle_next(
         }
     };
 
+    // This tick's `--tick-env` / `--tick-path` override (koto#848): checked
+    // against the execution anchor, recorded as an event, then applied to
+    // the commands this tick starts and no later tick's. The response's
+    // `command_env_notice` says what the override applied or, without one,
+    // which of the caller's values won't reach the commands. It's in the
+    // JSON, not on stderr, because callers that merge stderr into the JSON
+    // they parse would break on a line that fires on ordinary ticks. A
+    // response with nothing to say is unchanged.
+    let mut command_env_notice: Option<String> = None;
+    let command_env = if tick_override.is_empty() {
+        if let Some(record) = header.command_environment.as_ref() {
+            let names = crate::engine::command_env::unapplied(record, &compiled.pass_env, |n| {
+                std::env::var(n).ok()
+            });
+            if !names.is_empty() {
+                command_env_notice = Some(crate::engine::command_env::unapplied_notice(&names));
+            }
+        }
+        command_env
+    } else {
+        if let Some(dir) = &tick_override.path_prepend {
+            if let Err(message) =
+                crate::engine::command_env::check_outside_anchor(dir, &execution_dir)
+            {
+                let ne = NextError {
+                    code: NextErrorCode::PreconditionFailed,
+                    message,
+                    details: vec![],
+                };
+                let json = serde_json::json!({"error": ne});
+                exit_with_error_code(json, ne.code.exit_code());
+            }
+        }
+        // Logged before the gate evaluator, any --to guard or any action
+        // runs, so every command the override reaches comes after its
+        // record in the log. A tick that then starts no command still
+        // leaves the event.
+        let payload = EventPayload::CommandEnvOverride(crate::engine::types::CommandEnvOverride {
+            state: machine_state.current_state.clone(),
+            path_prepend: tick_override.path_prepend.clone(),
+            vars: tick_override.vars.iter().cloned().collect(),
+        });
+        if let Err(e) = backend.append_event(&name, &payload, &now_iso8601()) {
+            let ne = NextError {
+                code: NextErrorCode::PersistenceError,
+                message: format!("session '{}': recording the tick's override: {:#}", name, e),
+                details: vec![],
+            };
+            let json = serde_json::json!({"error": ne});
+            exit_with_error_code(json, ne.code.exit_code());
+        }
+        command_env_notice = Some(tick_override.notice());
+        tick_override.apply(&command_env)
+    };
+
     let check_evaluator = check_provider.map(|provider| {
         crate::cli::check_evaluator::CliCheckEvaluator::new(
             backend,
@@ -7896,6 +8075,8 @@ fn handle_next(
                     reserved_actions: Vec<crate::cli::retry::ReservedAction>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     questions: Option<serde_json::Value>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    command_env_notice: Option<&'a str>,
                 }
                 let out = DirectedResponse {
                     resp: &resp,
@@ -7903,6 +8084,7 @@ fn handle_next(
                         &name, &retryable,
                     ),
                     questions: crate::decisions::questions::report(backend, &name),
+                    command_env_notice: command_env_notice.as_deref(),
                 };
                 println!("{}", serde_json::to_string(&out)?);
                 // The rules the printed directive carried, recorded after
@@ -9618,6 +9800,12 @@ fn handle_next(
                     envelope.insert("scheduler".to_string(), serde_json::to_value(outcome)?);
                 }
             }
+            if let Some(notice) = &command_env_notice {
+                envelope.insert(
+                    "command_env_notice".to_string(),
+                    serde_json::Value::String(notice.clone()),
+                );
+            }
 
             // Issue #17: attach `batch.phase` and (on terminal
             // responses) `batch_final_view` from the most recent
@@ -9952,6 +10140,7 @@ fn handle_next(
     _redelegation_cap: Option<u32>,
     _dispatch_epoch: Option<u32>,
     _decider_args: decisions::DeciderArgs,
+    _tick_override: crate::engine::command_env::TickOverride,
 ) -> Result<()> {
     exit_with_error_code(
         serde_json::json!({
@@ -11435,6 +11624,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -12220,6 +12410,7 @@ Done.
                     retry_count: None,
                     agent_config: None,
                     kind: None,
+                    holds_recorded: None,
                     root_session_id: None,
                     parent_session_id: None,
                     respawn_generation: None,

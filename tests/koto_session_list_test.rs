@@ -3,9 +3,10 @@
 //!
 //! `koto-session-list` (the workspace member of that name) reads koto's
 //! session store through `koto-session-reader` alone. These tests run the
-//! built program, so each one is `#[ignore]`d: validate.yml's Session List
-//! Checks job builds it in release mode, puts its path in
-//! `SESSION_LIST_BIN` and runs this file with `--ignored`. Locally:
+//! built program, so each one is `#[ignore]`d: validate.yml's
+//! `release-suites` job builds it in release mode and puts its path in
+//! `SESSION_LIST_BIN`, and the `session-list` entry of
+//! `scripts/ci/release-suites.list` runs this file with `--ignored`. Locally:
 //!
 //! ```text
 //! cargo build --release --locked -p koto-session-list
@@ -327,13 +328,13 @@ fn check_parity(once_args: &[&str], section: &str) {
 }
 
 #[test]
-#[ignore = "needs SESSION_LIST_BIN; run by validate.yml's Session List Checks job"]
+#[ignore = "needs SESSION_LIST_BIN; run by the session-list entry of validate.yml's release-suites job"]
 fn once_matches_the_dashboard_default_view() {
     check_parity(&[], "[once]");
 }
 
 #[test]
-#[ignore = "needs SESSION_LIST_BIN; run by validate.yml's Session List Checks job"]
+#[ignore = "needs SESSION_LIST_BIN; run by the session-list entry of validate.yml's release-suites job"]
 fn once_all_matches_the_dashboard_all_view() {
     check_parity(&["--all"], "[once --all]");
 }
@@ -344,7 +345,7 @@ const CHILD_B: &str = "golden-parent-child-b";
 const KEY: &str = "status/breadcrumb";
 
 #[test]
-#[ignore = "needs SESSION_LIST_BIN; run by validate.yml's Session List Checks job"]
+#[ignore = "needs SESSION_LIST_BIN; run by the session-list entry of validate.yml's release-suites job"]
 fn list_prints_a_tree_with_the_values_koto_holds() {
     let store = Golden::build();
     let parent_value = "coordinating two halves";
@@ -578,7 +579,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, String> {
 }
 
 #[test]
-#[ignore = "needs SESSION_LIST_BIN; run by validate.yml's Session List Checks job"]
+#[ignore = "needs SESSION_LIST_BIN; run by the session-list entry of validate.yml's release-suites job"]
 fn a_hundred_reads_leave_a_cloud_host_unchanged_and_send_no_request() {
     let s3 = FakeS3::start(BUCKET);
     let host = CloudHost::new(&s3);

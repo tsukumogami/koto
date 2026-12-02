@@ -105,6 +105,7 @@ const KNOWN_KEYS: &[&str] = &[
     "machine.name",
     "background.enabled",
     "background.max_timeout_secs",
+    "command_env.tick_path_roots",
 ];
 
 /// A reserved table koto knows by name but whose keys it doesn't read: a
@@ -455,6 +456,14 @@ mod tests {
         for key in crate::config::ALL_KEYS {
             assert!(KNOWN_KEYS.contains(key), "{key} is settable but not known");
         }
+    }
+
+    #[test]
+    fn a_project_file_s_tick_path_roots_are_dropped_and_named() {
+        let l = layer("[command_env]\ntick_path_roots = [\"/opt/tc\"]\n");
+        assert!(l.kept.as_table().unwrap().is_empty());
+        assert_eq!(l.dropped, ["command_env.tick_path_roots"]);
+        assert_eq!(l.unknown, 0);
     }
 
     #[test]

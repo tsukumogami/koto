@@ -14,6 +14,8 @@
     "inline-evidence": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-inline-evidence_test.sh"]},
     "session-start-workflows-hook": {"run": ["bash", "scripts/without-session-env.sh", "bash", "plugins/koto-skills/hooks/test/session-start-workflows.test.sh"]},
     "run-evals-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/run-evals_test.sh"]},
+    "run-suites-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/ci/run-suites_test.sh"]},
+    "workflow-reservations-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-workflow-reservations_test.sh"]},
     "run-tests-test": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "bash", "scripts/run-tests_test.sh"], "timeout_secs": 600, "max_procs": 2048}
   },
   "entries": [
@@ -32,6 +34,10 @@
     {
       "paths": ["scripts/run-evals.sh", "scripts/run-evals_test.sh", "scripts/classify-eval-session.py"],
       "commands": ["run-evals-test"]
+    },
+    {
+      "paths": ["scripts/ci/**", "scripts/check-workflow-reservations.sh", "scripts/check-workflow-reservations_test.sh"],
+      "commands": ["run-suites-test", "workflow-reservations-test"]
     },
     {
       "paths": ["scripts/run-tests.sh", "scripts/run-tests_test.sh"],

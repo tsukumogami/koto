@@ -7,8 +7,9 @@
 //!   `pool` field: the median of 50 each, taken in one run with the two
 //!   interleaved, may differ by at most 5 ms. The test prints both medians
 //!   and the difference. The debug suite measures and prints them; the bound
-//!   is judged in release mode, in CI's `Pool Tick Cost (release)` job on the
-//!   Linux runner.
+//!   is judged in release mode, by the `pool-tick-cost` entry of CI's
+//!   `release-suites` job on the Linux runner, which runs after the job's
+//!   other entries with nothing beside it.
 //! - **The compiled hash of a template that uses none of the new fields.**
 //!   `tests/fixtures/pool/no-pool.md` compiles to the hash the
 //!   released koto v0.38.0 gave it. `compat_baseline_test` holds its
@@ -183,7 +184,8 @@ fn an_undefined_pool_adds_at_most_five_ms_to_a_tick() {
     // debug build, and the coverage-instrumented suite in CI, runs each tick
     // several times slower, and on a loaded host the two medians drift apart
     // by more than 5 ms with no change to koto. The release-mode
-    // `pool-tick-cost` CI job is the measurement of record.
+    // `pool-tick-cost` entry of CI's `release-suites` job is the measurement
+    // of record.
     if !cfg!(debug_assertions) {
         assert!(
             difference <= BOUND,

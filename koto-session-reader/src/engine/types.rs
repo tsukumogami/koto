@@ -486,8 +486,8 @@ pub struct StateFileHeader {
     // ===== Request-store fields (Decision 1) =====
     //
     // The seven additive + four reserved fields below land the
-    // dispatch-request marker that bunki BK2 and downstream
-    // request-store components read from the on-disk header. All are
+    // dispatch-request marker that external Rust consumers and
+    // downstream request-store components read from the on-disk header. All are
     // `#[serde(default, skip_serializing_if = "Option::is_none")]` so
     // pre-request-store state files round-trip unchanged.
     /// Whether this workflow is requesting agent assignment.
@@ -573,6 +573,18 @@ pub struct StateFileHeader {
     /// omitted when `None`, defaults to `None` on old state files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+
+    /// Set on an anchor that koto opened as `new` or as a successor, by a
+    /// build that records a holds pointer for each workflow it holds, under
+    /// the live anchor of the hold (DESIGN-koto-session-workflow-read.md,
+    /// Decisions 1 and 2). A
+    /// reopened anchor, an anchor opened before the record existed, and
+    /// every other session carry no value.
+    ///
+    /// Additive field: omitted when `None`, defaults to `None` on old state
+    /// files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds_recorded: Option<bool>,
 }
 
 /// What a session's header says it is, from [`StateFileHeader::kind`].
@@ -1200,6 +1212,33 @@ pub struct BackgroundStarted {
     /// The pool whose slot the run holds, when it holds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// The tick that started the run carried a `koto next --tick-env` or
+    /// `--tick-path` override, so the run's command got it (the tick's
+    /// [`COMMAND_ENV_OVERRIDE`] event says what it was). Absent when the run
+    /// got the session's recorded environment unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tick_override: bool,
+}
+
+/// The event type a `koto next` tick appends, before any gate or action
+/// runs, when it carries a `--tick-env` or `--tick-path` override for the
+/// commands it starts.
+pub const COMMAND_ENV_OVERRIDE: &str = "command_env_override";
+
+/// The payload of a [`COMMAND_ENV_OVERRIDE`] event: what this tick's
+/// commands get on top of the session's recorded environment. Only this
+/// tick's commands get it; a later tick without the flags runs its commands
+/// with the recorded environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandEnvOverride {
+    /// The state the tick started in.
+    pub state: String,
+    /// The directory put first on `PATH`, from `--tick-path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prepend: Option<String>,
+    /// The names and values from `--tick-env`, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
 }
 
 /// The payload of a [`BACKGROUND_FINISHED`] event: the tick read the run's
@@ -2251,6 +2290,9 @@ pub enum EventPayload {
     PublishLocationDropped(PublishLocationDropped),
     /// A whole-binding move re-recorded the command environment.
     EnvironmentRerecorded(EnvironmentRerecorded),
+    /// A tick carried a `--tick-env` or `--tick-path` override for the
+    /// commands it starts. Additive: an older build lands it in `Unknown`.
+    CommandEnvOverride(CommandEnvOverride),
     /// A `koto next` response printed a non-terminal state's directive.
     /// Appended after the response prints, on every such response.
     InstructionsDelivered {
@@ -2641,6 +2683,7 @@ impl EventPayload {
             EventPayload::HeldByRebound(_) => HELD_BY_REBOUND,
             EventPayload::PublishLocationDropped(_) => PUBLISH_LOCATION_DROPPED,
             EventPayload::EnvironmentRerecorded(_) => ENVIRONMENT_RERECORDED,
+            EventPayload::CommandEnvOverride(_) => COMMAND_ENV_OVERRIDE,
             EventPayload::InstructionsDelivered { .. } => "instructions_delivered",
             EventPayload::Unknown { .. } => "unknown",
         }
@@ -3361,6 +3404,15 @@ impl<'de> Deserialize<'de> for Event {
                     },
                 }
             }
+            COMMAND_ENV_OVERRIDE => {
+                match serde_json::from_value::<CommandEnvOverride>(payload_val.clone()) {
+                    Ok(o) => EventPayload::CommandEnvOverride(o),
+                    Err(_) => EventPayload::Unknown {
+                        type_name: event_type.clone(),
+                        raw_payload: payload_val.clone(),
+                    },
+                }
+            }
             "instructions_delivered" => {
                 let p: InstructionsDeliveredPayload = serde_json::from_value(payload_val.clone())
                     .map_err(serde::de::Error::custom)?;
@@ -3944,6 +3996,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -3981,6 +4034,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4030,6 +4084,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4072,6 +4127,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4112,6 +4168,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -5094,6 +5151,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -5993,6 +6051,42 @@ mod tests {
         }
         assert_eq!(event.payload.type_name(), ENVIRONMENT_RERECORDED);
         assert_eq!(serde_json::to_string(&event).unwrap(), json);
+    }
+
+    #[test]
+    fn command_env_override_roundtrips_and_a_bad_payload_reads_as_unknown() {
+        use super::{Event, EventPayload, COMMAND_ENV_OVERRIDE};
+        let json = r#"{"seq":3,"timestamp":"2026-01-01T00:00:00Z","type":"command_env_override","payload":{"state":"build","path_prepend":"/r/1.95.0/bin","vars":{"CARGO_BUILD_JOBS":"8","CARGO_INCREMENTAL":"0"}}}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        match &event.payload {
+            EventPayload::CommandEnvOverride(o) => {
+                assert_eq!(o.state, "build");
+                assert_eq!(o.path_prepend.as_deref(), Some("/r/1.95.0/bin"));
+                assert_eq!(o.vars["CARGO_BUILD_JOBS"], "8");
+            }
+            other => panic!("expected command_env_override, got {:?}", other),
+        }
+        assert_eq!(event.payload.type_name(), COMMAND_ENV_OVERRIDE);
+        assert_eq!(serde_json::to_string(&event).unwrap(), json);
+
+        let bad = r#"{"seq":4,"timestamp":"2026-01-01T00:00:00Z","type":"command_env_override","payload":{"vars":7}}"#;
+        let event: Event = serde_json::from_str(bad).unwrap();
+        assert!(matches!(event.payload, EventPayload::Unknown { .. }));
+    }
+
+    #[test]
+    fn background_started_carries_tick_override_only_when_set() {
+        use super::{Event, EventPayload};
+        let plain = r#"{"seq":5,"timestamp":"2026-01-01T00:00:00Z","type":"background_started","payload":{"state":"suite","run_id":"r1","machine":"m"}}"#;
+        let event: Event = serde_json::from_str(plain).unwrap();
+        match &event.payload {
+            EventPayload::BackgroundStarted(b) => assert!(!b.tick_override),
+            other => panic!("expected background_started, got {:?}", other),
+        }
+        assert_eq!(serde_json::to_string(&event).unwrap(), plain);
+        let flagged = r#"{"seq":6,"timestamp":"2026-01-01T00:00:00Z","type":"background_started","payload":{"state":"suite","run_id":"r2","machine":"m","tick_override":true}}"#;
+        let event: Event = serde_json::from_str(flagged).unwrap();
+        assert_eq!(serde_json::to_string(&event).unwrap(), flagged);
     }
 
     #[test]

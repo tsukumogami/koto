@@ -25,6 +25,7 @@ agent will encounter, including which fields are absent and why.
 | `leg_abandoned` | conditional | conditional | conditional | conditional | conditional | conditional |
 | `advisories` | conditional | conditional | conditional | conditional | conditional | conditional |
 | `advisories_truncated` | conditional | conditional | conditional | conditional | conditional | conditional |
+| `command_env_notice` | conditional | conditional | conditional | conditional | conditional | conditional |
 
 `leg` is present on every response — `done` included — for a session bound to a request
 leg, and absent otherwise. It carries `request_id` and `leg_name` and never
@@ -71,6 +72,13 @@ other action types the key does not appear.
 `warning` findings, whatever the `action`; otherwise the key is absent. It never appears on
 `koto next --to` or `koto status`. `advisories_truncated: true` rides beside it only when
 the 100-finding cap left warnings out. See [`advisories`](#advisories).
+
+`command_env_notice` is a string, present only when the tick has something to say about its
+commands' environment. On a tick passed `--tick-env` or `--tick-path`, it says what the
+override applied. On a tick without them, it names the caller's `PATH` or build settings that
+won't reach the commands (names only, never values), and the remedy. It appears on `koto next`,
+`--to` included, and never on `koto status`. It changes nothing about routing; read it, and
+pass the flags if the commands need the caller's toolchain or job cap.
 
 `attempts` appears only when `blocking_conditions` is non-empty and koto has counted an
 attempt at the current state; check for it before reading. A failed `command`, `context-exists` or `context-matches` gate, and a failed

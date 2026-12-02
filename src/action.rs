@@ -95,6 +95,9 @@ pub struct CommandEnv {
     outcomes: Mutex<BTreeMap<String, CommandOutcome>>,
     /// The credentials this tick knows, replaced in every command's output.
     redactor: Redactor,
+    /// The tick carried a `koto next --tick-env` or `--tick-path` override,
+    /// applied to `vars` (`crate::engine::command_env::TickOverride`).
+    overridden: bool,
     /// The output each recorded gate or action produced, so a test can see
     /// what a command gate captured: its evidence doesn't carry the streams.
     #[cfg(test)]
@@ -116,6 +119,7 @@ impl CommandEnv {
             inherit: false,
             outcomes: Mutex::new(BTreeMap::new()),
             redactor,
+            overridden: false,
             #[cfg(test)]
             outputs: Mutex::new(BTreeMap::new()),
         }
@@ -171,8 +175,25 @@ impl CommandEnv {
         vars.extend(extra);
         Self {
             inherit: self.inherit,
+            overridden: self.overridden,
             ..Self::cleared(vars, Redactor::new(self.redactor.entries()))
         }
+    }
+
+    /// This environment with a tick's override applied: `vars` as
+    /// [`CommandEnv::with_vars`] sets them, marked so a command started under
+    /// it can say it got an override. Built by
+    /// `crate::engine::command_env::TickOverride::apply` only.
+    pub fn with_tick_override(&self, vars: Vec<(String, String)>) -> Self {
+        Self {
+            overridden: true,
+            ..self.with_vars(vars)
+        }
+    }
+
+    /// True when a tick's `--tick-env` or `--tick-path` override is applied.
+    pub fn overridden(&self) -> bool {
+        self.overridden
     }
 
     /// The value set for `name`, if this value sets one.

@@ -387,7 +387,8 @@ DEL character; and stdin that isn't JSON. For the first four it parses the outpu
 directory byte for byte, and checks that evaluating the export line in a
 subshell sets `KOTO_WORKFLOWS_DIR` to exactly that directory without running
 anything else; for the last four it checks the output is empty and the status
-is 0. validate-plugins.yml's `hook-smoke-test` job runs it as a new step.
+is 0. validate-plugins.yml's `hook-smoke-test` job ran it as a new step; that job is
+now the `hook-smoke-test` entry of the workflow's one `validate-plugins` job.
 
 #### Alternatives Considered
 
@@ -485,7 +486,7 @@ input fields the script reads.
     workflow_dispatch(version)   → named release
 
   plugins/koto-skills/hooks/session-start-workflows.sh (fixed)
-    └── test/session-start-workflows.test.sh  ← validate-plugins.yml hook-smoke-test
+    └── test/session-start-workflows.test.sh  ← validate-plugins.yml (the former hook-smoke-test job)
 
   scripts/smoke-native-workflows-render.sh (maintainer machine)
     tmux → claude --session-id --settings(hook) → koto writes entry → /workflows
@@ -543,7 +544,7 @@ input fields the script reads.
 - **Workflow** — `.github/workflows/claude-code-conventions.yml`.
 - **Hook fix and test** — `plugins/koto-skills/hooks/session-start-workflows.sh`
   and `plugins/koto-skills/hooks/test/session-start-workflows.test.sh`, plus a
-  step in validate-plugins.yml's `hook-smoke-test` job.
+  step in what was then validate-plugins.yml's `hook-smoke-test` job.
 - **Smoke harness** — `scripts/smoke-native-workflows-render.sh`.
 - **Documentation** — new sections in
   `docs/guides/native-workflows-verification.md`, a `## Before release`
@@ -595,7 +596,7 @@ Independent of everything else and the one change operators feel. Deliverables:
 `json_escape` and the escape-aware `read_field` in
 `plugins/koto-skills/hooks/session-start-workflows.sh`; the payload-matrix test
 `plugins/koto-skills/hooks/test/session-start-workflows.test.sh`; a new step in
-validate-plugins.yml's `hook-smoke-test` job. The pull request shows the test
+what was then validate-plugins.yml's `hook-smoke-test` job. The pull request shows the test
 failing on the unfixed script's no-`jq` run of the quote-and-backslash payload
 and closes koto#243.
 
