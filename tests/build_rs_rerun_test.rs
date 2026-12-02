@@ -16,6 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+// Gives this test process a HOME of its own (tests/test_home_env.rs checks
+// every test crate does).
+#[path = "support/test_home.rs"]
+mod test_home;
+
 /// The compiled build script, built once per test binary.
 fn build_script() -> &'static Path {
     static BIN: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
