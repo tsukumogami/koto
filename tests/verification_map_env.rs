@@ -306,13 +306,23 @@ fn the_wrapper_refuses_when_it_cannot_list_the_environment() {
     }
 }
 
+/// The check run in an environment the test builds itself, holding only
+/// `PATH` and `HOME`, so none of the names the check refuses on is set by
+/// construction. The test process can't be relied on for that: cargo
+/// forces `KOTO_DECIDER=off` into every test process (`.cargo/config.toml`),
+/// and a shell started through a workspace manager exports the anchors.
 #[test]
 fn the_check_starts_the_command_when_none_is_set() {
     let scratch = tempfile::tempdir().unwrap();
     let ran = scratch.path().join("ran");
-    let out = wrapper(&["--check", "touch", ran.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let mut cmd = wrapper(&["--check", "touch", ran.to_str().unwrap()]);
+    cmd.env_clear();
+    for name in ["PATH", "HOME"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    let out = cmd.output().unwrap();
     assert!(
         out.status.success() && ran.exists(),
         "the check didn't start the command: {}",
