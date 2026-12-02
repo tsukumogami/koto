@@ -38,8 +38,10 @@ use super::decider::Sourced;
 /// The harness's question-prompt tool.
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
 
+// BEGIN koto-session-reader copy: session_questions/body.rs
 /// The value of a prompt's verified mark.
 pub const VERIFIED: &str = "verified";
+// END koto-session-reader copy
 
 /// The mark a read shows on an answer whose prompt another host checked.
 pub const REMOTE: &str = "remote";
@@ -81,6 +83,7 @@ pub const FIELDS_READ: &[(&str, bool)] = &[
     ("result: permissionDecision.source", false),
 ];
 
+// BEGIN koto-session-reader copy: session_questions/body.rs
 /// The prompt a person's answer cites, as the answer stores it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
@@ -94,6 +97,7 @@ pub struct Prompt {
     /// `observed`. No caller input sets it.
     pub mark: Sourced,
 }
+// END koto-session-reader copy
 
 impl Prompt {
     /// The call position as a pointer prints it.
@@ -319,6 +323,7 @@ pub fn tag(identity: &str) -> String {
 /// checked: one `<session id> <decision id> <seal>` line each, the seal
 /// binding the line to this host, to the session directory's name and to
 /// the stored answer ([`seal`]).
+// BEGIN koto-session-reader copy: session_questions/standing.rs
 pub const VERIFIED_HERE_FILE: &str = "koto-verified-here";
 
 /// The file under the koto root holding this host's identity: 32 random
@@ -372,6 +377,7 @@ fn read_host_id(koto_home: &Path) -> Option<[u8; 32]> {
     let bytes = hex::decode(text.trim_end_matches('\n')).ok()?;
     bytes.try_into().ok()
 }
+// END koto-session-reader copy
 
 /// `n` random bytes from the system's source.
 fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
@@ -429,6 +435,7 @@ fn host_id(koto_home: &Path) -> std::io::Result<[u8; 32]> {
     read_host_id(koto_home).ok_or_else(unusable)
 }
 
+// BEGIN koto-session-reader copy: session_questions/standing.rs
 /// The seal a note line carries for answer `body` held in the session
 /// directory named `holder`: SHA-256 over this host's identity, the
 /// holder's name and the SHA-256 of the answer as stored. A line copied to
@@ -504,6 +511,7 @@ pub fn verified_here(
     let want = note_line(&host, holder, body);
     String::from_utf8_lossy(&bytes).lines().any(|l| l == want)
 }
+// END koto-session-reader copy
 
 /// The marker that holds one call position for one answer on this host.
 /// While an answer is being written its process holds an exclusive `flock`

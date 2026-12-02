@@ -17,15 +17,34 @@
 //! recorded in whichever session the question prompt was opened from, so
 //! such an entry can sit in any session.
 //!
-//! The one read that grows with the store is a stat of every local
-//! session's `ctx/koto/aimed/<raiser's session id>/` directory, never its
-//! event log, its decision bodies or any other aimed area. Decisions are
-//! read in full only for the session read and the sessions it continues,
-//! which raised or passed up the questions, and for the aimed records that
-//! stat finds, with what judging them needs: the continues links of the
-//! sessions they name, the fence markers and host-verified notes of the
-//! sessions holding them, and the decision a settle cites. koto#865 moves
-//! this stat onto koto's lazy local index.
+//! The one read that grows with the store is a light scan of every
+//! session: one listing of the sessions directory, then for each session in
+//! it a stat of its state file and, for each raiser in play, a stat of its
+//! `ctx/koto/aimed/<raiser's session id>/` directory; never its event log,
+//! its decision bodies, its markers or any other aimed area. A session
+//! whose aimed directory holds nothing for a raiser costs those stats and
+//! nothing more.
+//!
+//! Everything else is read only for the sessions the questions involve.
+//! The session read and the members of its run (the sessions it continues,
+//! confirmed through their continues link names, header lines, supersede
+//! markers and log fences) are read in full: their `ctx/koto/` area
+//! listings and decision bodies. A session the stat finds holding an
+//! aimed record has its `ctx/koto/` areas listed, with bodies read only
+//! under `aimed/<raiser's session id>/`, plus its header line, its
+//! imported-from record and its host-verified note. The supersede markers
+//! of the sessions read and of the sessions their decisions name set the
+//! fence cutoffs, and a settle's cited decision is read from the session
+//! it names. koto#865 moves the scan onto koto's lazy local index.
+//!
+//! # The copied rules
+//!
+//! This crate can't depend on koto, so `session_questions/` holds a copy of
+//! the koto code the read needs: the question rules, the decision body
+//! types and the store reads, each region marked in koto with a
+//! `koto-session-reader copy` comment. `tests/session_questions_pin_test.rs`
+//! fails when koto changes a marked region without the copy changing with
+//! it. koto#877 moves the rules into this crate and drops the copy.
 //!
 //! Every file is opened through [`crate::fs_read`]: no symlink is followed
 //! and no FIFO blocks the read. A session directory that can't be
@@ -39,7 +58,25 @@
 //! The read writes nothing, takes no lock, runs no subprocess and makes no
 //! network call.
 
+mod body;
+mod rules;
+mod standing;
+mod store;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+use standing::{Ctx, Index, Loaded, Runs};
+use store::Entry;
+
+/// A copy of koto's stored-body serialization, for a test that checks a
+/// body koto wrote serializes back to the bytes koto stored: what the seal
+/// over a person's answer is computed from. Not part of the read.
+#[doc(hidden)]
+pub fn reserialize_stored_body(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let body = body::DecisionBody::parse(bytes)?;
+    serde_json::to_vec(&body).map_err(|e| e.to_string())
+}
 
 /// A session, by name and by the id its header records.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,39 +264,339 @@ pub enum QuestionsRead {
     Missing { reason: Reason },
 }
 
-/// What the question rules read the store through. koto's decisions index
-/// and this crate's bounded read both answer it, so the rules are one
-/// copy. Each method mirrors the lookup of the same name on koto's
-/// `decisions::standing::Index` and `decisions::questions::Runs`.
-pub trait QuestionStore {
-    /// A stored decision.
-    type Body;
-
-    /// Every `passed` pass-up aimed at decision `id` of the session whose
-    /// id is `raiser_id`, earliest first by time, then the recording
-    /// session's name, then id.
-    fn readdresses_of(&self, raiser_id: &str, id: &str) -> Vec<&Self::Body>;
-    /// Every answer (`answered`, `settled` or `withdrawn`) aimed at it, in
-    /// the same order.
-    fn answers_of(&self, raiser_id: &str, id: &str) -> Vec<&Self::Body>;
-    /// Every reversal aimed at it.
-    fn reversals_of(&self, raiser_id: &str, id: &str) -> Vec<&Self::Body>;
-    /// The sessions holding a copy of `body`.
-    fn holders(&self, body: &Self::Body) -> Vec<&str>;
-    /// Decision `id` of the session called `session`.
-    fn find(&self, session: &str, id: &str) -> Option<&Self::Body>;
-    /// Whether `body` was written in a fenced session after its fence.
-    fn after_fence(&self, body: &Self::Body) -> bool;
-    /// `session` and every session it continues.
-    fn stands_for(&self, session: &str) -> Vec<String>;
-    /// Whether this host verified the prompt of person answer `body` as
-    /// held in `holder`.
-    fn verified_in(&self, holder: &str, body: &Self::Body) -> bool;
+/// Read the questions of `session` and the sessions it continues from the
+/// local store at `sessions_dir`, judging person answers against this
+/// host's koto root.
+///
+/// The one read that grows with the store is a light scan of every
+/// session: one listing of `sessions_dir`, then a stat of each session's
+/// state file and of its `ctx/koto/aimed/<raiser's session id>/` directory
+/// for each raiser in play; never its event log, its decision bodies or its
+/// markers. The module documentation lists what is read for the sessions
+/// the questions involve.
+pub fn read(sessions_dir: &Path, session: &str) -> QuestionsRead {
+    let ctx = Ctx {
+        root: sessions_dir.to_path_buf(),
+        koto_home: crate::koto_root::koto_root(),
+        opened: Default::default(),
+    };
+    match read_in(&ctx, session) {
+        Ok((run, questions)) => QuestionsRead::Read {
+            run,
+            questions,
+            files_read: ctx.opened.into_inner().into_iter().collect(),
+        },
+        Err(reason) => QuestionsRead::Missing { reason },
+    }
 }
 
-/// Read the questions of `session` and the sessions it continues from the
-/// local store at `sessions_dir`.
-pub fn read(sessions_dir: &Path, session: &str) -> QuestionsRead {
-    let _ = (sessions_dir, session);
-    todo!("koto#852: the bounded read lands with the shared question rules")
+/// Whether a stat error means "not there" rather than "can't be read".
+fn absent(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR)
+}
+
+/// The local sessions: one listing of the sessions directory and one stat
+/// of each entry's state file. A stat that fails for any reason but
+/// absence makes the read missing.
+fn local_sessions(ctx: &Ctx) -> Result<Vec<String>, Reason> {
+    let dir = std::fs::read_dir(&ctx.root).map_err(|_| Reason::Unlistable)?;
+    let mut out = Vec::new();
+    for entry in dir {
+        let name = entry
+            .map_err(|_| Reason::Unlistable)?
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        if !body::valid_workflow_name(&name) {
+            continue;
+        }
+        match std::fs::metadata(ctx.state_file(&name)) {
+            Ok(m) if m.is_file() => out.push(name),
+            Ok(_) => {}
+            Err(e) if absent(&e) => {}
+            Err(_) => return Err(Reason::Unlistable),
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The fixed word for one of the copied store's messages.
+fn reason_of(message: &str) -> Reason {
+    let has = |s: &str| message.contains(s);
+    if has("symlink") {
+        Reason::Symlink
+    } else if has("isn't a regular file") || has("isn't a directory") {
+        Reason::NotRegular
+    } else if has("larger than") {
+        Reason::TooLarge
+    } else if has("doesn't parse") {
+        Reason::Malformed
+    } else if has("can't be listed") || has("holds more than") {
+        Reason::Unlistable
+    } else if has("can't be read") {
+        Reason::Unreadable
+    } else {
+        Reason::Inconsistent
+    }
+}
+
+/// The index over what `loaded` names, and the sessions holding each
+/// loaded target's aimed area.
+fn build(
+    ctx: &Ctx,
+    local: &[String],
+    loaded: &Loaded,
+) -> Result<(Index, BTreeMap<String, Vec<String>>), Reason> {
+    // One stat per local session and target: `ctx/koto/aimed/<target>/`.
+    let mut held: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for target in &loaded.targets {
+        for s in local {
+            let dir =
+                store::key_path(&ctx.session_dir(s).join("ctx"), store::AIMED_AREA).join(target);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(_) => {
+                    held.entry(s.clone()).or_default().push(target.clone());
+                    holders.entry(target.clone()).or_default().push(s.clone());
+                }
+                Err(e) if absent(&e) => {}
+                Err(_) => return Err(Reason::Unlistable),
+            }
+        }
+    }
+    let mut sessions = BTreeMap::new();
+    let mut cutoffs = BTreeMap::new();
+    for s in local {
+        let full = loaded.all || loaded.full.contains(s);
+        let targets = held.get(s);
+        if !full && targets.is_none() {
+            continue;
+        }
+        let ctx_dir = ctx.session_dir(s).join("ctx");
+        let wanted = match targets {
+            Some(t) if !full => store::Wanted::Aimed(t),
+            _ => store::Wanted::All,
+        };
+        let listing = store::list_local(&ctx.root, &ctx_dir, &wanted);
+        for f in &listing.found {
+            if f.bytes.is_some() {
+                ctx.opened(&f.path);
+            }
+        }
+        let entries = store::read_listed_as(
+            s,
+            listing,
+            || standing::header_session_id(ctx, s),
+            || {
+                let path = ctx_dir.join("koto/imported-from");
+                if path.exists() {
+                    ctx.opened(&path);
+                }
+                store::imported_from_id(&ctx.root, &ctx.session_dir(s))
+            },
+        );
+        sessions.insert(s.clone(), entries);
+    }
+    // A decision past its recording session's fence counts for nothing, so
+    // the fence of every session whose decisions were read, and of every
+    // session such a decision names, is read where it has one.
+    let mut fenced: BTreeSet<String> = sessions.keys().cloned().collect();
+    for entries in sessions.values() {
+        for e in entries {
+            if let Entry::Decision(b) = e {
+                fenced.insert(b.session.name.clone());
+            }
+        }
+    }
+    for s in fenced.iter().filter(|s| local.contains(s)) {
+        if let Some(through) = standing::cutoff_of(ctx, s) {
+            cutoffs.insert(s.clone(), through);
+        }
+    }
+    Ok((
+        Index::from_sessions_cut(sessions, cutoffs, loaded.clone()),
+        holders,
+    ))
+}
+
+fn public(r: &body::Recipient) -> Recipient {
+    match r {
+        body::Recipient::Session(n) => Recipient::Session(n.clone()),
+        body::Recipient::Anchor(n) => Recipient::Anchor(n.clone()),
+        body::Recipient::Person(h) => Recipient::Person(h.clone()),
+        body::Recipient::Untyped(v) => Recipient::Untyped(v.clone()),
+    }
+}
+
+fn session_ref(b: &body::DecisionBody) -> SessionRef {
+    SessionRef {
+        name: b.session.name.clone(),
+        id: b.session.id.clone(),
+    }
+}
+
+/// The questions the run raised or passed up, judged on `index`.
+fn questions(
+    ctx: &Ctx,
+    index: &Index,
+    runs: &Runs,
+    run: &[String],
+    holders: &BTreeMap<String, Vec<String>>,
+) -> Vec<Question> {
+    let mut found: Vec<(&body::DecisionBody, Relation)> = Vec::new();
+    let mut passed: Vec<&body::Target> = Vec::new();
+    for member in run {
+        for e in index.session_entries(member).into_iter().flatten() {
+            let Entry::Decision(b) = e else { continue };
+            if b.session.name != *member {
+                continue;
+            }
+            match b.kind.as_str() {
+                "escalate" if rules::recipient_of(b).is_some() => found.push((b, Relation::Raised)),
+                "readdress" => passed.extend(b.target.as_ref()),
+                _ => {}
+            }
+        }
+    }
+    for t in passed {
+        if let Some(q) = rules::question_of(index, t) {
+            if !found
+                .iter()
+                .any(|(f, _)| f.session.id == q.session.id && f.id == q.id)
+            {
+                found.push((q, Relation::PassedUp));
+            }
+        }
+    }
+    found.sort_by(|(a, _), (b, _)| {
+        (&a.time, &a.session.name, &a.id).cmp(&(&b.time, &b.session.name, &b.id))
+    });
+
+    found
+        .into_iter()
+        .map(|(q, relation)| {
+            let recipient = public(&rules::recipient_of(q).expect("found with a recipient"));
+            let (history, addressee, status) = if !rules::is_question(q) {
+                (Vec::new(), recipient.clone(), Status::NotOpen)
+            } else {
+                let r = rules::resolve(index, runs, q);
+                let history = r
+                    .applied
+                    .iter()
+                    .map(|p| PassUp {
+                        to: public(&rules::recipient_of(p).expect("applied with a recipient")),
+                        recorded_in: session_ref(p),
+                        time: p.time.clone(),
+                    })
+                    .collect();
+                let status = match r.in_effect {
+                    Some(a) => Status::Closed(in_effect(ctx, index, a)),
+                    None if index.status(q) == "in-effect" => Status::Open,
+                    None => Status::NotOpen,
+                };
+                let addressee = public(r.history.last().expect("a question has a recipient"));
+                (history, addressee, status)
+            };
+            Question {
+                identity: rules::identity(q),
+                raiser: session_ref(q),
+                id: q.id.clone(),
+                relation,
+                need: rules::need_of(q).to_string(),
+                label: rules::label_of(q).map(str::to_string),
+                state: rules::subject_str(q, "state").map(str::to_string),
+                time: q.time.clone(),
+                recipient,
+                history,
+                addressee,
+                status,
+                unreadable: unreadable_at(index, holders, &q.session.id),
+            }
+        })
+        .collect()
+}
+
+fn in_effect(ctx: &Ctx, index: &Index, a: &body::DecisionBody) -> InEffect {
+    let reading = a.prompt.as_ref().map(|_| {
+        if index
+            .holders(a)
+            .iter()
+            .any(|h| standing::verified_in(ctx, h, a))
+        {
+            Reading::Verified
+        } else {
+            Reading::Remote
+        }
+    });
+    InEffect {
+        outcome: match a.outcome.as_str() {
+            "answered" => Outcome::Answered,
+            "settled" => Outcome::Settled,
+            _ => Outcome::Withdrawn,
+        },
+        decider: if rules::person_handle(a).is_some() {
+            DeciderKind::Person
+        } else {
+            DeciderKind::Session
+        },
+        session: session_ref(a),
+        id: a.id.clone(),
+        time: a.time.clone(),
+        reading,
+    }
+}
+
+/// What the read couldn't use in the sessions holding records aimed at
+/// the raiser whose session id is `target`.
+fn unreadable_at(
+    index: &Index,
+    holders: &BTreeMap<String, Vec<String>>,
+    target: &str,
+) -> Vec<Unreadable> {
+    let mut out = Vec::new();
+    for s in holders.get(target).into_iter().flatten() {
+        for e in index.session_entries(s).into_iter().flatten() {
+            if let Entry::Unreadable {
+                session,
+                id,
+                reason,
+            } = e
+            {
+                out.push(Unreadable {
+                    session: session.clone(),
+                    id: id.clone(),
+                    reason: reason_of(reason),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Load what the rules ask for and ask again, until they ask for nothing
+/// more. A lookup of every session is honoured only once nothing narrower
+/// is asked, so a lookup that a narrower load answers never reads the
+/// whole store.
+fn read_in(ctx: &Ctx, session: &str) -> Result<(Vec<String>, Vec<Question>), Reason> {
+    let local = local_sessions(ctx)?;
+    let runs = Runs::new(ctx);
+    let run = runs.stands_for(session);
+    let mut loaded = Loaded {
+        full: run.iter().cloned().collect(),
+        ..Loaded::default()
+    };
+    loop {
+        let (index, holders) = build(ctx, &local, &loaded)?;
+        let questions = questions(ctx, &index, &runs, &run, &holders);
+        let asked = index.asked();
+        if asked.is_empty() {
+            return Ok((run, questions));
+        }
+        if asked.sessions.is_empty() && asked.targets.is_empty() {
+            loaded.all = true;
+        }
+        loaded.full.extend(asked.sessions);
+        loaded.targets.extend(asked.targets);
+    }
 }

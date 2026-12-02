@@ -79,6 +79,7 @@ pub mod reasons {
 /// reversal sits in the reverser's anchor (R4). Times compare as strings,
 /// which orders them correctly only because every writer stamps
 /// fixed-width RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+// BEGIN koto-session-reader copy: session_questions/standing.rs
 fn race_key(b: &DecisionBody) -> (&str, &str, &str, &str) {
     (&b.time, reverser_of(b), &b.id, &b.session.name)
 }
@@ -119,6 +120,7 @@ pub fn winner<'a>(
 fn same(a: &DecisionBody, b: &DecisionBody) -> bool {
     a.session.name == b.session.name && a.id == b.id
 }
+// END koto-session-reader copy
 
 fn reference(b: &DecisionBody) -> BasisRef {
     BasisRef {
@@ -192,6 +194,7 @@ struct Got {
     ids: std::cell::RefCell<BTreeMap<String, Option<String>>>,
 }
 
+// BEGIN koto-session-reader copy: session_questions/standing.rs
 /// The bucket reads a lazy index's lookups asked for and it didn't hold.
 #[derive(Default)]
 struct Asked {
@@ -205,6 +208,7 @@ impl Asked {
         self.sessions.is_empty() && self.targets.is_empty() && !self.all
     }
 }
+// END koto-session-reader copy
 
 /// How many bucket listings [`Index::printing`] makes at once, so one read
 /// doesn't send a store's worth of listings together.
@@ -256,11 +260,13 @@ fn concurrently<J: Sync, R: Send>(jobs: Vec<J>, run: impl Fn(&J) -> R + Sync) ->
 /// `decisions_through` is below its id, or is `null` (R37). Decision ids
 /// are fixed-width digits, so their byte order is the order a session
 /// recorded them in.
+// BEGIN koto-session-reader copy: session_questions/standing.rs
 fn past_cutoff(cutoffs: &BTreeMap<String, Option<String>>, body: &DecisionBody) -> bool {
     cutoffs
         .get(&body.session.name)
         .is_some_and(|through| through.as_deref().is_none_or(|t| body.id.as_str() > t))
 }
+// END koto-session-reader copy
 
 impl Index {
     /// Read every session in the local store. With `remote` set, under the
@@ -589,6 +595,7 @@ impl Index {
         }
     }
 
+    // BEGIN koto-session-reader copy: session_questions/standing.rs
     /// An index over sessions already read.
     pub fn from_sessions(sessions: BTreeMap<String, Vec<Entry>>) -> Self {
         Self::from_sessions_cut(sessions, BTreeMap::new())
@@ -777,6 +784,7 @@ impl Index {
             _ => "in-effect",
         }
     }
+    // END koto-session-reader copy
 
     /// An entry as `list` and `show` print it: the stored decision, its
     /// status, and what R20 and R21 add: the winning reversal of a reversed
@@ -1051,6 +1059,7 @@ fn show_from(
 /// session `holder`'s directory: the host-local note there lists it,
 /// sealed to this host's identity (DESIGN-decision-record.md, "A person's
 /// answer and the question content area").
+// BEGIN koto-session-reader copy: session_questions/standing.rs
 pub fn verified_in(backend: &Backend, holder: &str, body: &DecisionBody) -> bool {
     super::prompt::verified_here(
         crate::koto_home::koto_home().as_deref(),
@@ -1059,6 +1068,7 @@ pub fn verified_in(backend: &Backend, holder: &str, body: &DecisionBody) -> bool
         body,
     )
 }
+// END koto-session-reader copy
 
 /// Where a reversal is recorded and the standing it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1437,12 +1447,14 @@ pub fn record_lost(
 
 /// The session a decider entered through: the deciding session for a
 /// session, the session that ran a check, a person's entering session.
+// BEGIN koto-session-reader copy: session_questions/standing.rs
 fn entered_through(decider: &Decider) -> &str {
     match decider {
         Decider::Session { session, .. } | Decider::Check { session, .. } => &session.value,
         Decider::Person { entering, .. } => &entering.session.value,
     }
 }
+// END koto-session-reader copy
 
 /// R19's repeat check: for each reversal entered through `session` that
 /// now loses to another reversal on this host, record in `session` the

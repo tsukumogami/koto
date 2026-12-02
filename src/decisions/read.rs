@@ -31,6 +31,7 @@ fn status_of(body: &DecisionBody) -> &'static str {
 /// the integrity checks [`read_session`] makes, which `detail` names.
 pub const UNREADABLE_REASON: &str = "integrity";
 
+// BEGIN koto-session-reader copy: session_questions/store.rs
 #[derive(Debug, Clone)]
 pub enum Entry {
     Decision(Box<DecisionBody>),
@@ -40,6 +41,7 @@ pub enum Entry {
         reason: String,
     },
 }
+// END koto-session-reader copy
 
 impl Entry {
     pub fn to_json(&self) -> Value {
@@ -98,6 +100,7 @@ pub(crate) fn session_id(backend: &Backend, session: &str, remote: bool) -> Opti
 /// The session id `session`'s copy was imported from, as its
 /// `koto/imported-from` records it in this host's copy. A body carrying
 /// that id was carried by the import and reads as the session's own.
+// BEGIN koto-session-reader copy: session_questions/store.rs
 fn imported_from_id(backend: &Backend, session: &str) -> Option<String> {
     let path = backend
         .session_dir(session)
@@ -111,6 +114,7 @@ fn imported_from_id(backend: &Backend, session: &str) -> Option<String> {
     let record: crate::session::hierarchy::ImportedFrom = serde_json::from_slice(&bytes).ok()?;
     Some(record.from_session_id).filter(|id| !id.is_empty())
 }
+// END koto-session-reader copy
 
 /// Every decision in `session`'s two areas, readable or not, after the
 /// integrity checks: a file whose name isn't a decision id, an id in both
@@ -149,6 +153,7 @@ pub fn read_listed(
 /// only when the listing holds an entry, so a caller that reads one
 /// session many times can resolve its id once, and an empty listing never
 /// reaches the bucket for it (koto#841).
+// BEGIN koto-session-reader copy: session_questions/store.rs
 pub(crate) fn read_listed_as(
     backend: &Backend,
     session: &str,
@@ -252,6 +257,7 @@ pub(crate) fn read_listed_as(
     }
     out
 }
+// END koto-session-reader copy
 
 /// The filters R14 names; every one given must hold (AND).
 #[derive(Debug, Clone, Default)]
@@ -374,6 +380,8 @@ pub fn local_sessions(backend: &Backend) -> Vec<String> {
 
 /// Strip control and terminal escape characters from text read from a
 /// session, for an error message.
+// BEGIN koto-session-reader copy: session_questions/store.rs
 fn sanitize(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(64).collect()
 }
+// END koto-session-reader copy

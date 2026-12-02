@@ -6,6 +6,7 @@ use crate::session::SessionBackend;
 const PREFIX: &str = "koto-";
 const SUFFIX: &str = ".state.jsonl";
 
+// BEGIN koto-session-reader copy: session_questions/body.rs
 /// Maximum allowed workflow name length.
 const MAX_NAME_LENGTH: usize = 255;
 
@@ -69,6 +70,7 @@ pub fn validate_workflow_name(name: &str) -> Result<(), String> {
 
     Ok(())
 }
+// END koto-session-reader copy
 
 /// Return the canonical state file path for a workflow named `name` in `dir`.
 ///

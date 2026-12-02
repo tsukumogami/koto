@@ -30,6 +30,7 @@ use super::{
 };
 use crate::session::Backend;
 
+// BEGIN koto-session-reader copy: session_questions/store.rs
 /// Where a decision file sits.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Area {
@@ -258,6 +259,7 @@ pub fn list_local(ctx_dir: &Path) -> Listing {
     }
     listing
 }
+// END koto-session-reader copy
 
 /// A decision object as the bucket holds it: its context key, and its bytes
 /// or why they couldn't be read.

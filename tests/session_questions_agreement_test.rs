@@ -8,16 +8,20 @@
 //! where a session directory can't be stat'ed, and writes nothing.
 //!
 //! Every test runs the real binary with `HOME`, `KOTO_HOME` and
-//! `KOTO_SESSIONS_BASE` in its own temporary directory. A person's answer
-//! is recorded from the accepted fixture under `tests/fixtures/prompt/`,
-//! the way `tests/decisions_precedence_test.rs` does.
+//! `KOTO_SESSIONS_BASE` in its own temporary directory, and its environment
+//! cleared down to those and `PATH` ([`Env::run_env`] checks it), so no run
+//! can reach a store or a file outside that directory. Nothing here writes
+//! under the user's real `~/.claude`, so no test records a verified person
+//! answer: koto reads the harness record that verifies one only there. The
+//! crate's person-answer path is pinned to koto's text by
+//! `tests/session_questions_pin_test.rs` and serializes bodies as koto does
+//! (`a_body_koto_wrote_serializes_back_to_its_bytes`); koto's own tests cover
+//! the person-answer behaviour.
 
 #![cfg(unix)]
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
-#[path = "support/prompt_fixture.rs"]
-mod prompt_fixture;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,17 +31,7 @@ use assert_fs::TempDir;
 use koto_session_reader::session_questions::{
     self as sq, DeciderKind, Outcome, QuestionsRead, Reading, Reason, Recipient, Relation, Status,
 };
-use prompt_fixture as fx;
 use serde_json::{json, Value};
-
-const CLEARED_ENV: [&str; 6] = [
-    "CLAUDE_CODE_SESSION_ID",
-    "KOTO_ANCHOR",
-    "KOTO_AGENT_ID",
-    "KOTO_RUN_MODE",
-    "KOTO_AUTHORITY",
-    "KOTO_TEST_DECISIONS_FAULT",
-];
 
 const TEMPLATE: &str = r#"---
 name: work
@@ -76,10 +70,8 @@ const POSITIONS: [&str; 5] = [
 ];
 
 struct Env {
-    _records: fx::Records,
     _tmp: TempDir,
     root: PathBuf,
-    calls: std::cell::Cell<u32>,
 }
 
 struct Out {
@@ -95,14 +87,12 @@ impl Out {
     }
 }
 
-/// A raised question: its session, id, the session's id and the prompt
-/// header its content was given.
+/// A raised question: its session, id and the session's id.
 #[derive(Clone)]
 struct Q {
     session: String,
     id: String,
     session_id: String,
-    header: String,
 }
 
 impl Q {
@@ -119,22 +109,23 @@ impl Env {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         std::fs::write(root.join("work.md"), TEMPLATE).unwrap();
-        Env {
-            _records: fx::Records::new(),
-            _tmp: tmp,
-            root,
-            calls: std::cell::Cell::new(0),
-        }
+        Env { _tmp: tmp, root }
     }
 
     fn sessions(&self) -> PathBuf {
         self.root.join("sessions")
     }
 
+    /// Run koto with its environment cleared down to `PATH` and the three
+    /// variables that point it at this test's temporary directory, plus
+    /// `envs`. It fails the test when anything else named `KOTO_*` or
+    /// `CLAUDE*` would reach the child, so no run can reach a live store or
+    /// a host session.
     fn run_env(&self, envs: &[(&str, &str)], args: &[&str]) -> Out {
-        let mut cmd = koto_command::koto_std();
-        for name in CLEARED_ENV {
-            cmd.env_remove(name);
+        let mut cmd = std::process::Command::new(koto_command::koto_bin());
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
         }
         for (k, v) in envs {
             cmd.env(k, v);
@@ -143,6 +134,15 @@ impl Env {
         cmd.env("HOME", self.root.join("home"));
         cmd.env("KOTO_HOME", self.root.join("home"));
         cmd.env("KOTO_SESSIONS_BASE", self.sessions());
+        let allowed = ["PATH", "HOME", "KOTO_HOME", "KOTO_SESSIONS_BASE"];
+        for (name, _) in cmd.get_envs() {
+            let name = name.to_string_lossy();
+            assert!(
+                allowed.contains(&name.as_ref())
+                    || !(name.starts_with("KOTO_") || name.starts_with("CLAUDE")),
+                "{name} would reach koto"
+            );
+        }
         cmd.args(args);
         let output = cmd.output().unwrap();
         Out {
@@ -201,39 +201,17 @@ impl Env {
         out
     }
 
-    /// Raise `question` in `name` to `recipient` with the content the
-    /// accepted fixture shows stored for it, so a person can answer it.
+    /// Raise `question` in `name` to `recipient`, with a label.
     fn raise(&self, name: &str, question: &str, recipient: &str) -> Q {
-        let lines = fx::lines("accepted");
-        let (shown, labels) = fx::shown(&lines, 1);
-        let content = fx::content(&shown, &labels);
-        let packet = format!("packet={}", fx::packet(&content));
         let label = format!("label=label of {question}");
-        let out = self
-            .escalate(name, question, recipient, &[&packet, &label])
-            .json();
-        let id = out["id"].as_str().unwrap().to_string();
-        let file = self.root.join(format!("content-{name}-{id}"));
-        std::fs::write(&file, &content).unwrap();
-        let written = self
-            .ok(&[
-                "decisions",
-                "content",
-                "write",
-                name,
-                &id,
-                "--file",
-                file.to_str().unwrap(),
-            ])
-            .json();
+        let out = self.escalate(name, question, recipient, &[&label]).json();
         Q {
             session: name.to_string(),
-            id,
+            id: out["id"].as_str().unwrap().to_string(),
             session_id: out["decision"]["session"]["id"]
                 .as_str()
                 .unwrap()
                 .to_string(),
-            header: written["prompt_header"].as_str().unwrap().to_string(),
         }
     }
 
@@ -247,7 +225,6 @@ impl Env {
                 .as_str()
                 .unwrap()
                 .to_string(),
-            header: String::new(),
         }
     }
 
@@ -287,35 +264,6 @@ impl Env {
         ];
         args.extend_from_slice(extra);
         self.answer(q, in_session, &args)
-    }
-
-    /// `person:owner`'s answer to `q`, recorded in `in_session` from a
-    /// fresh copy of the accepted fixture.
-    fn person(&self, q: &Q, in_session: &str) -> String {
-        let n = self.calls.get() + 1;
-        self.calls.set(n);
-        let call = format!("toolu_ZQXMARKERcall{n:012}");
-        let lines = fx::with_call(&fx::lines("accepted"), &call);
-        let harness = fx::harness();
-        fx::install(&harness, &fx::render(&lines, &harness, &[&q.header]));
-        let pointer = format!("{harness}/{call}/1");
-        let out = self.run_env(
-            &[("CLAUDE_CODE_SESSION_ID", harness.as_str())],
-            &[
-                "decisions",
-                "answer",
-                &q.session,
-                &q.id,
-                "--in",
-                in_session,
-                "--by",
-                "person:owner",
-                "--prompt",
-                &pointer,
-            ],
-        );
-        assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
-        out.json()["id"].as_str().unwrap().to_string()
     }
 
     fn readdress(&self, q: &Q, in_session: &str, to: &str) -> String {
@@ -578,7 +526,6 @@ struct Store {
     answered: Q,
     settled: Q,
     withdrawn: Q,
-    person: Q,
     legacy: Q,
     reversed: Q,
 }
@@ -597,8 +544,6 @@ fn store(env: &Env) -> Store {
     env.settle(&settled, "worker", &["--evidence", "event:worker:1"]);
     let withdrawn = env.raise("worker", "withdrawn", "session:manager");
     env.withdraw(&withdrawn, "worker", "no longer needed");
-    let person = env.raise("worker", "person", "person:owner");
-    env.person(&person, "other-lead");
     let legacy = env.raise_legacy("worker", "legacy", "manager");
     let reversed = env.raise("worker", "reversed", "session:manager");
     env.reverse(&reversed, "manager");
@@ -609,7 +554,6 @@ fn store(env: &Env) -> Store {
         answered,
         settled,
         withdrawn,
-        person,
         legacy,
         reversed,
     }
@@ -629,7 +573,6 @@ fn every_question_a_session_raised_agrees_with_koto() {
         &s.answered,
         &s.settled,
         &s.withdrawn,
-        &s.person,
         &s.legacy,
         &s.reversed,
     ]
@@ -678,12 +621,41 @@ fn every_question_a_session_raised_agrees_with_koto() {
         outcome(&s.withdrawn),
         (Outcome::Withdrawn, DeciderKind::Session, "worker".into())
     );
-    assert_eq!(
-        outcome(&s.person),
-        (Outcome::Answered, DeciderKind::Person, "other-lead".into())
-    );
     assert!(find(&qs, &s.legacy).recipient.is_legacy());
     assert_eq!(find(&qs, &s.reversed).status, Status::NotOpen);
+}
+
+/// The issue's bar: a question `koto decisions open` lists as open is never
+/// one the read calls closed, from any session that reads it.
+#[test]
+fn a_question_koto_lists_open_is_never_read_closed() {
+    let env = Env::new();
+    let s = store(&env);
+    let mut listed: Vec<String> = Vec::new();
+    for at in ["manager", "director", "worker", "other-lead"] {
+        listed.extend(env.open_at(at));
+    }
+    listed.extend(env.open_person("owner"));
+    listed.sort();
+    listed.dedup();
+    // The store holds open questions waiting on a session and on a person.
+    assert!(listed.contains(&s.raised.identity()), "{listed:?}");
+    assert!(listed.contains(&s.up_twice.identity()), "{listed:?}");
+    for reader in ["worker", "manager", "director"] {
+        let (_, qs, _) = env.read(reader);
+        for q in &qs {
+            if listed.contains(&q.identity) {
+                assert_eq!(
+                    q.status,
+                    Status::Open,
+                    "{} lists {} as open; the read from {reader} says {:?}",
+                    "koto decisions open",
+                    q.identity,
+                    q.status
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -756,6 +728,49 @@ fn the_read_writes_nothing() {
         env.read(p);
     }
     assert_eq!(env.snapshot_all(), all0);
+}
+
+/// Every decision body koto wrote in the scratch store, an answered
+/// question's answer among them, parses through the crate's copy of the
+/// body types and serializes back to koto's bytes. The crate checks a
+/// person's answer against a seal over exactly those bytes, so a copy that
+/// dropped, renamed or reordered a field would fail here.
+#[test]
+fn a_body_koto_wrote_serializes_back_to_its_bytes() {
+    let env = Env::new();
+    store(&env);
+    let q = env.raise("worker", "sealed", "session:manager");
+    let answer = env.say(&q, "manager", "yes");
+    let answer_file = env
+        .aimed("manager", &q, &answer)
+        .strip_prefix(env.sessions())
+        .unwrap()
+        .to_path_buf();
+
+    let mut checked = Vec::new();
+    for (rel, bytes) in env.snapshot_all() {
+        let in_area = rel.components().any(|c| c.as_os_str() == "koto")
+            && rel
+                .components()
+                .any(|c| c.as_os_str() == "decisions" || c.as_os_str() == "aimed");
+        if !in_area {
+            continue;
+        }
+        let stored = bytes
+            .strip_suffix(b"\n")
+            .unwrap_or_else(|| panic!("{} doesn't end in a newline", rel.display()));
+        let again = sq::reserialize_stored_body(&bytes)
+            .unwrap_or_else(|e| panic!("{} doesn't parse: {e}", rel.display()));
+        assert_eq!(
+            String::from_utf8_lossy(&again),
+            String::from_utf8_lossy(stored),
+            "{}",
+            rel.display()
+        );
+        checked.push(rel);
+    }
+    assert!(checked.contains(&answer_file), "{checked:?}");
+    assert!(checked.len() > 10, "{checked:?}");
 }
 
 #[test]

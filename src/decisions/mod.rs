@@ -66,6 +66,7 @@ pub const AREAS: [&str; 3] = [DECISIONS_AREA, AIMED_AREA, PACKS_AREA];
 /// write-once as they are.
 pub const PACKETS_AREA: &str = "koto/packets";
 
+// BEGIN koto-session-reader copy: session_questions/body.rs
 /// How many digits a decision id has.
 pub const ID_WIDTH: usize = 12;
 
@@ -105,6 +106,7 @@ pub fn is_write_once_key(key: &str) -> bool {
 pub fn is_decision_id(id: &str) -> bool {
     id.len() == ID_WIDTH && id.bytes().all(|b| b.is_ascii_digit())
 }
+// END koto-session-reader copy
 
 /// The id `n` formats to.
 pub fn format_id(n: u64) -> String {

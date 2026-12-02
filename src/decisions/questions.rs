@@ -95,6 +95,7 @@ pub mod reasons {
     pub const SKIPPED: &str = "skipped";
 }
 
+// BEGIN koto-session-reader copy: session_questions/rules.rs
 /// A question's identity: `<raiser's session id>/<decision id>`.
 pub fn identity(body: &DecisionBody) -> String {
     format!("{}/{}", body.session.id, body.id)
@@ -736,6 +737,7 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
         in_effect,
     }
 }
+// END koto-session-reader copy
 
 /// The closing entry in effect on `question` (an `answered`, `settled` or
 /// `withdrawn` answer that counts and wins under [`resolve`]), or `None`
