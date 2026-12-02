@@ -153,6 +153,10 @@ pub struct SessionFacts {
     /// header id is the target, when that session is in the store. A
     /// reversal, or a file that can't be read as a decision, is none.
     pub aimed: Vec<AimedFact>,
+    /// Every directory name under `koto/aimed/` holding a file, whatever
+    /// the file is: the targets this session holds any record aimed at,
+    /// so a read of one target's records reads only their holders.
+    pub aimed_targets: BTreeSet<String>,
     /// Whether the session holds any file under `koto/decisions/`, so it
     /// may have raised a question the retention engine must ask about.
     pub holds_decisions: bool,
@@ -459,6 +463,12 @@ impl SessionFacts {
 
         self.holds_decisions = files.keys().any(|k| k.starts_with(DECISIONS_PREFIX));
         for (key, path) in &files {
+            if let Some((target, _)) = key
+                .strip_prefix(AIMED_PREFIX)
+                .and_then(|r| r.split_once('/'))
+            {
+                self.aimed_targets.insert(target.to_string());
+            }
             if let Some(fact) = aimed_fact(key, path) {
                 self.aimed.push(fact);
             }

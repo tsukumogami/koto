@@ -1089,9 +1089,14 @@ pub fn handle_identity(backend: &Backend, name: &str, json: bool) -> Result<()> 
 /// Handle `koto session hierarchy <name> [--json]`: judge the hierarchy
 /// `name` belongs to and print the verdict, its members and the settings.
 ///
-/// Reads the local sessions directory directly and writes nothing; under
-/// the cloud backend the bucket is asked only about the pins the scan read
-/// (one check each), and no other session's data is listed or read from it.
+/// Reads the local sessions directory directly and writes nothing. The one
+/// read that grows with the store is a light scan of every session (its
+/// header line, its `koto/` context listing and a check for its
+/// superseded-by marker); whole logs and decisions
+/// are read only for the hierarchy's members and what judging them needs
+/// (koto#843). Under the cloud backend the bucket is asked only about the
+/// pins of the sessions the judgment looks at (one check each), and no
+/// other session's data is listed or read from it.
 /// A malformed name or retention setting exits 2, as does a name
 /// with no session; a sessions directory that can't be listed exits 3.
 ///
@@ -1120,16 +1125,18 @@ pub fn handle_hierarchy(backend: &Backend, name: &str, json: bool) -> Result<()>
             super::EXIT_INFRASTRUCTURE,
         )
     });
-    // Under the cloud backend, each pin the scan read is checked in the
-    // bucket, so one released on another host isn't shown as in force.
-    crate::session::pin::reconcile(backend, &mut graph);
+    // Under the cloud backend, each pin the judgment looks at is checked in
+    // the bucket, so one released on another host isn't shown as in force.
+    let reach: Vec<String> = graph.reach(name, &Scope::Whole).into_iter().collect();
+    crate::session::pin::reconcile_among(backend, &mut graph, &reach);
     if !graph.contains(name) {
         fail(
             format!("session '{name}' does not exist"),
             super::EXIT_CALLER_ERROR,
         );
     }
-    let mut judge = Judge::new(&graph, settings.clone(), std::time::SystemTime::now());
+    // Decisions are read for this hierarchy only, never the whole store's.
+    let mut judge = Judge::new(&graph, settings.clone(), std::time::SystemTime::now()).scoped();
     let judgment = judge
         .judge(name, &Scope::Whole)
         .unwrap_or_else(|e| fail(format!("{e:#}"), super::EXIT_INFRASTRUCTURE));

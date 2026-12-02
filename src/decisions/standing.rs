@@ -160,6 +160,17 @@ struct Lazy {
     asked: std::cell::RefCell<Asked>,
 }
 
+/// What [`Index::printing_local`] read to reach its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LocalReads {
+    /// Sessions whose decisions were read in full.
+    pub sessions_read: usize,
+    /// Whether a lookup needed every local session read in full.
+    pub all: bool,
+    /// Times `print` ran.
+    pub passes: usize,
+}
+
 /// The bucket listings [`Index::printing`] has made so far.
 #[derive(Default)]
 struct Got {
@@ -360,6 +371,99 @@ impl Index {
             // can't be read, and its answer is the last.
             if before == (got.full.len(), got.swept, got.indexed.len(), got.all) {
                 return out;
+            }
+        }
+    }
+
+    /// What `print` makes of the index [`Self::scan`] gives over the local
+    /// store, reading in full only the sessions its lookups need
+    /// (koto#843). The first pass reads the sessions in `seed`; each later
+    /// one adds what the last asked for through the `need_*` hooks: a
+    /// session it looked up, the holders of the records aimed at a target
+    /// it looked up (`holders_of`, from a light scan of each session's
+    /// `koto/aimed/` listing, plus every local session `listed` says that
+    /// scan could not list), or every local session. `print` runs again
+    /// until it asks for nothing more, so on valid data its answer is the
+    /// full scan's, and a record the light scan can't place is read
+    /// anyway. Every local session's supersede marker is read, as the full
+    /// scan reads it, so a fence counts wherever its session is.
+    pub fn printing_local<T>(
+        backend: &Backend,
+        seed: &std::collections::BTreeSet<String>,
+        holders_of: impl Fn(&str) -> Vec<String>,
+        listed: impl Fn(&str) -> bool,
+        print: impl Fn(&Index) -> T,
+    ) -> (T, LocalReads) {
+        use std::collections::BTreeSet;
+        let local = read::local_sessions(backend);
+        let local_set: BTreeSet<&str> = local.iter().map(String::as_str).collect();
+        let mut cutoffs = BTreeMap::new();
+        for s in &local {
+            if let Ok(Some(m)) = marker::read(&backend.session_dir(s).join("ctx")) {
+                cutoffs.insert(s.clone(), m.decisions_through);
+            }
+        }
+        let unlisted: Vec<String> = local.iter().filter(|s| !listed(s)).cloned().collect();
+        let mut read_in_full: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+        let mut want: BTreeSet<String> = seed.clone();
+        let mut indexed: BTreeSet<String> = BTreeSet::new();
+        let mut all = false;
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            for s in &want {
+                if !read_in_full.contains_key(s) {
+                    let entries = if local_set.contains(s.as_str()) {
+                        read::read_session_with(backend, s, false)
+                    } else {
+                        read::read_session(backend, s)
+                    };
+                    read_in_full.insert(s.clone(), entries);
+                }
+            }
+            // Every local session is in the index, the unread ones empty,
+            // so a lookup of one asks for it as a lookup of a bucket
+            // session a lazy cloud index hasn't listed does.
+            let sessions = local
+                .iter()
+                .map(|s| (s.clone(), read_in_full.get(s).cloned().unwrap_or_default()))
+                .collect();
+            let mut index = Self::from_sessions_cut(sessions, cutoffs.clone());
+            index.extra = read_in_full
+                .iter()
+                .filter(|(s, _)| !local_set.contains(s.as_str()))
+                .map(|(s, e)| (s.clone(), e.clone()))
+                .collect();
+            index.lazy = Some(Lazy {
+                full: read_in_full.keys().cloned().collect(),
+                swept: false,
+                indexed: indexed.clone(),
+                all,
+                asked: Default::default(),
+            });
+            let out = print(&index);
+            let asked = index.lazy.map(|l| l.asked.into_inner()).unwrap_or_default();
+            let before = (want.len(), indexed.len(), all);
+            want.extend(asked.sessions);
+            for t in asked.targets {
+                if indexed.insert(t.clone()) {
+                    want.extend(holders_of(&t));
+                    want.extend(unlisted.iter().cloned());
+                }
+            }
+            if asked.all && !all {
+                all = true;
+                want.extend(local.iter().cloned());
+            }
+            if before == (want.len(), indexed.len(), all) {
+                return (
+                    out,
+                    LocalReads {
+                        sessions_read: read_in_full.len(),
+                        all,
+                        passes,
+                    },
+                );
             }
         }
     }
@@ -628,6 +732,14 @@ impl Index {
             (&a.time, &a.session.name, &a.id).cmp(&(&b.time, &b.session.name, &b.id))
         });
         out
+    }
+
+    /// The entries the scan read from local session directory `session`;
+    /// on a lazy index, what it has read so far, that session read in
+    /// full on its next pass.
+    pub fn session_entries(&self, session: &str) -> Option<&Vec<Entry>> {
+        self.need_session(session);
+        self.sessions.get(session)
     }
 
     /// Every session the scan read, with its entries; on a lazy index,

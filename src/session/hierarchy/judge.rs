@@ -283,6 +283,28 @@ pub struct Judge<'g> {
     /// The questions each member's verified person's answers answer, read
     /// once per member that holds an aimed answer.
     answered: HashMap<String, Vec<String>>,
+    /// Set by [`Judge::scoped`]: decisions are read for the judged members
+    /// only, and these are the members already read.
+    scoped: Option<BTreeSet<String>>,
+    /// Sessions whose decisions a scoped judge read in full, and whether
+    /// one of its reads needed every session's.
+    decisions_read: usize,
+    decisions_all: bool,
+}
+
+/// What a judge read beyond the graph's light scan of every session: the
+/// work `koto session hierarchy` does that the store's size must not move
+/// (koto#843).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Work {
+    /// Sessions the graph scanned light: header line and `koto/` listing.
+    pub scanned_light: usize,
+    /// Sessions whose whole log or anchor record was read.
+    pub inspected: usize,
+    /// Sessions whose decisions were read in full.
+    pub decisions_read: usize,
+    /// Whether a decisions read needed every session's.
+    pub decisions_all: bool,
 }
 
 impl<'g> Judge<'g> {
@@ -299,7 +321,74 @@ impl<'g> Judge<'g> {
             components: HashMap::new(),
             open: None,
             answered: HashMap::new(),
+            scoped: None,
+            decisions_read: 0,
+            decisions_all: false,
         }
+    }
+
+    /// This judge, reading decisions only for the members of the
+    /// hierarchies it judges, plus what deciding their questions needs
+    /// ([`crate::decisions::questions::open_among`]), where an unscoped
+    /// judge reads every session's once. Each verdict is the same; a judge
+    /// that judges the whole store (`prune`) gains nothing from it.
+    pub fn scoped(mut self) -> Self {
+        self.scoped = Some(BTreeSet::new());
+        self
+    }
+
+    /// What this judge has read so far beyond the graph's light scan.
+    pub fn work(&self) -> Work {
+        Work {
+            scanned_light: self.graph.names().count(),
+            inspected: self.states.len(),
+            decisions_read: self.decisions_read,
+            decisions_all: self.decisions_all,
+        }
+    }
+
+    /// On a scoped judge, read the open questions of each of `members`
+    /// holding decisions not read yet, in one read.
+    fn read_open_of(&mut self, members: &[String]) {
+        let Some(done) = &self.scoped else {
+            return;
+        };
+        let graph = self.graph;
+        let wanted: BTreeSet<String> = members
+            .iter()
+            .filter(|m| !done.contains(*m))
+            .filter(|m| graph.facts(m).is_some_and(|f| f.holds_decisions))
+            .cloned()
+            .collect();
+        let open = self.open.get_or_insert_with(BTreeMap::new);
+        if wanted.is_empty() {
+            return;
+        }
+        let mut holders: HashMap<&str, Vec<String>> = HashMap::new();
+        for name in graph.names() {
+            for t in graph.facts(name).into_iter().flat_map(|f| &f.aimed_targets) {
+                holders
+                    .entry(t.as_str())
+                    .or_default()
+                    .push(name.to_string());
+            }
+        }
+        let (found, reads) = crate::decisions::questions::open_among(
+            &crate::session::Backend::Local(LocalBackend::with_base_dir(
+                graph.base().to_path_buf(),
+            )),
+            &wanted,
+            |target| holders.get(target).cloned().unwrap_or_default(),
+            |s| {
+                graph
+                    .facts(s)
+                    .is_some_and(|f| f.problems.is_empty() && f.store_problems.is_empty())
+            },
+        );
+        open.extend(found);
+        self.decisions_read += reads.sessions_read;
+        self.decisions_all |= reads.all;
+        self.scoped.get_or_insert_with(BTreeSet::new).extend(wanted);
     }
 
     /// The questions answered by the person's answers member `name` holds
@@ -332,21 +421,24 @@ impl<'g> Judge<'g> {
 
     /// The open questions member `name` raised. The store's decisions are
     /// read once per command, and only when a judged member holds a
-    /// decision at all, so a hierarchy with none costs nothing new. What
+    /// decision at all, so a hierarchy with none costs nothing new; a
+    /// scoped judge read its members' already ([`Self::read_open_of`]). What
     /// counts as open is the open reads' own test
     /// (`crate::decisions::questions::is_open`).
     fn open_questions_of(&mut self, name: &str) -> Vec<String> {
         if !self.graph.facts(name).is_some_and(|f| f.holds_decisions) {
             return Vec::new();
         }
-        let base = self.graph.base().to_path_buf();
+        if self.open.is_none() {
+            let base = self.graph.base().to_path_buf();
+            self.open = Some(crate::decisions::questions::open_by_session(
+                &crate::session::Backend::Local(LocalBackend::with_base_dir(base)),
+            ));
+            self.decisions_all = true;
+        }
         self.open
-            .get_or_insert_with(|| {
-                crate::decisions::questions::open_by_session(&crate::session::Backend::Local(
-                    LocalBackend::with_base_dir(base),
-                ))
-            })
-            .get(name)
+            .as_ref()
+            .and_then(|open| open.get(name))
             .cloned()
             .unwrap_or_default()
     }
@@ -394,6 +486,7 @@ impl<'g> Judge<'g> {
         let mut release: Option<(SystemTime, String, CloseKind)> = None;
         let mut clamped = Vec::new();
         let mut pinned_members = BTreeMap::new();
+        self.read_open_of(&present);
 
         for m in &present {
             let state = self.state_of(m);
