@@ -46,15 +46,10 @@ pub mod read;
 pub mod standing;
 pub mod store;
 
-/// The area holding every decision not aimed at another session's decision.
-pub const DECISIONS_AREA: &str = "koto/decisions";
-
-/// The area holding decisions aimed at another session's decision, one
-/// directory per target session id.
-pub const AIMED_AREA: &str = "koto/aimed";
-
-/// Reserved for a later bulk format; guarded and held empty.
-pub const PACKS_AREA: &str = "koto/packs";
+pub use koto_session_reader::decisions::{
+    is_decision_area_key, is_decision_id, is_write_once_key, AIMED_AREA, DECISIONS_AREA,
+    FORMAT_VERSION, ID_WIDTH, MAX_AREA_ENTRIES, PACKS_AREA,
+};
 
 /// The three areas, as context-key prefixes without the trailing slash.
 pub const AREAS: [&str; 3] = [DECISIONS_AREA, AIMED_AREA, PACKS_AREA];
@@ -65,48 +60,6 @@ pub const AREAS: [&str; 3] = [DECISIONS_AREA, AIMED_AREA, PACKS_AREA];
 /// body, so the readers that iterate [`AREAS`] never see it, but it is as
 /// write-once as they are.
 pub const PACKETS_AREA: &str = "koto/packets";
-
-// BEGIN koto-session-reader copy: session_questions/body.rs
-/// How many digits a decision id has.
-pub const ID_WIDTH: usize = 12;
-
-/// The format version every body and every new output carries.
-pub const FORMAT_VERSION: u32 = 1;
-
-/// The most entries one area (or one aimed target directory) may hold. A
-/// reader treats a larger area as unreadable and a writer refuses to grow
-/// one past it, so a runaway session can't make itself unreadable to the
-/// sessions below it.
-pub const MAX_AREA_ENTRIES: usize = 100_000;
-
-/// Whether `key` lies in one of the three decision areas or the question
-/// content area, or names an area root itself. The first component is compared case-insensitively, as
-/// [`crate::session::links::is_reserved_key`] does, so `KOTO/decisions/...`
-/// can't reach the same directory on a case-insensitive filesystem; the
-/// area component is compared the same way.
-pub fn is_decision_area_key(key: &str) -> bool {
-    let mut parts = key.split('/');
-    let first = parts.next().unwrap_or("");
-    let second = parts.next().unwrap_or("");
-    first.eq_ignore_ascii_case("koto")
-        && ["decisions", "aimed", "packs", "packets"]
-            .iter()
-            .any(|area| second.eq_ignore_ascii_case(area))
-}
-
-/// Whether `key` is one no writer may change or remove through a context
-/// store, koto's own included: a key in a decision area
-/// ([`is_decision_area_key`]) or the supersede marker
-/// ([`marker::is_marker_key`]), each compared case-insensitively.
-pub fn is_write_once_key(key: &str) -> bool {
-    is_decision_area_key(key) || marker::is_marker_key(key)
-}
-
-/// Whether `id` is a decision id: exactly [`ID_WIDTH`] ASCII digits.
-pub fn is_decision_id(id: &str) -> bool {
-    id.len() == ID_WIDTH && id.bytes().all(|b| b.is_ascii_digit())
-}
-// END koto-session-reader copy
 
 /// The id `n` formats to.
 pub fn format_id(n: u64) -> String {

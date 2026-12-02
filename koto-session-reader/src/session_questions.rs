@@ -384,10 +384,10 @@ fn build(
             Some(t) if !full => store::Wanted::Aimed(t),
             _ => store::Wanted::All,
         };
-        let listing = store::list_local(&ctx.root, &ctx_dir, &wanted);
-        for f in &listing.found {
+        let (listing, paths) = store::list_local(&ctx.root, &ctx_dir, &wanted);
+        for (f, path) in listing.found.iter().zip(&paths) {
             if f.bytes.is_some() {
-                ctx.opened(&f.path);
+                ctx.opened(path);
             }
         }
         let entries = store::read_listed_as(

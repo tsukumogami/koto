@@ -8,66 +8,14 @@
 //! manifest or a bucket object, so the session read and every session
 //! between it and the reader stay byte-identical.
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::body::DecisionBody;
 use super::chain;
-use super::is_decision_id;
-use super::store::{self, Area};
+use super::store;
 use crate::session::{Backend, SessionBackend};
 
-/// A decision's status as its body alone shows it, before any reversal
-/// is applied.
-fn status_of(body: &DecisionBody) -> &'static str {
-    if body.kind == "refused" {
-        "refused"
-    } else {
-        "in-effect"
-    }
-}
-
-/// One entry a read found: a readable decision, or something unreadable.
-/// The `reason` code an unreadable entry lists with: the file failed one of
-/// the integrity checks [`read_session`] makes, which `detail` names.
-pub const UNREADABLE_REASON: &str = "integrity";
-
-// BEGIN koto-session-reader copy: session_questions/store.rs
-#[derive(Debug, Clone)]
-pub enum Entry {
-    Decision(Box<DecisionBody>),
-    Unreadable {
-        session: String,
-        id: Option<String>,
-        reason: String,
-    },
-}
-// END koto-session-reader copy
-
-impl Entry {
-    pub fn to_json(&self) -> Value {
-        match self {
-            Entry::Decision(body) => json!({
-                "session": body.session.name,
-                "id": body.id,
-                "status": status_of(body),
-                "decision": body,
-            }),
-            Entry::Unreadable {
-                session,
-                id,
-                reason,
-            } => json!({
-                "session": session,
-                "id": id,
-                "status": "unreadable",
-                // `reason` is a code on every entry; what failed is in
-                // `detail`.
-                "reason": UNREADABLE_REASON,
-                "detail": reason,
-            }),
-        }
-    }
-}
+pub use koto_session_reader::decisions::entry::{Entry, UNREADABLE_REASON};
 
 /// The session id the local state file of `session` names, read with no
 /// lock and no pull.
@@ -153,111 +101,16 @@ pub fn read_listed(
 /// only when the listing holds an entry, so a caller that reads one
 /// session many times can resolve its id once, and an empty listing never
 /// reaches the bucket for it (koto#841).
-// BEGIN koto-session-reader copy: session_questions/store.rs
 pub(crate) fn read_listed_as(
     backend: &Backend,
     session: &str,
     listing: store::Listing,
     own_id: impl FnOnce() -> Option<String>,
 ) -> Vec<Entry> {
-    let unreadable = |id: Option<String>, reason: String| Entry::Unreadable {
-        session: session.to_string(),
-        id,
-        reason,
-    };
-    if let Some(problem) = listing.problem {
-        return vec![unreadable(None, problem)];
-    }
-    if listing.found.is_empty() {
-        return Vec::new();
-    }
-    let own_id = own_id();
-    let imported_id = imported_from_id(backend, session);
-
-    let mut seen_in: std::collections::BTreeMap<String, Vec<Area>> = Default::default();
-    for f in &listing.found {
-        seen_in
-            .entry(f.name.clone())
-            .or_default()
-            .push(f.area.clone());
-    }
-
-    let mut out = Vec::new();
-    for f in listing.found {
-        if !is_decision_id(&f.name) {
-            out.push(unreadable(
-                None,
-                format!(
-                    "'{}' in {:?} isn't a decision id",
-                    sanitize(&f.name),
-                    f.area
-                ),
-            ));
-            continue;
-        }
-        if seen_in.get(&f.name).is_some_and(|areas| areas.len() > 1) {
-            if seen_in[&f.name].first() == Some(&f.area) {
-                out.push(unreadable(
-                    Some(f.name.clone()),
-                    "the id appears in more than one area".to_string(),
-                ));
-            }
-            continue;
-        }
-        let checked = f
-            .bytes
-            .and_then(|bytes| DecisionBody::parse(&bytes))
-            .and_then(|body| {
-                if body.id != f.name {
-                    return Err("the body's id isn't its file name".to_string());
-                }
-                // A body an import carried names the source session.
-                let carried = imported_id.as_deref() == Some(body.session.id.as_str());
-                if body.session.name != session && !carried {
-                    return Err("the body names another session".to_string());
-                }
-                if !carried && own_id.as_deref().is_some_and(|id| id != body.session.id) {
-                    return Err("the body's session id isn't the session's".to_string());
-                }
-                match &f.area {
-                    Area::Aimed(target) => {
-                        let what = match body.kind.as_str() {
-                            "reverse" => "reversal",
-                            "answer" => "answer",
-                            "readdress" => "pass-up",
-                            _ => {
-                                return Err("an aimed decision is neither a reversal, an \
-                                            answer nor a pass-up"
-                                    .to_string())
-                            }
-                        };
-                        if body.target.as_ref().is_none_or(|t| &t.id != target) {
-                            return Err(format!(
-                                "the {what}'s target isn't the session it is filed under"
-                            ));
-                        }
-                    }
-                    Area::Decisions if body.kind == "reverse" => {
-                        return Err("a reversal sits outside koto/aimed/".to_string());
-                    }
-                    Area::Decisions if body.kind == "answer" => {
-                        return Err("an answer sits outside koto/aimed/".to_string());
-                    }
-                    Area::Decisions if body.kind == "readdress" => {
-                        return Err("a pass-up sits outside koto/aimed/".to_string());
-                    }
-                    Area::Decisions => {}
-                }
-                Ok(body)
-            });
-        match checked {
-            Ok(body) => out.push(Entry::Decision(Box::new(body))),
-            Err(reason) => out.push(unreadable(Some(f.name.clone()), reason)),
-        }
-    }
-    out
+    koto_session_reader::decisions::entry::read_listed_as(session, listing, own_id, || {
+        imported_from_id(backend, session)
+    })
 }
-// END koto-session-reader copy
 
 /// The filters R14 names; every one given must hold (AND).
 #[derive(Debug, Clone, Default)]
@@ -377,11 +230,3 @@ pub fn local_sessions(backend: &Backend) -> Vec<String> {
     names.sort();
     names
 }
-
-/// Strip control and terminal escape characters from text read from a
-/// session, for an error message.
-// BEGIN koto-session-reader copy: session_questions/store.rs
-fn sanitize(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(64).collect()
-}
-// END koto-session-reader copy
