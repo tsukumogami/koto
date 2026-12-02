@@ -234,6 +234,29 @@ fn a_branch_only_in_packed_refs_is_covered_by_packed_refs() {
     assert!(watched.build_rs, "build.rs should watch itself");
     watched.assert_watches(&repo.join(".git/HEAD"));
     watched.assert_watches(&repo.join(".git/packed-refs"));
+
+    // The first commit after packing writes the loose ref back and leaves
+    // HEAD and packed-refs alone. It must land in a watched directory, which
+    // cargo scans for files newer than the last run, so the script reruns.
+    git(
+        &repo,
+        &root,
+        &["commit", "-q", "--allow-empty", "-m", "after packing"],
+    );
+    let written = loose
+        .canonicalize()
+        .expect("the commit should write the loose branch ref");
+    let covering: Vec<_> = watched
+        .canonical()
+        .into_iter()
+        .filter(|p| p.is_dir() && written.starts_with(p))
+        .collect();
+    assert!(
+        !covering.is_empty(),
+        "the loose ref the first commit after packing writes ({}) is in no watched directory, so that commit wouldn't rerun build.rs; watched {:?}",
+        written.display(),
+        watched.paths
+    );
 }
 
 #[test]

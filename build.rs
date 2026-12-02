@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     // Version from git tags.
@@ -44,11 +44,23 @@ fn emit_rerun_paths() {
     if let Some(head) = run_git(&["rev-parse", "--git-path", "HEAD"]) {
         paths.push(PathBuf::from(head));
     }
-    // The branch HEAD points at: moves on a commit. Absent while the ref is
-    // packed, when packed-refs below covers it.
+    // The branch HEAD points at: its loose ref file moves on a commit.
     if let Some(branch) = run_git(&["symbolic-ref", "-q", "HEAD"]) {
         if let Some(path) = run_git(&["rev-parse", "--git-path", &branch]) {
-            paths.push(PathBuf::from(path));
+            let path = PathBuf::from(path);
+            if path.exists() {
+                paths.push(path);
+            } else if let Some(dir) = run_git(&["rev-parse", "--git-path", "refs/heads"])
+                .and_then(|heads| nearest_existing_dir(&path, &PathBuf::from(heads)))
+            {
+                // The branch is packed (after `git gc` or `pack-refs`), or
+                // unborn. The next commit writes its loose ref file, which
+                // doesn't exist yet and so can't be watched itself, and
+                // doesn't touch packed-refs. Watch the nearest directory
+                // that will hold it instead: cargo scans a watched directory
+                // for files newer than the last run.
+                paths.push(dir);
+            }
         }
     }
     // Tags, loose and packed, shared by every worktree of the repository.
@@ -61,6 +73,21 @@ fn emit_rerun_paths() {
     for path in paths.iter().filter(|p| p.exists()) {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+}
+
+/// The closest ancestor directory of `path` that exists, going no higher
+/// than `floor` (the `refs/heads` directory), so a slash-named branch such as
+/// `fix/x` is watched through `refs/heads/fix` when that directory is there.
+/// None when not even `floor` exists.
+fn nearest_existing_dir(path: &Path, floor: &Path) -> Option<PathBuf> {
+    let mut dir = path.parent()?;
+    while dir.starts_with(floor) {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        dir = dir.parent()?;
+    }
+    None
 }
 
 /// Derive a version string from git tags.
