@@ -1,8 +1,8 @@
 # static-checks.list - the suites of validate.yml's `static-checks` job
 #
 # One entry per job the `static-checks` job absorbed, named with that job's
-# former id, plus `run-suites-test`, the runner's own tests, and
-# `workflow-reservations-test`. Format (scripts/ci/run-suites.sh has the full rules):
+# former id, plus `run-suites-test`, the runner's own tests,
+# `workflow-reservations-test` and `run-tests-test`. Format (scripts/ci/run-suites.sh has the full rules):
 #
 #   <name> | <events> | <paths> | <flags> | <command>
 #
@@ -66,6 +66,11 @@ poll-forge-neutral | pr,push | * | - | scripts/check-poll-forge-neutral.sh && sc
 # as inline JSON, which harnesses refuse after a token-stripping prefix. The
 # test runs the check on the tree first, then on its fixtures.
 inline-evidence | pr,push | * | - | bash scripts/check-inline-evidence_test.sh
+
+# scripts/run-tests.sh's cargo test fallback runs every test binary after one
+# fails (--no-fail-fast). The test builds a throwaway two-binary crate
+# offline with nextest hidden, so it needs cargo, which the job installs.
+run-tests-test | pr,push | * | - | bash scripts/run-tests_test.sh
 
 # Keep this entry last: on a push it puts a released koto on PATH.
 tsuku-distributed-install | pr,push | * | - | bash scripts/ci/tsuku-distributed-install.sh

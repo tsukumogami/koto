@@ -50,7 +50,7 @@ commands below are listed without either prefix.
 - `scripts/run-evals.sh`, `scripts/run-evals_test.sh`, `scripts/classify-eval-session.py` ->
   `scripts/run-evals_test.sh` (the `run-evals` workflow's step)
 - `scripts/run-tests.sh`, `scripts/run-tests_test.sh` -> `bash scripts/run-tests_test.sh`
-  (`validate.yml`'s `run-tests-script` job; builds a throwaway crate offline, so it needs cargo)
+  (the `run-tests-test` entry of `scripts/ci/static-checks.list`; builds a throwaway crate offline, so it needs cargo)
 - `test/functional/**` -> `make -C test/functional test-functional` (not in PR CI: the Go feature suite)
 - `benches/**`, `Cargo.toml`, `Cargo.lock` -> `cargo bench --no-run` (not in PR CI: `cargo test` does not build bench targets)
 - `.tsuku-recipes/**` -> `tsuku validate .tsuku-recipes/koto.toml` (not in PR CI: CI's step calls `tsuku recipe validate`, a subcommand tsuku does not have, and skips; it checks structure only, so a download or checksum change passes it)
