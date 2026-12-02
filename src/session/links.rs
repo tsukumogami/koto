@@ -708,6 +708,7 @@ pub fn read_links(store: &dyn ContextStore, session: &str) -> anyhow::Result<Vec
     Ok(links)
 }
 
+// BEGIN koto-session-reader copy: session_questions/standing.rs
 /// The most supersede hops [`newest_member`] follows. A longer chain stops
 /// at the member reached by then.
 pub const MAX_SUPERSEDE_HOPS: usize = 64;
@@ -725,6 +726,7 @@ pub fn supersede_fence(
         .join(crate::session::state_file_name(session));
     crate::engine::persistence::read_fence(&path).ok().flatten()
 }
+// END koto-session-reader copy
 
 /// Where a superseded session's work went on: its own fence, and the newest
 /// member of its supersede chain.

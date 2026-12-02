@@ -991,6 +991,41 @@ If a signal sidecar becomes something readers rely on, it joins the promised
 read surface through the additive rule, and the guard keeps its reading in
 the crate read-only.
 
+### One session's questions
+
+`session_questions::read` gives a program what `koto decisions open` and
+`koto decisions show` say about the questions one session and the sessions
+it continues raised or passed up: each question's typed recipient, its
+addressee history, the addressee it waits on now, and whether it is open or
+which entry closes it. The program passes no rule of its own; the read
+judges open, counted and in effect by koto's rules.
+
+The one read that grows with the store is a light scan of every session:
+one listing of the sessions directory, then a stat of each session's state
+file and of its `ctx/koto/aimed/<raiser's session id>/` directory for each
+raiser in play; never its event log, its decision bodies or its markers.
+Everything else is read only for the sessions the questions involve: the
+run's members in full, the sessions the scan finds holding an aimed record
+(their area listings, the bodies under that aimed directory, their header
+line, imported-from record and host-verified note), the supersede markers
+that set fence cutoffs, and the decision a settle cites. koto#865 moves the
+scan onto koto's lazy local index, which reads each session's `koto/aimed/`
+listing once for every lookup.
+
+A session directory the read can't stat makes the whole read missing,
+never a partial answer. So does a lookup no key bounds: a pass-up whose
+question isn't in the session it names, which koto finds by searching
+every session. The read never does that search. An aimed record it can't read counts for nothing,
+as it does for koto, and the read lists it beside the question so a caller
+knows the status rests on what was left.
+
+The crate can't depend on koto, so it carries a copy of the question rules,
+the decision body types and the store reads they need. Each copied region
+is marked in koto, and `tests/session_questions_pin_test.rs` fails when one
+changes without the copy changing in the same pull request. koto#877 moves
+the rules into the crate, has koto call them from there, and drops the copy
+and the pin.
+
 ## Implementation Approach
 
 Each phase is one pull request, and each keeps `koto dashboard` unchanged.

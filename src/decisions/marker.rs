@@ -29,6 +29,7 @@ use super::{is_decision_id, FORMAT_VERSION};
 use crate::engine::persistence::SupersedeFence;
 use crate::engine::types::SupersedeActor;
 
+// BEGIN koto-session-reader copy: session_questions/store.rs
 /// The context key of the supersede marker, in the fenced session.
 pub const SUPERSEDED_BY_KEY: &str = "koto/superseded-by";
 
@@ -164,6 +165,7 @@ pub fn read(ctx_dir: &Path) -> Result<Option<SupersedeMarker>, String> {
         .map(Some)
         .map_err(|e| format!("its supersede marker {e}"))
 }
+// END koto-session-reader copy
 
 /// Read at most one byte past [`MAX_MARKER_BYTES`] from `path`, refusing a
 /// symlink swapped in since the `stat` and anything but a regular file on

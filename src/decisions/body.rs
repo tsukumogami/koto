@@ -10,6 +10,7 @@ use super::chain::ChainSnapshot;
 use super::decider::{Authority, Decider};
 use super::{is_decision_id, DecisionError, FORMAT_VERSION};
 
+// BEGIN koto-session-reader copy: session_questions/body.rs
 /// The largest body a writer stores or a reader parses.
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 
@@ -221,6 +222,7 @@ impl DecisionBody {
         Ok(body)
     }
 }
+// END koto-session-reader copy
 
 /// What a caller asked to record, before koto adds what it stamps itself.
 #[derive(Debug, Clone, Default)]
@@ -714,6 +716,7 @@ pub const RECIPIENT_KINDS: [&str; 3] = ["session", "anchor", "person"];
 /// is `session:<name>`, `anchor:<name>` or `person:<handle>` with a name or
 /// handle koto accepts, and untyped otherwise, which every recipient
 /// written before the types existed is.
+// BEGIN koto-session-reader copy: session_questions/body.rs
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recipient {
     Session(String),
@@ -738,6 +741,7 @@ impl Recipient {
         });
         typed.unwrap_or_else(|| Recipient::Untyped(value.to_string()))
     }
+    // END koto-session-reader copy
 
     /// The recipient as `show`, `list` and `open` print it: the kind and
     /// the name or handle as separate fields, so a caller compares fields

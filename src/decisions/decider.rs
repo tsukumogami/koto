@@ -26,6 +26,7 @@ pub const RUN_MODES: [&str; 3] = ["attended", "unattended", "unknown"];
 /// The surfaces a person decision can be entered through.
 pub const SURFACES: [&str; 3] = ["terminal", "forge", "relay"];
 
+// BEGIN koto-session-reader copy: session_questions/body.rs
 /// The longest handle or check name stored, in bytes.
 pub const MAX_HANDLE_BYTES: usize = 256;
 
@@ -200,6 +201,7 @@ pub struct Authority {
     pub dispatcher: String,
     pub run_mode: Sourced,
 }
+// END koto-session-reader copy
 
 /// The caller's decider flags.
 #[derive(Debug, Clone, Default)]
@@ -367,6 +369,7 @@ fn refuse_person_flags(flags: &Flags) -> Result<(), DecisionError> {
     Ok(())
 }
 
+// BEGIN koto-session-reader copy: session_questions/body.rs
 /// A handle or check name is stored as given, opaque, never looked up
 /// (R8); it only has to be non-empty, bounded and free of control
 /// characters.
@@ -375,6 +378,7 @@ pub(crate) fn check_handle(field: &str, value: &str) -> Result<(), DecisionError
         || value.len() > MAX_HANDLE_BYTES
         || value.chars().any(char::is_control)
     {
+        // END koto-session-reader copy
         return Err(DecisionError::invalid(
             field,
             format!(
