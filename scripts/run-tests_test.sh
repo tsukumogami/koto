@@ -97,11 +97,14 @@ if ! lock_out=$(cd "$CRATE" && CARGO_TARGET_DIR="$WORK/target" "$REAL_CARGO" gen
 fi
 
 # Runs the copied script in the crate with the shim first on PATH.
-# Sets rc and out (stdout and stderr together).
+# Sets rc and out (stdout and stderr together). Its arguments are extra
+# VAR=value assignments passed to env. CARGO_TERM_COLOR=never keeps cargo's
+# "Running" lines plain text, which the ordering check greps; CI sets it to
+# always, and the escape codes would hide the match.
 run_script() {
   rm -f "$WORK/marker"
   out=$(cd "$CRATE" && env PATH="$WORK/bin:$PATH" CARGO_TARGET_DIR="$WORK/target" \
-    RUN_TESTS_FIXTURE_MARKER="$WORK/marker" "$@" bash scripts/run-tests.sh 2>&1)
+    CARGO_TERM_COLOR=never RUN_TESTS_FIXTURE_MARKER="$WORK/marker" "$@" bash scripts/run-tests.sh 2>&1)
   rc=$?
 }
 
