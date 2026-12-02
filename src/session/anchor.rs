@@ -505,6 +505,21 @@ fn create_kind_session<S: SessionBackend + ?Sized>(
     execution_dir: Option<PathBuf>,
     extra: Vec<EventPayload>,
 ) -> Result<StateFileHeader, SessionError> {
+    create_marked_session(store, name, template, kind, execution_dir, extra, false)
+}
+
+/// [`create_kind_session`], with `holds_recorded` in the header when
+/// `holds_recorded` is true: the mark of an anchor opened as `new` or as a
+/// successor by a build whose [`hold`] records holds pointers.
+fn create_marked_session<S: SessionBackend + ?Sized>(
+    store: &S,
+    name: &str,
+    template: &str,
+    kind: &str,
+    execution_dir: Option<PathBuf>,
+    extra: Vec<EventPayload>,
+    holds_recorded: bool,
+) -> Result<StateFileHeader, SessionError> {
     let session_dir = store.create(name).map_err(SessionError::Other)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".koto-template-")
@@ -534,6 +549,7 @@ fn create_kind_session<S: SessionBackend + ?Sized>(
     header.template_name = Some(compiled.name.clone()).filter(|n| !n.is_empty());
     header.execution_dir = execution_dir;
     header.kind = Some(kind.to_string());
+    header.holds_recorded = holds_recorded.then_some(true);
 
     let relative = artifact
         .file_name()
@@ -1164,13 +1180,19 @@ fn create_anchor<S: ContextStore + SessionBackend>(
     let peer = dispatcher.peer_for(name, base);
     started.dispatched_by = peer.map(str::to_string);
     started.origin = Some(origin.clone());
-    create_kind_session(
+    // A reopened anchor takes the name of one that was removed, and the
+    // workflows held under that one lost their pointers with it, so only a
+    // new anchor and a successor say their holds are recorded.
+    let holds_recorded =
+        started.opened == Opened::New.as_str() || started.opened == Opened::Successor.as_str();
+    create_marked_session(
         store,
         name,
         ANCHOR_TEMPLATE,
         SessionKind::ANCHOR,
         req.workspace.clone(),
         vec![EventPayload::AnchorStarted(started)],
+        holds_recorded,
     )
     .map_err(|e| anyhow::anyhow!("failed to create anchor '{name}': {e}"))?;
     if let Some(pred) = predecessor.filter(|p| *p != name) {
@@ -1724,6 +1746,11 @@ pub struct HoldOutcome {
     pub linked: Vec<String>,
     /// The anchor that got an `anchor_activity` event.
     pub activity: Option<String>,
+    /// The anchor this call wrote a holds pointer under, when it wrote one.
+    /// That is always the live anchor, the same one that gets the activity
+    /// event. It is `None` when the live anchor already had the pointer or
+    /// the write failed ([`ensure_holds_pointer`]).
+    pub pointer: Option<String>,
 }
 
 /// The anchor `KOTO_ANCHOR` names, when it is set to a session name.
@@ -1737,10 +1764,19 @@ pub fn anchor_from_env() -> Option<String> {
 /// Record that the agent session whose anchor is `anchor` opened or ticked
 /// `session` (`command` is `init` or `next`): a held-by link in `session`
 /// when it has none, and, when `anchor` reads closed by an observed close
-/// and its family has a later anchor, a held-by link to that one too. Then
-/// an `anchor_activity` event in the live anchor, at most once per tenth
-/// of the idle period. A name that isn't an anchor, or is `session`
-/// itself, writes nothing.
+/// and its family has a later anchor, a held-by link to that one too. Then,
+/// in the live anchor only, a holds pointer naming `session` when it has
+/// none ([`ensure_holds_pointer`]) and an `anchor_activity` event, at most
+/// once per tenth of the idle period. The live anchor is `anchor` itself,
+/// unless it reads closed and its family has a later anchor: then it is
+/// that later anchor, and the closed one is left as it is. A closed anchor
+/// with no later anchor is the live one, so it gets the pointer beside its
+/// activity. A name that isn't an anchor, or is `session` itself, writes
+/// nothing.
+///
+/// A failed link fails the call, as it always has; a failed pointer write
+/// doesn't, and prints nothing: the next call finds the pointer missing and
+/// writes it then.
 pub fn hold<S: ContextStore + SessionBackend>(
     store: &S,
     session: &str,
@@ -1751,9 +1787,15 @@ pub fn hold<S: ContextStore + SessionBackend>(
     if anchor == session || !is_anchor(store, anchor) {
         return Ok(outcome);
     }
-    if kind_of(store, session).is_some_and(|k| k.is_koto_owned()) {
+    // One header read serves the kind check and the pointer's session id.
+    let header = local_header(store, session);
+    if header
+        .as_ref()
+        .is_some_and(|h| h.session_kind().is_koto_owned())
+    {
         return Ok(outcome);
     }
+    let session_id = header.map(|h| h.session_id).unwrap_or_default();
     let link = |peer: &str, outcome: &mut HoldOutcome| -> anyhow::Result<()> {
         let hints = LinkHints::for_peer(store, peer);
         if links::write_link(store, session, LinkKind::HeldBy, peer, &hints)?.written() {
@@ -1775,6 +1817,10 @@ pub fn hold<S: ContextStore + SessionBackend>(
             live = current;
         }
     }
+    // The pointer goes where the activity goes, and nowhere else.
+    if let Ok(PointerWrite::Written) = ensure_holds_pointer(store, &live, session, &session_id) {
+        outcome.pointer = Some(live.clone());
+    }
     if record_activity(
         store,
         &live,
@@ -1786,6 +1832,269 @@ pub fn hold<S: ContextStore + SessionBackend>(
         outcome.activity = Some(live);
     }
     Ok(outcome)
+}
+
+// ---------------------------------------------------------------------
+// Holds pointers
+// ---------------------------------------------------------------------
+
+/// Where an anchor keeps a pointer for each workflow held through it, under
+/// its `ctx/` (DESIGN-koto-session-workflow-read.md, Decision 1). It sits
+/// under `koto/`, so `koto context` can't touch it, and outside
+/// `koto/links/`, so retention and `hierarchy` never read it as an edge.
+pub const HOLDS_AREA: &str = "koto/holds";
+
+/// A holds pointer's body. The field order is the one the design states.
+#[derive(Serialize)]
+struct HoldsPointer<'a> {
+    v: u32,
+    holder_session_id: &'a str,
+    at: &'a str,
+}
+
+/// What [`ensure_holds_pointer`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerWrite {
+    /// Something was already at the pointer's path: no write.
+    Present,
+    /// This call published the pointer.
+    Written,
+    /// Another writer published it between this call's check and its
+    /// publish; the first pointer stays.
+    Lost,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The existence checks and publishes [`ensure_holds_pointer`] made on
+    /// this thread, for the tests that count a tick's work.
+    pub(crate) static HOLDS_IO: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+fn count_holds_io(checks: usize, writes: usize) {
+    #[cfg(test)]
+    HOLDS_IO.with(|c| {
+        let (a, b) = c.get();
+        c.set((a + checks, b + writes));
+    });
+    let _ = (checks, writes);
+}
+
+/// Make sure anchor `anchor` holds the pointer naming workflow `workflow`,
+/// whose header records `session_id`: one existence check, and when nothing
+/// is there, one create-only write of
+/// `{"v":1,"holder_session_id":"<id>","at":"<RFC 3339 ms>"}` at
+/// `<sessions>/<anchor>/ctx/koto/holds/<workflow>`.
+///
+/// On the cloud backend the check reads this host's mirror. A missing
+/// pointer is first PUT to the bucket at
+/// `<Ap>/<anchor>/ctx/koto/holds/<Wp>/<workflow>`, and only once the bucket
+/// confirms it is the same body written to the mirror, so the next tick's
+/// check finds it without a request; a failed PUT writes no mirror copy and
+/// the next tick tries again. The mirror keeps the pointer at the flat
+/// local path, the one a read of the mirror lists.
+///
+/// Nothing here appends to the anchor's log or touches its manifest, so its
+/// activity throttle and its context are as they were. The caller drops
+/// every error.
+pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+    workflow: &str,
+    session_id: &str,
+) -> anyhow::Result<PointerWrite> {
+    anyhow::ensure!(
+        crate::discover::validate_workflow_name(anchor).is_ok()
+            && crate::discover::validate_workflow_name(workflow).is_ok(),
+        "a holds pointer needs two valid session names"
+    );
+    anyhow::ensure!(
+        crate::session::continues_bucket::is_session_id(session_id),
+        "'{workflow}' has no session id a holds pointer can record"
+    );
+    let base = base_dir(store);
+    let path = base
+        .join(anchor)
+        .join("ctx")
+        .join(HOLDS_AREA)
+        .join(workflow);
+    count_holds_io(1, 0);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => return Ok(PointerWrite::Present),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let at = now_iso8601();
+    let body = serde_json::to_vec(&HoldsPointer {
+        v: 1,
+        holder_session_id: session_id,
+        at: &at,
+    })?;
+    count_holds_io(0, 1);
+    // The bucket's copy goes up only once the local holds directory is open,
+    // so an anchor whose directory is gone or whose holds area is a symlink
+    // costs no request on any tick.
+    publish_holds_pointer(&base, anchor, workflow, &body, || match store.as_cloud() {
+        Some(cloud) => cloud.put_holds_pointer(anchor, workflow, &body),
+        None => Ok(()),
+    })
+}
+
+/// Publish `body` as `<base>/<anchor>/ctx/koto/holds/<workflow>`, never
+/// replacing a pointer that is already there.
+///
+/// Every step goes from a directory handle. The anchor's directory is
+/// opened by name and never created, and its state file must be there, so a
+/// write racing the anchor's removal can't bring it back. `ctx`, `koto` and
+/// `holds` are opened or created below it with `O_NOFOLLOW`, so a symlink
+/// at any of them is refused, never followed, and a directory owned by
+/// another user is refused too. `before` runs once that directory is open
+/// (the bucket's PUT on the cloud backend); its error stops the publish, so
+/// no local copy claims a pointer the bucket never got. The body goes to a
+/// dot-named temporary file
+/// created with `O_EXCL` and mode 0600 in the holds directory, and `linkat`
+/// publishes it: it fails on an existing name, so of two racing writers the
+/// first pointer stays. The temporary name is removed on every path.
+#[cfg(unix)]
+fn publish_holds_pointer(
+    base: &Path,
+    anchor: &str,
+    workflow: &str,
+    body: &[u8],
+    before: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<PointerWrite> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn c(name: &[u8]) -> std::io::Result<CString> {
+        CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    }
+    fn check(ret: libc::c_int) -> std::io::Result<libc::c_int> {
+        if ret < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(ret)
+        }
+    }
+    /// Open directory `name` under `dir` without following a symlink.
+    fn open_dir(dir: libc::c_int, name: &CString, nofollow: bool) -> std::io::Result<OwnedFd> {
+        let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        if nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        // SAFETY: `name` is a valid C string; a returned descriptor is
+        // owned by nothing else, so `OwnedFd` takes it.
+        let fd = check(unsafe { libc::openat(dir, name.as_ptr(), flags) })?;
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+    /// Refuse `fd` unless this process's user owns it.
+    fn own(fd: &OwnedFd) -> std::io::Result<()> {
+        // SAFETY: `stat` is plain data, and `fd` is open for the call.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        check(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) })?;
+        if st.st_uid != unsafe { libc::geteuid() } {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        Ok(())
+    }
+    /// Open directory `name` under `dir`, creating it (mode 0700) first
+    /// when it is missing.
+    fn open_or_make(dir: &OwnedFd, name: &str) -> std::io::Result<OwnedFd> {
+        let cname = c(name.as_bytes())?;
+        // SAFETY: `cname` is a valid C string and `dir` is open.
+        let made = check(unsafe { libc::mkdirat(dir.as_raw_fd(), cname.as_ptr(), 0o700) });
+        match made {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let fd = open_dir(dir.as_raw_fd(), &cname, true)?;
+        own(&fd)?;
+        Ok(fd)
+    }
+
+    // The store's own root is trusted as configured; everything below it is
+    // opened without following a link.
+    let sessions = open_dir(libc::AT_FDCWD, &c(base.as_os_str().as_bytes())?, false)?;
+    let anchor_dir = open_dir(sessions.as_raw_fd(), &c(anchor.as_bytes())?, true)?;
+    own(&anchor_dir)?;
+    let state = c(crate::session::state_file_name(anchor).as_bytes())?;
+    // SAFETY: plain data out-parameter; `anchor_dir` is open.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    check(unsafe {
+        libc::fstatat(
+            anchor_dir.as_raw_fd(),
+            state.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        anyhow::bail!("the state file of '{anchor}' isn't a regular file");
+    }
+    let mut dir = anchor_dir;
+    for part in std::iter::once("ctx").chain(HOLDS_AREA.split('/')) {
+        dir = open_or_make(&dir, part)?;
+    }
+
+    before()?;
+
+    let tmp = c(format!(".koto-holds-{}", generate_session_id()).as_bytes())?;
+    let target = c(workflow.as_bytes())?;
+    let unlink_tmp = |dir: &OwnedFd| {
+        // SAFETY: `tmp` is a valid C string and `dir` is open.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), tmp.as_ptr(), 0) };
+    };
+    // SAFETY: as above; the descriptor is owned by the `File` built from it.
+    let fd = check(unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    })?;
+    let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    if let Err(e) = file.write_all(body).and_then(|_| file.sync_all()) {
+        unlink_tmp(&dir);
+        return Err(e.into());
+    }
+    drop(file);
+    // SAFETY: both names are valid C strings and `dir` is open.
+    let linked = check(unsafe {
+        libc::linkat(
+            dir.as_raw_fd(),
+            tmp.as_ptr(),
+            dir.as_raw_fd(),
+            target.as_ptr(),
+            0,
+        )
+    });
+    unlink_tmp(&dir);
+    match linked {
+        Ok(_) => {
+            // SAFETY: `dir` is open; a failed sync only loses durability.
+            unsafe { libc::fsync(dir.as_raw_fd()) };
+            Ok(PointerWrite::Written)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(PointerWrite::Lost),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Without directory handles there is no safe create-only publish, so no
+/// pointer is written; the read then misses the workflow on such a host.
+#[cfg(not(unix))]
+fn publish_holds_pointer(
+    _base: &Path,
+    _anchor: &str,
+    _workflow: &str,
+    _body: &[u8],
+    _before: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<PointerWrite> {
+    anyhow::bail!("holds pointers are written on unix hosts only")
 }
 
 /// The time of the last event in the log at `path`, clamped to `now`.

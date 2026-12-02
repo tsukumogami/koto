@@ -103,7 +103,7 @@ pub enum EngineError {
     /// with the [`crate::engine::audit::REQUEST_STORE_PREFIX`] prefix.
     /// Rejected at parse time before any disk write so
     /// template authors cannot shadow a reserved kind and corrupt
-    /// bunki BK2's dispatch_invalidation read path. See Decision 6
+    /// external consumers' dispatch_invalidation read path. See Decision 6
     /// in DESIGN-koto-request-store.
     #[error("reserved audit-event kind: {offending_kind}")]
     ReservedKindCollision {

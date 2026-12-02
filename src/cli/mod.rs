@@ -31,6 +31,7 @@ pub mod review;
 pub mod run_action;
 pub mod session;
 pub mod session_anchor;
+pub mod session_chain;
 pub mod session_index;
 pub(crate) mod session_inventory;
 #[cfg(unix)]
@@ -1078,6 +1079,33 @@ pub enum SessionCommand {
         name: String,
     },
 
+    /// List the workflows an agent session ran, each with its state, its
+    /// transitions and how far along it is.
+    ///
+    /// Starts from the anchor `koto session anchor open` made for the
+    /// harness session id, follows its successor anchors, and lists the
+    /// workflows they hold, ordered by when each was first held. With
+    /// `--json`, one JSON object at `"v": 1`; without it, one
+    /// tab-separated line per workflow: name, state, position (`3/5`, `3`
+    /// or `?`) and `current`, `past` or `removed`, then `incomplete:` and a
+    /// reason when the read is incomplete. Reads this host's session store
+    /// and writes nothing.
+    ///
+    /// Exits 0 when it printed, the empty list included; 2 for a malformed
+    /// or missing id or bad usage; 3 when the store or an anchor of the
+    /// family can't be read; 4 when no anchor was opened for the id. Every
+    /// refusal prints nothing on stdout and one JSON object on stderr.
+    Workflows {
+        /// The harness session id the agent session's anchor was opened
+        /// for
+        #[arg(long, value_name = "ID")]
+        harness_session: Option<String>,
+
+        /// Print one JSON object instead of a line per workflow
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Open, observe and close agent-session anchors.
     ///
     /// An anchor is the session koto keeps for one agent session, so that
@@ -1972,6 +2000,30 @@ fn hold_tick_lock(backend: &Backend, name: &str) {
             return;
         }
     }
+}
+
+/// Parse the process's arguments as `App::parse` does, except that a usage
+/// error under `koto session workflows` (an unknown flag, a flag with no
+/// value) exits 2 with that verb's JSON error object on stderr instead of
+/// clap's usage text, so every refusal of the verb reads the same. Help and
+/// version requests, and every other command's usage errors, go to clap as
+/// before.
+pub fn parse_app() -> App {
+    use clap::error::ErrorKind;
+    let err = match App::try_parse() {
+        Ok(app) => return app,
+        Err(err) => err,
+    };
+    let help = matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    if !help && session_chain::names_this_verb(std::env::args_os().skip(1)) {
+        session_chain::refuse_usage(&err);
+    }
+    err.exit()
 }
 
 /// Report a command's failure on stderr and return its exit code: 2, with
@@ -3055,6 +3107,15 @@ pub fn run(app: App) -> Result<()> {
         Command::Session {
             subcommand: SessionCommand::Index { action },
         } => session_index::handle(action),
+        // Reads the store directly, so it needs no backend: refusing before
+        // one is built keeps every exit on its own stderr object.
+        Command::Session {
+            subcommand:
+                SessionCommand::Workflows {
+                    harness_session,
+                    json,
+                },
+        } => session_chain::handle(harness_session.as_deref(), json),
         Command::Session { subcommand } => {
             let backend = build_backend()?;
             match subcommand {
@@ -3084,6 +3145,7 @@ pub fn run(app: App) -> Result<()> {
                 }
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Index { .. } => unreachable!("handled before the backend"),
+                SessionCommand::Workflows { .. } => unreachable!("handled before the backend"),
                 SessionCommand::List {
                     pinned: true, json, ..
                 } => session::handle_list_pinned(&backend, json),
@@ -11569,6 +11631,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -12354,6 +12417,7 @@ Done.
                     retry_count: None,
                     agent_config: None,
                     kind: None,
+                    holds_recorded: None,
                     root_session_id: None,
                     parent_session_id: None,
                     respawn_generation: None,

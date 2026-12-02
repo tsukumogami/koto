@@ -12,6 +12,7 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod cache;
+pub mod chain;
 pub mod dashboard;
 pub mod decider;
 pub mod engine;

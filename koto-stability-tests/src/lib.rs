@@ -2,7 +2,7 @@
 //! frozen public surface (Issue 20 / Decision 5).
 //!
 //! This crate exists to catch breaking changes to the API surface
-//! bunki BK2 imports. The in-tree `tests/lib_reexports.rs` test
+//! external Rust consumers import. The in-tree `tests/lib_reexports.rs` test
 //! (Issue 19) verifies the same shape from inside the koto crate;
 //! this crate verifies it again from the perspective of an
 //! external consumer that depends on koto via `path = ".."` (or
@@ -36,7 +36,7 @@
 //! - Not run by `cargo test` from the koto crate alone; CI runs
 //!   it explicitly via `cargo test -p koto-stability-tests`.
 
-// The Stage 1 frozen import shape — exactly what bunki BK2 uses.
+// The Stage 1 frozen import shape — exactly what external consumers use.
 // Any rename or removal here is a compile-time regression. The
 // `#[allow(unused_imports)]` allows these top-level `use`
 // statements to document the contract surface even though the
@@ -93,6 +93,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
         };
@@ -120,7 +121,7 @@ mod tests {
     #[test]
     fn event_payload_unknown_resolves() {
         // Unknown is the forward-compat catch-all. External consumers
-        // (bunki BK2) rely on this variant when koto adds a new
+        // rely on this variant when koto adds a new
         // EventPayload variant in a minor release; existing builds
         // continue to deserialize via this fallthrough.
         let p = EventPayload::Unknown {
@@ -241,6 +242,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
         };
@@ -312,6 +314,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
         };

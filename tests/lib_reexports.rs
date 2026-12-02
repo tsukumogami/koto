@@ -1,7 +1,7 @@
 //! In-tree compile-check for the Stage 1 frozen public surface
 //! (Issue 19 / Decision 5).
 //!
-//! Verifies that every type bunki BK2 imports resolves at its
+//! Verifies that every type external Rust consumers import resolves at its
 //! canonical `koto::engine::types::*` path AND that
 //! `koto::error::Error` is exposed. A regression here — a re-export
 //! that got dropped, a type that moved without an alias, or the
@@ -29,8 +29,8 @@ use koto::engine::types::{
 };
 
 // `koto::error::Error` is the re-exported `EngineError` alias per
-// Decision 5. The alias path is the canonical name bunki BK2
-// imports.
+// Decision 5. The alias path is the canonical name external
+// consumers import.
 use koto::error::Error;
 
 #[test]
@@ -62,6 +62,7 @@ fn state_file_header_resolves_and_constructs() {
         retry_count: None,
         agent_config: None,
         kind: None,
+        holds_recorded: None,
         root_session_id: None,
         parent_session_id: None,
     };
@@ -226,6 +227,7 @@ fn path_buf_used_for_template_source_dir_field() {
         retry_count: None,
         agent_config: None,
         kind: None,
+        holds_recorded: None,
         root_session_id: None,
         parent_session_id: None,
     };

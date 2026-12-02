@@ -97,7 +97,7 @@ use crate::session::{state_file_name, SessionBackend};
 pub const RESUME_CONTEXT_PROMPT: &str = "You are resuming session <id>. Read your prior state via `koto status <id>` and prior children via `koto workflows --children <id>`; advance from where you left off.";
 
 /// Default substrate transcript-retention floor. Claude Code Agent
-/// Teams documents 30 days; bunki BK2's hosted substrate may differ.
+/// Teams documents 30 days; an embedding crate's hosted substrate may differ.
 /// Currently hard-coded; a future Issue 18 extension may expose this
 /// as `request_store.transcript_retention_days`.
 pub const DEFAULT_TRANSCRIPT_RETENTION_DAYS: u32 = 30;
@@ -157,7 +157,7 @@ pub struct RespawnRequest {
 
 /// Default [`SubstrateRespawner`] used by `handle_next` until a
 /// concrete substrate implementation (Claude Code agent-membership
-/// poke, bunki BK2 hosted respawn) ships. Logs the respawn intent
+/// poke, an embedding crate's hosted respawn) ships. Logs the respawn intent
 /// and returns Ok — the audit event on the requester's log is the
 /// source of truth for "respawn was emitted". Wakes, by contrast, are
 /// delivered, through [`crate::engine::wake::SignalWaker`].
@@ -633,6 +633,7 @@ mod tests {
             retry_count: None,
             agent_config: None,
             kind: None,
+            holds_recorded: None,
             root_session_id: None,
             parent_session_id: None,
         }

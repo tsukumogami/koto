@@ -9,7 +9,7 @@
     {
       "name": "koto-skills",
       "description": "Workflow skills for koto",
-      "version": "0.44.2-dev",
+      "version": "0.45.1-dev",
       "author": {
         "name": "tsukumogami"
       },

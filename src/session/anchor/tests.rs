@@ -1367,6 +1367,383 @@ fn a_closed_anchor_with_a_successor_also_holds_through_the_successor() {
     assert_eq!(session_hashes(&b, "anchor-s1"), closed);
 }
 
+// ===== Holds pointers =====
+
+fn holds_dir(b: &LocalBackend, anchor: &str) -> PathBuf {
+    b.session_dir(anchor).join("ctx").join(HOLDS_AREA)
+}
+
+fn pointer_path(b: &LocalBackend, anchor: &str, workflow: &str) -> PathBuf {
+    holds_dir(b, anchor).join(workflow)
+}
+
+/// The checks and writes `ensure_holds_pointer` made on this thread while
+/// `f` ran.
+fn holds_io<T>(f: impl FnOnce() -> T) -> (T, (usize, usize)) {
+    let before = HOLDS_IO.with(|c| c.get());
+    let out = f();
+    let after = HOLDS_IO.with(|c| c.get());
+    (out, (after.0 - before.0, after.1 - before.1))
+}
+
+fn holds_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_first_hold_publishes_one_pointer_and_still_records_activity() {
+    let (_tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    make_session(&b, "wf");
+    age_log(&b, "anchor-a1");
+    let events_before = events_of(&b, "anchor-a1").len();
+
+    let (out, io) = holds_io(|| hold(&b, "wf", "anchor-a1", "init").unwrap());
+    assert_eq!(out.pointer.as_deref(), Some("anchor-a1"));
+    assert_eq!(out.activity.as_deref(), Some("anchor-a1"));
+    assert_eq!(io, (1, 1));
+    // The pointer appends nothing to the anchor's log: the one new event is
+    // the activity.
+    let events = events_of(&b, "anchor-a1");
+    assert_eq!(events.len(), events_before + 1);
+    assert!(matches!(
+        events.last().unwrap().payload,
+        EventPayload::AnchorActivity(_)
+    ));
+
+    let bytes = std::fs::read(pointer_path(&b, "anchor-a1", "wf")).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+    assert_eq!(keys.len(), 3, "{body}");
+    assert_eq!(body["v"], 1);
+    assert_eq!(
+        body["holder_session_id"],
+        b.read_header("wf").unwrap().session_id.as_str()
+    );
+    let at = body["at"].as_str().unwrap();
+    assert!(at.ends_with('Z') && at.len() == "2026-01-01T00:00:00.000Z".len());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(pointer_path(&b, "anchor-a1", "wf"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(holds_entries(&holds_dir(&b, "anchor-a1")), vec!["wf"]);
+}
+
+#[test]
+fn a_tick_that_finds_the_pointer_costs_one_check_and_no_write() {
+    let (_tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    make_session(&b, "wf");
+    hold(&b, "wf", "anchor-a1", "init").unwrap();
+    let pointer = std::fs::read(pointer_path(&b, "anchor-a1", "wf")).unwrap();
+
+    let (out, io) = holds_io(|| hold(&b, "wf", "anchor-a1", "next").unwrap());
+    assert!(out.pointer.is_none() && out.linked.is_empty());
+    assert_eq!(io, (1, 0));
+    // The first pointer and its `at` stay.
+    assert_eq!(
+        std::fs::read(pointer_path(&b, "anchor-a1", "wf")).unwrap(),
+        pointer
+    );
+}
+
+#[test]
+fn a_deleted_pointer_comes_back_on_the_next_tick() {
+    let (_tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    make_session(&b, "wf");
+    hold(&b, "wf", "anchor-a1", "init").unwrap();
+    std::fs::remove_file(pointer_path(&b, "anchor-a1", "wf")).unwrap();
+
+    let (out, io) = holds_io(|| hold(&b, "wf", "anchor-a1", "next").unwrap());
+    assert!(out.linked.is_empty());
+    assert_eq!(out.pointer.as_deref(), Some("anchor-a1"));
+    assert_eq!(io, (1, 1));
+    assert!(pointer_path(&b, "anchor-a1", "wf").is_file());
+}
+
+#[test]
+fn a_closed_anchor_with_a_successor_gets_no_pointer_and_the_successor_does() {
+    let (_tmp, b) = backend();
+    open_keyed(&b, "s1", "k1");
+    close(&b, "k1", "s1").unwrap();
+    open_with(&b, req("s1", Source::Resume));
+    make_session(&b, "wf");
+    let (out, io) = holds_io(|| hold(&b, "wf", "anchor-s1", "next").unwrap());
+    assert_eq!(out.pointer.as_deref(), Some("anchor-s1-s2"));
+    assert_eq!(io, (1, 1));
+    assert!(pointer_path(&b, "anchor-s1-s2", "wf").is_file());
+    assert!(!holds_dir(&b, "anchor-s1").exists());
+}
+
+#[test]
+fn a_closed_anchor_with_no_successor_gains_only_its_pointer_and_activity() {
+    let (_tmp, b) = backend();
+    open_keyed(&b, "s1", "k1");
+    close(&b, "k1", "s1").unwrap();
+    make_session(&b, "wf");
+    assert!(close_check(&b, "anchor-s1").is_closed());
+    assert_eq!(current_of_family(&b, "anchor-s1"), "anchor-s1");
+    // The anchor last started long ago, so the throttle lets one through.
+    age_log(&b, "anchor-s1");
+    let dir = b.session_dir("anchor-s1");
+    let state = state_path(&b, "anchor-s1")
+        .strip_prefix(&dir)
+        .unwrap()
+        .to_path_buf();
+    let pointer = pointer_path(&b, "anchor-s1", "wf")
+        .strip_prefix(&dir)
+        .unwrap()
+        .to_path_buf();
+    let log_before = std::fs::read_to_string(state_path(&b, "anchor-s1")).unwrap();
+    let events_before = events_of(&b, "anchor-s1").len();
+    let mut before = session_hashes(&b, "anchor-s1");
+    assert!(before.remove(&state).is_some());
+
+    let out = hold(&b, "wf", "anchor-s1", "next").unwrap();
+    assert_eq!(out.linked, vec!["anchor-s1"]);
+    assert_eq!(out.pointer.as_deref(), Some("anchor-s1"));
+    assert_eq!(out.activity.as_deref(), Some("anchor-s1"));
+
+    // The pointer is there, naming wf.
+    let body: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join(&pointer)).unwrap()).unwrap();
+    assert_eq!(
+        body["holder_session_id"],
+        b.read_header("wf").unwrap().session_id.as_str()
+    );
+    // The log only gained the one activity event, after what it held.
+    let log_after = std::fs::read_to_string(state_path(&b, "anchor-s1")).unwrap();
+    assert!(log_after.starts_with(&log_before));
+    let events = events_of(&b, "anchor-s1");
+    assert_eq!(events.len(), events_before + 1);
+    assert!(matches!(
+        events.last().unwrap().payload,
+        EventPayload::AnchorActivity(_)
+    ));
+    // Every other file under the anchor is as it was.
+    let mut after = session_hashes(&b, "anchor-s1");
+    assert!(after.remove(&state).is_some());
+    assert!(after.remove(&pointer).is_some());
+    assert_eq!(after, before);
+    assert!(close_check(&b, "anchor-s1").is_closed());
+
+    // A second tick finds the pointer, and the throttle holds the activity:
+    // nothing under the anchor changes.
+    let settled = session_hashes(&b, "anchor-s1");
+    let again = hold(&b, "wf", "anchor-s1", "next").unwrap();
+    assert_eq!(again, HoldOutcome::default());
+    assert_eq!(session_hashes(&b, "anchor-s1"), settled);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_holds_area_is_never_written_through() {
+    let (tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    make_session(&b, "wf");
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let koto = b.session_dir("anchor-a1").join("ctx").join("koto");
+    std::fs::create_dir_all(&koto).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, koto.join("holds")).unwrap();
+
+    let out = hold(&b, "wf", "anchor-a1", "init").unwrap();
+    assert_eq!(out.linked, vec!["anchor-a1"]);
+    assert!(out.pointer.is_none());
+    assert!(holds_entries(&elsewhere).is_empty());
+    assert!(std::fs::symlink_metadata(koto.join("holds"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_anchor_ctx_is_refused_too() {
+    let (tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    make_session(&b, "wf");
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let ctx = b.session_dir("anchor-a1").join("ctx");
+    let _ = std::fs::remove_dir_all(&ctx);
+    std::os::unix::fs::symlink(&elsewhere, &ctx).unwrap();
+
+    let sid = b.read_header("wf").unwrap().session_id;
+    assert!(ensure_holds_pointer(&b, "anchor-a1", "wf", &sid).is_err());
+    assert!(holds_entries(&elsewhere).is_empty());
+}
+
+#[test]
+fn a_removed_anchor_directory_is_not_recreated() {
+    let (_tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    make_session(&b, "wf");
+    let sid = b.read_header("wf").unwrap().session_id;
+    std::fs::remove_dir_all(b.session_dir("anchor-a1")).unwrap();
+    assert!(ensure_holds_pointer(&b, "anchor-a1", "wf", &sid).is_err());
+    assert!(!b.session_dir("anchor-a1").exists());
+}
+
+#[test]
+fn a_pointer_needs_a_session_id_and_valid_names() {
+    let (_tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    let sid = generate_session_id();
+    assert!(ensure_holds_pointer(&b, "anchor-a1", "wf", "").is_err());
+    assert!(ensure_holds_pointer(&b, "anchor-a1", "../wf", &sid).is_err());
+    assert!(ensure_holds_pointer(&b, "../anchor-a1", "wf", &sid).is_err());
+    assert!(!holds_dir(&b, "anchor-a1").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_over_an_existing_pointer_keeps_the_first_and_leaves_no_temp() {
+    let (_tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    let base = b.session_dir("anchor-a1").parent().unwrap().to_path_buf();
+    let first = publish_holds_pointer(&base, "anchor-a1", "wf", b"first", || Ok(())).unwrap();
+    assert_eq!(first, PointerWrite::Written);
+    let second = publish_holds_pointer(&base, "anchor-a1", "wf", b"second", || Ok(())).unwrap();
+    assert_eq!(second, PointerWrite::Lost);
+    assert_eq!(
+        std::fs::read(pointer_path(&b, "anchor-a1", "wf")).unwrap(),
+        b"first"
+    );
+    assert_eq!(holds_entries(&holds_dir(&b, "anchor-a1")), vec!["wf"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_step_before_the_publish_writes_no_pointer() {
+    let (_tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    let base = b.session_dir("anchor-a1").parent().unwrap().to_path_buf();
+    let out = publish_holds_pointer(&base, "anchor-a1", "wf", b"x", || {
+        Err(anyhow::anyhow!("the bucket said no"))
+    });
+    assert!(out.is_err());
+    assert!(holds_entries(&holds_dir(&b, "anchor-a1")).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn racing_first_writes_leave_exactly_one_pointer() {
+    let (_tmp, b) = backend();
+    open_with(&b, req("a1", Source::Startup));
+    make_session(&b, "wf");
+    let sid = b.read_header("wf").unwrap().session_id;
+    let b = std::sync::Arc::new(b);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (b, barrier, sid) = (b.clone(), barrier.clone(), sid.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                ensure_holds_pointer(&*b, "anchor-a1", "wf", &sid).unwrap()
+            })
+        })
+        .collect();
+    let results: Vec<PointerWrite> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| **r == PointerWrite::Written)
+            .count(),
+        1,
+        "{results:?}"
+    );
+    assert_eq!(holds_entries(&holds_dir(&b, "anchor-a1")), vec!["wf"]);
+}
+
+#[test]
+fn only_new_anchors_and_successors_carry_the_holds_mark() {
+    let (_tmp, b) = backend();
+    let mark = |b: &LocalBackend, name: &str| b.read_header(name).unwrap().holds_recorded;
+
+    open_keyed(&b, "s1", "k1");
+    assert_eq!(mark(&b, "anchor-s1"), Some(true));
+    let header_line = |b: &LocalBackend, name: &str| {
+        std::fs::read_to_string(state_path(b, name))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let first = header_line(&b, "anchor-s1");
+    assert!(first.contains("\"holds_recorded\":true"), "{first}");
+
+    // A continued anchor's header is never rewritten.
+    open_with(&b, req("c1", Source::Startup));
+    let continued_first = header_line(&b, "anchor-c1");
+    assert_eq!(
+        open_with(&b, req("c1", Source::Resume)).opened,
+        Opened::Continued
+    );
+    assert_eq!(header_line(&b, "anchor-c1"), continued_first);
+
+    // A successor carries it; the close session doesn't.
+    close(&b, "k1", "s1").unwrap();
+    assert_eq!(mark(&b, "anchor-s1-closed"), None);
+    let succ = open_keyed(&b, "s1", "k2");
+    assert_eq!(succ.opened, Opened::Successor);
+    assert_eq!(mark(&b, &succ.anchor), Some(true));
+
+    // A reopened anchor doesn't.
+    open_with(&b, req("r1", Source::Startup));
+    b.cleanup("anchor-r1").unwrap();
+    let reopened = open_with(&b, req("r1", Source::Compact));
+    assert_eq!(reopened.opened, Opened::Reopened);
+    assert_eq!(mark(&b, "anchor-r1"), None);
+    assert!(!header_line(&b, "anchor-r1").contains("holds_recorded"));
+}
+
+#[test]
+fn opening_an_anchor_leaves_no_holds_area() {
+    let (_tmp, b) = backend();
+    let new = open_keyed(&b, "s1", "k1");
+    open_with(&b, req("c1", Source::Startup));
+    let cont = open_with(&b, req("c1", Source::Resume));
+    close(&b, "k1", "s1").unwrap();
+    let succ = open_keyed(&b, "s1", "k2");
+    open_with(&b, req("r1", Source::Startup));
+    b.cleanup("anchor-r1").unwrap();
+    let reopened = open_with(&b, req("r1", Source::Compact));
+    assert_eq!(
+        [new.opened, cont.opened, succ.opened, reopened.opened],
+        [
+            Opened::New,
+            Opened::Continued,
+            Opened::Successor,
+            Opened::Reopened
+        ]
+    );
+    for anchor in [
+        "anchor-s1",
+        "anchor-c1",
+        "anchor-s1-s2",
+        "anchor-r1",
+        "anchor-s1-closed",
+    ] {
+        assert!(!holds_dir(&b, anchor).exists(), "{anchor} has a holds area");
+    }
+}
+
 #[test]
 fn activity_is_throttled_to_a_tenth_of_the_idle_period_from_the_last_event() {
     let (_tmp, b) = backend();

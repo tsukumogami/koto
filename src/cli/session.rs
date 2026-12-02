@@ -347,6 +347,7 @@ pub fn handle_start(
         retry_count: None,
         agent_config: None,
         kind: None,
+        holds_recorded: None,
         root_session_id,
         parent_session_id,
         respawn_generation: None,

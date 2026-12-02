@@ -46,7 +46,7 @@
 //! TOML location for a V1.1 promotion to operator-configurable caps,
 //! but at V1 the thresholds are hard-coded constants. An operator
 //! override surface would silently break substrate-agnostic operation
-//! — the bunki BK2 plane's safety depends on the koto layer enforcing
+//! — an embedding substrate's safety depends on the koto layer enforcing
 //! consistent caps regardless of operator config.
 
 use crate::engine::errors::EngineError;
