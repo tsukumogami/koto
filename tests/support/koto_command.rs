@@ -23,6 +23,12 @@
 //!
 //! It also includes `test_home.rs`, so every test that runs koto starts with
 //! a `HOME` of its own.
+//!
+//! The helpers also remove every `HOST_SESSION_ENV` name
+//! (`host_session.rs`), the hosting Claude Code session's id and
+//! `/workflows` directory, so a crate that only runs the binary can't hand
+//! the caller's identity to koto. A test that wants one set, such as a
+//! fixture session id, sets it on the command it gets back.
 
 #![allow(dead_code)]
 
@@ -31,6 +37,13 @@
 #[allow(clippy::duplicate_mod)]
 #[path = "test_home.rs"]
 mod test_home;
+
+// The one list of host variables, shared with the crates that include it
+// directly. Its load-time clear runs in this crate too; a crate that also
+// includes it clears an already clear environment again.
+#[allow(clippy::duplicate_mod)]
+#[path = "host_session.rs"]
+mod host_session;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -62,16 +75,10 @@ pub fn koto_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_koto"))
 }
 
-/// A koto command with no `KOTO_SESSION_*` variable inherited.
+/// A koto command with no `KOTO_SESSION_*` or host-session variable
+/// inherited.
 pub fn koto() -> assert_cmd::Command {
-    let mut cmd = assert_cmd::Command::new(koto_bin());
-    for name in session_env_names() {
-        cmd.env_remove(name);
-    }
-    for name in TICK_ENV_NAMES {
-        cmd.env_remove(name);
-    }
-    cmd
+    assert_cmd::Command::from_std(koto_std())
 }
 
 /// [`koto`] as a `std::process::Command`, for a test that spawns koto and
@@ -82,13 +89,18 @@ pub fn koto_std() -> std::process::Command {
     cmd
 }
 
-/// Removes every inherited `KOTO_SESSION_*` variable from `cmd`, for a
-/// process that runs koto itself.
+/// Removes every inherited `KOTO_SESSION_*` variable, the tick settings and
+/// every `HOST_SESSION_ENV` name from `cmd`, for a process that runs koto
+/// itself. Set a variable on `cmd` after this call, not before: this removes
+/// a host-session name whether or not it is set.
 pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
     for name in session_env_names() {
         cmd.env_remove(name);
     }
     for name in TICK_ENV_NAMES {
+        cmd.env_remove(name);
+    }
+    for name in host_session::HOST_SESSION_ENV {
         cmd.env_remove(name);
     }
     cmd
