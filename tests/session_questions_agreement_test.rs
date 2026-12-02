@@ -488,7 +488,7 @@ fn agree(env: &Env, q: &sq::Question) {
     }
 }
 
-const WORDS: [&str; 7] = [
+const WORDS: [&str; 8] = [
     "symlink",
     "not_regular",
     "too_large",
@@ -496,6 +496,7 @@ const WORDS: [&str; 7] = [
     "malformed",
     "inconsistent",
     "unlistable",
+    "unbounded",
 ];
 
 /// What the read reported as unreadable or missing is a fixed word with no
@@ -681,6 +682,31 @@ fn a_session_that_passed_questions_up_reads_them() {
     }
 }
 
+/// A pass-up whose question isn't in the session it names can only be
+/// found by searching every session, which koto does and the read never
+/// does: the read is missing.
+#[test]
+fn a_passed_question_that_is_not_where_it_says_makes_the_read_missing() {
+    let env = Env::new();
+    chain(&env);
+    let q = env.raise("worker", "q1", "session:manager");
+    env.readdress(&q, "manager", "session:director");
+    // The raiser's session goes, its question with it. The store is this
+    // test's own temporary directory.
+    std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
+
+    let read = sq::read(&env.sessions(), "manager");
+    if let QuestionsRead::Missing { reason } = &read {
+        fixed_word(&env, *reason, &format!("{read:?}"), b"");
+    }
+    assert_eq!(
+        read,
+        QuestionsRead::Missing {
+            reason: Reason::Unbounded
+        }
+    );
+}
+
 #[test]
 fn the_read_opens_no_file_of_an_unrelated_session() {
     let env = Env::new();
@@ -855,6 +881,7 @@ fn reasons_are_fixed_words() {
         Reason::Malformed,
         Reason::Inconsistent,
         Reason::Unlistable,
+        Reason::Unbounded,
     ]
     .iter()
     .map(|r| r.as_str())

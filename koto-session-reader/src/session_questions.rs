@@ -49,7 +49,9 @@
 //! Every file is opened through [`crate::fs_read`]: no symlink is followed
 //! and no FIFO blocks the read. A session directory that can't be
 //! stat'ed makes the whole read [`QuestionsRead::Missing`], never a partial
-//! answer. An aimed record it can't read counts for nothing, as it does
+//! answer. So does a lookup no key bounds, such as a pass-up whose question
+//! isn't in the session it names: koto finds that by searching every
+//! session, and this read never does ([`Reason::Unbounded`]). An aimed record it can't read counts for nothing, as it does
 //! for `koto decisions open`, so the status stays koto's; the read names it
 //! in [`Question::unreadable`] so a caller knows the status rests on what
 //! was left. Every reason is a fixed word ([`Reason`]) with no path and no
@@ -194,6 +196,9 @@ pub enum Reason {
     /// The sessions directory, or a session directory, can't be listed or
     /// stat'ed.
     Unlistable,
+    /// Answering needs a lookup no key bounds: koto would search every
+    /// session, which the read never does.
+    Unbounded,
 }
 
 impl Reason {
@@ -207,6 +212,7 @@ impl Reason {
             Reason::Malformed => "malformed",
             Reason::Inconsistent => "inconsistent",
             Reason::Unlistable => "unlistable",
+            Reason::Unbounded => "unbounded",
         }
     }
 }
@@ -368,7 +374,7 @@ fn build(
     let mut sessions = BTreeMap::new();
     let mut cutoffs = BTreeMap::new();
     for s in local {
-        let full = loaded.all || loaded.full.contains(s);
+        let full = loaded.full.contains(s);
         let targets = held.get(s);
         if !full && targets.is_none() {
             continue;
@@ -575,9 +581,11 @@ fn unreadable_at(
 }
 
 /// Load what the rules ask for and ask again, until they ask for nothing
-/// more. A lookup of every session is honoured only once nothing narrower
-/// is asked, so a lookup that a narrower load answers never reads the
-/// whole store.
+/// more. A lookup of every session waits while anything narrower is
+/// asked, since a narrower load may answer it. When it is all the rules
+/// still ask for (a question its pass-up names that isn't where the
+/// pass-up says, or an aimed entry of a kind no target keys), the read is
+/// missing with [`Reason::Unbounded`]: it never reads the whole store.
 fn read_in(ctx: &Ctx, session: &str) -> Result<(Vec<String>, Vec<Question>), Reason> {
     let local = local_sessions(ctx)?;
     let runs = Runs::new(ctx);
@@ -594,7 +602,7 @@ fn read_in(ctx: &Ctx, session: &str) -> Result<(Vec<String>, Vec<Question>), Rea
             return Ok((run, questions));
         }
         if asked.sessions.is_empty() && asked.targets.is_empty() {
-            loaded.all = true;
+            return Err(Reason::Unbounded);
         }
         loaded.full.extend(asked.sessions);
         loaded.targets.extend(asked.targets);

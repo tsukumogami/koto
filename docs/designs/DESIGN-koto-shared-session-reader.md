@@ -1013,7 +1013,9 @@ scan onto koto's lazy local index, which reads each session's `koto/aimed/`
 listing once for every lookup.
 
 A session directory the read can't stat makes the whole read missing,
-never a partial answer. An aimed record it can't read counts for nothing,
+never a partial answer. So does a lookup no key bounds: a pass-up whose
+question isn't in the session it names, which koto finds by searching
+every session. The read never does that search. An aimed record it can't read counts for nothing,
 as it does for koto, and the read lists it beside the question so a caller
 knows the status rests on what was left.
 

@@ -102,7 +102,6 @@ impl Asked {
 pub struct Loaded {
     pub full: BTreeSet<String>,
     pub targets: BTreeSet<String>,
-    pub all: bool,
 }
 
 pub struct Index {
@@ -159,21 +158,21 @@ impl Index {
     }
 
     fn need_session(&self, session: &str) {
-        if !self.loaded.all && !self.loaded.full.contains(session) {
+        if !self.loaded.full.contains(session) {
             self.asked.borrow_mut().sessions.insert(session.to_string());
         }
     }
 
     fn need_target(&self, target: &str) {
-        if !self.loaded.all && !self.loaded.targets.contains(target) {
+        if !self.loaded.targets.contains(target) {
             self.asked.borrow_mut().targets.insert(target.to_string());
         }
     }
 
+    /// A lookup no key bounds. The read never answers it: once it is all
+    /// that is asked, the read is missing.
     fn need_all(&self) {
-        if !self.loaded.all {
-            self.asked.borrow_mut().all = true;
-        }
+        self.asked.borrow_mut().all = true;
     }
 
     pub fn after_fence(&self, body: &DecisionBody) -> bool {
