@@ -486,8 +486,8 @@ pub struct StateFileHeader {
     // ===== Request-store fields (Decision 1) =====
     //
     // The seven additive + four reserved fields below land the
-    // dispatch-request marker that bunki BK2 and downstream
-    // request-store components read from the on-disk header. All are
+    // dispatch-request marker that external Rust consumers and
+    // downstream request-store components read from the on-disk header. All are
     // `#[serde(default, skip_serializing_if = "Option::is_none")]` so
     // pre-request-store state files round-trip unchanged.
     /// Whether this workflow is requesting agent assignment.

@@ -5,8 +5,8 @@ breaking changes. It is the operator- and integrator-facing artifact
 referenced by `#[stable]` doc-comment blocks throughout the source.
 
 The contract is the outcome of Decision 5 in
-`docs/designs/current/DESIGN-request-store-converge.md` (lines 626-749). Bunki BK2
-and other external substrates import `koto::engine::types::*` and the
+`docs/designs/current/DESIGN-request-store-converge.md` (lines 626-749). External
+Rust consumers, such as embedding crates and other substrates, import `koto::engine::types::*` and the
 four frozen `SessionBackend` methods listed below; this document is
 the durable record of what they can rely on.
 
@@ -87,8 +87,8 @@ change, rename, semantics shift) requires:
 
 1. **6-week deprecation window** before the major release ships.
    During the window the breaking change is announced via release
-   notes and the project changelog; bunki BK2 and other downstream
-   consumers get warning of the upcoming break.
+   notes and the project changelog, so downstream consumers get
+   warning of the upcoming break.
 2. **Migration tool** ships in the same major release. The tool reads
    state files in the pre-break format and rewrites them in the
    post-break format. Tool is published as `koto migrate` or under a
@@ -108,14 +108,14 @@ expected to be rare — once or twice in the crate's lifetime.
 ## Frozen `SessionBackend` surface
 
 Four methods on the `SessionBackend` trait are part of the **Stage 1
-frozen surface**. Bunki BK2 imports these methods by name; signature
+frozen surface**. External Rust consumers import these methods by name; signature
 changes, removal, or rename require a 6-week deprecation window.
 
 | Method | Why frozen |
 |--------|-----------|
-| `list` | Surfaces session metadata for the discovery scan and bunki's workspace inventory. |
+| `list` | Surfaces session metadata for the discovery scan and for a consumer's workspace inventory. |
 | `read_events` | Single canonical read path for the JSONL event log. |
-| `create` | Initializes the session directory; bunki spawns child sessions through this. |
+| `create` | Initializes the session directory; consumers spawn child sessions through this. |
 | `init_state_file` | Atomic create-or-fail header + initial events; collision semantics are part of the contract. |
 
 The remaining `SessionBackend` methods (`session_dir`, `exists`,
@@ -492,8 +492,8 @@ handed; embedding crates that implement the trait take on that duty.
 ## Future Stage 2 surface (informational)
 
 The request-store substrate-orchestration traits (`SubstrateSpawner`,
-`SubstrateWaker`, `SubstrateRespawner`) are bunki BK2's swap-in
-surface for dispatching agents, delivering wakes, and respawning
+`SubstrateWaker`, `SubstrateRespawner`) are the swap-in surface an
+embedding crate uses for dispatching agents, delivering wakes, and respawning
 crashed coordinators. Their APIs are still in flux as Issues 15 and
 16 land; **Stage 2 lockdown is deferred** to a future minor release.
 External substrates may exercise these traits but should not depend
