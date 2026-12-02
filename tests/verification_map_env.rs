@@ -10,14 +10,28 @@
 //! them, and a suite that inherits them reads the caller's anchor instead
 //! of its own fixture, so a test could write under the caller's real state.
 //!
+//! It also removes the calling session's identity and settings: every
+//! `HOST_SESSION_ENV` name (`CLAUDE_CODE_SESSION_ID`, `KOTO_WORKFLOWS_DIR`),
+//! the decider's `KOTO_DECIDER`, `KOTO_DECIDER_API_KEY` and
+//! `KOTO_DECIDER_ENDPOINT`, and `KOTO_TICK_SESSION` and
+//! `KOTO_WORKFLOWS_HOST_SESSION`. A suite run from inside a Claude Code
+//! session inherits all of them, and hosted CI sets none.
+//!
 //! The first test reads the map and fails on a command that doesn't start
 //! with the wrapper. The others run the wrapper with the variables set to
 //! scratch values: once to show the command it starts sees none of them,
 //! and once with `--check`, the step that guards the command, to show it
-//! refuses and names the variable without starting the command.
+//! refuses and names the variable without starting the command. The host
+//! tests read `HOST_SESSION_ENV` itself, so a name added there fails them
+//! until the wrapper removes it too.
 
 #[path = "support/test_home.rs"]
 mod test_home;
+
+// Also includes `test_home.rs`; the second copy does nothing.
+#[allow(clippy::duplicate_mod)]
+#[path = "support/host_session.rs"]
+mod host_session;
 
 use std::path::Path;
 use std::process::Command;
@@ -162,6 +176,75 @@ fn the_check_refuses_a_set_anchor_or_authority_variable() {
         let ran = scratch.path().join("ran");
         let out = wrapper(&["--check", "touch", ran.to_str().unwrap()])
             .env(name, "scratch-anchor")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "the check didn't refuse with {name} set: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("{name} is set")),
+            "the refusal doesn't name {name}: {stderr}"
+        );
+        assert!(
+            !ran.exists(),
+            "the check started the command with {name} set"
+        );
+    }
+}
+
+/// The calling session's identity and settings the wrapper removes: every
+/// host-session name koto's library reads, the decider's mode, key and
+/// endpoint, and the tick and `/workflows` host-session names. Hosted CI
+/// sets none of them.
+fn host_names() -> Vec<&'static str> {
+    let mut names = host_session::HOST_SESSION_ENV.to_vec();
+    names.extend([
+        "KOTO_DECIDER",
+        "KOTO_DECIDER_API_KEY",
+        "KOTO_DECIDER_ENDPOINT",
+        "KOTO_TICK_SESSION",
+        "KOTO_WORKFLOWS_HOST_SESSION",
+    ]);
+    names
+}
+
+#[test]
+fn the_wrapper_starts_its_command_with_no_host_session_or_decider_variable() {
+    let names = host_names();
+    let mut cmd = wrapper(&["sh", "-c", "env | cut -d= -f1"]);
+    for name in &names {
+        cmd.env(name, "scratch-host");
+    }
+    let out = cmd.env("KOTO_TEST_WRAPPER_KEPT", "1").output().unwrap();
+    assert!(
+        out.status.success(),
+        "the wrapper failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen = String::from_utf8_lossy(&out.stdout);
+    let seen: Vec<&str> = seen.lines().collect();
+    assert!(
+        seen.contains(&"KOTO_TEST_WRAPPER_KEPT"),
+        "the command didn't see a variable the wrapper leaves alone, so an \
+         empty result proves nothing: {seen:?}"
+    );
+    let left: Vec<&&str> = seen.iter().filter(|name| names.contains(name)).collect();
+    assert!(
+        left.is_empty(),
+        "the command the wrapper started still has {left:?}"
+    );
+}
+
+#[test]
+fn the_check_refuses_a_set_host_session_or_decider_variable() {
+    for name in host_names() {
+        let scratch = tempfile::tempdir().unwrap();
+        let ran = scratch.path().join("ran");
+        let out = wrapper(&["--check", "touch", ran.to_str().unwrap()])
+            .env(name, "scratch-host")
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
