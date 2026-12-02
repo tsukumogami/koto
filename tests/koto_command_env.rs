@@ -8,9 +8,16 @@
 //! builds a koto command any other way. The second runs this test binary
 //! again with a cloud backend in its environment, aimed at an in-process
 //! endpoint, and checks that the koto runs the helper built sent it nothing.
+//! The last checks that the helpers also remove every `HOST_SESSION_ENV`
+//! name, so a crate that only runs the binary can't hand the calling Claude
+//! Code session's identity to koto.
 
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
+// Also included by `koto_command.rs`; the second copy does nothing.
+#[allow(clippy::duplicate_mod)]
+#[path = "support/host_session.rs"]
+mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -297,4 +304,31 @@ fn a_cloud_backend_in_the_environment_never_reaches_the_helpers_commands() {
          inherited environment: {:?}",
         s3.requests()
     );
+}
+
+/// The `HOST_SESSION_ENV` names a command built by `koto_std` or passed
+/// through `scrub` doesn't have removed. This binary clears them at load,
+/// so the helpers must remove them whether or not they are set: a name is
+/// removed only when the command records it with no value. `koto` is built
+/// from `koto_std`, so this covers it too.
+fn host_names_kept(cmd: &std::process::Command) -> Vec<&'static str> {
+    host_session::HOST_SESSION_ENV
+        .into_iter()
+        .filter(|name| {
+            !cmd.get_envs()
+                .any(|(key, value)| key == std::ffi::OsStr::new(name) && value.is_none())
+        })
+        .collect()
+}
+
+#[test]
+fn the_helpers_remove_every_host_session_variable() {
+    let kept = host_names_kept(&koto_command::koto_std());
+    assert!(
+        kept.is_empty(),
+        "koto_std() leaves {kept:?} to be inherited"
+    );
+    let mut sh = std::process::Command::new("sh");
+    let kept = host_names_kept(koto_command::scrub(&mut sh));
+    assert!(kept.is_empty(), "scrub() leaves {kept:?} to be inherited");
 }

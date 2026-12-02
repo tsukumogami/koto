@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Runs a command with none of koto's session, anchor or authority variables
 # in its environment: KOTO_SESSIONS_BASE, every KOTO_SESSION_* variable,
-# KOTO_ANCHOR, KOTO_DISPATCHER_ANCHOR and KOTO_AUTHORITY. That is the
-# environment hosted CI gives a suite.
+# KOTO_ANCHOR, KOTO_DISPATCHER_ANCHOR and KOTO_AUTHORITY. It also removes the
+# calling session's identity and settings: CLAUDE_CODE_SESSION_ID,
+# KOTO_WORKFLOWS_DIR, KOTO_TICK_SESSION, KOTO_WORKFLOWS_HOST_SESSION and the
+# decider's KOTO_DECIDER, KOTO_DECIDER_API_KEY and KOTO_DECIDER_ENDPOINT.
+# That is the environment hosted CI gives a suite.
 #
 # Every command in .claude/shirabe-extensions/verification-map.json runs
 # through this script. The koto driving a /work-on run sets
@@ -11,6 +14,21 @@
 # would otherwise run against that run's store. A session started through
 # a workspace manager can also export the anchor variables, and a test that
 # inherits them reads the caller's anchor instead of its own fixture.
+#
+# Claude Code sets CLAUDE_CODE_SESSION_ID in every process it starts, and
+# koto reads it as the run's driver and to decide whose answer a record is.
+# A test that means to set its own fixture id and forgets would otherwise get
+# the caller's and pass for the wrong reason. A SessionStart hook can set
+# KOTO_WORKFLOWS_DIR, where koto's /workflows renderer writes. koto sets
+# KOTO_TICK_SESSION on the commands a gate starts, and `koto workflows
+# publish` falls back to KOTO_WORKFLOWS_HOST_SESSION. The decider names are
+# removed together, since the mode, not the key alone, turns the decider on.
+#
+# Only CLAUDE_CODE_SESSION_ID is removed among the CLAUDE_* names: it is the
+# only one koto reads, and others, such as CLAUDE_PLUGIN_ROOT, may be what a
+# map command needs. tests/verification_map_env.rs sets every name in
+# HOST_SESSION_ENV (tests/support/host_session.rs), the host variables koto's
+# library reads, so adding one there fails that test until it is added here.
 #
 #   without-session-env.sh <command> [<arg>...]
 #       removes the variables, then runs --check on the result.
@@ -40,7 +58,9 @@ session_names() {
   fi
   while IFS= read -r -d '' entry; do
     case "${entry%%=*}" in
-      KOTO_SESSIONS_BASE | KOTO_SESSION_* | KOTO_ANCHOR | KOTO_DISPATCHER_ANCHOR | KOTO_AUTHORITY)
+      KOTO_SESSIONS_BASE | KOTO_SESSION_* | KOTO_ANCHOR | KOTO_DISPATCHER_ANCHOR | KOTO_AUTHORITY | \
+        CLAUDE_CODE_SESSION_ID | KOTO_WORKFLOWS_DIR | KOTO_TICK_SESSION | KOTO_WORKFLOWS_HOST_SESSION | \
+        KOTO_DECIDER | KOTO_DECIDER_API_KEY | KOTO_DECIDER_ENDPOINT)
         printf '%s\n' "${entry%%=*}"
         ;;
     esac
