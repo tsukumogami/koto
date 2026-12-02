@@ -219,6 +219,47 @@ fn a_normal_clone_watches_head_the_branch_and_the_tags() {
 }
 
 #[test]
+fn a_branch_only_in_packed_refs_is_covered_by_packed_refs() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let repo = repo_with_commit(&root);
+    git(&repo, &root, &["pack-refs", "--all"]);
+    let loose = repo.join(".git/refs/heads/main");
+    assert!(!loose.exists(), "pack-refs --all should remove {loose:?}");
+
+    // The loose branch file is gone, so it isn't watched (it would be a
+    // missing path); packed-refs, which now holds the branch, is.
+    let watched = run_build_script(&repo, &root);
+    watched.assert_all_exist();
+    assert!(watched.build_rs, "build.rs should watch itself");
+    watched.assert_watches(&repo.join(".git/HEAD"));
+    watched.assert_watches(&repo.join(".git/packed-refs"));
+}
+
+#[test]
+fn a_detached_head_watches_head_and_no_branch() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let repo = repo_with_commit(&root);
+    git(&repo, &root, &["checkout", "-q", "--detach"]);
+
+    let watched = run_build_script(&repo, &root);
+    watched.assert_all_exist();
+    assert!(watched.build_rs, "build.rs should watch itself");
+    watched.assert_watches(&repo.join(".git/HEAD"));
+    let heads = repo.join(".git/refs/heads").canonicalize().unwrap();
+    let branches: Vec<_> = watched
+        .canonical()
+        .into_iter()
+        .filter(|p| p.starts_with(&heads))
+        .collect();
+    assert!(
+        branches.is_empty(),
+        "a detached HEAD has no branch to watch, got {branches:?}"
+    );
+}
+
+#[test]
 fn a_tree_with_no_git_watches_only_build_rs() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();

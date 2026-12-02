@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 fn main() {
     // Version from git tags.
     // On an exact tag (v0.2.0): "0.2.0"
@@ -20,9 +22,45 @@ fn main() {
         .unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=KOTO_BUILD_DATE={}", date);
 
-    // Rebuild when the git state changes (new commits, new tags, branch switch).
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/refs/tags");
+    emit_rerun_paths();
+}
+
+/// Tell cargo to rerun this script when the git state changes: a checkout,
+/// a commit or a new tag.
+///
+/// The paths come from git rather than a hard-coded `.git/`, since in a
+/// linked worktree `.git` is a file and the worktree's HEAD and the shared
+/// refs live elsewhere. Only paths that exist are emitted: cargo treats a
+/// missing `rerun-if-changed` path as always changed, which reruns this
+/// script, and recompiles koto, on every build. `build.rs` itself is always
+/// watched, so a tree with no git (a source tarball) reruns only when this
+/// file changes. Any `rerun-if-changed` line turns off cargo's default scan
+/// of the package's files.
+fn emit_rerun_paths() {
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let mut paths = Vec::new();
+    // The worktree's own HEAD: moves on a checkout.
+    if let Some(head) = run_git(&["rev-parse", "--git-path", "HEAD"]) {
+        paths.push(PathBuf::from(head));
+    }
+    // The branch HEAD points at: moves on a commit. Absent while the ref is
+    // packed, when packed-refs below covers it.
+    if let Some(branch) = run_git(&["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(path) = run_git(&["rev-parse", "--git-path", &branch]) {
+            paths.push(PathBuf::from(path));
+        }
+    }
+    // Tags, loose and packed, shared by every worktree of the repository.
+    if let Some(common) = run_git(&["rev-parse", "--git-common-dir"]) {
+        let common = PathBuf::from(common);
+        paths.push(common.join("refs").join("tags"));
+        paths.push(common.join("packed-refs"));
+    }
+
+    for path in paths.iter().filter(|p| p.exists()) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }
 
 /// Derive a version string from git tags.
