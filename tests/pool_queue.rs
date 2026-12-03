@@ -13,8 +13,12 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/processes.rs"]
+mod processes;
 
 use assert_cmd::Command;
+#[cfg(target_os = "linux")]
+use processes::processes_naming;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -215,13 +219,22 @@ Done.
 
 /// A command that writes its pid to `started`, then waits for `release`.
 /// koto runs it in a process group of its own, led by that pid.
+///
+/// The wait ends by itself once koto, the shell's parent, is gone, or after
+/// 2400 rounds of 0.05 s, about two minutes, twice the longest wait these
+/// tests allow (the shared-release race's 60 s): a test that dies before it
+/// writes the release file would otherwise leave the shell spinning. A wait
+/// that ends without the release fails the command.
 fn held(started: &Path, release: &Path) -> String {
+    held_for(started, release, 2400)
+}
+
+/// [`held`], waiting at most `rounds` rounds of 0.05 s.
+fn held_for(started: &Path, release: &Path, rounds: u32) -> String {
     format!(
-        "echo $$ > {}.tmp && mv {}.tmp {} && while [ ! -f {} ]; do sleep 0.05; done && echo held",
-        started.display(),
-        started.display(),
-        started.display(),
-        release.display()
+        "echo $$ > {started}.tmp && mv {started}.tmp {started} && i=0 && while [ ! -f {release} ] && kill -0 $PPID 2>/dev/null && [ $i -lt {rounds} ]; do sleep 0.05; i=$((i+1)); done && [ -f {release} ] && echo held",
+        started = started.display(),
+        release = release.display()
     )
 }
 
@@ -401,6 +414,84 @@ fn an_unused_claim_passes_to_the_next_waiter_after_a_clean_exit() {
 #[test]
 fn an_unused_claim_passes_to_the_next_waiter_after_a_kill() {
     an_unused_claim_passes_on(Holder::kill);
+}
+
+// ---------------------------------------------------------------------------
+// held commands end by themselves
+// ---------------------------------------------------------------------------
+
+/// A test killed while a holder waits never writes the release file, and
+/// its `koto next` dies with it. koto runs the command in a process group of
+/// its own, so the holder's shell lives on, and its loop has to end by
+/// itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_shell_ends_once_its_tick_is_killed() {
+    let host = Host::new("[pools.test-suite]\nsize = 1\nwait_secs = 0\n");
+    let Holder {
+        mut child, release, ..
+    } = Holder::start(&host, "h");
+    assert!(
+        !processes_naming(&release).is_empty(),
+        "no holder shell found while it held the slot"
+    );
+    // What a killed test binary leaves: koto gone, no release written.
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let started = Instant::now();
+    let mut left = processes_naming(&release);
+    while !left.is_empty() && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+        left = processes_naming(&release);
+    }
+    // Only a shell that outlived the bound is left to kill, so the assert
+    // below measures the loop's own exit, not this cleanup.
+    for pid in &left {
+        // SAFETY: kill(2) on a pid this test found naming its own temp dir.
+        unsafe {
+            libc::kill(*pid, libc::SIGKILL);
+        }
+    }
+    assert!(
+        left.is_empty(),
+        "the holder shell outlived its tick: pids {left:?} still name {}",
+        release.display()
+    );
+}
+
+/// A holder whose release never comes stops waiting at its cap, and its
+/// command fails: the tick ends, and the session doesn't move on as if the
+/// command had finished.
+#[test]
+fn a_holder_that_is_never_released_fails_at_its_cap() {
+    let host = Host::new("[pools.test-suite]\nsize = 1\nwait_secs = 0\n");
+    let started = host.flag("started-capped");
+    let release = host.flag("release-capped");
+    // 20 rounds of 0.05 s: about a second.
+    host.init("capped", &template(&held_for(&started, &release, 20)));
+    let mut child = host.spawn_next("capped");
+    wait_for(&started);
+
+    let since = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if since.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the capped holder's tick was still running after 30 s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    let resp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "the tick printed no JSON ({e}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_ne!(resp["state"], "done", "a capped wait passed: {resp}");
+    assert!(!release.exists());
 }
 
 // ---------------------------------------------------------------------------

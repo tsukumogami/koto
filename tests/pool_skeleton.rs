@@ -175,11 +175,17 @@ fn assert_queued_behind(resp: &serde_json::Value, holder: &str) {
 const SIZE_ONE: &str = "[pools.test-suite]\nsize = 1\nwait_secs = 0\n";
 
 /// A command that marks it started, then waits for `release`.
+///
+/// The wait ends by itself once koto, the shell's parent, is gone, or after
+/// 2400 rounds of 0.05 s, about two minutes, well past any wait these tests
+/// allow: koto runs the command in a process group of its own, so a
+/// test that dies before it writes the release file would otherwise leave the
+/// shell spinning. A wait that ends without the release fails the command.
 fn held_command(started: &Path, release: &Path, ran: &str) -> String {
     format!(
-        "touch {} && while [ ! -f {} ]; do sleep 0.05; done && echo {ran}",
-        started.display(),
-        release.display()
+        "touch {started} && i=0 && while [ ! -f {release} ] && kill -0 $PPID 2>/dev/null && [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done && [ -f {release} ] && echo {ran}",
+        started = started.display(),
+        release = release.display()
     )
 }
 
