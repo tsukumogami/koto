@@ -1642,11 +1642,19 @@ fn record_report_pointer(backend: &Backend, session: &str, dispatcher: &str) {
     if !matches!(backend, Backend::Local(_)) {
         return;
     }
-    let Ok(header) = backend.read_header(session) else {
-        return;
+    let warn = |why: &dyn std::fmt::Display| {
+        eprintln!(
+            "warning: could not record '{session}' under '{dispatcher}' for session reports: {why}"
+        );
     };
+    let header = match backend.read_header(session) {
+        Ok(header) => header,
+        Err(e) => return warn(&e),
+    };
+    // A session from a koto that predates session ids carries none; there
+    // is nothing a pointer could verify against.
     if header.session_id.is_empty() {
-        return;
+        return warn(&"its header records no session id");
     }
     if let Err(e) = crate::session::reports::write_pointer(
         backend.local_base_dir(),
@@ -1654,9 +1662,7 @@ fn record_report_pointer(backend: &Backend, session: &str, dispatcher: &str) {
         session,
         &header.session_id,
     ) {
-        eprintln!(
-            "warning: could not record '{session}' under '{dispatcher}' for session reports: {e}"
-        );
+        warn(&e);
     }
 }
 
