@@ -558,6 +558,7 @@ pub fn handle_link(backend: &Backend, session: &str, dispatched_by: &str) -> Res
         refuse(e.to_string());
     }
 
+    record_report_pointer(backend, session, dispatched_by);
     let hints = LinkHints::for_peer(backend, dispatched_by);
     let outcome =
         match links::write_link_via(backend, session, kind, dispatched_by, &hints, Some("link")) {
@@ -1697,6 +1698,39 @@ pub(crate) fn record_dispatched_by(backend: &Backend, session: &str, dispatcher:
     record_dispatched_by_via(backend, session, dispatcher, "init");
 }
 
+/// Leave the pointer that lets `koto session reports` find `session` under
+/// its dispatcher `dispatcher`, before the link is written. Local backend
+/// only; a dispatcher with no dispatched directory here gets nothing, and
+/// says nothing. Any failure is one warning on stderr: it never changes the
+/// command's exit status or stdout, and the link is written as before.
+fn record_report_pointer(backend: &Backend, session: &str, dispatcher: &str) {
+    if !matches!(backend, Backend::Local(_)) {
+        return;
+    }
+    let warn = |why: &dyn std::fmt::Display| {
+        eprintln!(
+            "warning: could not record '{session}' under '{dispatcher}' for session reports: {why}"
+        );
+    };
+    let header = match backend.read_header(session) {
+        Ok(header) => header,
+        Err(e) => return warn(&e),
+    };
+    // A session from a koto that predates session ids carries none; there
+    // is nothing a pointer could verify against.
+    if header.session_id.is_empty() {
+        return warn(&"its header records no session id");
+    }
+    if let Err(e) = crate::session::reports::write_pointer(
+        backend.local_base_dir(),
+        dispatcher,
+        session,
+        &header.session_id,
+    ) {
+        warn(&e);
+    }
+}
+
 /// [`record_dispatched_by`], recording `via` as how the link was written
 /// ([`crate::session::links::LinkBody::via`]).
 pub(crate) fn record_dispatched_by_via(
@@ -1706,6 +1740,7 @@ pub(crate) fn record_dispatched_by_via(
     via: &str,
 ) {
     use crate::session::links::{self, LinkHints, LinkKind};
+    record_report_pointer(backend, session, dispatcher);
     let hints = LinkHints::for_peer(backend, dispatcher);
     if let Err(e) = links::write_link_via(
         backend,

@@ -34,6 +34,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session chain` | Runner and operator — the members of a succession chain, oldest first, from any member |
 | `koto session identity` | Tooling and runner — a session's id, its run's id and its run's template, as JSON |
 | `koto session origin` | Operator and reviewer — which session dispatched a session or an anchor |
+| `koto session reports` | Operator and runner — the sessions recorded as dispatched from a session, from this host's store |
 | `koto session workflows` | Operator and reviewer — the workflows an agent session ran, each with its state, transitions and position |
 | `koto session pin/unpin` | Runner and operator — keeping a finished session's record past every removal, and releasing it |
 | `koto session import` | Runner — cloud backend only, after a session moves to another host or workspace |
@@ -1199,6 +1200,24 @@ Says which session dispatched `<name>`, a workflow session or an anchor. Read-on
 - **A workflow session** reports its own dispatched-by link first (`dispatcher_kind: "workflow"`, `via: null`), else the origin of the anchor its first held-by link names (`via` names it; `unrecorded` with `anchor not found` when that anchor is gone or the link names a session that isn't an anchor), else `none`.
 
 `dispatched` is what the starting environment claimed, not an authenticated fact.
+
+---
+
+## koto session reports
+
+```
+koto session reports <name> [--json]
+```
+
+Lists the sessions recorded as dispatched from `<name>`, the sessions that `koto init --dispatched-by <name>` or `koto session link <session> --dispatched-by <name>` started or linked on this host. Read-only: it reads `<name>` and the sessions its pointers name, never lists the store and never changes a pointer. A pointer that doesn't verify (the named session's own header and dispatched-by link must agree with it) is counted as `unverified`, never listed.
+
+```json
+{"v": 1, "store": "local", "session": "coordinate-1", "session_id": "5f0c...", "state": "recorded",
+ "complete": true, "unverified": 0,
+ "reports": [{"name": "work-on-12", "session_id": "9b21...", "at": "2026-11-03T15:01:02Z", "via": "init"}]}
+```
+
+`state` is `recorded` or `predates_record` (the session was created before dispatches were recorded, so its list is empty and `complete` is false). On a `recorded` session an empty list means none recorded, not none dispatched. Without `--json` it prints `name  via  at` per report, then `state: predates_record` and `unverified: <n>` when they apply. Exits 0 for every printed result, 2 for a malformed name, 3 when the session or the sessions directory can't be read, 4 when no session has that name (`"unknown": ["<name>"]` on stderr).
 
 ---
 

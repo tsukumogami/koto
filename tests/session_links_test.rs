@@ -5,7 +5,8 @@
 //!
 //! Every scenario also checks the single-writer rule: each session other
 //! than the one the command opened or linked, the dispatcher included, is
-//! byte-identical before and after the command.
+//! byte-identical before and after the command, except that a dispatcher may
+//! gain the one dispatch pointer for the session (`single_writer`).
 
 #![cfg(unix)]
 
@@ -162,16 +163,41 @@ fn session_files(dir: &Path, name: &str) -> BTreeMap<PathBuf, Vec<u8>> {
     files_under(&sessions(dir).join(name))
 }
 
-/// Run `f`, asserting every session but `target` is byte-identical across it.
+/// Take `target`'s dispatch pointer out of every other session's files,
+/// returning each body it held: a session started `--dispatched-by` another
+/// leaves `ctx/koto/dispatched/<target>` under it, and that file is the one
+/// thing a dispatcher may gain.
+fn take_pointers(
+    others: &mut BTreeMap<String, BTreeMap<PathBuf, Vec<u8>>>,
+    target: &str,
+) -> Vec<Vec<u8>> {
+    let pointer = PathBuf::from("ctx/koto/dispatched").join(target);
+    others
+        .values_mut()
+        .filter_map(|files| files.remove(&pointer))
+        .collect()
+}
+
+/// Run `f`, asserting every session but `target` is byte-identical across
+/// it, bar the dispatch pointer for `target` a dispatcher may gain, which
+/// must hold exactly `target`'s own session id.
 fn single_writer<T>(dir: &Path, target: &str, f: impl FnOnce() -> T) -> T {
-    let before = other_sessions(dir, target);
+    let mut before = other_sessions(dir, target);
     assert!(!before.is_empty(), "the scenario needs another session");
+    take_pointers(&mut before, target);
     let out = f();
-    assert_eq!(
-        other_sessions(dir, target),
-        before,
-        "a session other than '{target}' changed"
-    );
+    let mut after = other_sessions(dir, target);
+    for body in take_pointers(&mut after, target) {
+        let id = header(dir, target)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            format!("{{\"v\":1,\"holder_session_id\":\"{id}\"}}\n")
+        );
+    }
+    assert_eq!(after, before, "a session other than '{target}' changed");
     out
 }
 
@@ -457,6 +483,13 @@ fn init_dispatched_by_with_entry_flags_and_from_stdin_records_the_link() {
     assert_eq!(out["moved_to"], "w4_r1", "{out}");
     let mut after = other_sessions(dir, "w4");
     assert!(after.remove("w4_r1").is_some());
+    // The dispatcher gains the replacement's dispatch pointer and nothing
+    // else.
+    assert_eq!(
+        take_pointers(&mut after, "w4").len(),
+        1,
+        "no dispatch pointer"
+    );
     assert_eq!(after, before, "a session other than the moved run changed");
     assert!(link(dir, "w4", "dispatcher").is_some());
     assert!(link(dir, "w4_r1", "dispatcher").is_none());

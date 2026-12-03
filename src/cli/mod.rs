@@ -36,6 +36,7 @@ pub mod session_index;
 pub(crate) mod session_inventory;
 #[cfg(unix)]
 pub(crate) mod session_prune;
+pub(crate) mod session_reports;
 pub(crate) mod short_retention;
 pub mod task_spawn_error;
 pub mod validate_feed;
@@ -1115,6 +1116,36 @@ pub enum SessionCommand {
     Origin {
         /// The workflow session or anchor to report on
         name: String,
+    },
+
+    /// List the sessions recorded as dispatched from a session.
+    ///
+    /// Reads only NAME's own files and the files of the sessions NAME's
+    /// dispatch pointers name, from this host's local session store; it
+    /// never lists the store, never changes a pointer and writes nothing. A
+    /// pointer that doesn't verify against the named session's own header
+    /// and its own dispatched-by link is counted as `unverified` and never
+    /// listed.
+    ///
+    /// With `--json`, prints `{"v", "store", "session", "session_id",
+    /// "state", "complete", "unverified", "reports"}`, each report with
+    /// `name`, `session_id`, `at` and `via`, sorted by name. `state` is
+    /// `recorded` or `predates_record` (a session created before dispatches
+    /// were recorded, whose list is always empty); `complete` is true only
+    /// for a recorded session with nothing unverified. An empty list on a
+    /// recorded session means none recorded. Without `--json`, prints one
+    /// line per report: name, via and time.
+    ///
+    /// Exits 0 for every printed result, 2 for a malformed name, 3 when the
+    /// session or the sessions directory can't be read, and 4 when no
+    /// session has that name.
+    Reports {
+        /// The session whose dispatched sessions to list
+        name: String,
+
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
     },
 
     /// List the workflows an agent session ran, each with its state, its
@@ -3180,6 +3211,32 @@ pub fn run(app: App) -> Result<()> {
                 }
             }
         }
+        // Reads one session's own files and those of the sessions it names,
+        // so it builds no backend: building one runs the layout migration,
+        // which can rename session directories. The directory is the one
+        // `koto session dir --json` reports for the configured backend.
+        Command::Session {
+            subcommand: SessionCommand::Reports { name, json },
+        } => {
+            let config = crate::config::resolve::load_config()?;
+            let kind = if config.session.backend == "cloud" {
+                koto_session_reader::source::BackendKind::Cloud
+            } else {
+                koto_session_reader::source::BackendKind::Local
+            };
+            match koto_session_reader::source::sessions_dir(Some(kind)) {
+                Ok(dir) => session_reports::handle_reports(&dir, &name, json),
+                Err(_) => {
+                    let body = serde_json::json!({
+                        "error": "the sessions directory can't be located",
+                        "command": "session reports",
+                    });
+                    crate::read_deadline::settle();
+                    eprintln!("{}", serde_json::to_string(&body).unwrap_or_default());
+                    crate::exit::exit(EXIT_INFRASTRUCTURE);
+                }
+            }
+        }
         Command::Session { subcommand } => {
             let backend = build_backend()?;
             match subcommand {
@@ -3210,6 +3267,7 @@ pub fn run(app: App) -> Result<()> {
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Index { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Workflows { .. } => unreachable!("handled before the backend"),
+                SessionCommand::Reports { .. } => unreachable!("handled before the backend"),
                 SessionCommand::List {
                     pinned: true, json, ..
                 } => session::handle_list_pinned(&backend, json),

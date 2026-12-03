@@ -591,9 +591,11 @@ fn a_lone_session_is_removed_at_its_terminal_as_before() {
 fn a_session_named_only_by_another_is_kept_with_reason_hierarchy() {
     let env = Env::new();
     env.init("s");
-    // t holds the link; s holds nothing.
+    // t holds the link; s holds no link, only the dispatch pointer t left
+    // for `koto session reports`.
     env.dispatched("t", "s");
-    assert!(!env.sessions().join("s/ctx/koto").exists());
+    assert!(!env.sessions().join("s/ctx/koto/links").exists());
+    assert!(env.sessions().join("s/ctx/koto/dispatched/t").is_file());
     let v = env.step(&["s"], None, &[], || env.tick("s", false));
     assert_eq!(retention(&v), (true, Some("hierarchy".to_string())));
     assert!(env.exists("s"));
