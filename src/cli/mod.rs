@@ -1033,6 +1033,44 @@ pub enum SessionCommand {
         json: bool,
     },
 
+    /// Print the succession chain a session belongs to, oldest first.
+    ///
+    /// Works from any member of the chain and reads only the chain's
+    /// members: backward through each member's continues link, forward
+    /// through each member's supersede marker, or the fence in its log when
+    /// the marker is gone. It never lists the sessions directory and writes
+    /// nothing. It builds no backend, so it never migrates the store, and it
+    /// reads this host's local store only: under the cloud backend that is
+    /// this host's local mirror, the directory `koto session dir --json`
+    /// reports, and the bucket isn't asked.
+    ///
+    /// Text prints one line per member: its name, how it is joined to the
+    /// member before it (`supersede`, `continues`, or `-` for the oldest),
+    /// and `newest` on the last. `--json` prints `{"v", "store",
+    /// "stretches"}`; each stretch has `complete`, `stop` and `members`
+    /// (`name`, `session_id`, `joined_by`, `newest`).
+    ///
+    /// `complete` is true only when nothing can lie beyond the newest member.
+    /// `stop` says why a stretch isn't known to be complete: `broken_hop`
+    /// (a record names a session that is missing, unreadable, already seen
+    /// or carries another session id), `hop_cap` (the walk took its limit of
+    /// hops), or `pointers_predate_record` (the newest member has no forward
+    /// record). A successor started with `--continues` alone isn't recorded
+    /// on its predecessor, so the newest member is the newest one the
+    /// records show. The members reached before a stop are kept.
+    ///
+    /// Exit codes: 0 for every printed chain, stops included; 2 for a name
+    /// that isn't a valid session name; 3 when the session can't be read;
+    /// 4 when no such session exists.
+    Chain {
+        /// A session in the chain
+        name: String,
+
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Print a session's identity: its id, its run's id and its run's
     /// template.
     ///
@@ -3147,6 +3185,32 @@ pub fn run(app: App) -> Result<()> {
                     json,
                 },
         } => session_chain::handle(harness_session.as_deref(), json),
+        // Reads chain members' own files, so it builds no backend: building
+        // one runs the layout migration, which can rename session
+        // directories. The directory is the one `koto session dir --json`
+        // reports for the configured backend.
+        Command::Session {
+            subcommand: SessionCommand::Chain { name, json },
+        } => {
+            let config = crate::config::resolve::load_config()?;
+            let kind = if config.session.backend == "cloud" {
+                koto_session_reader::source::BackendKind::Cloud
+            } else {
+                koto_session_reader::source::BackendKind::Local
+            };
+            match koto_session_reader::source::sessions_dir(Some(kind)) {
+                Ok(dir) => session::handle_chain(&dir, &name, json),
+                Err(_) => {
+                    let body = serde_json::json!({
+                        "error": "the sessions directory can't be located",
+                        "command": "session chain",
+                    });
+                    crate::read_deadline::settle();
+                    eprintln!("{}", serde_json::to_string(&body).unwrap_or_default());
+                    crate::exit::exit(EXIT_INFRASTRUCTURE);
+                }
+            }
+        }
         // Reads one session's own files and those of the sessions it names,
         // so it builds no backend: building one runs the layout migration,
         // which can rename session directories. The directory is the one
@@ -3357,6 +3421,7 @@ pub fn run(app: App) -> Result<()> {
                 SessionCommand::Hierarchy { name, json } => {
                     session::handle_hierarchy(&backend, &name, json)
                 }
+                SessionCommand::Chain { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Identity { name, json } => {
                     session::handle_identity(&backend, &name, json)
                 }

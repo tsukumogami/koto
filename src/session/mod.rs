@@ -26,6 +26,7 @@ pub mod remote_feed;
 pub mod reports;
 pub use koto_session_reader::session::row;
 pub mod state_log;
+pub mod succession;
 pub mod summary;
 pub mod sync;
 pub mod sync_stamp;
