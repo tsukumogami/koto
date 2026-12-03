@@ -1019,12 +1019,15 @@ every session. The read never does that search. An aimed record it can't read co
 as it does for koto, and the read lists it beside the question so a caller
 knows the status rests on what was left.
 
-The crate can't depend on koto, so it carries a copy of the question rules,
-the decision body types and the store reads they need. Each copied region
-is marked in koto, and `tests/session_questions_pin_test.rs` fails when one
-changes without the copy changing in the same pull request. koto#877 moves
-the rules into the crate, has koto call them from there, and drops the copy
-and the pin.
+The crate can't depend on koto, so the question rules, the decision body
+types and the index lookups live in the crate, and koto calls them from
+there. koto#877 moved them and dropped the copy the crate used to carry.
+The rules reach the store through two traits, one for the index and one for
+the host reads (a session's run chain and whether this host verified a
+person's answer), which koto implements over its backend and the crate over
+its own local reads. Those host reads, and the store listing, are still
+written twice; `tests/session_questions_agreement_test.rs` holds the two in
+step.
 
 ## Implementation Approach
 

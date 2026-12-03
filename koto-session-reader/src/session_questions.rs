@@ -37,14 +37,14 @@
 //! fence cutoffs, and a settle's cited decision is read from the session
 //! it names. koto#865 moves the scan onto koto's lazy local index.
 //!
-//! # The copied rules
+//! # The shared rules
 //!
-//! This crate can't depend on koto, so `session_questions/` holds a copy of
-//! the koto code the read needs: the question rules, the decision body
-//! types and the store reads, each region marked in koto with a
-//! `koto-session-reader copy` comment. `tests/session_questions_pin_test.rs`
-//! fails when koto changes a marked region without the copy changing with
-//! it. koto#877 moves the rules into this crate and drops the copy.
+//! The question rules, the decision body types and the index lookups are
+//! koto's own, in [`crate::decisions`]; koto re-exports them. What stays
+//! here is the reader's own local reads: the store listing, the run chain
+//! and the verified note, which koto reads through its backend.
+//! `tests/session_questions_agreement_test.rs` in koto holds the two reads
+//! in step.
 //!
 //! Every file is opened through [`crate::fs_read`]: no symlink is followed
 //! and no FIFO blocks the read. A session directory that can't be

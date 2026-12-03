@@ -32,7 +32,6 @@ use crate::session::Backend;
 
 pub use koto_session_reader::decisions::entry::{is_target_id, key_path, Area, Found, Listing};
 
-// BEGIN koto-session-reader copy: session_questions/store.rs
 /// `lstat` `path`: `Ok(None)` when it doesn't exist, `Ok(Some(()))` for a
 /// real directory, `Err` for a symlink, a file or anything else there.
 fn real_dir(path: &Path) -> Result<Option<()>, String> {
@@ -184,7 +183,6 @@ pub fn list_local(ctx_dir: &Path) -> Listing {
     }
     listing
 }
-// END koto-session-reader copy
 
 /// A decision object as the bucket holds it: its context key, and its bytes
 /// or why they couldn't be read.

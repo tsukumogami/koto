@@ -11,8 +11,6 @@
 //! entry costs its area listings and that entry, never its other
 //! decisions. A whole-session problem is found exactly as koto finds it, so
 //! a session koto reads as unreadable reads unreadable here too.
-//! `tests/session_questions_pin_test.rs` fails when a copied region of koto
-//! changes.
 
 use std::path::{Path, PathBuf};
 

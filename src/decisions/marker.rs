@@ -29,7 +29,6 @@ pub use koto_session_reader::decisions::marker::{
     is_marker_key, Successor, SupersedeMarker, MAX_MARKER_BYTES, SUPERSEDED_BY_KEY,
 };
 
-// BEGIN koto-session-reader copy: session_questions/store.rs
 /// Read the marker in the session whose context directory is `ctx_dir`,
 /// with no lock and no write. `Ok(None)` when there is none. A marker that
 /// is a symlink (or sits under a symlinked `ctx/koto`), isn't a regular
@@ -63,7 +62,6 @@ pub fn read(ctx_dir: &Path) -> Result<Option<SupersedeMarker>, String> {
         .map(Some)
         .map_err(|e| format!("its supersede marker {e}"))
 }
-// END koto-session-reader copy
 
 /// Read at most one byte past [`MAX_MARKER_BYTES`] from `path`, refusing a
 /// symlink swapped in since the `stat` and anything but a regular file on

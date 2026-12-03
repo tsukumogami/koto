@@ -291,7 +291,6 @@ pub fn tag(identity: &str) -> String {
 /// checked: one `<session id> <decision id> <seal>` line each, the seal
 /// binding the line to this host, to the session directory's name and to
 /// the stored answer ([`seal`]).
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 pub const VERIFIED_HERE_FILE: &str = "koto-verified-here";
 
 /// The file under the koto root holding this host's identity: 32 random
@@ -345,7 +344,6 @@ fn read_host_id(koto_home: &Path) -> Option<[u8; 32]> {
     let bytes = hex::decode(text.trim_end_matches('\n')).ok()?;
     bytes.try_into().ok()
 }
-// END koto-session-reader copy
 
 /// `n` random bytes from the system's source.
 fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
@@ -403,7 +401,6 @@ fn host_id(koto_home: &Path) -> std::io::Result<[u8; 32]> {
     read_host_id(koto_home).ok_or_else(unusable)
 }
 
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 /// Note that this host checked the prompt of answer `body`, about to be
 /// written in the session `holder` whose directory is `session_dir`. The
 /// note is written before the answer is published, so a process stopped
@@ -453,7 +450,6 @@ pub fn verified_here(
     let want = note_line(&host, holder, body);
     String::from_utf8_lossy(&bytes).lines().any(|l| l == want)
 }
-// END koto-session-reader copy
 
 /// The marker that holds one call position for one answer on this host.
 /// While an answer is being written its process holds an exclusive `flock`

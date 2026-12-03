@@ -213,13 +213,11 @@ fn refuse_person_flags(flags: &Flags) -> Result<(), DecisionError> {
     Ok(())
 }
 
-// BEGIN koto-session-reader copy: session_questions/body.rs
 /// A handle or check name is stored as given, opaque, never looked up
 /// (R8); it only has to be non-empty, bounded and free of control
 /// characters.
 pub(crate) fn check_handle(field: &str, value: &str) -> Result<(), DecisionError> {
     if !handle_ok(value) {
-        // END koto-session-reader copy
         return Err(DecisionError::invalid(
             field,
             format!(

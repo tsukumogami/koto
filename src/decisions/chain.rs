@@ -42,7 +42,6 @@ pub use koto_session_reader::decisions::chain::{
     ChainLink, ChainSnapshot, PathStep, VIA_SUPERSEDE,
 };
 
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 /// The peers of `session`'s `kind` links, sorted by name, with their bodies
 /// when readable. `Err` when the links directory can't be listed, or isn't
 /// a directory. A link file that is a symlink or not a regular file is
@@ -103,7 +102,6 @@ pub fn session_present(store: &dyn SessionBackend, name: &str) -> bool {
             .join(crate::session::state_file_name(name))
             .is_file()
 }
-// END koto-session-reader copy
 
 /// How a dispatched-by link was written: its recorded `via`, `import` for
 /// a body an import rewrote, else [`VIA_UNKNOWN`].
@@ -294,7 +292,6 @@ pub struct ChainRead {
 /// The session id in `name`'s header, read from the local state file with
 /// no lock and no pull: the cloud backend's own header read pulls first,
 /// and this read writes nothing.
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 fn header_session_id(store: &dyn SessionBackend, name: &str) -> Option<String> {
     let path = store
         .session_dir(name)
@@ -303,7 +300,6 @@ fn header_session_id(store: &dyn SessionBackend, name: &str) -> Option<String> {
         .ok()
         .map(|h| h.session_id)
 }
-// END koto-session-reader copy
 
 /// The hops followed forward from `start` through supersede markers, why
 /// the step stopped at a marker it couldn't read, and whether it stopped
@@ -383,7 +379,6 @@ pub fn read(store: &dyn SessionBackend, session: &str) -> ChainRead {
 
 // ===== Supersede hops for standing and reads (R39, R40) =====
 
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 /// How the supersede hops followed forward from one session reach another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reach {
@@ -487,7 +482,6 @@ pub fn run_predecessors(store: &dyn SessionBackend, session: &str) -> Vec<String
     }
     out
 }
-// END koto-session-reader copy
 
 /// The later members of `session`'s run: the successor its supersede
 /// marker names, then that one's, each kept only while the hop is

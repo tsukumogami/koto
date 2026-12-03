@@ -1,19 +1,17 @@
-//! The reader's lazy index, and a copy of the reads koto's question rules
-//! make beside it.
+//! The reader's lazy index, and the reader's own host reads beside it.
 //!
 //! The index's maps and lookups are koto's own, from
-//! [`crate::decisions::index`]. The rest is copied from koto's
-//! `src/decisions/standing.rs` (`verified_in`), `src/decisions/chain.rs`
-//! (`run_predecessors`, `hops_to`, `session_present`, `header_session_id`,
-//! `peers`), `src/decisions/prompt.rs` (`verified_here`, `read_host_id`,
-//! `seal`) and `src/session/links.rs` (`supersede_fence`), local store
-//! only. They back the reader's [`QuestionHost`], so the question rules in
-//! [`crate::decisions::questions`] run over them. Where koto
-//! reads every session up front, this index holds only what it was loaded
-//! with and records each lookup that needed more, so the read can load
-//! that and ask again (koto's `Index::printing_local` works the same way).
-//! `tests/session_questions_pin_test.rs` fails when a copied region of koto
-//! changes.
+//! [`crate::decisions::index`], and so is the note-line seal, from
+//! [`crate::decisions::prompt`]. The host reads here (`verified_in`,
+//! `run_predecessors`, `hops_to`, `session_present`, `header_session_id`,
+//! `read_host_id` and `supersede_fence`) read the local store the way koto's
+//! do, without koto's backend. They back the reader's [`QuestionHost`], so
+//! the question rules in [`crate::decisions::questions`] run over them, and
+//! `tests/session_questions_agreement_test.rs` in koto holds the two reads
+//! in step. Where koto reads every session up front, this index holds only
+//! what it was loaded with and records each lookup that needed more, so the
+//! read can load that and ask again (koto's `Index::printing_local` works
+//! the same way).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +20,7 @@ use std::path::{Path, PathBuf};
 use super::body::{valid_workflow_name, DecisionBody};
 use super::store::{read_marker, Entry};
 use crate::decisions::index::{Asked, Maps, QuestionIndex};
+use crate::decisions::prompt::note_line;
 use crate::decisions::questions::QuestionHost;
 use crate::fs_read::{read_store_file, ReadMode};
 
@@ -152,27 +151,6 @@ fn read_host_id(ctx: &Ctx, koto_home: &Path) -> Option<[u8; 32]> {
     let text = String::from_utf8(bytes).ok()?;
     let bytes = hex::decode(text.trim_end_matches('\n')).ok()?;
     bytes.try_into().ok()
-}
-
-fn seal(host: &[u8; 32], holder: &str, body: &DecisionBody) -> String {
-    use sha2::{Digest, Sha256};
-    let stored = Sha256::digest(serde_json::to_vec(body).unwrap_or_default());
-    let mut h = Sha256::new();
-    h.update(host);
-    h.update([0]);
-    h.update(holder.as_bytes());
-    h.update([0]);
-    h.update(stored);
-    hex::encode(h.finalize())
-}
-
-fn note_line(host: &[u8; 32], holder: &str, body: &DecisionBody) -> String {
-    format!(
-        "{} {} {}",
-        body.session.id,
-        body.id,
-        seal(host, holder, body)
-    )
 }
 
 /// koto's `verified_in`: whether this host checked the prompt of answer

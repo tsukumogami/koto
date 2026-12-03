@@ -830,7 +830,6 @@ fn show_from(
 /// session `holder`'s directory: the host-local note there lists it,
 /// sealed to this host's identity (DESIGN-decision-record.md, "A person's
 /// answer and the question content area").
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 pub fn verified_in(backend: &Backend, holder: &str, body: &DecisionBody) -> bool {
     super::prompt::verified_here(
         crate::koto_home::koto_home().as_deref(),
@@ -839,7 +838,6 @@ pub fn verified_in(backend: &Backend, holder: &str, body: &DecisionBody) -> bool
         body,
     )
 }
-// END koto-session-reader copy
 
 /// Where a reversal is recorded and the standing it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
