@@ -420,13 +420,17 @@ fn an_orphaned_run_keeps_its_slot_and_its_survivor_is_never_signalled() {
     let signalled = ws.join("signalled");
     let release = ws.join("release");
     // The survivor notes any TERM or HUP it gets, and exits once the test
-    // lets it.
+    // lets it. It outlives its runner on purpose, so its wait can't end with
+    // its parent: it ends once the workspace is gone, or after 600 rounds of
+    // 0.2 s, about two minutes, so a test that dies before it writes the
+    // release file doesn't leave it spinning.
     let command = format!(
         "trap 'echo TERM >> {sig}' TERM; trap 'echo HUP >> {sig}' HUP; echo $$ > {pid}; \
-         while [ ! -e {release} ]; do sleep 0.2; done",
+         i=0; while [ ! -e {release} ] && [ -d {ws} ] && [ $i -lt 600 ]; do sleep 0.2; i=$((i+1)); done",
         sig = signalled.display(),
         pid = pid_file.display(),
         release = release.display(),
+        ws = ws.display(),
     );
     host.init(&ws, "o", &template(&command, POOLED));
 
@@ -488,10 +492,13 @@ fn a_descendant_that_left_with_setsid_is_stopped_when_the_runner_ends() {
     let escaped = ws.join("escaped");
     // The subshell exits at once, so the setsid process has no parent left
     // in the run: without the runner as subreaper it would belong to init.
+    // The wait for its pid ends once the workspace is gone, or after 600
+    // rounds of 0.1 s, about a minute, should the pid never be written.
     let command = format!(
         "( setsid sh -c 'echo $$ > {esc}; exec sleep 60' > /dev/null 2>&1 & ); \
-         while [ ! -s {esc} ]; do sleep 0.1; done; exit 0",
+         i=0; while [ ! -s {esc} ] && [ -d {ws} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; exit 0",
         esc = escaped.display(),
+        ws = ws.display(),
     );
     host.init(&ws, "s", &template(&command, POOLED));
 
