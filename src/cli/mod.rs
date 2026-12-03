@@ -1032,6 +1032,41 @@ pub enum SessionCommand {
         json: bool,
     },
 
+    /// Print the succession chain a session belongs to, oldest first.
+    ///
+    /// Works from any member of the chain and reads only the chain's
+    /// members: backward through each member's continues link, forward
+    /// through each member's supersede marker, or the fence in its log when
+    /// the marker is gone. It never lists the sessions directory and writes
+    /// nothing.
+    ///
+    /// Text prints one line per member: its name, how it is joined to the
+    /// member before it (`supersede`, `continues`, or `-` for the oldest),
+    /// and `newest` on the last. `--json` prints `{"v", "store",
+    /// "stretches"}`; each stretch has `complete`, `stop` and `members`
+    /// (`name`, `session_id`, `joined_by`, `newest`).
+    ///
+    /// `complete` is true only when nothing can lie beyond the newest member.
+    /// `stop` says why a stretch isn't known to be complete: `broken_hop`
+    /// (a record names a session that is missing, unreadable, already seen
+    /// or carries another session id), `hop_cap` (the walk took its limit of
+    /// hops), or `pointers_predate_record` (the newest member has no forward
+    /// record). A successor started with `--continues` alone isn't recorded
+    /// on its predecessor, so the newest member is the newest one the
+    /// records show. The members reached before a stop are kept.
+    ///
+    /// Exit codes: 0 for every printed chain, stops included; 2 for a name
+    /// that isn't a valid session name; 3 when the session can't be read;
+    /// 4 when no such session exists.
+    Chain {
+        /// A session in the chain
+        name: String,
+
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Print a session's identity: its id, its run's id and its run's
     /// template.
     ///
@@ -3298,6 +3333,9 @@ pub fn run(app: App) -> Result<()> {
                 }
                 SessionCommand::Hierarchy { name, json } => {
                     session::handle_hierarchy(&backend, &name, json)
+                }
+                SessionCommand::Chain { name, json } => {
+                    session::handle_chain(&backend, &name, json)
                 }
                 SessionCommand::Identity { name, json } => {
                     session::handle_identity(&backend, &name, json)

@@ -1168,6 +1168,68 @@ pub fn handle_hierarchy(backend: &Backend, name: &str, json: bool) -> Result<()>
     Ok(())
 }
 
+/// Handle `koto session chain NAME [--json]`: the succession chain NAME
+/// belongs to, oldest first, read from the chain's members' own files under
+/// the local sessions directory. It never lists the directory and writes
+/// nothing. An unknown session exits 4, one whose header can't be read exits
+/// 3, a bad name exits 2; every printed chain, stops included, exits 0.
+pub fn handle_chain(backend: &Backend, name: &str, json: bool) -> Result<()> {
+    use crate::session::hierarchy::sanitize;
+    use crate::session::succession::{walk, LocalSource, WalkError, MAX_CHAIN_HOPS};
+
+    if let Err(e) = ValidatedSessionId::new(name) {
+        super::exit_with_error_code(
+            serde_json::json!({ "error": e.to_string(), "command": "session chain" }),
+            super::EXIT_CALLER_ERROR,
+        );
+    }
+    let source = LocalSource {
+        base: backend.local_base_dir().to_path_buf(),
+    };
+    let chain = match walk(&source, name, MAX_CHAIN_HOPS) {
+        Ok(chain) => chain,
+        Err(failure) => {
+            let (error, code, extra) = match failure {
+                WalkError::Unknown => (
+                    format!("session '{}' does not exist", sanitize(name)),
+                    4,
+                    Some(serde_json::json!([sanitize(name)])),
+                ),
+                WalkError::Unreadable => (
+                    format!("session '{}' can't be read", sanitize(name)),
+                    super::EXIT_INFRASTRUCTURE,
+                    None,
+                ),
+            };
+            let mut body = serde_json::json!({ "error": error, "command": "session chain" });
+            if let Some(unknown) = extra {
+                body["unknown"] = unknown;
+            }
+            crate::read_deadline::settle();
+            eprintln!("{}", serde_json::to_string(&body).unwrap_or_default());
+            crate::exit::exit(code);
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&chain)?);
+        return Ok(());
+    }
+    for stretch in &chain.stretches {
+        for member in &stretch.members {
+            println!(
+                "{}  {}  {}",
+                sanitize(&member.name),
+                member.joined_by.map_or("-", |j| j.as_str()),
+                if member.newest { "newest" } else { "" }
+            );
+        }
+        if let Some(stop) = stretch.stop {
+            println!("stop: {}", stop.as_str());
+        }
+    }
+    Ok(())
+}
+
 /// Handle `koto session list --pinned [--json]`: every session in the local
 /// store holding a pin, readable or not, sorted by name, each with its pin
 /// (or `pin_unreadable`), whether it is `running` or `finished`, and

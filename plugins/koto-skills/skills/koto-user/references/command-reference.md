@@ -31,6 +31,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or a session that carries on another's work, naming it with `--continues` |
 | `koto session anchor open/observe/close` | Hooks and operators — an agent session's start hook, its watcher, and a workspace's reap command |
 | `koto session hierarchy` | Runner and operator — why a session is kept, and when its hierarchy is released |
+| `koto session chain` | Runner and operator — the members of a succession chain, oldest first, from any member |
 | `koto session identity` | Tooling and runner — a session's id, its run's id and its run's template, as JSON |
 | `koto session origin` | Operator and reviewer — which session dispatched a session or an anchor |
 | `koto session workflows` | Operator and reviewer — the workflows an agent session ran, each with its state, transitions and position |
@@ -1147,6 +1148,16 @@ Shows the hierarchy a session belongs to and whether koto keeps it. Read-only: i
 | `relation_unreadable` | `[{holder, reason}]` for a relation that couldn't be judged (`unparseable`, `too_large`, `mismatch`, `cycle`, `unlistable`), which keeps the session |
 
 A stale anchor is a report and nothing more: koto never closes an observed anchor on its own. When the agent session behind it is truly gone, run the printed `close_command`. A malformed retention setting, or a name with no session, exits 2; a sessions directory that can't be listed exits 3.
+
+---
+
+## koto session chain
+
+```
+koto session chain <name> [--json]
+```
+
+Prints the succession chain `<name>` belongs to, oldest first, from any member: backward through continues links, forward through supersede markers and fences. Read-only; it reads only the chain's own members in the local sessions directory. `--json` prints `{"v", "store", "stretches"}`, each stretch with `complete`, `stop` and `members` (`name`, `session_id`, `joined_by`, `newest`). `stop` is `broken_hop`, `hop_cap` or `pointers_predate_record`; a successor started with `--continues` alone isn't recorded on its predecessor, so the newest member is the newest one the records show. Exits 0 for every printed chain, 2 for a bad name, 3 when the session can't be read, 4 when it doesn't exist.
 
 ---
 
