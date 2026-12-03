@@ -6,8 +6,9 @@
 //! `src/decisions/standing.rs` (`verified_in`), `src/decisions/chain.rs`
 //! (`run_predecessors`, `hops_to`, `session_present`, `header_session_id`,
 //! `peers`), `src/decisions/prompt.rs` (`verified_here`, `read_host_id`,
-//! `seal`), `src/decisions/questions.rs` (`Runs`) and
-//! `src/session/links.rs` (`supersede_fence`), local store only. Where koto
+//! `seal`) and `src/session/links.rs` (`supersede_fence`), local store
+//! only. They back the reader's [`QuestionHost`], so the question rules in
+//! [`crate::decisions::questions`] run over them. Where koto
 //! reads every session up front, this index holds only what it was loaded
 //! with and records each lookup that needed more, so the read can load
 //! that and ask again (koto's `Index::printing_local` works the same way).
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 use super::body::{valid_workflow_name, DecisionBody};
 use super::store::{read_marker, Entry};
 use crate::decisions::index::{Asked, Maps, QuestionIndex};
+use crate::decisions::questions::QuestionHost;
 use crate::fs_read::{read_store_file, ReadMode};
 
 /// Where the read runs: the sessions directory, the koto root, and every
@@ -330,35 +332,14 @@ pub fn run_predecessors(ctx: &Ctx, session: &str) -> Vec<String> {
     out
 }
 
-// ---- koto src/decisions/questions.rs ----
-
-/// The names each session stands for, looked up once per session.
-pub struct Runs<'a> {
-    ctx: &'a Ctx,
-    cache: RefCell<BTreeMap<String, Vec<String>>>,
-}
-
-impl<'a> Runs<'a> {
-    pub fn new(ctx: &'a Ctx) -> Self {
-        Runs {
-            ctx,
-            cache: RefCell::new(BTreeMap::new()),
-        }
+/// The reader's host reads for the question rules: its own run chain and
+/// verified-note reads, local store only.
+impl QuestionHost for Ctx {
+    fn run_predecessors(&self, session: &str) -> Vec<String> {
+        run_predecessors(self, session)
     }
 
-    pub fn backend(&self) -> &'a Ctx {
-        self.ctx
-    }
-
-    pub fn stands_for(&self, name: &str) -> Vec<String> {
-        if let Some(hit) = self.cache.borrow().get(name) {
-            return hit.clone();
-        }
-        let mut out = vec![name.to_string()];
-        out.extend(run_predecessors(self.ctx, name));
-        self.cache
-            .borrow_mut()
-            .insert(name.to_string(), out.clone());
-        out
+    fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
+        verified_in(self, holder, body)
     }
 }

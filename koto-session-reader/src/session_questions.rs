@@ -61,7 +61,6 @@
 //! network call.
 
 mod body;
-mod rules;
 mod standing;
 mod store;
 
@@ -69,7 +68,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::decisions::index::QuestionIndex;
-use standing::{Ctx, Index, Loaded, Runs};
+use crate::decisions::questions::{self as rules, Runs};
+use standing::{Ctx, Index, Loaded};
 use store::Entry;
 
 /// A copy of koto's stored-body serialization, for a test that checks a

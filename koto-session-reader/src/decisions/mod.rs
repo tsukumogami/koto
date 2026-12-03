@@ -16,6 +16,7 @@
 //!   read applies to it.
 //! - [`marker`]: the supersede marker.
 //! - [`index`]: the index's maps, the lookups over them and R19's race.
+//! - [`questions`]: the question rules, over an index and a host.
 
 pub mod body;
 pub mod chain;
@@ -24,6 +25,7 @@ pub mod entry;
 pub mod index;
 pub mod marker;
 pub mod prompt;
+pub mod questions;
 
 /// The area holding every decision not aimed at another session's decision.
 pub const DECISIONS_AREA: &str = "koto/decisions";
