@@ -23,6 +23,7 @@ pub mod read_spool;
 pub mod rebind_fence;
 pub mod recover;
 pub mod remote_feed;
+pub mod reports;
 pub use koto_session_reader::session::row;
 pub mod state_log;
 pub mod summary;
@@ -1344,7 +1345,14 @@ impl SessionBackend for Backend {
         initial_events: Vec<Event>,
     ) -> Result<(), SessionError> {
         match self {
-            Backend::Local(b) => b.init_state_file(id, header, initial_events),
+            Backend::Local(b) => {
+                b.init_state_file(id, header, initial_events)?;
+                // Only after the state file landed, and only for the local
+                // backend: a collided init leaves nothing behind, and a
+                // cloud-backed session records no dispatch pointers.
+                reports::make_dispatched_marker(b.base_dir(), id);
+                Ok(())
+            }
             Backend::Cloud(b) => b.init_state_file(id, header, initial_events),
         }
     }

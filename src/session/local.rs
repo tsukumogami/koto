@@ -1114,9 +1114,13 @@ impl ContextStore for LocalBackend {
                 .unwrap_or_else(|| "lock".to_string()),
         );
 
-        // A session with no ctx directory holds no key to remove, and taking
-        // the manifest lock would create the directory.
-        if !self.ctx_dir(session).exists() {
+        // A session whose context was never written holds no key to remove,
+        // and taking the manifest lock would create the lock file. Its ctx/
+        // may exist holding only the dispatched marker, so the absence of
+        // both a manifest and the content file counts as well.
+        if !self.ctx_dir(session).exists()
+            || (!self.manifest_path(session).exists() && !content_path.exists())
+        {
             return Ok(());
         }
 

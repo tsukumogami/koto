@@ -71,7 +71,7 @@ koto init <name> --template <path>
 - `--var KEY=VALUE` -- Set a template variable (repeatable). A value may hold letters, digits, `.`, `_`, `-`, `/`, `:`, `@`, `+` and spaces, because it can land unquoted in a gate command run through `sh -c`. Every other character, including `;` `|` `&` `$` `(` `)` `<` `>` `*` `?`, quotes, backticks and newlines, is refused with `invalid_var` (`constraint: "allowlist"`). A variable that declares `values:` or `pattern:` narrows that set further. The same check runs wherever a value is set later: `--vars-file`, a rebind through `--attach-live`, and `--replace-terminal`.
 
 **Dispatcher:**
-- `--dispatched-by <name>` -- Record that session `<name>` dispatched this one: a dispatched-by link in the new (or attached, or replacement) session's own context, the same link [`koto session link`](#session-link) writes. Nothing is written into `<name>`, which need not exist. A name that fails the session-name rule, or that is the session's own, exits 2 with `invalid_usage` before anything is created. A link that can't be written after the session was created prints a warning on stderr and leaves the session in place; `koto session link` records it later. Works with every init path, `--from-stdin` and `--parent` included.
+- `--dispatched-by <name>` -- Record that session `<name>` dispatched this one: a dispatched-by link in the new (or attached, or replacement) session's own context, the same link [`koto session link`](#session-link) writes. When `<name>` is a session of the local store that records dispatches, a pointer to this session is also left under it, for [`koto session reports`](#session-reports); nothing else of `<name>` changes, and `<name>` need not exist. A name that fails the session-name rule, or that is the session's own, exits 2 with `invalid_usage` before anything is created. A link that can't be written after the session was created prints a warning on stderr and leaves the session in place; `koto session link` records it later. Works with every init path, `--from-stdin` and `--parent` included.
 
 **Predecessor:**
 - `--continues <pred> [--continues-from <workspace>]` -- Record that this session continues session `<pred>`: the continues relation [`koto session link --continues`](#continuing-a-session) writes, in the new (or attached, or replacement) session's own context, before the command reports the session. `<pred>` is checked before anything is created, and a refused one (a name that fails the session-name rule or is the session's own, a name with no session, or an anchor or close record) exits 2 with nothing written; under the cloud backend a bucket that can't be read to look it up exits 3. A relation whose write the bucket doesn't confirm exits 3 with the session opened without it.
@@ -889,7 +889,7 @@ koto session link work-on-12 --dispatched-by deliver-a
 koto init work-on-13 --template ./work-on.md --dispatched-by deliver-a
 ```
 
-Writes one dispatched-by link, the context key `koto/links/dispatched-by/<name>`, into `<session>`'s own context and nowhere else. The dispatcher isn't written and need not exist. The command is meant for the session's own driver, when a dispatch had no request leg to record it; `koto init --dispatched-by` does the same as the session is created, and a leg-bound session gets its link from the request (see [init](#entry-flags) and [request attach](#request-attach)).
+Writes one dispatched-by link, the context key `koto/links/dispatched-by/<name>`, into `<session>`'s own context. The dispatcher's context keys and manifest aren't written and it need not exist; when it is a session of the local store that records dispatches, a pointer to `<session>` is left under it first, for [`koto session reports`](#session-reports), and a pointer that can't be written prints one warning on stderr and changes neither the output nor the exit status. The command is meant for the session's own driver, when a dispatch had no request leg to record it; `koto init --dispatched-by` does the same as the session is created, and a leg-bound session gets its link from the request (see [init](#entry-flags) and [request attach](#request-attach)).
 
 The link's value is one JSON object:
 
@@ -1088,6 +1088,41 @@ For an anchor, `via` is the anchor itself, and the answer is the `origin` its cr
 For a workflow session, a dispatched-by link of its own comes first, with `via` `null`. Otherwise the answer is the origin of the anchor its held-by link names, and `via` names that anchor. With several links of one kind, the one with the earliest `at` wins (for held-by, the link written when the session was opened). A link whose `at` can be read comes before one whose `at` can't, so a body damaged later never displaces the link written first, and links whose `at` is equal, or both unreadable, fall back to the lowest name.
 
 The command reads through the configured store backend, as `koto status` does, and writes nothing to it. Under the cloud backend it may refresh this host's copy of what it reads, as every read does, but it never pushes to the bucket: where `koto context get` would push this host's newer copy of a key, this command leaves it. A malformed name or a name with no session exits 2; a read that fails otherwise exits 3, a held-by anchor whose log is there but can't be read included, so a store that can't be read is never reported as a lost dispatcher.
+
+#### session reports
+
+Lists the sessions recorded as dispatched from a session: its direct reports.
+
+```bash
+koto session reports <name> [--json]
+```
+
+A session started with `koto init --dispatched-by <name>` (or given `koto session link <session> --dispatched-by <name>`) writes its dispatched-by link in its own context, and its own process also leaves a small pointer under `<name>`. This command lists `<name>`'s pointers and keeps one only after the named session agrees: its own header carries the session id the pointer records, and it holds a dispatched-by link whose body names `<name>`'s session id (matched by id, so a dispatcher that was moved aside still verifies). It reads `<name>`'s header and pointer directory and, for each pointer, that one session's header and links. It never lists the sessions directory, so its cost grows with the number of reports and not with the store, and it never writes, removes or repairs anything. A pointer that doesn't verify is counted as `unverified` and left exactly as it is.
+
+With `--json` it prints one pretty-printed object:
+
+```json
+{
+  "v": 1,
+  "store": "local",
+  "session": "coordinate-1",
+  "session_id": "5f0c...",
+  "state": "recorded",
+  "complete": true,
+  "unverified": 0,
+  "reports": [
+    {"name": "work-on-12", "session_id": "9b21...", "at": "2026-11-03T15:01:02Z", "via": "init"}
+  ]
+}
+```
+
+Each report has `name`, `session_id` (the reported session's own id), and `at` and `via` from its verifying dispatched-by link (`null` when the link has none). `via` says how the link was written: `init`, `link`, `leg`. Reports are sorted by name. Without `--json`, each report prints as one line, `name  via  at`, with `-` for a missing field, then `state: predates_record` for a session that predates the record and `unverified: <n>` when `n` is above zero.
+
+`state` is `recorded` when the session was created by a koto that gives each new local session a directory for these pointers, and `predates_record` when it wasn't; a session that predates the record lists nothing, whatever was dispatched from it. On a `recorded` session an empty list means none recorded, not none dispatched: a session dispatched by an older koto, one dispatched without a dispatcher name, or one started on another host leaves no pointer. `complete` is true only for a recorded session with nothing unverified.
+
+Only sessions of this host's local store are recorded, and the pointer is written only when the dispatcher is a session of that same store. Under the cloud backend the command reads this host's local copy of the store; no pointer is written for a cloud-backed session. Anyone who can write the store can plant a pointer, so a report is what the named session says about itself, not an authenticated fact.
+
+It exits 0 for every printed result, the empty list included, 2 for a malformed name, 3 when the session or the sessions directory can't be read, and 4 when no session has that name. A refusal prints nothing on stdout and one JSON object on stderr: `{"error", "command": "session reports"}`, plus `"unknown": ["<name>"]` on exit 4.
 
 #### session workflows
 

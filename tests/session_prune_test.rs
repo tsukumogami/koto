@@ -1753,10 +1753,14 @@ fn a_session_that_gains_a_live_member_after_the_preview_is_skipped_and_listed() 
     assert_eq!(env.snapshot(&["b"]), b_before);
 
     // c starts, dispatched by b: b's hierarchy has a live member now. The
-    // link lives in c, so b is untouched.
+    // link lives in c; b gains only c's dispatch pointer, which the read
+    // `koto session reports` lists.
     env.init_with("c", &["--dispatched-by", "b"], &[]);
     let before = env.snapshot(&["b", "c"]);
-    assert_eq!(env.snapshot(&["b"]), b_before);
+    let mut b_now = env.snapshot(&["b"]);
+    let pointer = PathBuf::from("ctx/koto/dispatched/c");
+    assert!(b_now.get_mut("b").unwrap().remove(&pointer).is_some());
+    assert_eq!(b_now, b_before);
     let out = env.prune(&["--apply", "--plan", &token]);
     assert_eq!(
         out.status.code(),
