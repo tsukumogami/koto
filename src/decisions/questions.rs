@@ -45,7 +45,7 @@ use super::body::{BasisRef, DecisionBody, Recipient, Target};
 use super::chain;
 use super::decider::Decider;
 use super::read::{self, Entry};
-use super::standing::{self, Index};
+use super::standing::{self, Index, QuestionIndex};
 use super::FORMAT_VERSION;
 use crate::session::{origin, Backend};
 

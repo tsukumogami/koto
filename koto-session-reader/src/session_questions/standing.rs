@@ -1,8 +1,9 @@
-//! A copy of the lookups koto's question rules read the store through.
+//! The reader's lazy index, and a copy of the reads koto's question rules
+//! make beside it.
 //!
-//! Copied from koto's `src/decisions/standing.rs` (`Index`'s maps and
-//! lookups, `status`, `winner`, `race_key`, `past_cutoff`,
-//! `entered_through`, `verified_in`), `src/decisions/chain.rs`
+//! The index's maps and lookups are koto's own, from
+//! [`crate::decisions::index`]. The rest is copied from koto's
+//! `src/decisions/standing.rs` (`verified_in`), `src/decisions/chain.rs`
 //! (`run_predecessors`, `hops_to`, `session_present`, `header_session_id`,
 //! `peers`), `src/decisions/prompt.rs` (`verified_here`, `read_host_id`,
 //! `seal`), `src/decisions/questions.rs` (`Runs`) and
@@ -17,8 +18,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::body::{valid_workflow_name, Decider, DecisionBody};
+use super::body::{valid_workflow_name, DecisionBody};
 use super::store::{read_marker, Entry};
+use crate::decisions::index::{Asked, Maps, QuestionIndex};
 use crate::fs_read::{read_store_file, ReadMode};
 
 /// Where the read runs: the sessions directory, the koto root, and every
@@ -44,57 +46,7 @@ impl Ctx {
     }
 }
 
-// ---- koto src/decisions/standing.rs ----
-
-fn race_key(b: &DecisionBody) -> (&str, &str, &str, &str) {
-    (&b.time, reverser_of(b), &b.id, &b.session.name)
-}
-
-fn reverser_of(b: &DecisionBody) -> &str {
-    match entered_through(&b.decider) {
-        "" => &b.session.name,
-        entered => entered,
-    }
-}
-
-fn entered_through(decider: &Decider) -> &str {
-    match decider {
-        Decider::Session { session, .. } | Decider::Check { session, .. } => &session.value,
-        Decider::Person { entering, .. } => &entering.session.value,
-    }
-}
-
-pub fn winner<'a>(
-    reversals: impl IntoIterator<Item = &'a DecisionBody>,
-) -> Option<&'a DecisionBody> {
-    reversals
-        .into_iter()
-        .min_by(|a, b| race_key(a).cmp(&race_key(b)))
-}
-
-fn same(a: &DecisionBody, b: &DecisionBody) -> bool {
-    a.session.name == b.session.name && a.id == b.id
-}
-
-fn past_cutoff(cutoffs: &BTreeMap<String, Option<String>>, body: &DecisionBody) -> bool {
-    cutoffs
-        .get(&body.session.name)
-        .is_some_and(|through| through.as_deref().is_none_or(|t| body.id.as_str() > t))
-}
-
-/// What a lookup asked for that the index wasn't loaded with.
-#[derive(Debug, Default, Clone)]
-pub struct Asked {
-    pub sessions: BTreeSet<String>,
-    pub targets: BTreeSet<String>,
-    pub all: bool,
-}
-
-impl Asked {
-    pub fn is_empty(&self) -> bool {
-        self.sessions.is_empty() && self.targets.is_empty() && !self.all
-    }
-}
+// ---- the lazy index over the crate's maps ----
 
 /// What the index was loaded with: sessions read in full, targets whose
 /// every holder's aimed area was read, or everything.
@@ -105,11 +57,7 @@ pub struct Loaded {
 }
 
 pub struct Index {
-    sessions: BTreeMap<String, Vec<Entry>>,
-    reversals: BTreeMap<(String, String), Vec<DecisionBody>>,
-    answers: BTreeMap<(String, String), Vec<DecisionBody>>,
-    readdresses: BTreeMap<(String, String), Vec<DecisionBody>>,
-    cutoffs: BTreeMap<String, Option<String>>,
+    maps: Maps,
     loaded: Loaded,
     asked: RefCell<Asked>,
 }
@@ -120,33 +68,8 @@ impl Index {
         cutoffs: BTreeMap<String, Option<String>>,
         loaded: Loaded,
     ) -> Self {
-        let mut reversals: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
-        let mut answers: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
-        let mut readdresses: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
-        for entries in sessions.values() {
-            for entry in entries {
-                let Entry::Decision(b) = entry else { continue };
-                if past_cutoff(&cutoffs, b) {
-                    continue;
-                }
-                let Some(t) = &b.target else { continue };
-                let into = match b.kind.as_str() {
-                    "reverse" => &mut reversals,
-                    "answer" => &mut answers,
-                    "readdress" if b.outcome == "passed" => &mut readdresses,
-                    _ => continue,
-                };
-                into.entry((t.id.clone(), t.decision.clone()))
-                    .or_default()
-                    .push((**b).clone());
-            }
-        }
         Self {
-            sessions,
-            reversals,
-            answers,
-            readdresses,
-            cutoffs,
+            maps: Maps::new(sessions, cutoffs),
             loaded,
             asked: RefCell::new(Asked::default()),
         }
@@ -155,6 +78,12 @@ impl Index {
     /// What the lookups asked for beyond what the index was loaded with.
     pub fn asked(&self) -> Asked {
         self.asked.borrow().clone()
+    }
+}
+
+impl QuestionIndex for Index {
+    fn maps(&self) -> &Maps {
+        &self.maps
     }
 
     fn need_session(&self, session: &str) {
@@ -175,108 +104,16 @@ impl Index {
         self.asked.borrow_mut().all = true;
     }
 
-    pub fn after_fence(&self, body: &DecisionBody) -> bool {
-        past_cutoff(&self.cutoffs, body)
-    }
-
-    pub fn find(&self, session: &str, id: &str) -> Option<&Entry> {
+    /// Notes the session before looking, so a session the index wasn't
+    /// loaded with is read and asked again.
+    fn find(&self, session: &str, id: &str) -> Option<&Entry> {
         self.need_session(session);
-        let entries = self.sessions.get(session)?;
+        let entries = self.maps.sessions.get(session)?;
         entries.iter().find(|e| match e {
             Entry::Decision(b) => b.id == id,
             Entry::Unreadable { id: Some(i), .. } => i == id,
             Entry::Unreadable { id: None, .. } => false,
         })
-    }
-
-    pub fn reversals_of(&self, session_id: &str, id: &str) -> &[DecisionBody] {
-        self.need_target(session_id);
-        self.reversals
-            .get(&(session_id.to_string(), id.to_string()))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
-
-    pub fn answers_of(&self, session_id: &str, id: &str) -> Vec<&DecisionBody> {
-        self.need_target(session_id);
-        let mut out: Vec<&DecisionBody> = self
-            .answers
-            .get(&(session_id.to_string(), id.to_string()))
-            .map(|v| v.iter().collect())
-            .unwrap_or_default();
-        out.sort_by(|a, b| {
-            (&a.time, &a.session.name, &a.id).cmp(&(&b.time, &b.session.name, &b.id))
-        });
-        out
-    }
-
-    pub fn holders(&self, body: &DecisionBody) -> Vec<&str> {
-        match &body.target {
-            Some(t) if matches!(body.kind.as_str(), "reverse" | "answer" | "readdress") => {
-                self.need_target(&t.id)
-            }
-            _ => self.need_all(),
-        }
-        self.sessions
-            .iter()
-            .filter(|(_, entries)| {
-                entries.iter().any(|e| {
-                    matches!(e, Entry::Decision(b)
-                        if b.session.id == body.session.id && b.id == body.id)
-                })
-            })
-            .map(|(name, _)| name.as_str())
-            .collect()
-    }
-
-    pub fn readdresses_of(&self, session_id: &str, id: &str) -> Vec<&DecisionBody> {
-        self.need_target(session_id);
-        let mut out: Vec<&DecisionBody> = self
-            .readdresses
-            .get(&(session_id.to_string(), id.to_string()))
-            .map(|v| v.iter().collect())
-            .unwrap_or_default();
-        out.sort_by(|a, b| {
-            (&a.time, &a.session.name, &a.id).cmp(&(&b.time, &b.session.name, &b.id))
-        });
-        out
-    }
-
-    pub fn session_entries(&self, session: &str) -> Option<&Vec<Entry>> {
-        self.need_session(session);
-        self.sessions.get(session)
-    }
-
-    pub fn sessions(&self) -> &BTreeMap<String, Vec<Entry>> {
-        self.need_all();
-        &self.sessions
-    }
-
-    pub fn winner_of(&self, session_id: &str, id: &str) -> Option<&DecisionBody> {
-        winner(self.reversals_of(session_id, id))
-    }
-
-    pub fn status(&self, body: &DecisionBody) -> &'static str {
-        if self.after_fence(body) {
-            return "refused";
-        }
-        match body.kind.as_str() {
-            "refused" => "refused",
-            "reverse" => {
-                let won = body
-                    .target
-                    .as_ref()
-                    .and_then(|t| self.winner_of(&t.id, &t.decision))
-                    .is_none_or(|w| same(w, body));
-                if won {
-                    "in-effect"
-                } else {
-                    "refused"
-                }
-            }
-            _ if self.winner_of(&body.session.id, &body.id).is_some() => "reversed",
-            _ => "in-effect",
-        }
     }
 }
 

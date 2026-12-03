@@ -42,7 +42,7 @@ use super::body::DecisionBody;
 use super::chain;
 use super::questions;
 use super::read::{self, Entry};
-use super::standing::{self, Index};
+use super::standing::{self, Index, QuestionIndex};
 use super::FORMAT_VERSION;
 use crate::session::{origin, Backend};
 

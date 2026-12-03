@@ -73,54 +73,8 @@ pub mod reasons {
     pub const REVERSES_READDRESS: &str = "reverses_readdress";
 }
 
-/// R19's order: time, then the reverser's session name, then id, then the
-/// holding session so the order is total. The reverser is the session the
-/// decider entered through, which differs from the holder when the
-/// reversal sits in the reverser's anchor (R4). Times compare as strings,
-/// which orders them correctly only because every writer stamps
-/// fixed-width RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
-// BEGIN koto-session-reader copy: session_questions/standing.rs
-fn race_key(b: &DecisionBody) -> (&str, &str, &str, &str) {
-    (&b.time, reverser_of(b), &b.id, &b.session.name)
-}
-
-/// The reverser's session: the one the decider entered through, or the
-/// holding session when the body names none.
-fn reverser_of(b: &DecisionBody) -> &str {
-    match entered_through(&b.decider) {
-        "" => &b.session.name,
-        entered => entered,
-    }
-}
-
-/// Why `lost` lost to `winner`, for the refusal's message.
-pub fn lost_message(lost: &DecisionBody, winner: &DecisionBody) -> String {
-    let why = if winner.time != lost.time {
-        "was recorded earlier"
-    } else if reverser_of(winner) != reverser_of(lost) {
-        "has the same time and a reverser session name that sorts first"
-    } else {
-        "has the same time and reverser and an id that sorts first"
-    };
-    format!(
-        "reversal {}:{} lost to {}:{}, which {why}",
-        lost.session.name, lost.id, winner.session.name, winner.id
-    )
-}
-
-/// The reversal that wins R19's race among `reversals`.
-pub fn winner<'a>(
-    reversals: impl IntoIterator<Item = &'a DecisionBody>,
-) -> Option<&'a DecisionBody> {
-    reversals
-        .into_iter()
-        .min_by(|a, b| race_key(a).cmp(&race_key(b)))
-}
-
-fn same(a: &DecisionBody, b: &DecisionBody) -> bool {
-    a.session.name == b.session.name && a.id == b.id
-}
-// END koto-session-reader copy
+use koto_session_reader::decisions::index::{entered_through, same, Asked};
+pub use koto_session_reader::decisions::index::{lost_message, winner, Maps, QuestionIndex};
 
 fn reference(b: &DecisionBody) -> BasisRef {
     BasisRef {
@@ -133,12 +87,7 @@ fn reference(b: &DecisionBody) -> BasisRef {
 /// reversals and answers among them keyed by `(target session id,
 /// decision id)`.
 pub struct Index {
-    sessions: BTreeMap<String, Vec<Entry>>,
-    reversals: BTreeMap<(String, String), Vec<DecisionBody>>,
-    answers: BTreeMap<(String, String), Vec<DecisionBody>>,
-    readdresses: BTreeMap<(String, String), Vec<DecisionBody>>,
-    /// Each fenced session's `decisions_through`, by session name (R37).
-    cutoffs: BTreeMap<String, Option<String>>,
+    maps: Maps,
     /// Sessions this host holds no copy of, already read from the bucket:
     /// answered by [`Index::entries`], never folded, as before.
     extra: BTreeMap<String, Vec<Entry>>,
@@ -194,22 +143,6 @@ struct Got {
     ids: std::cell::RefCell<BTreeMap<String, Option<String>>>,
 }
 
-// BEGIN koto-session-reader copy: session_questions/standing.rs
-/// The bucket reads a lazy index's lookups asked for and it didn't hold.
-#[derive(Default)]
-struct Asked {
-    sessions: std::collections::BTreeSet<String>,
-    targets: std::collections::BTreeSet<String>,
-    all: bool,
-}
-
-impl Asked {
-    fn is_empty(&self) -> bool {
-        self.sessions.is_empty() && self.targets.is_empty() && !self.all
-    }
-}
-// END koto-session-reader copy
-
 /// How many bucket listings [`Index::printing`] makes at once, so one read
 /// doesn't send a store's worth of listings together.
 const SCAN_WORKERS: usize = 16;
@@ -255,18 +188,6 @@ fn concurrently<J: Sync, R: Send>(jobs: Vec<J>, run: impl Fn(&J) -> R + Sync) ->
         .map(|(j, r)| (j, r.take().expect("every job ran")))
         .collect()
 }
-
-/// Whether `body` sits in a fenced session whose marker's
-/// `decisions_through` is below its id, or is `null` (R37). Decision ids
-/// are fixed-width digits, so their byte order is the order a session
-/// recorded them in.
-// BEGIN koto-session-reader copy: session_questions/standing.rs
-fn past_cutoff(cutoffs: &BTreeMap<String, Option<String>>, body: &DecisionBody) -> bool {
-    cutoffs
-        .get(&body.session.name)
-        .is_some_and(|through| through.as_deref().is_none_or(|t| body.id.as_str() > t))
-}
-// END koto-session-reader copy
 
 impl Index {
     /// Read every session in the local store. With `remote` set, under the
@@ -566,6 +487,12 @@ impl Index {
         });
         index
     }
+}
+
+impl QuestionIndex for Index {
+    fn maps(&self) -> &Maps {
+        &self.maps
+    }
 
     /// Note that a lookup needed `session` read from the bucket in full.
     fn need_session(&self, session: &str) {
@@ -594,8 +521,9 @@ impl Index {
             }
         }
     }
+}
 
-    // BEGIN koto-session-reader copy: session_questions/standing.rs
+impl Index {
     /// An index over sessions already read.
     pub fn from_sessions(sessions: BTreeMap<String, Vec<Entry>>) -> Self {
         Self::from_sessions_cut(sessions, BTreeMap::new())
@@ -608,42 +536,11 @@ impl Index {
         sessions: BTreeMap<String, Vec<Entry>>,
         cutoffs: BTreeMap<String, Option<String>>,
     ) -> Self {
-        let mut reversals: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
-        let mut answers: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
-        let mut readdresses: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
-        for entries in sessions.values() {
-            for entry in entries {
-                let Entry::Decision(b) = entry else { continue };
-                if past_cutoff(&cutoffs, b) {
-                    continue;
-                }
-                let Some(t) = &b.target else { continue };
-                let into = match b.kind.as_str() {
-                    "reverse" => &mut reversals,
-                    "answer" => &mut answers,
-                    "readdress" if b.outcome == "passed" => &mut readdresses,
-                    _ => continue,
-                };
-                into.entry((t.id.clone(), t.decision.clone()))
-                    .or_default()
-                    .push((**b).clone());
-            }
-        }
         Self {
-            sessions,
-            reversals,
-            answers,
-            readdresses,
-            cutoffs,
+            maps: Maps::new(sessions, cutoffs),
             extra: BTreeMap::new(),
             lazy: None,
         }
-    }
-
-    /// Whether `body` was written in a fenced session after its fence, by
-    /// the marker's `decisions_through` (R37).
-    pub fn after_fence(&self, body: &DecisionBody) -> bool {
-        past_cutoff(&self.cutoffs, body)
     }
 
     /// `session`'s entries: from the scan, or read now (bucket included)
@@ -652,139 +549,13 @@ impl Index {
     /// answers from that and reads the rest on its next pass.
     pub fn entries(&self, backend: &Backend, session: &str) -> Vec<Entry> {
         self.need_session(session);
-        match self.sessions.get(session).or(self.extra.get(session)) {
+        match self.maps.sessions.get(session).or(self.extra.get(session)) {
             Some(entries) => entries.clone(),
             // A lazy index reads it on its next pass.
             None if self.lazy.is_some() => Vec::new(),
             None => read::read_session(backend, session),
         }
     }
-
-    /// The decision `id` in `session` as the scan read it.
-    pub fn find(&self, session: &str, id: &str) -> Option<&Entry> {
-        let entries = self.sessions.get(session)?;
-        self.need_session(session);
-        entries.iter().find(|e| match e {
-            Entry::Decision(b) => b.id == id,
-            Entry::Unreadable { id: Some(i), .. } => i == id,
-            Entry::Unreadable { id: None, .. } => false,
-        })
-    }
-
-    /// Every reversal aimed at decision `id` of the session whose id is
-    /// `session_id`.
-    pub fn reversals_of(&self, session_id: &str, id: &str) -> &[DecisionBody] {
-        self.need_target(session_id);
-        self.reversals
-            .get(&(session_id.to_string(), id.to_string()))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
-
-    /// Every `answer` aimed at decision `id` of the session whose id is
-    /// `session_id`, whatever its outcome (`answered`, `settled` or
-    /// `withdrawn`) and wherever it was recorded, a copy held in several
-    /// sessions once per holder, earliest first by time, then the
-    /// recording session's name, then id. Whether each counts, and which
-    /// one is in effect, is [`super::questions::resolve`]'s to say.
-    pub fn answers_of(&self, session_id: &str, id: &str) -> Vec<&DecisionBody> {
-        self.need_target(session_id);
-        let mut out: Vec<&DecisionBody> = self
-            .answers
-            .get(&(session_id.to_string(), id.to_string()))
-            .map(|v| v.iter().collect())
-            .unwrap_or_default();
-        out.sort_by(|a, b| {
-            (&a.time, &a.session.name, &a.id).cmp(&(&b.time, &b.session.name, &b.id))
-        });
-        out
-    }
-
-    /// The sessions whose directories this scan read `body` from: its
-    /// recording session, and any copy of it this host holds.
-    pub fn holders(&self, body: &DecisionBody) -> Vec<&str> {
-        // A copy of an aimed body sits under `koto/aimed/<target id>/` in
-        // every holder, so its target's sweep finds them all; any other
-        // body may be held anywhere.
-        match &body.target {
-            Some(t) if matches!(body.kind.as_str(), "reverse" | "answer" | "readdress") => {
-                self.need_target(&t.id)
-            }
-            _ => self.need_all(),
-        }
-        self.sessions
-            .iter()
-            .filter(|(_, entries)| {
-                entries.iter().any(|e| {
-                    matches!(e, Entry::Decision(b)
-                        if b.session.id == body.session.id && b.id == body.id)
-                })
-            })
-            .map(|(name, _)| name.as_str())
-            .collect()
-    }
-
-    /// Every `passed` pass-up aimed at decision `id` of the session whose
-    /// id is `session_id`, wherever it was recorded, earliest first by
-    /// time, then the recording session's name, then id: the order the
-    /// addressee history is built in.
-    pub fn readdresses_of(&self, session_id: &str, id: &str) -> Vec<&DecisionBody> {
-        self.need_target(session_id);
-        let mut out: Vec<&DecisionBody> = self
-            .readdresses
-            .get(&(session_id.to_string(), id.to_string()))
-            .map(|v| v.iter().collect())
-            .unwrap_or_default();
-        out.sort_by(|a, b| {
-            (&a.time, &a.session.name, &a.id).cmp(&(&b.time, &b.session.name, &b.id))
-        });
-        out
-    }
-
-    /// The entries the scan read from local session directory `session`;
-    /// on a lazy index, what it has read so far, that session read in
-    /// full on its next pass.
-    pub fn session_entries(&self, session: &str) -> Option<&Vec<Entry>> {
-        self.need_session(session);
-        self.sessions.get(session)
-    }
-
-    /// Every session the scan read, with its entries; on a lazy index,
-    /// what it has read so far, all of it read in full on its next pass.
-    pub fn sessions(&self) -> &BTreeMap<String, Vec<Entry>> {
-        self.need_all();
-        &self.sessions
-    }
-
-    /// The reversal of `session_id`'s decision `id` that wins R19's race.
-    pub fn winner_of(&self, session_id: &str, id: &str) -> Option<&DecisionBody> {
-        winner(self.reversals_of(session_id, id))
-    }
-
-    /// A readable decision's status (PRD Terms).
-    pub fn status(&self, body: &DecisionBody) -> &'static str {
-        if self.after_fence(body) {
-            return "refused";
-        }
-        match body.kind.as_str() {
-            "refused" => "refused",
-            "reverse" => {
-                let won = body
-                    .target
-                    .as_ref()
-                    .and_then(|t| self.winner_of(&t.id, &t.decision))
-                    .is_none_or(|w| same(w, body));
-                if won {
-                    "in-effect"
-                } else {
-                    "refused"
-                }
-            }
-            _ if self.winner_of(&body.session.id, &body.id).is_some() => "reversed",
-            _ => "in-effect",
-        }
-    }
-    // END koto-session-reader copy
 
     /// An entry as `list` and `show` print it: the stored decision, its
     /// status, and what R20 and R21 add: the winning reversal of a reversed
@@ -1444,17 +1215,6 @@ pub fn record_lost(
         Err(e) => Err(e),
     }
 }
-
-/// The session a decider entered through: the deciding session for a
-/// session, the session that ran a check, a person's entering session.
-// BEGIN koto-session-reader copy: session_questions/standing.rs
-fn entered_through(decider: &Decider) -> &str {
-    match decider {
-        Decider::Session { session, .. } | Decider::Check { session, .. } => &session.value,
-        Decider::Person { entering, .. } => &entering.session.value,
-    }
-}
-// END koto-session-reader copy
 
 /// R19's repeat check: for each reversal entered through `session` that
 /// now loses to another reversal on this host, record in `session` the

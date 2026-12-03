@@ -68,6 +68,7 @@ mod store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::decisions::index::QuestionIndex;
 use standing::{Ctx, Index, Loaded, Runs};
 use store::Entry;
 

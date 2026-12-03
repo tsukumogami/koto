@@ -28,7 +28,7 @@ use super::body::{DecisionBody, Target};
 use super::chain;
 use super::questions::{self, Runs};
 use super::read;
-use super::standing::Index;
+use super::standing::{Index, QuestionIndex};
 use super::FORMAT_VERSION;
 use crate::session::{origin, Backend};
 

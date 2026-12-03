@@ -15,11 +15,13 @@
 //! - [`entry`]: the areas, a listing of them and the integrity checks a
 //!   read applies to it.
 //! - [`marker`]: the supersede marker.
+//! - [`index`]: the index's maps, the lookups over them and R19's race.
 
 pub mod body;
 pub mod chain;
 pub mod decider;
 pub mod entry;
+pub mod index;
 pub mod marker;
 pub mod prompt;
 
