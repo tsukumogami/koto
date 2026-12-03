@@ -1045,13 +1045,13 @@ Prints the succession chain a session belongs to, oldest first, from any member 
 koto session chain <name> [--json]
 ```
 
-The walk goes backward through each member's continues link and forward through each member's supersede records: the `koto/superseded-by` marker, or the `session_superseded` fence in the member's log when the marker is gone. It reads only the chain's own members under the local sessions directory. It never lists the directory and writes nothing, so its cost grows with the chain and not with the store.
+The walk goes backward through each member's continues link and forward through each member's supersede records: the `koto/superseded-by` marker, or the `session_superseded` fence in the member's log when the marker is gone. It reads only the chain's own members under the local sessions directory. It never lists the directory and writes nothing, so its cost grows with the chain and not with the store. It builds no backend, so it never migrates or renames anything in the store. It reads this host's local store only: under the cloud backend that is this host's local mirror, the directory `koto session dir --json` reports as `sessions`, and it doesn't ask the bucket.
 
 `--json` prints `{"v": 1, "store": "local", "stretches": [...]}`. Each stretch has `complete`, `stop` and `members`, and each member has `name`, `session_id`, `joined_by` (`supersede`, `continues`, or `null` for the oldest) and `newest`. Text prints one line per member (name, join, `newest` on the last) and a `stop:` line when the stretch has one.
 
 `stop` says why a stretch isn't known to be complete, and `complete` is `false` whenever it is set:
 
-- `broken_hop`: a record names a name that isn't a session name, a session that is missing or unreadable, one already seen (a cycle), or one whose id differs from the id the record carries. The members reached before it are kept.
+- `broken_hop`: a record names a name that isn't a session name, a session that is missing or unreadable, one already seen (a cycle), or one whose id differs from the id the record carries, or a forward record (marker) that can't be read. A successor whose header has no session id is also a broken hop. A predecessor whose header has no id (written before v0.9.0) is accepted by name when the link recorded no id. The members reached before it are kept.
 - `hop_cap`: the walk took 1024 hops.
 - `pointers_predate_record`: the newest member has no forward record. A successor started with `--continues` alone isn't recorded on its predecessor, so the newest member is the newest one the records show.
 

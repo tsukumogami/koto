@@ -352,6 +352,87 @@ fn the_read_changes_nothing_in_the_store() {
     assert_eq!(snapshot(&env.koto_home), before);
 }
 
+/// Pins that the verb builds no backend. Building one runs the layout
+/// migration, which moves the entries of a 16-hex-character directory into
+/// the sessions directory (`migrate_if_needed` in `src/session/local.rs`).
+/// Before the verb stopped building a backend, `legacy-session` below was
+/// renamed to `<sessions>/legacy-session`, so the snapshot differed.
+#[test]
+fn the_read_leaves_an_old_layout_directory_alone() {
+    let env = Env::new();
+    env.supersede_chain();
+    let old_layout = env.sessions().join("0123456789abcdef");
+    let legacy = old_layout.join("legacy-session");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("note.txt"), b"old layout").unwrap();
+    let before = snapshot(&env.koto_home);
+
+    let chain = env.chain("b");
+    assert_eq!(member_names(&chain), ["a", "b", "c"]);
+    let out = env.ok(&["session", "chain", "b"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let firsts: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with("stop:"))
+        .map(|l| l.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(firsts, ["a", "b", "c"]);
+    for line in text.lines() {
+        assert_eq!(line, line.trim_end(), "trailing space in {line:?}");
+    }
+
+    assert_eq!(snapshot(&env.koto_home), before);
+    assert!(legacy.join("note.txt").is_file());
+    assert!(!env.sessions().join("legacy-session").exists());
+}
+
+/// Under a cloud backend config the verb reads the directory `koto session
+/// dir --json` reports, `<root>/sessions`, and not `KOTO_SESSIONS_BASE`,
+/// which moves only the local backend's directory. A verb that asked for the
+/// local backend's directory would read the empty `KOTO_SESSIONS_BASE` and
+/// exit 4. No request is made: the verb never builds the cloud backend.
+#[test]
+fn a_cloud_config_reads_this_hosts_mirror_under_the_root() {
+    let env = Env::new();
+    env.supersede_chain();
+
+    // A second host: its default root `<HOME>/.koto` holds the sessions the
+    // chain was built with, and its config selects the cloud backend.
+    let home = env.root.join("cloud-home");
+    let root = home.join(".koto");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::rename(env.sessions(), root.join("sessions")).unwrap();
+    std::fs::write(root.join("config.toml"), "[session]\nbackend = \"cloud\"\n").unwrap();
+    let elsewhere = env.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+
+    let host = || {
+        let mut cmd = env.cmd();
+        cmd.env_remove("KOTO_HOME")
+            .env("HOME", &home)
+            .env("KOTO_SESSIONS_BASE", &elsewhere);
+        cmd
+    };
+    let out = host().args(["session", "dir", "--json"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["backend"], "cloud", "{report}");
+    assert_eq!(
+        report["sessions"],
+        root.join("sessions").display().to_string(),
+        "{report}"
+    );
+
+    let out = host()
+        .args(["session", "chain", "b", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let chain: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(member_names(&chain), ["a", "b", "c"]);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
 #[test]
 fn an_unknown_name_exits_4_and_a_bad_name_exits_2() {
     let env = Env::new();

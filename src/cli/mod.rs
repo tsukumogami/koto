@@ -1038,7 +1038,10 @@ pub enum SessionCommand {
     /// members: backward through each member's continues link, forward
     /// through each member's supersede marker, or the fence in its log when
     /// the marker is gone. It never lists the sessions directory and writes
-    /// nothing.
+    /// nothing. It builds no backend, so it never migrates the store, and it
+    /// reads this host's local store only: under the cloud backend that is
+    /// this host's local mirror, the directory `koto session dir --json`
+    /// reports, and the bucket isn't asked.
     ///
     /// Text prints one line per member: its name, how it is joined to the
     /// member before it (`supersede`, `continues`, or `-` for the oldest),
@@ -3151,6 +3154,32 @@ pub fn run(app: App) -> Result<()> {
                     json,
                 },
         } => session_chain::handle(harness_session.as_deref(), json),
+        // Reads chain members' own files, so it builds no backend: building
+        // one runs the layout migration, which can rename session
+        // directories. The directory is the one `koto session dir --json`
+        // reports for the configured backend.
+        Command::Session {
+            subcommand: SessionCommand::Chain { name, json },
+        } => {
+            let config = crate::config::resolve::load_config()?;
+            let kind = if config.session.backend == "cloud" {
+                koto_session_reader::source::BackendKind::Cloud
+            } else {
+                koto_session_reader::source::BackendKind::Local
+            };
+            match koto_session_reader::source::sessions_dir(Some(kind)) {
+                Ok(dir) => session::handle_chain(&dir, &name, json),
+                Err(_) => {
+                    let body = serde_json::json!({
+                        "error": "the sessions directory can't be located",
+                        "command": "session chain",
+                    });
+                    crate::read_deadline::settle();
+                    eprintln!("{}", serde_json::to_string(&body).unwrap_or_default());
+                    crate::exit::exit(EXIT_INFRASTRUCTURE);
+                }
+            }
+        }
         Command::Session { subcommand } => {
             let backend = build_backend()?;
             match subcommand {
@@ -3334,9 +3363,7 @@ pub fn run(app: App) -> Result<()> {
                 SessionCommand::Hierarchy { name, json } => {
                     session::handle_hierarchy(&backend, &name, json)
                 }
-                SessionCommand::Chain { name, json } => {
-                    session::handle_chain(&backend, &name, json)
-                }
+                SessionCommand::Chain { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Identity { name, json } => {
                     session::handle_identity(&backend, &name, json)
                 }

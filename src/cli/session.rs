@@ -1173,7 +1173,7 @@ pub fn handle_hierarchy(backend: &Backend, name: &str, json: bool) -> Result<()>
 /// the local sessions directory. It never lists the directory and writes
 /// nothing. An unknown session exits 4, one whose header can't be read exits
 /// 3, a bad name exits 2; every printed chain, stops included, exits 0.
-pub fn handle_chain(backend: &Backend, name: &str, json: bool) -> Result<()> {
+pub fn handle_chain(sessions_dir: &std::path::Path, name: &str, json: bool) -> Result<()> {
     use crate::session::hierarchy::sanitize;
     use crate::session::succession::{walk, LocalSource, WalkError, MAX_CHAIN_HOPS};
 
@@ -1184,7 +1184,7 @@ pub fn handle_chain(backend: &Backend, name: &str, json: bool) -> Result<()> {
         );
     }
     let source = LocalSource {
-        base: backend.local_base_dir().to_path_buf(),
+        base: sessions_dir.to_path_buf(),
     };
     let chain = match walk(&source, name, MAX_CHAIN_HOPS) {
         Ok(chain) => chain,
@@ -1216,12 +1216,15 @@ pub fn handle_chain(backend: &Backend, name: &str, json: bool) -> Result<()> {
     }
     for stretch in &chain.stretches {
         for member in &stretch.members {
-            println!(
-                "{}  {}  {}",
+            let mut line = format!(
+                "{}  {}",
                 sanitize(&member.name),
-                member.joined_by.map_or("-", |j| j.as_str()),
-                if member.newest { "newest" } else { "" }
+                member.joined_by.map_or("-", |j| j.as_str())
             );
+            if member.newest {
+                line.push_str("  newest");
+            }
+            println!("{line}");
         }
         if let Some(stop) = stretch.stop {
             println!("stop: {}", stop.as_str());

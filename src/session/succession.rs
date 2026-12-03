@@ -127,12 +127,22 @@ fn usable(name: &str) -> bool {
     crate::discover::validate_workflow_name(name).is_ok()
 }
 
-/// Whether a recorded id agrees with a header's: no record agrees with
-/// anything, a record must equal the header's id.
+/// Whether a recorded id agrees with a header's: both must carry an id and
+/// the ids must be equal. A missing id on either side never agrees.
 fn id_agrees(recorded: Option<&String>, actual: Option<&String>) -> bool {
-    match recorded {
-        None => true,
-        Some(_) => recorded == actual,
+    matches!((recorded, actual), (Some(r), Some(a)) if r == a)
+}
+
+/// Whether a backward hop's recorded id agrees with the predecessor's header.
+///
+/// A header's `session_id` was added in v0.9.0 (koto#152), so a predecessor
+/// started by an older koto has none. Such a predecessor is accepted by name
+/// when the link recorded no id either; a link that recorded an id never
+/// agrees with a header that has none or another one.
+fn predecessor_agrees(recorded: Option<&String>, actual: Option<&String>) -> bool {
+    match actual {
+        None => recorded.is_none(),
+        Some(_) => id_agrees(recorded, actual),
     }
 }
 
@@ -176,11 +186,9 @@ pub fn walk(source: &dyn ChainSource, start: &str, cap: usize) -> Result<Chain, 
                 break;
             }
         };
-        if let (Some(recorded), Some(actual)) = (&recorded, &pred_id) {
-            if recorded != actual {
-                stop = Some(Stop::BrokenHop);
-                break;
-            }
+        if !predecessor_agrees(recorded.as_ref(), pred_id.as_ref()) {
+            stop = Some(Stop::BrokenHop);
+            break;
         }
         if budget == 0 {
             stop = Some(Stop::HopCap);
@@ -229,11 +237,9 @@ pub fn walk(source: &dyn ChainSource, start: &str, cap: usize) -> Result<Chain, 
                 break;
             }
         };
-        if let Some(recorded) = &fwd.session_id {
-            if Some(recorded) != next_id.as_ref() {
-                stop = stop.or(Some(Stop::BrokenHop));
-                break;
-            }
+        if !id_agrees(fwd.session_id.as_ref(), next_id.as_ref()) {
+            stop = stop.or(Some(Stop::BrokenHop));
+            break;
         }
         if budget == 0 {
             stop = stop.or(Some(Stop::HopCap));
@@ -333,11 +339,17 @@ impl ChainSource for LocalSource {
 
     fn successor(&self, name: &str) -> Result<Option<Forward>, ()> {
         let session_dir = self.base.join(name);
-        if let Ok(Some(marker)) = crate::decisions::marker::read(&session_dir.join("ctx")) {
-            return Ok(Some(Forward {
-                name: marker.successor.name,
-                session_id: Some(marker.successor.id),
-            }));
+        // A marker that can't be read is a broken hop; only no marker at all
+        // falls through to the fence.
+        match crate::decisions::marker::read(&session_dir.join("ctx")) {
+            Ok(Some(marker)) => {
+                return Ok(Some(Forward {
+                    name: marker.successor.name,
+                    session_id: Some(marker.successor.id),
+                }));
+            }
+            Ok(None) => {}
+            Err(_) => return Err(()),
         }
         let log = session_dir.join(state_file_name(name));
         match fs::symlink_metadata(&log) {
@@ -499,6 +511,62 @@ mod tests {
         mem.succs.get_mut("a").unwrap().session_id = Some("forged".to_string());
         let chain = walk(&mem, "a", MAX_CHAIN_HOPS).unwrap();
         assert_eq!(names(&chain), ["a"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+    }
+
+    #[test]
+    fn successor_without_a_header_id_is_a_broken_hop() {
+        let mut mem = Mem::default();
+        mem.supersede("a", "b");
+        mem.headers.insert("b".to_string(), None);
+        let chain = walk(&mem, "a", MAX_CHAIN_HOPS).unwrap();
+        assert_eq!(names(&chain), ["a"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+    }
+
+    #[test]
+    fn forward_record_without_an_id_is_a_broken_hop() {
+        let mut mem = Mem::default();
+        mem.supersede("a", "b");
+        mem.succs.get_mut("a").unwrap().session_id = None;
+        let chain = walk(&mem, "a", MAX_CHAIN_HOPS).unwrap();
+        assert_eq!(names(&chain), ["a"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+    }
+
+    #[test]
+    fn predecessor_from_before_header_ids_is_accepted_by_name() {
+        // Header ids arrived in v0.9.0; an older predecessor has none and
+        // the link it was joined by recorded none.
+        let mut mem = Mem::default();
+        mem.continues("a", "b");
+        mem.headers.insert("a".to_string(), None);
+        mem.preds.insert("b".to_string(), ("a".to_string(), None));
+        let chain = walk(&mem, "b", MAX_CHAIN_HOPS).unwrap();
+        assert_eq!(names(&chain), ["a", "b"]);
+        assert_eq!(chain.stretches[0].members[0].session_id, None);
+    }
+
+    #[test]
+    fn predecessor_without_a_header_id_but_a_recorded_id_is_a_broken_hop() {
+        let mut mem = Mem::default();
+        mem.continues("a", "b");
+        mem.headers.insert("a".to_string(), None);
+        let chain = walk(&mem, "b", MAX_CHAIN_HOPS).unwrap();
+        assert_eq!(names(&chain), ["b"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+    }
+
+    #[test]
+    fn predecessor_with_another_header_id_is_a_broken_hop() {
+        let mut mem = Mem::default();
+        mem.continues("a", "b");
+        mem.preds.insert(
+            "b".to_string(),
+            ("a".to_string(), Some("forged".to_string())),
+        );
+        let chain = walk(&mem, "b", MAX_CHAIN_HOPS).unwrap();
+        assert_eq!(names(&chain), ["b"]);
         assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
     }
 
