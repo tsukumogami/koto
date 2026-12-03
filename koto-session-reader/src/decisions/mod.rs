@@ -1,0 +1,170 @@
+//! The decision record's types and pure helpers, as koto stores them.
+//!
+//! koto re-exports each item at the path it had before the move, so
+//! `koto::decisions::body::DecisionBody` and this module's `DecisionBody`
+//! are one type. Nothing here touches the filesystem: the store's file
+//! reads and writes stay in koto, and the reader's own listing lives in
+//! `session_questions`.
+//!
+//! - [`body`]: the decision body, its kinds, outcomes and subjects, and its
+//!   size caps.
+//! - [`decider`]: the decider, its source labels and the authority.
+//! - [`chain`]: the chain snapshot and the steps of a standing path.
+//! - [`prompt`]: the question prompt a person's answer cites, and the seal
+//!   over a note line.
+//! - [`entry`]: the areas, a listing of them and the integrity checks a
+//!   read applies to it.
+//! - [`marker`]: the supersede marker.
+//! - [`index`]: the index's maps, the lookups over them and R19's race.
+//! - [`questions`]: the question rules, over an index and a host.
+
+pub mod body;
+pub mod chain;
+pub mod decider;
+pub mod entry;
+pub mod index;
+pub mod marker;
+pub mod prompt;
+pub mod questions;
+
+/// The area holding every decision not aimed at another session's decision.
+pub const DECISIONS_AREA: &str = "koto/decisions";
+
+/// The area holding decisions aimed at another session's decision, one
+/// directory per target session id.
+pub const AIMED_AREA: &str = "koto/aimed";
+
+/// Reserved for a later bulk format; guarded and held empty.
+pub const PACKS_AREA: &str = "koto/packs";
+
+/// How many digits a decision id has.
+pub const ID_WIDTH: usize = 12;
+
+/// The format version every body and every new output carries.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// The most entries one area (or one aimed target directory) may hold. A
+/// reader treats a larger area as unreadable and a writer refuses to grow
+/// one past it, so a runaway session can't make itself unreadable to the
+/// sessions below it.
+pub const MAX_AREA_ENTRIES: usize = 100_000;
+
+/// Whether `key` lies in one of the three decision areas or the question
+/// content area, or names an area root itself. The first component is compared case-insensitively, as
+/// [`crate::session::links::is_reserved_key`] does, so `KOTO/decisions/...`
+/// can't reach the same directory on a case-insensitive filesystem; the
+/// area component is compared the same way.
+pub fn is_decision_area_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    first.eq_ignore_ascii_case("koto")
+        && ["decisions", "aimed", "packs", "packets"]
+            .iter()
+            .any(|area| second.eq_ignore_ascii_case(area))
+}
+
+/// Whether `key` is one no writer may change or remove through a context
+/// store, koto's own included: a key in a decision area
+/// ([`is_decision_area_key`]) or the supersede marker
+/// ([`marker::is_marker_key`]), each compared case-insensitively.
+pub fn is_write_once_key(key: &str) -> bool {
+    is_decision_area_key(key) || marker::is_marker_key(key)
+}
+
+/// Whether `id` is a decision id: exactly [`ID_WIDTH`] ASCII digits.
+pub fn is_decision_id(id: &str) -> bool {
+    id.len() == ID_WIDTH && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Maximum allowed workflow name length.
+const MAX_NAME_LENGTH: usize = 255;
+
+/// Validate a workflow name against a strict pattern.
+///
+/// Security: workflow names are interpolated into state file paths
+/// (`koto-<name>.state.jsonl`). An unvalidated name could write files
+/// outside the intended directory via path traversal (e.g., `../../etc/passwd`).
+/// This function rejects any name that doesn't match the safe pattern.
+///
+/// Rules:
+/// - Must start with an alphanumeric character
+/// - May contain alphanumeric characters, hyphens, dots, and underscores
+/// - Must not be empty or exceed 255 characters
+/// - Must not contain path separators, null bytes, or leading dots
+pub fn validate_workflow_name(name: &str) -> Result<(), String> {
+    let Some(problem) = name_problem(name) else {
+        return Ok(());
+    };
+    Err(match problem {
+        NameProblem::Empty => "workflow name must not be empty".to_string(),
+        NameProblem::TooLong => format!(
+            "workflow name must not exceed {} characters",
+            MAX_NAME_LENGTH
+        ),
+        NameProblem::NullByte => "workflow name must not contain null bytes".to_string(),
+        NameProblem::Tilde => format!(
+            "workflow name '{}' contains '~', which is reserved for internal epoch branching",
+            if name.len() > 50 { &name[..50] } else { name }
+        ),
+        NameProblem::InvalidChars => format!(
+            "workflow name '{}' contains invalid characters; allowed pattern: \
+             starts with [a-zA-Z0-9], followed by [a-zA-Z0-9._-]",
+            // Truncate long names in error messages to avoid terminal issues
+            if name.len() > 50 { &name[..50] } else { name }
+        ),
+    })
+}
+
+/// Whether `name` passes [`validate_workflow_name`], without building its
+/// message: for a reader that only skips names that fail.
+pub fn valid_workflow_name(name: &str) -> bool {
+    name_problem(name).is_none()
+}
+
+/// The first rule of [`validate_workflow_name`] that `name` breaks.
+enum NameProblem {
+    Empty,
+    TooLong,
+    NullByte,
+    Tilde,
+    InvalidChars,
+}
+
+fn name_problem(name: &str) -> Option<NameProblem> {
+    if name.is_empty() {
+        return Some(NameProblem::Empty);
+    }
+
+    if name.len() > MAX_NAME_LENGTH {
+        return Some(NameProblem::TooLong);
+    }
+
+    // Check for null bytes (not caught by the regex)
+    if name.bytes().any(|b| b == 0) {
+        return Some(NameProblem::NullByte);
+    }
+
+    // Tilde is reserved for epoch-branch naming (e.g., `parent~1.task-a`
+    // after a batch rewind). Reject it with a specific error before the
+    // general character check so the message is clear.
+    if name.contains('~') {
+        return Some(NameProblem::Tilde);
+    }
+
+    // Validate against strict pattern: starts with alphanumeric, then
+    // alphanumeric, hyphens, dots, or underscores.
+    let valid = name.chars().enumerate().all(|(i, c)| {
+        if i == 0 {
+            c.is_ascii_alphanumeric()
+        } else {
+            c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_'
+        }
+    });
+
+    if !valid {
+        return Some(NameProblem::InvalidChars);
+    }
+
+    None
+}

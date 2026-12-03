@@ -29,19 +29,15 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::body::DecisionBody;
 use super::decider::Sourced;
 
+pub use koto_session_reader::decisions::prompt::{note_line, seal, Prompt, VERIFIED};
+
 /// The harness's question-prompt tool.
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
-
-// BEGIN koto-session-reader copy: session_questions/body.rs
-/// The value of a prompt's verified mark.
-pub const VERIFIED: &str = "verified";
-// END koto-session-reader copy
 
 /// The mark a read shows on an answer whose prompt another host checked.
 pub const REMOTE: &str = "remote";
@@ -82,34 +78,6 @@ pub const FIELDS_READ: &[(&str, bool)] = &[
     ("result: permissionDecision.decision", false),
     ("result: permissionDecision.source", false),
 ];
-
-// BEGIN koto-session-reader copy: session_questions/body.rs
-/// The prompt a person's answer cites, as the answer stores it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Prompt {
-    /// The harness session whose record holds the call.
-    pub harness: String,
-    /// The call's identifier in that record.
-    pub call: String,
-    /// The question's 1-based position among the questions the call asked.
-    pub position: u32,
-    /// Set by koto after every check passed: `verified`, labelled
-    /// `observed`. No caller input sets it.
-    pub mark: Sourced,
-}
-// END koto-session-reader copy
-
-impl Prompt {
-    /// The call position as a pointer prints it.
-    pub fn display(&self) -> String {
-        format!("{}/{}/{}", self.harness, self.call, self.position)
-    }
-
-    /// Whether `other` cites the same call position.
-    pub fn same_position(&self, other: &Prompt) -> bool {
-        self.harness == other.harness && self.call == other.call && self.position == other.position
-    }
-}
 
 /// A pointer the caller hands in with `--prompt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,7 +291,6 @@ pub fn tag(identity: &str) -> String {
 /// checked: one `<session id> <decision id> <seal>` line each, the seal
 /// binding the line to this host, to the session directory's name and to
 /// the stored answer ([`seal`]).
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 pub const VERIFIED_HERE_FILE: &str = "koto-verified-here";
 
 /// The file under the koto root holding this host's identity: 32 random
@@ -377,7 +344,6 @@ fn read_host_id(koto_home: &Path) -> Option<[u8; 32]> {
     let bytes = hex::decode(text.trim_end_matches('\n')).ok()?;
     bytes.try_into().ok()
 }
-// END koto-session-reader copy
 
 /// `n` random bytes from the system's source.
 fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
@@ -435,33 +401,6 @@ fn host_id(koto_home: &Path) -> std::io::Result<[u8; 32]> {
     read_host_id(koto_home).ok_or_else(unusable)
 }
 
-// BEGIN koto-session-reader copy: session_questions/standing.rs
-/// The seal a note line carries for answer `body` held in the session
-/// directory named `holder`: SHA-256 over this host's identity, the
-/// holder's name and the SHA-256 of the answer as stored. A line copied to
-/// another host, to another session directory, or written for another body
-/// doesn't match.
-fn seal(host: &[u8; 32], holder: &str, body: &DecisionBody) -> String {
-    use sha2::{Digest, Sha256};
-    let stored = Sha256::digest(serde_json::to_vec(body).unwrap_or_default());
-    let mut h = Sha256::new();
-    h.update(host);
-    h.update([0]);
-    h.update(holder.as_bytes());
-    h.update([0]);
-    h.update(stored);
-    hex::encode(h.finalize())
-}
-
-fn note_line(host: &[u8; 32], holder: &str, body: &DecisionBody) -> String {
-    format!(
-        "{} {} {}",
-        body.session.id,
-        body.id,
-        seal(host, holder, body)
-    )
-}
-
 /// Note that this host checked the prompt of answer `body`, about to be
 /// written in the session `holder` whose directory is `session_dir`. The
 /// note is written before the answer is published, so a process stopped
@@ -511,7 +450,6 @@ pub fn verified_here(
     let want = note_line(&host, holder, body);
     String::from_utf8_lossy(&bytes).lines().any(|l| l == want)
 }
-// END koto-session-reader copy
 
 /// The marker that holds one call position for one answer on this host.
 /// While an answer is being written its process holds an exclusive `flock`

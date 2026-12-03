@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::marker::{self, Successor, SupersedeMarker};
 use crate::engine::types::SupersedeActor;
@@ -38,23 +38,10 @@ pub const VIA_IMPORT: &str = "import";
 /// A dispatched-by link written before koto recorded how.
 pub const VIA_UNKNOWN: &str = "unknown";
 
-// BEGIN koto-session-reader copy: session_questions/body.rs
-/// One session on a chain, and how the link that reached it was written.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChainLink {
-    pub session: String,
-    pub via: String,
-}
+pub use koto_session_reader::decisions::chain::{
+    ChainLink, ChainSnapshot, PathStep, VIA_SUPERSEDE,
+};
 
-/// A chain as a decision records it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChainSnapshot {
-    pub links: Vec<ChainLink>,
-    pub incomplete: bool,
-}
-// END koto-session-reader copy
-
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 /// The peers of `session`'s `kind` links, sorted by name, with their bodies
 /// when readable. `Err` when the links directory can't be listed, or isn't
 /// a directory. A link file that is a symlink or not a regular file is
@@ -115,7 +102,6 @@ pub fn session_present(store: &dyn SessionBackend, name: &str) -> bool {
             .join(crate::session::state_file_name(name))
             .is_file()
 }
-// END koto-session-reader copy
 
 /// How a dispatched-by link was written: its recorded `via`, `import` for
 /// a body an import rewrote, else [`VIA_UNKNOWN`].
@@ -194,66 +180,6 @@ impl Walk<'_> {
 /// The chain above `session`, as it stands now.
 pub fn snapshot(store: &dyn SessionBackend, session: &str) -> ChainSnapshot {
     walk(store, session).snapshot
-}
-
-/// How a supersede hop is named in a standing path (PRD R41).
-pub const VIA_SUPERSEDE: &str = "supersede";
-
-/// One step of the path a reversal's standing came through: `to` is
-/// reached from `session` by a link written `via`.
-///
-/// A supersede hop (`via` is [`VIA_SUPERSEDE`]) goes from the fenced
-/// session to its successor, and also names the successor's session id
-/// and the fence's actor and time, as the fenced session's marker records
-/// them (R41). A link step carries none of the three, and a body written
-/// before hops were recorded still reads.
-// BEGIN koto-session-reader copy: session_questions/body.rs
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PathStep {
-    pub session: String,
-    pub via: String,
-    pub to: String,
-    /// The successor's session id, for a supersede hop.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub successor_id: Option<String>,
-    /// Who ran the command that fenced `session`, for a supersede hop.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<SupersedeActor>,
-    /// When the fence was appended, for a supersede hop.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time: Option<String>,
-}
-// END koto-session-reader copy
-
-impl PathStep {
-    /// A step reached by a link written `via`.
-    pub fn link(session: &str, via: &str, to: &str) -> Self {
-        PathStep {
-            session: session.to_string(),
-            via: via.to_string(),
-            to: to.to_string(),
-            successor_id: None,
-            actor: None,
-            time: None,
-        }
-    }
-
-    /// The supersede hop from `fenced` its marker records.
-    pub fn hop(fenced: &str, marker: &SupersedeMarker) -> Self {
-        PathStep {
-            session: fenced.to_string(),
-            via: VIA_SUPERSEDE.to_string(),
-            to: marker.successor.name.clone(),
-            successor_id: Some(marker.successor.id.clone()),
-            actor: Some(marker.actor.clone()),
-            time: Some(marker.time.clone()),
-        }
-    }
-
-    /// Whether this step is a supersede hop.
-    pub fn is_hop(&self) -> bool {
-        self.via == VIA_SUPERSEDE
-    }
 }
 
 /// The steps the chain walk from `from` takes to reach `to`, as the links
@@ -366,7 +292,6 @@ pub struct ChainRead {
 /// The session id in `name`'s header, read from the local state file with
 /// no lock and no pull: the cloud backend's own header read pulls first,
 /// and this read writes nothing.
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 fn header_session_id(store: &dyn SessionBackend, name: &str) -> Option<String> {
     let path = store
         .session_dir(name)
@@ -375,7 +300,6 @@ fn header_session_id(store: &dyn SessionBackend, name: &str) -> Option<String> {
         .ok()
         .map(|h| h.session_id)
 }
-// END koto-session-reader copy
 
 /// The hops followed forward from `start` through supersede markers, why
 /// the step stopped at a marker it couldn't read, and whether it stopped
@@ -455,7 +379,6 @@ pub fn read(store: &dyn SessionBackend, session: &str) -> ChainRead {
 
 // ===== Supersede hops for standing and reads (R39, R40) =====
 
-// BEGIN koto-session-reader copy: session_questions/standing.rs
 /// How the supersede hops followed forward from one session reach another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reach {
@@ -559,7 +482,6 @@ pub fn run_predecessors(store: &dyn SessionBackend, session: &str) -> Vec<String
     }
     out
 }
-// END koto-session-reader copy
 
 /// The later members of `session`'s run: the successor its supersede
 /// marker names, then that one's, each kept only while the hop is

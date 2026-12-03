@@ -14,7 +14,7 @@ use crate::decisions::body::{
 };
 use crate::decisions::decider::{self, Flags, Observed};
 use crate::decisions::read::{Entry, Filters};
-use crate::decisions::standing::{self, reasons, Index};
+use crate::decisions::standing::{self, reasons, Index, QuestionIndex};
 use crate::decisions::store::Area;
 use crate::decisions::{chain, codes, packets, prompt, store, DecisionError, FORMAT_VERSION};
 use crate::session::{Backend, SessionBackend};
@@ -2164,7 +2164,7 @@ fn cites_position(backend: &Backend, session: &str, prompt: &prompt::Prompt) -> 
     store::list_with(backend, session, false)
         .found
         .iter()
-        .filter_map(|f| f.bytes.as_ref().ok())
+        .filter_map(|f| f.bytes.as_ref().and_then(|b| b.as_ref().ok()))
         .filter_map(|b| DecisionBody::parse(b).ok())
         .any(|b| b.prompt.as_ref().is_some_and(|p| p.same_position(prompt)))
 }

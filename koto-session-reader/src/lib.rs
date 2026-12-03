@@ -15,6 +15,7 @@ pub mod cache;
 pub mod chain;
 pub mod dashboard;
 pub mod decider;
+pub mod decisions;
 pub mod engine;
 pub mod findings;
 pub mod fs_read;

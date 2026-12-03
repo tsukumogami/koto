@@ -37,14 +37,14 @@
 //! fence cutoffs, and a settle's cited decision is read from the session
 //! it names. koto#865 moves the scan onto koto's lazy local index.
 //!
-//! # The copied rules
+//! # The shared rules
 //!
-//! This crate can't depend on koto, so `session_questions/` holds a copy of
-//! the koto code the read needs: the question rules, the decision body
-//! types and the store reads, each region marked in koto with a
-//! `koto-session-reader copy` comment. `tests/session_questions_pin_test.rs`
-//! fails when koto changes a marked region without the copy changing with
-//! it. koto#877 moves the rules into this crate and drops the copy.
+//! The question rules, the decision body types and the index lookups are
+//! koto's own, in [`crate::decisions`]; koto re-exports them. What stays
+//! here is the reader's own local reads: the store listing, the run chain
+//! and the verified note, which koto reads through its backend.
+//! `tests/session_questions_agreement_test.rs` in koto holds the two reads
+//! in step.
 //!
 //! Every file is opened through [`crate::fs_read`]: no symlink is followed
 //! and no FIFO blocks the read. A session directory that can't be
@@ -61,14 +61,15 @@
 //! network call.
 
 mod body;
-mod rules;
 mod standing;
 mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use standing::{Ctx, Index, Loaded, Runs};
+use crate::decisions::index::QuestionIndex;
+use crate::decisions::questions::{self as rules, Runs};
+use standing::{Ctx, Index, Loaded};
 use store::Entry;
 
 /// A copy of koto's stored-body serialization, for a test that checks a
@@ -384,10 +385,10 @@ fn build(
             Some(t) if !full => store::Wanted::Aimed(t),
             _ => store::Wanted::All,
         };
-        let listing = store::list_local(&ctx.root, &ctx_dir, &wanted);
-        for f in &listing.found {
+        let (listing, paths) = store::list_local(&ctx.root, &ctx_dir, &wanted);
+        for (f, path) in listing.found.iter().zip(&paths) {
             if f.bytes.is_some() {
-                ctx.opened(&f.path);
+                ctx.opened(path);
             }
         }
         let entries = store::read_listed_as(

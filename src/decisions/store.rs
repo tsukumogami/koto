@@ -30,83 +30,7 @@ use super::{
 };
 use crate::session::Backend;
 
-// BEGIN koto-session-reader copy: session_questions/store.rs
-/// Where a decision file sits.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Area {
-    Decisions,
-    /// `koto/aimed/<target-session-id>/`.
-    Aimed(String),
-}
-
-impl Area {
-    /// The context key of decision `id` in this area.
-    pub fn key(&self, id: &str) -> String {
-        match self {
-            Area::Decisions => format!("{DECISIONS_AREA}/{id}"),
-            Area::Aimed(target) => format!("{AIMED_AREA}/{target}/{id}"),
-        }
-    }
-
-    /// The area a context key lies in, and the file name in it, or `None`
-    /// for a key outside both areas or one nested deeper than they nest.
-    pub fn of_key(key: &str) -> Option<(Area, String)> {
-        if let Some(name) = key.strip_prefix(&format!("{DECISIONS_AREA}/")) {
-            return (!name.contains('/')).then(|| (Area::Decisions, name.to_string()));
-        }
-        let rest = key.strip_prefix(&format!("{AIMED_AREA}/"))?;
-        let (target, name) = rest.split_once('/')?;
-        (!name.contains('/')).then(|| (Area::Aimed(target.to_string()), name.to_string()))
-    }
-}
-
-/// One file found in a session's areas, read or not.
-#[derive(Debug, Clone)]
-pub struct Found {
-    pub area: Area,
-    /// The file name, which is the decision id when it is well formed.
-    pub name: String,
-    /// Its bytes, or why they couldn't be read.
-    pub bytes: Result<Vec<u8>, String>,
-}
-
-/// What a session's areas hold. `problem` is set when the areas as a whole
-/// can't be trusted (an area root that is a symlink or not a directory, an
-/// area over its entry limit, a non-empty `koto/packs/`); the session then
-/// reads as unreadable whatever `found` holds.
-#[derive(Debug, Clone, Default)]
-pub struct Listing {
-    pub found: Vec<Found>,
-    pub problem: Option<String>,
-}
-
-impl Listing {
-    /// The well-formed ids in both areas.
-    pub fn ids(&self) -> Vec<String> {
-        self.found
-            .iter()
-            .filter(|f| is_decision_id(&f.name))
-            .map(|f| f.name.clone())
-            .collect()
-    }
-}
-
-/// Whether `id` can name a `koto/aimed/<id>/` directory: a header session
-/// id (a UUID today) is 1 to 128 characters from `A-Z a-z 0-9 . _ ~ -`,
-/// not starting with `.`, so it is one path component that can't climb.
-pub fn is_target_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && !id.starts_with('.')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
-}
-
-/// The directory a context key's file sits at in `ctx_dir`.
-pub(crate) fn key_path(ctx_dir: &Path, key: &str) -> PathBuf {
-    key.split('/').fold(ctx_dir.to_path_buf(), |p, c| p.join(c))
-}
+pub use koto_session_reader::decisions::entry::{is_target_id, key_path, Area, Found, Listing};
 
 /// `lstat` `path`: `Ok(None)` when it doesn't exist, `Ok(Some(()))` for a
 /// real directory, `Err` for a symlink, a file or anything else there.
@@ -192,7 +116,7 @@ pub fn list_local(ctx_dir: &Path) -> Listing {
             listing.found.push(Found {
                 area: area.clone(),
                 name,
-                bytes,
+                bytes: Some(bytes),
             });
         }
         Ok(())
@@ -259,7 +183,6 @@ pub fn list_local(ctx_dir: &Path) -> Listing {
     }
     listing
 }
-// END koto-session-reader copy
 
 /// A decision object as the bucket holds it: its context key, and its bytes
 /// or why they couldn't be read.
@@ -283,12 +206,17 @@ pub fn merge_remote(listing: &mut Listing, remote: Vec<RemoteObject>) {
         match index.get(&(area.clone(), name.clone())) {
             Some(&i) => {
                 let local = &mut listing.found[i];
-                let same = matches!((&local.bytes, &bytes), (Ok(a), Ok(b)) if a == b);
-                if !same && local.bytes.is_ok() {
-                    local.bytes = Err("the bucket's copy differs from this host's".to_string());
+                let same = matches!((&local.bytes, &bytes), (Some(Ok(a)), Ok(b)) if a == b);
+                if !same && matches!(local.bytes, Some(Ok(_))) {
+                    local.bytes =
+                        Some(Err("the bucket's copy differs from this host's".to_string()));
                 }
             }
-            None => listing.found.push(Found { area, name, bytes }),
+            None => listing.found.push(Found {
+                area,
+                name,
+                bytes: Some(bytes),
+            }),
         }
     }
 }

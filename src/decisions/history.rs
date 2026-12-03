@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use super::body::DecisionBody;
 use super::questions::{self, Runs};
 use super::read::Entry;
-use super::standing::{self, Index};
+use super::standing::{self, Index, QuestionIndex};
 use super::store::{self, Area};
 use super::{attempts, chain, packets, FORMAT_VERSION};
 use crate::session::Backend;
