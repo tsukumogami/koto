@@ -891,6 +891,51 @@ fn an_unwritable_log_warns_and_reads_answer_as_before() {
     assert_eq!(raw_log(dir, "s"), before);
 }
 
+/// `context remove` on a store it can't read fails and names the cause: it
+/// neither reports the key gone nor logs a removal that didn't happen, and
+/// the key is still there once the store is readable again (issue #903).
+#[test]
+fn remove_on_an_unreadable_store_fails_and_logs_no_removal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    init(dir, "s", READS_TEMPLATE);
+    add(dir, "s", "note", NOTE);
+    let ctx = sessions_base(dir).join("s").join("ctx");
+    let mode = std::fs::metadata(&ctx).unwrap().permissions().mode();
+    let removals = |dir: &Path| {
+        events(dir, "s")
+            .iter()
+            .filter(|e| e["type"] == "context_removed")
+            .count()
+    };
+    let removals_before = removals(dir);
+
+    // chmod a-rx, as the report does.
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(mode & !0o555)).unwrap();
+    if std::fs::read_dir(&ctx).is_ok() {
+        // Running as a user permissions don't bind (root): nothing to show.
+        std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(mode)).unwrap();
+        return;
+    }
+    let out = run(dir, &["context", "remove", "s", "note"]);
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(mode)).unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let logged = removals(dir) - removals_before;
+    assert!(
+        !out.status.success(),
+        "context remove on an unreadable store exited 0; context_removed events appended: \
+         {logged}; stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Permission denied"), "{stdout}");
+    assert_eq!(logged, 0, "a failed removal appended context_removed");
+    let get = run_ok(dir, &["context", "get", "s", "note"]);
+    assert_eq!(String::from_utf8_lossy(&get.stdout), NOTE);
+}
+
 // ===== Reads from another agent session (DESIGN-session-retention.md, Decision 5) =====
 
 fn run_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {

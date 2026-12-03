@@ -1117,9 +1117,16 @@ impl ContextStore for LocalBackend {
         // A session whose context was never written holds no key to remove,
         // and taking the manifest lock would create the lock file. Its ctx/
         // may exist holding only the dispatched marker, so the absence of
-        // both a manifest and the content file counts as well.
-        if !self.ctx_dir(session).exists()
-            || (!self.manifest_path(session).exists() && !content_path.exists())
+        // both a manifest and the content file counts as well. Only a path
+        // that is really absent counts: a stat that fails for another reason
+        // (a ctx/ without search permission) is an error, not an absent key.
+        let absent = |path: &Path| -> anyhow::Result<bool> {
+            path.try_exists().map(|found| !found).map_err(|e| {
+                anyhow::anyhow!("failed to read context store {}: {}", path.display(), e)
+            })
+        };
+        if absent(&self.ctx_dir(session))?
+            || (absent(&self.manifest_path(session))? && absent(&content_path)?)
         {
             return Ok(());
         }
