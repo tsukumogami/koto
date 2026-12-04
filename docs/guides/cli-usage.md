@@ -1055,7 +1055,9 @@ The walk goes backward through each member's continues link and forward through 
   A member with more than one successor pointer (two sessions continuing it), or a pointer that doesn't verify, is also a broken hop; the read leaves the pointer as it is.
 - `hop_cap`: the walk took 1024 hops.
 - `request_budget`: the read reached its limit of objects or bytes before the chain ended. A chain of any length koto wrote reaches `hop_cap` first.
-- `pointers_predate_record`: the newest member was created before the store's `.continued-by-since` stamp, or the store has none. koto records a successor beside its predecessor only from the first one it recorded in this store on, so an older successor may be missing and the newest member is the newest one the records show. Under the cloud backend koto writes neither the pointer nor the stamp into the local mirror.
+- `pointers_predate_record`: the newest member was created before the store's `.continued-by-since` stamp, or the store has none. koto records a successor beside its predecessor only from the first one it recorded in this store on, so an older successor may be missing and the newest member is the newest one the records show. koto writes no stamp into the cloud backend's local mirror.
+
+A pointer koto couldn't write (a permissions error beside the predecessor, say) is owed: the command that recorded the relation warns and still exits 0, and the successor's next tick writes it. Until then the predecessor reads as the newest member of a complete chain.
 
 Exit codes: 0 for every printed chain, stops included; 2 for a name that isn't a valid session name; 3 when the session can't be read; 4 when no such session exists (the error JSON on stderr carries `unknown`).
 
