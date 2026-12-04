@@ -73,7 +73,7 @@ crossterm = "0.28"
 # The machine key that signs a person's answer and the check of a signed
 # answer on read. Only signing and verification are used: the key's seed comes
 # from the system's random source, so no rand feature is enabled.
-ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "zeroize", "fast"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize", "fast"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
