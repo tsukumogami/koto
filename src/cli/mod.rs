@@ -11,6 +11,7 @@ pub mod decider;
 pub mod decider_answer;
 pub mod decider_port;
 pub mod decisions;
+pub mod decisions_lifecycle;
 pub mod disputes;
 pub mod init_child;
 pub mod init_entry;
@@ -1662,6 +1663,45 @@ pub enum DecisionsSubcommand {
         #[command(flatten)]
         readdress: decisions::ReaddressArgs,
     },
+    /// Carry a question to a new holder in the raiser's fleet tree, by its
+    /// session name and id, recording a `carried` entry in the session
+    /// named by `--in`. Needs `--to` and `--reason`. Whether the writer may
+    /// carry it is judged on read: the raiser, a session continuing it, or
+    /// one on its dispatcher chain
+    Carry {
+        /// The question's session name
+        name: String,
+        /// The escalation's decision id
+        id: String,
+        #[command(flatten)]
+        carry: decisions_lifecycle::CarryArgs,
+    },
+    /// Close a question that no longer needs an answer, by its session name
+    /// and id, recording a `moot` entry with `--reason` (and the question
+    /// replacing it, `--superseded-by`) in the session named by `--in`.
+    /// It closes the question when written by the raiser, a session
+    /// continuing it, or one on its dispatcher chain
+    Moot {
+        /// The question's session name
+        name: String,
+        /// The escalation's decision id
+        id: String,
+        #[command(flatten)]
+        moot: decisions_lifecycle::MootArgs,
+    },
+    /// Settle a question on the owner's relayed intent, by its session name
+    /// and id, recording a `settled-on-intent` entry with the owner's
+    /// `--words` and `--source-link` in the session named by `--in`. It
+    /// closes the question when written by the root of its fleet tree, and
+    /// a verified person answer given later replaces it
+    SettleOnIntent {
+        /// The question's session name
+        name: String,
+        /// The escalation's decision id
+        id: String,
+        #[command(flatten)]
+        intent: decisions_lifecycle::IntentArgs,
+    },
     /// List open questions: in-effect escalations with a typed recipient
     /// that no answer has closed, from every session in the local store.
     /// `--person` lists the ones waiting on a person now; `--at` the ones
@@ -1669,7 +1709,9 @@ pub enum DecisionsSubcommand {
     /// together list the questions waiting on the person that were raised
     /// at the position or below it in the fleet tree, across every machine
     /// sharing the bucket, as `{v, items, unread}`. Takes at least one of
-    /// the two. Records nothing
+    /// the two. With both, `--gate` prints the owner gate's verdict
+    /// instead, `{v, pass, open, closed, unknown, needs}`, and exits 1
+    /// unless it passes. Records nothing
     #[command(group(
         clap::ArgGroup::new("open_by")
             .required(true)
@@ -1686,6 +1728,10 @@ pub enum DecisionsSubcommand {
         /// Output format; `v1` is the only one
         #[arg(long)]
         format: Option<String>,
+        /// Print the owner gate's verdict and exit 1 unless it passes;
+        /// needs `--person` and `--at`
+        #[arg(long, requires_all = ["person", "at"])]
+        gate: bool,
         #[command(flatten)]
         deadline: crate::read_deadline::DeadlineArgs,
     },
@@ -4019,11 +4065,36 @@ pub fn run(app: App) -> Result<()> {
                     refuse_if_superseded(&backend, &recorder, "decisions readdress");
                     decisions::handle_readdress(&backend, &name, &id, readdress)
                 }
+                DecisionsSubcommand::Carry { name, id, carry } => {
+                    let recorder = carry.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions carry");
+                    refuse_if_superseded(&backend, &recorder, "decisions carry");
+                    decisions_lifecycle::handle_carry(&backend, &name, &id, carry)
+                }
+                DecisionsSubcommand::Moot { name, id, moot } => {
+                    let recorder = moot.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions moot");
+                    refuse_if_superseded(&backend, &recorder, "decisions moot");
+                    decisions_lifecycle::handle_moot(&backend, &name, &id, moot)
+                }
+                DecisionsSubcommand::SettleOnIntent { name, id, intent } => {
+                    let recorder = intent.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions settle-on-intent");
+                    refuse_if_superseded(&backend, &recorder, "decisions settle-on-intent");
+                    decisions_lifecycle::handle_settle_on_intent(&backend, &name, &id, intent)
+                }
                 DecisionsSubcommand::Open {
-                    person, at, format, ..
+                    person,
+                    at,
+                    format,
+                    gate,
+                    ..
                 } => {
                     decisions::check_open_format(format.as_deref());
                     match (person, at) {
+                        (Some(person), Some(at)) if gate => {
+                            decisions::handle_owner_gate(&backend, &person, &at)
+                        }
                         (Some(person), Some(at)) => {
                             decisions::handle_open_fleet(&backend, &person, &at)
                         }

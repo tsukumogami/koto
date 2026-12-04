@@ -56,15 +56,15 @@ pub const PERSON_LIMIT: usize = 20;
 
 pub use koto_session_reader::decisions::questions::{
     addressed_to, addressees, destination_kept, destination_ok, gone_question_answer,
-    history_labels, identity, is_question, label, label_of, may_pass, need_of, person_handle,
-    person_in_effect, question_of, raised_by, reasons, recipient_of, resolve, settle_basis,
-    unsettleable, verified_person, waits_on_session, Judged, QuestionHost, Resolution, Runs,
-    ROUTED_ON_TREE,
+    history_labels, identity, is_lifecycle, is_question, label, label_of, lifecycle_rule, may_pass,
+    need_of, person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of,
+    resolve, settle_basis, standing_kind, unsettleable, verified_person, waits_on_session,
+    writer_of, Anomaly, Judged, QuestionHost, RaiserTree, Resolution, Runs, ROUTED_ON_TREE,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
-/// koto's host reads for the question rules: its run chain and its
-/// host-local verified notes.
+/// koto's host reads for the question rules: its run chain, its
+/// host-local verified notes, and the raiser's place on the fleet tree.
 impl QuestionHost for Backend {
     fn run_predecessors(&self, session: &str) -> Vec<String> {
         chain::run_predecessors(self, session)
@@ -73,6 +73,111 @@ impl QuestionHost for Backend {
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
         standing::verified_in(self, holder, body)
     }
+
+    fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
+        use super::route::TreeReads;
+        let reads = super::route::StoreReads::new(self);
+        let start = reads.locate(raiser, &[]).ok().flatten()?;
+        tree_at(&reads, &start)
+    }
+
+    fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
+        use super::route::TreeReads;
+        let reads = super::route::StoreReads::new(self);
+        match reads.locate(raiser, &[]) {
+            Ok(Some(start)) => in_tree_at(&reads, &start, name),
+            _ => false,
+        }
+    }
+}
+
+/// koto's host reads with places to look for a raiser this host's store
+/// doesn't hold: a raiser on another machine is found under the prefixes
+/// of `near`, then among the children of each place of `near`
+/// ([`super::route::TreeReads::locate`]), never by listing the bucket.
+pub struct Placed<'a> {
+    pub backend: &'a Backend,
+    pub near: Vec<super::route::Place>,
+}
+
+impl QuestionHost for Placed<'_> {
+    fn run_predecessors(&self, session: &str) -> Vec<String> {
+        self.backend.run_predecessors(session)
+    }
+
+    fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
+        self.backend.verified_in(holder, body)
+    }
+
+    fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
+        use super::route::TreeReads;
+        let reads = super::route::StoreReads::new(self.backend);
+        let start = reads.locate(raiser, &self.near).ok().flatten()?;
+        tree_at(&reads, &start)
+    }
+
+    fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
+        use super::route::TreeReads;
+        let reads = super::route::StoreReads::new(self.backend);
+        match reads.locate(raiser, &self.near) {
+            Ok(Some(start)) => in_tree_at(&reads, &start, name),
+            _ => false,
+        }
+    }
+}
+
+/// The place of `session` in this host's store, its position and the
+/// chain above that position, nearest first: where a writer looks for a
+/// raiser below it.
+pub fn chain_places(backend: &Backend, session: &str) -> Vec<super::route::Place> {
+    use super::route;
+    let reads = route::StoreReads::new(backend);
+    let start = reads.local_place(session);
+    let mut out = vec![start.clone()];
+    if let Ok((position, _)) = route::position_of(&reads, &start) {
+        for p in route::chain_up(&reads, &position).unwrap_or_else(|_| vec![position]) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The [`RaiserTree`] of the session at `start`, read through `reads`.
+pub(crate) fn tree_at<R: super::route::TreeReads>(
+    reads: &R,
+    start: &super::route::Place,
+) -> Option<RaiserTree> {
+    use super::route;
+    let (position, _) = route::position_of(reads, start).ok()?;
+    let chain = route::chain_up(reads, &position).ok()?;
+    let mut roots = Vec::new();
+    for p in &chain {
+        if let Ok(Some(seen)) = reads.read(p) {
+            if seen.parents().is_empty() && !roots.contains(&p.name) {
+                roots.push(p.name.clone());
+            }
+        }
+    }
+    Some(RaiserTree {
+        position: position.name.clone(),
+        above: chain.iter().skip(1).map(|p| p.name.clone()).collect(),
+        roots,
+    })
+}
+
+/// Whether `name` shares a root with the session at `start`.
+pub(crate) fn in_tree_at<R: super::route::TreeReads>(
+    reads: &R,
+    start: &super::route::Place,
+    name: &str,
+) -> bool {
+    use super::route;
+    let Ok((position, _)) = route::position_of(reads, start) else {
+        return false;
+    };
+    route::check_named(reads, &position, name).is_ok()
 }
 
 /// The dispatcher the destination rule accepts for a pass-up recorded in
@@ -191,7 +296,16 @@ pub(crate) fn judge_resolved(index: &Index, body: &DecisionBody, r: &Resolution)
             governs: answer.then_some(false),
         };
     }
-    if answer {
+    if body.kind == "carried" {
+        let anomaly = r.anomalies.iter().find(|a| same(a.entry, body));
+        let applied = r.applied.iter().any(|p| same(p, body));
+        return EntryJudgment {
+            counted: anomaly.is_none() && applied,
+            reason: (!applied).then_some(anomaly.map_or(reasons::SKIPPED, |a| a.reason)),
+            governs: None,
+        };
+    }
+    if answer || is_lifecycle(&body.kind) {
         let Some(j) = r.closing.iter().find(|j| same(j.entry, body)) else {
             return EntryJudgment {
                 counted: false,

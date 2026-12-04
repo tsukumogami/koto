@@ -249,6 +249,18 @@ pub fn on_dispatcher_chain<R: TreeReads>(reads: &R, x: &Place, y: &Place) -> Res
     Ok(x != y && chain_up(reads, y)?.iter().skip(1).any(|p| p == x))
 }
 
+/// The writer koto stamps on an entry recorded in this host's session
+/// `session` (`written_by`): the anchor holding it, the session itself when
+/// it is an anchor or no anchor holds it. Read from the store, never from
+/// the caller's arguments or environment.
+pub fn writer_anchor(backend: &Backend, session: &str) -> String {
+    let reads = StoreReads::new(backend);
+    let place = reads.local_place(session);
+    position_of(&reads, &place)
+        .map(|(p, _)| p.name)
+        .unwrap_or_else(|_| session.to_string())
+}
+
 /// Check a named session recipient `name` against the raiser's position:
 /// accepted, with its place, when it is in the same tree.
 pub fn check_named<R: TreeReads>(
@@ -492,6 +504,50 @@ impl<'a> StoreReads<'a> {
             }
         }
         Ok(out)
+    }
+
+    /// [`TreeReads::locate`], then down the tree from the places of
+    /// `near`, one level of dispatch pointers at a time and at most
+    /// [`MAX_CLIMB`] levels: how a writer above a raiser (the root of its
+    /// tree settling a question on intent) finds a raiser deeper than its
+    /// own children. It lists the pointers of the tree below `near` only,
+    /// never every session in the bucket.
+    pub fn locate_below(&self, name: &str, near: &[Place]) -> Result<Option<Place>, String> {
+        if let Some(found) = self.locate(name, near)? {
+            return Ok(Some(found));
+        }
+        let Some(cloud) = self.bucket() else {
+            return Ok(None);
+        };
+        let mut seen: BTreeSet<Place> = near.iter().cloned().collect();
+        let mut level: Vec<Place> = near.to_vec();
+        for _ in 0..MAX_CLIMB {
+            let mut next = Vec::new();
+            for p in &level {
+                if !fleet::is_workspace_prefix(&p.prefix) {
+                    continue;
+                }
+                let root = fleet::dispatched_root(&p.prefix, &p.name);
+                for obj in list(cloud, &root)? {
+                    let rest = obj.key.strip_prefix(&root).unwrap_or(&obj.key);
+                    let Ok((prefix, child)) = fleet::parse_pointer_key(rest) else {
+                        continue;
+                    };
+                    let place = Place::new(prefix, child);
+                    if place.name == name {
+                        return Ok(Some(place));
+                    }
+                    if seen.insert(place.clone()) {
+                        next.push(place);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            level = next;
+        }
+        Ok(None)
     }
 }
 

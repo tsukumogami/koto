@@ -211,8 +211,44 @@ pub fn sessions_below(backend: &Backend, root: &str) -> Vec<String> {
         .collect()
 }
 
+/// Set in a test to have every store-wide enumeration ([`local_sessions`])
+/// say so on stderr, so a test can tell a bounded command made none.
+pub const STORE_SCAN_PROBE_ENV: &str = "KOTO_TEST_STORE_SCAN_PROBE";
+
+/// The line [`local_sessions`] prints under [`STORE_SCAN_PROBE_ENV`].
+pub const STORE_SCAN_PROBE_LINE: &str = "koto: store: every session enumerated";
+
+/// The local sessions holding a `koto/aimed/<target>/` directory, under the
+/// local sessions directory `base`. Only the directory names are read, never
+/// a decision file, so it stands in for the bucket's index of aimed records
+/// under the local backend.
+pub fn local_aimed_holders(base: &std::path::Path, target: &str) -> Vec<String> {
+    if !koto_session_reader::decisions::entry::is_target_id(target) {
+        return Vec::new();
+    }
+    let Ok(dir) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = dir
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .join("ctx")
+                .join(super::AIMED_AREA)
+                .join(target)
+                .is_dir()
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    out
+}
+
 /// Every session in the local store, sorted by name.
 pub fn local_sessions(backend: &Backend) -> Vec<String> {
+    if std::env::var_os(STORE_SCAN_PROBE_ENV).is_some() {
+        eprintln!("{STORE_SCAN_PROBE_LINE}");
+    }
     let base = match backend {
         Backend::Local(l) => l.base_dir().to_path_buf(),
         Backend::Cloud(c) => c.local().base_dir().to_path_buf(),

@@ -208,6 +208,79 @@ impl Index {
         Self::from_sessions_cut(sessions, cutoffs)
     }
 
+    /// [`Self::scan`] with `remote` unset, plus the sessions `more` adds
+    /// given the local ones: sessions held on other machines, read from
+    /// the bucket. A name the local store already holds is kept local.
+    pub fn scan_then(
+        backend: &Backend,
+        more: impl FnOnce(&BTreeMap<String, Vec<Entry>>) -> Vec<(String, Vec<Entry>)>,
+    ) -> Self {
+        let mut cutoffs = BTreeMap::new();
+        let mut sessions: BTreeMap<String, Vec<Entry>> = read::local_sessions(backend)
+            .into_iter()
+            .map(|s| {
+                if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
+                    cutoffs.insert(s.clone(), m.decisions_through);
+                }
+                let entries = read::read_session_with(backend, &s, false);
+                (s, entries)
+            })
+            .collect();
+        for (name, entries) in more(&sessions) {
+            sessions.entry(name).or_insert(entries);
+        }
+        Self::from_sessions_cut(sessions, cutoffs)
+    }
+
+    /// The index one question's writers read, with no store-wide read: the
+    /// local sessions `sessions` names, and every local session holding a
+    /// record aimed at one of `targets` (raisers' session ids). Under the
+    /// cloud backend the holders come from the bucket's index of aimed
+    /// records (one listing per target), which every writer since that
+    /// index fills before its record lands; under the local backend, from
+    /// the `koto/aimed/<target>/` directories beside each session, with no
+    /// decision file read outside the holders. A pointer listing that fails
+    /// falls back to [`Self::scan`], since a read that misses a holder could
+    /// let a writer through that the full read refuses.
+    pub fn bounded(backend: &Backend, sessions: &[String], targets: &[String]) -> Self {
+        use std::collections::BTreeSet;
+        let mut names: BTreeSet<String> = sessions.iter().cloned().collect();
+        if let Backend::Cloud(cloud) = backend {
+            // Until the bucket's index is complete, a holder written before
+            // it may have no pointer.
+            if !cloud.aimed_index_complete().unwrap_or(false) {
+                return Self::scan(backend, false);
+            }
+        }
+        for t in targets {
+            match backend {
+                Backend::Cloud(cloud) => match cloud.aimed_holders(t) {
+                    Ok(holders) => names.extend(
+                        holders
+                            .into_iter()
+                            .filter(|(prefix, h)| backend.exists(h) && cloud.holds_at(prefix, h))
+                            .map(|(_, h)| h),
+                    ),
+                    Err(_) => return Self::scan(backend, false),
+                },
+                Backend::Local(l) => names.extend(read::local_aimed_holders(l.base_dir(), t)),
+            }
+        }
+        let mut cutoffs = BTreeMap::new();
+        let mut read_in: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+        for s in names {
+            if !crate::session::SessionBackend::exists(backend, &s) {
+                continue;
+            }
+            if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
+                cutoffs.insert(s.clone(), m.decisions_through);
+            }
+            let entries = read::read_session_with(backend, &s, false);
+            read_in.insert(s, entries);
+        }
+        Self::from_sessions_cut(read_in, cutoffs)
+    }
+
     /// What `print` makes of the index [`Self::scan`] with `remote` set
     /// would give it, reading from the bucket only what `print` looks up
     /// (koto#837). Under the cloud backend `print` first runs over the
@@ -1080,6 +1153,8 @@ pub struct Stamp {
     pub session: SessionRef,
     pub state: String,
     pub log_seq: u64,
+    /// The writer koto stamps (`written_by`): [`super::route::writer_anchor`].
+    pub written_by: String,
 }
 
 /// Read `session`'s header id, current state and last log sequence.
@@ -1097,6 +1172,7 @@ pub fn stamp(backend: &Backend, session: &str) -> Result<Stamp, DecisionError> {
         },
         state: crate::engine::persistence::derive_state_from_log(&events).unwrap_or_default(),
         log_seq: events.last().map(|e| e.seq).unwrap_or(0),
+        written_by: super::route::writer_anchor(backend, session),
     })
 }
 
@@ -1152,6 +1228,7 @@ pub fn refused_body(
         replacement: None,
         refusal: Some(what.refusal),
         prompt: None,
+        written_by: Some(stamp.written_by.clone()),
     })
 }
 
@@ -1378,6 +1455,7 @@ mod tests {
             replacement: None,
             refusal: None,
             prompt: None,
+            written_by: None,
         }
     }
 

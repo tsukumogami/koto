@@ -28,9 +28,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::body::{DecisionBody, Recipient};
-use super::questions::{self, addressees, identity, is_open, label, subject_str, Runs};
+use super::questions::{self, identity, label, subject_str, Runs};
 use super::read::{self, Entry};
-use super::standing::Index;
+use super::standing::{Index, QuestionIndex};
 use super::store::{self, RemoteObject};
 use super::{marker, AREAS, FORMAT_VERSION};
 use crate::engine::types::{Event, EventPayload, SessionKind};
@@ -910,7 +910,15 @@ fn entries_from(
 pub struct Combined {
     pub items: Vec<Value>,
     pub unread: Vec<Unread>,
+    /// The identities of listed questions whose question or some entry
+    /// about it carries no `written_by`: written by a koto older than
+    /// [`LIFECYCLE_SINCE`].
+    pub unstamped: Vec<String>,
 }
+
+/// The first koto version that stamps `written_by` and writes the
+/// lifecycle kinds; the version a gate over owner questions needs.
+pub const LIFECYCLE_SINCE: &str = "0.47.0";
 
 impl Combined {
     pub fn to_json(&self) -> Value {
@@ -919,6 +927,46 @@ impl Combined {
             "items": self.items,
             "unread": self.unread,
         })
+    }
+
+    /// The owner gate's verdict over this read: it passes only when no
+    /// question waits on the person, no part went unread, and every listed
+    /// question was written by a koto at [`LIFECYCLE_SINCE`] or later. A
+    /// question settled on the owner's intent is closed and reported by
+    /// its kind; an unread part is unknown for its machine, never zero.
+    pub fn gate_json(&self) -> Value {
+        let open: Vec<&Value> = self
+            .items
+            .iter()
+            .filter(|i| i["kind"] != "settled-on-intent")
+            .collect();
+        let closed: Vec<Value> = self
+            .items
+            .iter()
+            .filter(|i| i["kind"] == "settled-on-intent")
+            .map(|i| json!({"identity": i["identity"], "kind": i["kind"]}))
+            .collect();
+        let refused = !self.unstamped.is_empty();
+        let mut out = json!({
+            "v": FORMAT_VERSION,
+            "pass": open.is_empty() && self.unread.is_empty() && !refused,
+            "open": open,
+            "closed": closed,
+            "unknown": self.unread,
+            "needs": LIFECYCLE_SINCE,
+        });
+        if refused {
+            out["refused"] = json!({
+                "reason": "older_records",
+                "message": format!(
+                    "the gate needs records written by koto {LIFECYCLE_SINCE} or later; \
+                     {} predates it",
+                    self.unstamped.join(", ")
+                ),
+                "identities": self.unstamped,
+            });
+        }
+        out
     }
 }
 
@@ -945,6 +993,9 @@ pub fn open_fleet_with(
 ) -> Combined {
     let this_machine = shown(&crate::session::version::machine_name());
     let clock = Clock::start(deadlines);
+    // The aimed records this koto can't read, wherever they were found;
+    // each one at a listed question names its branch unread.
+    let mut odd: Vec<OddAimed> = Vec::new();
     let (tree, remote) = match backend {
         Backend::Cloud(cloud) => {
             let root = position_node(backend, position, &cloud.home(position), &this_machine);
@@ -957,6 +1008,7 @@ pub fn open_fleet_with(
             let unread = std::mem::take(&mut tree.unread);
             for node in &tree.nodes[1..] {
                 if let Some(objects) = tree.objects.remove(&node.key()) {
+                    odd.extend(odd_aimed(&objects, &node.machine, &node.name));
                     let id = node.session_id.as_deref().unwrap_or_default();
                     remote.insert(
                         node.name.clone(),
@@ -1023,19 +1075,31 @@ pub fn open_fleet_with(
     let members: BTreeMap<&str, &Node> = tree.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
     let want = Recipient::Person(person.to_string());
     let mut index = Index::from_sessions_cut(sessions.clone(), cutoffs.clone());
+    // The writer rules find each raiser where the walk found it, on
+    // whichever machine that is.
+    let placed = questions::Placed {
+        backend,
+        near: tree
+            .nodes
+            .iter()
+            .map(|n| super::route::Place::new(n.prefix.clone(), n.name.clone()))
+            .collect(),
+    };
+    let runs = Runs::new(&placed);
 
     // The records aimed at each candidate question, wherever the bucket's
     // index says they are held, so an answer given outside the tree and
     // off this host still closes its question.
     if let Backend::Cloud(cloud) = backend {
-        let targets: BTreeSet<String> = candidates(&index, backend, &members, &want)
+        let targets: BTreeSet<String> = candidates(&index, &runs, &members, &want)
             .iter()
-            .map(|(b, _)| b.session.id.clone())
+            .map(|c| c.body.session.id.clone())
             .collect();
         let mut added = false;
         for target in targets {
             match aimed_elsewhere(cloud, backend, &target, &sessions, &clock) {
-                Ok(found) => {
+                Ok((found, unreadable)) => {
+                    odd.extend(unreadable);
                     for (name, entries) in found {
                         sessions.entry(name).or_default().extend(entries);
                         added = true;
@@ -1053,17 +1117,143 @@ pub fn open_fleet_with(
         }
     }
 
-    let mut open = candidates(&index, backend, &members, &want);
-    open.sort_by(|(a, _), (b, _)| questions::order_key(a).cmp(&questions::order_key(b)));
+    let mut open = candidates(&index, &runs, &members, &want);
+    open.sort_by(|a, b| questions::order_key(a.body).cmp(&questions::order_key(b.body)));
+
+    // This host's records aimed at a listed question that this koto can't
+    // read: found through the holders' directories, as the bucket's index
+    // finds them elsewhere.
+    let local = match backend {
+        Backend::Local(l) => l,
+        Backend::Cloud(c) => c.local(),
+    };
+    let base = local.base_dir().to_path_buf();
+    let listed: BTreeSet<&str> = open.iter().map(|c| c.body.session.id.as_str()).collect();
+    for target in &listed {
+        for holder in read::local_aimed_holders(&base, target) {
+            let listing = store::list_local(&local.ctx_path(&holder));
+            let objects: Vec<RemoteObject> = listing
+                .found
+                .into_iter()
+                .filter(|f| matches!(&f.area, store::Area::Aimed(t) if t == target))
+                .filter_map(|f| {
+                    let key = format!("{}/{target}/{}", super::AIMED_AREA, f.name);
+                    f.bytes.map(|b| (key, b))
+                })
+                .collect();
+            odd.extend(odd_aimed(&objects, &this_machine, &holder));
+        }
+    }
+    let mut named = BTreeSet::new();
+    for c in &open {
+        for o in odd.iter().filter(|o| o.target == c.body.session.id) {
+            if named.insert((o.machine.clone(), o.holder.clone(), o.id.clone())) {
+                unread.push(Unread::new(
+                    &o.machine,
+                    format!(
+                        "record {} in {} aimed at question {}",
+                        o.id,
+                        o.holder,
+                        identity(c.body)
+                    ),
+                    format!("{}: {}", reasons::AIMED_KIND, o.why),
+                ));
+            }
+        }
+    }
+
+    // A listed question raised, or with an entry about it written, by a
+    // koto that didn't stamp `written_by`: its writer rules can't be read.
+    let unstamped = open
+        .iter()
+        .filter(|c| {
+            let (sid, id) = (&c.body.session.id, &c.body.id);
+            c.body.written_by.is_none()
+                || index
+                    .answers_of(sid, id)
+                    .into_iter()
+                    .chain(index.readdresses_of(sid, id))
+                    .chain(index.lifecycle_of(sid, id))
+                    .any(|e| e.written_by.is_none())
+        })
+        .map(|c| identity(c.body))
+        .collect();
+
+    let links = links_both_ways(&index, &open);
     let now = std::time::SystemTime::now();
     let items = open
         .iter()
-        .map(|(b, waiting_on)| {
-            let node = members.get(b.session.name.as_str()).copied();
-            item(backend, b, node, waiting_on, now, &clock)
+        .map(|c| {
+            let node = members.get(c.body.session.name.as_str()).copied();
+            let mut v = item(backend, c, node, now, &clock);
+            v["links"] = json!(links.get(&identity(c.body)).cloned().unwrap_or_default());
+            v
         })
         .collect();
-    Combined { items, unread }
+    Combined {
+        items,
+        unread,
+        unstamped,
+    }
+}
+
+/// An aimed record this koto can't read: where it is held and why.
+struct OddAimed {
+    machine: String,
+    holder: String,
+    target: String,
+    id: String,
+    why: String,
+}
+
+/// The aimed records among `objects` (session `holder`'s, on `machine`)
+/// whose bytes can't be read or don't parse as a decision this koto knows:
+/// a kind added by a later koto among them.
+fn odd_aimed(objects: &[RemoteObject], machine: &str, holder: &str) -> Vec<OddAimed> {
+    objects
+        .iter()
+        .filter_map(|(key, bytes)| {
+            let (store::Area::Aimed(target), id) = store::Area::of_key(key)? else {
+                return None;
+            };
+            let why = match bytes {
+                Ok(b) => DecisionBody::parse(b).err()?,
+                Err(e) => e.clone(),
+            };
+            Some(OddAimed {
+                machine: machine.to_string(),
+                holder: holder.to_string(),
+                target,
+                id,
+                why,
+            })
+        })
+        .collect()
+}
+
+/// The identities each listed question links to, and that link to it: a
+/// raise's `links_to` read both ways, among the questions `index` holds.
+fn links_both_ways(index: &Index, open: &[Candidate]) -> BTreeMap<String, Vec<String>> {
+    let listed: BTreeSet<String> = open.iter().map(|c| identity(c.body)).collect();
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for q in questions::decisions(index).filter(|b| questions::is_question(b)) {
+        let Some(to) = subject_str(q, "links_to") else {
+            continue;
+        };
+        let from = identity(q);
+        if from == to {
+            continue;
+        }
+        if listed.contains(&from) {
+            out.entry(from.clone()).or_default().insert(to.to_string());
+        }
+        if listed.contains(to) {
+            out.entry(to.to_string()).or_default().insert(from);
+        }
+    }
+    out.into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect()
 }
 
 /// The sessions below `position` in this host's store, as `decisions open
@@ -1098,17 +1288,27 @@ fn position_node(backend: &Backend, name: &str, prefix: &str, machine: &str) -> 
     }
 }
 
-/// The open questions of `index` raised in a member of the tree, matched
-/// by name and session id, that wait now on `want` or on a session or
-/// anchor of the tree (a question routed to the raiser's owner, or passed
-/// up to a manager), each with the recipient it waits on. Each once.
+/// A question the combined read lists: the question, the recipient it
+/// waits on, how it stands ([`questions::standing_kind`]: `open`,
+/// `carried` or `settled-on-intent`) and the lifecycle entries its writer
+/// rules refused.
+struct Candidate<'i> {
+    body: &'i DecisionBody,
+    waiting_on: Recipient,
+    kind: &'static str,
+    anomalies: Vec<Value>,
+}
+
+/// The questions of `index` raised in a member of the tree, matched by
+/// name and session id, that are open or settled on intent and wait on
+/// `want` or on a session or anchor of the tree (a question routed to the
+/// raiser's owner, or passed or carried up to a manager). Each once.
 fn candidates<'i>(
     index: &'i Index,
-    backend: &Backend,
+    runs: &Runs,
     members: &BTreeMap<&str, &Node>,
     want: &Recipient,
-) -> Vec<(&'i DecisionBody, Recipient)> {
-    let runs = Runs::new(backend);
+) -> Vec<Candidate<'i>> {
     let mut seen = BTreeSet::new();
     questions::decisions(index)
         .filter(|b| {
@@ -1117,27 +1317,39 @@ fn candidates<'i>(
                 .is_some_and(|n| n.session_id.as_deref().is_none_or(|id| id == b.session.id))
         })
         .filter(|b| seen.insert((b.session.id.clone(), b.id.clone())))
-        .filter(|b| is_open(index, &runs, b))
+        .filter(|b| questions::is_question(b) && index.status(b) == "in-effect")
         .filter_map(|b| {
-            let now = addressees(index, &runs, b).pop()?;
+            let r = questions::resolve(index, runs, b);
+            let kind = questions::standing_kind(&r);
+            if !matches!(kind, "open" | "carried" | "settled-on-intent") {
+                return None;
+            }
+            let now = r.current()?.clone();
             let listed = &now == want
                 || matches!(&now, Recipient::Session(n) | Recipient::Anchor(n)
                     if members.contains_key(n.as_str()));
-            listed.then_some((b, now))
+            listed.then(|| Candidate {
+                body: b,
+                waiting_on: now,
+                kind,
+                anomalies: r.anomalies.iter().map(|a| a.to_json()).collect(),
+            })
         })
         .collect()
 }
 
 /// The aimed records at `target` (a raiser's session id) the bucket's
 /// index names holders for, read from each holder that `held` doesn't
-/// already hold, by holder name.
+/// already hold, by holder name, with the records among them this koto
+/// can't read.
+#[allow(clippy::type_complexity)]
 fn aimed_elsewhere(
     cloud: &crate::session::cloud::CloudBackend,
     backend: &Backend,
     target: &str,
     held: &BTreeMap<String, Vec<Entry>>,
     clock: &Clock,
-) -> Result<Vec<(String, Vec<Entry>)>, Miss> {
+) -> Result<(Vec<(String, Vec<Entry>)>, Vec<OddAimed>), Miss> {
     if let Some(cut) = clock.cut() {
         return Err(Miss::Cut(clock.reason(cut)));
     }
@@ -1145,6 +1357,7 @@ fn aimed_elsewhere(
         .aimed_holders(target)
         .map_err(|e| Miss::Failed(format!("{e:#}")))?;
     let mut out = Vec::new();
+    let mut odd = Vec::new();
     for (prefix, holder) in holders {
         if held.contains_key(&holder) || !fleet::is_session_name(&holder) {
             continue;
@@ -1160,23 +1373,107 @@ fn aimed_elsewhere(
         })?;
         let area = format!("{}/{target}", super::AIMED_AREA);
         let objects = objects_within(cloud, clock, &prefix, &holder, &[area])?;
+        odd.extend(odd_aimed(
+            &objects,
+            MACHINE_NOT_KNOWN,
+            &format!("{prefix}/{holder}"),
+        ));
         out.push((
             holder.clone(),
             entries_from(backend, &holder, objects, &header.session_id),
         ));
     }
-    Ok(out)
+    Ok((out, odd))
+}
+
+/// The records aimed at `target` (a raiser's session id) held by sessions
+/// `held` doesn't name, wherever the bucket's index of aimed records says
+/// they are: each holder's aimed area for `target`, by holder name. A read
+/// that fails gives what was read before it.
+pub fn aimed_in_bucket(
+    cloud: &crate::session::cloud::CloudBackend,
+    backend: &Backend,
+    target: &str,
+    held: &BTreeMap<String, Vec<Entry>>,
+) -> Vec<(String, Vec<Entry>)> {
+    let clock = Clock::start(DEADLINES);
+    aimed_elsewhere(cloud, backend, target, held, &clock)
+        .map(|(found, _)| found)
+        .unwrap_or_default()
+}
+
+/// The sessions a write aimed at a question raised on another machine
+/// reads: the raiser, from the bucket at `raiser`'s place; each holder the
+/// bucket's index names for records aimed at it, from this host's store
+/// when it holds the session and from the bucket otherwise (its aimed
+/// area for the raiser only); and the `local` sessions, from this host's
+/// store. Never a listing of every session. The raiser's session id comes
+/// back with them.
+pub fn remote_question_sessions(
+    cloud: &crate::session::cloud::CloudBackend,
+    backend: &Backend,
+    raiser: &super::route::Place,
+    local: &[String],
+) -> Result<(BTreeMap<String, Vec<Entry>>, String), String> {
+    let clock = Clock::start(DEADLINES);
+    let miss = |m: Miss| match m {
+        Miss::Cut(r) | Miss::Failed(r) => r,
+    };
+    let header_of = |prefix: &str, name: &str| -> Result<Option<String>, String> {
+        let state = format!("{prefix}/{name}/{}", state_file_name(name));
+        let Some(head) = get(cloud, &clock, &state, 64 * 1024).map_err(miss)? else {
+            return Ok(None);
+        };
+        crate::engine::persistence::parse_header_bytes(&head)
+            .map(|h| Some(h.session_id))
+            .map_err(|e| format!("the header of {prefix}/{name} can't be read: {e:#}"))
+    };
+    let sid = header_of(&raiser.prefix, &raiser.name)?
+        .ok_or_else(|| format!("'{}' isn't in the bucket", raiser.name))?;
+    let areas: Vec<String> = AREAS.iter().map(|a| a.to_string()).collect();
+    let objects =
+        objects_within(cloud, &clock, &raiser.prefix, &raiser.name, &areas).map_err(miss)?;
+    let mut sessions = BTreeMap::new();
+    sessions.insert(
+        raiser.name.clone(),
+        entries_from(backend, &raiser.name, objects, &sid),
+    );
+    for s in local {
+        if crate::session::SessionBackend::exists(backend, s) {
+            sessions.insert(s.clone(), read::read_session_with(backend, s, false));
+        }
+    }
+    let holders = cloud.aimed_holders(&sid).map_err(|e| format!("{e:#}"))?;
+    for (prefix, holder) in holders {
+        if sessions.contains_key(&holder) || !fleet::is_session_name(&holder) {
+            continue;
+        }
+        if cloud.local().exists(&holder) && cloud.holds_at(&prefix, &holder) {
+            sessions.insert(
+                holder.clone(),
+                read::read_session_with(backend, &holder, false),
+            );
+            continue;
+        }
+        let Some(id) = header_of(&prefix, &holder)? else {
+            continue;
+        };
+        let area = format!("{}/{sid}", super::AIMED_AREA);
+        let objects = objects_within(cloud, &clock, &prefix, &holder, &[area]).map_err(miss)?;
+        sessions.insert(holder.clone(), entries_from(backend, &holder, objects, &id));
+    }
+    Ok((sessions, sid))
 }
 
 /// One item of the combined read.
 fn item(
     backend: &Backend,
-    b: &DecisionBody,
+    c: &Candidate,
     node: Option<&Node>,
-    waiting_on: &Recipient,
     now: std::time::SystemTime,
     clock: &Clock,
 ) -> Value {
+    let b = c.body;
     let age_seconds = crate::engine::wake::parse_rfc3339_millis(&b.time)
         .and_then(|t| now.duration_since(t).ok())
         .map_or(0, |d| d.as_secs());
@@ -1187,11 +1484,12 @@ fn item(
         "raised_by": b.session.name,
         "machine": node.map_or_else(|| MACHINE_NOT_KNOWN.to_string(), |n| n.machine.clone()),
         "age_seconds": age_seconds,
-        "waiting_on": label(waiting_on),
-        "kind": Value::Null,
+        "waiting_on": label(&c.waiting_on),
+        "kind": c.kind,
         "raiser_ended": node.is_some_and(|n| raiser_ended(backend, n, clock)),
-        "key": Value::Null,
+        "key": subject_str(b, "key"),
         "links": Value::Array(Vec::new()),
+        "anomalies": c.anomalies,
     })
 }
 

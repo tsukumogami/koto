@@ -221,6 +221,8 @@ pub mod reasons {
     pub const DECISIONS_READ: &str = "the session's decisions couldn't be read from the bucket";
     pub const ANSWERS_READ: &str =
         "the records aimed at a question couldn't be read from the bucket";
+    pub const AIMED_KIND: &str =
+        "a record aimed at the question is of a kind or shape this koto doesn't read";
     pub const HOLDS_READ: &str = "the workflows the anchor holds couldn't be listed";
     pub const HOLDS_BODY: &str = "the holds pointer body isn't a holds pointer's JSON";
     pub const HELD_LINK_READ: &str =

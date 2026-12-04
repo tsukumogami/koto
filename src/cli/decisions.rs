@@ -264,6 +264,31 @@ fn check_person_limit(
     lock
 }
 
+/// Refuse a raise whose `links_to` names no question this machine's store
+/// holds: exit 2 naming the identity, and nothing is written.
+fn check_link(backend: &Backend, link: &str, command: &str) {
+    let (sid, did) = link.split_once('/').unwrap_or_default();
+    let index = Index::scan(backend, false);
+    let found = index.sessions().values().flatten().any(|e| {
+        matches!(e, Entry::Decision(b)
+            if b.session.id == sid && b.id == did
+                && crate::decisions::questions::is_question(b))
+    });
+    if !found {
+        refuse(
+            command,
+            &DecisionError {
+                code: codes::DECISION_NOT_FOUND,
+                field: Some("subject.links_to".to_string()),
+                message: format!(
+                    "links_to '{link}' resolves to no question in this machine's store; nothing \
+                     was written"
+                ),
+            },
+        );
+    }
+}
+
 /// Refuse a raise or pass-up recorded in `session` while a children
 /// pointer it depends on is owed and the bucket answers
 /// ([`crate::session::fleet::owed_by`]): exit 2, naming the pointer and
@@ -459,6 +484,23 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             ),
         );
     }
+    if crate::decisions::questions::is_lifecycle(&kind) {
+        let verb = match kind.as_str() {
+            "carried" => "carry",
+            "moot" => "moot",
+            _ => "settle-on-intent",
+        };
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "kind",
+                format!(
+                    "a '{kind}' entry isn't recorded with `koto decisions record`: it is aimed \
+                     at the question it closes or moves, with `koto decisions {verb}`"
+                ),
+            ),
+        );
+    }
     let req = Request {
         kind,
         outcome: args.outcome.clone().unwrap_or_default(),
@@ -506,6 +548,9 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         );
     }
     if req.kind == "escalate" {
+        if let Some(link) = subject.get("links_to").and_then(serde_json::Value::as_str) {
+            check_link(backend, link, COMMAND);
+        }
         refuse_if_pointer_owed(backend, name, COMMAND);
         let named = subject
             .get("recipient")
@@ -578,6 +623,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
 
     // A reversal entered through this session may have lost since (R19).
     standing::settle(backend, name);
+    let written_by = crate::decisions::route::writer_anchor(backend, name);
     let written = store::write(backend, name, |id| {
         Ok(DecisionBody {
             v: FORMAT_VERSION,
@@ -606,6 +652,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             replacement: None,
             refusal: None,
             prompt: None,
+            written_by: Some(written_by.clone()),
         })
     })
     .unwrap_or_else(|e| refuse(COMMAND, &e));
@@ -930,7 +977,7 @@ fn fault(point: &str) -> bool {
 }
 
 /// Exit unless `name` is a session in the store that hasn't moved.
-fn require_session(backend: &Backend, name: &str, command: &str) {
+pub(crate) fn require_session(backend: &Backend, name: &str, command: &str) {
     if !backend.exists(name) {
         exit_with_error_code(
             serde_json::json!({
@@ -1241,6 +1288,10 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
                 replacement: args.replacement.clone(),
                 refusal: None,
                 prompt: None,
+                written_by: Some(crate::decisions::route::writer_anchor(
+                    backend,
+                    &recorded_in,
+                )),
             })
         },
     )
@@ -1544,7 +1595,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             serde_json::Value::String(l.to_string()),
         );
     }
-    let index = Index::scan(backend, false);
+    let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
     let status = index.status(&question);
     if status != "in-effect" {
         refuse(
@@ -1611,7 +1662,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         let expected = question_content(backend, &question)
             .and_then(|bytes| prompt::Expected::from_content(&bytes, &identity, &question.time))
             .unwrap_or_else(|c| fail(c));
-        let reused = Index::scan(backend, false)
+        let reused = answer_index(backend, name, &question.session.id, &answerer, &[])
             .answers_of(&question.session.id, id)
             .iter()
             .any(|a| a.prompt.as_ref().is_some_and(|p| pointer.cites(p)));
@@ -1665,7 +1716,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // answer on this host cites the position.
     let mut marker = pointer.as_ref().map(|p| {
         let cited = || {
-            Index::scan(backend, false)
+            answer_index(backend, name, &question.session.id, &answerer, &[])
                 .answers_of(&question.session.id, id)
                 .iter()
                 .any(|a| a.prompt.as_ref().is_some_and(|q| p.cites(q)))
@@ -1701,6 +1752,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // published: a line naming no stored answer reads as nothing, while an
     // answer published without its line would read remote here for good.
     let session_dir = backend.session_dir(&answerer);
+    let written_by = crate::decisions::route::writer_anchor(backend, &answerer);
     let mut note_error: Option<std::io::Error> = None;
     let mut note = |body: &DecisionBody| -> Result<(), DecisionError> {
         if body.prompt.is_some() {
@@ -1744,6 +1796,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             replacement: None,
             refusal: None,
             prompt: verified.clone(),
+            written_by: Some(written_by.clone()),
         })
     };
     let written = store::write_in_with(
@@ -1785,6 +1838,39 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         }))?
     );
     Ok(())
+}
+
+/// The index an answer to the question raised in `name` (session id `sid`)
+/// reads: the raiser, the answerer, the sessions its `basis` cites, and the
+/// holders of every record aimed at the raiser or at the raiser of a
+/// question a cited answer answers ([`Index::bounded`]). Never every
+/// session in the store.
+fn answer_index(
+    backend: &Backend,
+    name: &str,
+    sid: &str,
+    answerer: &str,
+    basis: &[BasisRef],
+) -> Index {
+    let mut sessions = vec![name.to_string(), answerer.to_string()];
+    let mut targets = vec![sid.to_string()];
+    for c in basis {
+        if sessions.contains(&c.session) {
+            continue;
+        }
+        sessions.push(c.session.clone());
+        for e in crate::decisions::read::read_session_with(backend, &c.session, false) {
+            if let Entry::Decision(b) = e {
+                if b.id == c.id {
+                    if let Some(t) = &b.target {
+                        sessions.push(t.name.clone());
+                        targets.push(t.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    Index::bounded(backend, &sessions, &targets)
 }
 
 /// Ring the wake file of `asker`, a question's raiser, after an answer to
@@ -2278,6 +2364,7 @@ pub fn handle_readdress(
         run_mode,
     );
     let chain = chain::snapshot(backend, &recorder);
+    let written_by = crate::decisions::route::writer_anchor(backend, &recorder);
     let written = store::write_in(backend, &recorder, &Area::Aimed(target.id.clone()), |aid| {
         Ok(DecisionBody {
             v: FORMAT_VERSION,
@@ -2303,6 +2390,7 @@ pub fn handle_readdress(
             replacement: None,
             refusal: None,
             prompt: None,
+            written_by: Some(written_by.clone()),
         })
     })
     .unwrap_or_else(|e| refuse(COMMAND, &e));
@@ -2346,6 +2434,26 @@ pub fn handle_open_fleet(backend: &Backend, person: &str, at: &str) -> Result<()
         serde_json::to_string(&crate::decisions::fleet::open_fleet(backend, person, at).to_json())?;
     crate::read_deadline::settle();
     println!("{out}");
+    Ok(())
+}
+
+/// `koto decisions open --person <person> --at <position> --gate`: the
+/// owner gate over the combined read ([`crate::decisions::fleet::Combined::gate_json`]).
+/// Exits 0 only when it passes, 1 when a question still waits, a part
+/// went unread, or a listed question predates the version it needs.
+pub fn handle_owner_gate(backend: &Backend, person: &str, at: &str) -> Result<()> {
+    check_person(person);
+    check_position(backend, at);
+    let verdict = crate::decisions::fleet::open_fleet(backend, person, at).gate_json();
+    let out = serde_json::to_string(&verdict)?;
+    crate::read_deadline::settle();
+    println!("{out}");
+    if verdict["pass"] != true {
+        if let Some(message) = verdict["refused"]["message"].as_str() {
+            eprintln!("koto: decisions open --gate: {message}");
+        }
+        crate::exit::exit(1);
+    }
     Ok(())
 }
 

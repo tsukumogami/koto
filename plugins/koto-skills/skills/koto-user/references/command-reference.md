@@ -776,6 +776,7 @@ Returns decisions for the current epoch only. Decisions recorded before the last
 koto decisions open --person <handle>
 koto decisions open --at <session-or-anchor>
 koto decisions open --person <handle> --at <session-or-anchor> [--format v1]
+koto decisions open --person <handle> --at <session-or-anchor> --gate
 ```
 
 Lists open questions (`escalate` decisions with a typed recipient that nothing has closed) and records nothing. `--person` alone lists those waiting on `person:<handle>` in this host's store; `--at` alone lists those raised at, waiting on, or raised below a session or anchor. Neither exits 2.
@@ -783,10 +784,19 @@ Lists open questions (`escalate` decisions with a typed recipient that nothing h
 Both together is the fleet read a coordinator uses to see what waits on a person, or on a session or anchor of its tree (a question routed or passed up to a dispatcher), anywhere under its position, across machines sharing the bucket. `waiting_on` is the recipient each question waits on now:
 
 ```json
-{"v":1,"items":[{"identity":"<session-id>/000000000001","question":"Postgres or SQLite?","raised_by":"anchor-child","machine":"build-2","age_seconds":42,"waiting_on":"person:owner","kind":null,"raiser_ended":false,"key":null,"links":[]}],"unread":[{"machine":"machine not known","part":"children of <prefix>/<anchor>","reason":"..."}]}
+{"v":1,"items":[{"identity":"<session-id>/000000000001","question":"Postgres or SQLite?","raised_by":"anchor-child","machine":"build-2","age_seconds":42,"waiting_on":"person:owner","kind":null,"raiser_ended":false,"key":"db-choice","links":["<session-id>/000000000004"],"anomalies":[]}],"unread":[{"machine":"machine not known","part":"children of <prefix>/<anchor>","reason":"..."}]}
 ```
 
-Under the cloud backend it follows the children pointers anchors write when created with a dispatcher (see `koto session anchor` below), plus the sessions below the position in this host's store. A pointer counts only when the child's own record names this dispatcher. Workflows are reached through the holds pointer their anchor gets when they start under `KOTO_ANCHOR`; a workflow writes no children pointer of its own. The read is bounded: 3 s a request, 10 s a child's subtree, 20 s the whole listing, 32 levels deep and 256 pointers under one node, and a stalled part never holds up its siblings. `unread` names each part of the tree the read couldn't take (an unreachable bucket, a pointer failing validation, a deadline or cap reached), never with an empty field, with its machine, or `machine not known`; read a non-empty `unread` as "there may be more", never as nothing waiting. `kind`, `key` and `links` are placeholders for now. A position not in the local store exits 2 (`no session or anchor named '<name>' in the local store`), and a `--format` other than `v1` exits 2.
+Under the cloud backend it follows the children pointers anchors write when created with a dispatcher (see `koto session anchor` below), plus the sessions below the position in this host's store. A pointer counts only when the child's own record names this dispatcher. Workflows are reached through the holds pointer their anchor gets when they start under `KOTO_ANCHOR`; a workflow writes no children pointer of its own. The read is bounded: 3 s a request, 10 s a child's subtree, 20 s the whole listing, 32 levels deep and 256 pointers under one node, and a stalled part never holds up its siblings. `unread` names each part of the tree the read couldn't take (an unreachable bucket, a pointer failing validation, a deadline or cap reached), never with an empty field, with its machine, or `machine not known`; read a non-empty `unread` as "there may be more", never as nothing waiting. `kind` is the lifecycle entry the question stands on, `carried` or `settled-on-intent`, else null; a question settled on the owner's intent stays listed with that kind. `key` is the raise's `--subject key=...` or null, and `links` the identities its `links_to` names plus those naming it, both ways. `anomalies` lists lifecycle entries whose writer the rules don't allow (`{session, id, kind, writer, reason: "writer_not_allowed"}`); they don't count, and the question stays open. An aimed entry of a kind this koto doesn't know leaves the question open and is named in `unread`. A position not in the local store exits 2 (`no session or anchor named '<name>' in the local store`), and a `--format` other than `v1` exits 2.
+
+
+`--gate` (needs both `--person` and `--at`) prints the owner gate's verdict over the same read instead of the list, and exits 1 unless it passes:
+
+```json
+{"v":1,"pass":false,"open":[{"identity":"...","kind":null,"...":"..."}],"closed":[{"identity":"...","kind":"settled-on-intent"}],"unknown":[],"needs":"0.47.0"}
+```
+
+`open` is every listed question not settled on intent; `closed` the settled ones, by kind; `unknown` the `unread` parts, each unknown for its machine and never counted as zero. It passes only when `open` and `unknown` are both empty. A listed question raised by a koto older than `needs` (no `written_by` on the raise) makes it refuse: `pass` is false, `refused` is `{"reason":"older_records","message","identities"}`, and the message goes to stderr too. Upgrade the koto that raised them, or settle those questions, then read again. A koto too old to know `--gate` exits 2 at argument parsing.
 
 ---
 
@@ -802,6 +812,24 @@ Leave the recipient out and koto routes the question to the live owner of your p
 A named `session:` or `anchor:` recipient, when an anchor holds you, must be in your tree (its dispatcher chain reaches your root); a pass-up taken this way records `route: "tree"` in its subject. `person:owner` is always taken, within the limit of twenty. Refusals write nothing and exit 2: `no_live_owner` (nothing live above you; `climbed` lists the ended sessions), `recipient_outside_tree`, `recipient_unknown`; a failed read exits 3 with `routing_unreadable`. See error-handling.md for what to do with each. A session no anchor holds keeps the older rules: a pass-up names a person or its dispatcher.
 
 Under the cloud backend, `koto session anchor close` also writes `<prefix>/<anchor>/ctx/koto/closed` beside the anchor, which is how another machine learns it ended; a failed write warns, and closing again writes it.
+
+---
+
+## Carrying, mooting and settling a question on intent
+
+```
+koto decisions carry <raiser-session> <decision-id> --in <session> --to <session:|anchor:name> --reason <why> --by session
+koto decisions moot <raiser-session> <decision-id> --in <session> --reason <why> [--superseded-by <identity>] --by session
+koto decisions settle-on-intent <raiser-session> <decision-id> --in <session> --words <owner's words> --source-link <link> --by session
+```
+
+Each records one entry, written by a session (`--by person:...` is refused; `--agent` and `--run-mode` work as for `record`), in the `--in` session's aimed area for the raiser. koto stamps `written_by` from the writer's own anchor; a `written_by` subject or flag is refused. `settle-on-intent` also stamps `at` and `relayed_by`. A raise takes `--subject key=<key>` and `--subject links_to=<identity>`; a `links_to` naming no question is refused naming it.
+
+- **carry** moves the question to `--to`, which must be in the raiser's fleet tree (`recipient_outside_tree` otherwise). It counts when written by the raiser, a session continuing it, or one on its dispatcher chain.
+- **moot** closes the question as no longer needing an answer, under the same writer rule. `--superseded-by` names the question replacing it.
+- **settle-on-intent** closes the question on the owner's relayed words, and counts only when written by the root of the question's tree. A verified person answer given later replaces it.
+
+Writer rules are checked when the question is read, not when the entry is written: an entry from a writer outside them is written, shown as an anomaly (`writer_not_allowed`) in the fleet read and in `koto decisions history`, and leaves the question open. Under the cloud backend the writer may be on another machine than the raiser; koto finds the raiser below the writer's chain and reads only that question's records and its holders, never the whole store. Success prints `{v, session, id, status, question, counts, decision}`, with `anomaly` when the entry won't count. Refusals write nothing, print one JSON line, and exit 2.
 
 ---
 
