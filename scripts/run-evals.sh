@@ -8,6 +8,12 @@
 #   scripts/run-evals.sh --validate <skill>       Re-validate existing results
 #   scripts/run-evals.sh --prep-only <skill>      Prepare workspace only (for /skill-creator)
 #
+# Environment:
+#   EVAL_MODEL  The model the nested session and every agent it spawns run on,
+#               as `claude --model` takes it (an alias or a full model ID).
+#               Default: sonnet. The host's Claude Code default model is never
+#               used, so a run's model is the same on every machine.
+#
 # Skills are discovered from plugins/*/skills/*/.
 # Each skill's evals live at plugins/<plugin>/skills/<name>/evals/evals.json.
 # Results go to plugins/<plugin>/skills/<name>/evals/workspace/iteration-<N>/.
@@ -15,7 +21,8 @@
 # Exit codes:
 #   0  Every eval was graded and every assertion passed
 #   1  One or more assertions failed (any ungraded eval beside them is still
-#      listed, as "Also ungraded"); also a usage error
+#      listed, as "Also ungraded"); also a usage error, including an EVAL_MODEL
+#      that is not a model name
 #   2  An eval produced no graded result (zero graded is never a pass),
 #      --validate found no iteration or no evals to check, or --all found no
 #      skill with evals or got a status it doesn't know
@@ -28,7 +35,9 @@
 # 5, 4, 3, 2, 1.
 #
 # The nested session runs from the repo root as
-#   claude -p --permission-mode acceptEdits --allowedTools Bash --add-dir <scratch>
+#   claude -p --model <EVAL_MODEL> --permission-mode acceptEdits \
+#     --allowedTools Bash --add-dir <scratch>
+# The model is always passed, and the run header prints it.
 # acceptEdits lets Write and Edit change files only under the repo root and the
 # per-run scratch directory; the Bash allow rule lets the graders and the tier-2
 # scenarios run commands. Any other tool that would prompt is denied, since a -p
@@ -51,6 +60,23 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PLUGINS_DIR="${RUN_EVALS_PLUGINS_DIR:-$REPO_ROOT/plugins}"
 CLASSIFIER="$SCRIPT_DIR/classify-eval-session.py"
 PERMISSION_MODE="acceptEdits"
+# Without --model the nested session would run on the host's settings default,
+# which differs between machines and callers. The default is sonnet, the same
+# default and the same EVAL_MODEL variable shirabe's eval runner uses; set
+# EVAL_MODEL to run on another model.
+DEFAULT_EVAL_MODEL="sonnet"
+EVAL_MODEL="${EVAL_MODEL:-$DEFAULT_EVAL_MODEL}"
+
+# A model name as `claude --model` takes it: an alias or a full ID. The pattern
+# cannot start with -, so the value can never be read as an option.
+check_eval_model() {
+  case "$EVAL_MODEL" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._:-]*)
+      echo "Error: EVAL_MODEL must be a model name matching ^[A-Za-z0-9][A-Za-z0-9._:-]*\$"
+      exit 1
+      ;;
+  esac
+}
 
 # Prerequisite checks
 command -v claude >/dev/null 2>&1 || { echo "Error: claude CLI not found"; exit 3; }
@@ -84,6 +110,9 @@ usage() {
   echo "  --list             List skills that have evals"
   echo "  --validate <skill> Re-validate the latest iteration without re-running"
   echo "  --prep-only <skill>     Prepare workspace only (use with /skill-creator in Claude Code)"
+  echo ""
+  echo "Environment:"
+  echo "  EVAL_MODEL         Model for the nested claude session and its agents (default: $DEFAULT_EVAL_MODEL)"
   exit 1
 }
 
@@ -281,6 +310,7 @@ PYEOF
   # Step 3: Run evals via claude -p with /skill-creator
   echo ""
   echo "Invoking claude with /skill-creator to run evals..."
+  echo "  Model: $EVAL_MODEL"
   echo "(this may take several minutes)"
   echo ""
 
@@ -332,7 +362,7 @@ keep their own state where they normally do.
 This is iteration $iteration for the $skill_name skill.
 PROMPT
 )"
-  (cd "$REPO_ROOT" && TMPDIR="$scratch" claude -p "$prompt" \
+  (cd "$REPO_ROOT" && TMPDIR="$scratch" claude -p "$prompt" --model "$EVAL_MODEL" \
     --permission-mode "$PERMISSION_MODE" --allowedTools Bash --add-dir "$scratch" \
     --output-format stream-json --verbose >"$transcript") || claude_exit=$?
   rm -rf "$scratch"
@@ -521,6 +551,7 @@ case "$1" in
     ;;
   --all)
     refuse_under_claude_home
+    check_eval_model
     failed_skills=()
     ungraded_skills=()
     prereq_skills=()
@@ -602,6 +633,7 @@ case "$1" in
     ;;
   *)
     refuse_under_claude_home
+    check_eval_model
     run_skill_evals "$1"
     exit $?
     ;;
