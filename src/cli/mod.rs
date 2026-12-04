@@ -922,9 +922,11 @@ pub enum SessionCommand {
     /// nothing.
     ///
     /// With `--continues PRED`, records that SESSION continues PRED: the
-    /// relation `koto/links/continues/<PRED>`, in SESSION only, which keeps
-    /// PRED from every removal by rule while SESSION, or a session
-    /// continuing it, is pinned, alive or within its own retention. It
+    /// relation `koto/links/continues/<PRED>`, in SESSION, which keeps PRED
+    /// from every removal by rule while SESSION, or a session continuing
+    /// it, is pinned, alive or within its own retention. Under the local
+    /// backend SESSION also leaves a pointer beside PRED, which
+    /// `koto session chain` reads forward from. It
     /// needs no anchor, authority, request leg or dispatcher, and grants no
     /// authority. A session continues at most one predecessor. Exits 2 and
     /// writes nothing for a name that fails the session-name rule or is
@@ -1145,9 +1147,10 @@ pub enum SessionCommand {
     /// `name`, `session_id`, `at` and `via`, sorted by name. `state` is
     /// `recorded` or `predates_record` (a session created before dispatches
     /// were recorded, whose list is always empty); `complete` is true only
-    /// for a recorded session with nothing unverified. An empty list on a
-    /// recorded session means none recorded. Without `--json`, prints one
-    /// line per report: name, via and time.
+    /// for a recorded session with nothing unverified. A read cut short
+    /// (over 1,000 pointers) adds `"stop": "request_budget"`. An empty list
+    /// on a recorded session means none recorded. Without `--json`, prints
+    /// one line per report: name, via and time.
     ///
     /// Exits 0 for every printed result, 2 for a malformed name, 3 when the
     /// session or the sessions directory can't be read, and 4 when no

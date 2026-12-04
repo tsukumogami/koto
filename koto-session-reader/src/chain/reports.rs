@@ -8,6 +8,13 @@
 //! pointers and trusts one only after the child's own header and its own
 //! `dispatched-by` link agree with it. It never lists the store and never
 //! writes, removes or repairs anything.
+//!
+//! Over every store koto writes, this read answers what koto's own read
+//! answered before it moved here. A store edited by hand can differ: past
+//! [`Limits::pointers_per_holder`] pointers the read is cut with
+//! `request_budget`; a directory entry that can't be read counts as
+//! unverified instead of failing the read; and a header, link or log the
+//! chain read refuses (see [`super::succession`]) is refused here too.
 
 use serde::Serialize;
 

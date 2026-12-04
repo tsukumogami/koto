@@ -14,6 +14,14 @@
 //! a session whose header reads and whose id matches the id the record
 //! carries, before the walk moves onto it. Anything else is a broken hop and
 //! ends that direction with the members reached so far kept.
+//!
+//! Over every store koto writes, this read answers what koto's own walk
+//! answered before it moved here. A store edited by hand can differ: a
+//! digit-leading name is a broken hop; a symlinked session directory, a
+//! path through a symlinked directory, a header with a newer schema
+//! version, a log over 512 MiB and a pointer body at a `v` other than 1
+//! are refused as unreadable; a header line over 256 KiB is read; and a
+//! stamp that doesn't parse reads as no stamp.
 
 use std::collections::{HashSet, VecDeque};
 
