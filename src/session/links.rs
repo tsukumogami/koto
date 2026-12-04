@@ -61,15 +61,22 @@ pub enum LinkKind {
     /// overlay that keeps the peer while the holder, or anything later, has
     /// standing. A session holds at most one.
     Continues,
+    /// The peer adopted the anchor holding the link: an owner placed the
+    /// anchor under it. Written only by `koto session link --adopted-by`,
+    /// which also moves the anchor's dispatcher record to the peer
+    /// ([`crate::session::fleet::record::adopt`]); the record, not the
+    /// link, is what readers take as the dispatcher.
+    AdoptedBy,
 }
 
 impl LinkKind {
     /// Every kind koto knows.
-    pub const ALL: [LinkKind; 4] = [
+    pub const ALL: [LinkKind; 5] = [
         LinkKind::DispatchedBy,
         LinkKind::HeldBy,
         LinkKind::Closes,
         LinkKind::Continues,
+        LinkKind::AdoptedBy,
     ];
 
     /// The kind's key component, as it appears in `koto/links/<kind>/`.
@@ -79,6 +86,7 @@ impl LinkKind {
             LinkKind::HeldBy => "held-by",
             LinkKind::Closes => "closes",
             LinkKind::Continues => "continues",
+            LinkKind::AdoptedBy => "adopted-by",
         }
     }
 

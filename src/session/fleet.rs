@@ -31,6 +31,8 @@ use serde::{Deserialize, Serialize};
 use crate::engine::types::{Event, EventPayload};
 use crate::session::{Backend, SessionBackend};
 
+pub mod record;
+
 /// Where a dispatcher's children pointers sit, under its `ctx/`.
 pub const DISPATCHED_AREA: &str = "koto/dispatched";
 
@@ -106,10 +108,11 @@ impl DispatcherRecord {
 /// event records beside it. A continue never changes it, nor does a
 /// dispatched-by link written later: a link isn't the record.
 ///
-/// Later events that correct the record are read here too, in log order,
-/// each replacing what came before; the first such event is added beside
-/// the creating one in the loop below. `None` when no creating event names
-/// a dispatcher.
+/// Each later `dispatcher_corrected` event (written on a recorded
+/// `continues`, a launcher's correction or an owner's adoption, see
+/// [`record`]) replaces what came before, in log order, so the latest of
+/// the three wins. A correction whose `new` fails the session-name rule is
+/// skipped. `None` when nothing names a dispatcher.
 pub fn current(events: &[Event]) -> Option<DispatcherRecord> {
     let mut record: Option<DispatcherRecord> = None;
     let mut created = false;
@@ -117,21 +120,45 @@ pub fn current(events: &[Event]) -> Option<DispatcherRecord> {
         match &event.payload {
             EventPayload::AnchorStarted(s) if !created && s.opened != "continued" => {
                 created = true;
-                record = s.dispatched_by.as_ref().map(|name| DispatcherRecord {
-                    name: name.clone(),
-                    prefix: s
-                        .dispatcher_prefix
-                        .clone()
-                        .filter(|p| is_workspace_prefix(p)),
+                record = s
+                    .dispatched_by
+                    .as_ref()
+                    .map(|name| DispatcherRecord {
+                        name: name.clone(),
+                        prefix: s
+                            .dispatcher_prefix
+                            .clone()
+                            .filter(|p| is_workspace_prefix(p)),
+                    })
+                    .filter(|r| is_session_name(&r.name));
+            }
+            EventPayload::DispatcherCorrected(c) if created && is_session_name(&c.new) => {
+                record = Some(DispatcherRecord {
+                    name: c.new.clone(),
+                    prefix: c.new_prefix.clone().filter(|p| is_workspace_prefix(p)),
                 });
             }
-            // A correction of the record, once koto writes one, replaces
-            // `record` here: it is later than the creating event in the
-            // log, so it wins.
             _ => {}
         }
     }
-    record.filter(|r| is_session_name(&r.name))
+    record
+}
+
+/// The `dispatcher_corrected` event that set `events`' current record, when
+/// one did: its cause tells a reader how the record got there.
+pub fn latest_correction(events: &[Event]) -> Option<&crate::engine::types::DispatcherCorrected> {
+    let mut created = false;
+    let mut latest = None;
+    for event in events {
+        match &event.payload {
+            EventPayload::AnchorStarted(s) if s.opened != "continued" => created = true,
+            EventPayload::DispatcherCorrected(c) if created && is_session_name(&c.new) => {
+                latest = Some(c)
+            }
+            _ => {}
+        }
+    }
+    latest
 }
 
 // ---------------------------------------------------------------------

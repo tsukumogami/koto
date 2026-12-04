@@ -88,6 +88,15 @@ pub enum Origin {
     Dispatched {
         dispatcher: String,
         dispatcher_kind: DispatcherKind,
+        /// The dispatcher's workspace prefix, when the anchor's record
+        /// names one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dispatcher_prefix: Option<String>,
+        /// What set the dispatcher after the anchor was created:
+        /// `continues`, `correction` or `adopted`. Absent when the
+        /// creating event's dispatcher stands.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        changed_by: Option<String>,
     },
     /// Nothing named a dispatcher.
     #[serde(rename = "none")]
@@ -226,6 +235,8 @@ fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result
             origin: Origin::Dispatched {
                 dispatcher: link.peer.clone(),
                 dispatcher_kind: DispatcherKind::Workflow,
+                dispatcher_prefix: None,
+                changed_by: None,
             },
         });
     }
@@ -399,6 +410,21 @@ fn earliest(links: &[Link]) -> Option<&Link> {
 /// as its dispatcher's.
 fn anchor_origin<S: OriginStore>(store: &S, anchor: &str) -> anyhow::Result<Origin> {
     let (_, events) = store.read_events(anchor)?;
+    // A record changed after creation (a recorded continues, a launcher's
+    // correction, an owner's adoption) names the dispatcher from then on,
+    // whatever the creating event said; no dispatched-by link backs it,
+    // and one written later is never read as the dispatcher.
+    if let Some(c) = crate::session::fleet::latest_correction(&events) {
+        return Ok(Origin::Dispatched {
+            dispatcher: c.new.clone(),
+            dispatcher_kind: DispatcherKind::Anchor,
+            dispatcher_prefix: c
+                .new_prefix
+                .clone()
+                .filter(|p| crate::session::fleet::is_workspace_prefix(p)),
+            changed_by: Some(c.cause.clone()),
+        });
+    }
     let mut creating: Option<&AnchorStarted> = None;
     let mut unrecorded = None;
     for event in &events {
@@ -438,6 +464,8 @@ fn anchor_origin<S: OriginStore>(store: &S, anchor: &str) -> anyhow::Result<Orig
         Ok(Origin::Dispatched {
             dispatcher: named,
             dispatcher_kind: DispatcherKind::Anchor,
+            dispatcher_prefix: None,
+            changed_by: None,
         })
     } else {
         Ok(Origin::unrecorded(

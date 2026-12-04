@@ -921,21 +921,50 @@ pub enum SessionCommand {
     /// SESSION already continuing another session, and, in this release,
     /// the cloud backend.
     ///
+    /// When SESSION is held by an anchor whose dispatcher differs from the
+    /// current dispatcher of the anchor holding PRED, recording the
+    /// relation also moves that anchor under PRED's anchor's dispatcher: a
+    /// `dispatcher_corrected` event with cause `continues`, and its
+    /// dispatched pointer written under the new dispatcher. A PRED with no
+    /// recorded dispatcher, or an anchor already under it, changes nothing.
+    ///
+    /// With `--adopted-by ADOPTER`, SESSION must be an anchor: records that
+    /// ADOPTER, an anchor in this workspace or in the one
+    /// `--adopter-prefix` names, adopted it. Writes the link
+    /// `koto/links/adopted-by/<ADOPTER>` and makes ADOPTER the anchor's
+    /// dispatcher (a `dispatcher_corrected` event with cause `adopted`,
+    /// and the dispatched pointer under ADOPTER). A name that fails the
+    /// session-name rule, names SESSION, or names no anchor, and a SESSION
+    /// that isn't an anchor, exit 2 and write nothing.
+    ///
     /// Recording a link the session already holds changes nothing and
-    /// exits 0. Exactly one of `--dispatched-by` and `--continues` is
-    /// required.
+    /// exits 0. Exactly one of `--dispatched-by`, `--continues` and
+    /// `--adopted-by` is required.
+    #[command(group(
+        clap::ArgGroup::new("link_kind")
+            .required(true)
+            .args(["dispatched_by", "continues", "adopted_by"])
+    ))]
     Link {
         /// The session to record the link in
         session: String,
 
         /// Name of the session that dispatched SESSION
-        #[arg(
-            long = "dispatched-by",
-            value_name = "NAME",
-            required_unless_present = "continues",
-            conflicts_with = "continues"
-        )]
+        #[arg(long = "dispatched-by", value_name = "NAME")]
         dispatched_by: Option<String>,
+
+        /// Name of the anchor that adopted SESSION, an anchor
+        #[arg(long = "adopted-by", value_name = "ADOPTER")]
+        adopted_by: Option<String>,
+
+        /// The workspace prefix ADOPTER lives under in the shared bucket
+        /// (16 lowercase hex digits). Defaults to SESSION's own
+        #[arg(
+            long = "adopter-prefix",
+            value_name = "PREFIX",
+            requires = "adopted_by"
+        )]
+        adopter_prefix: Option<String>,
 
         /// Name of the session SESSION continues (its predecessor)
         #[arg(long = "continues", value_name = "PRED")]
@@ -3429,19 +3458,27 @@ pub fn run(app: App) -> Result<()> {
                 SessionCommand::Link {
                     session,
                     dispatched_by,
+                    adopted_by,
+                    adopter_prefix,
                     continues,
                     continues_from,
-                } => match (dispatched_by, continues) {
-                    (Some(dispatched_by), None) => {
+                } => match (dispatched_by, continues, adopted_by) {
+                    (Some(dispatched_by), None, None) => {
                         session::handle_link(&backend, &session, &dispatched_by)
                     }
-                    (None, Some(pred)) => session::handle_link_continues(
+                    (None, Some(pred), None) => session::handle_link_continues(
                         &backend,
                         &session,
                         &pred,
                         continues_from.as_deref(),
                     ),
-                    _ => unreachable!("clap requires exactly one of the two"),
+                    (None, None, Some(adopter)) => session::handle_link_adopted(
+                        &backend,
+                        &session,
+                        &adopter,
+                        adopter_prefix.as_deref(),
+                    ),
+                    _ => unreachable!("clap requires exactly one of the three"),
                 },
                 SessionCommand::Anchor { action } => session_anchor::handle(&backend, action),
                 SessionCommand::Pin { name, reason } => {

@@ -117,6 +117,8 @@ fn dispatched(by: &str, kind: DispatcherKind) -> Origin {
     Origin::Dispatched {
         dispatcher: by.to_string(),
         dispatcher_kind: kind,
+        dispatcher_prefix: None,
+        changed_by: None,
     }
 }
 

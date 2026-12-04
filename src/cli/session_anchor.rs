@@ -1,9 +1,9 @@
-//! `koto session anchor open|observe|close`, and the held-by links and
+//! `koto session anchor open|observe|correct|close`, and the held-by links and
 //! activity events `koto init` and `koto next` record from `KOTO_ANCHOR`
 //! (DESIGN-session-retention.md, Decision 2). The logic lives in
 //! [`crate::session::anchor`]; this module parses, prints and exits.
 //!
-//! The three verbs print `key=value` lines on stdout, one per line, so a
+//! The verbs print `key=value` lines on stdout, one per line, so a
 //! shell hook can read them without a JSON parser. A refusal prints the
 //! usual `{"error", "command"}` object and exits 2; any other failure exits
 //! 3. Neither prints an `anchor=` line.
@@ -123,6 +123,45 @@ pub enum AnchorCommand {
         inherit: bool,
     },
 
+    /// Correct an anchor's dispatcher from OLD to NEW.
+    ///
+    /// For a launcher that knows which session dispatched an agent session
+    /// (niwa's start hook, from its launch record): when OLD is the
+    /// dispatcher ANCHOR's record names now (`koto session origin`
+    /// reports it), appends a `dispatcher_corrected` event naming both,
+    /// with cause `correction`, and writes ANCHOR's dispatched pointer
+    /// under NEW, create-only. An empty OLD (`--old=`) stands for a record
+    /// that names no dispatcher. NEW is looked up in this workspace, or in
+    /// the one `--new-prefix` names, and must be an anchor.
+    ///
+    /// Prints `anchor=<name>`, `dispatcher=<name>` and
+    /// `corrected=yes|no`; `no` when the record already names NEW, which
+    /// writes nothing. Exits 2, writing nothing, when OLD isn't the
+    /// recorded dispatcher (the error names the one recorded, also given
+    /// as `recorded`), when NEW fails the session-name rule, names ANCHOR
+    /// or names no anchor, when the prefix is malformed, and when ANCHOR
+    /// isn't an anchor here; 3 when a read or write fails. A pointer that
+    /// can't be written warns on stderr and is owed for the next command.
+    Correct {
+        /// The anchor whose dispatcher to correct
+        #[arg(long, value_name = "NAME")]
+        anchor: String,
+
+        /// The dispatcher the caller expects the record to name now; empty
+        /// for none
+        #[arg(long, value_name = "NAME")]
+        old: String,
+
+        /// The dispatcher to record
+        #[arg(long, value_name = "NAME")]
+        new: String,
+
+        /// NEW's workspace prefix in the shared bucket (16 lowercase hex
+        /// digits); defaults to ANCHOR's own
+        #[arg(long = "new-prefix", value_name = "PREFIX")]
+        new_prefix: Option<String>,
+    },
+
     /// Record an agent session's anchors as closed.
     ///
     /// Records `anchor-<ID>`, and the anchors that succeeded it after a
@@ -217,6 +256,41 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                 anchor::observe(backend, &name, &what).unwrap_or_else(|e| fail("observe", e));
             println!("anchor={name}");
             println!("observed={}", yes_no(outcome.observed));
+            Ok(())
+        }
+        AnchorCommand::Correct {
+            anchor: name,
+            old,
+            new,
+            new_prefix,
+        } => {
+            use fleet::record::{self, Change, RecordError};
+            let prefix = new_prefix.as_deref().filter(|p| !p.is_empty());
+            let change = record::correct(backend, &name, &old, &new, prefix).unwrap_or_else(|e| {
+                let (code, recorded) = match &e {
+                    RecordError::Mismatch { recorded, .. } => {
+                        (super::EXIT_CALLER_ERROR, Some(recorded.clone()))
+                    }
+                    RecordError::Caller(_) => (super::EXIT_CALLER_ERROR, None),
+                    RecordError::Infrastructure(_) => (super::EXIT_INFRASTRUCTURE, None),
+                };
+                let mut body = serde_json::json!({
+                    "error": e.to_string(),
+                    "command": "session anchor correct",
+                });
+                if let Some(recorded) = recorded {
+                    body["recorded"] = serde_json::json!(recorded);
+                }
+                super::exit_with_error_code(body, code)
+            });
+            if let Change::Changed { pointer, .. } = &change {
+                if let Some(w) = record::pointer_warning(&name, pointer) {
+                    eprintln!("{w}");
+                }
+            }
+            println!("anchor={name}");
+            println!("dispatcher={new}");
+            println!("corrected={}", yes_no(change.changed()));
             Ok(())
         }
         AnchorCommand::Close {
