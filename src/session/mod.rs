@@ -4,6 +4,7 @@ pub mod chain_source;
 pub mod cloud;
 pub mod context;
 pub mod context_log;
+pub mod continued_by;
 pub mod continues_bucket;
 pub mod duration;
 pub mod fence_state;
@@ -1072,11 +1073,13 @@ impl Backend {
     /// the back-reference its continues relation calls for when one is owed
     /// (a relation recorded under the local backend, or by an earlier
     /// build, or under another name). A failure warns and keeps the
-    /// relation out of the session's pushes. The local backend writes no
-    /// back-reference.
+    /// relation out of the session's pushes. Under the local backend, the
+    /// pointer beside its predecessor a failed write left owed
+    /// ([`continued_by::ensure`]): one `stat` when nothing is owed.
     pub fn ensure_backref(&self, id: &str) {
-        if let Backend::Cloud(b) = self {
-            b.ensure_backref(id);
+        match self {
+            Backend::Local(b) => continued_by::ensure(b.base_dir(), id),
+            Backend::Cloud(b) => b.ensure_backref(id),
         }
     }
 

@@ -775,7 +775,14 @@ pub(crate) fn record_continues(
     };
     let write = || links::write_continues(backend, successor, &target.pred, &hints);
     let (Some(cloud), Some(pred_prefix)) = (cloud, target.prefix.as_deref()) else {
-        return write().map_err(failed);
+        let written = write().map_err(failed)?;
+        // The pointer beside the predecessor, whether or not the relation
+        // changed, so running the command again repairs a missing one. It
+        // never fails the command.
+        if let Backend::Local(local) = backend {
+            crate::session::continued_by::record(local.base_dir(), successor, &target.pred);
+        }
+        return Ok(written);
     };
     // A session that already continues another predecessor is refused
     // before any pointer is written.
