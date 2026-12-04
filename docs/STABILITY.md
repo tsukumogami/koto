@@ -16,7 +16,8 @@ the durable record of what they can rely on.
 2. [Frozen `SessionBackend` surface](#frozen-sessionbackend-surface)
 3. [`StateFileHeader` additive evolution](#statefileheader-additive-evolution)
 4. [`EventPayload` additive variants](#eventpayload-additive-variants)
-5. [Session store read surface](#session-store-read-surface)
+5. [Session store read surface](#session-store-read-surface), with
+   [Reading a succession chain and a session's reports](#reading-a-succession-chain-and-a-sessions-reports)
 
 ---
 
@@ -486,6 +487,82 @@ cut by `requests`, `bytes` or `pointers_per_holder` stops with
 no `current`. A
 `ChainSource` counts each object it opens against the `Budget` it is
 handed; embedding crates that implement the trait take on that duty.
+
+### Reading a succession chain and a session's reports
+
+`koto_session_reader::chain::holder_chain(source, names, options)`
+answers which succession chain each named session belongs to, oldest
+first, and `koto session chain <name> --json` prints the same answer for
+one name. `koto_session_reader::chain::reports(source, name, options)`
+answers which sessions were dispatched from `name`, and
+`koto session reports <name> --json` prints it.
+`koto_session_reader::chain::names_with_prefix(source, prefix)` lists
+the session names that start with `prefix` and opens none of them, so a
+caller can ask `holder_chain` about every session of a seat in one read.
+Both verbs read this host's sessions directory through a
+`LocalDirSource`; under the cloud backend that is the local mirror. Each
+read follows records by name, lists only the directories of the sessions
+it was asked about or reached, and writes, locks and records nothing,
+so its cost grows with the chain or the reports and not with the store.
+
+The records these reads use, promised as the items above are:
+
+1. **Continues links.** `<S>/ctx/koto/links/continues/<P>` says `S`
+   continues `P`. Of its JSON body the read uses `v`, `session` (`P`'s
+   name) and `session_id` (`P`'s id, when the writer knew it).
+2. **Dispatched-by links.** `<C>/ctx/koto/links/dispatched-by/<D>` says
+   `C` was dispatched from `D`. The read uses `v`, `session`,
+   `session_id`, `at` and `via`.
+3. **The supersede marker.** `<P>/ctx/koto/superseded-by`, a JSON object
+   at `v: 1` whose `successor` carries the successor's `name` and `id`.
+4. **The supersede fence.** The first `session_superseded` event in
+   `P`'s log a restart didn't write, of which the read uses `by`,
+   `by_session_id`, `at` and `replaced`. It is read only when the marker
+   is gone.
+5. **Successor pointers.** `<P>/ctx/koto/continued-by/<Sp>/<S>`, written
+   beside the predecessor `P` by the successor `S`, where `<Sp>` is `S`'s
+   workspace prefix. Its body is a JSON object with `v` and
+   `holder_session_id` (`S`'s id), at most 4 KiB. A forward hop through
+   it counts only when `holder_session_id` is `S`'s own header id and
+   `S`'s continues link names `P`'s id.
+6. **Dispatched pointers.** `<D>/ctx/koto/dispatched/<C>`, with the same
+   body. A report counts only when `C`'s header carries
+   `holder_session_id` and `C` holds a dispatched-by link naming `D`'s
+   id. A session whose `ctx/koto/dispatched/` directory doesn't exist
+   reads `state: "predates_record"`.
+7. **The successor stamp.** `<sessions dir>/.continued-by-since`, a JSON
+   object with `v: 1` and `at`, the `created_at` of the first successor
+   koto recorded beside its predecessor in this store. A stretch whose
+   newest member was created before `at`, or in a store with no stamp,
+   stops with `pointers_predate_record`, since a successor older than
+   the record may have left no pointer.
+
+`holder_chain` answers one JSON object at `"v": 1` with at least `v`,
+`store` and `stretches`, and `unread` when the budget left a name
+unread. Each stretch has at least `complete`, `stop` and `members`, and
+each member at least `name`, `session_id`, `joined_by` (`supersede`,
+`continues` or `null`) and `newest`. `reports` answers one object at
+`"v": 1` with at least `v`, `store`, `session`, `session_id`, `state`,
+`complete`, `unverified` and `reports`, and `stop` when the read was
+cut; each report has `name`, `session_id`, `at` and `via`. A new field,
+or a new value of `stop`, `state`, `joined_by` or `via`, is additive and
+leaves `v` at 1; a field that is renamed, removed or changes meaning
+raises it. The [CLI guide](guides/cli-usage.md#session-chain) describes
+each field.
+
+Neither read claims more than it saw. A stretch is `complete` only when
+it has no `stop`, and a pointer or link that doesn't verify makes a
+`broken_hop` or an `unverified` count and is left exactly as it is.
+Every record goes through the hardened read above, so a symlink or an
+entry outside the store is refused.
+
+`ChainOptions::limits` and `ReportsOptions::limits` bound one read:
+`hops` (1024 hops in each stretch, backward and forward together),
+`pointers_per_holder` (1000), `requests` (`MAX_CHAIN_REQUESTS`, 8208
+objects opened, found or not, shared by every stretch of one read) and
+`bytes` (1 GiB). The costliest hop opens eight objects, so a chain koto
+wrote stops at `hop_cap` before it runs out of `requests`; a read cut by
+the budget stops with `request_budget`.
 
 ---
 
