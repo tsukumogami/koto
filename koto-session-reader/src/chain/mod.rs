@@ -24,6 +24,7 @@
 //! limited read lists is the entry an unlimited read lists for it.
 
 pub mod local;
+pub mod succession;
 pub mod workflow_view;
 
 use std::cell::Cell;
@@ -37,6 +38,7 @@ use crate::engine::types::{
 };
 use crate::template::types::PathTemplate;
 
+pub use succession::{holder_chain, Chain, ChainOptions, Join, Member, Stretch};
 pub use workflow_view::{MoveKind, Position, PositionState, Transition};
 
 /// The version of [`WorkflowsRead`]'s JSON. A new field leaves it at 1.
@@ -84,6 +86,12 @@ pub const MAX_REQUESTS: usize = 4096;
 
 /// The most bytes one read takes, all objects together.
 pub const MAX_READ_BYTES: u64 = 1 << 30;
+
+/// The most objects one succession or reports read opens by default:
+/// eight for each of [`MAX_CHAIN_HOPS`] hops, more than the costliest hop
+/// reads, and sixteen for the ends. A chain of any length stops at the hop
+/// cap before this budget runs out.
+pub const MAX_CHAIN_REQUESTS: usize = 8 * MAX_CHAIN_HOPS + 16;
 
 /// An anchor's name is this prefix and the harness session id.
 pub const ANCHOR_PREFIX: &str = "anchor-";
@@ -654,7 +662,7 @@ pub trait ChainSource {
 
 /// The sessions whose names start with `prefix`, through `src`, within the
 /// default [`Limits`]. A program that reads a seat calls this for its
-/// holders' names, then reads each one's chain.
+/// holders' names, then reads their chains with [`holder_chain`].
 pub fn names_with_prefix(src: &dyn ChainSource, prefix: &str) -> Result<NameListing, ReadError> {
     let budget = Budget::new(&Limits::default());
     src.names_with_prefix(prefix, &budget)
