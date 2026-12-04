@@ -723,7 +723,8 @@ pub struct Migration {
 /// that fails is left owed for the ensure step. The workspace's marker
 /// ([`migrated_marker`]) is written once every anchor has been tried, and
 /// a run with the marker there does nothing. Anchors with no dispatcher
-/// get no pointer.
+/// get no pointer. With no koto root and no anchor taken, nothing is
+/// written: a read never creates the root.
 pub fn migrate(backend: &Backend) -> Migration {
     let mut out = Migration::default();
     let Backend::Cloud(cloud) = backend else {
@@ -739,6 +740,7 @@ pub fn migrate(backend: &Backend) -> Migration {
         return out;
     }
     out.ran = true;
+    let root_was_there = root.is_dir();
     let base = cloud.local().base_dir().to_path_buf();
     let mut names: Vec<String> = std::fs::read_dir(&base)
         .map(|d| {
@@ -770,6 +772,14 @@ pub fn migrate(backend: &Backend) -> Migration {
             PointerWrite::Failed { .. } => out.failed.push(name),
             PointerWrite::NoBucket | PointerWrite::NoDispatcher => {}
         }
+    }
+    // A command that only reads never creates the koto root: with no root
+    // and no anchor taken, the marker isn't written, and the next run costs
+    // one directory read and no request. A run that took an anchor records
+    // the marker, root and all, so its create-only writes aren't repeated.
+    let took = !(out.written.is_empty() && out.present.is_empty() && out.failed.is_empty());
+    if !root_was_there && !took {
+        return out;
     }
     // A host-wide marker file an earlier build left where the directory
     // goes is dropped: each workspace is migrated on its own now.
