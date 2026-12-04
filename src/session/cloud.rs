@@ -3450,6 +3450,14 @@ impl CloudBackend {
         &self.local
     }
 
+    /// Whether this host's copy of `id` was ever pushed to or pulled from
+    /// the bucket: its directory holds a sync stamp. Reads one local file
+    /// and makes no request. A copy that never met the bucket can't be
+    /// found by another machine, so nothing elsewhere is aimed at it.
+    pub(crate) fn ever_synced(&self, id: &str) -> bool {
+        Stamp::load(&self.local.session_dir(id)).is_some()
+    }
+
     /// On a push of `id`: a pin or release record this host's copy still
     /// indexes (it was set under the local backend) goes up as its own
     /// object and leaves the index ([`crate::session::pin::carry_indexed`]),

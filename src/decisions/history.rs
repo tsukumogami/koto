@@ -25,7 +25,8 @@
 //! records aimed at the question held on other machines, which the
 //! bucket's index of aimed records names (a manager's carry or moot, the
 //! root's settle on intent): no lock, no pull, no listing beyond those
-//! holders, no write.
+//! holders, no write. A question whose raiser this host holds and never
+//! synced with the bucket is read from the local store alone.
 
 use std::collections::BTreeSet;
 
@@ -100,15 +101,41 @@ struct Item {
     json: Value,
 }
 
+/// Whether sessions on other machines may hold records aimed at question
+/// `id` raised in session `sid`, judged from the local copies in `held`
+/// with no request: a copy of the question is held here, and its raiser is
+/// either not held here or its copy was pushed to or pulled from the
+/// bucket. With no copy held, the read refuses the question anyway.
+fn remote_may_hold(
+    cloud: &crate::session::cloud::CloudBackend,
+    held: &std::collections::BTreeMap<String, Vec<Entry>>,
+    sid: &str,
+    id: &str,
+) -> bool {
+    let raiser = held.values().flatten().find_map(|e| match e {
+        Entry::Decision(b) if b.session.id == sid && b.id == id => Some(&b.session.name),
+        _ => None,
+    });
+    match raiser {
+        Some(name) => !held.contains_key(name) || cloud.ever_synced(name),
+        None => false,
+    }
+}
+
 /// `koto decisions history <session id>/<decision id>`.
 pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal> {
     // The local store, and under the cloud backend the records aimed at
     // the question that sessions on other machines hold (a manager's
     // carry or moot, the root's settle on intent), as the bucket's index
-    // of aimed records names them.
+    // of aimed records names them. Other machines find a question's raiser
+    // in the bucket, so when this host holds the raiser and its copy never
+    // met the bucket, nothing elsewhere is aimed at the question and the
+    // read asks nothing of the bucket.
     let index = Index::scan_then(backend, |held| match backend {
-        Backend::Cloud(cloud) => super::fleet::aimed_in_bucket(cloud, backend, sid, held),
-        Backend::Local(_) => Vec::new(),
+        Backend::Cloud(cloud) if remote_may_hold(cloud, held, sid, id) => {
+            super::fleet::aimed_in_bucket(cloud, backend, sid, held)
+        }
+        _ => Vec::new(),
     });
     let runs = Runs::new(backend);
     let Some(q) = find(&index, sid, id) else {
