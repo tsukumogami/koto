@@ -30,8 +30,21 @@ fn owed_mark(home: &Home, anchor: &str) -> PathBuf {
     home.home.join(".koto/fleet/owed").join(anchor)
 }
 
+/// The migration marker of `home`'s workspace.
 fn migrated_marker(home: &Home) -> PathBuf {
-    home.home.join(".koto/fleet/migrated-v1")
+    home.home
+        .join(".koto/fleet/migrated-v1")
+        .join(workspace_prefix(&home.ws))
+}
+
+/// A second workspace on `home`'s machine, sharing its `HOME` and cache.
+fn second_workspace(home: &Home, s3: &FakeS3) -> Home {
+    let other = Home::new(s3, &home.machine);
+    Home {
+        home: home.home.clone(),
+        cache: home.cache.clone(),
+        ..other
+    }
 }
 
 /// A pointer body for a child on `machine`.
@@ -300,6 +313,43 @@ fn the_migration_writes_pointers_for_anchors_made_before_them_once() {
     let out = p.b.run(&["decisions", "list", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(p.s3.object(&key).is_none(), "the migration ran twice");
+}
+
+#[test]
+fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
+    let p = pair();
+    let b2 = second_workspace(&p.b, &p.s3);
+    let other = b2.child_of("other", &p.top, &p.a, &p.s3);
+    let key = child_pointer(&p);
+    let other_key = pointer_key(
+        &workspace_prefix(&p.a.ws),
+        &p.top,
+        &workspace_prefix(&b2.ws),
+        &other,
+    );
+    assert_ne!(migrated_marker(&p.b), migrated_marker(&b2));
+    // As this home was before the pointers, in both workspaces.
+    p.s3.remove(&key);
+    p.s3.remove(&other_key);
+    std::fs::remove_dir_all(p.b.home.join(".koto/fleet/migrated-v1")).unwrap();
+
+    let out = p.b.run(&["decisions", "list", &p.child]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        p.s3.object(&key).is_some(),
+        "the first workspace wasn't migrated"
+    );
+    assert!(migrated_marker(&p.b).exists());
+    assert!(p.s3.object(&other_key).is_none());
+    assert!(!migrated_marker(&b2).exists());
+
+    let out = b2.run(&["decisions", "list", &other]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        p.s3.object(&other_key).is_some(),
+        "the second workspace wasn't migrated"
+    );
+    assert!(migrated_marker(&b2).exists());
 }
 
 // ---- walk bounds ----

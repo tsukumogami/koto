@@ -542,9 +542,18 @@ pub mod owed {
     }
 }
 
-/// The marker under the koto root that says this host's store migration
+/// The directory under the koto root holding one marker per workspace
+/// prefix, `<dir>/<prefix>`, each saying that workspace's store migration
 /// ran ([`migrate`]).
 pub const MIGRATED_MARKER: &str = "fleet/migrated-v1";
+
+/// The marker [`migrate`] leaves for the workspace at `prefix`.
+pub fn migrated_marker(prefix: &str) -> Option<std::path::PathBuf> {
+    if !is_workspace_prefix(prefix) {
+        return None;
+    }
+    crate::koto_home::koto_home().map(|root| root.join(MIGRATED_MARKER).join(prefix))
+}
 
 /// Whether this process skips the ensure step: set for raise and pass-up,
 /// which refuse on an owed pointer instead of repairing it
@@ -558,9 +567,11 @@ pub fn skip_ensure() {
 
 /// The ensure step, run once per process at the start of every command
 /// under the cloud backend, except raise and pass-up ([`skip_ensure`]):
-/// the store migration when this host hasn't run it ([`migrate`]), then a
-/// repair of every owed pointer ([`write_pointer`] for each anchor with a
-/// mark). A write that fails again stays owed and prints nothing; the
+/// the store migration when this workspace hasn't run it ([`migrate`]),
+/// then a repair of every owed pointer of an anchor in this workspace
+/// ([`write_pointer`] for each anchor with a mark whose key ends in this
+/// workspace's prefix; another workspace's marks wait for a command run
+/// there). A write that fails again stays owed and prints nothing; the
 /// next command tries again. With nothing owed and the migration done, it
 /// makes no request.
 pub fn ensure(backend: &Backend) {
@@ -568,14 +579,18 @@ pub fn ensure(backend: &Backend) {
     if SKIP_ENSURE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let Backend::Cloud(_) = backend else {
+    let Backend::Cloud(cloud) = backend else {
         return;
     };
     ONCE.call_once(|| {
         migrate(backend);
+        let prefix = cloud.workspace_prefix();
         for anchor in owed::anchors() {
-            if owed::get(&anchor).is_none() {
+            let Some(mark) = owed::get(&anchor) else {
                 owed::clear(&anchor);
+                continue;
+            };
+            if !mark.key.ends_with(&format!("/{prefix}/{anchor}")) {
                 continue;
             }
             if !backend.exists(&anchor) {
@@ -603,17 +618,17 @@ pub struct Migration {
     pub failed: Vec<String>,
 }
 
-/// The store migration: once per host, write the children pointer for
-/// every anchor in this host's store whose record names a dispatcher, so
-/// anchors created before koto wrote pointers are in the tree without
-/// running anything themselves.
+/// The store migration: once per workspace, write the children pointer
+/// for every anchor in this workspace's local store whose record names a
+/// dispatcher, so anchors created before koto wrote pointers are in the
+/// tree without running anything themselves.
 ///
 /// Every write is the create-only [`write_pointer`], so a pointer already
 /// there is left as it is and a second run writes nothing new; a write
-/// that fails is left owed for the ensure step. The marker under the koto
-/// root ([`MIGRATED_MARKER`]) is written once every anchor has been tried,
-/// and a run with the marker there does nothing. Anchors with no
-/// dispatcher get no pointer.
+/// that fails is left owed for the ensure step. The workspace's marker
+/// ([`migrated_marker`]) is written once every anchor has been tried, and
+/// a run with the marker there does nothing. Anchors with no dispatcher
+/// get no pointer.
 pub fn migrate(backend: &Backend) -> Migration {
     let mut out = Migration::default();
     let Backend::Cloud(cloud) = backend else {
@@ -622,7 +637,9 @@ pub fn migrate(backend: &Backend) -> Migration {
     let Some(root) = crate::koto_home::koto_home() else {
         return out;
     };
-    let marker = root.join(MIGRATED_MARKER);
+    let Some(marker) = migrated_marker(cloud.workspace_prefix()) else {
+        return out;
+    };
     if marker.exists() {
         return out;
     }
@@ -637,6 +654,7 @@ pub fn migrate(backend: &Backend) -> Migration {
         })
         .unwrap_or_default();
     names.sort();
+    let prefix = cloud.workspace_prefix().to_string();
     for name in names {
         let Ok((header, events)) = backend.read_events_local(&name) else {
             continue;
@@ -646,6 +664,11 @@ pub fn migrate(backend: &Backend) -> Migration {
         {
             continue;
         }
+        // The local store holds every workspace's sessions; this run takes
+        // only the anchors whose home is this workspace's prefix.
+        if cloud.home(&name) != prefix {
+            continue;
+        }
         match write_pointer(backend, &name) {
             PointerWrite::Written { .. } => out.written.push(name),
             PointerWrite::Present { .. } => out.present.push(name),
@@ -653,15 +676,21 @@ pub fn migrate(backend: &Backend) -> Migration {
             PointerWrite::NoBucket | PointerWrite::NoDispatcher => {}
         }
     }
+    // A host-wide marker file an earlier build left where the directory
+    // goes is dropped: each workspace is migrated on its own now.
+    if let Some(dir) = marker.parent().filter(|d| d.is_file()) {
+        let _ = std::fs::remove_file(dir);
+    }
     let written = marker
         .parent()
         .map_or(Ok(()), |dir| {
             crate::koto_home::ensure_private_root(&root)
+                .and_then(|_| crate::koto_home::ensure_private_root(&root.join("fleet")))
                 .and_then(|_| crate::koto_home::ensure_private_root(dir))
         })
         .and_then(|_| std::fs::write(&marker, b"1\n"));
     if let Err(e) = written {
-        eprintln!("warning: could not record that this host's fleet migration ran: {e}");
+        eprintln!("warning: could not record that this workspace's fleet migration ran: {e}");
     }
     out
 }
