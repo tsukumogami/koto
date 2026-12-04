@@ -1000,11 +1000,11 @@ fn the_gate_refuses_records_an_older_koto_wrote_naming_the_version() {
     assert_eq!(code, Some(1), "{v}");
     assert_eq!(v["pass"], false);
     assert_eq!(v["refused"]["reason"], "older_records", "{v}");
-    assert_eq!(v["needs"], "0.47.0");
+    assert_eq!(v["needs"], "0.48.0");
     let message = v["refused"]["message"].as_str().unwrap();
     assert!(
-        message.contains("0.47.0") && message.contains(&id),
+        message.contains("0.48.0") && message.contains(&id),
         "{message}"
     );
-    assert!(stderr.contains("0.47.0"), "{stderr}");
+    assert!(stderr.contains("0.48.0"), "{stderr}");
 }

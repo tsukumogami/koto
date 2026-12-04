@@ -918,7 +918,7 @@ pub struct Combined {
 
 /// The first koto version that stamps `written_by` and writes the
 /// lifecycle kinds; the version a gate over owner questions needs.
-pub const LIFECYCLE_SINCE: &str = "0.47.0";
+pub const LIFECYCLE_SINCE: &str = "0.48.0";
 
 impl Combined {
     pub fn to_json(&self) -> Value {

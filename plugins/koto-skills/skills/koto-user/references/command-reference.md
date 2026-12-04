@@ -793,7 +793,7 @@ Under the cloud backend it follows the children pointers anchors write when crea
 `--gate` (needs both `--person` and `--at`) prints the owner gate's verdict over the same read instead of the list, and exits 1 unless it passes:
 
 ```json
-{"v":1,"pass":false,"open":[{"identity":"...","kind":null,"...":"..."}],"closed":[{"identity":"...","kind":"settled-on-intent"}],"unknown":[],"needs":"0.47.0"}
+{"v":1,"pass":false,"open":[{"identity":"...","kind":null,"...":"..."}],"closed":[{"identity":"...","kind":"settled-on-intent"}],"unknown":[],"needs":"0.48.0"}
 ```
 
 Each item also carries `unverified_answers`: the person's answers to it that don't read as the person's on this machine, each `{session, id, attestation}` with the attestation reading described under `koto owner trust` below. A question someone answered stays listed until an answer reads verified here, and this field says why it hasn't.
