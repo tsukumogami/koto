@@ -48,7 +48,10 @@ pub enum AnchorCommand {
     /// `anchor=<name>`, `opened=new|continued|reopened|successor` and
     /// `observed=yes|no`, then `origin=dispatched|none|unrecorded` when the
     /// open created the anchor, and after a `clear` that found its
-    /// predecessor `previous=<name>` and `inherit_until=<rfc3339>`.
+    /// predecessor `previous=<name>` and `inherit_until=<rfc3339>`. Under
+    /// the cloud backend it ends with `prefix=<hex>`, the anchor's own
+    /// workspace prefix (16 lowercase hex digits), which a worker gets as
+    /// `KOTO_DISPATCHER_PREFIX`; the local backend prints no prefix.
     Open {
         /// The harness's session id: letters, digits, `_` and `-`, at most
         /// 128, not ending in `-closed` or `-s<n>`
@@ -240,6 +243,14 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
             }
             if let Some(until) = &outcome.inherit_until {
                 println!("inherit_until={until}");
+            }
+            // The anchor's own workspace prefix, so a start hook can hand
+            // its workers this anchor's prefix beside its name.
+            if let Backend::Cloud(c) = backend {
+                let prefix = c.home(&outcome.anchor);
+                if fleet::is_workspace_prefix(&prefix) {
+                    println!("prefix={prefix}");
+                }
             }
             Ok(())
         }

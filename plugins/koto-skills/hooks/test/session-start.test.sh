@@ -490,10 +490,13 @@ test_no_koto() {
   chmod +x "$T/refuse/koto"
   e="$(envfile K4)"
   p="$(payload K4 startup)"
-  PATH="$T/refuse:$PATH" KOTO_ANCHOR=anchor-dispatcher KOTO_DISPATCHER_ANCHOR=anchor-dispatcher hook "$p" "$e"
+  PATH="$T/refuse:$PATH" KOTO_ANCHOR=anchor-dispatcher KOTO_DISPATCHER_ANCHOR=anchor-dispatcher \
+    KOTO_DISPATCHER_PREFIX=0123456789abcdef hook "$p" "$e"
   check "exit 0 when koto refuses" [ "$(rc_of "$p")" = 0 ]
   check "nothing on stderr when koto refuses" [ ! -s "$p.err" ]
-  check "a refused open unsets both variables" grep -qx 'unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR' "$e"
+  check "a refused open unsets the anchor variables and the prefix" \
+    grep -qx 'unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX' "$e"
+  check "a refused open never leaves the inherited prefix" sh -c '! grep -q 0123456789abcdef "$1"' sh "$e"
   check "a refused open exports nothing" sh -c '! grep -q "^export KOTO" "$1"' sh "$e"
   check "a refusal with an anchor-name dispatcher is retried only without the authority flag" \
     [ "$(wc -l <"$T/refuse.calls" | tr -d ' ')" = 2 ]
@@ -512,6 +515,74 @@ test_no_koto() {
   check "a stalled open exports the derived name" [ "$(anchor_in "$e")" = anchor-K3 ]
   check "a stalled open never leaves the dispatcher's anchor" sh -c '! grep -q anchor-dispatcher "$1"' sh "$e"
   check "the stalled koto is gone" sh -c '! kill -0 "$(cat "$1")" 2>/dev/null' sh "$T/hang.pid"
+}
+
+# ===== The anchor's own prefix =====
+
+# prefix_koto <dir> <prefix line>: puts in <dir> a koto whose `session anchor
+# open` prints an opened anchor for the harness session it is given, then
+# <prefix line> (none when empty), as koto does under a cloud backend, and
+# which fails every other call.
+prefix_koto() {
+  mkdir -p "$1"
+  if [ -n "$2" ]; then
+    printf '%s\n' "$2" >"$1/prefix-line"
+  else
+    : >"$1/prefix-line"
+  fi
+  cat >"$1/koto" <<EOF
+#!/bin/sh
+[ "\$1 \$2 \$3" = "session anchor open" ] || exit 1
+for a in "\$@"; do
+  case "\$a" in --harness-session=*) id="\${a#--harness-session=}" ;; esac
+done
+printf 'anchor=anchor-%s\nopened=new\nobserved=yes\norigin=none\n' "\$id"
+cat "$1/prefix-line"
+EOF
+  chmod +x "$1/koto"
+}
+
+test_own_prefix() {
+  local e p seen
+  # Under a cloud backend: the open prints the anchor's prefix, and a shell
+  # sourcing the block sees it in place of the one it inherited.
+  prefix_koto "$T/cloud" 'prefix=fedcba9876543210'
+  e="$(envfile P1)"
+  p="$(payload P1 startup)"
+  PATH="$T/cloud:$PATH" KOTO_DISPATCHER_ANCHOR=anchor-dispatcher \
+    KOTO_DISPATCHER_PREFIX=0123456789abcdef hook "$p" "$e"
+  check "exit 0 with a printed prefix" [ "$(rc_of "$p")" = 0 ]
+  check "the block exports the anchor's own prefix, quoted like the anchor" \
+    grep -qx "export KOTO_DISPATCHER_PREFIX='fedcba9876543210'" "$e"
+  seen="$(KOTO_DISPATCHER_ANCHOR=anchor-dispatcher KOTO_DISPATCHER_PREFIX=0123456789abcdef \
+    sh -c '. "$1" && echo "$KOTO_DISPATCHER_ANCHOR|${KOTO_DISPATCHER_PREFIX-unset}"' sh "$e")"
+  check "a shell sourcing it sees its own anchor and prefix, not the inherited ones ($seen)" \
+    [ "$seen" = "anchor-P1|fedcba9876543210" ]
+
+  # A prefix line of another shape is never exported, and never quoted
+  # into the file: the inherited prefix is still dropped.
+  local bad
+  for bad in "prefix=FEDCBA9876543210" "prefix=fedcba987654321" "prefix=fedcba9876543210x" \
+    "prefix=fedcba98';touch \$HOME/pwned;'"; do
+    prefix_koto "$T/bad" "$bad"
+    e="$(envfile P2)"
+    p="$(payload P2 startup)"
+    PATH="$T/bad:$PATH" KOTO_DISPATCHER_PREFIX=0123456789abcdef hook "$p" "$e"
+    check "a malformed prefix ($bad) is unset, not exported" grep -qx 'unset KOTO_DISPATCHER_PREFIX' "$e"
+    check "a malformed prefix ($bad) never reaches the file" sh -c '! grep -q "KOTO_DISPATCHER_PREFIX=" "$1"' sh "$e"
+    seen="$(KOTO_DISPATCHER_PREFIX=0123456789abcdef HOME="$T" sh -c '. "$1" && echo "${KOTO_DISPATCHER_PREFIX-unset}"' sh "$e")"
+    check "a shell sourcing it has no prefix ($seen)" [ "$seen" = unset ]
+    check "sourcing it runs nothing" [ ! -e "$T/pwned" ]
+  done
+
+  # Under the local backend no prefix is printed: the inherited one is
+  # still dropped.
+  prefix_koto "$T/local" ''
+  e="$(envfile P3)"
+  p="$(payload P3 startup)"
+  PATH="$T/local:$PATH" KOTO_DISPATCHER_PREFIX=0123456789abcdef hook "$p" "$e"
+  check "with no printed prefix the block unsets it" grep -qx 'unset KOTO_DISPATCHER_PREFIX' "$e"
+  check "with no printed prefix the inherited one is gone" sh -c '! grep -q 0123456789abcdef "$1"' sh "$e"
 }
 
 # ===== A slow store =====
@@ -1047,7 +1118,7 @@ test_timing() {
 }
 
 ALL="test_block test_env_file_cases test_one_anchor_per_session test_resume_cases
-test_no_koto test_slow_open test_dispatcher_value test_late_marker test_inherited_key test_first_dispatch
+test_no_koto test_own_prefix test_slow_open test_dispatcher_value test_late_marker test_inherited_key test_first_dispatch
 test_idle_close test_bare_shell test_no_niwa_hierarchy test_injection test_authority test_timing"
 
 selected="${*:-$ALL}"
