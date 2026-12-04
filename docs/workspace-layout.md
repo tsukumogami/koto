@@ -29,7 +29,10 @@ of authority for this document).
 │   ├── <session-id>/
 │   │   ├── koto-<session-id>.state.jsonl      # header + event log
 │   │   ├── run-journal.json                   # derived (run journal cache: run id, last driver)
-│   │   └── claim.lock                         # derived (request-store sidecar)
+│   │   ├── claim.lock                         # derived (request-store sidecar)
+│   │   ├── .continued-by-owed                 # derived (a successor pointer still to write, see below)
+│   │   └── ctx/koto/continued-by/<prefix>/<successor>  # AUTHORITATIVE (successor pointer, see below)
+│   ├── .continued-by-since                    # AUTHORITATIVE (successor stamp, see below)
 │   ├── .migration-conflicts/                  # AUTHORITATIVE state (see below)
 │   │   └── <repo-id>/<session-id>/
 │   ├── .prune-plans/                          # derived (koto session prune previews)
@@ -123,6 +126,33 @@ Kept sessions accumulate only under a root that is itself kept (a root
 at a failure terminal, or one driven with `--no-cleanup` on every
 tick), until that root is pruned.
 
+A session started or linked with `--continues <P>` under the local
+backend leaves a pointer beside its predecessor,
+`<P>/ctx/koto/continued-by/<prefix>/<successor>`, where `<prefix>` is the
+successor's workspace prefix. Its body is
+`{"v":1,"holder_session_id":"<successor's id>"}`, written mode 0600
+through a temporary file and a rename. `koto session chain` follows it
+forward from `<P>`. The pointer goes with its successor: removing the
+successor (`koto session cleanup`, `koto session prune`, its own
+terminal cleanup) removes it, and moving the successor aside renames it.
+The first pointer koto writes in a sessions directory also creates
+`sessions/.continued-by-since`, `{"v":1,"at":"<successor's created_at>"}`,
+which is never rewritten; a chain whose newest member is older than it
+reads `pointers_predate_record`, since koto may not have recorded that
+member's successor. Neither file should be edited or deleted by hand:
+a deleted pointer makes its predecessor read as the newest member of its
+chain, and a deleted stamp makes every chain stop at
+`pointers_predate_record`. The cloud backend keeps its successor
+pointers in the bucket and writes neither file into its local mirror.
+
+`<session dir>/.continued-by-owed` is an empty file, mode 0600, that
+marks a pointer koto still owes. It is created before the pointer is
+written and removed once the write succeeds, so a write that failed (a
+permissions error beside the predecessor, say) leaves it, and the
+successor's next tick tries again. It is derived and safe to delete:
+without it a failed pointer is never retried, and the chain reads as it
+would with the pointer deleted.
+
 `sessions/.migration-conflicts/` is session state too, not a cache: it
 holds sessions the layout migration could not place because their name
 was already taken at the flat level. They are whole sessions with their
@@ -142,8 +172,11 @@ Programs other than koto read the sessions directory through the
 `docs/STABILITY.md` promises what that reader reads: each session's
 directory and state log, its `ctx/<key>` values, its `request-leg.toml`
 pointer, the template its log names, the four events that set a context
-key, and the layout marker. Nothing else in the sessions directory is
-promised.
+key, and the layout marker. Its "Reading a succession chain and a
+session's reports" section adds the records those two reads follow: the
+continues and dispatched-by links, the supersede marker and fence, the
+successor and dispatched pointers, and the successor stamp. Nothing else
+in the sessions directory is promised.
 
 The layout marker is `<sessions dir>/.koto-store-layout`. It names the
 store's layout as a number, in at most 64 bytes of ASCII digits. A
@@ -169,7 +202,8 @@ change in any release:
 - the read spool, `<session dir>/context-reads.jsonl`, one line per
   `koto context get` or `koto context exists` read made outside the
   session's own tick, kept on this host;
-- finished records, `<sessions dir>/.finished/<name>.json`.
+- finished records, `<sessions dir>/.finished/<name>.json`;
+- the owed mark, `<session dir>/.continued-by-owed`.
 
 ## Authoritative state: `~/.koto/requests/`
 

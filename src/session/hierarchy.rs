@@ -58,7 +58,6 @@ mod tests;
 
 use std::path::Path;
 
-pub(crate) use facts::{link_file_names, read_header_line};
 pub use facts::{
     AimedFact, ContinuesFact, ImportedFrom, LinkFact, SessionFacts, IMPORTED_FROM_KEY,
 };

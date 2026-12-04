@@ -10,6 +10,30 @@ to `0.9.x`).
 
 ### Compatibility
 
+- **`koto session chain` and `koto session reports` read through
+  `koto_session_reader`
+  ([koto#895](https://github.com/tsukumogami/koto/issues/895)).** Over every
+  store koto writes, both print what they printed before, apart from the
+  successor pointers below. A store edited by hand can read differently.
+  `koto session chain` now reports `broken_hop` where a record names a
+  digit-leading name, where a predecessor has more than one successor
+  pointer, and where a pointer's id doesn't match its successor. A session
+  directory that is a symlink, a path through a symlinked directory, a
+  header with a newer schema version, a log over 512 MiB and a pointer
+  body at a `v` other than 1 are refused as unreadable, while a header
+  line over 256 KiB is now read. A stamp that doesn't parse reads
+  `pointers_predate_record`. `koto session reports` lists at most 1,000
+  dispatched pointers and past them reads `complete: false` with
+  `stop: request_budget`. It counts a directory entry it can't read as
+  `unverified` rather than exiting 3, ignores a stray entry in a child's
+  `dispatched-by` directory, and skips a pointer removed while it was being
+  read. Both verbs exit 3 on a store whose layout marker names a newer
+  layout.
+- **Rust paths `koto::session::succession` and `koto::session::reports::read`
+  are removed.** They were never promised. Read chains and reports with
+  `koto_session_reader::chain::holder_chain` and
+  `koto_session_reader::chain::reports`, which `docs/STABILITY.md` now
+  promises.
 - **Older releases misread a run another run replaced
   ([koto#739](https://github.com/tsukumogami/koto/issues/739)).**
   `koto init NEW --replaces OLD` and `koto session replace OLD --by NEW`
@@ -124,6 +148,25 @@ to `0.9.x`).
 
 ### Added
 
+- **`koto session chain` reads forward from a predecessor under the local
+  backend ([koto#890](https://github.com/tsukumogami/koto/issues/890)).**
+  A session started or linked with `--continues <P>` now leaves a pointer
+  beside `P`, `ctx/koto/continued-by/<prefix>/<successor>`, and the first
+  one in a sessions directory writes the stamp `.continued-by-since`. The
+  chain read from `P` now lists the successor, and a chain whose newest
+  member was created after the stamp reads `complete`, where before every
+  local chain stopped with `pointers_predate_record`. A pointer that can't
+  be written warns, the command still exits 0, and the successor's next
+  tick writes it. Removing or moving aside the successor removes or moves
+  its pointer. Chains whose newest member is older than the stamp still
+  stop with `pointers_predate_record`.
+- **`koto_session_reader` reads succession chains and dispatched reports
+  ([koto#895](https://github.com/tsukumogami/koto/issues/895)).**
+  `holder_chain` reads the chain of each of several names in one bounded
+  read, `reports` reads a session's verified reports, and
+  `names_with_prefix` lists the sessions of a seat without opening them.
+  Each takes any `ChainSource`, so a dependent reads the same answer the
+  verbs print without running koto.
 - **`session_lookup_failed` says why, and what lets the lookup finish
   ([koto#675](https://github.com/tsukumogami/koto/issues/675)).** The
   refusal now carries `reason` and `index` beside `code` and `session`.

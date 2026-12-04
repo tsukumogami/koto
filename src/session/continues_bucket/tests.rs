@@ -111,6 +111,17 @@ fn hash() -> String {
     crate::cache::sha256_hex(&template())
 }
 
+/// The bucket's back-reference key and the reader's area name are one
+/// name: a local pointer written under the crate's area is the key a
+/// bucket pointer uses.
+#[test]
+fn the_continued_by_key_is_the_readers_area() {
+    assert_eq!(
+        CONTINUED_BY,
+        format!("{}/", koto_session_reader::chain::CONTINUED_BY_AREA)
+    );
+}
+
 /// A state log for session `name` (id `sid`): initialized at `NOW - 10d`,
 /// then moved to `to` at `stop`.
 fn state(name: &str, sid: &str, to: &str, stop: u64) -> Vec<u8> {

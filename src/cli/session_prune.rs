@@ -1438,6 +1438,11 @@ fn remove_member(
                 }
             })?;
         }
+        // Under the local backend, the pointer it left beside its
+        // predecessor goes with it, as the cloud copy's back-reference does.
+        if let Backend::Local(local) = backend {
+            crate::session::continued_by::drop_own(local.base_dir(), name);
+        }
         let dir = base.join(name);
         crate::telemetry::before_session_removal(&dir);
         std::fs::remove_dir_all(&dir)

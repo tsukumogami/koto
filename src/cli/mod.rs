@@ -922,9 +922,11 @@ pub enum SessionCommand {
     /// nothing.
     ///
     /// With `--continues PRED`, records that SESSION continues PRED: the
-    /// relation `koto/links/continues/<PRED>`, in SESSION only, which keeps
-    /// PRED from every removal by rule while SESSION, or a session
-    /// continuing it, is pinned, alive or within its own retention. It
+    /// relation `koto/links/continues/<PRED>`, in SESSION, which keeps PRED
+    /// from every removal by rule while SESSION, or a session continuing
+    /// it, is pinned, alive or within its own retention. Under the local
+    /// backend SESSION also leaves a pointer beside PRED, which
+    /// `koto session chain` reads forward from. It
     /// needs no anchor, authority, request leg or dispatcher, and grants no
     /// authority. A session continues at most one predecessor. Exits 2 and
     /// writes nothing for a name that fails the session-name rule or is
@@ -1049,8 +1051,9 @@ pub enum SessionCommand {
     /// Works from any member of the chain and reads only the chain's
     /// members: backward through each member's continues link, forward
     /// through each member's supersede marker, or the fence in its log when
-    /// the marker is gone. It never lists the sessions directory and writes
-    /// nothing. It builds no backend, so it never migrates the store, and it
+    /// the marker is gone, else through the continued-by pointer its
+    /// successor left beside it. It never lists the sessions directory and
+    /// writes nothing. It builds no backend, so it never migrates the store, and it
     /// reads this host's local store only: under the cloud backend that is
     /// this host's local mirror, the directory `koto session dir --json`
     /// reports, and the bucket isn't asked.
@@ -1064,11 +1067,12 @@ pub enum SessionCommand {
     /// `complete` is true only when nothing can lie beyond the newest member.
     /// `stop` says why a stretch isn't known to be complete: `broken_hop`
     /// (a record names a session that is missing, unreadable, already seen
-    /// or carries another session id), `hop_cap` (the walk took its limit of
-    /// hops), or `pointers_predate_record` (the newest member has no forward
-    /// record). A successor started with `--continues` alone isn't recorded
-    /// on its predecessor, so the newest member is the newest one the
-    /// records show. The members reached before a stop are kept.
+    /// or carries another session id; two successor pointers, or one that
+    /// doesn't verify), `hop_cap` (the walk took its limit of hops),
+    /// `request_budget` (the read's object or byte limit), or
+    /// `pointers_predate_record` (the newest member was created before the
+    /// store's `.continued-by-since` stamp, or there is none, so a successor
+    /// may be missing). The members reached before a stop are kept.
     ///
     /// Exit codes: 0 for every printed chain, stops included; 2 for a name
     /// that isn't a valid session name; 3 when the session can't be read;
@@ -1143,9 +1147,10 @@ pub enum SessionCommand {
     /// `name`, `session_id`, `at` and `via`, sorted by name. `state` is
     /// `recorded` or `predates_record` (a session created before dispatches
     /// were recorded, whose list is always empty); `complete` is true only
-    /// for a recorded session with nothing unverified. An empty list on a
-    /// recorded session means none recorded. Without `--json`, prints one
-    /// line per report: name, via and time.
+    /// for a recorded session with nothing unverified. A read cut short
+    /// (over 1,000 pointers) adds `"stop": "request_budget"`. An empty list
+    /// on a recorded session means none recorded. Without `--json`, prints
+    /// one line per report: name, via and time.
     ///
     /// Exits 0 for every printed result, 2 for a malformed name, 3 when the
     /// session or the sessions directory can't be read, and 4 when no
