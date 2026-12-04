@@ -1049,8 +1049,9 @@ pub enum SessionCommand {
     /// Works from any member of the chain and reads only the chain's
     /// members: backward through each member's continues link, forward
     /// through each member's supersede marker, or the fence in its log when
-    /// the marker is gone. It never lists the sessions directory and writes
-    /// nothing. It builds no backend, so it never migrates the store, and it
+    /// the marker is gone, else through the continued-by pointer its
+    /// successor left beside it. It never lists the sessions directory and
+    /// writes nothing. It builds no backend, so it never migrates the store, and it
     /// reads this host's local store only: under the cloud backend that is
     /// this host's local mirror, the directory `koto session dir --json`
     /// reports, and the bucket isn't asked.
@@ -1064,11 +1065,12 @@ pub enum SessionCommand {
     /// `complete` is true only when nothing can lie beyond the newest member.
     /// `stop` says why a stretch isn't known to be complete: `broken_hop`
     /// (a record names a session that is missing, unreadable, already seen
-    /// or carries another session id), `hop_cap` (the walk took its limit of
-    /// hops), or `pointers_predate_record` (the newest member has no forward
-    /// record). A successor started with `--continues` alone isn't recorded
-    /// on its predecessor, so the newest member is the newest one the
-    /// records show. The members reached before a stop are kept.
+    /// or carries another session id; two successor pointers, or one that
+    /// doesn't verify), `hop_cap` (the walk took its limit of hops),
+    /// `request_budget` (the read's object or byte limit), or
+    /// `pointers_predate_record` (the newest member was created before the
+    /// store's `.continued-by-since` stamp, or there is none, so a successor
+    /// may be missing). The members reached before a stop are kept.
     ///
     /// Exit codes: 0 for every printed chain, stops included; 2 for a name
     /// that isn't a valid session name; 3 when the session can't be read;

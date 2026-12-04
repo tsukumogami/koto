@@ -313,3 +313,76 @@ fn session_cleanup_takes_the_pointer_with_it() {
     assert!(!env.sessions().join("s").exists(), "s was not cleaned up");
     assert!(!env.pointer("p", "s").exists());
 }
+
+fn chain(env: &Env, name: &str) -> Value {
+    let out = env.ok(&["session", "chain", name, "--json"]);
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn names(chain: &Value) -> Vec<String> {
+    chain["stretches"][0]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn the_chain_read_from_the_predecessor_lists_its_successor_complete() {
+    let env = Env::new();
+    env.init("p", &[]);
+    env.init("s", &["--continues", "p"]);
+    let from_p = chain(&env, "p");
+    assert_eq!(names(&from_p), ["p", "s"]);
+    assert_eq!(from_p["stretches"][0]["complete"], true, "{from_p}");
+    assert_eq!(from_p["stretches"][0]["stop"], Value::Null, "{from_p}");
+    assert_eq!(
+        from_p["stretches"][0]["members"][1]["joined_by"],
+        "continues"
+    );
+    assert_eq!(chain(&env, "s"), from_p);
+
+    // The text names both and prints no stop line.
+    let out = env.ok(&["session", "chain", "p"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("stop:"), "{text}");
+}
+
+#[test]
+fn a_forged_pointer_id_is_a_broken_hop_and_is_left_as_it_is() {
+    let env = Env::new();
+    env.init("p", &[]);
+    env.init("s", &["--continues", "p"]);
+    let pointer = env.pointer("p", "s");
+    let forged = br#"{"v":1,"holder_session_id":"forged"}"#;
+    std::fs::write(&pointer, forged).unwrap();
+    let from_p = chain(&env, "p");
+    assert_eq!(names(&from_p), ["p"]);
+    assert_eq!(from_p["stretches"][0]["complete"], false, "{from_p}");
+    assert_eq!(from_p["stretches"][0]["stop"], "broken_hop", "{from_p}");
+    assert_eq!(std::fs::read(&pointer).unwrap(), forged);
+}
+
+#[test]
+fn a_holder_created_before_the_stamp_predates_the_record() {
+    let env = Env::new();
+    env.init("old", &[]);
+    // Apart by more than the millisecond koto writes times to, so `old`'s
+    // creation is before the stamp's `at`.
+    std::thread::sleep(Duration::from_millis(20));
+    env.init("p", &[]);
+    env.init("q", &["--continues", "p"]);
+    assert!(env.stamp().is_file());
+
+    let from_old = chain(&env, "old");
+    assert_eq!(names(&from_old), ["old"]);
+    assert_eq!(from_old["stretches"][0]["complete"], false, "{from_old}");
+    assert_eq!(
+        from_old["stretches"][0]["stop"], "pointers_predate_record",
+        "{from_old}"
+    );
+    let from_q = chain(&env, "q");
+    assert_eq!(names(&from_q), ["p", "q"]);
+    assert_eq!(from_q["stretches"][0]["complete"], true, "{from_q}");
+}

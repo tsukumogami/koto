@@ -90,9 +90,10 @@ pub const MAX_REQUESTS: usize = 4096;
 pub const MAX_READ_BYTES: u64 = 1 << 30;
 
 /// The most objects one succession or reports read opens by default:
-/// eight for each of [`MAX_CHAIN_HOPS`] hops, more than the costliest hop
-/// reads, and sixteen for the ends. A chain of any length stops at the hop
-/// cap before this budget runs out.
+/// eight for each of [`MAX_CHAIN_HOPS`] hops, what the costliest hop (a
+/// forward hop from a successor pointer) reads in a store koto wrote, and
+/// sixteen for the ends. A chain of any length stops at the hop cap before
+/// this budget runs out.
 pub const MAX_CHAIN_REQUESTS: usize = 8 * MAX_CHAIN_HOPS + 16;
 
 /// An anchor's name is this prefix and the harness session id.
@@ -444,6 +445,31 @@ pub struct Forward {
     pub session_id: Option<String>,
 }
 
+/// The local store's successor stamp ([`CONTINUED_BY_SINCE`]): koto
+/// records every successor beside its predecessor from `at` on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ContinuedBySince {
+    /// The `created_at` of the first successor recorded, as written.
+    pub at: String,
+}
+
+#[derive(Deserialize)]
+struct ContinuedBySinceFields {
+    v: u32,
+    at: String,
+}
+
+impl ContinuedBySince {
+    /// The stamp whose body is `bytes`, or `None` when the body isn't a
+    /// version 1 stamp with a time in it.
+    pub fn parse(bytes: &[u8]) -> Option<ContinuedBySince> {
+        let body: ContinuedBySinceFields = serde_json::from_slice(bytes).ok()?;
+        (body.v == 1 && crate::engine::types::parse_timestamp_to_systemtime(&body.at).is_some())
+            .then_some(ContinuedBySince { at: body.at })
+    }
+}
+
 /// One session a name-prefix listing found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ListedName {
@@ -659,6 +685,16 @@ pub trait ChainSource {
     fn names_with_prefix(&self, prefix: &str, budget: &Budget) -> Result<NameListing, ReadError> {
         let _ = budget;
         Err(unsupported(prefix))
+    }
+
+    /// The store's successor stamp, or `None` when it has none. A stamp
+    /// that is there but can't be read or parsed is an error. One object.
+    ///
+    /// The default has none, so every chain it serves reads as one whose
+    /// successors may predate the record.
+    fn continued_by_since(&self, budget: &Budget) -> Result<Option<ContinuedBySince>, ReadError> {
+        let _ = budget;
+        Ok(None)
     }
 }
 

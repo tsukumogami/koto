@@ -23,9 +23,10 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 use super::{
-    is_session_name, Budget, ChainSource, DispatchedByLink, FinishedRecord, Forward, LinkKind,
-    LinkRecord, ListedName, NameListing, PeerListing, Pointer, PointerArea, PointerListing,
-    ReadError, SessionLog, StoreKind, LINKS_AREA, LISTING_PAGE, MAX_OBJECT_BYTES,
+    is_session_name, Budget, ChainSource, ContinuedBySince, DispatchedByLink, FinishedRecord,
+    Forward, LinkKind, LinkRecord, ListedName, NameListing, PeerListing, Pointer, PointerArea,
+    PointerListing, ReadError, SessionLog, StoreKind, CONTINUED_BY_SINCE, LINKS_AREA, LISTING_PAGE,
+    MAX_OBJECT_BYTES,
 };
 use crate::decisions::marker::{SupersedeMarker, SUPERSEDED_BY_KEY};
 use crate::engine::persistence::{is_template_hash, parse_header_bytes, superseded_by_in_log};
@@ -649,5 +650,16 @@ impl ChainSource for LocalDirSource {
                 .collect(),
             complete: true,
         })
+    }
+
+    /// `<sessions>/.continued-by-since`, the one file outside a session
+    /// directory a chain read opens.
+    fn continued_by_since(&self, budget: &Budget) -> Result<Option<ContinuedBySince>, ReadError> {
+        let Some(bytes) = self.read_object(CONTINUED_BY_SINCE, budget)? else {
+            return Ok(None);
+        };
+        ContinuedBySince::parse(&bytes)
+            .map(Some)
+            .ok_or_else(|| unreadable("malformed", CONTINUED_BY_SINCE))
     }
 }

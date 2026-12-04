@@ -4,8 +4,11 @@
 //! [`holder_chain`] walks backward through each member's `continues` link
 //! and forward through each member's supersede record (the
 //! `koto/superseded-by` marker, else the `session_superseded` fence in its
-//! log). It asks its [`ChainSource`] about chain members only, so its cost
-//! grows with the chain, never with the store, and it writes nothing.
+//! log), else the successor pointer beside it
+//! (`koto/continued-by/<Sp>/<S>`). It asks its [`ChainSource`] about chain
+//! members only, and once about the store's successor stamp
+//! ([`CONTINUED_BY_SINCE`](super::CONTINUED_BY_SINCE)), so its cost grows
+//! with the chain, never with the store, and it writes nothing.
 //!
 //! Every name a record yields is data: it must be a session name, and name
 //! a session whose header reads and whose id matches the id the record
@@ -17,8 +20,8 @@ use std::collections::{HashSet, VecDeque};
 use serde::Serialize;
 
 use super::{
-    is_session_name, Budget, ChainSource, Forward, Limits, LinkKind, ReadError, Stop, StoreKind,
-    MAX_CHAIN_REQUESTS,
+    is_session_name, Budget, ChainSource, Forward, Limits, LinkKind, PointerArea, ReadError, Stop,
+    StoreKind, MAX_CHAIN_REQUESTS,
 };
 
 /// The version of [`Chain`]'s JSON. A new field leaves it at 1.
@@ -147,8 +150,11 @@ pub fn holder_chain<N: AsRef<str>>(
             chain.unread.push(name.to_string());
             continue;
         }
-        let start_id = match src.header(name, &budget) {
-            Ok(Some(header)) => non_empty(header.session_id),
+        let start = match src.header(name, &budget) {
+            Ok(Some(header)) => Seen {
+                id: non_empty(header.session_id),
+                created_at: header.created_at,
+            },
             Ok(None) => {
                 unknown.push(name.to_string());
                 taken.insert(name.to_string());
@@ -160,7 +166,7 @@ pub fn holder_chain<N: AsRef<str>>(
             }
             Err(e) => return Err(e),
         };
-        let stretch = walk(src, name, start_id, &taken, opts.limits.hops, &budget);
+        let stretch = walk(src, name, start, &taken, &opts.limits, &budget);
         taken.extend(stretch.members.iter().map(|m| m.name.clone()));
         chain.stretches.push(stretch);
     }
@@ -238,25 +244,98 @@ fn predecessor(
     Ok((peer, recorded))
 }
 
-/// `name`'s header id, for a session the walk is about to step onto: one
-/// that is missing or can't be read is a broken hop.
-fn header_id(src: &dyn ChainSource, name: &str, budget: &Budget) -> Result<Option<String>, Halt> {
+/// What the walk keeps of a header: its id, and when the session was
+/// created.
+struct Seen {
+    id: Option<String>,
+    created_at: String,
+}
+
+/// `name`'s header, for a session the walk is about to step onto: one that
+/// is missing or can't be read is a broken hop.
+fn seen(src: &dyn ChainSource, name: &str, budget: &Budget) -> Result<Seen, Halt> {
     match src.header(name, budget) {
-        Ok(Some(header)) => Ok(non_empty(header.session_id)),
+        Ok(Some(header)) => Ok(Seen {
+            id: non_empty(header.session_id),
+            created_at: header.created_at,
+        }),
         Ok(None) => Err(Halt::Stop(Stop::BrokenHop)),
         Err(_) => Err(failed(budget)),
     }
 }
 
-/// The stretch `start`, whose header id is `start_id`, belongs to.
+/// The successor `name`'s continued-by pointer names, once it verifies:
+/// the pointer's id is the successor's header id, and the successor's one
+/// `continues` link records `name_id`, `name`'s header id. Matching is by
+/// id, so a predecessor moved aside under another name still verifies.
+///
+/// No pointer ends the walk. More than one (a fork, or a forged pointer),
+/// a refused or cut listing, or a pointer that doesn't verify is a broken
+/// hop; nothing is repaired or removed.
+fn pointed_successor(
+    src: &dyn ChainSource,
+    name: &str,
+    name_id: Option<&String>,
+    max: usize,
+    budget: &Budget,
+) -> Result<(String, Seen), Halt> {
+    let listing = src
+        .pointers(name, PointerArea::ContinuedBy, max, budget)
+        .map_err(|_| failed(budget))?;
+    if listing.refused > 0 || !listing.complete || listing.pointers.len() > 1 {
+        return Err(failed(budget));
+    }
+    let Some(pointer) = listing.pointers.into_iter().next() else {
+        return Err(Halt::End);
+    };
+    let Some(name_id) = name_id else {
+        return Err(Halt::Stop(Stop::BrokenHop));
+    };
+    let next = seen(src, &pointer.holder, budget)?;
+    if next.id.as_deref() != Some(pointer.holder_session_id.as_str()) {
+        return Err(Halt::Stop(Stop::BrokenHop));
+    }
+    let (_, recorded) = match predecessor(src, &pointer.holder, budget) {
+        Ok(pred) => pred,
+        Err(Halt::End) => return Err(Halt::Stop(Stop::BrokenHop)),
+        Err(halt) => return Err(halt),
+    };
+    if recorded.as_ref() != Some(name_id) {
+        return Err(Halt::Stop(Stop::BrokenHop));
+    }
+    Ok((pointer.holder, next))
+}
+
+/// Whether the store records every successor of a session created at
+/// `created_at`: its stamp is there, and `created_at` is not before it. One
+/// that can't be read or told reads as not.
+fn recorded_since(src: &dyn ChainSource, created_at: &str, budget: &Budget) -> Option<Stop> {
+    let since = match src.continued_by_since(budget) {
+        Ok(Some(since)) => since,
+        Err(_) if budget.spent() => return Some(Stop::RequestBudget),
+        _ => return Some(Stop::PointersPredateRecord),
+    };
+    let time = crate::engine::types::parse_timestamp_to_systemtime;
+    match (time(created_at), time(&since.at)) {
+        (Some(created), Some(since)) if created >= since => None,
+        _ => Some(Stop::PointersPredateRecord),
+    }
+}
+
+/// The stretch `start`, whose header is `start_header`, belongs to.
 fn walk(
     src: &dyn ChainSource,
     start: &str,
-    start_id: Option<String>,
+    start_header: Seen,
     taken: &HashSet<String>,
-    hops: usize,
+    limits: &Limits,
     budget: &Budget,
 ) -> Stretch {
+    let Seen {
+        id: start_id,
+        created_at: mut newest_created,
+    } = start_header;
+    let hops = limits.hops;
     let mut visited: HashSet<String> = HashSet::from([start.to_string()]);
     let blocked = |name: &str, visited: &HashSet<String>| {
         !is_session_name(name) || visited.contains(name) || taken.contains(name)
@@ -279,7 +358,7 @@ fn walk(
             if blocked(&pred, &visited) {
                 return Err(Halt::Stop(Stop::BrokenHop));
             }
-            let pred_id = header_id(src, &pred, budget)?;
+            let pred_id = seen(src, &pred, budget)?.id;
             if !predecessor_agrees(recorded.as_ref(), pred_id.as_ref()) {
                 return Err(Halt::Stop(Stop::BrokenHop));
             }
@@ -321,33 +400,50 @@ fn walk(
         members.push_front(pred);
     }
 
-    // Forward through supersede records.
+    // Forward through supersede records, else continued-by pointers.
     let mut cur = start.to_string();
+    let mut cur_id = members.back().and_then(|m| m.session_id.clone());
     loop {
-        let step = (|| -> Result<Member, Halt> {
-            let fwd: Forward = match src.forward_record(&cur, budget) {
-                Ok(Some(fwd)) => fwd,
-                Ok(None) => return Err(Halt::End),
+        let step = (|| -> Result<(Member, String), Halt> {
+            let (name, next, join) = match src.forward_record(&cur, budget) {
+                Ok(Some(fwd)) => {
+                    let Forward { name, session_id } = fwd;
+                    if blocked(&name, &visited) {
+                        return Err(Halt::Stop(Stop::BrokenHop));
+                    }
+                    let next = seen(src, &name, budget)?;
+                    if !id_agrees(session_id.as_ref(), next.id.as_ref()) {
+                        return Err(Halt::Stop(Stop::BrokenHop));
+                    }
+                    (name, next, Join::Supersede)
+                }
+                Ok(None) => {
+                    let (name, next) = pointed_successor(
+                        src,
+                        &cur,
+                        cur_id.as_ref(),
+                        limits.pointers_per_holder,
+                        budget,
+                    )?;
+                    if blocked(&name, &visited) {
+                        return Err(Halt::Stop(Stop::BrokenHop));
+                    }
+                    (name, next, Join::Continues)
+                }
                 Err(_) => return Err(failed(budget)),
             };
-            if blocked(&fwd.name, &visited) {
-                return Err(Halt::Stop(Stop::BrokenHop));
-            }
-            let next_id = header_id(src, &fwd.name, budget)?;
-            if !id_agrees(fwd.session_id.as_ref(), next_id.as_ref()) {
-                return Err(Halt::Stop(Stop::BrokenHop));
-            }
             if left == 0 {
                 return Err(Halt::Stop(Stop::HopCap));
             }
-            Ok(Member {
-                name: fwd.name,
-                session_id: next_id,
-                joined_by: Some(Join::Supersede),
+            let member = Member {
+                name,
+                session_id: next.id,
+                joined_by: Some(join),
                 newest: false,
-            })
+            };
+            Ok((member, next.created_at))
         })();
-        let next = match step {
+        let (next, created_at) = match step {
             Ok(next) => next,
             Err(Halt::End) => break,
             Err(Halt::Stop(s)) => {
@@ -358,13 +454,16 @@ fn walk(
         left -= 1;
         visited.insert(next.name.clone());
         cur = next.name.clone();
+        cur_id = next.session_id.clone();
+        newest_created = created_at;
         members.push_back(next);
     }
 
-    // A successor started with `--continues` alone isn't recorded on its
-    // predecessor, so the newest member is only the newest one the records
-    // show.
-    let stop = stop.or(Some(Stop::PointersPredateRecord));
+    // The records show where the stretch ends only when the store records
+    // every successor of its newest member: a successor koto recorded
+    // before the stamp, or started with `--continues` alone by an older
+    // koto, left no pointer.
+    let stop = stop.or_else(|| recorded_since(src, &newest_created, budget));
     let mut members: Vec<Member> = members.into_iter().collect();
     if let Some(last) = members.last_mut() {
         last.newest = true;
@@ -380,8 +479,8 @@ fn walk(
 mod tests {
     use super::*;
     use crate::chain::{
-        unsupported, FinishedRecord, LinkRecord, PeerListing, PointerArea, PointerListing,
-        SessionLog, MAX_CHAIN_HOPS,
+        unsupported, ContinuedBySince, FinishedRecord, LinkRecord, PeerListing, Pointer,
+        PointerListing, SessionLog, CONTINUED_BY_SINCE, MAX_CHAIN_HOPS,
     };
     use crate::engine::types::StateFileHeader;
     use crate::template::types::PathTemplate;
@@ -403,6 +502,14 @@ mod tests {
         markers: HashMap<String, Forward>,
         /// Forward records from a fence in the log.
         fences: HashMap<String, Forward>,
+        /// Continued-by pointers beside each predecessor: the successor's
+        /// name and the id the pointer carries.
+        pointers: HashMap<String, Vec<(String, String)>>,
+        /// `created_at` by name; one not here was created at
+        /// `2026-01-01T00:00:00Z`.
+        created: HashMap<String, String>,
+        /// The store's successor stamp.
+        since: Option<String>,
         asked: RefCell<HashSet<String>>,
     }
 
@@ -447,6 +554,15 @@ mod tests {
             );
         }
 
+        /// `to` continues `from`, and koto recorded so beside `from`.
+        fn recorded(&mut self, from: &str, to: &str) {
+            self.continues(from, to);
+            self.pointers
+                .entry(from.to_string())
+                .or_default()
+                .push((to.to_string(), format!("id-{to}")));
+        }
+
         fn note(&self, name: &str) {
             self.asked.borrow_mut().insert(name.to_string());
         }
@@ -459,12 +575,14 @@ mod tests {
         }
     }
 
-    fn header(id: Option<&String>) -> StateFileHeader {
+    const CREATED: &str = "2026-01-01T00:00:00Z";
+
+    fn header(id: Option<&String>, created_at: &str) -> StateFileHeader {
         serde_json::from_value(serde_json::json!({
             "schema_version": 1,
             "workflow": "w",
             "template_hash": "0",
-            "created_at": "2026-01-01T00:00:00Z",
+            "created_at": created_at,
             "session_id": id.cloned().unwrap_or_default(),
         }))
         .unwrap()
@@ -501,14 +619,44 @@ mod tests {
                 }))
         }
 
+        /// The area's listing, then its one prefix directory, then each
+        /// body: what the local source counts.
         fn pointers(
             &self,
             name: &str,
-            _: PointerArea,
-            _: usize,
-            _: &Budget,
+            area: PointerArea,
+            max: usize,
+            budget: &Budget,
         ) -> Result<PointerListing, ReadError> {
-            Err(unsupported(name))
+            assert_eq!(area, PointerArea::ContinuedBy);
+            self.note(name);
+            Mem::open(budget, name)?;
+            let all = self.pointers.get(name).cloned().unwrap_or_default();
+            if !all.is_empty() {
+                Mem::open(budget, name)?;
+            }
+            let mut pointers = Vec::new();
+            for (holder, id) in all.iter().take(max) {
+                Mem::open(budget, name)?;
+                pointers.push(Pointer {
+                    holder: holder.clone(),
+                    holder_session_id: id.clone(),
+                    at: None,
+                });
+            }
+            Ok(PointerListing {
+                complete: all.len() <= max,
+                pointers,
+                refused: 0,
+            })
+        }
+
+        fn continued_by_since(
+            &self,
+            budget: &Budget,
+        ) -> Result<Option<ContinuedBySince>, ReadError> {
+            Mem::open(budget, CONTINUED_BY_SINCE)?;
+            Ok(self.since.clone().map(|at| ContinuedBySince { at }))
         }
 
         fn template(&self, name: &str, _: &str, _: &Budget) -> Result<PathTemplate, ReadError> {
@@ -529,7 +677,11 @@ mod tests {
             if self.unreadable.contains(name) {
                 return Err(unsupported(name));
             }
-            Ok(self.headers.get(name).map(|id| header(id.as_ref())))
+            let created = self.created.get(name).map_or(CREATED, String::as_str);
+            Ok(self
+                .headers
+                .get(name)
+                .map(|id| header(id.as_ref(), created)))
         }
 
         fn link_peers(
@@ -594,10 +746,14 @@ mod tests {
     }
 
     fn cost(mem: &Mem, start: &str) -> usize {
-        let budget = Budget::new(&ChainOptions::default().limits);
-        let id = mem.headers.get(start).cloned().flatten();
+        let limits = ChainOptions::default().limits;
+        let budget = Budget::new(&limits);
+        let start_header = Seen {
+            id: mem.headers.get(start).cloned().flatten(),
+            created_at: CREATED.to_string(),
+        };
         budget.open();
-        walk(mem, start, id, &HashSet::new(), MAX_CHAIN_HOPS, &budget);
+        walk(mem, start, start_header, &HashSet::new(), &limits, &budget);
         budget.requests_used()
     }
 
@@ -775,9 +931,10 @@ mod tests {
     fn per_hop_reads() {
         // Every read pays for its start's header (1) and its two ends: the
         // oldest member's empty continues listing (1), and the newest
-        // member's marker probe and log (2).
+        // member's marker probe and log (2), its empty continued-by listing
+        // (1) and the store's stamp (1).
         const START: usize = 1;
-        const ENDS: usize = 1 + 2;
+        const ENDS: usize = 1 + 2 + 1 + 1;
         // Backward supersede hop: the continues listing and link, the
         // predecessor's header and its marker.
         const BACK_SUPERSEDE: usize = 4;
@@ -786,10 +943,20 @@ mod tests {
         const BACK_CONTINUES: usize = 5;
         // Forward supersede hop: the marker and the successor's header.
         const FORWARD_SUPERSEDE: usize = 2;
+        // Forward pointer hop, the costliest: the marker probe and the log,
+        // the continued-by listing, its prefix directory and the pointer,
+        // the successor's header, and its continues listing and link.
+        const FORWARD_POINTER: usize = 2 + 3 + 1 + 2;
+        assert_eq!(FORWARD_POINTER * MAX_CHAIN_HOPS + 16, MAX_CHAIN_REQUESTS);
 
         let mut mem = Mem::default();
         mem.session("x");
         assert_eq!(cost(&mem, "x"), START + ENDS);
+
+        let mut mem = Mem::default();
+        mem.recorded("a", "b");
+        assert_eq!(cost(&mem, "a"), START + FORWARD_POINTER + ENDS);
+        assert_eq!(cost(&mem, "b"), START + BACK_CONTINUES + ENDS);
 
         let mut mem = Mem::default();
         mem.supersede("a", "b");
@@ -822,17 +989,12 @@ mod tests {
                 if supersede {
                     mem.supersede(&pair[0], &pair[1]);
                 } else {
-                    mem.continues(&pair[0], &pair[1]);
+                    mem.recorded(&pair[0], &pair[1]);
                 }
             }
-            // A continues-only chain has no forward record, so only a read
-            // from far enough along reaches the cap.
-            let starts = if supersede {
-                vec![&all[0], &all[550], &all[1099]]
-            } else {
-                vec![&all[1099]]
-            };
-            for start in starts {
+            // A continues-only chain read from its oldest member takes the
+            // costliest hop, from a pointer, every time.
+            for start in [&all[0], &all[550], &all[1099]] {
                 let chain = read(&mem, start).unwrap();
                 let stretch = &chain.stretches[0];
                 assert_eq!(stretch.stop, Some(Stop::HopCap), "from {start}");
@@ -915,6 +1077,146 @@ mod tests {
             .collect();
         assert_eq!(second, ["b"]);
         assert_eq!(chain.stretches[1].stop, Some(Stop::BrokenHop));
+    }
+
+    /// `a` <- `b` <- `c`, continues only, every successor recorded, under a
+    /// stamp from `b`'s creation.
+    fn recorded_chain() -> Mem {
+        let mut mem = Mem::default();
+        mem.recorded("a", "b");
+        mem.recorded("b", "c");
+        mem.created
+            .insert("b".to_string(), "2026-02-01T00:00:00.000Z".to_string());
+        mem.created
+            .insert("c".to_string(), "2026-03-01T00:00:00.000Z".to_string());
+        mem.since = Some("2026-02-01T00:00:00.000Z".to_string());
+        mem
+    }
+
+    #[test]
+    fn a_recorded_continues_chain_reads_the_same_from_every_member() {
+        let mem = recorded_chain();
+        let first = read(&mem, "a").unwrap();
+        for start in ["a", "b", "c"] {
+            let chain = read(&mem, start).unwrap();
+            assert_eq!(chain, first, "from {start}");
+            assert_eq!(names(&chain), ["a", "b", "c"]);
+            assert_eq!(
+                joins(&chain),
+                [None, Some(Join::Continues), Some(Join::Continues)]
+            );
+            assert!(chain.stretches[0].complete, "from {start}");
+            assert_eq!(chain.stretches[0].stop, None);
+        }
+        let allowed: HashSet<String> = ["a", "b", "c", CONTINUED_BY_SINCE]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(mem.asked.borrow().is_subset(&allowed));
+    }
+
+    #[test]
+    fn a_newest_member_before_the_stamp_or_no_stamp_predates_the_record() {
+        let mut mem = recorded_chain();
+        mem.created
+            .insert("c".to_string(), "2026-01-15T00:00:00.000Z".to_string());
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(names(&chain), ["a", "b", "c"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::PointersPredateRecord));
+
+        let mut mem = recorded_chain();
+        mem.since = None;
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(names(&chain), ["a", "b", "c"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::PointersPredateRecord));
+
+        // A stamp that can't be told against reads the same.
+        let mut mem = recorded_chain();
+        mem.since = Some("not a time".to_string());
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(chain.stretches[0].stop, Some(Stop::PointersPredateRecord));
+    }
+
+    #[test]
+    fn a_pointer_that_does_not_verify_is_a_broken_hop() {
+        // The pointer's id isn't the successor's header id.
+        let mut mem = recorded_chain();
+        mem.pointers.get_mut("b").unwrap()[0].1 = "forged".to_string();
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(names(&chain), ["a", "b"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+
+        // The successor's link records another predecessor id.
+        let mut mem = recorded_chain();
+        mem.preds.insert(
+            "c".to_string(),
+            ("b".to_string(), Some("id-other".to_string())),
+        );
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(names(&chain), ["a", "b"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+
+        // The successor holds no continues link at all.
+        let mut mem = recorded_chain();
+        mem.preds.remove("c");
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(names(&chain), ["a", "b"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+
+        // The pointer names a session that's gone.
+        let mut mem = recorded_chain();
+        mem.headers.remove("c");
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(names(&chain), ["a", "b"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+
+        // A pointer back onto an earlier member.
+        let mut mem = recorded_chain();
+        mem.pointers
+            .insert("c".to_string(), vec![("a".to_string(), "id-a".to_string())]);
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(names(&chain), ["a", "b", "c"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+    }
+
+    #[test]
+    fn two_successors_are_a_fork_and_a_broken_hop() {
+        let mut mem = recorded_chain();
+        mem.recorded("b", "d");
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(names(&chain), ["a", "b"]);
+        assert_eq!(chain.stretches[0].stop, Some(Stop::BrokenHop));
+    }
+
+    #[test]
+    fn a_moved_aside_predecessor_verifies_by_id() {
+        // b's link names "a", but a now lives as "a_r1" with the same id.
+        let mut mem = Mem::default();
+        mem.session("b");
+        mem.headers
+            .insert("a_r1".to_string(), Some("id-a".to_string()));
+        mem.preds
+            .insert("b".to_string(), ("a".to_string(), Some("id-a".to_string())));
+        mem.pointers.insert(
+            "a_r1".to_string(),
+            vec![("b".to_string(), "id-b".to_string())],
+        );
+        mem.since = Some(CREATED.to_string());
+        let chain = read(&mem, "a_r1").unwrap();
+        assert_eq!(names(&chain), ["a_r1", "b"]);
+        assert!(chain.stretches[0].complete);
+    }
+
+    #[test]
+    fn a_supersede_record_comes_before_a_pointer() {
+        let mut mem = Mem::default();
+        mem.supersede("a", "b");
+        mem.recorded("a", "x");
+        mem.since = Some(CREATED.to_string());
+        let chain = read(&mem, "a").unwrap();
+        assert_eq!(names(&chain), ["a", "b"]);
+        assert_eq!(joins(&chain), [None, Some(Join::Supersede)]);
+        assert!(chain.stretches[0].complete);
     }
 
     #[test]
