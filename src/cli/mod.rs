@@ -22,6 +22,7 @@ pub(crate) mod move_aside;
 pub mod next;
 pub mod next_types;
 pub mod overrides;
+pub mod owner;
 #[cfg(unix)]
 pub mod pool;
 mod rebind_whole;
@@ -457,6 +458,13 @@ pub enum Command {
     Overrides {
         #[command(subcommand)]
         subcommand: overrides::OverridesSubcommand,
+    },
+
+    /// The owner's machine key and the machines whose signed answers this
+    /// machine trusts
+    Owner {
+        #[command(subcommand)]
+        subcommand: OwnerSubcommand,
     },
 
     /// Finding dispute recording (moves nothing)
@@ -1584,6 +1592,15 @@ pub enum TemplateSubcommand {
 
     /// Export a template as a visual diagram
     Export(ExportArgs),
+}
+
+#[derive(Subcommand)]
+pub enum OwnerSubcommand {
+    /// Show this machine's alias and public key (creating the key when
+    /// there is none), or add, remove or list the machines whose signed
+    /// answers it trusts. A change needs the owner's reply through
+    /// --prompt.
+    Trust(owner::TrustArgs),
 }
 
 #[derive(Subcommand)]
@@ -4157,6 +4174,9 @@ pub fn run(app: App) -> Result<()> {
             let backend = build_backend()?;
             disputes::handle(&backend, subcommand)
         }
+        Command::Owner {
+            subcommand: OwnerSubcommand::Trust(args),
+        } => owner::handle(args),
         Command::Review { subcommand } => {
             let backend = build_backend()?;
             review::handle(&backend, subcommand)

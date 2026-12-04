@@ -137,6 +137,8 @@ impl Prepared {
             replacement: None,
             refusal: None,
             prompt: None,
+            attestation: None,
+            unsigned: None,
             written_by: Some(self.written_by.clone()),
         }
     }

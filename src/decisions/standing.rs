@@ -653,8 +653,18 @@ impl Index {
             // The stored mark reads verified only in the session directory
             // of the host that checked the prompt; a copy that arrived by
             // import or by a pull, or under another name, reads it as a
-            // remote session's answer. The record isn't opened.
-            if verified_in(scope.backend, holder, body) {
+            // remote session's answer. The record isn't opened. An answer
+            // carrying an attestation reads by it instead, on any machine:
+            // verified only when a key this machine trusts signed it.
+            let verdict = super::attest::verdict_in(self, scope.backend, body);
+            if body.kind == "answer" {
+                out["attestation"] = super::attest::reading_json(body, &verdict);
+            }
+            let verified = match &body.attestation {
+                Some(_) => verdict.verified(),
+                None => verified_in(scope.backend, holder, body),
+            };
+            if verified {
                 out["reading"] = json!(super::prompt::VERIFIED);
             } else {
                 out["reading"] = json!(super::prompt::REMOTE_READING);
@@ -1228,6 +1238,8 @@ pub fn refused_body(
         replacement: None,
         refusal: Some(what.refusal),
         prompt: None,
+        attestation: None,
+        unsigned: None,
         written_by: Some(stamp.written_by.clone()),
     })
 }
@@ -1455,6 +1467,8 @@ mod tests {
             replacement: None,
             refusal: None,
             prompt: None,
+            attestation: None,
+            unsigned: None,
             written_by: None,
         }
     }

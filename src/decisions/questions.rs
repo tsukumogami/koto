@@ -58,8 +58,9 @@ pub use koto_session_reader::decisions::questions::{
     addressed_to, addressees, destination_kept, destination_ok, gone_question_answer,
     history_labels, identity, is_lifecycle, is_question, label, label_of, lifecycle_rule, may_pass,
     need_of, person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of,
-    resolve, settle_basis, standing_kind, unsettleable, verified_person, waits_on_session,
-    writer_of, Anomaly, Judged, QuestionHost, RaiserTree, Resolution, Runs, ROUTED_ON_TREE,
+    resolve, sequence_of, settle_basis, standing_kind, unsettleable, verified_held,
+    verified_person, waits_on_session, writer_of, Anomaly, Judged, QuestionHost, RaiserTree,
+    Resolution, Runs, ROUTED_ON_TREE,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
@@ -72,6 +73,10 @@ impl QuestionHost for Backend {
 
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
         standing::verified_in(self, holder, body)
+    }
+
+    fn attestation_verified(&self, body: &DecisionBody, question: Option<&DecisionBody>) -> bool {
+        super::attest::verdict(self, body, question).verified()
     }
 
     fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
@@ -107,6 +112,10 @@ impl QuestionHost for Placed<'_> {
 
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
         self.backend.verified_in(holder, body)
+    }
+
+    fn attestation_verified(&self, body: &DecisionBody, question: Option<&DecisionBody>) -> bool {
+        self.backend.attestation_verified(body, question)
     }
 
     fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
@@ -671,11 +680,16 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
         });
         if answer.prompt.is_some() {
             // The same reading `show` and `list` give: verified only where
-            // this host's note in a holder's directory lists the answer.
+            // this host's note in a holder's directory lists the answer, or
+            // where a trusted key signed its attestation.
             let here = index
                 .holders(answer)
                 .iter()
-                .any(|h| standing::verified_in(backend, h, answer));
+                .any(|h| super::attest::person_verified(&index, backend, h, answer));
+            answer_json["attestation"] = super::attest::reading_json(
+                answer,
+                &super::attest::verdict_in(&index, backend, answer),
+            );
             answer_json["reading"] = json!(if here {
                 super::prompt::VERIFIED
             } else {
@@ -793,10 +807,17 @@ pub fn way_out(holds: &[Hold]) -> &'static str {
 /// Whether `b`, read from session directory `holder`, is a person's answer
 /// whose `reading` is `verified` here: an answer aimed at a question that
 /// carries a prompt (only a person's answer does), judged by
+/// its attestation when it carries one and otherwise by
 /// [`standing::verified_in`] for `holder`, the test `koto decisions show`
 /// prints `reading` from.
-fn verified_held(backend: &dyn QuestionHost, holder: &str, b: &DecisionBody) -> bool {
-    b.kind == "answer" && b.target.is_some() && b.prompt.is_some() && backend.verified_in(holder, b)
+fn person_answer_held(backend: &dyn QuestionHost, holder: &str, b: &DecisionBody) -> bool {
+    b.kind == "answer"
+        && b.target.is_some()
+        && b.prompt.is_some()
+        && match &b.attestation {
+            Some(_) => backend.attestation_verified(b, None),
+            None => backend.verified_in(holder, b),
+        }
 }
 
 /// A person's answer a session holds whose reading is `verified` here.
@@ -823,7 +844,7 @@ fn verified_among<'e>(
     entries: impl Iterator<Item = &'e DecisionBody>,
 ) -> Vec<VerifiedAnswer> {
     let mut out: Vec<VerifiedAnswer> = entries
-        .filter(|b| verified_held(backend, session, b))
+        .filter(|b| person_answer_held(backend, session, b))
         .filter_map(|b| {
             let t = b.target.as_ref()?;
             Some(VerifiedAnswer {
@@ -898,7 +919,7 @@ pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
         let Some(t) = &b.target else { continue };
         // A person's answer that reads verified here holds on its own,
         // whatever its question reads and wherever its raiser is.
-        if verified_held(runs.backend(), session, b) {
+        if person_answer_held(runs.backend(), session, b) {
             out.push(Hold {
                 identity: format!("{}/{}", t.id, t.decision),
                 held: Held::PersonAnswer,

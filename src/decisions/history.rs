@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use super::body::DecisionBody;
 use super::questions::{self, Runs};
 use super::read::Entry;
-use super::standing::{self, Index, QuestionIndex};
+use super::standing::{Index, QuestionIndex};
 use super::store::{self, Area};
 use super::{attempts, chain, packets, FORMAT_VERSION};
 use crate::session::Backend;
@@ -77,12 +77,17 @@ fn reading(index: &Index, backend: &Backend, body: &DecisionBody) -> Option<&'st
     let here = index
         .holders(body)
         .iter()
-        .any(|h| standing::verified_in(backend, h, body));
+        .any(|h| super::attest::person_verified(index, backend, h, body));
     Some(if here {
         super::prompt::VERIFIED
     } else {
         super::prompt::REMOTE_READING
     })
+}
+
+/// The attestation reading of a person's answer, as `show` gives it.
+fn attestation(index: &Index, backend: &Backend, body: &DecisionBody) -> Value {
+    super::attest::reading_json(body, &super::attest::verdict_in(index, backend, body))
 }
 
 struct Item {
@@ -188,6 +193,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
             e["governs"] = json!(judged.governs.unwrap_or(false));
             if let Some(r) = reading(&index, backend, b) {
                 e["reading"] = json!(r);
+                e["attestation"] = attestation(&index, backend, b);
             }
         } else if b.kind == "readdress" {
             e["recipient"] = json!(questions::recipient_of(b).map(|r| r.to_json()));
@@ -381,6 +387,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
             });
             if let Some(r) = reading(&index, backend, a) {
                 out["reading"] = json!(r);
+                out["attestation"] = attestation(&index, backend, a);
             }
             out
         });

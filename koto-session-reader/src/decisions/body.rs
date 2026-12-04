@@ -145,6 +145,19 @@ pub struct DecisionBody {
     /// caller's arguments. A body written before koto stamped it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_by: Option<String>,
+    /// A person's answer's signed attestation: the answering machine's
+    /// signature over the question, the option, the question content's
+    /// digest, the time and the answer's sequence on the question. Kept as
+    /// stored, so a malformed one still parses as a body and reads as an
+    /// unverified answer rather than an unreadable entry; koto checks it on
+    /// every read against the reader's own trust list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<Value>,
+    /// Why a person's answer carries no attestation, as the answering koto
+    /// recorded it (`no_key`, `key_unusable`). A body written before
+    /// attestations has neither field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned: Option<String>,
 }
 
 /// The decision a reversal is aimed at.

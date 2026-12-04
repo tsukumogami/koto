@@ -796,7 +796,30 @@ Under the cloud backend it follows the children pointers anchors write when crea
 {"v":1,"pass":false,"open":[{"identity":"...","kind":null,"...":"..."}],"closed":[{"identity":"...","kind":"settled-on-intent"}],"unknown":[],"needs":"0.47.0"}
 ```
 
-`open` is every listed question not settled on intent; `closed` the settled ones, by kind; `unknown` the `unread` parts, each unknown for its machine and never counted as zero. It passes only when `open` and `unknown` are both empty. A listed question raised by a koto older than `needs` (no `written_by` on the raise) makes it refuse: `pass` is false, `refused` is `{"reason":"older_records","message","identities"}`, and the message goes to stderr too. Upgrade the koto that raised them, or settle those questions, then read again. A koto too old to know `--gate` exits 2 at argument parsing.
+Each item also carries `unverified_answers`: the person's answers to it that don't read as the person's on this machine, each `{session, id, attestation}` with the attestation reading described under `koto owner trust` below. A question someone answered stays listed until an answer reads verified here, and this field says why it hasn't.
+
+`open` is every listed question not settled on intent; `closed` the settled ones, by kind; `unknown` the `unread` parts, each unknown for its machine and never counted as zero. It passes only when `open` and `unknown` are both empty. A person's answer closes a question for the gate only when it reads verified against this machine's own trust list, so an answer with no attestation, or one signed by a machine this one doesn't trust, leaves the question open. A listed question raised by a koto older than `needs` (no `written_by` on the raise) makes it refuse: `pass` is false, `refused` is `{"reason":"older_records","message","identities"}`, and the message goes to stderr too. Upgrade the koto that raised them, or settle those questions, then read again. A koto too old to know `--gate` exits 2 at argument parsing.
+
+---
+
+## koto owner trust
+
+```
+koto owner trust [--prompt <harness session id>/<call id>/<position>]
+koto owner trust --add <alias> --key <hex> [--prompt <pointer>]
+koto owner trust --remove <alias> [--prompt <pointer>]
+koto owner trust --list
+```
+
+Manages this machine's signing key and the list of machines whose signed answers it trusts. Both live under the koto root in `owner/`, never in the bucket: the key file is mode 0600 and its private bytes never appear in any output, error or bucket object, and nothing written to the bucket changes the trust list.
+
+With no flag it prints this machine's alias and public key (`{"v":1,"machine","public_key","fingerprint","created"}`), creating the key first when there is none; a run on a machine that already has one keeps it and needs no reply. `--add` trusts another machine's key (the `public_key` that machine printed), `--remove` stops trusting one, and `--list` prints `own`, `trusted` and `removed`, each machine with its `alias`, `public_key`, `fingerprint` and `at`. Enrol each machine once on every other machine the owner uses.
+
+Creating the key, `--add` and `--remove` change things only in a turn the owner typed. Run without `--prompt`, the command exits 2 with code `owner_turn_required` and an `ask` object (`header`, `question`, `options`: `Yes` and `No`). Ask exactly that with the question tool, then run the same command again with `--prompt` pointing at that call. koto checks the reply against the harness's record the way it checks a person's answer and changes the file only when the owner picked `Yes`. A call from an agent's own tool use, a background session with no harness session, a `No`, a reply to a different change, or a call position already used exits 2 with `owner_turn_required` and leaves the trust list byte-for-byte unchanged. `--list` needs no reply. Exit 3 when the koto root or the files under it can't be used.
+
+**What a person's answer carries.** When `koto decisions answer --by person:<handle> --prompt ...` passes its prompt check on a machine with a key, the answer gets `attestation {machine, harness_session, question, option, content_digest, at, sequence, signature}`, an Ed25519 signature over those fields. `sequence` is the answer's position among the answers to that question. With no usable key the answer is written unsigned with `unsigned: "no_key"` (or `"key_unusable"`, with a warning on stderr); a prompt that fails its check writes no answer at all.
+
+**How a reader judges it.** `koto decisions show`, `koto decisions history`, the fleet read and the owner gate each check the attestation against the reader's own trust list (its own key is always trusted). Answers carry `attestation {reading: "verified" | "unverified", reason?, signer?, removed_signer?, machine?, sequence?}` beside `reading`. The reasons are `no_key`, `key_unusable`, `no_attestation` (written by a koto before attestations), `malformed`, `question` (the attestation is for another question), `option` (the answer's text isn't the signed option), `content_digest` (the question's content changed since signing, or this machine can't read it), `signature` (the signature doesn't check against the key trusted under that machine's alias), `untrusted_key` (no trusted key signed it) and `removed_signer` (signed by a machine removed from this trust list; `removed_signer` names it, whatever signing time it claims, so the owner can re-answer). An answer with no attestation still reads `verified` on the machine that recorded it, by that machine's local note, and its attestation reads unverified with its reason; everywhere else it reads unverified. Among a question's verified answers the highest `sequence` is in effect, so an older answer re-written with a later time doesn't displace a newer one.
 
 ---
 

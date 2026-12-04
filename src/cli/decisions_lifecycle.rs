@@ -524,6 +524,8 @@ fn write(backend: &Backend, name: &str, id: &str, l: Lifecycle) -> Result<()> {
             replacement: None,
             refusal: None,
             prompt: None,
+            attestation: None,
+            unsigned: None,
             written_by: Some(written_by.clone()),
         })
     })

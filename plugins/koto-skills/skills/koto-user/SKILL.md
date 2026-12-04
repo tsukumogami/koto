@@ -611,6 +611,10 @@ rm -rf "$D"
 
 `choice` and `rationale` are required. `alternatives_considered` is optional.
 
+### The owner's answers on other machines
+
+A person's answer counts as the owner's on another machine only when it carries an attestation signed by a machine that reader trusts. `koto owner trust` creates this machine's signing key and adds or removes trusted machines; each change needs a turn the owner typed, so run it without `--prompt` first, ask the `ask` question it returns with the question tool, and run it again with `--prompt <harness session id>/<call id>/<position>`. Never try to change the trust list from a background session or your own tool call; it exits 2 and changes nothing. When `koto decisions show`, the fleet read (its items' `unverified_answers`) or the owner gate reports an answer as `unverified`, its `attestation.reason` says which check failed; `untrusted_key` or `removed_signer` means the owner should enrol the machine or re-answer. Details and the full reason list are in [command-reference.md](references/command-reference.md#koto-owner-trust).
+
 ## Updating session intent
 
 Use `koto session update --intent` to record a human-readable description of what the workflow is trying to accomplish. This doesn't advance the state — it appends an `intent_updated` event to the log, visible in the dashboard's Summary tab.

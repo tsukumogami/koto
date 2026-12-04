@@ -16,7 +16,9 @@ use crate::decisions::decider::{self, Flags, Observed};
 use crate::decisions::read::{Entry, Filters};
 use crate::decisions::standing::{self, reasons, Index, QuestionIndex};
 use crate::decisions::store::Area;
-use crate::decisions::{chain, codes, packets, prompt, store, DecisionError, FORMAT_VERSION};
+use crate::decisions::{
+    attest, chain, codes, packets, prompt, store, DecisionError, FORMAT_VERSION,
+};
 use crate::session::{Backend, SessionBackend};
 
 use super::{exit_with_error_code, EXIT_CALLER_ERROR, EXIT_INFRASTRUCTURE};
@@ -652,6 +654,8 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             replacement: None,
             refusal: None,
             prompt: None,
+            attestation: None,
+            unsigned: None,
             written_by: Some(written_by.clone()),
         })
     })
@@ -1288,6 +1292,8 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
                 replacement: args.replacement.clone(),
                 refusal: None,
                 prompt: None,
+                attestation: None,
+                unsigned: None,
                 written_by: Some(crate::decisions::route::writer_anchor(
                     backend,
                     &recorded_in,
@@ -1764,6 +1770,29 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         }
         Ok(())
     };
+    // The machine key that signs a person's answer the prompt check passed.
+    // With none, the answer goes unsigned and says why; every other machine
+    // then reads it unverified.
+    let signing = verified
+        .as_ref()
+        .map(|_| match koto_home.as_deref().map(attest::load_key) {
+            Some(attest::KeyState::Ready(k)) => Ok(k),
+            Some(attest::KeyState::Unusable(why)) => {
+                eprintln!(
+                    "warning: this machine's signing key can't be used ({why}), so the answer \
+                     is recorded unsigned and reads unverified on other machines"
+                );
+                Err(attest::reasons::KEY_UNUSABLE)
+            }
+            Some(attest::KeyState::Missing) | None => Err(attest::reasons::NO_KEY),
+        });
+    let content_digest = question
+        .subject
+        .get("packet")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let question_identity = crate::decisions::questions::identity(&question);
     let build = |aid: &str| {
         // Under the lock: a racing answer in this session that cites the
         // same call position was published first.
@@ -1772,11 +1801,45 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                 return Err(prompt::Check::CallPositionReused.error(&p.display()));
             }
         }
+        let time = crate::engine::types::now_iso8601();
+        let (attestation, unsigned) = match (&signing, &verified) {
+            (Some(Ok(key)), Some(p)) => {
+                // One more than every answer to the question this machine
+                // reads, attested or not, so a later answer outranks each.
+                let index = answer_index(backend, name, &question.session.id, &answerer, &[]);
+                let earlier = index.answers_of(&question.session.id, id);
+                let sequence = earlier
+                    .iter()
+                    .map(|a| crate::decisions::questions::sequence_of(a))
+                    .max()
+                    .unwrap_or(0)
+                    .max(earlier.len() as u64)
+                    + 1;
+                let signed = attest::Attestation {
+                    machine: crate::session::version::machine_name(),
+                    harness_session: p.harness.clone(),
+                    question: question_identity.clone(),
+                    option: subject
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    content_digest: content_digest.clone(),
+                    at: time.clone(),
+                    sequence,
+                    signature: String::new(),
+                }
+                .sign(key);
+                (serde_json::to_value(signed).ok(), None)
+            }
+            (Some(Err(why)), _) => (None, Some(why.to_string())),
+            _ => (None, None),
+        };
         Ok(DecisionBody {
             v: FORMAT_VERSION,
             id: aid.to_string(),
             session: stamp.session.clone(),
-            time: crate::engine::types::now_iso8601(),
+            time,
             state: stamp.state.clone(),
             log_seq: stamp.log_seq,
             kind: "answer".to_string(),
@@ -1796,6 +1859,8 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             replacement: None,
             refusal: None,
             prompt: verified.clone(),
+            attestation,
+            unsigned,
             written_by: Some(written_by.clone()),
         })
     };
@@ -2390,6 +2455,8 @@ pub fn handle_readdress(
             replacement: None,
             refusal: None,
             prompt: None,
+            attestation: None,
+            unsigned: None,
             written_by: Some(written_by.clone()),
         })
     })

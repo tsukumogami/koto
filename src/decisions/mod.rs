@@ -32,6 +32,7 @@
 //!   racing reversals and each decision's status.
 
 pub mod attempts;
+pub mod attest;
 pub mod body;
 pub mod chain;
 pub mod decider;

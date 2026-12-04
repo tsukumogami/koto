@@ -1187,6 +1187,7 @@ pub fn open_fleet_with(
             let node = members.get(c.body.session.name.as_str()).copied();
             let mut v = item(backend, c, node, now, &clock);
             v["links"] = json!(links.get(&identity(c.body)).cloned().unwrap_or_default());
+            v["unverified_answers"] = unverified_answers(&index, backend, c.body);
             v
         })
         .collect();
@@ -1195,6 +1196,34 @@ pub fn open_fleet_with(
         unread,
         unstamped,
     }
+}
+
+/// The person answers to `question` that don't read as the person's on
+/// this machine, each with its attestation reading: why the question is
+/// still listed although someone answered it.
+fn unverified_answers(index: &Index, backend: &Backend, question: &DecisionBody) -> Value {
+    let mut out = Vec::new();
+    for a in index.answers_of(&question.session.id, &question.id) {
+        if a.prompt.is_none() || a.outcome != "answered" {
+            continue;
+        }
+        let held = index
+            .holders(a)
+            .iter()
+            .any(|h| super::attest::person_verified(index, backend, h, a));
+        if held {
+            continue;
+        }
+        out.push(json!({
+            "session": a.session.name,
+            "id": a.id,
+            "attestation": super::attest::reading_json(
+                a,
+                &super::attest::verdict(backend, a, Some(question)),
+            ),
+        }));
+    }
+    Value::Array(out)
 }
 
 /// An aimed record this koto can't read: where it is held and why.

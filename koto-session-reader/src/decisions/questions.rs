@@ -28,6 +28,18 @@ pub trait QuestionHost {
     /// session `holder`'s directory.
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool;
 
+    /// Whether the attestation answer `body` carries checks out on this
+    /// host: signed by a machine this host's own trust list holds, and
+    /// bound to `question` as this host reads it now (`None` when it holds
+    /// no copy). Only called for a body that carries an attestation; such
+    /// an answer counts as the person's only when this returns true,
+    /// whatever any host-local note says. A host that can't check
+    /// signatures keeps the default: never verified.
+    fn attestation_verified(&self, body: &DecisionBody, question: Option<&DecisionBody>) -> bool {
+        let _ = (body, question);
+        false
+    }
+
     /// Where the session `raiser` sits on the fleet tree, for the
     /// lifecycle writer rules, or `None` when this host can't read it. A
     /// host that returns `None` judges every lifecycle entry not written by
@@ -504,16 +516,55 @@ pub fn verified_person(index: &Index, backend: &dyn QuestionHost, answer: &Decis
         && answer.outcome == "answered"
         && answer.prompt.is_some()
         && person_handle(answer).is_some()
-        && index
-            .holders(answer)
-            .iter()
-            .any(|h| backend.verified_in(h, answer))
+        && match &answer.attestation {
+            Some(_) => attested(index, backend, answer),
+            None => index
+                .holders(answer)
+                .iter()
+                .any(|h| backend.verified_in(h, answer)),
+        }
 }
 
-/// The person answer in effect among `persons`: the one no other of them
-/// cites in its basis, the later by time (then session name, then id) when
-/// several are uncited, and the later of all of them when every one is
-/// cited.
+/// Whether `answer`'s attestation checks out on this host, against the
+/// question it answers as this host's index reads it.
+fn attested(index: &Index, backend: &dyn QuestionHost, answer: &DecisionBody) -> bool {
+    let question = answer.target.as_ref().and_then(|t| question_of(index, t));
+    backend.attestation_verified(answer, question)
+}
+
+/// Whether `answer`, read from session `holder`'s directory, reads as the
+/// person's on this host: by its attestation when it carries one, else by
+/// this host's note in `holder`'s directory (an answer written before
+/// attestations, or on a machine with no key).
+pub fn verified_held(
+    index: &Index,
+    backend: &dyn QuestionHost,
+    holder: &str,
+    answer: &DecisionBody,
+) -> bool {
+    match &answer.attestation {
+        Some(_) => attested(index, backend, answer),
+        None => backend.verified_in(holder, answer),
+    }
+}
+
+/// The `sequence` an answer's attestation carries: its position among the
+/// answers to its question when it was signed. 0 for an answer with none.
+pub fn sequence_of(answer: &DecisionBody) -> u64 {
+    answer
+        .attestation
+        .as_ref()
+        .and_then(|a| a.get("sequence"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// The person answer in effect among `persons`: among those no other of
+/// them cites in its basis (all of them when every one is cited), the one
+/// with the highest attested [`sequence_of`], then the later by time (then
+/// session name, then id). The sequence is signed and the time isn't, so an
+/// older signed answer copied with a newer time never displaces a newer
+/// one.
 fn person_winner<'i>(persons: &[&'i DecisionBody]) -> Option<&'i DecisionBody> {
     let uncited: Vec<&'i DecisionBody> = persons
         .iter()
@@ -526,7 +577,7 @@ fn person_winner<'i>(persons: &[&'i DecisionBody]) -> Option<&'i DecisionBody> {
         uncited
     };
     pool.into_iter()
-        .max_by(|a, b| order_key(a).cmp(&order_key(b)))
+        .max_by(|a, b| (sequence_of(a), order_key(a)).cmp(&(sequence_of(b), order_key(b))))
 }
 
 /// The verified person answer in effect on the question whose identity is
@@ -703,7 +754,7 @@ pub fn settle_basis(
                 continue;
             }
         }
-        if !backend.verified_in(&c.session, a) {
+        if !verified_held(index, backend, &c.session, a) {
             why.push(format!("{named} reads as a remote session's answer"));
             continue;
         }
