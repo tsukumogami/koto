@@ -1,0 +1,154 @@
+use super::*;
+use crate::engine::types::{AnchorStarted, Event, EventPayload, ANCHOR_STARTED};
+
+const P1: &str = "0123456789abcdef";
+const P2: &str = "fedcba9876543210";
+
+fn started(opened: &str, dispatched_by: Option<&str>, prefix: Option<&str>) -> Event {
+    Event {
+        seq: 1,
+        timestamp: "2026-12-01T00:00:00.000Z".to_string(),
+        event_type: ANCHOR_STARTED.to_string(),
+        payload: EventPayload::AnchorStarted(AnchorStarted {
+            source: "startup".to_string(),
+            harness_session: "h".to_string(),
+            opened: opened.to_string(),
+            process: None,
+            workspace: None,
+            transcript: None,
+            predecessor: None,
+            reason: None,
+            dispatched_by: dispatched_by.map(str::to_string),
+            dispatcher_prefix: prefix.map(str::to_string),
+            origin: None,
+        }),
+        idempotency_hash: None,
+    }
+}
+
+#[test]
+fn the_record_is_the_creating_events_dispatcher_and_prefix() {
+    let events = vec![started("new", Some("anchor-top"), Some(P1))];
+    assert_eq!(
+        current(&events),
+        Some(DispatcherRecord {
+            name: "anchor-top".to_string(),
+            prefix: Some(P1.to_string()),
+        })
+    );
+}
+
+#[test]
+fn a_continue_never_changes_the_record() {
+    let events = vec![
+        started("new", Some("anchor-top"), Some(P1)),
+        started("continued", Some("anchor-other"), Some(P2)),
+    ];
+    assert_eq!(current(&events).unwrap().name, "anchor-top");
+
+    let none_first = vec![
+        started("new", None, None),
+        started("continued", Some("anchor-other"), Some(P2)),
+    ];
+    assert_eq!(current(&none_first), None);
+}
+
+#[test]
+fn a_record_with_no_prefix_takes_the_anchors_own() {
+    let events = vec![started("reopened", Some("anchor-top"), None)];
+    let r = current(&events).unwrap();
+    assert_eq!(r.prefix, None);
+    assert_eq!(r.prefix_or(P2), P2);
+    assert!(r.names(P2, "anchor-top", P2));
+    assert!(!r.names(P1, "anchor-top", P2));
+    assert!(!r.names(P2, "anchor-else", P2));
+}
+
+#[test]
+fn a_malformed_prefix_on_the_event_is_not_taken() {
+    let events = vec![started("new", Some("anchor-top"), Some("NOT-HEX"))];
+    assert_eq!(current(&events).unwrap().prefix, None);
+}
+
+#[test]
+fn a_state_file_read_from_bytes_gives_the_same_record() {
+    let header = serde_json::json!({
+        "schema_version": 1, "workflow": "anchor-c", "template_hash": "x",
+        "created_at": "2026-12-01T00:00:00.000Z", "session_id": "sid-c",
+    });
+    let event = started("successor", Some("anchor-top"), Some(P1));
+    let bytes = format!("{}\n{}\n", header, serde_json::to_string(&event).unwrap());
+    let (h, events) = crate::engine::persistence::parse_state_log(bytes.as_bytes()).unwrap();
+    assert_eq!(h.session_id, "sid-c");
+    assert_eq!(
+        current(&events),
+        Some(DispatcherRecord {
+            name: "anchor-top".to_string(),
+            prefix: Some(P1.to_string()),
+        })
+    );
+}
+
+#[test]
+fn pointer_keys_are_built_from_checked_parts_only() {
+    assert_eq!(
+        pointer_key(P1, "anchor-a", P2, "anchor-b").as_deref(),
+        Some(format!("{P1}/anchor-a/ctx/koto/dispatched/{P2}/anchor-b").as_str())
+    );
+    assert_eq!(pointer_key("short", "anchor-a", P2, "anchor-b"), None);
+    assert_eq!(pointer_key(P1, "../x", P2, "anchor-b"), None);
+    assert_eq!(pointer_key(P1, "anchor-a", P2, "a/b"), None);
+}
+
+#[test]
+fn pointer_key_validation_names_each_failure() {
+    assert_eq!(
+        parse_pointer_key(&format!("{P2}/anchor-b")),
+        Ok((P2.to_string(), "anchor-b".to_string()))
+    );
+    assert_eq!(parse_pointer_key("anchor-b"), Err(reasons::KEY_SHAPE));
+    assert_eq!(
+        parse_pointer_key(&format!("{P2}/anchor-b/extra")),
+        Err(reasons::KEY_SHAPE)
+    );
+    assert_eq!(
+        parse_pointer_key("0123456789ABCDEF/anchor-b"),
+        Err(reasons::KEY_PREFIX)
+    );
+    assert_eq!(
+        parse_pointer_key(&format!("{P2}/-bad")),
+        Err(reasons::KEY_NAME)
+    );
+    assert_eq!(
+        parse_pointer_key(&format!("{P2}/anchor\u{7}b")),
+        Err(reasons::KEY_CONTROL)
+    );
+    let long = "a".repeat(MAX_NAME_BYTES + 1);
+    assert_eq!(
+        parse_pointer_key(&format!("{P2}/{long}")),
+        Err(reasons::KEY_NAME)
+    );
+}
+
+#[test]
+fn pointer_body_validation_names_each_failure() {
+    let ok = br#"{"v":1,"holder_session_id":"sid","machine":"m1","at":"2026-12-01T00:00:00Z"}"#;
+    assert_eq!(parse_pointer_body(ok).unwrap().machine, "m1");
+    assert_eq!(parse_pointer_body(b"not json"), Err(reasons::BODY_JSON));
+    assert_eq!(parse_pointer_body(b"{}"), Err(reasons::BODY_JSON));
+    let v2 = br#"{"v":2,"holder_session_id":"sid","machine":"m1","at":"x"}"#;
+    assert_eq!(parse_pointer_body(v2), Err(reasons::BODY_VERSION));
+    let ctl = br#"{"v":1,"holder_session_id":"sid","machine":"m\u0007","at":"x"}"#;
+    assert_eq!(parse_pointer_body(ctl), Err(reasons::BODY_FIELD));
+    let empty = br#"{"v":1,"holder_session_id":"","machine":"m","at":"x"}"#;
+    assert_eq!(parse_pointer_body(empty), Err(reasons::BODY_FIELD));
+    let mut big = ok.to_vec();
+    big.extend(std::iter::repeat_n(b' ', MAX_POINTER_BYTES));
+    assert_eq!(parse_pointer_body(&big), Err(reasons::BODY_SIZE));
+}
+
+#[test]
+fn shown_escapes_control_characters_and_cuts() {
+    assert_eq!(shown("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
+    assert_eq!(shown(&"x".repeat(1000)).len(), MAX_POINTER_FIELD);
+}

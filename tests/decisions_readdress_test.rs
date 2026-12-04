@@ -834,7 +834,7 @@ fn a_recreated_raiser_doesnt_inherit_an_earlier_pass_up() {
 }
 
 #[test]
-fn open_takes_exactly_one_of_person_and_at_and_writes_nothing() {
+fn open_takes_person_at_or_both_and_writes_nothing() {
     let env = Env::new();
     chain(&env);
     env.escalate("worker", "q1", "session:manager");
@@ -842,10 +842,28 @@ fn open_takes_exactly_one_of_person_and_at_and_writes_nothing() {
 
     let out = env.run(&["decisions", "open"]);
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
-    let out = env.run(&["decisions", "open", "--person", "owner", "--at", "manager"]);
-    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
     let out = env.run(&["decisions", "open", "--at", "nobody"]);
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let out = env.run(&[
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        "manager",
+        "--format",
+        "v2",
+    ]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    // Both together are the fleet read: it answers and records nothing.
+    let out = env.run(&["decisions", "open", "--person", "owner", "--at", "manager"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let both: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(both["v"], 1);
+    assert!(
+        both["items"].is_array() && both["unread"].is_array(),
+        "{both}"
+    );
 
     env.at("director");
     env.open("owner");

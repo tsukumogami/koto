@@ -932,8 +932,8 @@ The three verbs print `key=value` lines on stdout. A refusal (a malformed id, ke
 
 ```bash
 koto session anchor open --harness-session <id> --source <startup|resume|compact|clear|other> \
-  [--process <token>] [--dispatched-by <name>] [--observed-key <key>] \
-  [--workspace <dir>] [--transcript-path <path>]
+  [--process <token>] [--dispatched-by <name>] [--dispatcher-prefix <prefix>] \
+  [--observed-key <key>] [--workspace <dir>] [--transcript-path <path>]
 koto session anchor observe --anchor <name> (--key=<key> | --inherit)
 koto session anchor close --key=<key> --harness-session=<id>
 ```
@@ -944,6 +944,8 @@ koto session anchor close --key=<key> --harness-session=<id>
 - An anchor that reads closed by an observed close stays closed: the open creates the next free successor, `anchor-<id>-s2`, `-s3` and so on, holding a dispatched-by link to the one before it (`successor`). The family's current anchor is the highest suffix contiguous from `-s2` whose link names the one before. A migrated anchor (one whose log records an import) gets a successor the same way.
 - `--source clear` (a `/clear` gives the agent session a new id) looks for the anchor the same process ran before: among `anchor-*` sessions whose log changed since the start time in the token `<host>:<pid>:<epoch-start>`, newest first, the first whose `anchor_started` carries the token's digest. On a match the new anchor holds a dispatched-by link to it and copies its observed marker, and the output adds `previous=<name>` and `inherit_until=<rfc3339>`, three minutes on. No match opens an unlinked anchor.
 - `--source resume` with no anchor of its own looks for a predecessor through hints only: an anchor whose `anchor_started` recorded the same transcript path digest, or else the current anchor of the family whose harness id is the transcript path's stem. On a match the new anchor holds a dispatched-by link to it; it never copies the predecessor's marker. No match opens a fresh anchor. The hint never replaces the name match.
+- `--dispatched-by` falls back to `KOTO_DISPATCHER_ANCHOR` when the flag is absent. `--dispatcher-prefix` names the workspace prefix the dispatcher lives under in the bucket (16 lowercase hex digits); it falls back to `KOTO_DISPATCHER_PREFIX`, then to this anchor's own workspace prefix, and is recorded as `dispatcher_prefix` in `anchor_started` beside `dispatched_by`. A value of the wrong shape is dropped, never refused.
+- Under the cloud backend, an open that creates an anchor with a dispatcher writes its children pointer, `<dispatcher-prefix>/<dispatcher>/ctx/koto/dispatched/<own-prefix>/<anchor>`, holding `{"v":1,"holder_session_id","machine","at"}`, as a create-only write that never replaces one already there. A failed write prints a warning on stderr and the open still succeeds. [decisions open](#decisions-open) follows these pointers across machines.
 - `--dispatched-by` is written as a dispatched-by link only when the open creates an anchor; on a continue it goes into the event alone. `--observed-key` is written as the observed marker, `koto/anchor/observed`, only when the anchor has none.
 - An open that creates an anchor records its origin in that `anchor_started` event: `dispatched` by the `--dispatched-by` name, `none` when the flag is absent or empty, or `unrecorded` with a fixed reason. The dispatcher value never refuses the open: a value over 256 bytes or not a valid session name creates the anchor and records `malformed: not an anchor name`, and one naming the anchor itself (or its family's first anchor) records `self: names this anchor`; neither becomes a link. When the dispatched-by link write fails after the anchor exists, the open appends one `origin_unrecorded` event (`link write failed: store error`, never the store's error text) and still succeeds. `dispatched` records what the starting environment claimed; it isn't authenticated.
 
@@ -2062,11 +2064,12 @@ The index is bucket-wide because a host may hold sessions from several workspace
 
 ### decisions open
 
-Lists open questions across every session in this host's store, for a person or for a position. A question is an `escalate` decision with a typed recipient; it is open while it is in effect and no closing entry that counts targets it (see [decisions answer](#decisions-answer)). Open, and who a question waits on, are worked out each time the command runs, and the command records nothing. It takes exactly one of `--person` and `--at`; both or neither is a usage error (exit 2).
+Lists open questions across every session in this host's store, for a person or for a position. A question is an `escalate` decision with a typed recipient; it is open while it is in effect and no closing entry that counts targets it (see [decisions answer](#decisions-answer)). Open, and who a question waits on, are worked out each time the command runs, and the command records nothing. It takes `--person`, `--at`, or both together (the fleet read below); neither is a usage error (exit 2). `--format` takes only `v1`; any other value exits 2.
 
 ```bash
 koto decisions open --person <handle>
 koto decisions open --at <session-or-anchor>
+koto decisions open --person <handle> --at <session-or-anchor> [--format v1]
 ```
 
 ```json
@@ -2078,6 +2081,14 @@ Every element carries `need` (see [needs and labels](#needs-and-labels)), `recip
 `--person` lists the questions whose `addressee` is `person:<handle>`, so a question shows for a person only while it waits on that person. It follows no link: a question is listed whatever its session's parent, anchor or chain.
 
 `--at` lists, once each, the open questions raised in the named session or anchor, waiting on it now, or raised in a session below it. The position includes the sessions it continues through `--continues ... --supersede`. A session is directly below the dispatcher `koto session origin` reports for it and below the anchor holding it (below both when it has both), and "below" goes down any number of those links, matched by session name. Each element adds `relation`: `raised`, `addressee`, `both`, or `below` when the question only comes from a session below. The response names the position as `"at"` in place of `"person"`. An `--at` naming no session or anchor exits 2. Questions are ordered by time, then session name and id. An `escalate` recipient is typed as `session:<name>`, `anchor:<name>` or `person:<handle>`; `decisions show` and `decisions list --format v1` return it as `recipient` beside the stored decision, and a recipient recorded with none of the prefixes reads as `{"typed":false,"value":"<as stored>"}` and is never a person's question.
+
+**The fleet read.** `--person` with `--at` lists the questions waiting on `person:<handle>` that were raised at the position or below it in the fleet tree, which can span several machines sharing one bucket. Below the position locally means what it means for `--at`. Under the cloud backend the read also follows the children pointers anchors write when they're created with a dispatcher (see [session anchor](#session-anchor)): level by level, `<dispatcher-prefix>/<dispatcher>/ctx/koto/dispatched/<child-prefix>/<child>`, each holding `{"v":1,"holder_session_id","machine","at"}`. A pointer counts only when the child's own state file in the bucket carries the same session id and its creating `anchor_started` names this dispatcher and prefix, so a pointer planted under the wrong parent is dropped without a word. A pointer whose key or body fails validation (a prefix other than 16 lowercase hex digits, a name failing the session-name rule, control characters, a body over 4096 bytes or not the expected JSON) never stops the read. Each name is visited once, so a cycle ends.
+
+```json
+{"v":1,"items":[{"identity":"58eabc99-.../000000000001","question":"Postgres or SQLite for the cache?","raised_by":"anchor-child","machine":"build-2","age_seconds":42,"waiting_on":"person:owner","kind":null,"raiser_ended":false,"key":null,"links":[]}],"unread":[]}
+```
+
+Each item names the raiser, the machine its pointer named (this machine for a session in the local store), the question's age in whole seconds and `raiser_ended`, true once the raiser was cancelled or its anchor reads closed. `kind`, `key` and `links` are placeholders, null or empty for now. `unread` lists every part of the tree the read couldn't take, as `{"machine","part","reason"}`, with `machine` reading `machine not known` when no pointer named one; when the bucket can't be reached, the position's children are named there rather than left out, so an empty `items` with an empty `unread` always means nothing is waiting. A position naming no session or anchor in the local store exits 2 with the same message as `--at`.
 
 ### decisions answer
 

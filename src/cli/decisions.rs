@@ -2115,6 +2115,67 @@ pub fn handle_readdress(
     Ok(())
 }
 
+/// Refuse a `decisions open --format` other than `v1`.
+pub fn check_open_format(format: Option<&str>) {
+    if format.is_some_and(|f| f != "v1") {
+        refuse(
+            "decisions open",
+            &DecisionError::invalid("format", "--format takes v1"),
+        );
+    }
+}
+
+/// `koto decisions open --person <handle> --at <session-or-anchor>`: the
+/// questions waiting on the person that were raised at or below the
+/// position in the fleet tree, with every part of it the read couldn't
+/// take ([`crate::decisions::fleet::open_fleet`]).
+pub fn handle_open_fleet(backend: &Backend, person: &str, at: &str) -> Result<()> {
+    check_person(person);
+    check_position(backend, at);
+    let out =
+        serde_json::to_string(&crate::decisions::fleet::open_fleet(backend, person, at).to_json())?;
+    crate::read_deadline::settle();
+    println!("{out}");
+    Ok(())
+}
+
+/// Refuse a `decisions open --person` that isn't a handle.
+fn check_person(person: &str) {
+    if decider::check_handle("person", person).is_err() {
+        refuse(
+            "decisions open",
+            &DecisionError::invalid(
+                "person",
+                format!(
+                    "--person takes a handle of 1 to {} bytes with no control characters",
+                    decider::MAX_HANDLE_BYTES
+                ),
+            ),
+        );
+    }
+}
+
+/// Refuse a `decisions open --at` that names no session or anchor in the
+/// local store.
+fn check_position(backend: &Backend, at: &str) {
+    const COMMAND: &str = "decisions open";
+    if crate::discover::validate_workflow_name(at).is_err() {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid("at", "--at takes a session or anchor name"),
+        );
+    }
+    if !chain::session_present(backend, at) {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "at",
+                format!("no session or anchor named '{at}' in the local store"),
+            ),
+        );
+    }
+}
+
 /// `koto decisions open --at <session-or-anchor>`: the questions open at a
 /// position, across every session in the local store.
 pub fn handle_open_at(backend: &Backend, at: &str) -> Result<()> {

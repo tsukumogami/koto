@@ -379,6 +379,7 @@ mod tests {
             source: Source::Startup,
             process: None,
             dispatched_by: None,
+            dispatcher_prefix: None,
             observed_key: Some("k1".to_string()),
             workspace: None,
             transcript_path: None,

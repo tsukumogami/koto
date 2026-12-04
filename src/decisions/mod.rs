@@ -35,6 +35,7 @@ pub mod attempts;
 pub mod body;
 pub mod chain;
 pub mod decider;
+pub mod fleet;
 pub mod gate_pass;
 pub mod history;
 pub mod marker;

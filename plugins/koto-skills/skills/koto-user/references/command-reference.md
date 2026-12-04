@@ -20,6 +20,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto review record` | Runner — a skill recording a document review as telemetry |
 | `koto decisions record` | Runner — primary |
 | `koto decisions list` | Runner — primary |
+| `koto decisions open` | Coordinators — the questions waiting on a person or at a position, and with both, across the fleet tree below the position |
 | `koto decisions attempts` | Coordinators — whether a session tried a question before passing it up, and which provisional decisions still await review |
 | `koto session dir` | Runner — primary |
 | `koto session list` | Runner — primary |
@@ -769,6 +770,26 @@ Returns decisions for the current epoch only. Decisions recorded before the last
 
 ---
 
+## koto decisions open
+
+```
+koto decisions open --person <handle>
+koto decisions open --at <session-or-anchor>
+koto decisions open --person <handle> --at <session-or-anchor> [--format v1]
+```
+
+Lists open questions (`escalate` decisions with a typed recipient that nothing has closed) and records nothing. `--person` alone lists those waiting on `person:<handle>` in this host's store; `--at` alone lists those raised at, waiting on, or raised below a session or anchor. Neither exits 2.
+
+Both together is the fleet read a coordinator uses to see what waits on a person anywhere under its position, across machines sharing the bucket:
+
+```json
+{"v":1,"items":[{"identity":"<session-id>/000000000001","question":"Postgres or SQLite?","raised_by":"anchor-child","machine":"build-2","age_seconds":42,"waiting_on":"person:owner","kind":null,"raiser_ended":false,"key":null,"links":[]}],"unread":[{"machine":"machine not known","part":"children of <prefix>/<anchor>","reason":"..."}]}
+```
+
+Under the cloud backend it follows the children pointers anchors write when created with a dispatcher (see `koto session anchor` below), plus the sessions below the position in this host's store. A pointer counts only when the child's own record names this dispatcher. `unread` names each part of the tree the read couldn't take (an unreachable bucket, a pointer failing validation) with its machine, or `machine not known`; read a non-empty `unread` as "there may be more", never as nothing waiting. `kind`, `key` and `links` are placeholders for now. A position not in the local store exits 2 (`no session or anchor named '<name>' in the local store`), and a `--format` other than `v1` exits 2.
+
+---
+
 ## koto decisions attempts
 
 ```
@@ -1091,14 +1112,14 @@ Under the cloud backend `<session>` also writes a back-reference beside `<pred>`
 ## koto session anchor
 
 ```
-koto session anchor open --harness-session <id> --source <startup|resume|compact|clear|other> [--process <token>] [--dispatched-by <name>] [--observed-key <key>] [--workspace <dir>] [--transcript-path <path>]
+koto session anchor open --harness-session <id> --source <startup|resume|compact|clear|other> [--process <token>] [--dispatched-by <name>] [--dispatcher-prefix <prefix>] [--observed-key <key>] [--workspace <dir>] [--transcript-path <path>]
 koto session anchor observe --anchor <name> (--key=<key> | --inherit)
 koto session anchor close --key=<key> --harness-session=<id>
 ```
 
 An anchor is the session koto keeps for one agent session (`kind: "anchor"`), so that what the agent session opens or ticks under `KOTO_ANCHOR` can name it in a held-by link. You rarely run these by hand: the start hook runs `open` and `observe`, and a workspace's reap command runs `close`. All three print `key=value` lines; a refusal prints `{"error", "command"}` and exits 2, any other failure exits 3, and a failed `open` prints no `anchor=` line. Ids and keys must match `^[A-Za-z0-9_-]{1,128}$`.
 
-- **open** creates or continues `anchor-<id>` under its lock and never reads `KOTO_ANCHOR`. Prints `anchor=<name>`, `opened=new|continued|reopened|successor`, `observed=yes|no`, then `origin=dispatched|none|unrecorded` when the open created the anchor (the origin its `anchor_started` records, which `koto session origin` reads; the `--dispatched-by` value never refuses the open, and a malformed one, a self-naming one or a failed link write records `unrecorded`), and after a `clear` that found the anchor its process ran before, `previous=<name>` and `inherit_until=<rfc3339>`. An anchor that reads closed (or was migrated) gets a successor `anchor-<id>-s2`, `-s3`, ... linked to it. A `resume` with no anchor of its own links to a predecessor found through the transcript path, without copying its marker. `--dispatched-by` becomes a link only when an anchor is created; `--observed-key` becomes the marker only when there is none. Each call appends an `anchor_started` event holding digests of the process token and transcript path, never the values.
+- **open** creates or continues `anchor-<id>` under its lock and never reads `KOTO_ANCHOR`. Prints `anchor=<name>`, `opened=new|continued|reopened|successor`, `observed=yes|no`, then `origin=dispatched|none|unrecorded` when the open created the anchor (the origin its `anchor_started` records, which `koto session origin` reads; the `--dispatched-by` value never refuses the open, and a malformed one, a self-naming one or a failed link write records `unrecorded`), and after a `clear` that found the anchor its process ran before, `previous=<name>` and `inherit_until=<rfc3339>`. An anchor that reads closed (or was migrated) gets a successor `anchor-<id>-s2`, `-s3`, ... linked to it. A `resume` with no anchor of its own links to a predecessor found through the transcript path, without copying its marker. `--dispatched-by` becomes a link only when an anchor is created; `--observed-key` becomes the marker only when there is none. Each call appends an `anchor_started` event holding digests of the process token and transcript path, never the values. With no `--dispatched-by`, open reads `KOTO_DISPATCHER_ANCHOR`. `--dispatcher-prefix` (else `KOTO_DISPATCHER_PREFIX`, else this anchor's own workspace prefix) names the bucket prefix the dispatcher lives under, 16 lowercase hex digits, and is recorded as `dispatcher_prefix` beside `dispatched_by`; a value of another shape is dropped, never refused. Under the cloud backend an open that creates an anchor with a dispatcher also writes a children pointer under the dispatcher, `<dispatcher-prefix>/<dispatcher>/ctx/koto/dispatched/<own-prefix>/<anchor>` (`{"v":1,"holder_session_id","machine","at"}`), create-only; a failed write only warns on stderr. `koto decisions open --person <handle> --at <position>` follows these pointers.
 - **observe** writes the observed marker into the named anchor only: `--key` the key given, `--inherit` the marker of the predecessor its `anchor_started` recorded. A marker already there is kept. Prints `anchor=<name>` and `observed=yes|no`.
 - **close** records `anchor-<id>`, and the anchors that succeeded it after a `/clear` or a resume, each only when its marker equals the key, in a separate close session `<anchor>-closed` (`kind: "anchor-close"`, already finished). It never writes an anchor. Prints `closed=<n>`; a repeat, or nothing matching, prints `closed=0` and exits 0. A child anchor dispatched by the session, or a successor opened because its predecessor was already closed, stays open.
 

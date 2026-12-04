@@ -1752,7 +1752,7 @@ impl CloudBackend {
     /// session with none, as before. The commands that name a session
     /// refuse one with no home before they get here
     /// ([`CloudBackend::check_located`]).
-    pub(super) fn home(&self, id: &str) -> String {
+    pub(crate) fn home(&self, id: &str) -> String {
         self.home_prefix(id)
             .map(|home| home.prefix)
             .unwrap_or_else(|_| self.prefix.clone())
@@ -7636,6 +7636,9 @@ pub mod workspace_read;
 
 #[path = "cloud_continues.rs"]
 mod continues;
+
+#[path = "cloud_fleet.rs"]
+mod fleet;
 
 #[path = "cloud_chain.rs"]
 mod chain;

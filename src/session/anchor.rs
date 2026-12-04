@@ -83,8 +83,10 @@ pub const OBSERVED_KEY: &str = "koto/anchor/observed";
 /// The close session's record of what it closes.
 pub const CLOSE_RECORD_KEY: &str = "koto/anchor-close";
 
-/// The variable naming the running agent session's anchor. koto reads this
-/// one only, never `KOTO_DISPATCHER_ANCHOR`.
+/// The variable naming the running agent session's anchor. The held-by
+/// links and activity events are read from this one only, never
+/// `KOTO_DISPATCHER_ANCHOR`, which only `koto session anchor open` reads,
+/// as its dispatcher when `--dispatched-by` isn't given.
 pub const ANCHOR_ENV: &str = "KOTO_ANCHOR";
 
 /// The idle period's environment override, over the `retention.idle_period`
@@ -762,6 +764,12 @@ pub struct OpenRequest {
     /// refuses over it: a valid name is recorded as `dispatched`, anything
     /// else as `unrecorded` with a fixed reason.
     pub dispatched_by: Option<String>,
+    /// The dispatcher's workspace prefix in the shared bucket, as the
+    /// caller resolved it (`--dispatcher-prefix`, else
+    /// `KOTO_DISPATCHER_PREFIX`, else the anchor's own prefix). Recorded
+    /// on the creating event beside a dispatcher that is recorded, when it
+    /// has the shape of a prefix; otherwise dropped, never refused.
+    pub dispatcher_prefix: Option<String>,
     pub observed_key: Option<String>,
     pub workspace: Option<PathBuf>,
     /// The harness's transcript path.
@@ -1030,6 +1038,7 @@ fn open_locked<S: ContextStore + SessionBackend>(
         predecessor: None,
         reason: None,
         dispatched_by: None,
+        dispatcher_prefix: None,
         origin: None,
     };
 
@@ -1179,6 +1188,14 @@ fn create_anchor<S: ContextStore + SessionBackend>(
     let origin = dispatcher.origin_for(name, base);
     let peer = dispatcher.peer_for(name, base);
     started.dispatched_by = peer.map(str::to_string);
+    // The prefix goes beside a recorded dispatcher only, and only in the
+    // shape the bucket's keys take, so a reader can build a key from it.
+    started.dispatcher_prefix = peer.and(
+        req.dispatcher_prefix
+            .as_deref()
+            .filter(|p| crate::session::fleet::is_workspace_prefix(p))
+            .map(str::to_string),
+    );
     started.origin = Some(origin.clone());
     // A reopened anchor takes the name of one that was removed, and the
     // workflows held under that one lost their pointers with it, so only a

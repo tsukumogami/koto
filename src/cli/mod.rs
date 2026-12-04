@@ -1636,9 +1636,17 @@ pub enum DecisionsSubcommand {
     /// List open questions: in-effect escalations with a typed recipient
     /// that no answer has closed, from every session in the local store.
     /// `--person` lists the ones waiting on a person now; `--at` the ones
-    /// raised at, waiting on, or raised below a session or anchor. Takes
-    /// exactly one of the two. Records nothing
-    #[command(group(clap::ArgGroup::new("open_by").required(true).args(["person", "at"])))]
+    /// raised at, waiting on, or raised below a session or anchor. Both
+    /// together list the questions waiting on the person that were raised
+    /// at the position or below it in the fleet tree, across every machine
+    /// sharing the bucket, as `{v, items, unread}`. Takes at least one of
+    /// the two. Records nothing
+    #[command(group(
+        clap::ArgGroup::new("open_by")
+            .required(true)
+            .multiple(true)
+            .args(["person", "at"])
+    ))]
     Open {
         /// The person's handle
         #[arg(long)]
@@ -1646,6 +1654,9 @@ pub enum DecisionsSubcommand {
         /// The session or anchor whose position to read
         #[arg(long, value_name = "SESSION_OR_ANCHOR")]
         at: Option<String>,
+        /// Output format; `v1` is the only one
+        #[arg(long)]
+        format: Option<String>,
         #[command(flatten)]
         deadline: crate::read_deadline::DeadlineArgs,
     },
@@ -3950,11 +3961,19 @@ pub fn run(app: App) -> Result<()> {
                     refuse_if_superseded(&backend, &recorder, "decisions readdress");
                     decisions::handle_readdress(&backend, &name, &id, readdress)
                 }
-                DecisionsSubcommand::Open { person, at, .. } => match (person, at) {
-                    (Some(person), _) => decisions::handle_open(&backend, &person),
-                    (None, Some(at)) => decisions::handle_open_at(&backend, &at),
-                    (None, None) => unreachable!("clap requires --person or --at"),
-                },
+                DecisionsSubcommand::Open {
+                    person, at, format, ..
+                } => {
+                    decisions::check_open_format(format.as_deref());
+                    match (person, at) {
+                        (Some(person), Some(at)) => {
+                            decisions::handle_open_fleet(&backend, &person, &at)
+                        }
+                        (Some(person), None) => decisions::handle_open(&backend, &person),
+                        (None, Some(at)) => decisions::handle_open_at(&backend, &at),
+                        (None, None) => unreachable!("clap requires --person or --at"),
+                    }
+                }
                 DecisionsSubcommand::Precedent {
                     person,
                     chain,
