@@ -24,6 +24,7 @@
 //! limited read lists is the entry an unlimited read lists for it.
 
 pub mod local;
+pub mod reports;
 pub mod succession;
 pub mod workflow_view;
 
@@ -38,6 +39,7 @@ use crate::engine::types::{
 };
 use crate::template::types::PathTemplate;
 
+pub use reports::{reports, HolderState, Report, Reports, ReportsOptions};
 pub use succession::{holder_chain, Chain, ChainOptions, Join, Member, Stretch};
 pub use workflow_view::{MoveKind, Position, PositionState, Transition};
 
