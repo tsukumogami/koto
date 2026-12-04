@@ -19,13 +19,20 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use koto_session_reader::chain::DISPATCHED_AREA;
+use koto_session_reader::source::CTX_DIR;
+
 use crate::engine::types::StateFileHeader;
 use crate::session::links::{LinkBody, LinkKind, MAX_LINK_BODY_BYTES};
 use crate::session::state_file_name;
 
-/// Path of the directory, below a session's directory, that holds the
-/// pointers to the sessions dispatched from it.
-const DISPATCHED_PARTS: [&str; 3] = ["ctx", "koto", "dispatched"];
+/// The path components, below a session's directory, of the directory that
+/// holds the pointers to the sessions dispatched from it: `ctx/` and the
+/// crate's [`DISPATCHED_AREA`], the one name the reader and this writer
+/// share.
+fn dispatched_parts() -> impl Iterator<Item = &'static str> {
+    std::iter::once(CTX_DIR).chain(DISPATCHED_AREA.split('/'))
+}
 
 /// The most a state file's header line is read up to.
 const MAX_HEADER_BYTES: u64 = 256 * 1024;
@@ -273,7 +280,8 @@ impl ReportsSource for LocalSource {
     }
 
     fn entries(&self, holder: &str) -> Result<Option<Vec<String>>, ()> {
-        let dir = match real_dir_below(&self.base, holder, &DISPATCHED_PARTS) {
+        let parts: Vec<&str> = dispatched_parts().collect();
+        let dir = match real_dir_below(&self.base, holder, &parts) {
             Ok(Some(dir)) => dir,
             Ok(None) => return Ok(None),
             Err(_) => return Err(()),
@@ -287,13 +295,9 @@ impl ReportsSource for LocalSource {
     }
 
     fn pointer(&self, holder: &str, entry: &str) -> Option<String> {
-        let path = self
-            .base
-            .join(holder)
-            .join(DISPATCHED_PARTS[0])
-            .join(DISPATCHED_PARTS[1])
-            .join(DISPATCHED_PARTS[2])
-            .join(entry);
+        let mut path = self.base.join(holder);
+        path.extend(dispatched_parts());
+        path.push(entry);
         let bytes = read_regular(&path, MAX_POINTER_BYTES)?;
         if bytes.len() > MAX_POINTER_BYTES {
             return None;
@@ -331,7 +335,7 @@ impl ReportsSource for LocalSource {
 /// reads as predating the record, so a failure is dropped.
 pub fn make_dispatched_marker(base: &Path, session: &str) {
     let mut dir = base.join(session);
-    dir.extend(DISPATCHED_PARTS);
+    dir.extend(dispatched_parts());
     let _ = fs::create_dir_all(&dir);
 }
 
@@ -382,7 +386,7 @@ mod unix {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    use super::{PointerOut, DISPATCHED_PARTS};
+    use super::{dispatched_parts, PointerOut};
 
     fn c(name: &[u8]) -> Result<CString> {
         CString::new(name).map_err(|_| Error::from(ErrorKind::InvalidInput))
@@ -438,7 +442,7 @@ mod unix {
         // say.
         let opened = (|| -> Result<OwnedFd> {
             let mut dir = open_dir(libc::AT_FDCWD, &c(base.as_os_str().as_bytes())?, false)?;
-            for part in std::iter::once(holder).chain(DISPATCHED_PARTS) {
+            for part in std::iter::once(holder).chain(dispatched_parts().map(|p| -> &str { p })) {
                 dir = open_dir(dir.as_raw_fd(), &c(part.as_bytes())?, true)?;
                 own(&dir)?;
             }

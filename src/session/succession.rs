@@ -20,7 +20,7 @@ use serde::Serialize;
 use crate::session::state_file_name;
 
 /// The most hops one walk takes, backward and forward together.
-pub const MAX_CHAIN_HOPS: usize = 1024;
+pub use koto_session_reader::chain::MAX_CHAIN_HOPS;
 
 /// A forward record on a predecessor naming its successor.
 #[derive(Debug, Clone, PartialEq, Eq)]
