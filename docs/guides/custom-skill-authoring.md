@@ -804,7 +804,15 @@ scripts/run-evals.sh --list
 
 # Re-grade the last run without spending tokens
 scripts/run-evals.sh --validate your-new-skill
+
+# Run on a model other than the default
+EVAL_MODEL=opus scripts/run-evals.sh your-new-skill
 ```
+
+The nested session and every agent it spawns run on `EVAL_MODEL`, sonnet when
+it isn't set. The script always passes the model as `--model` and prints it in
+the run header, so a run never picks up whatever default the host's Claude Code
+settings name.
 
 Running evals needs an `ANTHROPIC_API_KEY` and spawns real Claude sessions, so
 it is a manual step rather than a CI one. What CI does enforce is that every

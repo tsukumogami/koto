@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Proposed
+status: Accepted
 problem: |
   A reader that wants a seat's past and present holders, or the seats that
   report to it, can only get them from koto today by reading every session in
@@ -41,7 +41,57 @@ upstream: docs/briefs/BRIEF-koto-holder-and-reports-reads.md
 
 ## Status
 
-Proposed
+Accepted
+
+## Scope of Acceptance
+
+Accepted for Phases 1 and 5 only. Everything else stays Proposed.
+
+Two reads from this design shipped before it was accepted, both inside the
+koto binary: `koto session chain` (#887, for koto#662) and
+`koto session reports` (#894, for koto#666). Phases 1 and 5 put those walks
+in the `koto_session_reader` crate and give the chain its forward edge for a
+plain `--continues`. The decisions they rest on are accepted here, to the
+extent each phase uses them:
+
+- **Decision 1, the succession record.** Accepted: the local
+  `continued-by` pointer, its `.continued-by-since` stamp, its owed mark and
+  `ensure_backref` repair, dropping or rewriting it on removal, move-aside
+  and relocate, and the walk's rule that a forward hop counts only when the
+  successor's own relation carries the matching session id. koto#890 asks
+  for this pointer. Still open: the rebind `actor` and `driver_changed`
+  (Phase 2).
+- **Decision 2, the dispatch record, read side only.** Accepted: a report
+  counts only when the child's header carries the pointer's session id and
+  the child holds a `dispatched-by` link naming the holder's session id,
+  which is how #894 verifies it. Still open: `holder_session_id` in the link
+  body, the cloud pointer, and the owed mark and ensure step for dispatched
+  pointers (Phase 3).
+- **Decision 4, one walk in the crate.** Accepted: the walk lives in
+  `koto_session_reader::chain` behind the `ChainSource` trait #861 shipped
+  for `koto session workflows`, which the succession and reports reads now
+  share along with its `Stop` names and `ReadError`; `chain::MAX_CHAIN_HOPS`
+  is the one 1024-hop cap and `engine::supersede_chain` imports it;
+  `links::MAX_SUPERSEDE_HOPS` stays at 64; the existing `session chain` and
+  `session reports` verbs call the crate and print what they print today.
+  Still open: `koto session names`, a `--chain` flag on `reports`, the
+  bucket source and the verbs' bucket reads (Phase 6).
+
+Still Proposed, with no code in Phases 1 and 5:
+
+- Decision 3, the assistant session name (Phase 4).
+- Decision 5, the prefetch hint and the bucket source's cache (Phase 6).
+- Decision 6, the since-stamp for dispatched pointers. koto#888 asks which
+  marker decides `predates_record` for reports. Until it is settled, the
+  crate's `reports` reads the rule #894 shipped: a holder whose own init
+  created `ctx/koto/dispatched/` reads `recorded`, and one without it reads
+  `predates_record`. No dispatched stamp is written or read.
+- Phases 2, 3, 4, 6 and 7 in full.
+
+Phase 5 below says which of its fixtures are built from records koto
+already writes and which wait for later phases, and which of koto#810's plan
+notes it settles. The Key Interfaces sketch is amended where Phase 5 builds
+on the module #861 shipped rather than on the sketch.
 
 ## Context and Problem Statement
 
@@ -112,8 +162,9 @@ linked successor instead of rebinding (tsukumogami/shirabe#1738, #1739,
 Six questions shape the design. The first three settle what koto records: at
 succession, at dispatch, and when an assistant session starts. The fourth
 settles how a caller reads it. The last two are choices the architecture makes
-that could have gone another way. None of the first four has been confirmed by
-the owner yet, so each lists the assumptions it rests on.
+that could have gone another way. Each lists the assumptions it rests on.
+Scope of Acceptance says which parts of Decisions 1, 2 and 4 are accepted
+for Phases 1 and 5; the rest of every decision is still proposed.
 
 ### Decision 1: What koto records at succession and on a rebind
 
@@ -586,6 +637,10 @@ answer, sequentially.
 
 ### Decision 6: A since-stamp per local store and per bucket workspace prefix, written by the first dispatched pointer
 
+Not accepted. `koto session reports` (#894) shipped a per-holder marker
+instead, and koto#888 settles which rule holds before any cloud phase or
+backfill ships. Until then the reports read uses the per-holder marker.
+
 The first local `dispatched/` write creates `<sessions>/.dispatched-since`
 create-only, as `.continued-by-since` is. On the cloud, a host's first pointer
 PUT under a workspace prefix also writes `koto-names/_dispatched-since/<prefix>`
@@ -767,6 +822,62 @@ pub enum ReadError {
     Unreadable { category: String, path: String }, // exit 3
 }
 ```
+
+#### What Phase 5 builds on (amended at acceptance)
+
+The sketch above predates the `chain` module #861 shipped for
+`koto session workflows`. Phase 5 extends that module instead of adding a
+second trait, so where the two differ, this subsection wins for Phases 1
+and 5:
+
+- **One trait.** `ChainSource` keeps its shipped methods (`store`, `log`,
+  `link`, `pointers`, `template`, `finished`), each counting what it opens
+  against a `Budget`. Phase 5 adds the reads the succession and reports walks
+  need, with default bodies so an embedding crate's own source still
+  compiles: the header line alone (the walks never read a whole log for a
+  hop they can check by id), a kind's link peers, the `superseded-by`
+  marker, and a name-prefix listing. `stamp` and `prefetch` wait for
+  Decisions 6 and 5.
+- **One set of names.** `PointerArea` gains `ContinuedBy` and `Dispatched`
+  beside `Holds`. The layout constants Phase 1 adds, `CONTINUED_BY_AREA`,
+  `DISPATCHED_AREA` and `CONTINUED_BY_SINCE`, live in this module and koto's
+  writers import them. `DISPATCHED_SINCE` is not defined while koto#888 is
+  open.
+- **One stop type.** The succession walk uses the shipped `Stop`
+  (`hop_cap`, `request_budget`, `broken_hop`, `pointers_predate_record`) and
+  `ReadError`, whose exits (4, 2, 3) the existing verbs already use.
+- **Output types as printed today.** `holder_chain` returns the shape
+  `koto session chain --json` prints (`v`, `store`, `stretches` with
+  `complete`, `stop` and `members` of `name`, `session_id`, `joined_by`,
+  `newest`), and `reports` returns the shape `koto session reports --json`
+  prints for one holder (`v`, `store`, `session`, `session_id`, `state`,
+  `complete`, `unverified`, `reports` of `name`, `session_id`, `at`, `via`).
+  The sketch's member times, end kinds and drivers come with Phases 2-4 and
+  6, as new fields under `v: 1`.
+- **One holder per `reports` call.** `ReportScope::Chain` and the verb's
+  `--chain` come with Phase 6. Until then a program reads a seat's reports
+  by calling `reports` for each member `holder_chain` returns.
+- **`names_with_prefix` locally.** One `readdir` of the sessions directory,
+  keeping entries whose names pass the session-name grammar and start with
+  the prefix, then one `stat` per match for its state log, so a directory
+  that isn't a session is left out. No file is opened. Each entry's
+  `prefix` is `null` and `complete` is true.
+
+koto#810's plan notes, as they bear on Phase 5:
+
+- **`reports()` takes `Limits`**, through an options struct as
+  `session_workflows` does, and spends one `Budget` per call.
+- **`request_budget` is a stop** for both walks: the stretch or holder
+  reads `complete: false` with that stop, and the verb exits 0. The chain
+  walk's default request budget is sized so the 1024-hop cap binds first,
+  so no chain `koto session chain` reads today stops differently.
+- **The helper types** are the shapes listed above; `Want`, `stamp`'s
+  types and the bucket's `NameListing.complete` source come with Phase 6.
+- **The object cap is 4 KiB** per link, pointer or stamp, the cap the
+  shipped module and koto's link reader keep. `Limits` keeps its shipped
+  fields (`hops`, `pointers_per_holder`, `requests`, `bytes`) and gains no
+  `object_bytes` or `fan_out` in Phase 5. The Read cost table's 4 KiB is
+  right; the sketch's 64 KiB is not used.
 
 `pointers` returns one listing of a member's `ctx/koto/`, with the
 `koto/superseded-by` marker when present, so "superseded by whom and when"
@@ -960,6 +1071,12 @@ Deliverables:
 - Local branches of `record_continues` and `ensure_backref`, the stamp, the
   local owed mark, and drop or rewrite on removal, move-aside and relocate,
   with tests for a missing predecessor, a forced failure and a backend switch.
+- Accepted for build. The pointer is written for `koto init --continues`
+  with or without `--supersede`, and for `koto session link --continues`. A
+  failed write warns and leaves the owed mark; it never fails the init or
+  link (koto#890). The succession walk, still in the binary until Phase 5
+  lands in the same pull request, takes a forward hop from the pointer only
+  when the successor's own relation names the predecessor's session id.
 
 ### Phase 2: Driver records
 
@@ -989,7 +1106,8 @@ Deliverables:
 
 ### Phase 5: The walk in the crate
 
-Needs Phases 1-4 for fixtures. Deliverables:
+Needs Phase 1 for the forward hop, and Phases 2-4 for the fixtures listed
+below as waiting. Deliverables:
 - `ChainSource`, `LocalDirSource`'s implementation, `names_with_prefix`,
   `holder_chain`, `reports`, `ReadError` and the output types, tested on a
   1,100-member chain, a 107-holder seat with `_r<N>` and carry gaps, a manager
@@ -997,6 +1115,37 @@ Needs Phases 1-4 for fixtures. Deliverables:
   before each stamp, and an unnamed holder.
 - STABILITY.md's store read surface: link keys and fields, both pointer areas,
   both stamps and the event fields, pinned by the layout literals test.
+
+Accepted for build, built together with Phase 1, in the shape "What Phase 5
+builds on" gives. `koto session chain` and `koto session reports` call the
+crate over `LocalDirSource` and keep their output, stops and exits. The
+walks move into the crate; whether `src/session/succession.rs` and
+`src/session/reports.rs` stay behind as re-exports is a build choice. The
+pointer writers stay in koto, because the crate never writes.
+
+Of the fixtures above, these are built from records koto already writes
+(links, the supersede marker and fence, the per-holder `dispatched/`
+directory and its pointers, and Phase 1's `continued-by` pointer and
+stamp):
+
+- a 1,100-member chain, which stops at `hop_cap`;
+- a 107-holder seat with `_r<N>` reopens and carry gaps, read as several
+  stretches from the names `names_with_prefix` returns;
+- a manager with three workers and one forged pointer;
+- a worker with no reports;
+- a holder from before the `continued-by` stamp, and a holder with no
+  `dispatched/` directory.
+
+These wait: an unnamed holder (Phase 4's `harness_name`), drivers of any kind
+(Phase 2), holders before a dispatched stamp (Decision 6, koto#888), and
+anything read from the bucket (Phase 6).
+
+STABILITY.md promises, in this phase, what the crate now reads: the
+`continues` and `dispatched-by` link keys and the body fields the walks use,
+the `superseded-by` marker, the `session_superseded` fence fields, the
+`continued-by` and `dispatched/` pointer areas and the `.continued-by-since`
+stamp, each pinned by the layout literals test. The dispatched stamp and
+the new event fields are promised with the phases that write them.
 
 ### Phase 6: The verbs and the bucket source
 

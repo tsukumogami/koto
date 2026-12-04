@@ -35,8 +35,10 @@ use crate::engine::persistence::{superseded_by_in_log, SupersedeFence};
 use crate::engine::types::ValidatedSessionId;
 use crate::session::state_file_name;
 
-/// The most supersede hops [`newest_member`] follows before it gives up.
-pub const MAX_CHAIN_HOPS: usize = 1024;
+/// The most supersede hops [`newest_member`] follows before it gives up:
+/// the crate's one chain cap, so `koto session chain` and this walk stop
+/// at the same length.
+pub use koto_session_reader::chain::MAX_CHAIN_HOPS;
 
 /// A name a fence carries that is safe to build a path from and to ring.
 fn usable_name(name: &str) -> bool {

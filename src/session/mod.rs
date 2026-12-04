@@ -4,6 +4,7 @@ pub mod chain_source;
 pub mod cloud;
 pub mod context;
 pub mod context_log;
+pub mod continued_by;
 pub mod continues_bucket;
 pub mod duration;
 pub mod fence_state;
@@ -27,7 +28,6 @@ pub mod remote_feed;
 pub mod reports;
 pub use koto_session_reader::session::row;
 pub mod state_log;
-pub mod succession;
 pub mod summary;
 pub mod sync;
 pub mod sync_stamp;
@@ -1074,11 +1074,13 @@ impl Backend {
     /// the back-reference its continues relation calls for when one is owed
     /// (a relation recorded under the local backend, or by an earlier
     /// build, or under another name). A failure warns and keeps the
-    /// relation out of the session's pushes. The local backend writes no
-    /// back-reference.
+    /// relation out of the session's pushes. Under the local backend, the
+    /// pointer beside its predecessor a failed write left owed
+    /// ([`continued_by::ensure`]): one `stat` when nothing is owed.
     pub fn ensure_backref(&self, id: &str) {
-        if let Backend::Cloud(b) = self {
-            b.ensure_backref(id);
+        match self {
+            Backend::Local(b) => continued_by::ensure(b.base_dir(), id),
+            Backend::Cloud(b) => b.ensure_backref(id),
         }
     }
 
@@ -1238,7 +1240,12 @@ impl SessionBackend for Backend {
 
     fn cleanup(&self, id: &str) -> anyhow::Result<()> {
         match self {
-            Backend::Local(b) => b.cleanup(id),
+            Backend::Local(b) => {
+                // The pointer it left beside its predecessor goes first; the
+                // cloud backend drops its bucket back-reference the same way.
+                continued_by::drop_own(b.base_dir(), id);
+                b.cleanup(id)
+            }
             Backend::Cloud(b) => b.cleanup(id),
         }
     }
@@ -1362,7 +1369,11 @@ impl SessionBackend for Backend {
     fn relocate(&self, from: &str, to: &str) -> anyhow::Result<()> {
         refuse_move_in_flight(self, from)?;
         match self {
-            Backend::Local(b) => b.relocate(from, to),
+            Backend::Local(b) => {
+                b.relocate(from, to)?;
+                continued_by::after_rename(b.base_dir(), from, to);
+                Ok(())
+            }
             Backend::Cloud(b) => b.relocate(from, to),
         }
     }
@@ -1377,14 +1388,22 @@ impl SessionBackend for Backend {
     fn relocate_checked(&self, from: &str, to: &str) -> anyhow::Result<()> {
         refuse_move_in_flight(self, from)?;
         match self {
-            Backend::Local(b) => b.relocate_checked(from, to),
+            Backend::Local(b) => {
+                b.relocate_checked(from, to)?;
+                continued_by::after_rename(b.base_dir(), from, to);
+                Ok(())
+            }
             Backend::Cloud(b) => b.relocate_checked(from, to),
         }
     }
 
     fn relocate_local_only(&self, from: &str, to: &str) -> anyhow::Result<()> {
         match self {
-            Backend::Local(b) => b.relocate_local_only(from, to),
+            Backend::Local(b) => {
+                b.relocate_local_only(from, to)?;
+                continued_by::after_rename(b.base_dir(), from, to);
+                Ok(())
+            }
             Backend::Cloud(b) => b.relocate_local_only(from, to),
         }
     }

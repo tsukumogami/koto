@@ -1380,7 +1380,12 @@ directory. koto runs it only when it is a regular file, not a symlink,
 that the current user owns, with an execute bit and no write bit for group
 or others, and when every directory from it up to `/` is owned by the user
 or by root and writable by nobody else. A file that fails any of these is
-never run, and nothing says so. Setting `FLEET_EVENT_SINK=off` in the
+never run, and no command's output says so. To find out, run
+`koto config sink`: it runs the same checks and says whether koto will run
+the sink, and when it won't, which path failed and why (its owner, its mode,
+a symlink, or not a regular file), or that no sink is installed or sending
+is off. It never runs the sink and writes nothing; `--json` gives the same
+answer as fields. Setting `FLEET_EVENT_SINK=off` in the
 environment turns sending off; koto reads no other value of that variable,
 and no variable can point it at another program.
 

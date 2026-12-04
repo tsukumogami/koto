@@ -271,7 +271,8 @@ fn a_supersede_chain_reads_the_same_from_every_member() {
     assert_eq!(newest, [false, false, true]);
     assert_eq!(from_a["v"], 1);
     assert_eq!(from_a["store"], "local");
-    assert_stop(&from_a, "pointers_predate_record");
+    assert_eq!(from_a["stretches"][0]["complete"], true, "{from_a}");
+    assert_eq!(from_a["stretches"][0]["stop"], Value::Null, "{from_a}");
     assert_eq!(
         from_a["stretches"][0]["members"][1]["session_id"],
         env.session_id("b")
@@ -287,7 +288,7 @@ fn a_supersede_chain_reads_the_same_from_every_member() {
         .map(|l| l.split_whitespace().next().unwrap())
         .collect();
     assert_eq!(firsts, ["a", "b", "c"]);
-    assert!(text.contains("stop: pointers_predate_record"), "{text}");
+    assert!(!text.contains("stop:"), "{text}");
 }
 
 #[test]
@@ -329,17 +330,18 @@ fn a_forged_cycle_ends_as_a_broken_hop() {
 }
 
 #[test]
-fn a_continues_only_pair_stops_at_the_records() {
+fn a_continues_only_pair_reads_forward_from_the_pointer() {
     let env = Env::new();
     env.init("p");
     env.successor("p", "q", false);
     let from_q = env.chain("q");
     assert_eq!(member_names(&from_q), ["p", "q"]);
     assert_eq!(member_joins(&from_q), [Value::Null, "continues".into()]);
-    assert_stop(&from_q, "pointers_predate_record");
+    assert_eq!(from_q["stretches"][0]["complete"], true, "{from_q}");
+    assert_eq!(from_q["stretches"][0]["stop"], Value::Null, "{from_q}");
     let from_p = env.chain("p");
-    assert_eq!(member_names(&from_p), ["p"]);
-    assert_stop(&from_p, "pointers_predate_record");
+    assert_eq!(member_names(&from_p), ["p", "q"]);
+    assert_eq!(from_p, from_q);
 }
 
 #[test]
@@ -508,7 +510,11 @@ mod no_scan {
                     let ev: libc::inotify_event =
                         unsafe { std::ptr::read_unaligned(buf[at..].as_ptr().cast()) };
                     assert_eq!(ev.mask & libc::IN_Q_OVERFLOW, 0, "inotify queue overflowed");
-                    if ev.mask & libc::IN_OPEN != 0 {
+                    // The store's successor stamp, read once at the newest
+                    // member, is the one open outside the chain a read makes.
+                    let name = &buf[at + HEAD..at + HEAD + ev.len as usize];
+                    let name = name.split(|b| *b == 0).next().unwrap_or_default();
+                    if ev.mask & libc::IN_OPEN != 0 && name != b".continued-by-since".as_slice() {
                         opened += 1;
                     }
                     at += HEAD + ev.len as usize;

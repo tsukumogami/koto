@@ -23,6 +23,9 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+# The runner's default model is under test, so a caller's EVAL_MODEL must not
+# leak in; the cases that set one do it themselves.
+unset EVAL_MODEL
 
 pass=0
 fail=0
@@ -225,6 +228,45 @@ else not_ok "session runs from the repo root" "$LOG"; fi
 if [ -s "$(find "$WORK/plugins/stub-plugin/skills/skill-a/evals/workspace" -name runner_session.jsonl | sort | tail -n1)" ]; then
   ok "transcript is kept in the iteration directory"
 else not_ok "transcript is kept in the iteration directory"; fi
+
+# --- the model ----------------------------------------------------------------
+# With no EVAL_MODEL the runner's named default reaches the nested session, so
+# it never falls back to the host's settings default.
+if [ "$(flag --model)" = sonnet ]; then ok "with no EVAL_MODEL, --model sonnet is passed"
+else not_ok "with no EVAL_MODEL, --model sonnet is passed" "$LOG"; fi
+expect_out "with no EVAL_MODEL, the run header names sonnet" "^  Model: sonnet$"
+
+export EVAL_MODEL=claude-opus-4-5
+run_runner "skill-a:pass" skill-a
+unset EVAL_MODEL
+LOG=$(head -n1 "$STUB_LOG")
+expect_rc "a run with EVAL_MODEL set passes" 0
+if [ "$(flag --model)" = claude-opus-4-5 ]; then ok "EVAL_MODEL reaches the session as --model"
+else not_ok "EVAL_MODEL reaches the session as --model" "$LOG"; fi
+expect_out "the run header names EVAL_MODEL" "^  Model: claude-opus-4-5$"
+
+export EVAL_MODEL=claude-opus-4-5
+run_runner "skill-a:pass,skill-b:pass" --all
+unset EVAL_MODEL
+if [ "$(wc -l <"$STUB_LOG" | tr -d ' ')" -ge 2 ] \
+   && [ -z "$(python3 -c 'import json,sys
+for line in open(sys.argv[1]):
+    a = json.loads(line)["argv"]
+    if "--model" not in a or a[a.index("--model") + 1] != "claude-opus-4-5":
+        print("missing")' "$STUB_LOG")" ]; then
+  ok "--all passes EVAL_MODEL to every skill's session"
+else not_ok "--all passes EVAL_MODEL to every skill's session" "$(cat "$STUB_LOG")"; fi
+
+export EVAL_MODEL="--dangerously-skip-permissions"
+run_runner "skill-a:pass" skill-a
+unset EVAL_MODEL
+expect_rc "an EVAL_MODEL that is not a model name is a usage error" 1
+expect_out "the bad EVAL_MODEL is explained" "EVAL_MODEL must be a model name"
+if [ ! -s "$STUB_LOG" ]; then ok "a bad EVAL_MODEL starts no session"
+else not_ok "a bad EVAL_MODEL starts no session" "$(cat "$STUB_LOG")"; fi
+
+run_runner "" --help
+expect_out "usage names EVAL_MODEL and its default" "EVAL_MODEL .*default: sonnet"
 
 # --- --all ------------------------------------------------------------------
 run_runner "skill-a:pass,skill-b:pass" --all

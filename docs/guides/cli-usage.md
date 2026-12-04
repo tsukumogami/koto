@@ -910,7 +910,7 @@ koto init coord-2 --template ./coordinate.md --continues coord-1
 koto session link takeover-7 --continues stalled-3
 ```
 
-`--continues <pred>` writes one relation, the context key `koto/links/continues/<pred>`, into the successor's own context and nowhere else, in the command that creates the session (`koto init`, before the session is reported) or later on an open session (`koto session link`). Nothing reads `KOTO_ANCHOR`, `KOTO_AUTHORITY`, a request leg or a dispatcher, so a coordinator's successor, an operator by hand and an unrelated agent session record it the same way, and the relation grants no authority. Its value records the predecessor's name, session id and workspace path, its bucket prefix (`null` under the local backend) and the successor's own session id:
+`--continues <pred>` writes one relation, the context key `koto/links/continues/<pred>`, into the successor's own context, in the command that creates the session (`koto init`, before the session is reported) or later on an open session (`koto session link`). Nothing reads `KOTO_ANCHOR`, `KOTO_AUTHORITY`, a request leg or a dispatcher, so a coordinator's successor, an operator by hand and an unrelated agent session record it the same way, and the relation grants no authority. Its value records the predecessor's name, session id and workspace path, its bucket prefix (`null` under the local backend) and the successor's own session id:
 
 ```json
 {"v":1,"session":"coord-1","session_id":"3f2c...","workspace":"/home/me/repo","prefix":null,"holder_session_id":"9a1b...","at":"2026-10-25T18:01:02.000Z"}
@@ -921,6 +921,8 @@ koto session link takeover-7 --continues stalled-3
 A session continues at most one predecessor; a predecessor can have any number of successors. Recording the relation the session already holds changes nothing and exits 0 (`"written": false`). It exits 2 and writes nothing for a name that fails the session-name rule or is the successor's own, a name with no session, an anchor or an anchor's close record, and a successor that already continues another session. A running, finished or pinned predecessor may be named. `koto init --continues` checks the predecessor before it creates anything, so a refused one leaves no session behind.
 
 Under the cloud backend the successor also writes a back-reference beside its predecessor, `<prefix>/<pred>/ctx/koto/continued-by/<own prefix>/<session>`, so every host sharing the bucket finds the relation. It is written first: a bucket that can't be listed, a back-reference the bucket doesn't confirm (no write access to the predecessor's prefix, say), or a relation whose push fails exits 3, and nothing is left behind, so running the command again works. The [session retention guide](session-retention.md#the-continues-relation-in-the-bucket) says what a removal reads and what it needs.
+
+Under the local backend the successor leaves a pointer beside its predecessor instead, `<pred>/ctx/koto/continued-by/<prefix>/<session>`, holding the successor's session id, so [`koto session chain`](#session-chain) can read the chain forward from the predecessor. It is written after the relation; if it can't be written, the command warns on stderr and still exits 0, and the successor's next tick writes it. A predecessor whose `ctx` directory is gone gets none. The pointer goes when the successor is removed and moves when it is moved aside. It keeps nothing: retention reads only the successor's own relation.
 
 What the relation keeps, and how each removal reports it, is in the [session retention guide](session-retention.md#the-continues-relation).
 
@@ -1047,15 +1049,19 @@ Prints the succession chain a session belongs to, oldest first, from any member 
 koto session chain <name> [--json]
 ```
 
-The walk goes backward through each member's continues link and forward through each member's supersede records: the `koto/superseded-by` marker, or the `session_superseded` fence in the member's log when the marker is gone. It reads only the chain's own members under the local sessions directory. It never lists the directory and writes nothing, so its cost grows with the chain and not with the store. It builds no backend, so it never migrates or renames anything in the store. It reads this host's local store only: under the cloud backend that is this host's local mirror, the directory `koto session dir --json` reports as `sessions`, and it doesn't ask the bucket.
+The walk goes backward through each member's continues link and forward through each member's supersede records: the `koto/superseded-by` marker, or the `session_superseded` fence in the member's log when the marker is gone. A member with neither is followed forward through the pointer its successor left beside it, `ctx/koto/continued-by/<prefix>/<successor>`, which koto writes under the local backend when a session is started or linked with `--continues`. The hop counts only when the pointer's id is the successor's own id and the successor's continues link records this member's id. It reads only the chain's own members under the local sessions directory, and the store's `.continued-by-since` stamp once. It never lists the directory and writes nothing, so its cost grows with the chain and not with the store. It builds no backend, so it never migrates or renames anything in the store. It reads this host's local store only: under the cloud backend that is this host's local mirror, the directory `koto session dir --json` reports as `sessions`, and it doesn't ask the bucket.
 
 `--json` prints `{"v": 1, "store": "local", "stretches": [...]}`. Each stretch has `complete`, `stop` and `members`, and each member has `name`, `session_id`, `joined_by` (`supersede`, `continues`, or `null` for the oldest) and `newest`. Text prints one line per member (name, join, `newest` on the last) and a `stop:` line when the stretch has one.
 
 `stop` says why a stretch isn't known to be complete, and `complete` is `false` whenever it is set:
 
 - `broken_hop`: a record names a name that isn't a session name, a session that is missing or unreadable, one already seen (a cycle), or one whose id differs from the id the record carries, or a forward record (marker) that can't be read. A successor whose header has no session id is also a broken hop. A predecessor whose header has no id (written before v0.9.0) is accepted by name when the link recorded no id. The members reached before it are kept.
+  A member with more than one successor pointer (two sessions continuing it), or a pointer that doesn't verify, is also a broken hop; the read leaves the pointer as it is.
 - `hop_cap`: the walk took 1024 hops.
-- `pointers_predate_record`: the newest member has no forward record. A successor started with `--continues` alone isn't recorded on its predecessor, so the newest member is the newest one the records show.
+- `request_budget`: the read reached its limit of objects or bytes before the chain ended. A chain of any length koto wrote reaches `hop_cap` first.
+- `pointers_predate_record`: the newest member was created before the store's `.continued-by-since` stamp, or the store has none. koto records a successor beside its predecessor only from the first one it recorded in this store on, so an older successor may be missing and the newest member is the newest one the records show. koto writes no stamp into the cloud backend's local mirror.
+
+A pointer koto couldn't write (a permissions error beside the predecessor, say) is owed: the command that recorded the relation warns and still exits 0, and the successor's next tick writes it. Until then the predecessor reads as the newest member of a complete chain.
 
 Exit codes: 0 for every printed chain, stops included; 2 for a name that isn't a valid session name; 3 when the session can't be read; 4 when no such session exists (the error JSON on stderr carries `unknown`).
 
@@ -1140,7 +1146,7 @@ With `--json` it prints one pretty-printed object:
 
 Each report has `name`, `session_id` (the reported session's own id), and `at` and `via` from its verifying dispatched-by link (`null` when the link has none). `via` says how the link was written: `init`, `link`, `leg`. Reports are sorted by name. Without `--json`, each report prints as one line, `name  via  at`, with `-` for a missing field, then `state: predates_record` for a session that predates the record and `unverified: <n>` when `n` is above zero.
 
-`state` is `recorded` when the session was created by a koto that gives each new local session a directory for these pointers, and `predates_record` when it wasn't; a session that predates the record lists nothing, whatever was dispatched from it. On a `recorded` session an empty list means none recorded, not none dispatched: a session dispatched by an older koto, one dispatched without a dispatcher name, or one started on another host leaves no pointer. `complete` is true only for a recorded session with nothing unverified.
+`state` is `recorded` when the session was created by a koto that gives each new local session a directory for these pointers, and `predates_record` when it wasn't; a session that predates the record lists nothing, whatever was dispatched from it. On a `recorded` session an empty list means none recorded, not none dispatched: a session dispatched by an older koto, one dispatched without a dispatcher name, or one started on another host leaves no pointer. `complete` is true only for a recorded session with nothing unverified and no `stop`. A read cut short carries `"stop": "request_budget"` (and the text a `stop: request_budget` line): the session has more than 1,000 pointers, or the read reached its limit of objects or bytes, so the list may be missing reports. The key is left out of a read that wasn't cut.
 
 Only sessions of this host's local store are recorded, and the pointer is written only when the dispatcher is a session of that same store. Under the cloud backend the command reads this host's local copy of the store; no pointer is written for a cloud-backed session. Anyone who can write the store can plant a pointer, so a report is what the named session says about itself, not an authenticated fact.
 
@@ -1798,6 +1804,20 @@ Stops applying the project config in the current directory.
 ```bash
 koto config untrust
 ```
+
+#### config sink
+
+Says whether koto will run the event sink (see [Sent copy](../reference/run-journal.md#sent-copy)), and when it won't, why.
+
+```bash
+koto config sink
+koto config sink --json
+```
+
+It runs the same checks the sender runs and prints one line: `accepted`, `not_installed`, `refused` with the path that failed and what was wrong with it (its owner, its mode, a symlink, or not a regular file), or `off` when `FLEET_EVENT_SINK=off` is set. On a host that isn't Unix it prints `unavailable`, since the sender doesn't run there. It never runs the sink and writes nothing, and it exits 0 whatever the answer.
+
+**Optional flags:**
+- `--json` -- The same answer as one object: `status`, `message`, and `sink`, `path`, `reason`, `mode`, `owner`, `error` or `variable` as they apply.
 
 #### config list
 

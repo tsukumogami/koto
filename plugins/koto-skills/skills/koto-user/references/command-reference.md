@@ -54,6 +54,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto context list` | Runner — primary |
 | `koto context history` | Runner — when a script checks how a key came to hold its value |
 | `koto config get/set/unset/list` | Runner — setup only |
+| `koto config sink` | Operator — why no records reach the event sink |
 | `koto decider answer` | Runner — primary, when a decider-check criterion waits on your answer |
 | `koto decider report` | Maintainer — decider promotion |
 | `koto template compile` | Author (brief mention) |
@@ -1169,7 +1170,7 @@ The link's value is `{"v":1,"session":"<name>","session_id":"<id or null>","work
 koto session link <session> --continues <pred> [--continues-from <workspace>]
 ```
 
-Records that `<session>` continues `<pred>`, its predecessor: one key, `koto/links/continues/<pred>`, in `<session>` only. Use it when a session takes over another's work (a successor coordinator, a takeover of a stalled run), or pass `--continues <pred>` to `koto init` to record it as the session is created. It needs no anchor, authority, request leg or dispatcher, and grants no authority. While `<session>`, or any session continuing it, is pinned, alive or within its own `retention.keep`, every removal by rule keeps `<pred>` and names the keeper; nothing earlier keeps anything later, and no hierarchy changes. Prints `{"name", "kind": "continues", "peer", "written"}`. A session continues at most one predecessor. Exits 2, writing nothing, for a predecessor name that fails the session-name rule or is `<session>` itself, no session with that name, an anchor or close record, and a session already continuing a different predecessor. Recording the same relation again prints `"written": false`, exit 0.
+Records that `<session>` continues `<pred>`, its predecessor: one key, `koto/links/continues/<pred>`, in `<session>`. Under the local backend it also leaves a pointer beside `<pred>`, `ctx/koto/continued-by/<prefix>/<session>`, that `koto session chain` reads forward from; a pointer that can't be written warns on stderr, still exits 0, and is written on the successor's next tick. Use it when a session takes over another's work (a successor coordinator, a takeover of a stalled run), or pass `--continues <pred>` to `koto init` to record it as the session is created. It needs no anchor, authority, request leg or dispatcher, and grants no authority. While `<session>`, or any session continuing it, is pinned, alive or within its own `retention.keep`, every removal by rule keeps `<pred>` and names the keeper; nothing earlier keeps anything later, and no hierarchy changes. Prints `{"name", "kind": "continues", "peer", "written"}`. A session continues at most one predecessor. Exits 2, writing nothing, for a predecessor name that fails the session-name rule or is `<session>` itself, no session with that name, an anchor or close record, and a session already continuing a different predecessor. Recording the same relation again prints `"written": false`, exit 0.
 
 Under the cloud backend `<session>` also writes a back-reference beside `<pred>` in the bucket (under `<pred>`'s workspace prefix, which `--continues-from` names), first, so a host that never pulled `<session>` still keeps `<pred>`. A bucket that can't be read to look `<pred>` up, a back-reference the bucket doesn't confirm (no write access to `<pred>`'s workspace, say), or a relation whose push fails exits 3 and leaves nothing behind: run the same command again. A session bound to another directory's workspace exits 2.
 
@@ -1255,7 +1256,7 @@ A stale anchor is a report and nothing more: koto never closes an observed ancho
 koto session chain <name> [--json]
 ```
 
-Prints the succession chain `<name>` belongs to, oldest first, from any member: backward through continues links, forward through supersede markers and fences. Read-only; it reads only the chain's own members in the local sessions directory. `--json` prints `{"v", "store", "stretches"}`, each stretch with `complete`, `stop` and `members` (`name`, `session_id`, `joined_by`, `newest`). `stop` is `broken_hop`, `hop_cap` or `pointers_predate_record`; a successor started with `--continues` alone isn't recorded on its predecessor, so the newest member is the newest one the records show. Exits 0 for every printed chain, 2 for a bad name, 3 when the session can't be read, 4 when it doesn't exist.
+Prints the succession chain `<name>` belongs to, oldest first, from any member: backward through continues links, forward through supersede markers and fences, else through the pointer a `--continues` successor leaves beside its predecessor under the local backend (`ctx/koto/continued-by/<prefix>/<successor>`, verified by id). Read-only; it reads only the chain's own members in the local sessions directory, and the store's `.continued-by-since` stamp once. `--json` prints `{"v", "store", "stretches"}`, each stretch with `complete`, `stop` and `members` (`name`, `session_id`, `joined_by`, `newest`). `stop` is `broken_hop` (also two successor pointers, or one that doesn't verify), `hop_cap`, `request_budget` (the read's object or byte limit) or `pointers_predate_record`: the newest member was created before the store's stamp, or there is none, so a successor may be missing and the newest member is the newest one the records show. Exits 0 for every printed chain, 2 for a bad name, 3 when the session can't be read, 4 when it doesn't exist.
 
 ---
 
@@ -1316,7 +1317,7 @@ Lists the sessions recorded as dispatched from `<name>`, the sessions that `koto
  "reports": [{"name": "work-on-12", "session_id": "9b21...", "at": "2026-11-03T15:01:02Z", "via": "init"}]}
 ```
 
-`state` is `recorded` or `predates_record` (the session was created before dispatches were recorded, so its list is empty and `complete` is false). On a `recorded` session an empty list means none recorded, not none dispatched. Without `--json` it prints `name  via  at` per report, then `state: predates_record` and `unverified: <n>` when they apply. Exits 0 for every printed result, 2 for a malformed name, 3 when the session or the sessions directory can't be read, 4 when no session has that name (`"unknown": ["<name>"]` on stderr).
+`state` is `recorded` or `predates_record` (the session was created before dispatches were recorded, so its list is empty and `complete` is false). On a `recorded` session an empty list means none recorded, not none dispatched. A read cut short (over 1,000 pointers, or its object or byte limit) adds `"stop": "request_budget"` and reads `complete: false`; the key is absent otherwise. Without `--json` it prints `name  via  at` per report, then `state: predates_record`, `unverified: <n>` and `stop: request_budget` when they apply. Exits 0 for every printed result, 2 for a malformed name, 3 when the session or the sessions directory can't be read, 4 when no session has that name (`"unknown": ["<name>"]` on stderr).
 
 ---
 
@@ -1738,7 +1739,18 @@ koto config list                 # Print merged config as TOML
 koto config list --json          # Print merged config as JSON
 koto config trust                # Apply this directory's .koto/config.toml as it is now
 koto config untrust              # Stop applying it
+koto config sink [--json]        # Say whether koto will run the event sink, and if not, why
 ```
+
+`koto config sink` answers whether koto will hand records to the event sink at `~/.local/libexec/fleet/event-sink`, which it otherwise refuses in silence. It runs the sender's own checks, never runs the sink and writes nothing. It prints one line, `<status>: <message>`, and exits 0 whatever the answer. `--json` prints one object with `status` and `message` and the fields that go with the status:
+
+| `status` | Meaning | Fields |
+|---|---|---|
+| `accepted` | koto runs the sink | `sink` |
+| `not_installed` | Nothing at the fixed path, or `HOME` is unset or relative | `sink` (absent when `HOME` isn't usable) |
+| `refused` | A sink is there and a check failed | `sink`, `path` (the sink or the directory above it that failed), `reason` (`owner`, `mode`, `symlink`, `not_regular_file`, `not_directory`, `unreadable`), and `owner` (a uid), `mode` (octal) or `error` with the reasons that have one |
+| `off` | `FLEET_EVENT_SINK=off` turns sending off | `variable` |
+| `unavailable` | Not a Unix host: the sender doesn't run here | none |
 
 A project's `.koto/config.toml` applies only after the user trusts it with `koto config trust` in that directory, and only until the file changes; until then koto ignores it and says so in a `note:` line on stderr. `koto config set` and `unset` without `--user` create or edit a trusted file and keep it trusted, and refuse a file that isn't trusted as it stands. Even a trusted file sets only `session.backend`, `session.cloud.endpoint`, `session.cloud.bucket`, `session.cloud.region`, `session.cloud.path_style`, the `retention.*` keys and `decider.mode`; anything else in it is ignored with a warning naming the key. `koto config list --json` and `koto session dir --json` report the file's state in a `project_config` object (`status`: `absent`, `untrusted`, `changed` or `trusted`).
 

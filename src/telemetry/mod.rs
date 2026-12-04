@@ -332,6 +332,13 @@ pub(crate) mod sidecar;
 #[cfg(unix)]
 mod sink;
 
+/// What `koto config sink` reports: discovery's answer for this process.
+#[cfg(unix)]
+pub(crate) use sink::{
+    diagnose as diagnose_sink, Discovery as SinkDiscovery, Refusal as SinkRefusal,
+    SWITCH_ENV as SINK_SWITCH_ENV,
+};
+
 /// Where there is no event sink to run, nothing is queued and a flush does
 /// nothing.
 #[cfg(not(unix))]

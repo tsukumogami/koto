@@ -24,6 +24,8 @@
 //! limited read lists is the entry an unlimited read lists for it.
 
 pub mod local;
+pub mod reports;
+pub mod succession;
 pub mod workflow_view;
 
 use std::cell::Cell;
@@ -37,13 +39,37 @@ use crate::engine::types::{
 };
 use crate::template::types::PathTemplate;
 
+pub use reports::{reports, HolderState, Report, Reports, ReportsOptions};
+pub use succession::{holder_chain, Chain, ChainOptions, Join, Member, Stretch};
 pub use workflow_view::{MoveKind, Position, PositionState, Transition};
 
 /// The version of [`WorkflowsRead`]'s JSON. A new field leaves it at 1.
 pub const WORKFLOWS_READ_VERSION: u32 = 1;
 
-/// The most anchors one family walk reads.
+/// The one 1024-hop cap every chain walk keeps: the most anchors one
+/// family walk reads, the most hops one succession walk takes, backward
+/// and forward together, and the most hops koto's supersede walk follows
+/// to a chain's newest member. koto imports it from here, so there is no
+/// second copy to drift.
 pub const MAX_CHAIN_HOPS: usize = 1024;
+
+/// Where a session keeps its links to other sessions, under its `ctx/`:
+/// `koto/links/<kind>/<peer>`.
+pub const LINKS_AREA: &str = "koto/links";
+
+/// Where a predecessor keeps its successors' pointers, under its `ctx/`:
+/// `koto/continued-by/<Sp>/<S>`, `<Sp>` the successor's 16-hex workspace
+/// prefix and `<S>` its name.
+pub const CONTINUED_BY_AREA: &str = "koto/continued-by";
+
+/// Where a dispatching session keeps its reports' pointers, under its
+/// `ctx/`: `koto/dispatched/<C>` locally.
+pub const DISPATCHED_AREA: &str = "koto/dispatched";
+
+/// The local store's successor stamp, directly under the sessions
+/// directory: written by the first successor pointer koto records there,
+/// with body `{"v":1,"at":"<RFC 3339>"}`.
+pub const CONTINUED_BY_SINCE: &str = ".continued-by-since";
 
 /// The most entries one anchor's holds listing reads.
 pub const MAX_POINTERS_PER_HOLDER: usize = 1000;
@@ -62,6 +88,13 @@ pub const MAX_REQUESTS: usize = 4096;
 
 /// The most bytes one read takes, all objects together.
 pub const MAX_READ_BYTES: u64 = 1 << 30;
+
+/// The most objects one succession or reports read opens by default:
+/// eight for each of [`MAX_CHAIN_HOPS`] hops, what the costliest hop (a
+/// forward hop from a successor pointer) reads in a store koto wrote, and
+/// sixteen for the ends. A chain of any length stops at the hop cap before
+/// this budget runs out.
+pub const MAX_CHAIN_REQUESTS: usize = 8 * MAX_CHAIN_HOPS + 16;
 
 /// An anchor's name is this prefix and the harness session id.
 pub const ANCHOR_PREFIX: &str = "anchor-";
@@ -108,6 +141,12 @@ impl LinkKind {
 pub enum PointerArea {
     /// `koto/holds/<W>` under an anchor: one per workflow it held.
     Holds,
+    /// `koto/continued-by/<Sp>/<S>` under a predecessor: one per successor
+    /// that recorded itself there.
+    ContinuedBy,
+    /// `koto/dispatched/<C>` under a dispatching session: one per session
+    /// dispatched from it.
+    Dispatched,
 }
 
 impl PointerArea {
@@ -115,6 +154,8 @@ impl PointerArea {
     pub const fn key(self) -> &'static str {
         match self {
             PointerArea::Holds => "koto/holds",
+            PointerArea::ContinuedBy => CONTINUED_BY_AREA,
+            PointerArea::Dispatched => DISPATCHED_AREA,
         }
     }
 }
@@ -339,6 +380,124 @@ impl LinkRecord {
     }
 }
 
+/// One session's link peers of one kind: the names its link files carry
+/// in their file names.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PeerListing {
+    /// The peers, by name.
+    pub peers: Vec<String>,
+    /// Entries refused: a name that isn't UTF-8 or isn't a session name,
+    /// or an entry that isn't a regular file. A `<peer>.lock` file, which
+    /// the local store keeps beside each key, is passed by uncounted.
+    pub refused: u32,
+}
+
+/// A `dispatched-by` link body, as the reports read uses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchedByLink {
+    /// The dispatching session the body names.
+    pub peer: String,
+    /// That session's id, as the link's writer saw it.
+    pub session_id: Option<String>,
+    /// When the link was written, as written.
+    pub at: Option<String>,
+    /// How koto wrote it: `init`, `link`, `leg` or `anchor`.
+    pub via: Option<String>,
+}
+
+/// A `dispatched-by` body's fields this read uses. Every other field is
+/// ignored.
+#[derive(Deserialize)]
+struct DispatchedByFields {
+    #[allow(dead_code)]
+    v: u32,
+    session: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    via: Option<String>,
+}
+
+impl DispatchedByLink {
+    /// The link whose body is `bytes`, or `None` when the body isn't a
+    /// link body.
+    pub fn parse(bytes: &[u8]) -> Option<DispatchedByLink> {
+        let body: DispatchedByFields = serde_json::from_slice(bytes).ok()?;
+        Some(DispatchedByLink {
+            peer: body.session,
+            session_id: body.session_id,
+            at: body.at,
+            via: body.via,
+        })
+    }
+}
+
+/// A predecessor's own record of the successor that superseded it: the
+/// `koto/superseded-by` marker, else the first `session_superseded` fence
+/// in its log that a restart didn't write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forward {
+    /// The successor's name.
+    pub name: String,
+    /// The successor's session id, as the record carries it.
+    pub session_id: Option<String>,
+}
+
+/// The local store's successor stamp ([`CONTINUED_BY_SINCE`]): koto
+/// records every successor beside its predecessor from `at` on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ContinuedBySince {
+    /// The `created_at` of the first successor recorded, as written.
+    pub at: String,
+}
+
+#[derive(Deserialize)]
+struct ContinuedBySinceFields {
+    v: u32,
+    at: String,
+}
+
+impl ContinuedBySince {
+    /// The stamp whose body is `bytes`, or `None` when the body isn't a
+    /// version 1 stamp with a time in it.
+    pub fn parse(bytes: &[u8]) -> Option<ContinuedBySince> {
+        let body: ContinuedBySinceFields = serde_json::from_slice(bytes).ok()?;
+        (body.v == 1 && crate::engine::types::parse_timestamp_to_systemtime(&body.at).is_some())
+            .then_some(ContinuedBySince { at: body.at })
+    }
+}
+
+/// One session a name-prefix listing found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListedName {
+    pub name: String,
+    /// The workspace prefix the name was listed under: `null` for a
+    /// sessions directory, which has none.
+    pub prefix: Option<String>,
+}
+
+/// What [`names_with_prefix`] answers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct NameListing {
+    /// By name.
+    pub names: Vec<ListedName>,
+    /// False when the listing couldn't take every entry.
+    pub complete: bool,
+}
+
+/// The error a [`ChainSource`] method's default body returns: the source
+/// doesn't serve that read. A walk surfaces it as an unreadable session
+/// or a broken hop, never as a complete answer.
+pub fn unsupported(path: &str) -> ReadError {
+    ReadError::Unreadable {
+        category: "unsupported by this source".to_string(),
+        path: path.to_string(),
+    }
+}
+
 /// Whether `name` can name a session: the session-name grammar, and no
 /// `~`, which marks a directory koto set aside. Every source checks a name
 /// here before it joins it into a path or a key.
@@ -449,6 +608,102 @@ pub trait ChainSource {
     /// one. A record whose `session_id` differs from the one the pointer
     /// held is not an error: it is `Ok`, and the read leaves it unused.
     fn finished(&self, name: &str, budget: &Budget) -> Result<Option<FinishedRecord>, ReadError>;
+
+    /// Session `name`'s header alone, or `None` when there is no session
+    /// of that name. A session that is there but whose header can't be
+    /// read is an error.
+    ///
+    /// The default takes the header from [`log`](Self::log), which reads
+    /// the whole log; a source that can read the first line alone should.
+    fn header(&self, name: &str, budget: &Budget) -> Result<Option<StateFileHeader>, ReadError> {
+        Ok(self.log(name, budget)?.map(|log| log.header))
+    }
+
+    /// The peers of session `name`'s `kind` links, by name. A missing
+    /// links area lists nothing. The listing counts as one object.
+    ///
+    /// The default doesn't serve it.
+    fn link_peers(
+        &self,
+        name: &str,
+        kind: LinkKind,
+        budget: &Budget,
+    ) -> Result<PeerListing, ReadError> {
+        let _ = (kind, budget);
+        Err(unsupported(name))
+    }
+
+    /// Session `name`'s `dispatched-by` link to `peer`, or `None` when it
+    /// has none. A body that can't be read or parsed is an error.
+    ///
+    /// The default doesn't serve it.
+    fn dispatched_by(
+        &self,
+        name: &str,
+        peer: &str,
+        budget: &Budget,
+    ) -> Result<Option<DispatchedByLink>, ReadError> {
+        let _ = (peer, budget);
+        Err(unsupported(name))
+    }
+
+    /// Session `name`'s record of the successor that superseded it: the
+    /// `koto/superseded-by` marker, else the first fence in its log, a
+    /// fence a restart wrote (`replaced`) reading as none. `None` when it
+    /// has neither. A marker that is there but can't be read or checked is
+    /// an error, and so is a log that can't be read.
+    ///
+    /// The default reads the fence from [`log`](Self::log) alone.
+    fn forward_record(&self, name: &str, budget: &Budget) -> Result<Option<Forward>, ReadError> {
+        let Some(log) = self.log(name, budget)? else {
+            return Err(ReadError::Unreadable {
+                category: "state log not found".to_string(),
+                path: name.to_string(),
+            });
+        };
+        Ok(crate::engine::persistence::superseded_by(&log.events)
+            .filter(|fence| !fence.replaced)
+            .map(|fence| Forward {
+                name: fence.by,
+                session_id: Some(fence.by_session_id),
+            }))
+    }
+
+    /// Whether session `name` keeps the pointer area `area`. Nothing is
+    /// counted: it costs a source no object.
+    ///
+    /// The default doesn't serve it.
+    fn area_exists(&self, name: &str, area: PointerArea) -> Result<bool, ReadError> {
+        let _ = area;
+        Err(unsupported(name))
+    }
+
+    /// The sessions whose names start with `prefix`. A source reads only
+    /// the listing it needs to find them, never a session's files.
+    ///
+    /// The default doesn't serve it.
+    fn names_with_prefix(&self, prefix: &str, budget: &Budget) -> Result<NameListing, ReadError> {
+        let _ = budget;
+        Err(unsupported(prefix))
+    }
+
+    /// The store's successor stamp, or `None` when it has none. A stamp
+    /// that is there but can't be read or parsed is an error. One object.
+    ///
+    /// The default has none, so every chain it serves reads as one whose
+    /// successors may predate the record.
+    fn continued_by_since(&self, budget: &Budget) -> Result<Option<ContinuedBySince>, ReadError> {
+        let _ = budget;
+        Ok(None)
+    }
+}
+
+/// The sessions whose names start with `prefix`, through `src`, within the
+/// default [`Limits`]. A program that reads a seat calls this for its
+/// holders' names, then reads their chains with [`holder_chain`].
+pub fn names_with_prefix(src: &dyn ChainSource, prefix: &str) -> Result<NameListing, ReadError> {
+    let budget = Budget::new(&Limits::default());
+    src.names_with_prefix(prefix, &budget)
 }
 
 /// Options for [`session_workflows`].
