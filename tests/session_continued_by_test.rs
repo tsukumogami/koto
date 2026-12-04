@@ -116,6 +116,11 @@ impl Env {
             .env("HOME", &self.home)
             .env("KOTO_HOME", &self.koto_home)
             .env("XDG_CACHE_HOME", &self.cache)
+            // A one-second retention, so a prune here can remove a session
+            // that just finished.
+            .env("KOTO_RETENTION_KEEP", "1s")
+            .env("KOTO_RETENTION_IDLE_PERIOD", "1h")
+            .env("KOTO_RETENTION_STALE_AFTER", "2h")
             .timeout(Duration::from_secs(60));
         cmd
     }
@@ -274,4 +279,37 @@ fn a_removed_ctx_stays_removed() {
     );
     assert!(!env.sessions().join("p").join("ctx").exists());
     assert!(env.owed("s"));
+}
+
+#[test]
+fn prune_removes_the_successor_and_its_pointer_goes_with_it() {
+    let env = Env::new();
+    // The predecessor is still running, so the prune keeps it.
+    env.init("p", &[]);
+    env.init("s", &["--continues", "p"]);
+    env.assert_pointer("p", "s");
+    env.ok(&[
+        "next",
+        "s",
+        "--with-data",
+        r#"{"go":"yes"}"#,
+        "--no-cleanup",
+    ]);
+    std::thread::sleep(Duration::from_millis(1300));
+    env.ok(&["session", "prune", "--apply", "--all"]);
+    assert!(!env.sessions().join("s").exists(), "s was not pruned");
+    assert!(env.sessions().join("p").is_dir());
+    assert!(!env.pointer("p", "s").exists());
+    assert!(env.pointer("p", "s").parent().unwrap().is_dir());
+}
+
+#[test]
+fn session_cleanup_takes_the_pointer_with_it() {
+    let env = Env::new();
+    env.init("p", &[]);
+    env.init("s", &["--continues", "p"]);
+    env.assert_pointer("p", "s");
+    env.ok(&["session", "cleanup", "s"]);
+    assert!(!env.sessions().join("s").exists(), "s was not cleaned up");
+    assert!(!env.pointer("p", "s").exists());
 }

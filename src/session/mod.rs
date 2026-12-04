@@ -1239,7 +1239,12 @@ impl SessionBackend for Backend {
 
     fn cleanup(&self, id: &str) -> anyhow::Result<()> {
         match self {
-            Backend::Local(b) => b.cleanup(id),
+            Backend::Local(b) => {
+                // The pointer it left beside its predecessor goes first; the
+                // cloud backend drops its bucket back-reference the same way.
+                continued_by::drop_own(b.base_dir(), id);
+                b.cleanup(id)
+            }
             Backend::Cloud(b) => b.cleanup(id),
         }
     }
@@ -1363,7 +1368,11 @@ impl SessionBackend for Backend {
     fn relocate(&self, from: &str, to: &str) -> anyhow::Result<()> {
         refuse_move_in_flight(self, from)?;
         match self {
-            Backend::Local(b) => b.relocate(from, to),
+            Backend::Local(b) => {
+                b.relocate(from, to)?;
+                continued_by::after_rename(b.base_dir(), from, to);
+                Ok(())
+            }
             Backend::Cloud(b) => b.relocate(from, to),
         }
     }
@@ -1378,14 +1387,22 @@ impl SessionBackend for Backend {
     fn relocate_checked(&self, from: &str, to: &str) -> anyhow::Result<()> {
         refuse_move_in_flight(self, from)?;
         match self {
-            Backend::Local(b) => b.relocate_checked(from, to),
+            Backend::Local(b) => {
+                b.relocate_checked(from, to)?;
+                continued_by::after_rename(b.base_dir(), from, to);
+                Ok(())
+            }
             Backend::Cloud(b) => b.relocate_checked(from, to),
         }
     }
 
     fn relocate_local_only(&self, from: &str, to: &str) -> anyhow::Result<()> {
         match self {
-            Backend::Local(b) => b.relocate_local_only(from, to),
+            Backend::Local(b) => {
+                b.relocate_local_only(from, to)?;
+                continued_by::after_rename(b.base_dir(), from, to);
+                Ok(())
+            }
             Backend::Cloud(b) => b.relocate_local_only(from, to),
         }
     }

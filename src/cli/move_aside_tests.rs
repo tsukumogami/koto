@@ -583,3 +583,47 @@ fn the_walk_follows_lineage_whatever_the_names() {
     assert_eq!(s.parent_of("zz").as_deref(), Some("b_r1~7"));
     assert_eq!(moved.renamed, vec![("b".to_string(), "b_r1".to_string())]);
 }
+
+#[test]
+fn a_moved_aside_successor_takes_its_pointer_beside_the_predecessor_along() {
+    let s = store();
+    s.session("p", None, false);
+    s.session("q", None, false);
+    let relation = s
+        .base
+        .join("q")
+        .join("ctx")
+        .join(crate::session::links::continues_prefix());
+    std::fs::create_dir_all(&relation).unwrap();
+    std::fs::write(
+        relation.join("p"),
+        json!({"v": 1, "session": "p", "session_id": "id-p", "at": "2026-10-01T00:00:00.000Z"})
+            .to_string(),
+    )
+    .unwrap();
+    crate::session::continued_by::record(&s.base, "q", "p");
+    let area = s
+        .base
+        .join("p")
+        .join("ctx")
+        .join("koto")
+        .join("continued-by");
+    let pointers = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&area)
+            .unwrap()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(pointers(), ["q"]);
+
+    // Through the backend the commands use, whose local arms carry the
+    // pointer along.
+    let backend = crate::session::Backend::Local(LocalBackend::with_base_dir(s.base.clone()));
+    let moved = move_aside(&backend, "q").unwrap();
+    assert_eq!(moved.moved_to, "q_r1");
+    assert_eq!(pointers(), ["q_r1"]);
+}
