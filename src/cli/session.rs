@@ -583,6 +583,52 @@ pub fn handle_link(backend: &Backend, session: &str, dispatched_by: &str) -> Res
     Ok(())
 }
 
+/// `koto session link <anchor> --adopted-by <adopter> [--adopter-prefix
+/// <prefix>]`: record that `adopter` adopted `anchor`, and make it the
+/// anchor's dispatcher ([`crate::session::fleet::record::adopt`]).
+///
+/// A refusal exits 2 with `{"error", "command"}` and writes nothing; a
+/// read or write that fails exits 3. Prints `{"name", "kind":
+/// "adopted-by", "peer", "written", "dispatcher_changed"}`. A pointer
+/// under the adopter that couldn't be written warns on stderr; it is owed,
+/// and the next koto command writes it.
+pub fn handle_link_adopted(
+    backend: &Backend,
+    anchor: &str,
+    adopter: &str,
+    prefix: Option<&str>,
+) -> Result<()> {
+    use crate::session::fleet::record::{self, Change, RecordError};
+    use crate::session::links::LinkKind;
+
+    let adoption = record::adopt(backend, anchor, adopter, prefix).unwrap_or_else(|e| {
+        let code = match e {
+            RecordError::Infrastructure(_) => super::EXIT_INFRASTRUCTURE,
+            _ => super::EXIT_CALLER_ERROR,
+        };
+        super::exit_with_error_code(
+            serde_json::json!({ "error": e.to_string(), "command": "session link" }),
+            code,
+        )
+    });
+    if let Change::Changed { pointer, .. } = &adoption.change {
+        if let Some(w) = record::pointer_warning(anchor, pointer) {
+            eprintln!("{w}");
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "name": anchor,
+            "kind": LinkKind::AdoptedBy.as_str(),
+            "peer": adopter,
+            "written": adoption.link.written(),
+            "dispatcher_changed": adoption.change.changed(),
+        }))?
+    );
+    Ok(())
+}
+
 /// A predecessor `--continues` named, checked before anything is written:
 /// its name and what the relation will record about it (R2).
 pub(crate) struct ContinuesTarget {
@@ -825,6 +871,57 @@ pub(crate) fn record_continues_at_init(backend: &Backend, name: &str, target: &C
             e.exit,
         )
     }
+    // The held-by link to `KOTO_ANCHOR` is written after this, so that
+    // anchor is named here.
+    follow_continues(
+        backend,
+        name,
+        target,
+        crate::session::anchor::anchor_from_env().as_deref(),
+    );
+}
+
+/// Once `successor` holds its continues relation to `target`, move the
+/// anchors holding it under the current dispatcher of the anchor holding
+/// the predecessor ([`crate::session::fleet::record::follow_continues`]).
+/// The relation stands whatever happens here: a read or a write that fails
+/// warns on stderr, and recording the relation again tries again.
+fn follow_continues(
+    backend: &Backend,
+    successor: &str,
+    target: &ContinuesTarget,
+    also: Option<&str>,
+) {
+    use crate::session::fleet::record::{self, Change};
+    let tried =
+        match record::follow_continues(backend, successor, &target.pred, target.prefix(), also) {
+            Ok(tried) => tried,
+            Err(e) => {
+                eprintln!(
+                    "warning: the dispatcher of '{}' couldn't be read, so the anchors holding \
+                 '{successor}' weren't moved under it: {e}; run `koto session link {successor} \
+                 --continues {}` again to move them",
+                    target.pred, target.pred
+                );
+                return;
+            }
+        };
+    for (anchor, change) in tried {
+        match change {
+            Ok(Change::Changed { pointer, .. }) => {
+                if let Some(w) = record::pointer_warning(&anchor, &pointer) {
+                    eprintln!("{w}");
+                }
+            }
+            Ok(Change::Unchanged { .. }) => {}
+            Err(e) => eprintln!(
+                "warning: anchor '{anchor}' couldn't be moved under the dispatcher of \
+                 '{}': {e:#}; run `koto session link {successor} --continues {}` again to \
+                 move it",
+                target.pred, target.pred
+            ),
+        }
+    }
 }
 
 /// `koto session link <session> --continues <pred> [--continues-from
@@ -886,6 +983,7 @@ pub fn handle_link_continues(
     }
     let outcome =
         record_continues(backend, session, &target).unwrap_or_else(|e| refuse(e.message, e.exit));
+    follow_continues(backend, session, &target, None);
     println!(
         "{}",
         serde_json::to_string(&serde_json::json!({

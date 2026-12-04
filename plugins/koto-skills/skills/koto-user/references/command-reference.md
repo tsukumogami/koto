@@ -20,6 +20,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto review record` | Runner — a skill recording a document review as telemetry |
 | `koto decisions record` | Runner — primary |
 | `koto decisions list` | Runner — primary |
+| `koto decisions open` | Coordinators — the questions waiting on a person or at a position, and with both, across the fleet tree below the position |
 | `koto decisions attempts` | Coordinators — whether a session tried a question before passing it up, and which provisional decisions still await review |
 | `koto session dir` | Runner — primary |
 | `koto session list` | Runner — primary |
@@ -28,8 +29,8 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session recover` | Operator — one-time migration recovery |
 | `koto session rebind` | Runner — after a checkout moves; with `--whole`, an agent session taking a run over |
 | `koto session replace` | Runner — closing a run in favour of an existing session that restarts its work |
-| `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or a session that carries on another's work, naming it with `--continues` |
-| `koto session anchor open/observe/close` | Hooks and operators — an agent session's start hook, its watcher, and a workspace's reap command |
+| `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or a session that carries on another's work, naming it with `--continues`; or an owner adopting an anchor with `--adopted-by` |
+| `koto session anchor open/observe/correct/close` | Hooks and operators — an agent session's start hook, its watcher, a launcher fixing a wrong dispatcher, and a workspace's reap command |
 | `koto session hierarchy` | Runner and operator — why a session is kept, and when its hierarchy is released |
 | `koto session chain` | Runner and operator — the members of a succession chain, oldest first, from any member |
 | `koto session identity` | Tooling and runner — a session's id, its run's id and its run's template, as JSON |
@@ -770,6 +771,92 @@ Returns decisions for the current epoch only. Decisions recorded before the last
 
 ---
 
+## koto decisions open
+
+```
+koto decisions open --person <handle>
+koto decisions open --at <session-or-anchor>
+koto decisions open --person <handle> --at <session-or-anchor> [--format v1]
+koto decisions open --person <handle> --at <session-or-anchor> --gate
+```
+
+Lists open questions (`escalate` decisions with a typed recipient that nothing has closed) and records nothing. `--person` alone lists those waiting on `person:<handle>` in this host's store; `--at` alone lists those raised at, waiting on, or raised below a session or anchor. Giving neither flag is a usage error (exit 2).
+
+Both together is the fleet read a coordinator uses to see what waits on a person, or on a session or anchor of its tree (a question routed or passed up to a dispatcher), anywhere under its position, across machines sharing the bucket. `waiting_on` is the recipient each question waits on now:
+
+```json
+{"v":1,"items":[{"identity":"<session-id>/000000000001","question":"Postgres or SQLite?","raised_by":"anchor-child","machine":"build-2","age_seconds":42,"waiting_on":"person:owner","kind":null,"raiser_ended":false,"key":"db-choice","links":["<session-id>/000000000004"],"anomalies":[]}],"unread":[{"machine":"machine not known","part":"children of <prefix>/<anchor>","reason":"..."}]}
+```
+
+Under the cloud backend it follows the children pointers anchors write when created with a dispatcher (see `koto session anchor` below), plus the sessions below the position in this host's store. A pointer counts only when the child's own record names this dispatcher. Workflows are reached through the holds pointer their anchor gets when they start under `KOTO_ANCHOR`; a workflow writes no children pointer of its own. The read is bounded: 3 s a request, 10 s a child's subtree, 20 s the whole listing, 32 levels deep and 256 pointers under one node, and a stalled part never holds up its siblings. `unread` names each part of the tree the read couldn't take (an unreachable bucket, a pointer failing validation, a deadline or cap reached), never with an empty field, with its machine, or `machine not known`; read a non-empty `unread` as "there may be more", never as nothing waiting. `kind` is the lifecycle entry the question stands on, `carried` or `settled-on-intent`, else null; a question settled on the owner's intent stays listed with that kind. `key` is the raise's `--subject key=...` or null, and `links` the identities its `links_to` names plus those naming it, both ways. `anomalies` lists lifecycle entries whose writer the rules don't allow (`{session, id, kind, writer, reason: "writer_not_allowed"}`); they don't count, and the question stays open. An aimed entry of a kind this koto doesn't know leaves the question open and is named in `unread`. A position not in the local store exits 2 (`no session or anchor named '<name>' in the local store`), and a `--format` other than `v1` exits 2.
+
+
+`--gate` (needs both `--person` and `--at`) prints the owner gate's verdict over the same read instead of the list, and exits 1 unless it passes:
+
+```json
+{"v":1,"pass":false,"open":[{"identity":"...","kind":null,"...":"..."}],"closed":[{"identity":"...","kind":"settled-on-intent"}],"unknown":[],"needs":"0.48.0"}
+```
+
+Each item also carries `unverified_answers`: the person's answers to it that don't read as the person's on this machine, each `{session, id, attestation}` with the attestation reading described under `koto owner trust` below. A question someone answered stays listed until an answer reads verified here, and this field says why it hasn't.
+
+`open` is every listed question not settled on intent; `closed` the settled ones, by kind; `unknown` the `unread` parts, each unknown for its machine and never counted as zero. It passes only when `open` and `unknown` are both empty. A person's answer closes a question for the gate only when it reads verified against this machine's own trust list, so an answer with no attestation, or one signed by a machine this one doesn't trust, leaves the question open. A listed question raised by a koto older than `needs` (no `written_by` on the raise) makes it refuse: `pass` is false, `refused` is `{"reason":"older_records","message","identities"}`, and the message goes to stderr too. Upgrade the koto that raised them, or settle those questions, then read again. A koto too old to know `--gate` exits 2 at argument parsing.
+
+---
+
+## koto owner trust
+
+```
+koto owner trust [--prompt <harness session id>/<call id>/<position>]
+koto owner trust --add <alias> --key <hex> [--prompt <pointer>]
+koto owner trust --remove <alias> [--prompt <pointer>]
+koto owner trust --list
+```
+
+Manages this machine's signing key and the list of machines whose signed answers it trusts. Both live under the koto root in `owner/`, never in the bucket: the key file is mode 0600 and its private bytes never appear in any output, error or bucket object, and nothing written to the bucket changes the trust list.
+
+With no flag it prints this machine's alias and public key (`{"v":1,"machine","public_key","fingerprint","created"}`), creating the key first when there is none; a run on a machine that already has one keeps it and needs no reply. `--add` trusts another machine's key (the `public_key` that machine printed), `--remove` stops trusting one, and `--list` prints `own`, `trusted` and `removed`, each machine with its `alias`, `public_key`, `fingerprint` and `at`. Enrol each machine once on every other machine the owner uses.
+
+Creating the key, `--add` and `--remove` change things only in a turn the owner typed. Run without `--prompt`, the command exits 2 with code `owner_turn_required` and an `ask` object (`header`, `question`, `options`: `Yes` and `No`). Ask exactly that with the question tool, then run the same command again with `--prompt` pointing at that call. koto checks the reply against the harness's record the way it checks a person's answer and changes the file only when the owner picked `Yes`. A call from an agent's own tool use, a background session with no harness session, a `No`, a reply to a different change, or a call position already used exits 2 with `owner_turn_required` and leaves the trust list byte-for-byte unchanged. `--list` needs no reply. Exit 3 when the koto root or the files under it can't be used.
+
+**What a person's answer carries.** When `koto decisions answer --by person:<handle> --prompt ...` passes its prompt check on a machine with a key, the answer gets `attestation {machine, harness_session, question, option, content_digest, at, sequence, signature}`, an Ed25519 signature over those fields. `sequence` is the answer's position among the answers to that question. With no usable key the answer is written unsigned with `unsigned: "no_key"` (or `"key_unusable"`, with a warning on stderr); a prompt that fails its check writes no answer at all.
+
+**How a reader judges it.** `koto decisions show`, `koto decisions history`, the fleet read and the owner gate each check the attestation against the reader's own trust list (its own key is always trusted). Answers carry `attestation {reading: "verified" | "unverified", reason?, signer?, removed_signer?, machine?, sequence?}` beside `reading`. The reasons are `no_key`, `key_unusable`, `no_attestation` (written by a koto before attestations), `malformed`, `question` (the attestation is for another question), `option` (the answer's text isn't the signed option), `content_digest` (the question's content changed since signing, or this machine can't read it), `signature` (the signature doesn't check against the key trusted under that machine's alias), `untrusted_key` (no trusted key signed it) and `removed_signer` (signed by a machine removed from this trust list; `removed_signer` names it, whatever signing time it claims, so the owner can re-answer). An answer with no attestation still reads `verified` on the machine that recorded it, by that machine's local note, and its attestation reads unverified with its reason; everywhere else it reads unverified. Among a question's verified answers the highest `sequence` is in effect, so an older answer re-written with a later time doesn't displace a newer one.
+
+---
+
+## Raising and passing up on the fleet tree
+
+```
+koto decisions record <session> --kind escalate --outcome escalated --subject question=<q> --subject text=<text> [--subject recipient=<recipient>]
+koto decisions readdress <raiser-session> <decision-id> --in <session> [--to <recipient>]
+```
+
+Leave the recipient out and koto routes the question to the live owner of your place: the anchor holding your session (or your anchor itself), then its dispatcher. An ended dispatcher (closed anchor, cancelled workflow) hands over to a live session continuing it, else the route climbs to the next dispatcher up. The question is stored as `session:<owner>`, which `koto decisions show` prints as its recipient, and the owner's fleet read lists it with that `waiting_on`. A pass-up with no `--to` routes the same way from the `--in` session's place.
+
+A named `session:` or `anchor:` recipient, when an anchor holds you, must be in your tree (its dispatcher chain reaches your root); a pass-up taken this way records `route: "tree"` in its subject. `person:owner` is always taken, within the limit of twenty. Refusals write nothing and exit 2: `no_live_owner` (nothing live above you; `climbed` lists the ended sessions), `recipient_outside_tree`, `recipient_unknown`; a failed read exits 3 with `routing_unreadable`. See error-handling.md for what to do with each. A session no anchor holds keeps the older rules: a pass-up names a person or its dispatcher.
+
+Under the cloud backend, `koto session anchor close` also writes `<prefix>/<anchor>/ctx/koto/closed` beside the anchor, which is how another machine learns it ended; a failed write warns, and closing again writes it.
+
+---
+
+## Carrying, mooting and settling a question on intent
+
+```
+koto decisions carry <raiser-session> <decision-id> --in <session> --to <session:|anchor:name> --reason <why> --by session
+koto decisions moot <raiser-session> <decision-id> --in <session> --reason <why> [--superseded-by <identity>] --by session
+koto decisions settle-on-intent <raiser-session> <decision-id> --in <session> --words <owner's words> --source-link <link> --by session
+```
+
+Each records one entry, written by a session (`--by person:...` is refused; `--agent` and `--run-mode` work as for `record`), in the `--in` session's aimed area for the raiser. koto stamps `written_by` from the writer's own anchor; a `written_by` subject or flag is refused. `settle-on-intent` also stamps `at` and `relayed_by`. A raise takes `--subject key=<key>` and `--subject links_to=<identity>`; a `links_to` naming no question is refused naming it.
+
+- **carry** moves the question to `--to`, which must be in the raiser's fleet tree (`recipient_outside_tree` otherwise). It counts when written by the raiser, a session continuing it, or one on its dispatcher chain.
+- **moot** closes the question as no longer needing an answer, under the same writer rule. `--superseded-by` names the question replacing it.
+- **settle-on-intent** closes the question on the owner's relayed words, and counts only when written by the root of the question's tree. A verified person answer given later replaces it.
+
+Writer rules are checked when the question is read, not when the entry is written: an entry from a writer outside them is written, shown as an anomaly (`writer_not_allowed`) in the fleet read and in `koto decisions history`, and leaves the question open. Under the cloud backend the writer may be on another machine than the raiser; koto finds the raiser below the writer's chain and reads only that question's records and its holders, never the whole store. Success prints `{v, session, id, status, question, counts, decision}`, with `anomaly` when the entry won't count. Refusals write nothing, print one JSON line, and exit 2.
+
+---
+
 ## koto decisions attempts
 
 ```
@@ -1087,20 +1174,30 @@ Records that `<session>` continues `<pred>`, its predecessor: one key, `koto/lin
 
 Under the cloud backend `<session>` also writes a back-reference beside `<pred>` in the bucket (under `<pred>`'s workspace prefix, which `--continues-from` names), first, so a host that never pulled `<session>` still keeps `<pred>`. A bucket that can't be read to look `<pred>` up, a back-reference the bucket doesn't confirm (no write access to `<pred>`'s workspace, say), or a relation whose push fails exits 3 and leaves nothing behind: run the same command again. A session bound to another directory's workspace exits 2.
 
+**Continues moves the dispatcher.** Once the relation is recorded, every agent-session anchor holding `<session>` (or `<session>` itself when it is an anchor; for `koto init --continues`, also the anchor `KOTO_ANCHOR` names) takes the dispatcher currently recorded for the anchor holding `<pred>`: koto appends a `dispatcher_corrected` event (`{old, new, new_prefix, cause: "continues"}`) to the anchor and writes its children pointer under the new dispatcher, as `koto session anchor correct` does. So a successor coordinator launched from its predecessor's shell reports to the predecessor's dispatcher, not to the predecessor. Nothing changes when `<pred>`'s anchor has no dispatcher or the anchor already names it. A failure here only warns on stderr: the relation stands, and running the same command again retries the move.
+
+```
+koto session link <anchor> --adopted-by <adopter> [--adopter-prefix <prefix>]
+```
+
+Records that anchor `<adopter>` adopts the agent-session anchor `<anchor>`: an `adopted-by` link, `koto/links/adopted-by/<adopter>`, in `<anchor>`, and a `dispatcher_corrected` event with `cause: "adopted"` that makes `<adopter>` its dispatcher. The anchor's pointer is written under the adopter, so `koto decisions open --person <handle> --at <adopter>` lists the questions of `<anchor>` and everything under it, and the old dispatcher's read no longer does. `--adopter-prefix` names the workspace prefix the adopter lives under (16 lowercase hex digits; default this workspace's). Prints `{"name", "kind": "adopted-by", "peer", "written", "dispatcher_changed"}`; adopting again changes nothing and prints `false` for both. Exits 2, writing nothing, when `<anchor>` isn't an anchor, or the adopter is malformed, `<anchor>` itself, or no anchor under that prefix; exits 3 when the adopter can't be looked up. A later adoption, correction or continues replaces this one.
+
 ---
 
 ## koto session anchor
 
 ```
-koto session anchor open --harness-session <id> --source <startup|resume|compact|clear|other> [--process <token>] [--dispatched-by <name>] [--observed-key <key>] [--workspace <dir>] [--transcript-path <path>]
+koto session anchor open --harness-session <id> --source <startup|resume|compact|clear|other> [--process <token>] [--dispatched-by <name>] [--dispatcher-prefix <prefix>] [--observed-key <key>] [--workspace <dir>] [--transcript-path <path>]
 koto session anchor observe --anchor <name> (--key=<key> | --inherit)
+koto session anchor correct --anchor <name> --old <recorded> --new <dispatcher> [--new-prefix <prefix>]
 koto session anchor close --key=<key> --harness-session=<id>
 ```
 
 An anchor is the session koto keeps for one agent session (`kind: "anchor"`), so that what the agent session opens or ticks under `KOTO_ANCHOR` can name it in a held-by link. You rarely run these by hand: the start hook runs `open` and `observe`, and a workspace's reap command runs `close`. All three print `key=value` lines; a refusal prints `{"error", "command"}` and exits 2, any other failure exits 3, and a failed `open` prints no `anchor=` line. Ids and keys must match `^[A-Za-z0-9_-]{1,128}$`.
 
-- **open** creates or continues `anchor-<id>` under its lock and never reads `KOTO_ANCHOR`. Prints `anchor=<name>`, `opened=new|continued|reopened|successor`, `observed=yes|no`, then `origin=dispatched|none|unrecorded` when the open created the anchor (the origin its `anchor_started` records, which `koto session origin` reads; the `--dispatched-by` value never refuses the open, and a malformed one, a self-naming one or a failed link write records `unrecorded`), and after a `clear` that found the anchor its process ran before, `previous=<name>` and `inherit_until=<rfc3339>`. An anchor that reads closed (or was migrated) gets a successor `anchor-<id>-s2`, `-s3`, ... linked to it. A `resume` with no anchor of its own links to a predecessor found through the transcript path, without copying its marker. `--dispatched-by` becomes a link only when an anchor is created; `--observed-key` becomes the marker only when there is none. Each call appends an `anchor_started` event holding digests of the process token and transcript path, never the values.
+- **open** creates or continues `anchor-<id>` under its lock and never reads `KOTO_ANCHOR`. Prints `anchor=<name>`, `opened=new|continued|reopened|successor`, `observed=yes|no`, then `origin=dispatched|none|unrecorded` when the open created the anchor (the origin its `anchor_started` records, which `koto session origin` reads; the `--dispatched-by` value never refuses the open, and a malformed one, a self-naming one or a failed link write records `unrecorded`), and after a `clear` that found the anchor its process ran before, `previous=<name>` and `inherit_until=<rfc3339>`. Under the cloud backend it ends with `prefix=<hex>`, the anchor's own workspace prefix (16 lowercase hex digits), so a start hook can hand its workers this anchor's prefix as `KOTO_DISPATCHER_PREFIX`; the local backend prints no `prefix=` line. An anchor that reads closed (or was migrated) gets a successor `anchor-<id>-s2`, `-s3`, ... linked to it. A `resume` with no anchor of its own links to a predecessor found through the transcript path, without copying its marker. `--dispatched-by` becomes a link only when an anchor is created; `--observed-key` becomes the marker only when there is none. Each call appends an `anchor_started` event holding digests of the process token and transcript path, never the values. With no `--dispatched-by`, open reads `KOTO_DISPATCHER_ANCHOR`. `--dispatcher-prefix` (else `KOTO_DISPATCHER_PREFIX`, else this anchor's own workspace prefix) names the bucket prefix the dispatcher lives under, 16 lowercase hex digits, and is recorded as `dispatcher_prefix` beside `dispatched_by`; a value of another shape is dropped, never refused. Under the cloud backend an open that creates an anchor with a dispatcher also writes a children pointer under the dispatcher, `<dispatcher-prefix>/<dispatcher>/ctx/koto/dispatched/<own-prefix>/<anchor>` (`{"v":1,"holder_session_id","machine","at"}`), create-only; a failed write only warns on stderr and leaves the pointer owed (see `pointer_owed` in error-handling.md): the next cloud command writes it, and until then a raise or pass-up in the anchor or a workflow it holds is refused while the bucket answers. The first cloud command run in a workspace also writes, once, the pointers owed by that workspace's anchors created before koto wrote them. `koto decisions open --person <handle> --at <position>` follows these pointers.
 - **observe** writes the observed marker into the named anchor only: `--key` the key given, `--inherit` the marker of the predecessor its `anchor_started` recorded. A marker already there is kept. Prints `anchor=<name>` and `observed=yes|no`.
+- **correct** replaces the anchor's recorded dispatcher, for a launcher that named the wrong one. It is a compare-and-set: `--old` must name the dispatcher recorded now (the creating `anchor_started`'s, or the latest correction's or adoption's; empty when none is recorded), and `--new` must be another anchor, under `--new-prefix` when it lives in another workspace (else this anchor's own). It appends `dispatcher_corrected` (`{old, new, new_prefix, cause: "correction"}`) and writes the children pointer under the new dispatcher, create-only and owed when the write fails, as `open` does; the pointer under the old dispatcher stays, and the walk ignores it. Prints `anchor=<name>`, `dispatcher=<name>` and `corrected=yes|no`; `--new` equal to the recorded dispatcher prints `corrected=no` and writes nothing. When `--old` doesn't match it exits 2 and the error JSON carries `recorded`, the dispatcher actually recorded (`null` for none). A malformed, self-naming or missing `--new`, or a session that isn't an anchor, exits 2; a failed read or write exits 3.
 - **close** records `anchor-<id>`, and the anchors that succeeded it after a `/clear` or a resume, each only when its marker equals the key, in a separate close session `<anchor>-closed` (`kind: "anchor-close"`, already finished). It never writes an anchor. Prints `closed=<n>`; a repeat, or nothing matching, prints `closed=0` and exits 0. A child anchor dispatched by the session, or a successor opened because its predecessor was already closed, stays open.
 
 A workspace's guarded reap form:
@@ -1120,7 +1217,7 @@ KOTO_ANCHOR=anchor-demo-1 koto init demo-run --template ./demo.md
 koto session anchor close --key=demo-key --harness-session=demo-1    # closed=1
 ```
 
-**The plugin's start hook.** koto-skills registers `hooks/session-start.sh` for every start, resume, compaction and `/clear`. It opens `anchor-<session id>`, passing the dispatcher it inherited (`KOTO_DISPATCHER_ANCHOR`, else `KOTO_ANCHOR`) whatever it holds, cut to 256 bytes, so koto records the origin, with niwa's `NIWA_REAP_KEY` as the marker only when no `KOTO_ANCHOR` was inherited. It writes `export KOTO_ANCHOR='<anchor>'` and `export KOTO_DISPATCHER_ANCHOR='<anchor>'` (both its own anchor), `unset NIWA_REAP_KEY` and `unset KOTO_AUTHORITY` into its `# >>> koto-skills` block of `CLAUDE_ENV_FILE`. When the open is cut off after 5 seconds or fails without a refusal, both name `anchor-<session id>`, the family's first name, so a slow store doesn't erase the dispatcher; only a refused open writes `unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR`. Without a usable env file it returns the `KOTO_ANCHOR` export line as `additionalContext`, only for an anchor the open printed. A detached watcher picks up a reap key niwa writes later, or a `/clear` predecessor's marker. So in a session with the plugin `KOTO_ANCHOR` is already set: don't run the anchor verbs, and ask `koto session hierarchy` why a session is kept.
+**The plugin's start hook.** koto-skills registers `hooks/session-start.sh` for every start, resume, compaction and `/clear`. It opens `anchor-<session id>`, passing the dispatcher it inherited (`KOTO_DISPATCHER_ANCHOR`, else `KOTO_ANCHOR`) whatever it holds, cut to 256 bytes, so koto records the origin, with niwa's `NIWA_REAP_KEY` as the marker only when no `KOTO_ANCHOR` was inherited. It writes `export KOTO_ANCHOR='<anchor>'` and `export KOTO_DISPATCHER_ANCHOR='<anchor>'` (both its own anchor), `export KOTO_DISPATCHER_PREFIX='<prefix>'` with the `prefix=` the open printed, `unset NIWA_REAP_KEY` and `unset KOTO_AUTHORITY` into its `# >>> koto-skills` block of `CLAUDE_ENV_FILE`. A worker launched from these shells so records this anchor with this anchor's own prefix. When the open printed no valid prefix (the local backend, or an open cut off or failed) the block writes `unset KOTO_DISPATCHER_PREFIX` instead, so the prefix of the dispatcher this session inherited is never kept. When the open is cut off after 5 seconds or fails without a refusal, both anchor variables name `anchor-<session id>`, the family's first name, so a slow store doesn't erase the dispatcher; only a refused open writes `unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX`. Without a usable env file it returns the `KOTO_ANCHOR` export line as `additionalContext`, only for an anchor the open printed. A detached watcher picks up a reap key niwa writes later, or a `/clear` predecessor's marker. So in a session with the plugin `KOTO_ANCHOR` is already set: don't run the anchor verbs, and ask `koto session hierarchy` why a session is kept.
 
 ---
 
@@ -1197,8 +1294,10 @@ Says which session dispatched `<name>`, a workflow session or an anchor. Read-on
 
 `origin.state` is `dispatched` (with `dispatcher` and `dispatcher_kind`), `none` (nothing named a dispatcher) or `unrecorded` (with `named`, a bounded preview of what was named, empty when nothing was, and `reason`, a fixed text). All three exit 0; a malformed name or a name with no session exits 2, and any other failed read exits 3.
 
-- **An anchor** is read directly (`via` is the anchor): the `origin` its creating `anchor_started` recorded, together with its dispatched-by link to that dispatcher and any `origin_unrecorded` event. A named dispatcher with no link reads `unrecorded` (`link not found`, or the event's reason). An anchor created before koto recorded origin reads `dispatched` when its creating event names a dispatcher and the link to it is there, else `unrecorded` (`link not found`, or `recorded before koto tracked origin` when it names none).
+- **An anchor** is read directly (`via` is the anchor). When its log holds a `dispatcher_corrected` event, the latest one wins: `dispatched` naming its `new`, with `dispatcher_prefix` when the event recorded one and `changed_by` set to its cause (`continues`, `correction` or `adopted`). Otherwise it reports the `origin` its creating `anchor_started` recorded, together with its dispatched-by link to that dispatcher and any `origin_unrecorded` event. A named dispatcher with no link reads `unrecorded` (`link not found`, or the event's reason). An anchor created before koto recorded origin reads `dispatched` when its creating event names a dispatcher and the link to it is there, else `unrecorded` (`link not found`, or `recorded before koto tracked origin` when it names none).
 - **A workflow session** reports its own dispatched-by link first (`dispatcher_kind: "workflow"`, `via: null`), else the origin of the anchor its first held-by link names (`via` names it; `unrecorded` with `anchor not found` when that anchor is gone or the link names a session that isn't an anchor), else `none`.
+
+A `koto session link --dispatched-by` written after an anchor was created changes neither its origin nor the fleet walk; only the three record changes above do.
 
 `dispatched` is what the starting environment claimed, not an authenticated fact.
 
@@ -1410,7 +1509,7 @@ Stores content under `<key>` in the session's context store. When `--from-file` 
 
 Keys are hierarchical path strings (e.g., `scope.md`, `research/r1/lead.md`). Keys must not start with `.` or contain `..`.
 
-**Keys under `koto/` are reserved.** koto writes its own records there (the dispatched-by links of `koto session link`, the held-by links `KOTO_ANCHOR` records, and an anchor's observed marker). `context add` and `context remove` refuse any key whose first component is `koto`, in any case (`KOTO/...` too), with exit 2 and an error naming the prefix, and change nothing. `context get`, `exists` and `list` read them like any other key.
+**Keys under `koto/` are reserved.** koto writes its own records there (the dispatched-by, continues and adopted-by links of `koto session link`, the held-by links `KOTO_ANCHOR` records, and an anchor's observed marker). `context add` and `context remove` refuse any key whose first component is `koto`, in any case (`KOTO/...` too), with exit 2 and an error naming the prefix, and change nothing. `context get`, `exists` and `list` read them like any other key.
 
 No stdout on success. Exit 2 with `workflow '<session>' not found` if the session has no state log, and nothing is stored. That covers a name that was never initialized, a session that finished and was cleaned up, a child moved by its parent's `koto rewind`, and a batch child that is still `pending` or `blocked`. To give a batch child input before it starts, put it in the task entry's `vars`, or store it on the parent and read it from the child with `koto context get <parent> <key>`. Exit 3 on infrastructure errors, including a state log that exists but has no header.
 

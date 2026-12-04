@@ -1,9 +1,9 @@
-//! `koto session anchor open|observe|close`, and the held-by links and
+//! `koto session anchor open|observe|correct|close`, and the held-by links and
 //! activity events `koto init` and `koto next` record from `KOTO_ANCHOR`
 //! (DESIGN-session-retention.md, Decision 2). The logic lives in
 //! [`crate::session::anchor`]; this module parses, prints and exits.
 //!
-//! The three verbs print `key=value` lines on stdout, one per line, so a
+//! The verbs print `key=value` lines on stdout, one per line, so a
 //! shell hook can read them without a JSON parser. A refusal prints the
 //! usual `{"error", "command"}` object and exits 2; any other failure exits
 //! 3. Neither prints an `anchor=` line.
@@ -14,7 +14,7 @@ use anyhow::Result;
 use clap::Subcommand;
 
 use crate::session::anchor::{self, AnchorRefusal, Observe, OpenRequest, Source};
-use crate::session::{Backend, SessionBackend};
+use crate::session::{fleet, Backend, SessionBackend};
 
 /// The `koto session anchor` verbs.
 #[derive(Subcommand)]
@@ -35,13 +35,23 @@ pub enum AnchorCommand {
     /// `dispatched` by the name `--dispatched-by` gave, `none` when it gave
     /// none, or `unrecorded` with a fixed reason when the value is
     /// malformed, names this anchor, or its link couldn't be written. The
-    /// dispatcher value never refuses the open.
+    /// dispatcher value never refuses the open. With no `--dispatched-by`,
+    /// the dispatcher is read from `KOTO_DISPATCHER_ANCHOR`.
+    ///
+    /// Under the cloud backend, an open that creates an anchor with a
+    /// dispatcher writes a children pointer under the dispatcher,
+    /// `<prefix>/<dispatcher>/ctx/koto/dispatched/<own prefix>/<anchor>`,
+    /// create-only. A pointer that can't be written warns on stderr and
+    /// never fails the open.
     ///
     /// Runs under the anchor's lock and never reads `KOTO_ANCHOR`. Prints
     /// `anchor=<name>`, `opened=new|continued|reopened|successor` and
     /// `observed=yes|no`, then `origin=dispatched|none|unrecorded` when the
     /// open created the anchor, and after a `clear` that found its
-    /// predecessor `previous=<name>` and `inherit_until=<rfc3339>`.
+    /// predecessor `previous=<name>` and `inherit_until=<rfc3339>`. Under
+    /// the cloud backend it ends with `prefix=<hex>`, the anchor's own
+    /// workspace prefix (16 lowercase hex digits), which a worker gets as
+    /// `KOTO_DISPATCHER_PREFIX`; the local backend prints no prefix.
     Open {
         /// The harness's session id: letters, digits, `_` and `-`, at most
         /// 128, not ending in `-closed` or `-s<n>`
@@ -62,6 +72,13 @@ pub enum AnchorCommand {
         /// created; a malformed value is recorded as unrecorded, not refused
         #[arg(long = "dispatched-by", value_name = "NAME")]
         dispatched_by: Option<String>,
+
+        /// The dispatcher's workspace prefix in the shared bucket, recorded
+        /// beside the dispatcher when the anchor is created; when not given,
+        /// KOTO_DISPATCHER_PREFIX, else the anchor's own prefix. A value
+        /// that isn't 16 lowercase hex digits is dropped, not refused
+        #[arg(long = "dispatcher-prefix", value_name = "PREFIX")]
+        dispatcher_prefix: Option<String>,
 
         /// The reap key whose close records this anchor, written as its
         /// observed marker when it has none
@@ -109,6 +126,45 @@ pub enum AnchorCommand {
         inherit: bool,
     },
 
+    /// Correct an anchor's dispatcher from OLD to NEW.
+    ///
+    /// For a launcher that knows which session dispatched an agent session
+    /// (niwa's start hook, from its launch record): when OLD is the
+    /// dispatcher ANCHOR's record names now (`koto session origin`
+    /// reports it), appends a `dispatcher_corrected` event naming both,
+    /// with cause `correction`, and writes ANCHOR's dispatched pointer
+    /// under NEW, create-only. An empty OLD (`--old=`) stands for a record
+    /// that names no dispatcher. NEW is looked up in this workspace, or in
+    /// the one `--new-prefix` names, and must be an anchor.
+    ///
+    /// Prints `anchor=<name>`, `dispatcher=<name>` and
+    /// `corrected=yes|no`; `no` when the record already names NEW, which
+    /// writes nothing. Exits 2, writing nothing, when OLD isn't the
+    /// recorded dispatcher (the error names the one recorded, also given
+    /// as `recorded`), when NEW fails the session-name rule, names ANCHOR
+    /// or names no anchor, when the prefix is malformed, and when ANCHOR
+    /// isn't an anchor here; 3 when a read or write fails. A pointer that
+    /// can't be written warns on stderr and is owed for the next command.
+    Correct {
+        /// The anchor whose dispatcher to correct
+        #[arg(long, value_name = "NAME")]
+        anchor: String,
+
+        /// The dispatcher the caller expects the record to name now; empty
+        /// for none
+        #[arg(long, value_name = "NAME")]
+        old: String,
+
+        /// The dispatcher to record
+        #[arg(long, value_name = "NAME")]
+        new: String,
+
+        /// NEW's workspace prefix in the shared bucket (16 lowercase hex
+        /// digits); defaults to ANCHOR's own
+        #[arg(long = "new-prefix", value_name = "PREFIX")]
+        new_prefix: Option<String>,
+    },
+
     /// Record an agent session's anchors as closed.
     ///
     /// Records `anchor-<ID>`, and the anchors that succeeded it after a
@@ -116,7 +172,9 @@ pub enum AnchorCommand {
     /// marker is KEY, in a close session of its own, `<anchor>-closed`.
     /// Never writes into an anchor. Prints `closed=<n>`, the number of
     /// anchors this call recorded; a repeat, or a key that matches no
-    /// anchor, prints `closed=0` and exits 0.
+    /// anchor, prints `closed=0` and exits 0. Under the cloud backend it
+    /// also publishes each close beside its anchor in the bucket, so other
+    /// machines see the anchor ended; a failed publish only warns.
     Close {
         /// The reap key the anchors were observed with
         #[arg(long, value_name = "KEY")]
@@ -136,11 +194,23 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
             source,
             process,
             dispatched_by,
+            dispatcher_prefix,
             observed_key,
             workspace,
             transcript_path,
             record_authority,
         } => {
+            let from_env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+            let dispatched_by = dispatched_by
+                .filter(|d| !d.is_empty())
+                .or_else(|| from_env(fleet::DISPATCHER_ANCHOR_ENV));
+            let dispatcher_prefix = dispatcher_prefix
+                .filter(|p| !p.is_empty())
+                .or_else(|| from_env(fleet::DISPATCHER_PREFIX_ENV))
+                .or_else(|| match backend {
+                    Backend::Cloud(c) => Some(c.workspace_prefix().to_string()),
+                    Backend::Local(_) => None,
+                });
             let source = Source::parse(&source).unwrap_or(Source::Other);
             let workspace = workspace
                 .or_else(|| std::env::current_dir().ok())
@@ -149,7 +219,8 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                 harness_session,
                 source,
                 process: process.filter(|p| !p.is_empty()),
-                dispatched_by: dispatched_by.filter(|d| !d.is_empty()),
+                dispatched_by,
+                dispatcher_prefix,
                 observed_key: observed_key.filter(|k| !k.is_empty()),
                 workspace,
                 transcript_path: transcript_path.filter(|t| !t.is_empty()),
@@ -158,6 +229,9 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                     .then(|| std::env::var(anchor::AUTHORITY_ENV).unwrap_or_default()),
             };
             let outcome = anchor::open(backend, &req).unwrap_or_else(|e| fail("open", e));
+            if outcome.origin.is_some() {
+                write_pointer(backend, &outcome.anchor);
+            }
             println!("anchor={}", outcome.anchor);
             println!("opened={}", outcome.opened.as_str());
             println!("observed={}", yes_no(outcome.observed));
@@ -169,6 +243,14 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
             }
             if let Some(until) = &outcome.inherit_until {
                 println!("inherit_until={until}");
+            }
+            // The anchor's own workspace prefix, so a start hook can hand
+            // its workers this anchor's prefix beside its name.
+            if let Backend::Cloud(c) = backend {
+                let prefix = c.home(&outcome.anchor);
+                if fleet::is_workspace_prefix(&prefix) {
+                    println!("prefix={prefix}");
+                }
             }
             Ok(())
         }
@@ -187,15 +269,81 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
             println!("observed={}", yes_no(outcome.observed));
             Ok(())
         }
+        AnchorCommand::Correct {
+            anchor: name,
+            old,
+            new,
+            new_prefix,
+        } => {
+            use fleet::record::{self, Change, RecordError};
+            let prefix = new_prefix.as_deref().filter(|p| !p.is_empty());
+            let change = record::correct(backend, &name, &old, &new, prefix).unwrap_or_else(|e| {
+                let (code, recorded) = match &e {
+                    RecordError::Mismatch { recorded, .. } => {
+                        (super::EXIT_CALLER_ERROR, Some(recorded.clone()))
+                    }
+                    RecordError::Caller(_) => (super::EXIT_CALLER_ERROR, None),
+                    RecordError::Infrastructure(_) => (super::EXIT_INFRASTRUCTURE, None),
+                };
+                let mut body = serde_json::json!({
+                    "error": e.to_string(),
+                    "command": "session anchor correct",
+                });
+                if let Some(recorded) = recorded {
+                    body["recorded"] = serde_json::json!(recorded);
+                }
+                super::exit_with_error_code(body, code)
+            });
+            if let Change::Changed { pointer, .. } = &change {
+                if let Some(w) = record::pointer_warning(&name, pointer) {
+                    eprintln!("{w}");
+                }
+            }
+            println!("anchor={name}");
+            println!("dispatcher={new}");
+            println!("corrected={}", yes_no(change.changed()));
+            Ok(())
+        }
         AnchorCommand::Close {
             key,
             harness_session,
         } => {
             let outcome =
                 anchor::close(backend, &key, &harness_session).unwrap_or_else(|e| fail("close", e));
+            // The close session stays on this host; the bucket learns of
+            // the close from a marker beside the anchor, which a repeat
+            // close writes if an earlier one couldn't.
+            for closed in outcome.recorded.iter().chain(&outcome.already) {
+                if let Err(reason) = fleet::publish_closed(backend, closed) {
+                    eprintln!(
+                        "warning: the close of '{closed}' wasn't published to the bucket, so \
+                         other machines still see it open: {reason}; run the close again to \
+                         publish it"
+                    );
+                }
+            }
             println!("closed={}", outcome.recorded.len());
             Ok(())
         }
+    }
+}
+
+/// Write the children pointer a newly created anchor owes its dispatcher
+/// ([`fleet::write_pointer`]). A failure warns on stderr and never fails
+/// the open: the anchor exists, its record still names its dispatcher, and
+/// the pointer is left owed for the next command's ensure step to write.
+fn write_pointer(backend: &Backend, anchor: &str) {
+    if let fleet::PointerWrite::Failed { key, reason } = fleet::write_pointer(backend, anchor) {
+        let owed = if key.is_some() {
+            "; it is owed, and the next koto command writes it"
+        } else {
+            ""
+        };
+        let key = key.map(|k| format!(" {k}")).unwrap_or_default();
+        eprintln!(
+            "warning: could not write the dispatched pointer{key} for anchor '{anchor}': \
+             {reason}{owed}"
+        );
     }
 }
 

@@ -63,6 +63,9 @@ pub(super) fn read_verb(command: &Command) -> Option<(&'static str, &str)> {
             | DecisionsSubcommand::Reverse { .. }
             | DecisionsSubcommand::Answer { .. }
             | DecisionsSubcommand::Readdress { .. }
+            | DecisionsSubcommand::Carry { .. }
+            | DecisionsSubcommand::Moot { .. }
+            | DecisionsSubcommand::SettleOnIntent { .. }
             | DecisionsSubcommand::Open { .. }
             | DecisionsSubcommand::Attempts { .. }
             | DecisionsSubcommand::Precedent { .. }
@@ -170,7 +173,13 @@ pub(super) fn serve_migrated_source(
     check_read_key(verb, &command);
     let reader = WorkspaceReader::for_migrated_source(cloud, &name)
         .unwrap_or_else(|_| exit_with_refusal(verb, &refused));
-    serve(reader, verb, &name, command, Some(&refused))
+    // The source is this host's own session, so the note of the answers
+    // this host checked in it still applies to the copy the source left:
+    // it is sealed to this host, the session's name and the answer, and
+    // is never pushed, so the scratch copy holds none of its own.
+    let note = crate::session::SessionBackend::session_dir(backend, &name)
+        .join(crate::decisions::prompt::VERIFIED_HERE_FILE);
+    serve(reader, verb, &name, command, Some((&refused, note)))
 }
 
 /// Refuse the key `context get` or `context exists` names when it isn't one
@@ -206,13 +215,19 @@ fn check_read_key(verb: &str, command: &Command) {
 /// `refused` is the refusal a served read of a migrated source replaces:
 /// when the bucket holds no copy of the session to answer from, it is what
 /// the command prints, rather than a not-found the caller couldn't act on.
+/// It comes with the path of this host's note of the answers it checked in
+/// the source, copied into the scratch copy when there is one.
 fn serve(
     reader: WorkspaceReader,
     verb: &'static str,
     name: &str,
     command: Command,
-    refused: Option<&anyhow::Error>,
+    migrated: Option<(&anyhow::Error, std::path::PathBuf)>,
 ) -> Result<()> {
+    let (refused, note) = match migrated {
+        Some((refused, note)) => (Some(refused), Some(note)),
+        None => (None, None),
+    };
     // The scratch directory goes however the command exits: on return when
     // `_scratch` drops, and on any exit through `crate::exit::exit` by this
     // hook. Removing a directory that is already gone is not an error worth
@@ -254,6 +269,20 @@ fn serve(
     // prefix it was named by into a scratch copy, never the shared one.
     if let Err(e) = backend.check_not_migrated(name) {
         exit_with_refusal(verb, &e);
+    }
+    // Only a plain file, as the note is read: never through a link.
+    if let Some(note) =
+        note.filter(|n| std::fs::symlink_metadata(n).is_ok_and(|m| m.file_type().is_file()))
+    {
+        let dir = crate::session::SessionBackend::session_dir(&backend, name);
+        if dir.is_dir() {
+            // A note that can't be copied reads every answer remote, as a
+            // copy that arrived any other way reads it.
+            let _ = std::fs::copy(
+                &note,
+                dir.join(crate::decisions::prompt::VERIFIED_HERE_FILE),
+            );
+        }
     }
 
     match command {

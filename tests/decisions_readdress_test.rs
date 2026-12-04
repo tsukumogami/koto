@@ -799,7 +799,9 @@ fn an_anchor_is_a_position_like_a_session() {
     env.init_env(&held, "h", &[]);
     env.init("x", &[]);
     env.escalate("w", "q1", "session:x");
-    env.escalate("h", "q2", "session:x");
+    // An anchor holds h, so its named recipient must be in lead's tree:
+    // x is not, and a person is taken anywhere.
+    env.escalate("h", "q2", "person:owner");
     env.escalate("x", "q3", &format!("anchor:{lead}"));
 
     let at_lead = env.at(&lead);
@@ -834,7 +836,7 @@ fn a_recreated_raiser_doesnt_inherit_an_earlier_pass_up() {
 }
 
 #[test]
-fn open_takes_exactly_one_of_person_and_at_and_writes_nothing() {
+fn open_takes_person_at_or_both_and_writes_nothing() {
     let env = Env::new();
     chain(&env);
     env.escalate("worker", "q1", "session:manager");
@@ -842,10 +844,28 @@ fn open_takes_exactly_one_of_person_and_at_and_writes_nothing() {
 
     let out = env.run(&["decisions", "open"]);
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
-    let out = env.run(&["decisions", "open", "--person", "owner", "--at", "manager"]);
-    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
     let out = env.run(&["decisions", "open", "--at", "nobody"]);
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let out = env.run(&[
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        "manager",
+        "--format",
+        "v2",
+    ]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    // Both together are the fleet read: it answers and records nothing.
+    let out = env.run(&["decisions", "open", "--person", "owner", "--at", "manager"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let both: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(both["v"], 1);
+    assert!(
+        both["items"].is_array() && both["unread"].is_array(),
+        "{both}"
+    );
 
     env.at("director");
     env.open("owner");
@@ -893,7 +913,8 @@ fn a_held_session_with_its_own_dispatcher_is_below_both() {
     env.init("x", &[]);
     let held = [("KOTO_ANCHOR", lead.as_str())];
     env.init_env(&held, "hd", &["--dispatched-by", "boss"]);
-    env.escalate("hd", "q1", "session:x");
+    // hd is held by lead, so x, outside lead's tree, isn't taken.
+    env.escalate("hd", "q1", "person:owner");
 
     for position in [lead.as_str(), "boss"] {
         let qs = env.at(position);

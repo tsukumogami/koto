@@ -100,6 +100,8 @@ pub struct Maps {
     pub reversals: BTreeMap<(String, String), Vec<DecisionBody>>,
     pub answers: BTreeMap<(String, String), Vec<DecisionBody>>,
     pub readdresses: BTreeMap<(String, String), Vec<DecisionBody>>,
+    /// The lifecycle entries (`carried`, `moot`, `settled-on-intent`).
+    pub lifecycle: BTreeMap<(String, String), Vec<DecisionBody>>,
     /// Each fenced session's `decisions_through`, by session name (R37).
     pub cutoffs: BTreeMap<String, Option<String>>,
 }
@@ -115,6 +117,7 @@ impl Maps {
         let mut reversals: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
         let mut answers: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
         let mut readdresses: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
+        let mut lifecycle: BTreeMap<(String, String), Vec<DecisionBody>> = BTreeMap::new();
         for entries in sessions.values() {
             for entry in entries {
                 let Entry::Decision(b) = entry else { continue };
@@ -126,6 +129,7 @@ impl Maps {
                     "reverse" => &mut reversals,
                     "answer" => &mut answers,
                     "readdress" if b.outcome == "passed" => &mut readdresses,
+                    "carried" | "moot" | "settled-on-intent" => &mut lifecycle,
                     _ => continue,
                 };
                 into.entry((t.id.clone(), t.decision.clone()))
@@ -138,6 +142,7 @@ impl Maps {
             reversals,
             answers,
             readdresses,
+            lifecycle,
             cutoffs,
         }
     }
@@ -214,7 +219,12 @@ pub trait QuestionIndex {
         // every holder, so its target's sweep finds them all; any other
         // body may be held anywhere.
         match &body.target {
-            Some(t) if matches!(body.kind.as_str(), "reverse" | "answer" | "readdress") => {
+            Some(t)
+                if matches!(
+                    body.kind.as_str(),
+                    "reverse" | "answer" | "readdress" | "carried" | "moot" | "settled-on-intent"
+                ) =>
+            {
                 self.need_target(&t.id)
             }
             _ => self.need_all(),
@@ -241,6 +251,24 @@ pub trait QuestionIndex {
         let mut out: Vec<&DecisionBody> = self
             .maps()
             .readdresses
+            .get(&(session_id.to_string(), id.to_string()))
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            (&a.time, &a.session.name, &a.id).cmp(&(&b.time, &b.session.name, &b.id))
+        });
+        out
+    }
+
+    /// Every lifecycle entry (`carried`, `moot`, `settled-on-intent`) aimed
+    /// at decision `id` of the session whose id is `session_id`, wherever it
+    /// was recorded, earliest first by time, then the recording session's
+    /// name, then id. Whether each counts is the question rules' to say.
+    fn lifecycle_of(&self, session_id: &str, id: &str) -> Vec<&DecisionBody> {
+        self.need_target(session_id);
+        let mut out: Vec<&DecisionBody> = self
+            .maps()
+            .lifecycle
             .get(&(session_id.to_string(), id.to_string()))
             .map(|v| v.iter().collect())
             .unwrap_or_default();

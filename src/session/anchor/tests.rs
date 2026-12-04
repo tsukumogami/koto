@@ -65,6 +65,7 @@ fn req(harness: &str, source: Source) -> OpenRequest {
         source,
         process: None,
         dispatched_by: None,
+        dispatcher_prefix: None,
         observed_key: None,
         workspace: None,
         transcript_path: None,

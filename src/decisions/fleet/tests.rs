@@ -1,0 +1,522 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use super::*;
+use crate::engine::types::{AnchorStarted, Event, ANCHOR_STARTED};
+use crate::session::fleet::{pointer_key, Listed};
+
+const PA: &str = "aaaaaaaaaaaaaaaa";
+const PB: &str = "bbbbbbbbbbbbbbbb";
+
+/// A bucket held in memory. A key in `failing` fails every read of it, and
+/// a listing under a prefix in `failing` fails too.
+#[derive(Default)]
+struct Mem {
+    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    failing: Vec<String>,
+    /// Keys (or listing prefixes) whose reads take this long to answer.
+    stalls: Vec<(String, Duration)>,
+}
+
+impl Mem {
+    fn put(&self, key: &str, bytes: &[u8]) {
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), bytes.to_vec());
+    }
+
+    /// Wait as a stalled read of `key` would, at most `wait`; an error
+    /// when the answer would come later than that.
+    fn stall(&self, key: &str, wait: Duration) -> Result<(), String> {
+        let Some((_, d)) = self.stalls.iter().find(|(k, _)| k == key) else {
+            return Ok(());
+        };
+        std::thread::sleep((*d).min(wait));
+        if *d > wait {
+            return Err("no answer in time".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl FleetBucket for Mem {
+    fn fleet_list(&self, prefix: &str) -> Result<Vec<Listed>, String> {
+        if self.failing.iter().any(|f| f == prefix) {
+            return Err("unreachable".to_string());
+        }
+        Ok(self
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| Listed {
+                key: k.clone(),
+                size: v.len() as u64,
+            })
+            .collect())
+    }
+
+    fn fleet_get(&self, key: &str, _max: usize) -> Result<Option<Vec<u8>>, String> {
+        if self.failing.iter().any(|f| f == key) {
+            return Err("unreachable".to_string());
+        }
+        Ok(self.objects.lock().unwrap().get(key).cloned())
+    }
+
+    fn fleet_create(&self, key: &str, bytes: &[u8]) -> Result<bool, String> {
+        let mut objects = self.objects.lock().unwrap();
+        if objects.contains_key(key) {
+            return Ok(false);
+        }
+        objects.insert(key.to_string(), bytes.to_vec());
+        Ok(true)
+    }
+
+    fn fleet_list_within(&self, prefix: &str, wait: Duration) -> Result<Vec<Listed>, String> {
+        self.stall(prefix, wait)?;
+        self.fleet_list(prefix)
+    }
+
+    fn fleet_get_within(
+        &self,
+        key: &str,
+        max: usize,
+        wait: Duration,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.stall(key, wait)?;
+        self.fleet_get(key, max)
+    }
+}
+
+/// Deadlines short enough for a unit test: 100 ms a request, 400 ms a
+/// subtree, 800 ms the listing.
+const QUICK: Deadlines = Deadlines {
+    request: Duration::from_millis(100),
+    subtree: Duration::from_millis(400),
+    listing: Duration::from_millis(800),
+};
+
+fn quick() -> Walk {
+    Walk {
+        deadlines: QUICK,
+        areas: Vec::new(),
+    }
+}
+
+fn root(prefix: &str, name: &str) -> Node {
+    Node {
+        prefix: prefix.to_string(),
+        name: name.to_string(),
+        machine: "here".to_string(),
+        session_id: Some(format!("sid-{name}")),
+        depth: 0,
+        kind: SessionKind::Anchor,
+        cancelled: false,
+        held_by: None,
+    }
+}
+
+/// Plant anchor `name` at `prefix`, dispatched by `dispatcher` at
+/// `dispatcher_prefix`, with its pointer under the dispatcher.
+fn plant(m: &Mem, prefix: &str, name: &str, dispatcher_prefix: &str, dispatcher: &str) {
+    plant_state(m, prefix, name, Some((dispatcher_prefix, dispatcher)));
+    plant_pointer(m, dispatcher_prefix, dispatcher, prefix, name, "machine-x");
+}
+
+/// Plant workflow `name` at `prefix`, held by `anchor` at
+/// `anchor_prefix`: its state, its held-by link and the holds pointer.
+fn plant_held(m: &Mem, prefix: &str, name: &str, anchor_prefix: &str, anchor: &str) {
+    plant_workflow_state(m, prefix, name);
+    m.put(
+        &format!("{prefix}/{name}/ctx/koto/links/held-by/{anchor}"),
+        br#"{"v":1}"#,
+    );
+    plant_holds_pointer(m, anchor_prefix, anchor, prefix, name);
+}
+
+fn plant_holds_pointer(m: &Mem, ap: &str, anchor: &str, wp: &str, wf: &str) {
+    let body = serde_json::json!({
+        "v": 1, "holder_session_id": format!("sid-{wf}"), "at": "2026-12-01T00:00:00Z",
+    });
+    m.put(
+        &format!("{}{wp}/{wf}", holds_root(ap, anchor)),
+        body.to_string().as_bytes(),
+    );
+}
+
+fn plant_workflow_state(m: &Mem, prefix: &str, name: &str) {
+    let header = serde_json::json!({
+        "schema_version": 1, "workflow": name, "template_hash": "x",
+        "created_at": "2026-12-01T00:00:00.000Z", "session_id": format!("sid-{name}"),
+    });
+    m.put(
+        &format!("{prefix}/{name}/{}", state_file_name(name)),
+        format!("{header}\n").as_bytes(),
+    );
+}
+
+fn plant_state(m: &Mem, prefix: &str, name: &str, record: Option<(&str, &str)>) {
+    let header = serde_json::json!({
+        "schema_version": 1, "workflow": name, "template_hash": "x",
+        "created_at": "2026-12-01T00:00:00.000Z", "session_id": format!("sid-{name}"),
+        "kind": "anchor",
+    });
+    let event = Event {
+        seq: 1,
+        timestamp: "2026-12-01T00:00:00.000Z".to_string(),
+        event_type: ANCHOR_STARTED.to_string(),
+        payload: EventPayload::AnchorStarted(AnchorStarted {
+            source: "startup".to_string(),
+            harness_session: name.to_string(),
+            opened: "new".to_string(),
+            process: None,
+            workspace: None,
+            transcript: None,
+            predecessor: None,
+            reason: None,
+            dispatched_by: record.map(|(_, d)| d.to_string()),
+            dispatcher_prefix: record.map(|(p, _)| p.to_string()),
+            origin: None,
+        }),
+        idempotency_hash: None,
+    };
+    let log = format!("{header}\n{}\n", serde_json::to_string(&event).unwrap());
+    m.put(
+        &format!("{prefix}/{name}/{}", state_file_name(name)),
+        log.as_bytes(),
+    );
+}
+
+fn plant_pointer(m: &Mem, dp: &str, d: &str, cp: &str, c: &str, machine: &str) {
+    let body = serde_json::json!({
+        "v": 1, "holder_session_id": format!("sid-{c}"), "machine": machine,
+        "at": "2026-12-01T00:00:00Z",
+    });
+    m.put(
+        &pointer_key(dp, d, cp, c).unwrap(),
+        body.to_string().as_bytes(),
+    );
+}
+
+fn names(tree: &Tree) -> Vec<&str> {
+    tree.nodes.iter().map(|n| n.name.as_str()).collect()
+}
+
+#[test]
+fn the_walk_goes_down_level_by_level_across_prefixes() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-b1", PA, "anchor-a");
+    plant(&m, PA, "anchor-c", PB, "anchor-b1");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a", "anchor-b1", "anchor-c"]);
+    assert_eq!(tree.nodes[2].depth, 2);
+    assert_eq!(tree.nodes[1].machine, "machine-x");
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+}
+
+#[test]
+fn a_pointer_the_childs_record_doesnt_back_is_ignored() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    // The child's record names another dispatcher.
+    plant_state(&m, PB, "anchor-b", Some((PA, "anchor-other")));
+    plant_pointer(&m, PA, "anchor-a", PB, "anchor-b", "m");
+    // The child's record names the right name under another prefix.
+    plant_state(&m, PB, "anchor-c", Some((PB, "anchor-a")));
+    plant_pointer(&m, PA, "anchor-a", PB, "anchor-c", "m");
+    // The holder id differs from the child's header.
+    plant_state(&m, PB, "anchor-d", Some((PA, "anchor-a")));
+    m.put(
+        &pointer_key(PA, "anchor-a", PB, "anchor-d").unwrap(),
+        br#"{"v":1,"holder_session_id":"someone-else","machine":"m","at":"x"}"#,
+    );
+    // The child is gone.
+    plant_pointer(&m, PA, "anchor-a", PB, "anchor-gone", "m");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a"]);
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+}
+
+#[test]
+fn a_cycle_is_visited_once_and_the_walk_ends() {
+    let m = Mem::default();
+    plant(&m, PA, "anchor-a", PB, "anchor-b");
+    plant(&m, PB, "anchor-b", PA, "anchor-a");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a", "anchor-b"]);
+}
+
+#[test]
+fn a_pointer_that_fails_validation_is_named_unread() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    let base = dispatched_root(PA, "anchor-a");
+    m.put(&format!("{base}NOTHEX/anchor-x"), b"{}");
+    m.put(&format!("{base}{PB}/anchor\u{1b}y"), b"{}");
+    m.put(&format!("{base}{PB}/anchor-z"), b"not json");
+    m.put(
+        &format!("{base}{PB}/anchor-w"),
+        &vec![b' '; MAX_POINTER_BYTES + 1],
+    );
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a"]);
+    let mut reasons: Vec<&str> = tree.unread.iter().map(|u| u.reason.as_str()).collect();
+    reasons.sort();
+    let mut want = vec![
+        reasons::KEY_PREFIX,
+        reasons::KEY_CONTROL,
+        reasons::BODY_SIZE,
+        reasons::BODY_JSON,
+    ];
+    want.sort();
+    assert_eq!(reasons, want);
+    for u in &tree.unread {
+        assert_eq!(u.machine, MACHINE_NOT_KNOWN);
+        assert!(!u.part.is_empty());
+        assert!(!u.part.chars().any(char::is_control), "{u:?}");
+    }
+}
+
+#[test]
+fn a_listing_that_fails_names_the_nodes_children_unread() {
+    let m = Mem {
+        failing: vec![dispatched_root(PA, "anchor-a")],
+        ..Default::default()
+    };
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(tree.unread.len(), 1);
+    assert_eq!(tree.unread[0].machine, MACHINE_NOT_KNOWN);
+    assert_eq!(tree.unread[0].part, format!("children of {PA}/anchor-a"));
+}
+
+#[test]
+fn a_child_whose_state_cant_be_read_is_named_with_its_pointers_machine() {
+    let m = Mem {
+        failing: vec![format!("{PB}/anchor-b/{}", state_file_name("anchor-b"))],
+        ..Default::default()
+    };
+    plant(&m, PB, "anchor-b", PA, "anchor-a");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a"]);
+    assert_eq!(tree.unread.len(), 1);
+    assert_eq!(tree.unread[0].machine, "machine-x");
+    assert_eq!(tree.unread[0].part, format!("{PB}/anchor-b"));
+}
+
+#[test]
+fn workflows_are_reached_through_each_anchors_holds_pointers() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-b", PA, "anchor-a");
+    plant_held(&m, PB, "wf-1", PB, "anchor-b");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a", "anchor-b", "wf-1"]);
+    let wf = &tree.nodes[2];
+    assert_eq!(wf.held_by.as_deref(), Some("anchor-b"));
+    assert_eq!(wf.machine, "machine-x");
+    assert_eq!(wf.depth, 1);
+    assert_eq!(wf.kind, SessionKind::Ordinary);
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+}
+
+#[test]
+fn a_holds_pointer_the_workflow_doesnt_back_is_ignored() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    // No held-by link in the workflow.
+    plant_workflow_state(&m, PA, "wf-unlinked");
+    plant_holds_pointer(&m, PA, "anchor-a", PA, "wf-unlinked");
+    // A holder id the workflow's header doesn't carry.
+    plant_held(&m, PA, "wf-other", PA, "anchor-elsewhere");
+    m.put(
+        &format!("{}{PA}/wf-other", holds_root(PA, "anchor-a")),
+        br#"{"v":1,"holder_session_id":"someone-else","at":"x"}"#,
+    );
+    // A workflow that is gone.
+    plant_holds_pointer(&m, PA, "anchor-a", PA, "wf-gone");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a"]);
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+}
+
+#[test]
+fn the_walk_reads_each_members_decisions_when_asked() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-b", PA, "anchor-a");
+    plant_held(&m, PB, "wf-1", PB, "anchor-b");
+    m.put(&format!("{PB}/wf-1/ctx/koto/decisions/0001"), b"{}");
+    let opts = Walk {
+        areas: vec!["koto/decisions".to_string()],
+        ..Walk::default()
+    };
+    let tree = walk_with(&m, root(PA, "anchor-a"), &opts);
+    let objects = &tree.objects[&(PB.to_string(), "wf-1".to_string())];
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].0, "koto/decisions/0001");
+    // The position's own decisions are read by the caller, not the walk.
+    assert!(!tree
+        .objects
+        .contains_key(&(PA.to_string(), "anchor-a".to_string())));
+}
+
+#[test]
+fn a_subtree_past_the_depth_cap_is_named_with_the_cap() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-0", None);
+    for i in 1..=MAX_DEPTH + 1 {
+        plant(
+            &m,
+            PA,
+            &format!("anchor-{i}"),
+            PA,
+            &format!("anchor-{}", i - 1),
+        );
+    }
+    let tree = walk(&m, root(PA, "anchor-0"));
+    assert_eq!(tree.nodes.len(), MAX_DEPTH + 1);
+    assert_eq!(tree.unread.len(), 1, "{:?}", tree.unread);
+    assert!(tree.unread[0].reason.contains("depth cap"));
+    assert_eq!(
+        tree.unread[0].part,
+        format!("children of {PA}/anchor-{MAX_DEPTH}")
+    );
+}
+
+#[test]
+fn pointers_past_the_fan_out_cap_are_named_with_the_cap() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    let base = dispatched_root(PA, "anchor-a");
+    for i in 0..MAX_FANOUT + 3 {
+        // Keys that fail validation cost no read, so the test stays quick.
+        m.put(&format!("{base}NOTHEX/anchor-{i:04}"), b"{}");
+    }
+    let tree = walk(&m, root(PA, "anchor-a"));
+    let capped: Vec<&Unread> = tree
+        .unread
+        .iter()
+        .filter(|u| u.reason.contains("fan-out cap"))
+        .collect();
+    assert_eq!(capped.len(), 3, "{:?}", tree.unread);
+    assert_eq!(tree.unread.len(), MAX_FANOUT + 3);
+}
+
+#[test]
+fn a_stalled_read_is_named_and_its_siblings_still_come_back() {
+    let state = format!("{PB}/anchor-slow/{}", state_file_name("anchor-slow"));
+    let m = Mem {
+        stalls: vec![(state, Duration::from_secs(5))],
+        ..Default::default()
+    };
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-slow", PA, "anchor-a");
+    plant(&m, PB, "anchor-fast", PA, "anchor-a");
+    let started = Instant::now();
+    let tree = walk_with(&m, root(PA, "anchor-a"), &quick());
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "waited past the request deadline"
+    );
+    assert_eq!(names(&tree), vec!["anchor-a", "anchor-fast"]);
+    assert_eq!(tree.unread.len(), 1, "{:?}", tree.unread);
+    assert_eq!(tree.unread[0].machine, "machine-x");
+    assert_eq!(tree.unread[0].part, format!("{PB}/anchor-slow"));
+}
+
+#[test]
+fn a_subtree_stops_at_its_deadline_and_is_named() {
+    // A chain below anchor-b0 whose children listings each answer just
+    // inside the request deadline, one after another, so only the
+    // subtree's deadline ends them.
+    let slow = Duration::from_millis(90);
+    let m = Mem {
+        stalls: (0..6)
+            .map(|i| (dispatched_root(PB, &format!("anchor-b{i}")), slow))
+            .collect(),
+        ..Default::default()
+    };
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-b0", PA, "anchor-a");
+    for i in 1..6 {
+        plant(
+            &m,
+            PB,
+            &format!("anchor-b{i}"),
+            PB,
+            &format!("anchor-b{}", i - 1),
+        );
+    }
+    // A sibling subtree with nothing slow.
+    plant(&m, PB, "anchor-c", PA, "anchor-a");
+    let opts = Walk {
+        deadlines: Deadlines {
+            request: Duration::from_millis(100),
+            subtree: Duration::from_millis(250),
+            listing: Duration::from_secs(5),
+        },
+        areas: vec!["koto/decisions".to_string()],
+    };
+    let started = Instant::now();
+    let tree = walk_with(&m, root(PA, "anchor-a"), &opts);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(names(&tree).contains(&"anchor-c"));
+    assert!(
+        tree.objects
+            .contains_key(&(PB.to_string(), "anchor-c".to_string())),
+        "the sibling's read was held up"
+    );
+    let cut: Vec<&Unread> = tree
+        .unread
+        .iter()
+        .filter(|u| u.reason.contains("subtree"))
+        .collect();
+    assert!(!cut.is_empty(), "{:?}", tree.unread);
+    for u in &tree.unread {
+        assert!(!u.machine.is_empty() && !u.part.is_empty() && !u.reason.is_empty());
+    }
+    assert!(!names(&tree).contains(&"anchor-b5"), "{:?}", names(&tree));
+}
+
+#[test]
+fn the_listing_stops_at_its_deadline_and_names_everything_not_read() {
+    // More stalled pointers than the workers can wait out before the
+    // listing's deadline.
+    let base = dispatched_root(PA, "anchor-a");
+    let n = LEVEL_WORKERS * 12;
+    let keys: Vec<String> = (0..n)
+        .map(|i| format!("{base}{PB}/anchor-s{i:03}"))
+        .collect();
+    let m = Mem {
+        stalls: keys
+            .iter()
+            .map(|k| (k.clone(), Duration::from_secs(5)))
+            .collect(),
+        ..Default::default()
+    };
+    plant_state(&m, PA, "anchor-a", None);
+    for i in 0..n {
+        plant(&m, PB, &format!("anchor-s{i:03}"), PA, "anchor-a");
+    }
+    let started = Instant::now();
+    let tree = walk_with(&m, root(PA, "anchor-a"), &quick());
+    let took = started.elapsed();
+    assert!(
+        took < QUICK.listing + Duration::from_millis(300),
+        "took {took:?}"
+    );
+    assert_eq!(names(&tree), vec!["anchor-a"]);
+    // Every child is named once, by the request deadline or the
+    // listing's, with no pointer read and so no machine known.
+    assert_eq!(tree.unread.len(), n, "{:?}", tree.unread);
+    assert!(tree
+        .unread
+        .iter()
+        .any(|u| u.reason.contains("listing passed")));
+    for u in &tree.unread {
+        assert_eq!(u.machine, MACHINE_NOT_KNOWN);
+    }
+}

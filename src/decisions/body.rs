@@ -61,9 +61,26 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
         required: &["workflow", "state", "gate"],
         optional: &[],
     }];
+    // `key` names the work the question is about, so a caller can refuse a
+    // second raise of the same key; `links_to` names another question, by
+    // identity, that this one relates to.
     const ESCALATE: &[SubjectShape] = &[SubjectShape {
         required: &["question", "text", "recipient"],
-        optional: &["packet", "label", "need", "state"],
+        optional: &["packet", "label", "need", "state", "key", "links_to"],
+    }];
+    // The lifecycle kinds, aimed at a question by its raiser's session name
+    // and the escalation's id, as an answer is.
+    const CARRIED: &[SubjectShape] = &[SubjectShape {
+        required: &["session", "id", "from", "to", "reason"],
+        optional: &[],
+    }];
+    const MOOT: &[SubjectShape] = &[SubjectShape {
+        required: &["session", "id", "reason"],
+        optional: &["superseded_by"],
+    }];
+    const INTENT: &[SubjectShape] = &[SubjectShape {
+        required: &["session", "id", "words", "at", "relayed_by", "source_link"],
+        optional: &[],
     }];
     const DECLINE: &[SubjectShape] = &[SubjectShape {
         required: &["question", "text"],
@@ -103,10 +120,11 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
     }];
     // The question passed up, by its raising session's name and the
     // escalation's id, and the typed recipient it now waits on, with the
-    // dispatcher the destination rule was judged against, when there was one.
+    // dispatcher the destination rule was judged against, when there was one,
+    // and `route: tree` when koto judged the destination on the fleet tree.
     const READDRESS: &[SubjectShape] = &[SubjectShape {
         required: &["session", "id", "recipient"],
-        optional: &["dispatcher"],
+        optional: &["dispatcher", "route"],
     }];
     match kind {
         "accept" => ACCEPT,
@@ -120,8 +138,19 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
         "refused" => REFUSED,
         "answer" => ANSWER,
         "readdress" => READDRESS,
+        "carried" => CARRIED,
+        "moot" => MOOT,
+        "settled-on-intent" => INTENT,
         _ => &[],
     }
+}
+
+/// Whether `value` is a question identity, `<raiser's session id>/<decision
+/// id>`.
+pub fn is_identity(value: &str) -> bool {
+    value.split_once('/').is_some_and(|(sid, id)| {
+        koto_session_reader::decisions::entry::is_target_id(sid) && super::is_decision_id(id)
+    })
 }
 
 /// Check `req`'s kind, outcome and subject against R1 and R2, and its
@@ -231,6 +260,26 @@ pub fn validate(req: &Request) -> Result<BTreeMap<String, Value>, DecisionError>
                 return Err(DecisionError::invalid(
                     "subject.label",
                     format!("subject field 'label' is longer than {MAX_LABEL_BYTES} bytes"),
+                ));
+            }
+        }
+        if let Some(k) = given.get("key").and_then(|v| v.first()) {
+            if k.len() > MAX_LABEL_BYTES {
+                return Err(DecisionError::invalid(
+                    "subject.key",
+                    format!("subject field 'key' is longer than {MAX_LABEL_BYTES} bytes"),
+                ));
+            }
+        }
+        if let Some(l) = given.get("links_to").and_then(|v| v.first()) {
+            if !is_identity(l) {
+                return Err(DecisionError::invalid(
+                    "subject.links_to",
+                    format!(
+                        "subject field 'links_to' is a question's identity, <raiser's session \
+                         id>/<decision id>; got '{}'",
+                        preview(l)
+                    ),
                 ));
             }
         }

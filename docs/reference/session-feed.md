@@ -1058,6 +1058,9 @@ events:
       dispatched_by:
         type: string
         required: false
+      dispatcher_prefix:
+        type: string
+        required: false
       origin:
         type: object
         required: false
@@ -3029,6 +3032,7 @@ it. A created anchor carries it among its initial events.
 | `predecessor` | string | No | For a successor, the anchor it succeeds. |
 | `reason` | string | No | Why a successor was opened: `closed` (its predecessor read closed), `migrated`, `resume` (a resume under a new id, matched through a hint) or `clear`. |
 | `dispatched_by` | string | No | The dispatcher the caller inherited, when it named a valid anchor name other than this anchor's own. Recorded on every call; the dispatched-by link itself is written only when the anchor is created. A malformed or self-naming value is never put here. |
+| `dispatcher_prefix` | string | No | The bucket workspace prefix the dispatcher lives under (16 lowercase hex digits), recorded with `dispatched_by` when the open created the anchor: `--dispatcher-prefix`, else `KOTO_DISPATCHER_PREFIX`, else the anchor's own prefix under the cloud backend. A value of another shape is never put here. With `dispatched_by` it is the record a children pointer under the dispatcher is checked against. |
 | `origin` | object | No | Where the anchor came from, on the event that created it (`opened` of `new`, `reopened` or `successor`); absent on a continue and on events written before koto recorded it. `state` is `dispatched` (with `dispatcher`, the name the starting environment gave), `none` (it gave none, or an empty value), or `unrecorded` (with `named` and `reason`). `named` is the value's first 64 characters when it holds only letters, digits, `.`, `_` and `-`, and otherwise `sha256:<prefix> (<n> bytes)`. `reason` is `malformed: not an anchor name` (over 256 bytes, or not a valid session name) or `self: names this anchor` (it names this anchor or its family's first anchor). `dispatched` is what the starting environment claimed, not an authenticated fact. `koto session origin` reports it, read together with the dispatched-by link and any `origin_unrecorded` event. |
 
 ```json

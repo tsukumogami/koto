@@ -32,13 +32,22 @@
 #   5. replaces its block of `CLAUDE_ENV_FILE`, which Claude Code sources
 #      before every shell command, when that file can be written safely:
 #      `export KOTO_ANCHOR` and `export KOTO_DISPATCHER_ANCHOR`, both naming
-#      its own anchor. That is the anchor the open printed or, when the open
-#      printed none because the watchdog cut it off or it failed without a
-#      refusal, the family's first name, `anchor-<session id>`, so a slow
-#      store doesn't erase the dispatcher a worker launched from these
-#      shells records. Only a refused open writes
-#      `unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR`, so the shells never keep
-#      the dispatcher's anchor; then
+#      its own anchor, and `export KOTO_DISPATCHER_PREFIX` naming its own
+#      workspace prefix, the `prefix=` line the open printed (koto prints
+#      one under the cloud backend; the hook takes it only as 16 lowercase
+#      hex digits). A worker launched from these shells so records this
+#      anchor's name with this anchor's prefix. With no valid prefix
+#      printed (the local backend, or an open cut off or failed) the line is
+#      `unset KOTO_DISPATCHER_PREFIX`, so the prefix of the dispatcher this
+#      session inherited is never paired with this anchor's name and the
+#      worker falls back to its own workspace's prefix. The anchor is the
+#      one the open printed or, when the open printed none because the
+#      watchdog cut it off or it failed without a refusal, the family's
+#      first name, `anchor-<session id>`, so a slow store doesn't erase the
+#      dispatcher a worker launched from these shells records. Only a
+#      refused open writes
+#      `unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX`, so
+#      the shells never keep the dispatcher's anchor or prefix; then
 #      `unset NIWA_REAP_KEY`, since the key is this hook's to record and must
 #      not reach a child, `unset KOTO_AUTHORITY`, so no shell of the session
 #      and no worker or `claude -p` it launches carries the start's
@@ -67,6 +76,7 @@ exec 2>/dev/null
 
 NAME_RE='^[A-Za-z0-9_-]{1,128}$'
 ANCHOR_RE='^anchor-[A-Za-z0-9_-]+(-s[0-9]+)?$'
+PREFIX_RE='^[0-9a-f]{16}$'
 BLOCK_BEGIN='# >>> koto-skills'
 BLOCK_END='# <<< koto-skills'
 WATCH_INTERVAL=2
@@ -357,6 +367,7 @@ opened=""
 observed=""
 previous=""
 inherit_until=""
+prefix=""
 while IFS= read -r line; do
   case "$line" in
     anchor=*) anchor="${line#anchor=}" ;;
@@ -364,9 +375,14 @@ while IFS= read -r line; do
     observed=*) observed="${line#observed=}" ;;
     previous=*) previous="${line#previous=}" ;;
     inherit_until=*) inherit_until="${line#inherit_until=}" ;;
+    prefix=*) prefix="${line#prefix=}" ;;
   esac
 done <<<"$out"
 [[ "$anchor" =~ $ANCHOR_RE ]] || anchor=""
+# The anchor's own workspace prefix, taken only beside an anchor the open
+# printed and only in the shape koto writes, so it is safe inside the env
+# file's single quotes.
+[ -n "$anchor" ] && [[ "$prefix" =~ $PREFIX_RE ]] || prefix=""
 
 # Two names, kept apart. `anchor` is the one the open printed, and only it
 # is acted on: the watchers and the additionalContext fallback read it, so
@@ -416,8 +432,13 @@ if [ -n "$env_dir" ]; then
     if [ -n "$exported" ]; then
       printf "export KOTO_ANCHOR='%s'\n" "$exported"
       printf "export KOTO_DISPATCHER_ANCHOR='%s'\n" "$exported"
+      if [ -n "$prefix" ]; then
+        printf "export KOTO_DISPATCHER_PREFIX='%s'\n" "$prefix"
+      else
+        printf 'unset KOTO_DISPATCHER_PREFIX\n'
+      fi
     else
-      printf 'unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR\n'
+      printf 'unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX\n'
     fi
     printf 'unset NIWA_REAP_KEY\n'
     printf 'unset KOTO_AUTHORITY\n'

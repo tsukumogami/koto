@@ -105,6 +105,7 @@ fn req(harness: &str, dispatched_by: Option<&str>) -> OpenRequest {
         source: Source::Startup,
         process: None,
         dispatched_by: dispatched_by.map(str::to_string),
+        dispatcher_prefix: None,
         observed_key: None,
         workspace: None,
         transcript_path: None,
@@ -116,6 +117,8 @@ fn dispatched(by: &str, kind: DispatcherKind) -> Origin {
     Origin::Dispatched {
         dispatcher: by.to_string(),
         dispatcher_kind: kind,
+        dispatcher_prefix: None,
+        changed_by: None,
     }
 }
 

@@ -527,6 +527,61 @@ fn the_hooks_env_file_block_names_no_session_backend_variable() {
     );
 }
 
+/// A shell sourcing the hook's env file under a cloud backend sees
+/// `KOTO_DISPATCHER_PREFIX` naming the session's own anchor's workspace
+/// prefix, the one its keys sit under in the bucket, beside
+/// `KOTO_DISPATCHER_ANCHOR` naming the anchor; a prefix the session
+/// inherited from its own dispatcher is replaced, never kept.
+#[test]
+fn a_shell_sourcing_the_env_file_sees_its_own_anchors_prefix() {
+    need_jq!();
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new();
+    let ws = h.workspace("ws1");
+    let inherited = "0000000000000000";
+    let mut env = cloud_env(&s3);
+    env.push(("KOTO_DISPATCHER_PREFIX".into(), inherited.into()));
+    let run = h.hook(&ws, "prefixed", &env);
+    assert_eq!(run.out.code, Some(0), "{}", run.describe());
+    let anchor = assert_anchor_in_bucket(&s3, &run);
+    // The anchor's keys are `<prefix>/<anchor>/...`; other keys naming it
+    // (the name index) start otherwise.
+    let prefixes: std::collections::BTreeSet<String> = anchor_keys(&s3, &anchor)
+        .iter()
+        .filter_map(|k| {
+            let mut parts = k.split('/');
+            let prefix = parts.next()?;
+            (parts.next() == Some(anchor.as_str())
+                && prefix.len() == 16
+                && prefix.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| prefix.to_string())
+        })
+        .collect();
+    assert_eq!(prefixes.len(), 1, "the anchor's prefixes: {prefixes:?}");
+    let own = prefixes.into_iter().next().unwrap();
+    assert_ne!(own, inherited);
+
+    let env_path = h.env_dir("prefixed").join("sessionstart-hook-0.sh");
+    let seen = std::process::Command::new("sh")
+        .args([
+            "-c",
+            ". \"$1\" && printf '%s|%s' \"$KOTO_DISPATCHER_ANCHOR\" \"${KOTO_DISPATCHER_PREFIX-unset}\"",
+            "sh",
+            env_path.to_str().unwrap(),
+        ])
+        .env_clear()
+        .env("PATH", test_path())
+        .env("KOTO_DISPATCHER_PREFIX", inherited)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&seen.stdout),
+        format!("{anchor}|{own}"),
+        "{}",
+        run.describe()
+    );
+}
+
 /// Kills, when dropped, the key watcher the hook detached for `anchor` and
 /// `env_dir`. A watcher that has recorded the marker has already exited; one
 /// that hasn't would otherwise poll, against the scratch `HOME` and the

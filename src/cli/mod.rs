@@ -11,6 +11,7 @@ pub mod decider;
 pub mod decider_answer;
 pub mod decider_port;
 pub mod decisions;
+pub mod decisions_lifecycle;
 pub mod disputes;
 pub mod init_child;
 pub mod init_entry;
@@ -21,6 +22,7 @@ pub(crate) mod move_aside;
 pub mod next;
 pub mod next_types;
 pub mod overrides;
+pub mod owner;
 #[cfg(unix)]
 pub mod pool;
 mod rebind_whole;
@@ -457,6 +459,13 @@ pub enum Command {
     Overrides {
         #[command(subcommand)]
         subcommand: overrides::OverridesSubcommand,
+    },
+
+    /// The owner's machine key and the machines whose signed answers this
+    /// machine trusts
+    Owner {
+        #[command(subcommand)]
+        subcommand: OwnerSubcommand,
     },
 
     /// Finding dispute recording (moves nothing)
@@ -934,21 +943,50 @@ pub enum SessionCommand {
     /// SESSION already continuing another session, and, in this release,
     /// the cloud backend.
     ///
+    /// When SESSION is held by an anchor whose dispatcher differs from the
+    /// current dispatcher of the anchor holding PRED, recording the
+    /// relation also moves that anchor under PRED's anchor's dispatcher: a
+    /// `dispatcher_corrected` event with cause `continues`, and its
+    /// dispatched pointer written under the new dispatcher. A PRED with no
+    /// recorded dispatcher, or an anchor already under it, changes nothing.
+    ///
+    /// With `--adopted-by ADOPTER`, SESSION must be an anchor: records that
+    /// ADOPTER, an anchor in this workspace or in the one
+    /// `--adopter-prefix` names, adopted it. Writes the link
+    /// `koto/links/adopted-by/<ADOPTER>` and makes ADOPTER the anchor's
+    /// dispatcher (a `dispatcher_corrected` event with cause `adopted`,
+    /// and the dispatched pointer under ADOPTER). A name that fails the
+    /// session-name rule, names SESSION, or names no anchor, and a SESSION
+    /// that isn't an anchor, exit 2 and write nothing.
+    ///
     /// Recording a link the session already holds changes nothing and
-    /// exits 0. Exactly one of `--dispatched-by` and `--continues` is
-    /// required.
+    /// exits 0. Exactly one of `--dispatched-by`, `--continues` and
+    /// `--adopted-by` is required.
+    #[command(group(
+        clap::ArgGroup::new("link_kind")
+            .required(true)
+            .args(["dispatched_by", "continues", "adopted_by"])
+    ))]
     Link {
         /// The session to record the link in
         session: String,
 
         /// Name of the session that dispatched SESSION
-        #[arg(
-            long = "dispatched-by",
-            value_name = "NAME",
-            required_unless_present = "continues",
-            conflicts_with = "continues"
-        )]
+        #[arg(long = "dispatched-by", value_name = "NAME")]
         dispatched_by: Option<String>,
+
+        /// Name of the anchor that adopted SESSION, an anchor
+        #[arg(long = "adopted-by", value_name = "ADOPTER")]
+        adopted_by: Option<String>,
+
+        /// The workspace prefix ADOPTER lives under in the shared bucket
+        /// (16 lowercase hex digits). Defaults to SESSION's own
+        #[arg(
+            long = "adopter-prefix",
+            value_name = "PREFIX",
+            requires = "adopted_by"
+        )]
+        adopter_prefix: Option<String>,
 
         /// Name of the session SESSION continues (its predecessor)
         #[arg(long = "continues", value_name = "PRED")]
@@ -1573,6 +1611,15 @@ pub enum TemplateSubcommand {
 }
 
 #[derive(Subcommand)]
+pub enum OwnerSubcommand {
+    /// Show this machine's alias and public key (creating the key when
+    /// there is none), or add, remove or list the machines whose signed
+    /// answers it trusts. A change needs the owner's reply through
+    /// --prompt.
+    Trust(owner::TrustArgs),
+}
+
+#[derive(Subcommand)]
 pub enum DecisionsSubcommand {
     /// Record a decision: `--kind` and `--outcome` write a write-once
     /// decision key; `--with-data` records the current state's choice as
@@ -1649,12 +1696,61 @@ pub enum DecisionsSubcommand {
         #[command(flatten)]
         readdress: decisions::ReaddressArgs,
     },
+    /// Carry a question to a new holder in the raiser's fleet tree, by its
+    /// session name and id, recording a `carried` entry in the session
+    /// named by `--in`. Needs `--to` and `--reason`. Whether the writer may
+    /// carry it is judged on read: the raiser, a session continuing it, or
+    /// one on its dispatcher chain
+    Carry {
+        /// The question's session name
+        name: String,
+        /// The escalation's decision id
+        id: String,
+        #[command(flatten)]
+        carry: decisions_lifecycle::CarryArgs,
+    },
+    /// Close a question that no longer needs an answer, by its session name
+    /// and id, recording a `moot` entry with `--reason` (and the question
+    /// replacing it, `--superseded-by`) in the session named by `--in`.
+    /// It closes the question when written by the raiser, a session
+    /// continuing it, or one on its dispatcher chain
+    Moot {
+        /// The question's session name
+        name: String,
+        /// The escalation's decision id
+        id: String,
+        #[command(flatten)]
+        moot: decisions_lifecycle::MootArgs,
+    },
+    /// Settle a question on the owner's relayed intent, by its session name
+    /// and id, recording a `settled-on-intent` entry with the owner's
+    /// `--words` and `--source-link` in the session named by `--in`. It
+    /// closes the question when written by the root of its fleet tree, and
+    /// a verified person answer given later replaces it
+    SettleOnIntent {
+        /// The question's session name
+        name: String,
+        /// The escalation's decision id
+        id: String,
+        #[command(flatten)]
+        intent: decisions_lifecycle::IntentArgs,
+    },
     /// List open questions: in-effect escalations with a typed recipient
     /// that no answer has closed, from every session in the local store.
     /// `--person` lists the ones waiting on a person now; `--at` the ones
-    /// raised at, waiting on, or raised below a session or anchor. Takes
-    /// exactly one of the two. Records nothing
-    #[command(group(clap::ArgGroup::new("open_by").required(true).args(["person", "at"])))]
+    /// raised at, waiting on, or raised below a session or anchor. Both
+    /// together list the questions waiting on the person that were raised
+    /// at the position or below it in the fleet tree, across every machine
+    /// sharing the bucket, as `{v, items, unread}`. Takes at least one of
+    /// the two. With both, `--gate` prints the owner gate's verdict
+    /// instead, `{v, pass, open, closed, unknown, needs}`, and exits 1
+    /// unless it passes. Records nothing
+    #[command(group(
+        clap::ArgGroup::new("open_by")
+            .required(true)
+            .multiple(true)
+            .args(["person", "at"])
+    ))]
     Open {
         /// The person's handle
         #[arg(long)]
@@ -1662,6 +1758,13 @@ pub enum DecisionsSubcommand {
         /// The session or anchor whose position to read
         #[arg(long, value_name = "SESSION_OR_ANCHOR")]
         at: Option<String>,
+        /// Output format; `v1` is the only one
+        #[arg(long)]
+        format: Option<String>,
+        /// Print the owner gate's verdict and exit 1 unless it passes;
+        /// needs `--person` and `--at`
+        #[arg(long, requires_all = ["person", "at"])]
+        gate: bool,
         #[command(flatten)]
         deadline: crate::read_deadline::DeadlineArgs,
     },
@@ -2180,7 +2283,13 @@ fn build_backend() -> Result<Backend> {
             let working_dir = std::env::current_dir()?;
             let cloud_backend =
                 crate::session::cloud::CloudBackend::new(&working_dir, &config.session.cloud)?;
-            Ok(Backend::Cloud(cloud_backend))
+            let backend = Backend::Cloud(cloud_backend);
+            // The fleet tree's ensure step: this host's store migration
+            // once, then every owed children pointer, before the command
+            // runs. Raise and pass-up skip it and refuse on an owed
+            // pointer instead.
+            crate::session::fleet::ensure(&backend);
+            Ok(backend)
         }
         other => {
             anyhow::bail!("unknown backend: {other}")
@@ -2678,6 +2787,21 @@ pub fn run(app: App) -> Result<()> {
     }
     if let Some(workspace) = app.workspace.as_deref() {
         return workspace_read::run(workspace, app.command);
+    }
+    // A raise (`decisions record --kind escalate`) or a pass-up
+    // (`decisions readdress`) refuses on an owed children pointer rather
+    // than repairing it, so the ensure step doesn't run for either.
+    let raise_or_pass_up = match &app.command {
+        Command::Decisions {
+            subcommand: DecisionsSubcommand::Record { decision, .. },
+        } => decision.kind.as_deref() == Some("escalate"),
+        Command::Decisions {
+            subcommand: DecisionsSubcommand::Readdress { .. },
+        } => true,
+        _ => false,
+    };
+    if raise_or_pass_up {
+        crate::session::fleet::skip_ensure();
     }
     match app.command {
         Command::RunAction { session, run_id } => {
@@ -3413,19 +3537,27 @@ pub fn run(app: App) -> Result<()> {
                 SessionCommand::Link {
                     session,
                     dispatched_by,
+                    adopted_by,
+                    adopter_prefix,
                     continues,
                     continues_from,
-                } => match (dispatched_by, continues) {
-                    (Some(dispatched_by), None) => {
+                } => match (dispatched_by, continues, adopted_by) {
+                    (Some(dispatched_by), None, None) => {
                         session::handle_link(&backend, &session, &dispatched_by)
                     }
-                    (None, Some(pred)) => session::handle_link_continues(
+                    (None, Some(pred), None) => session::handle_link_continues(
                         &backend,
                         &session,
                         &pred,
                         continues_from.as_deref(),
                     ),
-                    _ => unreachable!("clap requires exactly one of the two"),
+                    (None, None, Some(adopter)) => session::handle_link_adopted(
+                        &backend,
+                        &session,
+                        &adopter,
+                        adopter_prefix.as_deref(),
+                    ),
+                    _ => unreachable!("clap requires exactly one of the three"),
                 },
                 SessionCommand::Anchor { action } => session_anchor::handle(&backend, action),
                 SessionCommand::Pin { name, reason } => {
@@ -3966,11 +4098,44 @@ pub fn run(app: App) -> Result<()> {
                     refuse_if_superseded(&backend, &recorder, "decisions readdress");
                     decisions::handle_readdress(&backend, &name, &id, readdress)
                 }
-                DecisionsSubcommand::Open { person, at, .. } => match (person, at) {
-                    (Some(person), _) => decisions::handle_open(&backend, &person),
-                    (None, Some(at)) => decisions::handle_open_at(&backend, &at),
-                    (None, None) => unreachable!("clap requires --person or --at"),
-                },
+                DecisionsSubcommand::Carry { name, id, carry } => {
+                    let recorder = carry.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions carry");
+                    refuse_if_superseded(&backend, &recorder, "decisions carry");
+                    decisions_lifecycle::handle_carry(&backend, &name, &id, carry)
+                }
+                DecisionsSubcommand::Moot { name, id, moot } => {
+                    let recorder = moot.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions moot");
+                    refuse_if_superseded(&backend, &recorder, "decisions moot");
+                    decisions_lifecycle::handle_moot(&backend, &name, &id, moot)
+                }
+                DecisionsSubcommand::SettleOnIntent { name, id, intent } => {
+                    let recorder = intent.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions settle-on-intent");
+                    refuse_if_superseded(&backend, &recorder, "decisions settle-on-intent");
+                    decisions_lifecycle::handle_settle_on_intent(&backend, &name, &id, intent)
+                }
+                DecisionsSubcommand::Open {
+                    person,
+                    at,
+                    format,
+                    gate,
+                    ..
+                } => {
+                    decisions::check_open_format(format.as_deref());
+                    match (person, at) {
+                        (Some(person), Some(at)) if gate => {
+                            decisions::handle_owner_gate(&backend, &person, &at)
+                        }
+                        (Some(person), Some(at)) => {
+                            decisions::handle_open_fleet(&backend, &person, &at)
+                        }
+                        (Some(person), None) => decisions::handle_open(&backend, &person),
+                        (None, Some(at)) => decisions::handle_open_at(&backend, &at),
+                        (None, None) => unreachable!("clap requires --person or --at"),
+                    }
+                }
                 DecisionsSubcommand::Precedent {
                     person,
                     chain,
@@ -4025,6 +4190,9 @@ pub fn run(app: App) -> Result<()> {
             let backend = build_backend()?;
             disputes::handle(&backend, subcommand)
         }
+        Command::Owner {
+            subcommand: OwnerSubcommand::Trust(args),
+        } => owner::handle(args),
         Command::Review { subcommand } => {
             let backend = build_backend()?;
             review::handle(&backend, subcommand)

@@ -21,8 +21,12 @@
 //! the entry it cites. Unreadable files carry
 //! no time and come last, by session name, then file name.
 //!
-//! The read looks only at the local store: no lock, no pull, no bucket
-//! listing, no write.
+//! The read looks at the local store, and under the cloud backend at the
+//! records aimed at the question held on other machines, which the
+//! bucket's index of aimed records names (a manager's carry or moot, the
+//! root's settle on intent): no lock, no pull, no listing beyond those
+//! holders, no write. A question whose raiser this host holds and never
+//! synced with the bucket is read from the local store alone.
 
 use std::collections::BTreeSet;
 
@@ -31,7 +35,7 @@ use serde_json::{json, Value};
 use super::body::DecisionBody;
 use super::questions::{self, Runs};
 use super::read::Entry;
-use super::standing::{self, Index, QuestionIndex};
+use super::standing::{Index, QuestionIndex};
 use super::store::{self, Area};
 use super::{attempts, chain, packets, FORMAT_VERSION};
 use crate::session::Backend;
@@ -74,12 +78,17 @@ fn reading(index: &Index, backend: &Backend, body: &DecisionBody) -> Option<&'st
     let here = index
         .holders(body)
         .iter()
-        .any(|h| standing::verified_in(backend, h, body));
+        .any(|h| super::attest::person_verified(index, backend, h, body));
     Some(if here {
         super::prompt::VERIFIED
     } else {
         super::prompt::REMOTE_READING
     })
+}
+
+/// The attestation reading of a person's answer, as `show` gives it.
+fn attestation(index: &Index, backend: &Backend, body: &DecisionBody) -> Value {
+    super::attest::reading_json(body, &super::attest::verdict_in(index, backend, body))
 }
 
 struct Item {
@@ -92,9 +101,42 @@ struct Item {
     json: Value,
 }
 
+/// Whether sessions on other machines may hold records aimed at question
+/// `id` raised in session `sid`, judged from the local copies in `held`
+/// with no request: a copy of the question is held here, and its raiser is
+/// either not held here or its copy was pushed to or pulled from the
+/// bucket. With no copy held, the read refuses the question anyway.
+fn remote_may_hold(
+    cloud: &crate::session::cloud::CloudBackend,
+    held: &std::collections::BTreeMap<String, Vec<Entry>>,
+    sid: &str,
+    id: &str,
+) -> bool {
+    let raiser = held.values().flatten().find_map(|e| match e {
+        Entry::Decision(b) if b.session.id == sid && b.id == id => Some(&b.session.name),
+        _ => None,
+    });
+    match raiser {
+        Some(name) => !held.contains_key(name) || cloud.ever_synced(name),
+        None => false,
+    }
+}
+
 /// `koto decisions history <session id>/<decision id>`.
 pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal> {
-    let index = Index::scan(backend, false);
+    // The local store, and under the cloud backend the records aimed at
+    // the question that sessions on other machines hold (a manager's
+    // carry or moot, the root's settle on intent), as the bucket's index
+    // of aimed records names them. Other machines find a question's raiser
+    // in the bucket, so when this host holds the raiser and its copy never
+    // met the bucket, nothing elsewhere is aimed at the question and the
+    // read asks nothing of the bucket.
+    let index = Index::scan_then(backend, |held| match backend {
+        Backend::Cloud(cloud) if remote_may_hold(cloud, held, sid, id) => {
+            super::fleet::aimed_in_bucket(cloud, backend, sid, held)
+        }
+        _ => Vec::new(),
+    });
     let runs = Runs::new(backend);
     let Some(q) = find(&index, sid, id) else {
         return Err(Refusal::NotFound);
@@ -114,7 +156,10 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
     // so they are listed as not counting.
     let mut seen = BTreeSet::new();
     let aimed: Vec<&DecisionBody> = questions::decisions(&index)
-        .filter(|b| (b.kind == "answer" || b.kind == "readdress") && aimed_at(b))
+        .filter(|b| {
+            (b.kind == "answer" || b.kind == "readdress" || questions::is_lifecycle(&b.kind))
+                && aimed_at(b)
+        })
         .filter(|b| seen.insert((b.session.id.clone(), b.id.clone())))
         .collect();
 
@@ -122,7 +167,11 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
     for b in &aimed {
         let judged = questions::judge_resolved(&index, b, &resolution);
         let mut e = json!({
-            "entry": if b.kind == "answer" { "answer" } else { "pass-up" },
+            "entry": match b.kind.as_str() {
+                "answer" => "answer",
+                "readdress" => "pass-up",
+                other => other,
+            },
             "session": b.session.name,
             "session_id": b.session.id,
             "id": b.id,
@@ -130,9 +179,40 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
             "kind": b.kind,
             "outcome": b.outcome,
             "decider": b.decider,
+            "written_by": questions::writer_of(b),
             "counted": judged.counted,
         });
-        if let Some(r) = judged.reason {
+        if questions::is_lifecycle(&b.kind) {
+            // `reason` is the entry's own; why it doesn't count is
+            // `anomaly` for a writer the rule refuses, else `not_counted`.
+            if let Some(r) = judged.reason {
+                e["not_counted"] = json!(r);
+            }
+            for field in [
+                "from",
+                "to",
+                "reason",
+                "superseded_by",
+                "words",
+                "at",
+                "relayed_by",
+                "source_link",
+            ] {
+                if let Some(v) = questions::subject_str(b, field) {
+                    e[field] = json!(v);
+                }
+            }
+            if let Some(a) = resolution
+                .anomalies
+                .iter()
+                .find(|a| questions::same(a.entry, b))
+            {
+                e["anomaly"] = json!(a.reason);
+                if let Some(m) = e.as_object_mut() {
+                    m.remove("not_counted");
+                }
+            }
+        } else if let Some(r) = judged.reason {
             e["reason"] = json!(r);
         }
         if b.kind == "answer" {
@@ -140,8 +220,9 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
             e["governs"] = json!(judged.governs.unwrap_or(false));
             if let Some(r) = reading(&index, backend, b) {
                 e["reading"] = json!(r);
+                e["attestation"] = attestation(&index, backend, b);
             }
-        } else {
+        } else if b.kind == "readdress" {
             e["recipient"] = json!(questions::recipient_of(b).map(|r| r.to_json()));
         }
         items.push(Item {
@@ -283,26 +364,60 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         "time": q.time,
         "kind": q.kind,
         "decider": q.decider,
+        "written_by": questions::writer_of(q),
         "recipient": questions::recipient_of(q).map(|r| r.to_json()),
     }));
     entries.extend(causal(items));
     entries.extend(unreadable(&index, backend, &q.session.id));
 
-    let in_effect = resolution.in_effect.map(|a| {
-        let mut out = json!({
-            "session": a.session.name,
-            "id": a.id,
-            "outcome": a.outcome,
-            "text": questions::subject_str(a, "text"),
-            "decider": a.decider,
-            "run_mode": a.authority.run_mode,
-            "time": a.time,
+    // A `moot` or `settled-on-intent` in effect closes the question by its
+    // own kind, and is never shown as an answer.
+    let standing = questions::standing_kind(&resolution);
+    let closed_by = resolution
+        .in_effect
+        .filter(|a| questions::is_lifecycle(&a.kind))
+        .map(|a| {
+            let mut out = json!({
+                "kind": a.kind,
+                "session": a.session.name,
+                "id": a.id,
+                "written_by": questions::writer_of(a),
+                "time": a.time,
+            });
+            for field in [
+                "reason",
+                "superseded_by",
+                "words",
+                "at",
+                "relayed_by",
+                "source_link",
+            ] {
+                if let Some(v) = questions::subject_str(a, field) {
+                    out[field] = json!(v);
+                }
+            }
+            out
         });
-        if let Some(r) = reading(&index, backend, a) {
-            out["reading"] = json!(r);
-        }
-        out
-    });
+    let anomalies: Vec<Value> = resolution.anomalies.iter().map(|a| a.to_json()).collect();
+    let in_effect = resolution
+        .in_effect
+        .filter(|a| !questions::is_lifecycle(&a.kind))
+        .map(|a| {
+            let mut out = json!({
+                "session": a.session.name,
+                "id": a.id,
+                "outcome": a.outcome,
+                "text": questions::subject_str(a, "text"),
+                "decider": a.decider,
+                "run_mode": a.authority.run_mode,
+                "time": a.time,
+            });
+            if let Some(r) = reading(&index, backend, a) {
+                out["reading"] = json!(r);
+                out["attestation"] = attestation(&index, backend, a);
+            }
+            out
+        });
     let packet = questions::subject_str(q, "packet");
     let content_stored =
         packet.is_some() && matches!(packets::read(backend, &q.session.name, &q.id), Ok(Some(_)));
@@ -321,6 +436,8 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
             "packet": packet,
             "content_stored": content_stored,
             "recipient": questions::recipient_of(q).map(|r| r.to_json()),
+            "key": questions::subject_str(q, "key"),
+            "links_to": questions::subject_str(q, "links_to"),
             "time": q.time,
         },
         "raiser": {"name": q.session.name, "id": q.session.id},
@@ -330,7 +447,10 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         "open": open,
         "addressee": resolution.current().map(|r| r.to_json()),
         "addressees": resolution.history.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+        "standing": standing,
         "answer": in_effect,
+        "closed_by": closed_by,
+        "anomalies": anomalies,
         "entries": entries,
     }))
 }

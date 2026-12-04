@@ -216,9 +216,10 @@ pub fn read_listed_as(
                             "reverse" => "reversal",
                             "answer" => "answer",
                             "readdress" => "pass-up",
+                            "carried" | "moot" | "settled-on-intent" => "lifecycle entry",
                             _ => {
                                 return Err("an aimed decision is neither a reversal, an \
-                                            answer nor a pass-up"
+                                            answer, a pass-up nor a lifecycle entry"
                                     .to_string())
                             }
                         };
@@ -236,6 +237,11 @@ pub fn read_listed_as(
                     }
                     Area::Decisions if body.kind == "readdress" => {
                         return Err("a pass-up sits outside koto/aimed/".to_string());
+                    }
+                    Area::Decisions
+                        if super::body::LIFECYCLE_KINDS.contains(&body.kind.as_str()) =>
+                    {
+                        return Err("a lifecycle entry sits outside koto/aimed/".to_string());
                     }
                     Area::Decisions => {}
                 }

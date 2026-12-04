@@ -1752,7 +1752,7 @@ impl CloudBackend {
     /// session with none, as before. The commands that name a session
     /// refuse one with no home before they get here
     /// ([`CloudBackend::check_located`]).
-    pub(super) fn home(&self, id: &str) -> String {
+    pub(crate) fn home(&self, id: &str) -> String {
         self.home_prefix(id)
             .map(|home| home.prefix)
             .unwrap_or_else(|_| self.prefix.clone())
@@ -3448,6 +3448,14 @@ impl CloudBackend {
     /// The local store this backend keeps its copies in.
     pub(crate) fn local(&self) -> &LocalBackend {
         &self.local
+    }
+
+    /// Whether this host's copy of `id` was ever pushed to or pulled from
+    /// the bucket: its directory holds a sync stamp. Reads one local file
+    /// and makes no request. A copy that never met the bucket can't be
+    /// found by another machine, so nothing elsewhere is aimed at it.
+    pub(crate) fn ever_synced(&self, id: &str) -> bool {
+        Stamp::load(&self.local.session_dir(id)).is_some()
     }
 
     /// On a push of `id`: a pin or release record this host's copy still
@@ -7636,6 +7644,9 @@ pub mod workspace_read;
 
 #[path = "cloud_continues.rs"]
 mod continues;
+
+#[path = "cloud_fleet.rs"]
+mod fleet;
 
 #[path = "cloud_chain.rs"]
 mod chain;

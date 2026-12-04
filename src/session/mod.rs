@@ -9,6 +9,7 @@ pub mod continues_bucket;
 pub mod duration;
 pub mod fence_state;
 pub mod finished;
+pub mod fleet;
 pub mod hierarchy;
 pub mod import_links;
 pub mod index_audit;

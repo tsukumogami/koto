@@ -1,0 +1,482 @@
+//! The fleet tree kept whole: workflows reached through their anchor's
+//! holds pointers, children pointers whose write failed left owed and
+//! written by the next command, the one-time migration of anchors made
+//! before the pointers existed, and the deadlines that keep a stalled part
+//! of the tree from holding up the rest.
+//!
+//! Every test runs scratch homes against one in-process endpoint from
+//! `support/fake_s3.rs`; see `support/fleet_home.rs`. The deadline tests
+//! wait out the real 3 s, 10 s and 20 s deadlines.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/fleet_home.rs"]
+mod fleet_home;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use fake_s3::FakeS3;
+use fleet_home::*;
+use serde_json::Value;
+
+const STALLED: Duration = Duration::from_secs(60);
+
+fn owed_mark(home: &Home, anchor: &str) -> PathBuf {
+    home.home.join(".koto/fleet/owed").join(anchor)
+}
+
+/// The migration marker of `home`'s workspace.
+fn migrated_marker(home: &Home) -> PathBuf {
+    home.home
+        .join(".koto/fleet/migrated-v1")
+        .join(workspace_prefix(&home.ws))
+}
+
+/// A second workspace on `home`'s machine, sharing its `HOME` and cache.
+fn second_workspace(home: &Home, s3: &FakeS3) -> Home {
+    let other = Home::new(s3, &home.machine);
+    Home {
+        home: home.home.clone(),
+        cache: home.cache.clone(),
+        ..other
+    }
+}
+
+/// A pointer body for a child on `machine`.
+fn pointer_body(machine: &str) -> Vec<u8> {
+    serde_json::json!({
+        "v": 1, "holder_session_id": "sid", "machine": machine,
+        "at": "2026-12-01T00:00:00Z",
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The pointer `child` on `b` owes `top` on `a`.
+fn child_pointer(p: &Pair) -> String {
+    pointer_key(
+        &workspace_prefix(&p.a.ws),
+        &p.top,
+        &workspace_prefix(&p.b.ws),
+        &p.child,
+    )
+}
+
+/// Every unread entry names its machine, part and reason.
+fn assert_unread_complete(read: &Value) {
+    for u in unread(read) {
+        for field in ["machine", "part", "reason"] {
+            let v = u[field].as_str().unwrap_or("");
+            assert!(!v.is_empty(), "{field} empty in {u}");
+        }
+    }
+}
+
+fn find_unread<'r>(read: &'r Value, part: &str) -> &'r Value {
+    unread(read)
+        .iter()
+        .find(|u| u["part"] == part)
+        .unwrap_or_else(|| panic!("{part} isn't named unread: {read}"))
+}
+
+/// A on home A; on home B, B dispatched by A with its children pointer
+/// failing to write, so it is owed.
+fn owed_pair() -> (Pair, String) {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let top = a.anchor("top", &[]);
+    let child = "anchor-child".to_string();
+    let key = pointer_key(
+        &workspace_prefix(&a.ws),
+        &top,
+        &workspace_prefix(&b.ws),
+        &child,
+    );
+    s3.fail("PUT", &key, 503);
+    assert_eq!(b.child_of("child", &top, &a, &s3), child);
+    let p = Pair {
+        s3,
+        a,
+        b,
+        top,
+        child,
+    };
+    (p, key)
+}
+
+fn raise_out(home: &Home, session: &str, question: &str) -> fleet_home::Out {
+    home.run(&[
+        "decisions",
+        "record",
+        session,
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        &format!("question={question}"),
+        "--subject",
+        &format!("text={question}?"),
+        "--subject",
+        "recipient=person:owner",
+        "--by",
+        "session",
+    ])
+}
+
+// ---- pointers per anchor ----
+
+#[test]
+fn starting_a_workflow_writes_no_dispatched_pointer_for_it() {
+    let p = pair();
+    p.b.held("wf", &p.child);
+    let dispatched: Vec<String> =
+        p.s3.keys()
+            .into_iter()
+            .filter(|k| k.contains("/ctx/koto/dispatched/"))
+            .collect();
+    assert_eq!(dispatched, vec![child_pointer(&p)]);
+}
+
+#[test]
+fn a_question_in_a_workflow_held_on_another_home_is_listed_from_the_dispatcher() {
+    let p = pair();
+    p.b.held("wf", &p.child);
+    let id = p.b.raise("wf", "in-wf", "person:owner");
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), vec![id], "{read}");
+    assert!(unread(&read).is_empty(), "{read}");
+    let item = &read["items"][0];
+    assert_eq!(item["raised_by"], "wf");
+    assert_eq!(item["machine"], "machine-b");
+}
+
+#[test]
+fn a_new_workflow_under_the_same_anchor_leaves_its_pointer_alone() {
+    let p = pair();
+    p.b.held("wf-1", &p.child);
+    let before = p.s3.object(&child_pointer(&p)).unwrap();
+    p.b.held("wf-2", &p.child);
+    let id = p.b.raise("wf-2", "in-wf-2", "person:owner");
+    assert_eq!(p.s3.object(&child_pointer(&p)).unwrap(), before);
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), vec![id], "{read}");
+}
+
+#[test]
+fn a_holds_pointer_written_by_a_different_holder_is_ignored() {
+    let p = pair();
+    p.b.held("wf", &p.child);
+    p.b.raise("wf", "in-wf", "person:owner");
+    let bp = workspace_prefix(&p.b.ws);
+    let holds = format!("{bp}/{}/ctx/koto/holds/{bp}/wf", p.child);
+    assert!(p.s3.object(&holds).is_some(), "{:?}", p.s3.keys());
+    p.s3.put(
+        &holds,
+        br#"{"v":1,"holder_session_id":"someone-else","at":"2026-12-01T00:00:00Z"}"#,
+    );
+    let read = p.a.fleet_read(&p.top);
+    assert!(identities(&read).is_empty(), "{read}");
+}
+
+#[test]
+fn a_pointer_under_an_earlier_dispatcher_is_not_followed() {
+    let p = pair();
+    p.b.raise(&p.child, "which-way", "person:owner");
+    // An earlier dispatcher still holding a pointer to the child, whose
+    // record now names `top`.
+    let earlier = p.a.anchor("earlier", &[]);
+    let ap = workspace_prefix(&p.a.ws);
+    let bp = workspace_prefix(&p.b.ws);
+    let body = p.s3.object(&child_pointer(&p)).unwrap();
+    p.s3.put(&pointer_key(&ap, &earlier, &bp, &p.child), &body);
+    let read = p.a.fleet_read(&earlier);
+    assert!(identities(&read).is_empty(), "{read}");
+    assert_eq!(identities(&p.a.fleet_read(&p.top)).len(), 1);
+}
+
+// ---- owed writes ----
+
+#[test]
+fn a_failed_pointer_write_leaves_the_pointer_owed() {
+    let (p, key) = owed_pair();
+    assert!(p.s3.object(&key).is_none());
+    let mark: Value =
+        serde_json::from_slice(&std::fs::read(owed_mark(&p.b, &p.child)).unwrap()).unwrap();
+    assert_eq!(mark["anchor"], p.child.as_str());
+    assert_eq!(mark["key"], key.as_str());
+}
+
+#[test]
+fn an_owed_pointer_refuses_a_raise_and_a_pass_up_while_the_bucket_answers() {
+    let (p, key) = owed_pair();
+    let out = raise_out(&p.b, &p.child, "which-way");
+    assert_eq!(out.code, Some(2), "{}\n{}", out.stdout, out.stderr);
+    let all = format!("{}{}", out.stdout, out.stderr);
+    assert!(all.contains("pointer_owed"), "{all}");
+    assert!(all.contains(&key), "{all}");
+    assert!(all.contains("next koto command"), "{all}");
+
+    let pass = p.b.run(&[
+        "decisions",
+        "readdress",
+        &p.child,
+        "000000000001",
+        "--in",
+        &p.child,
+        "--to",
+        "person:owner",
+        "--by",
+        "session",
+    ]);
+    assert_eq!(pass.code, Some(2), "{}\n{}", pass.stdout, pass.stderr);
+    let all = format!("{}{}", pass.stdout, pass.stderr);
+    assert!(all.contains("pointer_owed"), "{all}");
+
+    // Nothing was written: the first raise that goes ahead takes the
+    // first id.
+    p.s3.clear_faults();
+    p.b.run(&["decisions", "list", &p.child]);
+    let id = p.b.raise(&p.child, "which-way", "person:owner");
+    assert!(id.ends_with("/000000000001"), "{id}");
+}
+
+#[test]
+fn an_owed_pointer_does_not_refuse_a_raise_when_the_bucket_is_unreachable() {
+    let (p, key) = owed_pair();
+    // The owed pointer's own key doesn't answer: the raise goes ahead.
+    p.s3.fail("GET", &key, 503);
+    let out = raise_out(&p.b, &p.child, "which-way");
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(owed_mark(&p.b, &p.child).exists());
+
+    // Nothing answers: whatever else stops the raise, the owed pointer
+    // doesn't.
+    p.s3.fail_all(503);
+    let out = raise_out(&p.b, &p.child, "which-way-2");
+    let all = format!("{}{}", out.stdout, out.stderr);
+    assert!(!all.contains("pointer_owed"), "{all}");
+}
+
+#[test]
+fn the_next_command_writes_the_owed_pointer_and_clears_its_mark() {
+    let (p, key) = owed_pair();
+    p.s3.clear_faults();
+    let out = p.b.run(&["decisions", "list", &p.child]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        p.s3.object(&key).is_some(),
+        "the owed pointer wasn't written"
+    );
+    assert!(!owed_mark(&p.b, &p.child).exists());
+    let id = p.b.raise(&p.child, "which-way", "person:owner");
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), vec![id], "{read}");
+}
+
+// ---- store migration ----
+
+#[test]
+fn the_migration_writes_pointers_for_anchors_made_before_them_once() {
+    let p = pair();
+    let lone = p.b.anchor("lone", &[]);
+    let key = child_pointer(&p);
+    // As this home was before the pointers: no pointer, no marker.
+    p.s3.remove(&key);
+    std::fs::remove_file(migrated_marker(&p.b)).unwrap();
+    let id = p.b.raise(&p.child, "which-way", "person:owner");
+
+    let out = p.b.run(&["decisions", "list", &p.child]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        p.s3.object(&key).is_some(),
+        "the migration wrote no pointer"
+    );
+    assert!(migrated_marker(&p.b).exists());
+    let lone_pointers: Vec<String> =
+        p.s3.keys()
+            .into_iter()
+            .filter(|k| k.contains("/ctx/koto/dispatched/") && k.ends_with(&format!("/{lone}")))
+            .collect();
+    assert!(lone_pointers.is_empty(), "{lone_pointers:?}");
+    assert_eq!(identities(&p.a.fleet_read(&p.top)), vec![id]);
+
+    // A second run writes nothing new and doesn't fail.
+    p.s3.remove(&key);
+    p.s3.clear_requests();
+    let out = p.b.run(&["decisions", "list", &p.child]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(p.s3.object(&key).is_none(), "the migration ran twice");
+}
+
+#[test]
+fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
+    let p = pair();
+    let b2 = second_workspace(&p.b, &p.s3);
+    let other = b2.child_of("other", &p.top, &p.a, &p.s3);
+    let key = child_pointer(&p);
+    let other_key = pointer_key(
+        &workspace_prefix(&p.a.ws),
+        &p.top,
+        &workspace_prefix(&b2.ws),
+        &other,
+    );
+    assert_ne!(migrated_marker(&p.b), migrated_marker(&b2));
+    // As this home was before the pointers, in both workspaces.
+    p.s3.remove(&key);
+    p.s3.remove(&other_key);
+    std::fs::remove_dir_all(p.b.home.join(".koto/fleet/migrated-v1")).unwrap();
+
+    let out = p.b.run(&["decisions", "list", &p.child]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        p.s3.object(&key).is_some(),
+        "the first workspace wasn't migrated"
+    );
+    assert!(migrated_marker(&p.b).exists());
+    assert!(p.s3.object(&other_key).is_none());
+    assert!(!migrated_marker(&b2).exists());
+
+    let out = b2.run(&["decisions", "list", &other]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        p.s3.object(&other_key).is_some(),
+        "the second workspace wasn't migrated"
+    );
+    assert!(migrated_marker(&b2).exists());
+}
+
+// ---- walk bounds ----
+
+#[test]
+fn an_oversize_pointer_is_named_unread_with_its_reason() {
+    let p = pair();
+    let ap = workspace_prefix(&p.a.ws);
+    let bp = workspace_prefix(&p.b.ws);
+    let mut big = pointer_body("machine-b");
+    big.resize(8 * 1024, b' ');
+    let key = pointer_key(&ap, &p.top, &bp, "anchor-big");
+    p.s3.put(&key, &big);
+    let read = p.a.fleet_read(&p.top);
+    let u = find_unread(&read, &format!("{bp}/anchor-big"));
+    assert_eq!(u["machine"], "machine not known");
+    assert!(u["reason"].as_str().unwrap().contains("size cap"), "{u}");
+    assert_unread_complete(&read);
+}
+
+#[test]
+fn pointers_past_the_fan_out_cap_are_named_with_the_cap() {
+    let p = pair();
+    let ap = workspace_prefix(&p.a.ws);
+    for i in 0..256 {
+        // Keys that fail validation cost no read.
+        p.s3.put(
+            &format!("{ap}/{}/ctx/koto/dispatched/NOTHEX/anchor-{i:04}", p.top),
+            b"{}",
+        );
+    }
+    let read = p.a.fleet_read(&p.top);
+    assert!(
+        unread(&read)
+            .iter()
+            .any(|u| u["reason"].as_str().unwrap().contains("fan-out cap")),
+        "{read}"
+    );
+    assert_unread_complete(&read);
+}
+
+#[test]
+fn a_stalled_request_times_out_and_its_siblings_are_returned() {
+    let p = pair();
+    let slow = p.b.child_of("slow", &p.top, &p.a, &p.s3);
+    let id = p.b.raise(&p.child, "which-way", "person:owner");
+    p.b.raise(&slow, "slow-q", "person:owner");
+    let bp = workspace_prefix(&p.b.ws);
+    p.s3.stall(
+        "GET",
+        &format!("{bp}/{slow}/koto-{slow}.state.jsonl"),
+        STALLED,
+    );
+    let started = Instant::now();
+    let read = p.a.fleet_read(&p.top);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(9), "took {took:?}");
+    assert_eq!(identities(&read), vec![id], "{read}");
+    let u = find_unread(&read, &format!("{bp}/{slow}"));
+    assert_eq!(u["machine"], "machine-b");
+    assert!(u["reason"].as_str().unwrap().contains("3 s"), "{u}");
+    assert_unread_complete(&read);
+}
+
+#[test]
+fn a_stalled_subtree_stops_at_its_deadline_and_is_named() {
+    let p = pair();
+    let slow = p.b.child_of("slow", &p.top, &p.a, &p.s3);
+    let id = p.b.raise(&p.child, "which-way", "person:owner");
+    p.b.raise(&slow, "slow-q", "person:owner");
+    let bp = workspace_prefix(&p.b.ws);
+    // Each read answers inside the request deadline; together they run
+    // past the subtree's.
+    let step = Duration::from_millis(2500);
+    p.s3.stall("GET", &format!("{bp}/{slow}/koto-{slow}.state.jsonl"), step);
+    for area in ["decisions", "aimed", "packs"] {
+        p.s3.stall("LIST", &format!("{bp}/{slow}/ctx/koto/{area}/"), step);
+    }
+    for key in p.s3.keys_under(&format!("{bp}/{slow}/ctx/koto/decisions/")) {
+        p.s3.stall("GET", &key, step);
+    }
+    let started = Instant::now();
+    let read = p.a.fleet_read(&p.top);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(16), "took {took:?}");
+    assert_eq!(identities(&read), vec![id], "{read}");
+    let u = find_unread(&read, &format!("{bp}/{slow}"));
+    assert_eq!(u["machine"], "machine-b");
+    assert!(u["reason"].as_str().unwrap().contains("10 s"), "{u}");
+    assert_unread_complete(&read);
+}
+
+#[test]
+fn enough_stalls_end_the_listing_at_its_deadline_naming_everything_unread() {
+    let p = pair();
+    let ap = workspace_prefix(&p.a.ws);
+    let far = "0123456789abcdef";
+    let n = 160;
+    for i in 0..n {
+        let key = pointer_key(&ap, &p.top, far, &format!("anchor-s{i:03}"));
+        p.s3.put(&key, &pointer_body("machine-far"));
+        p.s3.stall("GET", &key, STALLED);
+    }
+    let started = Instant::now();
+    let out = p.a.run(&[
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        &p.top,
+        "--format",
+        "v1",
+    ]);
+    let took = started.elapsed();
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(took < Duration::from_secs(25), "took {took:?}");
+    let read = out.json();
+    for i in 0..n {
+        let u = find_unread(&read, &format!("{far}/anchor-s{i:03}"));
+        assert_eq!(u["machine"], "machine not known");
+    }
+    assert!(
+        unread(&read)
+            .iter()
+            .any(|u| u["reason"].as_str().unwrap().contains("20 s")),
+        "{read}"
+    );
+    assert_unread_complete(&read);
+}

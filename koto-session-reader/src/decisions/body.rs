@@ -29,7 +29,7 @@ pub const NEEDS: [&str; 3] = ["decision", "credential", "reserved-step"];
 pub const MAX_LABEL_BYTES: usize = 128;
 
 /// The closed set of kinds and, for each, its closed set of outcomes (R1).
-pub const KINDS: [(&str, &[&str]); 11] = [
+pub const KINDS: [(&str, &[&str]); 14] = [
     ("accept", &["accepted", "rejected"]),
     ("merge", &["merged"]),
     ("gate-pass", &["passed"]),
@@ -41,7 +41,27 @@ pub const KINDS: [(&str, &[&str]); 11] = [
     ("refused", &["refused"]),
     ("answer", &["answered", "settled", "withdrawn"]),
     ("readdress", &["passed"]),
+    ("carried", &["carried"]),
+    ("moot", &["moot"]),
+    ("settled-on-intent", &["settled-on-intent"]),
 ];
+
+/// The lifecycle kinds: entries aimed at a question that move it to
+/// another holder (`carried`) or close it without an answer (`moot`,
+/// `settled-on-intent`). Each is stored in the writer's aimed area for the
+/// raiser, like an answer, and is judged against its writer rule on read.
+pub const LIFECYCLE_KINDS: [&str; 3] = ["carried", "moot", "settled-on-intent"];
+
+/// The subject fields each lifecycle kind requires, beside the question's
+/// `session` and `id`, and the ones it may carry.
+pub fn lifecycle_fields(kind: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    match kind {
+        "carried" => Some((&["from", "to", "reason"], &[])),
+        "moot" => Some((&["reason"], &["superseded_by"])),
+        "settled-on-intent" => Some((&["words", "at", "relayed_by", "source_link"], &[])),
+        _ => None,
+    }
+}
 
 /// The outcomes `kind` allows, or `None` for a kind outside R1's set.
 pub fn outcomes_of(kind: &str) -> Option<&'static [&'static str]> {
@@ -119,6 +139,25 @@ pub struct DecisionBody {
     /// koto's verified mark (R62 to R68). Only a person's answer has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<super::prompt::Prompt>,
+    /// The anchor of the session that wrote the entry, as koto resolved it
+    /// when writing: the anchor holding the recording session, or the
+    /// session itself when no anchor holds it. Never taken from the
+    /// caller's arguments. A body written before koto stamped it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_by: Option<String>,
+    /// A person's answer's signed attestation: the answering machine's
+    /// signature over the question, the option, the question content's
+    /// digest, the time and the answer's sequence on the question. Kept as
+    /// stored, so a malformed one still parses as a body and reads as an
+    /// unverified answer rather than an unreadable entry; koto checks it on
+    /// every read against the reader's own trust list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<Value>,
+    /// Why a person's answer carries no attestation, as the answering koto
+    /// recorded it (`no_key`, `key_unusable`). A body written before
+    /// attestations has neither field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned: Option<String>,
 }
 
 /// The decision a reversal is aimed at.
@@ -206,6 +245,39 @@ impl DecisionBody {
                 .is_none_or(|t| !is_decision_id(&t.decision))
         {
             return Err("a pass-up's body lacks the question it passes up".to_string());
+        }
+        if let Some((required, optional)) = lifecycle_fields(&body.kind) {
+            if body
+                .target
+                .as_ref()
+                .is_none_or(|t| !is_decision_id(&t.decision))
+            {
+                return Err(format!(
+                    "a '{}' body lacks the question it is aimed at",
+                    body.kind
+                ));
+            }
+            let text = |f: &str| {
+                body.subject
+                    .get(f)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty())
+            };
+            if let Some(f) = required.iter().find(|f| !text(f)) {
+                return Err(format!("a '{}' body lacks its {f}", body.kind));
+            }
+            let allowed = |f: &str| {
+                f == "session" || f == "id" || required.contains(&f) || optional.contains(&f)
+            };
+            if let Some(f) = body.subject.keys().find(|f| !allowed(f)) {
+                return Err(format!(
+                    "a '{}' body carries an unknown field {f}",
+                    body.kind
+                ));
+            }
+            if body.written_by.as_deref().is_none_or(str::is_empty) {
+                return Err(format!("a '{}' body doesn't name its writer", body.kind));
+            }
         }
         if let Some(p) = &body.prompt {
             let person = matches!(body.decider, super::decider::Decider::Person { .. });

@@ -1,0 +1,192 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use super::*;
+
+/// A tree held in memory: each place's reading, its successors, and every
+/// read made.
+#[derive(Default)]
+struct Fake {
+    seen: BTreeMap<Place, Seen>,
+    successors: BTreeMap<Place, Vec<Place>>,
+    reads: RefCell<Vec<String>>,
+}
+
+fn p(name: &str) -> Place {
+    Place::new("aaaaaaaaaaaaaaaa", name)
+}
+
+impl Fake {
+    fn anchor(&mut self, name: &str, dispatcher: Option<&str>, ended: bool) {
+        self.seen.insert(
+            p(name),
+            Seen {
+                kind: SessionKind::Anchor,
+                record: dispatcher.map(p),
+                ended,
+                ..Seen::default()
+            },
+        );
+    }
+
+    fn workflow(&mut self, name: &str, held_by: Option<&str>, dispatched_by: Option<&str>) {
+        self.seen.insert(
+            p(name),
+            Seen {
+                kind: SessionKind::Ordinary,
+                held_by: held_by.map(p).into_iter().collect(),
+                dispatched_by: dispatched_by.map(p).into_iter().collect(),
+                ..Seen::default()
+            },
+        );
+    }
+}
+
+impl TreeReads for Fake {
+    fn read(&self, place: &Place) -> Result<Option<Seen>, String> {
+        self.reads.borrow_mut().push(place.name.clone());
+        Ok(self.seen.get(place).cloned())
+    }
+
+    fn successors(&self, place: &Place) -> Result<Vec<Place>, String> {
+        Ok(self.successors.get(place).cloned().unwrap_or_default())
+    }
+
+    fn locate(&self, name: &str, _near: &[Place]) -> Result<Option<Place>, String> {
+        Ok(self.seen.contains_key(&p(name)).then(|| p(name)))
+    }
+}
+
+fn owner(fake: &Fake, raiser: &str) -> Result<Place, RouteError> {
+    let (position, seen) = position_of(fake, &p(raiser))?;
+    live_owner(fake, &position, &seen)
+}
+
+#[test]
+fn a_workflow_sits_at_its_anchor_and_goes_to_the_anchors_dispatcher() {
+    let mut f = Fake::default();
+    f.anchor("top", None, false);
+    f.anchor("worker", Some("top"), false);
+    f.workflow("w", Some("worker"), None);
+    assert_eq!(owner(&f, "w"), Ok(p("top")));
+    assert_eq!(owner(&f, "worker"), Ok(p("top")));
+}
+
+#[test]
+fn an_ended_dispatcher_with_a_successor_routes_to_the_successor() {
+    let mut f = Fake::default();
+    f.anchor("top", None, false);
+    f.anchor("mid", Some("top"), true);
+    f.anchor("mid2", Some("top"), false);
+    f.workflow("wm2", Some("mid2"), None);
+    f.anchor("worker", Some("mid"), false);
+    f.successors.insert(p("mid"), vec![p("wm2")]);
+    assert_eq!(owner(&f, "worker"), Ok(p("mid2")));
+}
+
+#[test]
+fn an_ended_dispatcher_with_no_successor_climbs() {
+    let mut f = Fake::default();
+    f.anchor("top", None, false);
+    f.anchor("mid", Some("top"), true);
+    f.anchor("worker", Some("mid"), false);
+    assert_eq!(owner(&f, "worker"), Ok(p("top")));
+}
+
+#[test]
+fn nothing_live_names_every_session_climbed() {
+    let mut f = Fake::default();
+    f.anchor("top", None, true);
+    f.anchor("mid", Some("top"), true);
+    f.anchor("worker", Some("mid"), false);
+    assert_eq!(
+        owner(&f, "worker"),
+        Err(RouteError::NoLiveOwner {
+            climbed: vec!["mid".to_string(), "top".to_string()]
+        })
+    );
+}
+
+#[test]
+fn a_root_has_no_owner() {
+    let mut f = Fake::default();
+    f.anchor("top", None, false);
+    assert_eq!(
+        owner(&f, "top"),
+        Err(RouteError::NoLiveOwner { climbed: vec![] })
+    );
+}
+
+#[test]
+fn a_cycle_of_records_ends() {
+    let mut f = Fake::default();
+    f.anchor("a", Some("b"), true);
+    f.anchor("b", Some("a"), true);
+    f.anchor("worker", Some("a"), false);
+    assert!(matches!(
+        owner(&f, "worker"),
+        Err(RouteError::NoLiveOwner { .. })
+    ));
+}
+
+#[test]
+fn an_unheld_workflow_keeps_its_dispatched_by_link() {
+    let mut f = Fake::default();
+    f.workflow("boss", None, None);
+    f.workflow("w", None, Some("boss"));
+    assert_eq!(owner(&f, "w"), Ok(p("boss")));
+}
+
+#[test]
+fn same_tree_and_the_dispatcher_chain() {
+    let mut f = Fake::default();
+    f.anchor("top", None, false);
+    f.anchor("a", Some("top"), false);
+    f.anchor("b", Some("top"), false);
+    f.anchor("a1", Some("a"), false);
+    f.anchor("other", None, false);
+    f.workflow("w", Some("a1"), None);
+    assert_eq!(same_tree(&f, &p("a1"), &p("b")), Ok(true));
+    assert_eq!(same_tree(&f, &p("w"), &p("b")), Ok(true));
+    assert_eq!(same_tree(&f, &p("a1"), &p("other")), Ok(false));
+    assert_eq!(on_dispatcher_chain(&f, &p("top"), &p("a1")), Ok(true));
+    assert_eq!(on_dispatcher_chain(&f, &p("a"), &p("w")), Ok(true));
+    assert_eq!(on_dispatcher_chain(&f, &p("b"), &p("a1")), Ok(false));
+    assert_eq!(on_dispatcher_chain(&f, &p("a1"), &p("a1")), Ok(false));
+}
+
+#[test]
+fn a_named_recipient_is_checked_against_the_tree() {
+    let mut f = Fake::default();
+    f.anchor("top", None, false);
+    f.anchor("a", Some("top"), false);
+    f.anchor("b", Some("top"), false);
+    f.anchor("other", None, false);
+    assert_eq!(check_named(&f, &p("a"), "top"), Ok(p("top")));
+    assert_eq!(check_named(&f, &p("a"), "b"), Ok(p("b")));
+    assert_eq!(
+        check_named(&f, &p("a"), "other"),
+        Err(RouteError::OutsideTree)
+    );
+    assert_eq!(check_named(&f, &p("a"), "ghost"), Err(RouteError::Unknown));
+}
+
+#[test]
+fn routing_reads_only_the_chains_it_names() {
+    let mut f = Fake::default();
+    f.anchor("top", None, false);
+    f.anchor("mid", Some("top"), false);
+    f.anchor("worker", Some("mid"), false);
+    for i in 0..10 {
+        f.anchor(&format!("sibling{i}"), Some("top"), false);
+    }
+    owner(&f, "worker").unwrap();
+    check_named(&f, &p("worker"), "top").unwrap();
+    let reads = f.reads.borrow();
+    assert!(
+        reads
+            .iter()
+            .all(|r| ["worker", "mid", "top"].contains(&r.as_str())),
+        "{reads:?}"
+    );
+}

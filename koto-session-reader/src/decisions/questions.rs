@@ -27,6 +27,49 @@ pub trait QuestionHost {
     /// Whether this host checked the prompt of answer `body`, as held in
     /// session `holder`'s directory.
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool;
+
+    /// Whether the attestation answer `body` carries checks out on this
+    /// host: signed by a machine this host's own trust list holds, and
+    /// bound to `question` as this host reads it now (`None` when it holds
+    /// no copy). Only called for a body that carries an attestation; such
+    /// an answer counts as the person's only when this returns true,
+    /// whatever any host-local note says. A host that can't check
+    /// signatures keeps the default: never verified.
+    fn attestation_verified(&self, body: &DecisionBody, question: Option<&DecisionBody>) -> bool {
+        let _ = (body, question);
+        false
+    }
+
+    /// Where the session `raiser` sits on the fleet tree, for the
+    /// lifecycle writer rules, or `None` when this host can't read it. A
+    /// host that returns `None` judges every lifecycle entry not written by
+    /// the raiser itself out of rule, so the question stays open: the
+    /// conservative reading.
+    fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
+        let _ = raiser;
+        None
+    }
+
+    /// Whether the session `name` is in the same tree as `raiser`: they
+    /// reach a common session going up.
+    fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
+        let _ = (raiser, name);
+        false
+    }
+}
+
+/// A raiser's place on the fleet tree, as the lifecycle writer rules read
+/// it. Each is a session or anchor name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RaiserTree {
+    /// The raiser's own place: the anchor holding it, or itself.
+    pub position: String,
+    /// The sessions above the position on its dispatcher chain, nearest
+    /// first.
+    pub above: Vec<String>,
+    /// The roots of the tree: the sessions on the chain with nothing above
+    /// them.
+    pub roots: Vec<String>,
 }
 
 /// The index the rules read through.
@@ -72,6 +115,38 @@ pub mod reasons {
     /// point, one naming the addressee the question already had, or the
     /// later of two written against the same addressee.
     pub const SKIPPED: &str = "skipped";
+    /// A lifecycle entry (`carried`, `moot`, `settled-on-intent`) written
+    /// by a session its kind's writer rule doesn't allow: an anomaly, which
+    /// leaves the question as it was.
+    pub const WRITER: &str = "writer_not_allowed";
+    /// A `carried` entry naming a holder outside the raiser's tree, or one
+    /// that isn't a session or anchor.
+    pub const OUTSIDE_TREE: &str = "outside_tree";
+}
+
+/// One lifecycle entry its writer rule refused: the question stays as it
+/// was, and every read shows the entry as an anomaly naming its writer and
+/// kind.
+#[derive(Debug, Clone)]
+pub struct Anomaly<'i> {
+    pub entry: &'i DecisionBody,
+    /// The writer the entry names (`written_by`), or the recording
+    /// session's name when it names none.
+    pub writer: String,
+    pub kind: String,
+    pub reason: &'static str,
+}
+
+impl Anomaly<'_> {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "session": self.entry.session.name,
+            "id": self.entry.id,
+            "kind": self.kind,
+            "writer": self.writer,
+            "reason": self.reason,
+        })
+    }
 }
 
 /// A question's identity: `<raiser's session id>/<decision id>`.
@@ -146,20 +221,48 @@ fn distinct(bodies: Vec<&DecisionBody>) -> Vec<&DecisionBody> {
 /// its run (the sessions it continues through a confirmed succession),
 /// looked up once per session and kept for the rest of the read.
 pub struct Runs<'a> {
-    backend: &'a Backend,
+    backend: &'a dyn QuestionHost,
     cache: RefCell<BTreeMap<String, Vec<String>>>,
+    trees: RefCell<BTreeMap<String, Option<RaiserTree>>>,
+    in_tree: RefCell<BTreeMap<(String, String), bool>>,
 }
 
 impl<'a> Runs<'a> {
-    pub fn new(backend: &'a Backend) -> Self {
+    pub fn new(backend: &'a dyn QuestionHost) -> Self {
         Runs {
             backend,
             cache: RefCell::new(BTreeMap::new()),
+            trees: RefCell::new(BTreeMap::new()),
+            in_tree: RefCell::new(BTreeMap::new()),
         }
     }
 
+    /// The raiser's place on the tree ([`QuestionHost::raiser_tree`]),
+    /// read once per raiser for the rest of the read.
+    pub fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
+        if let Some(hit) = self.trees.borrow().get(raiser) {
+            return hit.clone();
+        }
+        let tree = self.backend.raiser_tree(raiser);
+        self.trees
+            .borrow_mut()
+            .insert(raiser.to_string(), tree.clone());
+        tree
+    }
+
+    /// [`QuestionHost::in_raiser_tree`], read once per pair.
+    pub fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
+        let key = (raiser.to_string(), name.to_string());
+        if let Some(hit) = self.in_tree.borrow().get(&key) {
+            return *hit;
+        }
+        let found = self.backend.in_raiser_tree(raiser, name);
+        self.in_tree.borrow_mut().insert(key, found);
+        found
+    }
+
     /// The backend the runs are read from.
-    pub fn backend(&self) -> &'a Backend {
+    pub fn backend(&self) -> &'a dyn QuestionHost {
         self.backend
     }
 
@@ -230,8 +333,86 @@ pub fn destination_ok(to: &Recipient, dispatcher: Option<&str>) -> bool {
     }
 }
 
-/// The addressee history and the pass-ups that built it; see
-/// [`addressees`].
+/// The `route` subject value of a pass-up whose session or anchor
+/// destination koto judged on the fleet tree when it wrote it: the
+/// recording session's live owner, or a named recipient in its tree.
+pub const ROUTED_ON_TREE: &str = "tree";
+
+/// Whether a stored pass-up's destination keeps the rule: judged against
+/// its recorded dispatcher ([`destination_ok`]), as every pass-up was
+/// before the fleet tree, or routed on the tree when it was written
+/// (`route: tree`). A pass-up with no `route` field reads exactly as it did.
+pub fn destination_kept(pass: &DecisionBody, to: &Recipient) -> bool {
+    destination_ok(to, recorded_dispatcher(pass))
+        || (subject_str(pass, "route") == Some(ROUTED_ON_TREE)
+            && matches!(to, Recipient::Session(_) | Recipient::Anchor(_)))
+}
+
+/// The writer a lifecycle entry names: its `written_by`, or the recording
+/// session's name for a body that names none.
+pub fn writer_of(e: &DecisionBody) -> &str {
+    e.written_by.as_deref().unwrap_or(&e.session.name)
+}
+
+/// Whether `kind` is a lifecycle kind.
+pub fn is_lifecycle(kind: &str) -> bool {
+    super::body::LIFECYCLE_KINDS.contains(&kind)
+}
+
+/// Judge lifecycle entry `e` of `question` against its kind's writer
+/// rule: `None` when it stands, else why it doesn't.
+///
+/// - `carried` from the raiser (or a session continuing it, which is how a
+///   replacement run's open step writes), a session at the raiser's place,
+///   or one above it on its dispatcher chain, and only to a session or
+///   anchor in the raiser's tree.
+/// - `moot` from the raiser, a session continuing it, or its dispatcher
+///   chain.
+/// - `settled-on-intent` only from a root of the question's own tree.
+///
+/// The writer is the anchor koto stamped in `written_by` when it wrote the
+/// entry, never one the caller named.
+pub fn lifecycle_rule(
+    index: &Index,
+    runs: &Runs,
+    question: &DecisionBody,
+    e: &DecisionBody,
+) -> Option<&'static str> {
+    let writer = writer_of(e);
+    let raiser = question.session.name.as_str();
+    let by_raiser = index
+        .holders(e)
+        .iter()
+        .any(|h| raised_by(runs, question, h, &e.session.id));
+    let tree = runs.raiser_tree(raiser);
+    let on_chain = tree
+        .as_ref()
+        .is_some_and(|t| t.position == writer || t.above.iter().any(|a| a == writer));
+    match e.kind.as_str() {
+        "carried" => {
+            if !(by_raiser || on_chain) {
+                return Some(reasons::WRITER);
+            }
+            match subject_str(e, "to").map(Recipient::parse) {
+                Some(Recipient::Session(n) | Recipient::Anchor(n))
+                    if runs.in_raiser_tree(raiser, &n) =>
+                {
+                    None
+                }
+                _ => Some(reasons::OUTSIDE_TREE),
+            }
+        }
+        "moot" => (!(by_raiser || on_chain)).then_some(reasons::WRITER),
+        "settled-on-intent" => {
+            let root = tree.is_some_and(|t| t.roots.iter().any(|r| r == writer));
+            (!root).then_some(reasons::WRITER)
+        }
+        _ => Some(reasons::WRITER),
+    }
+}
+
+/// The addressee history and the pass-ups (and carries) that built it;
+/// see [`addressees`].
 fn walk<'i>(
     index: &'i Index,
     runs: &Runs,
@@ -243,20 +424,42 @@ fn walk<'i>(
     let mut history = vec![first];
     let mut applied = Vec::new();
     let mut pending = distinct(index.readdresses_of(&question.session.id, &question.id));
+    // A `carried` that keeps its writer rule moves the question as a
+    // pass-up does, in the same causal order; one that doesn't is an
+    // anomaly and moves nothing.
+    let carries: Vec<&DecisionBody> =
+        distinct(index.lifecycle_of(&question.session.id, &question.id))
+            .into_iter()
+            .filter(|e| e.kind == "carried" && lifecycle_rule(index, runs, question, e).is_none())
+            .collect();
+    if !carries.is_empty() {
+        pending.extend(carries);
+        pending.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
+    }
     loop {
         let current = history
             .last()
             .expect("the history starts with one recipient");
         let next = pending.iter().position(|r| {
+            if r.kind == "carried" {
+                return subject_str(r, "to")
+                    .map(Recipient::parse)
+                    .is_some_and(|to| {
+                        matches!(to, Recipient::Session(_) | Recipient::Anchor(_)) && &to != current
+                    });
+            }
             recipient_of(r).is_some_and(|to| {
-                !matches!(to, Recipient::Untyped(_))
-                    && &to != current
-                    && destination_ok(&to, recorded_dispatcher(r))
+                !matches!(to, Recipient::Untyped(_)) && &to != current && destination_kept(r, &to)
             }) && may_pass(runs, question, current, &r.session.name, &r.session.id)
         });
         let Some(i) = next else { break };
         let r = pending.remove(i);
-        history.push(recipient_of(r).expect("checked above"));
+        let to = if r.kind == "carried" {
+            subject_str(r, "to").map(Recipient::parse)
+        } else {
+            recipient_of(r)
+        };
+        history.push(to.expect("checked above"));
         applied.push(r);
     }
     (history, applied)
@@ -270,7 +473,7 @@ fn walk<'i>(
 /// the earliest (time, then the recording session's name, then id) pass-up
 /// not yet applied that [`may_pass`] accepts against the current addressee,
 /// that names a typed recipient other than it, and whose destination keeps
-/// the rule ([`destination_ok`]), until none applies. A pass-up whose
+/// the rule ([`destination_kept`]), until none applies. A pass-up whose
 /// recorded time sorts before the one it depends on is still applied once
 /// that one is. The tie-break only decides between two pass-ups that are
 /// both valid against the same addressee, which can only happen when they
@@ -308,21 +511,60 @@ pub fn waits_on_session(recipient: &Recipient, name: &str) -> bool {
 /// host-local note of one of its holders lists. A copy that arrived by
 /// import or by a pull reads as a remote session's answer instead, and is
 /// judged as an answer of the session holding it.
-pub fn verified_person(index: &Index, backend: &Backend, answer: &DecisionBody) -> bool {
+pub fn verified_person(index: &Index, backend: &dyn QuestionHost, answer: &DecisionBody) -> bool {
     answer.kind == "answer"
         && answer.outcome == "answered"
         && answer.prompt.is_some()
         && person_handle(answer).is_some()
-        && index
-            .holders(answer)
-            .iter()
-            .any(|h| backend.verified_in(h, answer))
+        && match &answer.attestation {
+            Some(_) => attested(index, backend, answer),
+            None => index
+                .holders(answer)
+                .iter()
+                .any(|h| backend.verified_in(h, answer)),
+        }
 }
 
-/// The person answer in effect among `persons`: the one no other of them
-/// cites in its basis, the later by time (then session name, then id) when
-/// several are uncited, and the later of all of them when every one is
-/// cited.
+/// Whether `answer`'s attestation checks out on this host, against the
+/// question it answers as this host's index reads it.
+fn attested(index: &Index, backend: &dyn QuestionHost, answer: &DecisionBody) -> bool {
+    let question = answer.target.as_ref().and_then(|t| question_of(index, t));
+    backend.attestation_verified(answer, question)
+}
+
+/// Whether `answer`, read from session `holder`'s directory, reads as the
+/// person's on this host: by its attestation when it carries one, else by
+/// this host's note in `holder`'s directory (an answer written before
+/// attestations, or on a machine with no key).
+pub fn verified_held(
+    index: &Index,
+    backend: &dyn QuestionHost,
+    holder: &str,
+    answer: &DecisionBody,
+) -> bool {
+    match &answer.attestation {
+        Some(_) => attested(index, backend, answer),
+        None => backend.verified_in(holder, answer),
+    }
+}
+
+/// The `sequence` an answer's attestation carries: its position among the
+/// answers to its question when it was signed. 0 for an answer with none.
+pub fn sequence_of(answer: &DecisionBody) -> u64 {
+    answer
+        .attestation
+        .as_ref()
+        .and_then(|a| a.get("sequence"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// The person answer in effect among `persons`: among those no other of
+/// them cites in its basis (all of them when every one is cited), the one
+/// with the highest attested [`sequence_of`], then the later by time (then
+/// session name, then id). The sequence is signed and the time isn't, so an
+/// older signed answer copied with a newer time never displaces a newer
+/// one.
 fn person_winner<'i>(persons: &[&'i DecisionBody]) -> Option<&'i DecisionBody> {
     let uncited: Vec<&'i DecisionBody> = persons
         .iter()
@@ -335,14 +577,14 @@ fn person_winner<'i>(persons: &[&'i DecisionBody]) -> Option<&'i DecisionBody> {
         uncited
     };
     pool.into_iter()
-        .max_by(|a, b| order_key(a).cmp(&order_key(b)))
+        .max_by(|a, b| (sequence_of(a), order_key(a)).cmp(&(sequence_of(b), order_key(b))))
 }
 
 /// The verified person answer in effect on the question whose identity is
 /// `(raiser's session id, question id)`, if any.
 pub fn person_in_effect<'i>(
     index: &'i Index,
-    backend: &Backend,
+    backend: &dyn QuestionHost,
     session_id: &str,
     id: &str,
 ) -> Option<&'i DecisionBody> {
@@ -376,7 +618,7 @@ pub fn person_in_effect<'i>(
 /// one it replaced looking in effect.
 pub fn gone_question_answer<'i>(
     index: &'i Index,
-    backend: &Backend,
+    backend: &dyn QuestionHost,
     session_id: &str,
     id: &str,
 ) -> Option<&'i DecisionBody> {
@@ -425,7 +667,7 @@ pub fn question_of<'i>(index: &'i Index, target: &Target) -> Option<&'i Decision
 /// reusing a removed session's name, and an id, stands in for nothing.
 pub fn settle_basis(
     index: &Index,
-    backend: &Backend,
+    backend: &dyn QuestionHost,
     question: &DecisionBody,
     current: &Recipient,
     basis: &[BasisRef],
@@ -512,7 +754,7 @@ pub fn settle_basis(
                 continue;
             }
         }
-        if !backend.verified_in(&c.session, a) {
+        if !verified_held(index, backend, &c.session, a) {
             why.push(format!("{named} reads as a remote session's answer"));
             continue;
         }
@@ -583,8 +825,12 @@ pub struct Resolution<'i> {
     pub applied: Vec<&'i DecisionBody>,
     /// Every answer aimed at the question, once each, judged.
     pub closing: Vec<Judged<'i>>,
-    /// The closing entry in effect: `None` while the question is open.
+    /// The closing entry in effect: `None` while the question is open. A
+    /// `moot` or `settled-on-intent` entry closes a question too; its kind
+    /// says which it is, and it is never an answer.
     pub in_effect: Option<&'i DecisionBody>,
+    /// The lifecycle entries their writer rule refused.
+    pub anomalies: Vec<Anomaly<'i>>,
 }
 
 impl Resolution<'_> {
@@ -670,9 +916,10 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
             applied,
             closing: Vec::new(),
             in_effect: None,
+            anomalies: Vec::new(),
         };
     };
-    let closing: Vec<Judged> = distinct(index.answers_of(&question.session.id, &question.id))
+    let mut closing: Vec<Judged> = distinct(index.answers_of(&question.session.id, &question.id))
         .into_iter()
         .map(|e| {
             let (counted, reason, person) = judge_closing(index, runs, question, &current, e);
@@ -684,6 +931,26 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
             }
         })
         .collect();
+    let mut anomalies = Vec::new();
+    for e in distinct(index.lifecycle_of(&question.session.id, &question.id)) {
+        let verdict = lifecycle_rule(index, runs, question, e);
+        if let Some(reason) = verdict {
+            anomalies.push(Anomaly {
+                entry: e,
+                writer: writer_of(e).to_string(),
+                kind: e.kind.clone(),
+                reason,
+            });
+        }
+        if e.kind != "carried" {
+            closing.push(Judged {
+                entry: e,
+                counted: verdict.is_none(),
+                reason: verdict,
+                person: false,
+            });
+        }
+    }
     let persons: Vec<&DecisionBody> = closing
         .iter()
         .filter(|j| j.counted && j.person)
@@ -701,5 +968,24 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
         applied,
         closing,
         in_effect,
+        anomalies,
+    }
+}
+
+/// How a question stands, by the kind of what closed it: `open`, still
+/// waiting; `carried`, still waiting, on a holder a `carried` entry moved it
+/// to; `answered`, `settled` or `withdrawn` for an answer in effect; `moot`
+/// or `settled-on-intent` for a lifecycle entry in effect.
+pub fn standing_kind(r: &Resolution) -> &'static str {
+    match r.in_effect {
+        Some(e) if e.kind == "moot" => "moot",
+        Some(e) if e.kind == "settled-on-intent" => "settled-on-intent",
+        Some(e) => match e.outcome.as_str() {
+            "settled" => "settled",
+            "withdrawn" => "withdrawn",
+            _ => "answered",
+        },
+        None if r.applied.last().is_some_and(|a| a.kind == "carried") => "carried",
+        None => "open",
     }
 }

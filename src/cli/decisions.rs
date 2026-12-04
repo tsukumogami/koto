@@ -16,7 +16,9 @@ use crate::decisions::decider::{self, Flags, Observed};
 use crate::decisions::read::{Entry, Filters};
 use crate::decisions::standing::{self, reasons, Index, QuestionIndex};
 use crate::decisions::store::Area;
-use crate::decisions::{chain, codes, packets, prompt, store, DecisionError, FORMAT_VERSION};
+use crate::decisions::{
+    attest, chain, codes, packets, prompt, store, DecisionError, FORMAT_VERSION,
+};
 use crate::session::{Backend, SessionBackend};
 
 use super::{exit_with_error_code, EXIT_CALLER_ERROR, EXIT_INFRASTRUCTURE};
@@ -264,6 +266,186 @@ fn check_person_limit(
     lock
 }
 
+/// Refuse a raise whose `links_to` names no question this machine's store
+/// holds: exit 2 naming the identity, and nothing is written.
+fn check_link(backend: &Backend, link: &str, command: &str) {
+    let (sid, did) = link.split_once('/').unwrap_or_default();
+    let index = Index::scan(backend, false);
+    let found = index.sessions().values().flatten().any(|e| {
+        matches!(e, Entry::Decision(b)
+            if b.session.id == sid && b.id == did
+                && crate::decisions::questions::is_question(b))
+    });
+    if !found {
+        refuse(
+            command,
+            &DecisionError {
+                code: codes::DECISION_NOT_FOUND,
+                field: Some("subject.links_to".to_string()),
+                message: format!(
+                    "links_to '{link}' resolves to no question in this machine's store; nothing \
+                     was written"
+                ),
+            },
+        );
+    }
+}
+
+/// Refuse a raise or pass-up recorded in `session` while a children
+/// pointer it depends on is owed and the bucket answers
+/// ([`crate::session::fleet::owed_by`]): exit 2, naming the pointer and
+/// saying the next command repairs it. Nothing is written.
+fn refuse_if_pointer_owed(backend: &Backend, session: &str, command: &str) {
+    if let Some(owed) = crate::session::fleet::owed_by(backend, session) {
+        refuse(
+            command,
+            &DecisionError::new(codes::POINTER_OWED, owed.message()),
+        );
+    }
+}
+
+/// What routing decided for a raise or pass-up: the recipient to store,
+/// and whether the fleet tree judged it.
+struct Routed {
+    recipient: String,
+    on_tree: bool,
+}
+
+/// Route a raise or pass-up recorded in `session` ([`crate::decisions::route`]).
+///
+/// With no `named` recipient the question goes to the live owner of the
+/// session's place, stored as `session:<name>`; when none is live the
+/// command exits 2 naming the ended sessions climbed through. A named
+/// session or anchor recipient is checked against the tree when the
+/// session's place is an anchor (the session is one, or an anchor holds
+/// it): it must reach the same root, else exit 2 naming it. A person
+/// recipient, and any recipient of a session no anchor holds, is taken as
+/// it is, under the rules that held before. A read that fails exits 3.
+/// Every refusal writes nothing and names `field` and the recipient.
+fn route_recipient(
+    backend: &Backend,
+    session: &str,
+    named: Option<&str>,
+    command: &str,
+    field: &str,
+) -> Routed {
+    use crate::decisions::body::Recipient;
+    use crate::decisions::route::{self, RouteError, StoreReads};
+    let reads = StoreReads::new(backend);
+    let start = reads.local_place(session);
+    let shown = named.unwrap_or("");
+    let fail = |code: &'static str, message: String, extra: serde_json::Value| -> ! {
+        let mut out = serde_json::json!({
+            "error": message,
+            "code": code,
+            "command": command,
+            "field": field,
+            "recipient": shown,
+        });
+        if let (Some(out), Some(extra)) = (out.as_object_mut(), extra.as_object()) {
+            out.extend(extra.clone());
+        }
+        let exit = if code == codes::ROUTING_UNREADABLE {
+            super::EXIT_INFRASTRUCTURE
+        } else {
+            EXIT_CALLER_ERROR
+        };
+        exit_with_error_code(out, exit)
+    };
+    let unreadable = |e: String| -> ! {
+        fail(
+            codes::ROUTING_UNREADABLE,
+            format!(
+                "the sessions routing '{session}''s question has to read couldn't be read: {e}; \
+                 nothing was written"
+            ),
+            serde_json::Value::Null,
+        )
+    };
+    let (position, seen) = match route::position_of(&reads, &start) {
+        Ok(found) => found,
+        Err(RouteError::Unreadable(e)) => unreadable(e),
+        Err(_) => (start.clone(), route::Seen::default()),
+    };
+    let Some(named) = named else {
+        return match route::live_owner(&reads, &position, &seen) {
+            Ok(owner) => Routed {
+                recipient: format!("session:{}", owner.name),
+                on_tree: true,
+            },
+            Err(RouteError::Unreadable(e)) => unreadable(e),
+            Err(RouteError::NoLiveOwner { climbed }) if climbed.is_empty() => fail(
+                codes::NO_LIVE_OWNER,
+                format!(
+                    "'{position}' has no dispatcher, so a question recorded in '{session}' with \
+                     no recipient has no live owner to go to: name one, such as person:owner; \
+                     nothing was written"
+                ),
+                serde_json::json!({"climbed": []}),
+            ),
+            Err(RouteError::NoLiveOwner { climbed }) => fail(
+                codes::NO_LIVE_OWNER,
+                format!(
+                    "no live session owns '{position}': every dispatcher above it has ended with \
+                     no live successor ({}), so a question recorded in '{session}' with no \
+                     recipient has nowhere to go: name one, such as person:owner; nothing was \
+                     written",
+                    climbed.join(", ")
+                ),
+                serde_json::json!({"climbed": climbed}),
+            ),
+            Err(_) => fail(
+                codes::NO_LIVE_OWNER,
+                format!(
+                    "'{session}' can't be placed in the tree, so a question recorded there with \
+                     no recipient has no live owner to go to: name one, such as person:owner; \
+                     nothing was written"
+                ),
+                serde_json::json!({"climbed": []}),
+            ),
+        };
+    };
+    let name = match Recipient::parse(named) {
+        Recipient::Session(n) | Recipient::Anchor(n) => n,
+        _ => {
+            return Routed {
+                recipient: named.to_string(),
+                on_tree: false,
+            }
+        }
+    };
+    if seen.kind != crate::engine::types::SessionKind::Anchor {
+        return Routed {
+            recipient: named.to_string(),
+            on_tree: false,
+        };
+    }
+    match route::check_named(&reads, &position, &name) {
+        Ok(_) => Routed {
+            recipient: named.to_string(),
+            on_tree: true,
+        },
+        Err(RouteError::Unreadable(e)) => unreadable(e),
+        Err(RouteError::OutsideTree) => fail(
+            codes::RECIPIENT_OUTSIDE_TREE,
+            format!(
+                "'{named}' is outside the tree of '{session}': a question goes to a session or \
+                 anchor whose dispatcher chain reaches the same root as '{position}', or to \
+                 person:owner; nothing was written"
+            ),
+            serde_json::Value::Null,
+        ),
+        Err(_) => fail(
+            codes::RECIPIENT_UNKNOWN,
+            format!(
+                "no session or anchor named '{name}' was found for '{named}', in this host's \
+                 store or beside the tree of '{session}' in the bucket; nothing was written"
+            ),
+            serde_json::Value::Null,
+        ),
+    }
+}
+
 /// `koto decisions record <session> --kind <k> --outcome <o> ...`.
 pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<()> {
     const COMMAND: &str = "decisions record";
@@ -304,6 +486,23 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             ),
         );
     }
+    if crate::decisions::questions::is_lifecycle(&kind) {
+        let verb = match kind.as_str() {
+            "carried" => "carry",
+            "moot" => "moot",
+            _ => "settle-on-intent",
+        };
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "kind",
+                format!(
+                    "a '{kind}' entry isn't recorded with `koto decisions record`: it is aimed \
+                     at the question it closes or moves, with `koto decisions {verb}`"
+                ),
+            ),
+        );
+    }
     let req = Request {
         kind,
         outcome: args.outcome.clone().unwrap_or_default(),
@@ -313,7 +512,20 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
     };
-    let subject = body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e));
+    // A raise with no recipient is routed to the raiser's live owner once
+    // the session is known; its other fields are checked now, as with one.
+    let unnamed = req.kind == "escalate" && !req.subject.iter().any(|(f, _)| f == "recipient");
+    let mut subject = if unnamed {
+        let mut probe = req.clone();
+        probe
+            .subject
+            .push(("recipient".to_string(), "person:owner".to_string()));
+        let mut subject = body::validate(&probe).unwrap_or_else(|e| refuse(COMMAND, &e));
+        subject.remove("recipient");
+        subject
+    } else {
+        body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e))
+    };
     let basis = body::parse_basis(&req.basis).unwrap_or_else(|e| refuse(COMMAND, &e));
     let evidence = body::parse_evidence(&req.evidence).unwrap_or_else(|e| refuse(COMMAND, &e));
 
@@ -335,6 +547,27 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         exit_with_error_code(
             serde_json::json!({"error": e.to_string(), "code": code, "command": COMMAND}),
             EXIT_CALLER_ERROR,
+        );
+    }
+    if req.kind == "escalate" {
+        if let Some(link) = subject.get("links_to").and_then(serde_json::Value::as_str) {
+            check_link(backend, link, COMMAND);
+        }
+        refuse_if_pointer_owed(backend, name, COMMAND);
+        let named = subject
+            .get("recipient")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let routed = route_recipient(
+            backend,
+            name,
+            named.as_deref(),
+            COMMAND,
+            "subject.recipient",
+        );
+        subject.insert(
+            "recipient".to_string(),
+            serde_json::Value::String(routed.recipient),
         );
     }
 
@@ -392,6 +625,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
 
     // A reversal entered through this session may have lost since (R19).
     standing::settle(backend, name);
+    let written_by = crate::decisions::route::writer_anchor(backend, name);
     let written = store::write(backend, name, |id| {
         Ok(DecisionBody {
             v: FORMAT_VERSION,
@@ -420,6 +654,9 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             replacement: None,
             refusal: None,
             prompt: None,
+            attestation: None,
+            unsigned: None,
+            written_by: Some(written_by.clone()),
         })
     })
     .unwrap_or_else(|e| refuse(COMMAND, &e));
@@ -744,7 +981,7 @@ fn fault(point: &str) -> bool {
 }
 
 /// Exit unless `name` is a session in the store that hasn't moved.
-fn require_session(backend: &Backend, name: &str, command: &str) {
+pub(crate) fn require_session(backend: &Backend, name: &str, command: &str) {
     if !backend.exists(name) {
         exit_with_error_code(
             serde_json::json!({
@@ -1055,6 +1292,12 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
                 replacement: args.replacement.clone(),
                 refusal: None,
                 prompt: None,
+                attestation: None,
+                unsigned: None,
+                written_by: Some(crate::decisions::route::writer_anchor(
+                    backend,
+                    &recorded_in,
+                )),
             })
         },
     )
@@ -1358,7 +1601,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             serde_json::Value::String(l.to_string()),
         );
     }
-    let index = Index::scan(backend, false);
+    let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
     let status = index.status(&question);
     if status != "in-effect" {
         refuse(
@@ -1425,7 +1668,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         let expected = question_content(backend, &question)
             .and_then(|bytes| prompt::Expected::from_content(&bytes, &identity, &question.time))
             .unwrap_or_else(|c| fail(c));
-        let reused = Index::scan(backend, false)
+        let reused = answer_index(backend, name, &question.session.id, &answerer, &[])
             .answers_of(&question.session.id, id)
             .iter()
             .any(|a| a.prompt.as_ref().is_some_and(|p| pointer.cites(p)));
@@ -1479,7 +1722,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // answer on this host cites the position.
     let mut marker = pointer.as_ref().map(|p| {
         let cited = || {
-            Index::scan(backend, false)
+            answer_index(backend, name, &question.session.id, &answerer, &[])
                 .answers_of(&question.session.id, id)
                 .iter()
                 .any(|a| a.prompt.as_ref().is_some_and(|q| p.cites(q)))
@@ -1515,6 +1758,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // published: a line naming no stored answer reads as nothing, while an
     // answer published without its line would read remote here for good.
     let session_dir = backend.session_dir(&answerer);
+    let written_by = crate::decisions::route::writer_anchor(backend, &answerer);
     let mut note_error: Option<std::io::Error> = None;
     let mut note = |body: &DecisionBody| -> Result<(), DecisionError> {
         if body.prompt.is_some() {
@@ -1526,6 +1770,29 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         }
         Ok(())
     };
+    // The machine key that signs a person's answer the prompt check passed.
+    // With none, the answer goes unsigned and says why; every other machine
+    // then reads it unverified.
+    let signing = verified
+        .as_ref()
+        .map(|_| match koto_home.as_deref().map(attest::load_key) {
+            Some(attest::KeyState::Ready(k)) => Ok(k),
+            Some(attest::KeyState::Unusable(why)) => {
+                eprintln!(
+                    "warning: this machine's signing key can't be used ({why}), so the answer \
+                     is recorded unsigned and reads unverified on other machines"
+                );
+                Err(attest::reasons::KEY_UNUSABLE)
+            }
+            Some(attest::KeyState::Missing) | None => Err(attest::reasons::NO_KEY),
+        });
+    let content_digest = question
+        .subject
+        .get("packet")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let question_identity = crate::decisions::questions::identity(&question);
     let build = |aid: &str| {
         // Under the lock: a racing answer in this session that cites the
         // same call position was published first.
@@ -1534,11 +1801,45 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                 return Err(prompt::Check::CallPositionReused.error(&p.display()));
             }
         }
+        let time = crate::engine::types::now_iso8601();
+        let (attestation, unsigned) = match (&signing, &verified) {
+            (Some(Ok(key)), Some(p)) => {
+                // One more than every answer to the question this machine
+                // reads, attested or not, so a later answer outranks each.
+                let index = answer_index(backend, name, &question.session.id, &answerer, &[]);
+                let earlier = index.answers_of(&question.session.id, id);
+                let sequence = earlier
+                    .iter()
+                    .map(|a| crate::decisions::questions::sequence_of(a))
+                    .max()
+                    .unwrap_or(0)
+                    .max(earlier.len() as u64)
+                    + 1;
+                let signed = attest::Attestation {
+                    machine: crate::session::version::machine_name(),
+                    harness_session: p.harness.clone(),
+                    question: question_identity.clone(),
+                    option: subject
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    content_digest: content_digest.clone(),
+                    at: time.clone(),
+                    sequence,
+                    signature: String::new(),
+                }
+                .sign(key);
+                (serde_json::to_value(signed).ok(), None)
+            }
+            (Some(Err(why)), _) => (None, Some(why.to_string())),
+            _ => (None, None),
+        };
         Ok(DecisionBody {
             v: FORMAT_VERSION,
             id: aid.to_string(),
             session: stamp.session.clone(),
-            time: crate::engine::types::now_iso8601(),
+            time,
             state: stamp.state.clone(),
             log_seq: stamp.log_seq,
             kind: "answer".to_string(),
@@ -1558,6 +1859,9 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             replacement: None,
             refusal: None,
             prompt: verified.clone(),
+            attestation,
+            unsigned,
+            written_by: Some(written_by.clone()),
         })
     };
     let written = store::write_in_with(
@@ -1599,6 +1903,39 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         }))?
     );
     Ok(())
+}
+
+/// The index an answer to the question raised in `name` (session id `sid`)
+/// reads: the raiser, the answerer, the sessions its `basis` cites, and the
+/// holders of every record aimed at the raiser or at the raiser of a
+/// question a cited answer answers ([`Index::bounded`]). Never every
+/// session in the store.
+fn answer_index(
+    backend: &Backend,
+    name: &str,
+    sid: &str,
+    answerer: &str,
+    basis: &[BasisRef],
+) -> Index {
+    let mut sessions = vec![name.to_string(), answerer.to_string()];
+    let mut targets = vec![sid.to_string()];
+    for c in basis {
+        if sessions.contains(&c.session) {
+            continue;
+        }
+        sessions.push(c.session.clone());
+        for e in crate::decisions::read::read_session_with(backend, &c.session, false) {
+            if let Entry::Decision(b) = e {
+                if b.id == c.id {
+                    if let Some(t) = &b.target {
+                        sessions.push(t.name.clone());
+                        targets.push(t.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    Index::bounded(backend, &sessions, &targets)
 }
 
 /// Ring the wake file of `asker`, a question's raiser, after an answer to
@@ -1757,9 +2094,11 @@ pub struct ReaddressArgs {
     /// the session or anchor it waits on now
     #[arg(long = "in", value_name = "SESSION", required = true)]
     pub in_session: String,
-    /// The new recipient: session:<name>, anchor:<name> or person:<handle>
-    #[arg(long, required = true)]
-    pub to: String,
+    /// The new recipient: session:<name>, anchor:<name> or person:<handle>.
+    /// Without it the question goes to the recording session's live owner
+    /// in the fleet tree
+    #[arg(long)]
+    pub to: Option<String>,
     /// Who passed it up: session. A person's pass-up can't be recorded yet
     #[arg(long)]
     pub by: Option<String>,
@@ -1829,10 +2168,12 @@ pub fn handle_readdress(
     if args.by.as_deref().is_some_and(|b| b.starts_with("person:")) {
         refuse(COMMAND, &person_refusal());
     }
-    let to = Recipient::parse(&args.to);
-    if matches!(to, Recipient::Untyped(_)) {
-        let has_kind = args
-            .to
+    let named_to = args.to.clone();
+    if let Some(named) = named_to
+        .as_deref()
+        .filter(|t| matches!(Recipient::parse(t), Recipient::Untyped(_)))
+    {
+        let has_kind = named
             .split_once(':')
             .is_some_and(|(k, _)| body::RECIPIENT_KINDS.contains(&k));
         refuse(
@@ -1855,7 +2196,14 @@ pub fn handle_readdress(
         subject: vec![
             ("session".to_string(), name.to_string()),
             ("id".to_string(), id.to_string()),
-            ("recipient".to_string(), args.to.clone()),
+            // With no --to the recipient is routed once the recording
+            // session is known; the other fields are checked now.
+            (
+                "recipient".to_string(),
+                named_to
+                    .clone()
+                    .unwrap_or_else(|| "person:owner".to_string()),
+            ),
         ],
         basis: args.basis.clone(),
         evidence: args.evidence.clone(),
@@ -1866,6 +2214,7 @@ pub fn handle_readdress(
     let basis = body::parse_basis(&req.basis).unwrap_or_else(|e| refuse(COMMAND, &e));
     let evidence = body::parse_evidence(&req.evidence).unwrap_or_else(|e| refuse(COMMAND, &e));
     require_session(backend, &recorder, COMMAND);
+    refuse_if_pointer_owed(backend, &recorder, COMMAND);
 
     let flags = Flags {
         by: args.by.clone(),
@@ -1979,17 +2328,31 @@ pub fn handle_readdress(
             ),
         );
     }
+    let routed = route_recipient(backend, &recorder, named_to.as_deref(), COMMAND, "to");
+    let to_text = routed.recipient.clone();
+    let to = Recipient::parse(&to_text);
+    subject.insert(
+        "recipient".to_string(),
+        serde_json::Value::String(to_text.clone()),
+    );
     if to == current {
         refuse(
             COMMAND,
             &DecisionError::invalid(
                 "to",
-                format!("decision {id} in '{name}' already waits on '{}'", args.to),
+                format!("decision {id} in '{name}' already waits on '{to_text}'"),
             ),
         );
     }
     let dispatcher = questions::dispatcher_for(backend, &recorder);
-    if !questions::destination_ok(&to, dispatcher.as_deref()) {
+    // A destination routed on the fleet tree is recorded as such, so a
+    // later read applies it from what the entry says.
+    if routed.on_tree && !matches!(to, Recipient::Person(_)) {
+        subject.insert(
+            "route".to_string(),
+            serde_json::Value::String(questions::ROUTED_ON_TREE.to_string()),
+        );
+    } else if !questions::destination_ok(&to, dispatcher.as_deref()) {
         refuse(
             COMMAND,
             &DecisionError::invalid(
@@ -1998,16 +2361,14 @@ pub fn handle_readdress(
                     Some(d) => format!(
                         "a pass-up goes to a person or to the recording session's dispatcher: \
                          '{recorder}' may pass a question to person:<handle> or session:{d}, \
-                         not '{}'",
-                        args.to
+                         not '{to_text}'"
                     ),
                     None => format!(
                         "a pass-up goes to a person or to the recording session's dispatcher: \
                          '{recorder}' has no recorded dispatcher, so it may pass a question \
-                         only to person:<handle>, not '{}'; while the run of '{name}' holds \
-                         twenty questions waiting on a person, '{recorder}' can only answer it \
-                         itself, or leave it waiting until that run closes one",
-                        args.to
+                         only to person:<handle>, not '{to_text}'; while the run of '{name}' \
+                         holds twenty questions waiting on a person, '{recorder}' can only \
+                         answer it itself, or leave it waiting until that run closes one"
                     ),
                 },
             ),
@@ -2068,6 +2429,7 @@ pub fn handle_readdress(
         run_mode,
     );
     let chain = chain::snapshot(backend, &recorder);
+    let written_by = crate::decisions::route::writer_anchor(backend, &recorder);
     let written = store::write_in(backend, &recorder, &Area::Aimed(target.id.clone()), |aid| {
         Ok(DecisionBody {
             v: FORMAT_VERSION,
@@ -2093,6 +2455,9 @@ pub fn handle_readdress(
             replacement: None,
             refusal: None,
             prompt: None,
+            attestation: None,
+            unsigned: None,
+            written_by: Some(written_by.clone()),
         })
     })
     .unwrap_or_else(|e| refuse(COMMAND, &e));
@@ -2113,6 +2478,87 @@ pub fn handle_readdress(
         }))?
     );
     Ok(())
+}
+
+/// Refuse a `decisions open --format` other than `v1`.
+pub fn check_open_format(format: Option<&str>) {
+    if format.is_some_and(|f| f != "v1") {
+        refuse(
+            "decisions open",
+            &DecisionError::invalid("format", "--format takes v1"),
+        );
+    }
+}
+
+/// `koto decisions open --person <handle> --at <session-or-anchor>`: the
+/// questions waiting on the person that were raised at or below the
+/// position in the fleet tree, with every part of it the read couldn't
+/// take ([`crate::decisions::fleet::open_fleet`]).
+pub fn handle_open_fleet(backend: &Backend, person: &str, at: &str) -> Result<()> {
+    check_person(person);
+    check_position(backend, at);
+    let out =
+        serde_json::to_string(&crate::decisions::fleet::open_fleet(backend, person, at).to_json())?;
+    crate::read_deadline::settle();
+    println!("{out}");
+    Ok(())
+}
+
+/// `koto decisions open --person <person> --at <position> --gate`: the
+/// owner gate over the combined read ([`crate::decisions::fleet::Combined::gate_json`]).
+/// Exits 0 only when it passes, 1 when a question still waits, a part
+/// went unread, or a listed question predates the version it needs.
+pub fn handle_owner_gate(backend: &Backend, person: &str, at: &str) -> Result<()> {
+    check_person(person);
+    check_position(backend, at);
+    let verdict = crate::decisions::fleet::open_fleet(backend, person, at).gate_json();
+    let out = serde_json::to_string(&verdict)?;
+    crate::read_deadline::settle();
+    println!("{out}");
+    if verdict["pass"] != true {
+        if let Some(message) = verdict["refused"]["message"].as_str() {
+            eprintln!("koto: decisions open --gate: {message}");
+        }
+        crate::exit::exit(1);
+    }
+    Ok(())
+}
+
+/// Refuse a `decisions open --person` that isn't a handle.
+fn check_person(person: &str) {
+    if decider::check_handle("person", person).is_err() {
+        refuse(
+            "decisions open",
+            &DecisionError::invalid(
+                "person",
+                format!(
+                    "--person takes a handle of 1 to {} bytes with no control characters",
+                    decider::MAX_HANDLE_BYTES
+                ),
+            ),
+        );
+    }
+}
+
+/// Refuse a `decisions open --at` that names no session or anchor in the
+/// local store.
+fn check_position(backend: &Backend, at: &str) {
+    const COMMAND: &str = "decisions open";
+    if crate::discover::validate_workflow_name(at).is_err() {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid("at", "--at takes a session or anchor name"),
+        );
+    }
+    if !chain::session_present(backend, at) {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "at",
+                format!("no session or anchor named '{at}' in the local store"),
+            ),
+        );
+    }
 }
 
 /// `koto decisions open --at <session-or-anchor>`: the questions open at a

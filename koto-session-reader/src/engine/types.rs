@@ -1316,6 +1316,15 @@ pub struct AnchorStarted {
     /// it is kept, as a preview, in `origin` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatched_by: Option<String>,
+    /// The workspace prefix of `dispatched_by` in the shared bucket (16
+    /// lowercase hex digits), recorded beside it when the anchor is
+    /// created: from `--dispatcher-prefix`, else `KOTO_DISPATCHER_PREFIX`,
+    /// else the anchor's own prefix. Absent with no `dispatched_by`, on a
+    /// continue, under a backend with no bucket, and on every event
+    /// written before koto recorded it; a reader then takes the anchor's
+    /// own prefix. Additive: an older reader skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatcher_prefix: Option<String>,
     /// Where the anchor came from, on the event that created it (a new
     /// anchor, a reopened one or a successor). Absent on a continue, whose
     /// creating event's origin stands, and on every event written before
@@ -1367,6 +1376,31 @@ pub struct OriginUnrecorded {
     pub named: String,
     /// A fixed text from a closed list, never the store's error.
     pub reason: String,
+}
+
+/// The event type koto appends to an anchor when its dispatcher record
+/// changes after creation: on a recorded `continues`, a launcher's
+/// correction, or an owner's adoption.
+pub const DISPATCHER_CORRECTED: &str = "dispatcher_corrected";
+
+/// The payload of a [`DISPATCHER_CORRECTED`] event: the anchor's
+/// dispatcher is `new` from here on, at `new_prefix` in the shared bucket.
+/// The latest of these, or the creating `anchor_started` when there is
+/// none, is the anchor's dispatcher record. Additive: an older build lands
+/// it in `Unknown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatcherCorrected {
+    /// The dispatcher the record named before, `null` when it named none.
+    #[serde(default)]
+    pub old: Option<String>,
+    /// The dispatcher the record names now.
+    pub new: String,
+    /// `new`'s workspace prefix (16 lowercase hex digits); absent under a
+    /// backend with no bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_prefix: Option<String>,
+    /// What changed the record: `continues`, `correction` or `adopted`.
+    pub cause: String,
 }
 
 /// The payload of an [`ANCHOR_ACTIVITY`] event.
@@ -2262,6 +2296,9 @@ pub enum EventPayload {
     /// written; appended at most once, by the open that created it.
     /// Additive, and degrades like `anchor_started`.
     OriginUnrecorded(OriginUnrecorded),
+    /// An anchor's dispatcher record changed after creation. Additive, and
+    /// degrades like `anchor_started`.
+    DispatcherCorrected(DispatcherCorrected),
     /// A `koto init` or `koto next` ran under this anchor (`KOTO_ANCHOR`),
     /// recorded at most once per tenth of the idle period. Additive, and
     /// degrades like `anchor_started`.
@@ -2673,6 +2710,7 @@ impl EventPayload {
             EventPayload::CodeReviewRoundRecorded(_) => CODE_REVIEW_ROUND_RECORDED,
             EventPayload::AnchorStarted(_) => ANCHOR_STARTED,
             EventPayload::OriginUnrecorded(_) => ORIGIN_UNRECORDED,
+            EventPayload::DispatcherCorrected(_) => DISPATCHER_CORRECTED,
             EventPayload::AnchorActivity(_) => ANCHOR_ACTIVITY,
             EventPayload::PoolAcquired(_) => POOL_ACQUIRED,
             EventPayload::PoolQueued(_) => POOL_QUEUED,
@@ -3325,6 +3363,15 @@ impl<'de> Deserialize<'de> for Event {
             ORIGIN_UNRECORDED => {
                 match serde_json::from_value::<OriginUnrecorded>(payload_val.clone()) {
                     Ok(o) => EventPayload::OriginUnrecorded(o),
+                    Err(_) => EventPayload::Unknown {
+                        type_name: event_type.clone(),
+                        raw_payload: payload_val.clone(),
+                    },
+                }
+            }
+            DISPATCHER_CORRECTED => {
+                match serde_json::from_value::<DispatcherCorrected>(payload_val.clone()) {
+                    Ok(d) => EventPayload::DispatcherCorrected(d),
                     Err(_) => EventPayload::Unknown {
                         type_name: event_type.clone(),
                         raw_payload: payload_val.clone(),
