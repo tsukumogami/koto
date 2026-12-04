@@ -61,7 +61,6 @@ const RELEASE: bool = !cfg!(debug_assertions);
 const UNRELATED: usize = if RELEASE { 10_000 } else { 300 };
 
 /// Unrelated sessions whose decision directories are watched.
-#[cfg(target_os = "linux")]
 const WATCHED: usize = 200;
 
 /// The stated bound on the query at 10,000 unrelated sessions, about
