@@ -148,6 +148,28 @@ fn pointer_body_validation_names_each_failure() {
 }
 
 #[test]
+fn holds_body_validation_names_each_failure() {
+    let ok = br#"{"v":1,"holder_session_id":"sid","at":"2026-12-01T00:00:00Z"}"#;
+    assert_eq!(parse_holds_body(ok).unwrap().holder_session_id, "sid");
+    assert_eq!(parse_holds_body(b"{}"), Err(reasons::HOLDS_BODY));
+    let v2 = br#"{"v":2,"holder_session_id":"sid","at":"x"}"#;
+    assert_eq!(parse_holds_body(v2), Err(reasons::BODY_VERSION));
+    let empty = br#"{"v":1,"holder_session_id":"","at":"x"}"#;
+    assert_eq!(parse_holds_body(empty), Err(reasons::BODY_FIELD));
+    let mut big = ok.to_vec();
+    big.extend(std::iter::repeat_n(b' ', MAX_POINTER_BYTES));
+    assert_eq!(parse_holds_body(&big), Err(reasons::BODY_SIZE));
+    assert_eq!(holds_root("p", "a"), "p/a/ctx/koto/holds/");
+}
+
+#[test]
+fn waits_are_shown_in_seconds_when_whole() {
+    use std::time::Duration;
+    assert_eq!(shown_wait(Duration::from_secs(3)), "3 s");
+    assert_eq!(shown_wait(Duration::from_millis(250)), "250 ms");
+}
+
+#[test]
 fn shown_escapes_control_characters_and_cuts() {
     assert_eq!(shown("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
     assert_eq!(shown(&"x".repeat(1000)).len(), MAX_POINTER_FIELD);

@@ -2175,7 +2175,13 @@ fn build_backend() -> Result<Backend> {
             let working_dir = std::env::current_dir()?;
             let cloud_backend =
                 crate::session::cloud::CloudBackend::new(&working_dir, &config.session.cloud)?;
-            Ok(Backend::Cloud(cloud_backend))
+            let backend = Backend::Cloud(cloud_backend);
+            // The fleet tree's ensure step: this host's store migration
+            // once, then every owed children pointer, before the command
+            // runs. Raise and pass-up skip it and refuse on an owed
+            // pointer instead.
+            crate::session::fleet::ensure(&backend);
+            Ok(backend)
         }
         other => {
             anyhow::bail!("unknown backend: {other}")
@@ -2673,6 +2679,21 @@ pub fn run(app: App) -> Result<()> {
     }
     if let Some(workspace) = app.workspace.as_deref() {
         return workspace_read::run(workspace, app.command);
+    }
+    // A raise (`decisions record --kind escalate`) or a pass-up
+    // (`decisions readdress`) refuses on an owed children pointer rather
+    // than repairing it, so the ensure step doesn't run for either.
+    let raise_or_pass_up = match &app.command {
+        Command::Decisions {
+            subcommand: DecisionsSubcommand::Record { decision, .. },
+        } => decision.kind.as_deref() == Some("escalate"),
+        Command::Decisions {
+            subcommand: DecisionsSubcommand::Readdress { .. },
+        } => true,
+        _ => false,
+    };
+    if raise_or_pass_up {
+        crate::session::fleet::skip_ensure();
     }
     match app.command {
         Command::RunAction { session, run_id } => {

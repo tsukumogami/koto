@@ -86,6 +86,10 @@ pub mod codes {
     /// A person's answer failed a check against the harness's record of
     /// its question prompt; the message names the check.
     pub const PROMPT_UNVERIFIED: &str = "prompt_unverified";
+    /// A raise or pass-up was refused because the recording session's
+    /// children pointer is owed and the bucket answers: the next koto
+    /// command run in the session writes it.
+    pub const POINTER_OWED: &str = "pointer_owed";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names

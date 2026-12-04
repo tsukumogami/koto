@@ -14,6 +14,8 @@ const PB: &str = "bbbbbbbbbbbbbbbb";
 struct Mem {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     failing: Vec<String>,
+    /// Keys (or listing prefixes) whose reads take this long to answer.
+    stalls: Vec<(String, Duration)>,
 }
 
 impl Mem {
@@ -22,6 +24,19 @@ impl Mem {
             .lock()
             .unwrap()
             .insert(key.to_string(), bytes.to_vec());
+    }
+
+    /// Wait as a stalled read of `key` would, at most `wait`; an error
+    /// when the answer would come later than that.
+    fn stall(&self, key: &str, wait: Duration) -> Result<(), String> {
+        let Some((_, d)) = self.stalls.iter().find(|(k, _)| k == key) else {
+            return Ok(());
+        };
+        std::thread::sleep((*d).min(wait));
+        if *d > wait {
+            return Err("no answer in time".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -58,6 +73,36 @@ impl FleetBucket for Mem {
         objects.insert(key.to_string(), bytes.to_vec());
         Ok(true)
     }
+
+    fn fleet_list_within(&self, prefix: &str, wait: Duration) -> Result<Vec<Listed>, String> {
+        self.stall(prefix, wait)?;
+        self.fleet_list(prefix)
+    }
+
+    fn fleet_get_within(
+        &self,
+        key: &str,
+        max: usize,
+        wait: Duration,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.stall(key, wait)?;
+        self.fleet_get(key, max)
+    }
+}
+
+/// Deadlines short enough for a unit test: 100 ms a request, 400 ms a
+/// subtree, 800 ms the listing.
+const QUICK: Deadlines = Deadlines {
+    request: Duration::from_millis(100),
+    subtree: Duration::from_millis(400),
+    listing: Duration::from_millis(800),
+};
+
+fn quick() -> Walk {
+    Walk {
+        deadlines: QUICK,
+        areas: Vec::new(),
+    }
 }
 
 fn root(prefix: &str, name: &str) -> Node {
@@ -69,6 +114,7 @@ fn root(prefix: &str, name: &str) -> Node {
         depth: 0,
         kind: SessionKind::Anchor,
         cancelled: false,
+        held_by: None,
     }
 }
 
@@ -77,6 +123,38 @@ fn root(prefix: &str, name: &str) -> Node {
 fn plant(m: &Mem, prefix: &str, name: &str, dispatcher_prefix: &str, dispatcher: &str) {
     plant_state(m, prefix, name, Some((dispatcher_prefix, dispatcher)));
     plant_pointer(m, dispatcher_prefix, dispatcher, prefix, name, "machine-x");
+}
+
+/// Plant workflow `name` at `prefix`, held by `anchor` at
+/// `anchor_prefix`: its state, its held-by link and the holds pointer.
+fn plant_held(m: &Mem, prefix: &str, name: &str, anchor_prefix: &str, anchor: &str) {
+    plant_workflow_state(m, prefix, name);
+    m.put(
+        &format!("{prefix}/{name}/ctx/koto/links/held-by/{anchor}"),
+        br#"{"v":1}"#,
+    );
+    plant_holds_pointer(m, anchor_prefix, anchor, prefix, name);
+}
+
+fn plant_holds_pointer(m: &Mem, ap: &str, anchor: &str, wp: &str, wf: &str) {
+    let body = serde_json::json!({
+        "v": 1, "holder_session_id": format!("sid-{wf}"), "at": "2026-12-01T00:00:00Z",
+    });
+    m.put(
+        &format!("{}{wp}/{wf}", holds_root(ap, anchor)),
+        body.to_string().as_bytes(),
+    );
+}
+
+fn plant_workflow_state(m: &Mem, prefix: &str, name: &str) {
+    let header = serde_json::json!({
+        "schema_version": 1, "workflow": name, "template_hash": "x",
+        "created_at": "2026-12-01T00:00:00.000Z", "session_id": format!("sid-{name}"),
+    });
+    m.put(
+        &format!("{prefix}/{name}/{}", state_file_name(name)),
+        format!("{header}\n").as_bytes(),
+    );
 }
 
 fn plant_state(m: &Mem, prefix: &str, name: &str, record: Option<(&str, &str)>) {
@@ -185,16 +263,16 @@ fn a_pointer_that_fails_validation_is_named_unread() {
     );
     let tree = walk(&m, root(PA, "anchor-a"));
     assert_eq!(names(&tree), vec!["anchor-a"]);
-    let reasons: Vec<&str> = tree.unread.iter().map(|u| u.reason.as_str()).collect();
-    assert_eq!(
-        reasons,
-        vec![
-            reasons::KEY_PREFIX,
-            reasons::KEY_CONTROL,
-            reasons::BODY_SIZE,
-            reasons::BODY_JSON,
-        ]
-    );
+    let mut reasons: Vec<&str> = tree.unread.iter().map(|u| u.reason.as_str()).collect();
+    reasons.sort();
+    let mut want = vec![
+        reasons::KEY_PREFIX,
+        reasons::KEY_CONTROL,
+        reasons::BODY_SIZE,
+        reasons::BODY_JSON,
+    ];
+    want.sort();
+    assert_eq!(reasons, want);
     for u in &tree.unread {
         assert_eq!(u.machine, MACHINE_NOT_KNOWN);
         assert!(!u.part.is_empty());
@@ -226,4 +304,219 @@ fn a_child_whose_state_cant_be_read_is_named_with_its_pointers_machine() {
     assert_eq!(tree.unread.len(), 1);
     assert_eq!(tree.unread[0].machine, "machine-x");
     assert_eq!(tree.unread[0].part, format!("{PB}/anchor-b"));
+}
+
+#[test]
+fn workflows_are_reached_through_each_anchors_holds_pointers() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-b", PA, "anchor-a");
+    plant_held(&m, PB, "wf-1", PB, "anchor-b");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a", "anchor-b", "wf-1"]);
+    let wf = &tree.nodes[2];
+    assert_eq!(wf.held_by.as_deref(), Some("anchor-b"));
+    assert_eq!(wf.machine, "machine-x");
+    assert_eq!(wf.depth, 1);
+    assert_eq!(wf.kind, SessionKind::Ordinary);
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+}
+
+#[test]
+fn a_holds_pointer_the_workflow_doesnt_back_is_ignored() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    // No held-by link in the workflow.
+    plant_workflow_state(&m, PA, "wf-unlinked");
+    plant_holds_pointer(&m, PA, "anchor-a", PA, "wf-unlinked");
+    // A holder id the workflow's header doesn't carry.
+    plant_held(&m, PA, "wf-other", PA, "anchor-elsewhere");
+    m.put(
+        &format!("{}{PA}/wf-other", holds_root(PA, "anchor-a")),
+        br#"{"v":1,"holder_session_id":"someone-else","at":"x"}"#,
+    );
+    // A workflow that is gone.
+    plant_holds_pointer(&m, PA, "anchor-a", PA, "wf-gone");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a"]);
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+}
+
+#[test]
+fn the_walk_reads_each_members_decisions_when_asked() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-b", PA, "anchor-a");
+    plant_held(&m, PB, "wf-1", PB, "anchor-b");
+    m.put(&format!("{PB}/wf-1/ctx/koto/decisions/0001"), b"{}");
+    let opts = Walk {
+        areas: vec!["koto/decisions".to_string()],
+        ..Walk::default()
+    };
+    let tree = walk_with(&m, root(PA, "anchor-a"), &opts);
+    let objects = &tree.objects[&(PB.to_string(), "wf-1".to_string())];
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].0, "koto/decisions/0001");
+    // The position's own decisions are read by the caller, not the walk.
+    assert!(!tree
+        .objects
+        .contains_key(&(PA.to_string(), "anchor-a".to_string())));
+}
+
+#[test]
+fn a_subtree_past_the_depth_cap_is_named_with_the_cap() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-0", None);
+    for i in 1..=MAX_DEPTH + 1 {
+        plant(
+            &m,
+            PA,
+            &format!("anchor-{i}"),
+            PA,
+            &format!("anchor-{}", i - 1),
+        );
+    }
+    let tree = walk(&m, root(PA, "anchor-0"));
+    assert_eq!(tree.nodes.len(), MAX_DEPTH + 1);
+    assert_eq!(tree.unread.len(), 1, "{:?}", tree.unread);
+    assert!(tree.unread[0].reason.contains("depth cap"));
+    assert_eq!(
+        tree.unread[0].part,
+        format!("children of {PA}/anchor-{MAX_DEPTH}")
+    );
+}
+
+#[test]
+fn pointers_past_the_fan_out_cap_are_named_with_the_cap() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    let base = dispatched_root(PA, "anchor-a");
+    for i in 0..MAX_FANOUT + 3 {
+        // Keys that fail validation cost no read, so the test stays quick.
+        m.put(&format!("{base}NOTHEX/anchor-{i:04}"), b"{}");
+    }
+    let tree = walk(&m, root(PA, "anchor-a"));
+    let capped: Vec<&Unread> = tree
+        .unread
+        .iter()
+        .filter(|u| u.reason.contains("fan-out cap"))
+        .collect();
+    assert_eq!(capped.len(), 3, "{:?}", tree.unread);
+    assert_eq!(tree.unread.len(), MAX_FANOUT + 3);
+}
+
+#[test]
+fn a_stalled_read_is_named_and_its_siblings_still_come_back() {
+    let state = format!("{PB}/anchor-slow/{}", state_file_name("anchor-slow"));
+    let m = Mem {
+        stalls: vec![(state, Duration::from_secs(5))],
+        ..Default::default()
+    };
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-slow", PA, "anchor-a");
+    plant(&m, PB, "anchor-fast", PA, "anchor-a");
+    let started = Instant::now();
+    let tree = walk_with(&m, root(PA, "anchor-a"), &quick());
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "waited past the request deadline"
+    );
+    assert_eq!(names(&tree), vec!["anchor-a", "anchor-fast"]);
+    assert_eq!(tree.unread.len(), 1, "{:?}", tree.unread);
+    assert_eq!(tree.unread[0].machine, "machine-x");
+    assert_eq!(tree.unread[0].part, format!("{PB}/anchor-slow"));
+}
+
+#[test]
+fn a_subtree_stops_at_its_deadline_and_is_named() {
+    // A chain below anchor-b0 whose children listings each answer just
+    // inside the request deadline, one after another, so only the
+    // subtree's deadline ends them.
+    let slow = Duration::from_millis(90);
+    let m = Mem {
+        stalls: (0..6)
+            .map(|i| (dispatched_root(PB, &format!("anchor-b{i}")), slow))
+            .collect(),
+        ..Default::default()
+    };
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-b0", PA, "anchor-a");
+    for i in 1..6 {
+        plant(
+            &m,
+            PB,
+            &format!("anchor-b{i}"),
+            PB,
+            &format!("anchor-b{}", i - 1),
+        );
+    }
+    // A sibling subtree with nothing slow.
+    plant(&m, PB, "anchor-c", PA, "anchor-a");
+    let opts = Walk {
+        deadlines: Deadlines {
+            request: Duration::from_millis(100),
+            subtree: Duration::from_millis(250),
+            listing: Duration::from_secs(5),
+        },
+        areas: vec!["koto/decisions".to_string()],
+    };
+    let started = Instant::now();
+    let tree = walk_with(&m, root(PA, "anchor-a"), &opts);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(names(&tree).contains(&"anchor-c"));
+    assert!(
+        tree.objects
+            .contains_key(&(PB.to_string(), "anchor-c".to_string())),
+        "the sibling's read was held up"
+    );
+    let cut: Vec<&Unread> = tree
+        .unread
+        .iter()
+        .filter(|u| u.reason.contains("subtree"))
+        .collect();
+    assert!(!cut.is_empty(), "{:?}", tree.unread);
+    for u in &tree.unread {
+        assert!(!u.machine.is_empty() && !u.part.is_empty() && !u.reason.is_empty());
+    }
+    assert!(!names(&tree).contains(&"anchor-b5"), "{:?}", names(&tree));
+}
+
+#[test]
+fn the_listing_stops_at_its_deadline_and_names_everything_not_read() {
+    // More stalled pointers than the workers can wait out before the
+    // listing's deadline.
+    let base = dispatched_root(PA, "anchor-a");
+    let n = LEVEL_WORKERS * 12;
+    let keys: Vec<String> = (0..n)
+        .map(|i| format!("{base}{PB}/anchor-s{i:03}"))
+        .collect();
+    let m = Mem {
+        stalls: keys
+            .iter()
+            .map(|k| (k.clone(), Duration::from_secs(5)))
+            .collect(),
+        ..Default::default()
+    };
+    plant_state(&m, PA, "anchor-a", None);
+    for i in 0..n {
+        plant(&m, PB, &format!("anchor-s{i:03}"), PA, "anchor-a");
+    }
+    let started = Instant::now();
+    let tree = walk_with(&m, root(PA, "anchor-a"), &quick());
+    let took = started.elapsed();
+    assert!(
+        took < QUICK.listing + Duration::from_millis(300),
+        "took {took:?}"
+    );
+    assert_eq!(names(&tree), vec!["anchor-a"]);
+    // Every child is named once, by the request deadline or the
+    // listing's, with no pointer read and so no machine known.
+    assert_eq!(tree.unread.len(), n, "{:?}", tree.unread);
+    assert!(tree
+        .unread
+        .iter()
+        .any(|u| u.reason.contains("listing passed")));
+    for u in &tree.unread {
+        assert_eq!(u.machine, MACHINE_NOT_KNOWN);
+    }
 }

@@ -194,6 +194,48 @@ pub mod reasons {
     pub const DECISIONS_READ: &str = "the session's decisions couldn't be read from the bucket";
     pub const ANSWERS_READ: &str =
         "the records aimed at a question couldn't be read from the bucket";
+    pub const HOLDS_READ: &str = "the workflows the anchor holds couldn't be listed";
+    pub const HOLDS_BODY: &str = "the holds pointer body isn't a holds pointer's JSON";
+    pub const HELD_LINK_READ: &str =
+        "the held workflow's held-by link couldn't be read from the bucket";
+}
+
+/// A holds pointer's body, as `koto init` and `koto next` write it under
+/// an anchor's `koto/holds` ([`crate::session::anchor::HOLDS_AREA`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HoldsBody {
+    pub v: u32,
+    pub holder_session_id: String,
+    pub at: String,
+}
+
+/// The prefix every holds pointer under anchor `name` at `prefix` shares:
+/// `<prefix>/<name>/ctx/koto/holds/`. A key below it ends
+/// `<workflow prefix>/<workflow>`, which [`parse_pointer_key`] checks.
+pub fn holds_root(prefix: &str, name: &str) -> String {
+    format!(
+        "{prefix}/{name}/ctx/{}/",
+        crate::session::anchor::HOLDS_AREA
+    )
+}
+
+/// A holds pointer body read from the bucket, checked as a children
+/// pointer's is: within the size cap, the holds shape at version 1, and
+/// every field non-empty, bounded and free of control characters.
+pub fn parse_holds_body(bytes: &[u8]) -> Result<HoldsBody, &'static str> {
+    if bytes.len() > MAX_POINTER_BYTES {
+        return Err(reasons::BODY_SIZE);
+    }
+    let body: HoldsBody = serde_json::from_slice(bytes).map_err(|_| reasons::HOLDS_BODY)?;
+    if body.v != 1 {
+        return Err(reasons::BODY_VERSION);
+    }
+    let field_ok =
+        |s: &str| !s.is_empty() && s.len() <= MAX_POINTER_FIELD && !s.chars().any(char::is_control);
+    if !field_ok(&body.holder_session_id) || !field_ok(&body.at) {
+        return Err(reasons::BODY_FIELD);
+    }
+    Ok(body)
 }
 
 /// The child a pointer key names, `(prefix, name)`, from the part of the
@@ -268,6 +310,41 @@ pub trait FleetBucket: Sync {
     /// put created it, `Ok(false)` when one was already there, which is
     /// left as it is.
     fn fleet_create(&self, key: &str, bytes: &[u8]) -> Result<bool, String>;
+
+    /// [`FleetBucket::fleet_list`], waiting at most `wait` for the answer:
+    /// past it the read fails and its request is left to end by itself.
+    /// A store with no network (a test's) may ignore `wait`.
+    fn fleet_list_within(
+        &self,
+        prefix: &str,
+        wait: std::time::Duration,
+    ) -> Result<Vec<Listed>, String> {
+        let _ = wait;
+        self.fleet_list(prefix)
+    }
+
+    /// [`FleetBucket::fleet_get`], waiting at most `wait` for the answer,
+    /// as [`FleetBucket::fleet_list_within`] does.
+    fn fleet_get_within(
+        &self,
+        key: &str,
+        max: usize,
+        wait: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let _ = wait;
+        self.fleet_get(key, max)
+    }
+}
+
+/// How a wait shows in a reason: whole seconds as `3 s`, else
+/// milliseconds.
+pub fn shown_wait(wait: std::time::Duration) -> String {
+    let ms = wait.as_millis();
+    if ms.is_multiple_of(1000) {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{ms} ms")
+    }
 }
 
 /// What [`write_pointer`] did.
@@ -287,13 +364,44 @@ pub enum PointerWrite {
 }
 
 /// Write the children pointer `anchor`'s current dispatcher record owes,
-/// under the dispatcher, as a create-only PUT that never overwrites.
+/// under the dispatcher, as a create-only PUT that never overwrites, and
+/// keep the anchor's owed mark in step with the outcome.
 ///
 /// The one write every change to an anchor's dispatcher record goes
-/// through. It never fails its caller: a failed write is returned as
-/// [`PointerWrite::Failed`], naming the key it owed, for the caller to
-/// record or report. The record is read from the anchor's local log.
+/// through: creation, the store migration, the ensure step's repair, and
+/// any later correction of the record. Each call reads the record afresh
+/// from the anchor's local log, so the pointer written is always the one
+/// the current record calls for.
+///
+/// It never fails its caller. A failed write that names a key leaves an
+/// owed mark naming it ([`owed::mark`]), which the ensure step at the
+/// start of the next cloud command repairs ([`ensure`]); a write that
+/// created the pointer or found it there, or an anchor with no dispatcher,
+/// clears the mark. A failure is still returned as [`PointerWrite::Failed`]
+/// for the caller to report.
 pub fn write_pointer(backend: &Backend, anchor: &str) -> PointerWrite {
+    let outcome = try_write_pointer(backend, anchor);
+    match &outcome {
+        PointerWrite::Written { .. }
+        | PointerWrite::Present { .. }
+        | PointerWrite::NoDispatcher => {
+            owed::clear(anchor);
+        }
+        PointerWrite::Failed { key: Some(key), .. } => {
+            if let Err(e) = owed::mark(anchor, key) {
+                eprintln!(
+                    "warning: could not record that the dispatched pointer {key} for anchor \
+                     '{anchor}' is owed: {e}"
+                );
+            }
+        }
+        PointerWrite::Failed { key: None, .. } | PointerWrite::NoBucket => {}
+    }
+    outcome
+}
+
+/// [`write_pointer`] without the owed mark.
+fn try_write_pointer(backend: &Backend, anchor: &str) -> PointerWrite {
     let Backend::Cloud(cloud) = backend else {
         return PointerWrite::NoBucket;
     };
@@ -329,6 +437,290 @@ pub fn write_pointer(backend: &Backend, anchor: &str) -> PointerWrite {
         Ok(false) => PointerWrite::Present { key },
         Err(reason) => failed(Some(key), reason),
     }
+}
+
+// ---------------------------------------------------------------------
+// Owed pointers, the ensure step and the store migration
+// ---------------------------------------------------------------------
+
+/// The longest a request the ensure step's probe makes may wait.
+pub const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The owed marks: one small file per anchor whose pointer write failed,
+/// under `<koto root>/fleet/owed/<anchor>`, holding
+/// `{"v":1,"anchor":"<anchor>","key":"<pointer key>"}`.
+///
+/// A mark only says a write is owed; the repair rebuilds the pointer from
+/// the anchor's current record ([`write_pointer`]), so a record corrected
+/// since the mark was left is written as it stands now.
+pub mod owed {
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Serialize};
+
+    /// The owed marks' directory under the koto root.
+    pub const DIR: &str = "fleet/owed";
+
+    /// The largest mark file read; a larger one is ignored.
+    const MAX_MARK_BYTES: u64 = 4 * 1024;
+
+    /// One owed mark.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Mark {
+        pub v: u32,
+        pub anchor: String,
+        pub key: String,
+    }
+
+    /// The marks' directory, when the koto root resolves.
+    pub fn dir() -> Option<PathBuf> {
+        crate::koto_home::koto_home().map(|root| root.join(DIR))
+    }
+
+    fn path(anchor: &str) -> Option<PathBuf> {
+        super::is_session_name(anchor)
+            .then(dir)
+            .flatten()
+            .map(|d| d.join(anchor))
+    }
+
+    /// Record that `anchor` owes the pointer at `key`.
+    pub fn mark(anchor: &str, key: &str) -> std::io::Result<()> {
+        let path = path(anchor).ok_or_else(|| {
+            std::io::Error::other("the koto root can't be resolved or the anchor name is invalid")
+        })?;
+        let dir = path.parent().expect("a mark has a directory");
+        if let Some(root) = dir.parent() {
+            crate::koto_home::ensure_private_root(root)?;
+        }
+        crate::koto_home::ensure_private_root(dir)?;
+        let body = serde_json::to_vec(&Mark {
+            v: 1,
+            anchor: anchor.to_string(),
+            key: key.to_string(),
+        })?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(&mut tmp, &body)?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    /// Clear `anchor`'s mark, if it has one.
+    pub fn clear(anchor: &str) {
+        if let Some(path) = path(anchor) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// `anchor`'s mark, when it has a readable one.
+    pub fn get(anchor: &str) -> Option<Mark> {
+        let path = path(anchor)?;
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_MARK_BYTES {
+            return None;
+        }
+        let mark: Mark = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        (mark.anchor == anchor).then_some(mark)
+    }
+
+    /// Every anchor with a mark on this host, sorted. Costs one directory
+    /// read, and nothing when the directory isn't there.
+    pub fn anchors() -> Vec<String> {
+        let Some(dir) = dir() else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| super::is_session_name(n))
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+/// The marker under the koto root that says this host's store migration
+/// ran ([`migrate`]).
+pub const MIGRATED_MARKER: &str = "fleet/migrated-v1";
+
+/// Whether this process skips the ensure step: set for raise and pass-up,
+/// which refuse on an owed pointer instead of repairing it
+/// ([`owed_by`]).
+static SKIP_ENSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep [`ensure`] from running in this process.
+pub fn skip_ensure() {
+    SKIP_ENSURE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The ensure step, run once per process at the start of every command
+/// under the cloud backend, except raise and pass-up ([`skip_ensure`]):
+/// the store migration when this host hasn't run it ([`migrate`]), then a
+/// repair of every owed pointer ([`write_pointer`] for each anchor with a
+/// mark). A write that fails again stays owed and prints nothing; the
+/// next command tries again. With nothing owed and the migration done, it
+/// makes no request.
+pub fn ensure(backend: &Backend) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if SKIP_ENSURE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Backend::Cloud(_) = backend else {
+        return;
+    };
+    ONCE.call_once(|| {
+        migrate(backend);
+        for anchor in owed::anchors() {
+            if owed::get(&anchor).is_none() {
+                owed::clear(&anchor);
+                continue;
+            }
+            if !backend.exists(&anchor) {
+                // The anchor is gone from this host: nothing owes the
+                // pointer any more.
+                owed::clear(&anchor);
+                continue;
+            }
+            let _ = write_pointer(backend, &anchor);
+        }
+    });
+}
+
+/// What [`migrate`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Migration {
+    /// Whether the migration ran in this call; false when the marker was
+    /// there.
+    pub ran: bool,
+    /// The anchors it wrote a pointer for.
+    pub written: Vec<String>,
+    /// The anchors whose pointer was already there.
+    pub present: Vec<String>,
+    /// The anchors whose write failed, each left owed.
+    pub failed: Vec<String>,
+}
+
+/// The store migration: once per host, write the children pointer for
+/// every anchor in this host's store whose record names a dispatcher, so
+/// anchors created before koto wrote pointers are in the tree without
+/// running anything themselves.
+///
+/// Every write is the create-only [`write_pointer`], so a pointer already
+/// there is left as it is and a second run writes nothing new; a write
+/// that fails is left owed for the ensure step. The marker under the koto
+/// root ([`MIGRATED_MARKER`]) is written once every anchor has been tried,
+/// and a run with the marker there does nothing. Anchors with no
+/// dispatcher get no pointer.
+pub fn migrate(backend: &Backend) -> Migration {
+    let mut out = Migration::default();
+    let Backend::Cloud(cloud) = backend else {
+        return out;
+    };
+    let Some(root) = crate::koto_home::koto_home() else {
+        return out;
+    };
+    let marker = root.join(MIGRATED_MARKER);
+    if marker.exists() {
+        return out;
+    }
+    out.ran = true;
+    let base = cloud.local().base_dir().to_path_buf();
+    let mut names: Vec<String> = std::fs::read_dir(&base)
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter(|n| is_session_name(n))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    for name in names {
+        let Ok((header, events)) = backend.read_events_local(&name) else {
+            continue;
+        };
+        if header.session_kind() != crate::engine::types::SessionKind::Anchor
+            || current(&events).is_none()
+        {
+            continue;
+        }
+        match write_pointer(backend, &name) {
+            PointerWrite::Written { .. } => out.written.push(name),
+            PointerWrite::Present { .. } => out.present.push(name),
+            PointerWrite::Failed { .. } => out.failed.push(name),
+            PointerWrite::NoBucket | PointerWrite::NoDispatcher => {}
+        }
+    }
+    let written = marker
+        .parent()
+        .map_or(Ok(()), |dir| {
+            crate::koto_home::ensure_private_root(&root)
+                .and_then(|_| crate::koto_home::ensure_private_root(dir))
+        })
+        .and_then(|_| std::fs::write(&marker, b"1\n"));
+    if let Err(e) = written {
+        eprintln!("warning: could not record that this host's fleet migration ran: {e}");
+    }
+    out
+}
+
+/// An owed pointer that keeps a raise or pass-up from being recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owed {
+    pub anchor: String,
+    pub key: String,
+}
+
+impl Owed {
+    /// The refusal's message.
+    pub fn message(&self) -> String {
+        format!(
+            "the dispatched pointer {} for anchor '{}' is owed: its write to the bucket failed, \
+             so the fleet tree can't reach this session's questions yet. The next koto command \
+             run in this session writes it; then run this one again",
+            self.key, self.anchor
+        )
+    }
+}
+
+/// The owed pointer that refuses a raise or pass-up recorded in `session`,
+/// if any: a mark held by `session` itself, by the anchor `KOTO_ANCHOR`
+/// names, or by an anchor `session` holds a held-by link to on this host,
+/// but only while the bucket answers a probe (a GET of the owed key, at
+/// most [`PROBE_WAIT`]). With the bucket unreachable the write stays owed
+/// and the command goes on. Never under the local backend.
+pub fn owed_by(backend: &Backend, session: &str) -> Option<Owed> {
+    let Backend::Cloud(cloud) = backend else {
+        return None;
+    };
+    let mut anchors = vec![session.to_string()];
+    anchors.extend(crate::session::anchor::anchor_from_env());
+    let held = backend
+        .session_dir(session)
+        .join("ctx")
+        .join(crate::session::links::link_key(
+            crate::session::links::LinkKind::HeldBy,
+            "",
+        ));
+    if let Ok(entries) = std::fs::read_dir(held) {
+        anchors.extend(
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string)),
+        );
+    }
+    anchors.sort();
+    anchors.dedup();
+    let mark = anchors.iter().find_map(|a| owed::get(a))?;
+    // The probe: does the bucket answer at all? Any answer, the object
+    // there or not, means the write could be repaired now.
+    cloud.fleet_get_within(&mark.key, 1, PROBE_WAIT).ok()?;
+    Some(Owed {
+        anchor: mark.anchor,
+        key: mark.key,
+    })
 }
 
 #[cfg(test)]

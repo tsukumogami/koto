@@ -264,6 +264,19 @@ fn check_person_limit(
     lock
 }
 
+/// Refuse a raise or pass-up recorded in `session` while a children
+/// pointer it depends on is owed and the bucket answers
+/// ([`crate::session::fleet::owed_by`]): exit 2, naming the pointer and
+/// saying the next command repairs it. Nothing is written.
+fn refuse_if_pointer_owed(backend: &Backend, session: &str, command: &str) {
+    if let Some(owed) = crate::session::fleet::owed_by(backend, session) {
+        refuse(
+            command,
+            &DecisionError::new(codes::POINTER_OWED, owed.message()),
+        );
+    }
+}
+
 /// `koto decisions record <session> --kind <k> --outcome <o> ...`.
 pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<()> {
     const COMMAND: &str = "decisions record";
@@ -336,6 +349,9 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             serde_json::json!({"error": e.to_string(), "code": code, "command": COMMAND}),
             EXIT_CALLER_ERROR,
         );
+    }
+    if req.kind == "escalate" {
+        refuse_if_pointer_owed(backend, name, COMMAND);
     }
 
     let flags = Flags {
@@ -1866,6 +1882,7 @@ pub fn handle_readdress(
     let basis = body::parse_basis(&req.basis).unwrap_or_else(|e| refuse(COMMAND, &e));
     let evidence = body::parse_evidence(&req.evidence).unwrap_or_else(|e| refuse(COMMAND, &e));
     require_session(backend, &recorder, COMMAND);
+    refuse_if_pointer_owed(backend, &recorder, COMMAND);
 
     let flags = Flags {
         by: args.by.clone(),

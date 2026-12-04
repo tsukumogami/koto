@@ -231,12 +231,19 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
 
 /// Write the children pointer a newly created anchor owes its dispatcher
 /// ([`fleet::write_pointer`]). A failure warns on stderr and never fails
-/// the open: the anchor exists, and its record still names its dispatcher.
+/// the open: the anchor exists, its record still names its dispatcher, and
+/// the pointer is left owed for the next command's ensure step to write.
 fn write_pointer(backend: &Backend, anchor: &str) {
     if let fleet::PointerWrite::Failed { key, reason } = fleet::write_pointer(backend, anchor) {
+        let owed = if key.is_some() {
+            "; it is owed, and the next koto command writes it"
+        } else {
+            ""
+        };
         let key = key.map(|k| format!(" {k}")).unwrap_or_default();
         eprintln!(
-            "warning: could not write the dispatched pointer{key} for anchor '{anchor}': {reason}"
+            "warning: could not write the dispatched pointer{key} for anchor '{anchor}': \
+             {reason}{owed}"
         );
     }
 }

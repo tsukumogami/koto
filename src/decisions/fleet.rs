@@ -20,7 +20,9 @@
 //!
 //! Nothing here writes, to the bucket or to this host.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -31,10 +33,10 @@ use super::read::{self, Entry};
 use super::standing::Index;
 use super::store::{self, RemoteObject};
 use super::{marker, AREAS, FORMAT_VERSION};
-use crate::engine::types::{EventPayload, SessionKind};
+use crate::engine::types::{Event, EventPayload, SessionKind};
 use crate::session::fleet::{
-    self, dispatched_root, parse_pointer_body, parse_pointer_key, reasons, shown, FleetBucket,
-    MACHINE_NOT_KNOWN, MAX_POINTER_BYTES,
+    self, dispatched_root, holds_root, parse_holds_body, parse_pointer_body, parse_pointer_key,
+    reasons, shown, FleetBucket, Listed, MACHINE_NOT_KNOWN, MAX_POINTER_BYTES,
 };
 use crate::session::{state_file_name, Backend, SessionBackend};
 
@@ -42,15 +44,52 @@ use crate::session::{state_file_name, Backend, SessionBackend};
 /// node at this depth are named unread.
 pub const MAX_DEPTH: usize = 32;
 
-/// The most pointers the walk takes under one node; the rest are named
-/// unread.
+/// The most pointers the walk takes under one node, and the most holds
+/// pointers under one anchor; the rest are named unread.
 pub const MAX_FANOUT: usize = 256;
 
 /// The largest state file the walk reads to check a child's record.
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
-/// How many nodes of one level the walk reads at once.
+/// How many of the walk's reads run at once.
 const LEVEL_WORKERS: usize = 16;
+
+/// The walk's deadlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deadlines {
+    /// The longest one request to the bucket is waited for.
+    pub request: Duration,
+    /// The longest the reads below one child of the position take,
+    /// counted from the first of them.
+    pub subtree: Duration,
+    /// The longest the whole listing takes, counted from the walk's start.
+    pub listing: Duration,
+}
+
+/// 3 s per request, 10 s per subtree, 20 s per listing.
+pub const DEADLINES: Deadlines = Deadlines {
+    request: Duration::from_secs(3),
+    subtree: Duration::from_secs(10),
+    listing: Duration::from_secs(20),
+};
+
+/// What a walk reads besides the tree itself.
+#[derive(Debug, Clone)]
+pub struct Walk {
+    pub deadlines: Deadlines,
+    /// The decision areas read for every node below the position; none
+    /// when empty.
+    pub areas: Vec<String>,
+}
+
+impl Default for Walk {
+    fn default() -> Self {
+        Walk {
+            deadlines: DEADLINES,
+            areas: Vec::new(),
+        }
+    }
+}
 
 /// One session the walk reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,16 +97,30 @@ pub struct Node {
     pub prefix: String,
     pub name: String,
     /// The machine the pointer to it named, or this machine for the
-    /// position.
+    /// position. A workflow reached through an anchor's holds pointer
+    /// takes the anchor's.
     pub machine: String,
     /// The session id its header carries, when known.
     pub session_id: Option<String>,
-    /// How many pointers below the position it sits.
+    /// How many pointers below the position it sits. A held workflow sits
+    /// at its anchor's depth.
     pub depth: usize,
     /// What its header says it is.
     pub kind: SessionKind,
     /// Whether its log records a cancel.
     pub cancelled: bool,
+    /// The anchor whose holds pointer reached it, for a held workflow.
+    pub held_by: Option<String>,
+}
+
+impl Node {
+    fn part(&self) -> String {
+        format!("{}/{}", self.prefix, self.name)
+    }
+
+    fn key(&self) -> (String, String) {
+        (self.prefix.clone(), self.name.clone())
+    }
 }
 
 /// A part of the tree the walk or the read couldn't take: the machine it
@@ -81,134 +134,475 @@ pub struct Unread {
 }
 
 impl Unread {
-    fn new(machine: &str, part: impl Into<String>, reason: impl Into<String>) -> Self {
+    pub fn new(machine: &str, part: impl Into<String>, reason: impl Into<String>) -> Self {
         let machine = if machine.is_empty() {
             MACHINE_NOT_KNOWN
         } else {
             machine
         };
+        let part = part.into();
+        let reason = reason.into();
         Unread {
             machine: machine.to_string(),
-            part: part.into(),
-            reason: reason.into(),
+            part: if part.is_empty() {
+                "(unnamed part)".to_string()
+            } else {
+                part
+            },
+            reason: if reason.is_empty() {
+                "not read".to_string()
+            } else {
+                reason
+            },
         }
     }
 }
 
-/// What [`walk`] reached: the position first, then each level in turn,
-/// and every part it couldn't read.
+/// What [`walk`] reached: the position first, then the rest in the order
+/// they were reached, shallower first; every part it couldn't read; and,
+/// when the walk was asked to read decision areas, each node's objects by
+/// `(prefix, name)`.
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub unread: Vec<Unread>,
-}
-
-/// What one pointer under a node came to.
-enum Child {
-    Member(Node),
-    /// Not a member: the child is gone, or its record or header doesn't
-    /// match the pointer.
-    Ignored,
-    Unread(Unread),
+    pub objects: BTreeMap<(String, String), Vec<RemoteObject>>,
 }
 
 /// The part a node's children are named by when they can't be listed.
 fn children_part(node: &Node) -> String {
-    format!("children of {}/{}", node.prefix, node.name)
+    format!("children of {}", node.part())
 }
 
-/// Walk down from `root` through the children pointers.
-///
-/// Level by level: every node of a level has its pointers listed and
-/// checked at once ([`LEVEL_WORKERS`] at a time), and the members found
-/// make the next level. A child already reached is never read again, so a
-/// cycle ends. Nothing a node's read fails on holds up its siblings.
-pub fn walk<B: FleetBucket>(bucket: &B, root: Node) -> Tree {
-    let mut tree = Tree::default();
-    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
-    visited.insert((root.prefix.clone(), root.name.clone()));
-    let mut level = vec![root.clone()];
-    tree.nodes.push(root);
-    while !level.is_empty() {
-        let (deep, readable): (Vec<Node>, Vec<Node>) =
-            level.into_iter().partition(|n| n.depth >= MAX_DEPTH);
-        for node in deep {
-            tree.unread.push(Unread::new(
-                MACHINE_NOT_KNOWN,
-                children_part(&node),
-                format!("past the walk's depth cap of {MAX_DEPTH}"),
-            ));
+/// The part an anchor's held workflows are named by when they can't be
+/// listed.
+fn holds_part(node: &Node) -> String {
+    format!("workflows held by {}", node.part())
+}
+
+// ---------------------------------------------------------------------
+// Deadlines
+// ---------------------------------------------------------------------
+
+/// Which deadline cut a read short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    Subtree,
+    Listing,
+}
+
+/// The deadlines one read is under: the listing's end, and the end of the
+/// subtree it is in once that subtree's first read began.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    deadlines: Deadlines,
+    listing_end: Instant,
+    subtree_end: Option<Instant>,
+}
+
+impl Clock {
+    fn start(deadlines: Deadlines) -> Self {
+        Clock {
+            deadlines,
+            listing_end: Instant::now() + deadlines.listing,
+            subtree_end: None,
         }
-        let seen = visited.clone();
-        let results = in_parallel(&readable, |node| children(bucket, node, &seen));
-        let mut next = Vec::new();
-        for children in results {
-            for child in children {
-                match child {
-                    Child::Member(node) => {
-                        if visited.insert((node.prefix.clone(), node.name.clone())) {
-                            next.push(node.clone());
-                            tree.nodes.push(node);
+    }
+
+    /// This clock with its subtree's deadline started now, unless one is
+    /// already running.
+    fn in_subtree(self) -> Self {
+        Clock {
+            subtree_end: self
+                .subtree_end
+                .or_else(|| Some(Instant::now() + self.deadlines.subtree)),
+            ..self
+        }
+    }
+
+    fn cut(&self) -> Option<Cut> {
+        let now = Instant::now();
+        if now >= self.listing_end {
+            Some(Cut::Listing)
+        } else if self.subtree_end.is_some_and(|end| now >= end) {
+            Some(Cut::Subtree)
+        } else {
+            None
+        }
+    }
+
+    /// How long the next request may wait: the request deadline, or less
+    /// when the subtree or the listing ends sooner.
+    fn wait(&self) -> Result<Duration, Cut> {
+        if let Some(cut) = self.cut() {
+            return Err(cut);
+        }
+        let now = Instant::now();
+        let mut wait = self
+            .deadlines
+            .request
+            .min(self.listing_end.saturating_duration_since(now));
+        if let Some(end) = self.subtree_end {
+            wait = wait.min(end.saturating_duration_since(now));
+        }
+        Ok(wait)
+    }
+
+    fn reason(&self, cut: Cut) -> String {
+        match cut {
+            Cut::Subtree => format!(
+                "the subtree's read passed its {} deadline",
+                fleet::shown_wait(self.deadlines.subtree)
+            ),
+            Cut::Listing => format!(
+                "the listing passed its {} deadline before this was read",
+                fleet::shown_wait(self.deadlines.listing)
+            ),
+        }
+    }
+}
+
+/// Why a read under a [`Clock`] didn't answer.
+enum Miss {
+    /// A deadline ended it, or it would have started past one.
+    Cut(String),
+    /// The bucket's own failure, or the request deadline.
+    Failed(String),
+}
+
+impl Miss {
+    /// The reason an unread part gives: a deadline's own, or `what` with
+    /// the failure.
+    fn reason(self, what: &str) -> String {
+        match self {
+            Miss::Cut(r) => r,
+            Miss::Failed(e) => format!("{what}: {e}"),
+        }
+    }
+}
+
+fn ask<T>(clock: &Clock, request: impl FnOnce(Duration) -> Result<T, String>) -> Result<T, Miss> {
+    let wait = clock.wait().map_err(|c| Miss::Cut(clock.reason(c)))?;
+    request(wait).map_err(|e| match clock.cut() {
+        Some(c) => Miss::Cut(clock.reason(c)),
+        None => Miss::Failed(e),
+    })
+}
+
+fn list<B: FleetBucket>(bucket: &B, clock: &Clock, prefix: &str) -> Result<Vec<Listed>, Miss> {
+    ask(clock, |wait| bucket.fleet_list_within(prefix, wait))
+}
+
+fn get<B: FleetBucket>(
+    bucket: &B,
+    clock: &Clock,
+    key: &str,
+    max: usize,
+) -> Result<Option<Vec<u8>>, Miss> {
+    ask(clock, |wait| bucket.fleet_get_within(key, max, wait))
+}
+
+// ---------------------------------------------------------------------
+// The walk
+// ---------------------------------------------------------------------
+
+/// One read the walk has still to make.
+enum Task {
+    /// List the children pointers under a member.
+    Children { node: Node, clock: Clock },
+    /// List the holds pointers under a member.
+    Holds { node: Node, clock: Clock },
+    /// Read a member's decision areas.
+    Decisions { node: Node, clock: Clock },
+    /// Read and verify one children pointer under `parent`.
+    Pointer {
+        parent: Node,
+        key: String,
+        prefix: String,
+        name: String,
+        size: u64,
+        clock: Clock,
+    },
+    /// Read and verify one holds pointer under `anchor`.
+    Held {
+        anchor: Node,
+        key: String,
+        prefix: String,
+        name: String,
+        size: u64,
+        clock: Clock,
+    },
+}
+
+impl Task {
+    /// The task named unread for `reason`.
+    fn unread(&self, reason: String) -> Unread {
+        match self {
+            Task::Children { node, .. } => Unread::new(&node.machine, children_part(node), reason),
+            Task::Holds { node, .. } => Unread::new(&node.machine, holds_part(node), reason),
+            Task::Decisions { node, .. } => Unread::new(&node.machine, node.part(), reason),
+            Task::Pointer { prefix, name, .. } | Task::Held { prefix, name, .. } => {
+                Unread::new(MACHINE_NOT_KNOWN, format!("{prefix}/{name}"), reason)
+            }
+        }
+    }
+
+    fn clock(&self) -> &Clock {
+        match self {
+            Task::Children { clock, .. }
+            | Task::Holds { clock, .. }
+            | Task::Decisions { clock, .. }
+            | Task::Pointer { clock, .. }
+            | Task::Held { clock, .. } => clock,
+        }
+    }
+}
+
+/// What one task found.
+enum Found {
+    /// A child reached through a children pointer, verified.
+    Member(Node, Clock),
+    /// A workflow reached through a holds pointer, verified.
+    Held(Node, Clock),
+    /// Reads still to make.
+    Task(Task),
+    Unread(Unread),
+    Objects((String, String), Vec<RemoteObject>),
+    /// Not a member: the session is gone, or its record, header or link
+    /// doesn't back the pointer.
+    Ignored,
+}
+
+/// The walk's shared state.
+struct Shared {
+    queue: VecDeque<Task>,
+    running: usize,
+    visited: BTreeSet<(String, String)>,
+    tree: Tree,
+    read_decisions: bool,
+}
+
+impl Shared {
+    fn take(&mut self, found: Vec<Found>) {
+        for f in found {
+            match f {
+                Found::Member(node, clock) => {
+                    if self.visited.insert(node.key()) {
+                        self.tree.nodes.push(node.clone());
+                        self.queue.push_back(Task::Children {
+                            node: node.clone(),
+                            clock,
+                        });
+                        self.queue.push_back(Task::Holds {
+                            node: node.clone(),
+                            clock,
+                        });
+                        if self.read_decisions {
+                            self.queue.push_back(Task::Decisions { node, clock });
                         }
                     }
-                    Child::Ignored => {}
-                    Child::Unread(u) => tree.unread.push(u),
+                }
+                Found::Held(node, clock) => {
+                    if self.visited.insert(node.key()) {
+                        self.tree.nodes.push(node.clone());
+                        if self.read_decisions {
+                            self.queue.push_back(Task::Decisions { node, clock });
+                        }
+                    }
+                }
+                Found::Task(task) => {
+                    // A child already reached is never read again, so a
+                    // cycle ends.
+                    let seen = match &task {
+                        Task::Pointer { prefix, name, .. } | Task::Held { prefix, name, .. } => {
+                            self.visited.contains(&(prefix.clone(), name.clone()))
+                        }
+                        _ => false,
+                    };
+                    if !seen {
+                        self.queue.push_back(task);
+                    }
+                }
+                Found::Unread(u) => self.tree.unread.push(u),
+                Found::Ignored => {}
+                Found::Objects(at, objects) => {
+                    self.tree.objects.insert(at, objects);
                 }
             }
         }
-        level = next;
     }
-    tree
 }
 
-/// Run `read` over `nodes`, [`LEVEL_WORKERS`] at a time, returning the
-/// results in the nodes' order.
-fn in_parallel<T: Send>(nodes: &[Node], read: impl Fn(&Node) -> T + Sync) -> Vec<T> {
-    if nodes.len() <= 1 {
-        return nodes.iter().map(&read).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done = std::sync::Mutex::new(Vec::with_capacity(nodes.len()));
+/// Walk down from `root` through the children pointers and each member's
+/// holds pointers, under the default deadlines, reading the tree only.
+pub fn walk<B: FleetBucket>(bucket: &B, root: Node) -> Tree {
+    walk_with(bucket, root, &Walk::default())
+}
+
+/// Walk down from `root`.
+///
+/// Every member has its children pointers and its holds pointers listed,
+/// and every pointer is checked on its own: [`LEVEL_WORKERS`] reads run at
+/// once from one queue, so a node whose reads stall holds up none of its
+/// siblings. A children pointer is trusted only when the child's current
+/// dispatcher record names the node it sits under and its header carries
+/// the pointer's session id; a holds pointer only when the workflow's
+/// header carries its session id and the workflow holds a held-by link to
+/// the anchor. A child already reached is never read again, so a cycle
+/// ends. With `opts.areas` set, each member below the position has those
+/// decision areas read too.
+///
+/// Each request waits at most `opts.deadlines.request`; the reads below
+/// one child of the position stop at `opts.deadlines.subtree` from the
+/// first of them, and the whole walk at `opts.deadlines.listing`. Every
+/// read a deadline cut, or that never started, is named unread with its
+/// machine, or [`MACHINE_NOT_KNOWN`] when no pointer for it was read.
+pub fn walk_with<B: FleetBucket>(bucket: &B, root: Node, opts: &Walk) -> Tree {
+    walk_from(bucket, root, opts, Clock::start(opts.deadlines))
+}
+
+fn walk_from<B: FleetBucket>(bucket: &B, root: Node, opts: &Walk, clock: Clock) -> Tree {
+    let mut shared = Shared {
+        queue: VecDeque::new(),
+        running: 0,
+        visited: BTreeSet::new(),
+        tree: Tree::default(),
+        read_decisions: !opts.areas.is_empty(),
+    };
+    shared.visited.insert(root.key());
+    shared.tree.nodes.push(root.clone());
+    shared.queue.push_back(Task::Children {
+        node: root.clone(),
+        clock,
+    });
+    shared.queue.push_back(Task::Holds { node: root, clock });
+    let state = Mutex::new(shared);
+    let wake = Condvar::new();
+    let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
+
     std::thread::scope(|scope| {
-        for _ in 0..LEVEL_WORKERS.min(nodes.len()) {
+        for _ in 0..LEVEL_WORKERS {
             scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(node) = nodes.get(i) else { break };
-                let r = read(node);
-                done.lock().unwrap_or_else(|p| p.into_inner()).push((i, r));
+                let task = {
+                    let mut s = lock();
+                    loop {
+                        let now = Instant::now();
+                        if now >= clock.listing_end {
+                            wake.notify_all();
+                            return;
+                        }
+                        if let Some(task) = s.queue.pop_front() {
+                            s.running += 1;
+                            break task;
+                        }
+                        if s.running == 0 {
+                            wake.notify_all();
+                            return;
+                        }
+                        s = wake
+                            .wait_timeout(s, clock.listing_end - now)
+                            .unwrap_or_else(|p| p.into_inner())
+                            .0;
+                    }
+                };
+                let found = run(bucket, opts, task);
+                let mut s = lock();
+                s.take(found);
+                s.running -= 1;
+                wake.notify_all();
             });
         }
     });
-    let mut done = done.into_inner().unwrap_or_else(|p| p.into_inner());
-    done.sort_by_key(|(i, _)| *i);
-    done.into_iter().map(|(_, r)| r).collect()
+
+    let mut shared = state.into_inner().unwrap_or_else(|p| p.into_inner());
+    // What the listing deadline left unread.
+    let left: Vec<Task> = shared.queue.drain(..).collect();
+    for task in left {
+        let reason = task.clock().reason(Cut::Listing);
+        shared.tree.unread.push(task.unread(reason));
+    }
+    let mut tree = shared.tree;
+    // The position first, then shallower before deeper, each level in the
+    // order it was reached; the unread parts in a stable order.
+    tree.nodes[1..].sort_by_key(|n| n.depth);
+    tree.unread
+        .sort_by(|a, b| (&a.part, &a.reason).cmp(&(&b.part, &b.reason)));
+    tree
 }
 
-/// The children `node`'s pointers name, each checked. A child in `seen`,
-/// reached on an earlier level, isn't read again.
-fn children<B: FleetBucket>(
-    bucket: &B,
-    node: &Node,
-    seen: &BTreeSet<(String, String)>,
-) -> Vec<Child> {
+/// Run one task.
+fn run<B: FleetBucket>(bucket: &B, opts: &Walk, task: Task) -> Vec<Found> {
+    if let Some(cut) = task.clock().cut() {
+        let reason = task.clock().reason(cut);
+        return vec![Found::Unread(task.unread(reason))];
+    }
+    match task {
+        Task::Children { node, clock } => children(bucket, &node, clock),
+        Task::Holds { node, clock } => holds(bucket, &node, clock),
+        Task::Decisions { node, clock } => {
+            match objects_within(bucket, &clock, &node.prefix, &node.name, &opts.areas) {
+                Ok(objects) => vec![Found::Objects(node.key(), objects)],
+                Err(miss) => vec![Found::Unread(Unread::new(
+                    &node.machine,
+                    node.part(),
+                    miss.reason(reasons::DECISIONS_READ),
+                ))],
+            }
+        }
+        Task::Pointer {
+            parent,
+            key,
+            prefix,
+            name,
+            size,
+            clock,
+        } => {
+            // A child of the position starts its subtree's deadline.
+            let clock = clock.in_subtree();
+            vec![child(bucket, &parent, &key, prefix, name, size, clock)]
+        }
+        Task::Held {
+            anchor,
+            key,
+            prefix,
+            name,
+            size,
+            clock,
+        } => {
+            let clock = clock.in_subtree();
+            vec![held(bucket, &anchor, &key, prefix, name, size, clock)]
+        }
+    }
+}
+
+/// The children pointers under `node`, each a task of its own; a key that
+/// fails validation is named unread here.
+fn children<B: FleetBucket>(bucket: &B, node: &Node, clock: Clock) -> Vec<Found> {
+    if node.depth >= MAX_DEPTH {
+        return vec![Found::Unread(Unread::new(
+            MACHINE_NOT_KNOWN,
+            children_part(node),
+            format!("past the walk's depth cap of {MAX_DEPTH}"),
+        ))];
+    }
     let root = dispatched_root(&node.prefix, &node.name);
-    let listed = match bucket.fleet_list(&root) {
+    let listed = match list(bucket, &clock, &root) {
         Ok(listed) => listed,
-        Err(e) => {
-            return vec![Child::Unread(Unread::new(
+        Err(miss) => {
+            return vec![Found::Unread(Unread::new(
                 MACHINE_NOT_KNOWN,
                 children_part(node),
-                format!("{}: {e}", reasons::CHILDREN_READ),
+                miss.reason(reasons::CHILDREN_READ),
             ))]
         }
     };
     let mut out = Vec::new();
-    for (i, obj) in listed.iter().enumerate() {
-        let rest = obj.key.strip_prefix(&root).unwrap_or(&obj.key);
+    for (i, obj) in listed.into_iter().enumerate() {
+        let rest = obj.key.strip_prefix(&root).unwrap_or(&obj.key).to_string();
         if i >= MAX_FANOUT {
-            out.push(Child::Unread(Unread::new(
+            out.push(Found::Unread(Unread::new(
                 MACHINE_NOT_KNOWN,
-                shown(rest),
+                shown(&rest),
                 format!(
                     "past the walk's fan-out cap of {MAX_FANOUT} under {}",
                     node.name
@@ -216,83 +610,222 @@ fn children<B: FleetBucket>(
             )));
             continue;
         }
-        out.push(child(bucket, node, &obj.key, rest, obj.size, seen));
+        match parse_pointer_key(&rest) {
+            Ok((prefix, name)) => out.push(Found::Task(Task::Pointer {
+                parent: node.clone(),
+                key: obj.key,
+                prefix,
+                name,
+                size: obj.size,
+                clock,
+            })),
+            Err(reason) => out.push(Found::Unread(Unread::new(
+                MACHINE_NOT_KNOWN,
+                shown(&rest),
+                reason,
+            ))),
+        }
     }
     out
 }
 
-/// One pointer under `node`, at `key`, checked and verified.
+/// The holds pointers under `node`, each a task of its own. A held
+/// workflow holds nothing itself, so it isn't listed.
+fn holds<B: FleetBucket>(bucket: &B, node: &Node, clock: Clock) -> Vec<Found> {
+    if node.held_by.is_some() {
+        return Vec::new();
+    }
+    let root = holds_root(&node.prefix, &node.name);
+    let listed = match list(bucket, &clock, &root) {
+        Ok(listed) => listed,
+        Err(miss) => {
+            return vec![Found::Unread(Unread::new(
+                &node.machine,
+                holds_part(node),
+                miss.reason(reasons::HOLDS_READ),
+            ))]
+        }
+    };
+    let mut out = Vec::new();
+    for (i, obj) in listed.into_iter().enumerate() {
+        let rest = obj.key.strip_prefix(&root).unwrap_or(&obj.key).to_string();
+        if i >= MAX_FANOUT {
+            out.push(Found::Unread(Unread::new(
+                &node.machine,
+                shown(&rest),
+                format!(
+                    "past the walk's fan-out cap of {MAX_FANOUT} workflows held by {}",
+                    node.name
+                ),
+            )));
+            continue;
+        }
+        match parse_pointer_key(&rest) {
+            Ok((prefix, name)) => out.push(Found::Task(Task::Held {
+                anchor: node.clone(),
+                key: obj.key,
+                prefix,
+                name,
+                size: obj.size,
+                clock,
+            })),
+            Err(reason) => out.push(Found::Unread(Unread::new(
+                &node.machine,
+                shown(&rest),
+                reason,
+            ))),
+        }
+    }
+    out
+}
+
+/// The state file of `<prefix>/<name>`, parsed, or why it isn't a member:
+/// `Ok(None)` when it is gone.
+#[allow(clippy::type_complexity)]
+fn state_of<B: FleetBucket>(
+    bucket: &B,
+    clock: &Clock,
+    prefix: &str,
+    name: &str,
+) -> Result<Option<(crate::engine::types::StateFileHeader, Vec<Event>)>, String> {
+    let state = format!("{prefix}/{name}/{}", state_file_name(name));
+    let log = match get(bucket, clock, &state, MAX_STATE_BYTES) {
+        Ok(None) => return Ok(None),
+        Ok(Some(log)) if log.len() > MAX_STATE_BYTES => return Err(reasons::CHILD_SIZE.to_string()),
+        Ok(Some(log)) => log,
+        Err(miss) => return Err(miss.reason(reasons::CHILD_READ)),
+    };
+    crate::engine::persistence::parse_state_log(&log)
+        .map(Some)
+        .map_err(|_| reasons::CHILD_PARSE.to_string())
+}
+
+fn cancelled(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e.payload, EventPayload::WorkflowCancelled { .. }))
+}
+
+/// One children pointer under `node`, at `key`, naming `<prefix>/<name>`,
+/// checked and verified.
+#[allow(clippy::too_many_arguments)]
 fn child<B: FleetBucket>(
     bucket: &B,
     node: &Node,
     key: &str,
-    rest: &str,
+    prefix: String,
+    name: String,
     size: u64,
-    seen: &BTreeSet<(String, String)>,
-) -> Child {
-    let unread = |machine: &str, part: &str, reason: &str| {
-        Child::Unread(Unread::new(machine, shown(part), reason))
-    };
-    let (prefix, name) = match parse_pointer_key(rest) {
-        Ok(child) => child,
-        Err(reason) => return unread(MACHINE_NOT_KNOWN, rest, reason),
-    };
-    if seen.contains(&(prefix.clone(), name.clone())) {
-        return Child::Ignored;
-    }
+    clock: Clock,
+) -> Found {
     let part = format!("{prefix}/{name}");
+    let unread = |machine: &str, reason: String| Found::Unread(Unread::new(machine, &part, reason));
     if size > MAX_POINTER_BYTES as u64 {
-        return unread(MACHINE_NOT_KNOWN, &part, reasons::BODY_SIZE);
+        return unread(MACHINE_NOT_KNOWN, reasons::BODY_SIZE.to_string());
     }
-    let bytes = match bucket.fleet_get(key, MAX_POINTER_BYTES) {
+    let bytes = match get(bucket, &clock, key, MAX_POINTER_BYTES) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return unread(MACHINE_NOT_KNOWN, &part, reasons::BODY_MISSING),
-        Err(e) => {
-            return unread(
-                MACHINE_NOT_KNOWN,
-                &part,
-                &format!("{}: {e}", reasons::POINTER_READ),
-            )
-        }
+        Ok(None) => return unread(MACHINE_NOT_KNOWN, reasons::BODY_MISSING.to_string()),
+        Err(miss) => return unread(MACHINE_NOT_KNOWN, miss.reason(reasons::POINTER_READ)),
     };
     let body = match parse_pointer_body(&bytes) {
         Ok(body) => body,
-        Err(reason) => return unread(MACHINE_NOT_KNOWN, &part, reason),
+        Err(reason) => return unread(MACHINE_NOT_KNOWN, reason.to_string()),
     };
     let machine = shown(&body.machine);
-    let state = format!("{prefix}/{name}/{}", state_file_name(&name));
-    let log = match bucket.fleet_get(&state, MAX_STATE_BYTES) {
+    let (header, events) = match state_of(bucket, &clock, &prefix, &name) {
         // The child is gone: the pointer outlived it.
-        Ok(None) => return Child::Ignored,
-        Ok(Some(log)) if log.len() > MAX_STATE_BYTES => {
-            return unread(&machine, &part, reasons::CHILD_SIZE)
-        }
-        Ok(Some(log)) => log,
-        Err(e) => return unread(&machine, &part, &format!("{}: {e}", reasons::CHILD_READ)),
-    };
-    let Ok((header, events)) = crate::engine::persistence::parse_state_log(&log) else {
-        return unread(&machine, &part, reasons::CHILD_PARSE);
+        Ok(None) => return Found::Ignored,
+        Ok(Some(read)) => read,
+        Err(reason) => return unread(&machine, reason),
     };
     if header.session_id != body.holder_session_id {
-        return Child::Ignored;
+        return Found::Ignored;
     }
     let Some(record) = fleet::current(&events) else {
-        return Child::Ignored;
+        return Found::Ignored;
     };
     if !record.names(&node.prefix, &node.name, &prefix) {
-        return Child::Ignored;
+        return Found::Ignored;
     }
-    Child::Member(Node {
-        prefix,
-        name,
-        machine,
-        session_id: Some(header.session_id.clone()),
-        depth: node.depth + 1,
-        kind: header.session_kind(),
-        cancelled: events
-            .iter()
-            .any(|e| matches!(e.payload, EventPayload::WorkflowCancelled { .. })),
-    })
+    Found::Member(
+        Node {
+            prefix,
+            name,
+            machine,
+            session_id: Some(header.session_id.clone()),
+            depth: node.depth + 1,
+            kind: header.session_kind(),
+            cancelled: cancelled(&events),
+            held_by: None,
+        },
+        clock,
+    )
+}
+
+/// One holds pointer under `anchor`, at `key`, naming workflow
+/// `<prefix>/<name>`, checked and verified.
+#[allow(clippy::too_many_arguments)]
+fn held<B: FleetBucket>(
+    bucket: &B,
+    anchor: &Node,
+    key: &str,
+    prefix: String,
+    name: String,
+    size: u64,
+    clock: Clock,
+) -> Found {
+    let part = format!("{prefix}/{name}");
+    let unread = |reason: String| Found::Unread(Unread::new(&anchor.machine, &part, reason));
+    if size > MAX_POINTER_BYTES as u64 {
+        return unread(reasons::BODY_SIZE.to_string());
+    }
+    let bytes = match get(bucket, &clock, key, MAX_POINTER_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return unread(reasons::BODY_MISSING.to_string()),
+        Err(miss) => return unread(miss.reason(reasons::POINTER_READ)),
+    };
+    let body = match parse_holds_body(&bytes) {
+        Ok(body) => body,
+        Err(reason) => return unread(reason.to_string()),
+    };
+    let (header, events) = match state_of(bucket, &clock, &prefix, &name) {
+        Ok(None) => return Found::Ignored,
+        Ok(Some(read)) => read,
+        Err(reason) => return unread(reason),
+    };
+    if header.session_id != body.holder_session_id {
+        return Found::Ignored;
+    }
+    // The workflow's own record of being held: its held-by link to this
+    // anchor. A holds pointer the workflow doesn't back is ignored.
+    let link = format!(
+        "{prefix}/{name}/ctx/{}",
+        crate::session::links::link_key(crate::session::links::LinkKind::HeldBy, &anchor.name)
+    );
+    match get(
+        bucket,
+        &clock,
+        &link,
+        crate::session::links::MAX_LINK_BODY_BYTES,
+    ) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Found::Ignored,
+        Err(miss) => return unread(miss.reason(reasons::HELD_LINK_READ)),
+    }
+    Found::Held(
+        Node {
+            prefix,
+            name,
+            machine: anchor.machine.clone(),
+            session_id: Some(header.session_id.clone()),
+            depth: anchor.depth,
+            kind: header.session_kind(),
+            cancelled: cancelled(&events),
+            held_by: Some(anchor.name.clone()),
+        },
+        clock,
+    )
 }
 
 /// The bucket's objects of the session at `<prefix>/<name>/` in `areas`,
@@ -304,13 +837,32 @@ pub fn objects_at<B: FleetBucket>(
     name: &str,
     areas: &[String],
 ) -> Result<Vec<RemoteObject>, String> {
+    let clock = Clock::start(Deadlines {
+        listing: Duration::from_secs(24 * 3600),
+        ..DEADLINES
+    });
+    objects_within(bucket, &clock, prefix, name, areas).map_err(|m| match m {
+        Miss::Cut(r) | Miss::Failed(r) => r,
+    })
+}
+
+/// [`objects_at`] under `clock`.
+fn objects_within<B: FleetBucket>(
+    bucket: &B,
+    clock: &Clock,
+    prefix: &str,
+    name: &str,
+    areas: &[String],
+) -> Result<Vec<RemoteObject>, Miss> {
     use super::body::MAX_BODY_BYTES;
     let ctx = format!("{prefix}/{name}/ctx/");
     let mut out = Vec::new();
     for area in areas {
-        let listed = bucket.fleet_list(&format!("{ctx}{area}/"))?;
+        let listed = list(bucket, clock, &format!("{ctx}{area}/"))?;
         if listed.len() > crate::decisions::MAX_AREA_ENTRIES {
-            return Err(format!("the bucket's {area}/ holds too many objects"));
+            return Err(Miss::Failed(format!(
+                "the bucket's {area}/ holds too many objects"
+            )));
         }
         for obj in listed {
             let Some(key) = obj.key.strip_prefix(&ctx) else {
@@ -319,11 +871,14 @@ pub fn objects_at<B: FleetBucket>(
             let bytes = if obj.size > MAX_BODY_BYTES as u64 {
                 Err(format!("is larger than {MAX_BODY_BYTES} bytes"))
             } else {
-                match bucket.fleet_get(&obj.key, MAX_BODY_BYTES) {
+                match get(bucket, clock, &obj.key, MAX_BODY_BYTES) {
                     Ok(Some(b)) if b.len() <= MAX_BODY_BYTES => Ok(b),
                     Ok(Some(_)) => Err(format!("is larger than {MAX_BODY_BYTES} bytes")),
                     Ok(None) => Err("was listed and then couldn't be found".to_string()),
-                    Err(e) => Err(e),
+                    // A deadline ends the session's read: what it held is
+                    // named unread, never read as partial.
+                    Err(Miss::Cut(r)) => return Err(Miss::Cut(r)),
+                    Err(Miss::Failed(e)) => Err(e),
                 }
             };
             out.push((key.to_string(), bytes));
@@ -377,31 +932,36 @@ impl Combined {
 /// machine. `position` must be a session or anchor in the local store;
 /// the caller has checked it.
 pub fn open_fleet(backend: &Backend, person: &str, position: &str) -> Combined {
+    open_fleet_with(backend, person, position, DEADLINES)
+}
+
+/// [`open_fleet`] under `deadlines`. The listing deadline covers the walk
+/// and the reads of the records aimed at each question that follow it.
+pub fn open_fleet_with(
+    backend: &Backend,
+    person: &str,
+    position: &str,
+    deadlines: Deadlines,
+) -> Combined {
     let this_machine = shown(&crate::session::version::machine_name());
+    let clock = Clock::start(deadlines);
     let (tree, remote) = match backend {
         Backend::Cloud(cloud) => {
             let root = position_node(backend, position, &cloud.home(position), &this_machine);
-            let tree = walk(cloud, root);
+            let opts = Walk {
+                deadlines,
+                areas: AREAS.iter().map(|a| a.to_string()).collect(),
+            };
+            let mut tree = walk_from(cloud, root, &opts, clock);
             let mut remote: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-            let mut unread = tree.unread.clone();
-            let areas: Vec<String> = AREAS.iter().map(|a| a.to_string()).collect();
-            let reads = in_parallel(&tree.nodes[1..], |node| {
-                objects_at(cloud, &node.prefix, &node.name, &areas)
-            });
-            for (node, read) in tree.nodes[1..].iter().zip(reads) {
-                match read {
-                    Ok(objects) => {
-                        let id = node.session_id.as_deref().unwrap_or_default();
-                        remote.insert(
-                            node.name.clone(),
-                            entries_from(backend, &node.name, objects, id),
-                        );
-                    }
-                    Err(e) => unread.push(Unread::new(
-                        &node.machine,
-                        format!("{}/{}", node.prefix, node.name),
-                        format!("{}: {e}", reasons::DECISIONS_READ),
-                    )),
+            let unread = std::mem::take(&mut tree.unread);
+            for node in &tree.nodes[1..] {
+                if let Some(objects) = tree.objects.remove(&node.key()) {
+                    let id = node.session_id.as_deref().unwrap_or_default();
+                    remote.insert(
+                        node.name.clone(),
+                        entries_from(backend, &node.name, objects, id),
+                    );
                 }
             }
             // The sessions below the position in this host's store (the
@@ -419,7 +979,14 @@ pub fn open_fleet(backend: &Backend, person: &str, position: &str) -> Combined {
                         position_node(backend, &name, &prefix, &this_machine)
                     }),
             );
-            (Tree { nodes, unread }, remote)
+            (
+                Tree {
+                    nodes,
+                    unread,
+                    objects: BTreeMap::new(),
+                },
+                remote,
+            )
         }
         Backend::Local(_) => {
             let mut nodes = vec![position_node(backend, position, "", &this_machine)];
@@ -431,7 +998,7 @@ pub fn open_fleet(backend: &Backend, person: &str, position: &str) -> Combined {
             (
                 Tree {
                     nodes,
-                    unread: Vec::new(),
+                    ..Tree::default()
                 },
                 BTreeMap::new(),
             )
@@ -467,17 +1034,17 @@ pub fn open_fleet(backend: &Backend, person: &str, position: &str) -> Combined {
             .collect();
         let mut added = false;
         for target in targets {
-            match aimed_elsewhere(cloud, backend, &target, &sessions) {
+            match aimed_elsewhere(cloud, backend, &target, &sessions, &clock) {
                 Ok(found) => {
                     for (name, entries) in found {
                         sessions.entry(name).or_default().extend(entries);
                         added = true;
                     }
                 }
-                Err(e) => unread.push(Unread::new(
+                Err(miss) => unread.push(Unread::new(
                     MACHINE_NOT_KNOWN,
                     format!("records aimed at questions of {target}"),
-                    format!("{}: {e}", reasons::ANSWERS_READ),
+                    miss.reason(reasons::ANSWERS_READ),
                 )),
             }
         }
@@ -493,7 +1060,7 @@ pub fn open_fleet(backend: &Backend, person: &str, position: &str) -> Combined {
         .iter()
         .map(|b| {
             let node = members.get(b.session.name.as_str()).copied();
-            item(backend, b, node, &want, now)
+            item(backend, b, node, &want, now, &clock)
         })
         .collect();
     Combined { items, unread }
@@ -527,6 +1094,7 @@ fn position_node(backend: &Backend, name: &str, prefix: &str, machine: &str) -> 
         depth: 0,
         kind: header.map(|h| h.session_kind()).unwrap_or_default(),
         cancelled,
+        held_by: None,
     }
 }
 
@@ -560,21 +1128,30 @@ fn aimed_elsewhere(
     backend: &Backend,
     target: &str,
     held: &BTreeMap<String, Vec<Entry>>,
-) -> Result<Vec<(String, Vec<Entry>)>, String> {
-    let holders = cloud.aimed_holders(target).map_err(|e| format!("{e:#}"))?;
+    clock: &Clock,
+) -> Result<Vec<(String, Vec<Entry>)>, Miss> {
+    if let Some(cut) = clock.cut() {
+        return Err(Miss::Cut(clock.reason(cut)));
+    }
+    let holders = cloud
+        .aimed_holders(target)
+        .map_err(|e| Miss::Failed(format!("{e:#}")))?;
     let mut out = Vec::new();
     for (prefix, holder) in holders {
         if held.contains_key(&holder) || !fleet::is_session_name(&holder) {
             continue;
         }
         let state = format!("{prefix}/{holder}/{}", state_file_name(&holder));
-        let Some(head) = cloud.fleet_get(&state, 64 * 1024)? else {
+        let Some(head) = get(cloud, clock, &state, 64 * 1024)? else {
             continue;
         };
-        let header = crate::engine::persistence::parse_header_bytes(&head)
-            .map_err(|e| format!("the header of {prefix}/{holder} can't be read: {e:#}"))?;
+        let header = crate::engine::persistence::parse_header_bytes(&head).map_err(|e| {
+            Miss::Failed(format!(
+                "the header of {prefix}/{holder} can't be read: {e:#}"
+            ))
+        })?;
         let area = format!("{}/{target}", super::AIMED_AREA);
-        let objects = objects_at(cloud, &prefix, &holder, &[area])?;
+        let objects = objects_within(cloud, clock, &prefix, &holder, &[area])?;
         out.push((
             holder.clone(),
             entries_from(backend, &holder, objects, &header.session_id),
@@ -590,6 +1167,7 @@ fn item(
     node: Option<&Node>,
     want: &Recipient,
     now: std::time::SystemTime,
+    clock: &Clock,
 ) -> Value {
     let age_seconds = crate::engine::wake::parse_rfc3339_millis(&b.time)
         .and_then(|t| now.duration_since(t).ok())
@@ -603,7 +1181,7 @@ fn item(
         "age_seconds": age_seconds,
         "waiting_on": label(want),
         "kind": Value::Null,
-        "raiser_ended": node.is_some_and(|n| raiser_ended(backend, n)),
+        "raiser_ended": node.is_some_and(|n| raiser_ended(backend, n, clock)),
         "key": Value::Null,
         "links": Value::Array(Vec::new()),
     })
@@ -612,7 +1190,7 @@ fn item(
 /// Whether the session `node` names has ended: a workflow that was
 /// cancelled, or an anchor whose close session is there, on this host for
 /// the position and in the bucket beside it for every other node.
-fn raiser_ended(backend: &Backend, node: &Node) -> bool {
+fn raiser_ended(backend: &Backend, node: &Node, clock: &Clock) -> bool {
     if node.cancelled {
         return true;
     }
@@ -626,7 +1204,7 @@ fn raiser_ended(backend: &Backend, node: &Node) -> bool {
     match backend {
         Backend::Cloud(cloud) => {
             let key = format!("{}/{closed}/{}", node.prefix, state_file_name(&closed));
-            matches!(cloud.fleet_get(&key, 1), Ok(Some(_)))
+            matches!(get(cloud, clock, &key, 1), Ok(Some(_)))
         }
         Backend::Local(_) => false,
     }
