@@ -28,6 +28,7 @@ use super::{current, is_session_name, is_workspace_prefix, write_pointer};
 use super::{DispatcherRecord, PointerWrite};
 use crate::decisions::route::{self, Place, StoreReads, TreeReads};
 use crate::engine::types::{DispatcherCorrected, EventPayload, SessionKind};
+use crate::session::anchor;
 use crate::session::links::{self, LinkHints, LinkKind, LinkWrite};
 use crate::session::{Backend, SessionBackend};
 
@@ -114,7 +115,22 @@ fn same(a: &DispatcherRecord, b: &DispatcherRecord, own: &str) -> bool {
 /// pointer; a failed pointer write is reported in the result, never as an
 /// error, since the record already changed and the ensure step repairs the
 /// pointer.
+///
+/// The read and the append run under the anchor's family lock
+/// ([`anchor::lock_anchor`]), so two changes can't both read the same old
+/// record.
 pub fn set(
+    backend: &Backend,
+    anchor: &str,
+    new: &DispatcherRecord,
+    cause: &str,
+) -> anyhow::Result<Change> {
+    let _lock = anchor::lock_anchor(backend, anchor)?;
+    set_locked(backend, anchor, new, cause)
+}
+
+/// [`set`]'s body, for a caller already holding the anchor's lock.
+fn set_locked(
     backend: &Backend,
     anchor: &str,
     new: &DispatcherRecord,
@@ -372,6 +388,10 @@ fn record_for(
 /// recorded); a `new` that fails the session-name rule, names the anchor
 /// itself or names no anchor; a malformed prefix. A `new` the record
 /// already names writes nothing and succeeds.
+///
+/// The comparison and the append run under the anchor's family lock, so of
+/// two corrections naming the same `old`, only the first applies and the
+/// second is refused as a mismatch.
 pub fn correct(
     backend: &Backend,
     anchor: &str,
@@ -381,6 +401,7 @@ pub fn correct(
 ) -> Result<Change, RecordError> {
     check_anchor(backend, anchor)?;
     check_shape(LinkKind::DispatchedBy, anchor, new, new_prefix, "--new")?;
+    let _lock = lock(backend, anchor)?;
     let current = read_current(backend, anchor)?;
     let recorded = current.as_ref().map(|r| r.name.clone());
     let expected = Some(old).filter(|o| !o.is_empty());
@@ -405,8 +426,14 @@ pub fn correct(
         }
     }
     check_exists(backend, anchor, new, new_prefix, "--new")?;
-    set(backend, anchor, &target, cause::CORRECTION)
+    set_locked(backend, anchor, &target, cause::CORRECTION)
         .map_err(|e| RecordError::Infrastructure(format!("{e:#}")))
+}
+
+fn lock(backend: &Backend, anchor: &str) -> Result<anchor::FamilyLock, RecordError> {
+    anchor::lock_anchor(backend, anchor).map_err(|e| {
+        RecordError::Infrastructure(format!("the lock of '{anchor}' can't be taken: {e:#}"))
+    })
 }
 
 fn read_current(backend: &Backend, anchor: &str) -> Result<Option<DispatcherRecord>, RecordError> {
@@ -441,6 +468,7 @@ pub fn adopt(
     check_anchor(backend, anchor)?;
     check_shape(LinkKind::AdoptedBy, anchor, adopter, prefix, "--adopted-by")?;
     check_exists(backend, anchor, adopter, prefix, "--adopted-by")?;
+    let _lock = lock(backend, anchor)?;
     let current = read_current(backend, anchor)?;
     let target = record_for(current.as_ref(), adopter, prefix);
     let hints = LinkHints::for_peer(backend, adopter);
@@ -455,7 +483,7 @@ pub fn adopt(
     .map_err(|e| {
         RecordError::Infrastructure(format!("could not record the link in '{anchor}': {e:#}"))
     })?;
-    let change = set(backend, anchor, &target, cause::ADOPTED)
+    let change = set_locked(backend, anchor, &target, cause::ADOPTED)
         .map_err(|e| RecordError::Infrastructure(format!("{e:#}")))?;
     Ok(Adoption { link, change })
 }
@@ -610,6 +638,146 @@ mod tests {
         assert_eq!(
             record_for(Some(&cur), "m", Some(P1)).prefix.as_deref(),
             Some(P1)
+        );
+    }
+
+    // ----- The anchor's lock -----
+
+    use crate::session::anchor::{OpenRequest, Source};
+    use crate::session::local::LocalBackend;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn local(base: &Path) -> Backend {
+        Backend::Local(LocalBackend::with_base_dir(base.to_path_buf()))
+    }
+
+    fn open(b: &Backend, harness: &str, by: Option<&str>) -> String {
+        let req = OpenRequest {
+            harness_session: harness.to_string(),
+            source: Source::Startup,
+            process: None,
+            dispatched_by: Some(by.unwrap_or("").to_string()),
+            dispatcher_prefix: None,
+            observed_key: None,
+            workspace: None,
+            transcript_path: None,
+            authority: None,
+        };
+        anchor::open(b, &req).unwrap().anchor
+    }
+
+    /// Anchors `w1`, `m` and `n`, and `w2` dispatched by `w1`, in a fresh
+    /// local store.
+    fn store() -> (tempfile::TempDir, std::path::PathBuf, [String; 4]) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("sessions");
+        let b = local(&base);
+        let w1 = open(&b, "w1", None);
+        let m = open(&b, "m", None);
+        let n = open(&b, "n", None);
+        let w2 = open(&b, "w2", Some(&w1));
+        (tmp, base, [w1, m, n, w2])
+    }
+
+    /// Run `f` on its own thread, against its own backend over `base`, and
+    /// hand back a receiver for its result.
+    fn spawn<T: Send + 'static>(
+        base: &Path,
+        f: impl FnOnce(&Backend) -> T + Send + 'static,
+    ) -> mpsc::Receiver<T> {
+        let (tx, rx) = mpsc::channel();
+        let base = base.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(f(&local(&base)));
+        });
+        rx
+    }
+
+    /// Each change waits for the anchor's lock. While the test holds it, a
+    /// correction, an adoption and a plain `set` are all still waiting (a
+    /// change that skipped the lock would have finished, so this can't fail
+    /// spuriously; a slow machine can only make it pass without proving
+    /// anything), and none has written; once released, each applies.
+    #[test]
+    fn every_change_waits_for_the_anchors_lock() {
+        let (_tmp, base, [w1, m, n, w2]) = store();
+        let b = local(&base);
+        assert!(anchor::anchor_lock_path(&b, &w2).exists());
+        let before = b.read_events_local(&w2).unwrap().1.len();
+
+        let held = anchor::lock_anchor(&b, &w2).unwrap();
+        let (a, w, mm) = (w2.clone(), w1.clone(), m.clone());
+        let corrected = spawn(&base, move |b| correct(b, &a, &w, &mm, None));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            corrected.try_recv().is_err(),
+            "correct ran without the lock"
+        );
+        assert_eq!(b.read_events_local(&w2).unwrap().1.len(), before);
+        drop(held);
+        assert!(corrected.recv().unwrap().unwrap().changed());
+
+        let held = anchor::lock_anchor(&b, &w2).unwrap();
+        let (a, nn) = (w2.clone(), n.clone());
+        let adopted = spawn(&base, move |b| adopt(b, &a, &nn, None).map(|x| x.change));
+        let (a, w) = (w2.clone(), w1.clone());
+        let target = DispatcherRecord {
+            name: w,
+            prefix: None,
+        };
+        let plain = spawn(&base, move |b| {
+            set(b, &a, &target, cause::CONTINUES).map(|c| c.changed())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(adopted.try_recv().is_err(), "adopt ran without the lock");
+        assert!(plain.try_recv().is_err(), "set ran without the lock");
+        drop(held);
+        assert!(adopted.recv().unwrap().is_ok());
+        assert!(plain.recv().unwrap().is_ok());
+    }
+
+    /// Two corrections naming the same old dispatcher, released together:
+    /// exactly one applies, and the other is refused naming the winner.
+    #[test]
+    fn of_two_racing_corrections_only_one_applies() {
+        let (_tmp, base, [w1, m, n, w2]) = store();
+        let b = local(&base);
+        let held = anchor::lock_anchor(&b, &w2).unwrap();
+        let runs: Vec<_> = [m.clone(), n.clone()]
+            .into_iter()
+            .map(|to| {
+                let (a, w) = (w2.clone(), w1.clone());
+                (
+                    to.clone(),
+                    spawn(&base, move |b| correct(b, &a, &w, &to, None)),
+                )
+            })
+            .collect();
+        drop(held);
+        let results: Vec<_> = runs
+            .into_iter()
+            .map(|(to, rx)| (to, rx.recv().unwrap()))
+            .collect();
+        let won: Vec<_> = results.iter().filter(|(_, r)| r.is_ok()).collect();
+        assert_eq!(won.len(), 1, "{results:?}");
+        let winner = &won[0].0;
+        let lost = results.iter().find(|(_, r)| r.is_err()).unwrap();
+        match &lost.1 {
+            Err(RecordError::Mismatch { recorded, .. }) => {
+                assert_eq!(recorded.as_deref(), Some(winner.as_str()))
+            }
+            other => panic!("{other:?}"),
+        }
+        let events = b.read_events_local(&w2).unwrap().1;
+        assert_eq!(current(&events).unwrap().name, *winner);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.payload, EventPayload::DispatcherCorrected(_)))
+                .count(),
+            1
         );
     }
 }

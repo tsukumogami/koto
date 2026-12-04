@@ -594,8 +594,27 @@ fn create_marked_session<S: SessionBackend + ?Sized>(
 // ---------------------------------------------------------------------
 
 /// An exclusive `flock` on a family's lock file, released on drop.
-struct FamilyLock {
+pub struct FamilyLock {
     _file: std::fs::File,
+}
+
+/// Take the lock `open` and `observe` take for `anchor`'s family, so a
+/// change to the anchor's dispatcher record reads and appends without
+/// another change, or an open, running in between. Released on drop. The
+/// lock isn't reentrant: a caller holding it must not take it again.
+pub fn lock_anchor<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+) -> anyhow::Result<FamilyLock> {
+    lock_family(store, family_base(anchor))
+}
+
+/// The path of the lock file [`lock_anchor`] locks for `anchor`.
+#[cfg(test)]
+pub fn anchor_lock_path<S: SessionBackend + ?Sized>(store: &S, anchor: &str) -> PathBuf {
+    store
+        .session_dir(family_base(anchor))
+        .join(FAMILY_LOCK_FILE)
 }
 
 fn lock_family<S: SessionBackend + ?Sized>(store: &S, base: &str) -> anyhow::Result<FamilyLock> {

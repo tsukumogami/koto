@@ -31,7 +31,7 @@ export HOOK
 for v in $(compgen -v KOTO_SESSION_) $(compgen -v NIWA_) $(compgen -v CLAUDE_); do
   unset "$v"
 done
-unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_WORKFLOWS_DIR XDG_CONFIG_HOME
+unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX KOTO_WORKFLOWS_DIR XDG_CONFIG_HOME
 unset KOTO_RETENTION_KEEP KOTO_RETENTION_IDLE_PERIOD KOTO_RETENTION_STALE_AFTER
 
 if ! command -v koto >/dev/null; then
@@ -321,6 +321,7 @@ test_block() {
   local want
   want="$(printf '%s\n' "$before" '# >>> koto-skills' \
     "export KOTO_ANCHOR='anchor-S1'" "export KOTO_DISPATCHER_ANCHOR='anchor-S1'" \
+    'unset KOTO_DISPATCHER_PREFIX' \
     'unset NIWA_REAP_KEY' 'unset KOTO_AUTHORITY' ':' '# <<< koto-skills')"
   check "env file holds the lines before it and one block" [ "$(cat "$e")" = "$want" ]
   p="$(payload S1 compact)"
@@ -328,9 +329,9 @@ test_block() {
   check "a second start replaces the block in place" [ "$(cat "$e")" = "$want" ]
   check "no temporary file is left" [ "$(ls -A "$T/session-env/S1")" = sessionstart-hook-1.sh ]
   local seen
-  seen="$(NIWA_REAP_KEY=zz KOTO_ANCHOR=anchor-x sh -c '. "$1" && echo "$KOTO_ANCHOR|$KOTO_DISPATCHER_ANCHOR|${NIWA_REAP_KEY-unset}"' sh "$e")"
-  check "a shell sourcing it sees the own anchor and no niwa key ($seen)" \
-    [ "$seen" = "anchor-S1|anchor-S1|unset" ]
+  seen="$(NIWA_REAP_KEY=zz KOTO_ANCHOR=anchor-x KOTO_DISPATCHER_PREFIX=0123456789abcdef sh -c '. "$1" && echo "$KOTO_ANCHOR|$KOTO_DISPATCHER_ANCHOR|${NIWA_REAP_KEY-unset}|${KOTO_DISPATCHER_PREFIX-unset}"' sh "$e")"
+  check "a shell sourcing it sees the own anchor, no niwa key and no inherited dispatcher prefix ($seen)" \
+    [ "$seen" = "anchor-S1|anchor-S1|unset|unset" ]
 }
 
 test_env_file_cases() {
@@ -474,10 +475,13 @@ test_no_koto() {
   chmod +x "$T/stub/koto"
   e="$(envfile K2)"
   p="$(payload K2 startup)"
-  PATH="$T/stub:$PATH" KOTO_ANCHOR=anchor-dispatcher KOTO_DISPATCHER_ANCHOR=anchor-dispatcher hook "$p" "$e"
+  PATH="$T/stub:$PATH" KOTO_ANCHOR=anchor-dispatcher KOTO_DISPATCHER_ANCHOR=anchor-dispatcher \
+    KOTO_DISPATCHER_PREFIX=0123456789abcdef hook "$p" "$e"
   check "exit 0 when koto fails" [ "$(rc_of "$p")" = 0 ]
   check "a failed open exports the derived name" [ "$(anchor_in "$e")" = anchor-K2 ]
   check "a failed open exports it as the dispatcher" grep -qx "export KOTO_DISPATCHER_ANCHOR='anchor-K2'" "$e"
+  check "a failed open drops the inherited dispatcher prefix" grep -qx 'unset KOTO_DISPATCHER_PREFIX' "$e"
+  check "a failed open never leaves the inherited prefix" sh -c '! grep -q 0123456789abcdef "$1"' sh "$e"
   check "a failed open never leaves the dispatcher's anchor" sh -c '! grep -q anchor-dispatcher "$1"' sh "$e"
 
   # A koto that refuses every call: the shells get no name at all.

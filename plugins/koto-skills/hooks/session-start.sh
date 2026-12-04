@@ -32,7 +32,10 @@
 #   5. replaces its block of `CLAUDE_ENV_FILE`, which Claude Code sources
 #      before every shell command, when that file can be written safely:
 #      `export KOTO_ANCHOR` and `export KOTO_DISPATCHER_ANCHOR`, both naming
-#      its own anchor. That is the anchor the open printed or, when the open
+#      its own anchor, and `unset KOTO_DISPATCHER_PREFIX`, so a worker
+#      launched from these shells never pairs this anchor's name with the
+#      prefix of the dispatcher this session inherited and falls back to its
+#      own workspace's prefix instead. That is the anchor the open printed or, when the open
 #      printed none because the watchdog cut it off or it failed without a
 #      refusal, the family's first name, `anchor-<session id>`, so a slow
 #      store doesn't erase the dispatcher a worker launched from these
@@ -416,6 +419,7 @@ if [ -n "$env_dir" ]; then
     if [ -n "$exported" ]; then
       printf "export KOTO_ANCHOR='%s'\n" "$exported"
       printf "export KOTO_DISPATCHER_ANCHOR='%s'\n" "$exported"
+      printf 'unset KOTO_DISPATCHER_PREFIX\n'
     else
       printf 'unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR\n'
     fi
