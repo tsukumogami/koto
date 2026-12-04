@@ -498,6 +498,8 @@ fn detail_leaves_the_feed_and_the_verb_list_untouched() {
             "status",
             "decisions",
             "overrides",
+            // Added by the signed owner answers work, not by the dashboard.
+            "owner",
             // Added by the check lifecycle work, not by the dashboard.
             "disputes",
             // Added by the document review telemetry work, not by the
