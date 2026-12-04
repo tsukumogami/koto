@@ -1169,14 +1169,65 @@ pub fn handle_hierarchy(backend: &Backend, name: &str, json: bool) -> Result<()>
     Ok(())
 }
 
+/// Exit `code` with `{"error", "command"}` on stderr, plus `"unknown"` when
+/// given, once the read deadline has settled.
+pub(super) fn refuse_read(
+    command: &str,
+    error: String,
+    code: i32,
+    unknown: Option<serde_json::Value>,
+) -> ! {
+    let mut body = serde_json::json!({ "error": error, "command": command });
+    if let Some(unknown) = unknown {
+        body["unknown"] = unknown;
+    }
+    crate::read_deadline::settle();
+    eprintln!("{}", serde_json::to_string(&body).unwrap_or_default());
+    crate::exit::exit(code);
+}
+
+/// Exit for a chain or reports read of session `name` that failed: exit 4
+/// naming it when there is no such session, else exit 3 (or the error's own
+/// code) saying it can't be read.
+pub(super) fn refuse_name(
+    command: &str,
+    name: &str,
+    error: &koto_session_reader::chain::ReadError,
+) -> ! {
+    use crate::session::hierarchy::sanitize;
+    use koto_session_reader::chain::ReadError;
+    match error {
+        ReadError::UnknownName(_) => refuse_read(
+            command,
+            format!("session '{}' does not exist", sanitize(name)),
+            4,
+            Some(serde_json::json!([sanitize(name)])),
+        ),
+        ReadError::InvalidName => refuse_read(
+            command,
+            format!("invalid session name '{}'", sanitize(name)),
+            super::EXIT_CALLER_ERROR,
+            None,
+        ),
+        _ => refuse_read(
+            command,
+            format!("session '{}' can't be read", sanitize(name)),
+            super::EXIT_INFRASTRUCTURE,
+            None,
+        ),
+    }
+}
+
 /// Handle `koto session chain NAME [--json]`: the succession chain NAME
-/// belongs to, oldest first, read from the chain's members' own files under
-/// the local sessions directory. It never lists the directory and writes
-/// nothing. An unknown session exits 4, one whose header can't be read exits
-/// 3, a bad name exits 2; every printed chain, stops included, exits 0.
+/// belongs to, oldest first, read through `koto_session_reader::chain` from
+/// the chain's members' own files under the local sessions directory. It
+/// never lists the directory and writes nothing. An unknown session exits
+/// 4, one whose header can't be read exits 3, a bad name exits 2; every
+/// printed chain, stops included, exits 0.
 pub fn handle_chain(sessions_dir: &std::path::Path, name: &str, json: bool) -> Result<()> {
     use crate::session::hierarchy::sanitize;
-    use crate::session::succession::{walk, LocalSource, WalkError, MAX_CHAIN_HOPS};
+    use koto_session_reader::chain::{holder_chain, ChainOptions};
+    use koto_session_reader::source::LocalDirSource;
 
     if let Err(e) = ValidatedSessionId::new(name) {
         super::exit_with_error_code(
@@ -1184,32 +1235,18 @@ pub fn handle_chain(sessions_dir: &std::path::Path, name: &str, json: bool) -> R
             super::EXIT_CALLER_ERROR,
         );
     }
-    let source = LocalSource {
-        base: sessions_dir.to_path_buf(),
+    let source = match LocalDirSource::new(sessions_dir) {
+        Ok(source) => source,
+        Err(e) => refuse_read(
+            "session chain",
+            format!("the session store can't be read: {e}"),
+            super::EXIT_INFRASTRUCTURE,
+            None,
+        ),
     };
-    let chain = match walk(&source, name, MAX_CHAIN_HOPS) {
+    let chain = match holder_chain(&source, &[name], ChainOptions::default()) {
         Ok(chain) => chain,
-        Err(failure) => {
-            let (error, code, extra) = match failure {
-                WalkError::Unknown => (
-                    format!("session '{}' does not exist", sanitize(name)),
-                    4,
-                    Some(serde_json::json!([sanitize(name)])),
-                ),
-                WalkError::Unreadable => (
-                    format!("session '{}' can't be read", sanitize(name)),
-                    super::EXIT_INFRASTRUCTURE,
-                    None,
-                ),
-            };
-            let mut body = serde_json::json!({ "error": error, "command": "session chain" });
-            if let Some(unknown) = extra {
-                body["unknown"] = unknown;
-            }
-            crate::read_deadline::settle();
-            eprintln!("{}", serde_json::to_string(&body).unwrap_or_default());
-            crate::exit::exit(code);
-        }
+        Err(e) => refuse_name("session chain", name, &e),
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&chain)?);
