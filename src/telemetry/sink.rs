@@ -15,7 +15,9 @@
 //! be a regular file, not a symlink, owned by the user, executable, and
 //! writable by nobody else. The sink is run by that canonical path, so only
 //! the user or root could swap a component between the check and the run.
-//! The file is checked again just before each run.
+//! The file is checked again just before each run. `koto config sink`
+//! reports what discovery finds, through the same function the sender's
+//! lookup calls, and which check refused the sink when one did.
 //!
 //! No variable can point koto at another program. `HOME` locates the fixed
 //! path, and `FLEET_EVENT_SINK=off` turns sending off; no other value of it
@@ -49,8 +51,7 @@ const SINK_DIR: &str = ".local/libexec/fleet";
 const SINK_FILE: &str = "event-sink";
 
 /// The one variable that switches sending, and the one value that does.
-#[cfg(not(test))]
-const SWITCH_ENV: &str = "FLEET_EVENT_SINK";
+pub(crate) const SWITCH_ENV: &str = "FLEET_EVENT_SINK";
 const SWITCH_OFF: &str = "off";
 
 /// The scope koto's records are sent under.
@@ -113,23 +114,108 @@ pub(crate) enum Outcome {
     SpawnFailed,
 }
 
-/// Whether the file whose metadata is `meta` is a sink `uid` may run: a
-/// regular file (never a symlink: `meta` comes from `lstat`), owned by
-/// `uid`, with an execute bit, and with no write bit for group or others.
-/// The owner must be `uid` itself, so a koto running as root refuses a sink
-/// another user owns.
-pub(crate) fn trusted(meta: &std::fs::Metadata, uid: u32) -> bool {
-    let mode = meta.permissions().mode();
-    meta.file_type().is_file() && meta.uid() == uid && mode & 0o111 != 0 && mode & 0o022 == 0
+/// Why a check refused a path on the way to the sink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// Owned by `uid`: not the user, nor root for a directory.
+    Owner { uid: u32 },
+    /// Writable by group or others, or, for the sink itself, with no
+    /// execute bit. `mode` is the permission bits.
+    Mode { mode: u32 },
+    /// The sink is a symlink.
+    Symlink,
+    /// The sink is not a regular file.
+    NotRegularFile,
+    /// The sink's directory is not a directory.
+    NotDirectory,
+    /// The path couldn't be read.
+    Unreadable { error: String },
 }
 
-/// Whether the directory whose metadata is `meta` is one a sink may sit
-/// under: a directory owned by `uid` or by root, with no write bit for
-/// group or others. A sticky world-writable directory such as `/tmp` fails:
-/// its write bit is what matters, not who may delete from it.
-pub(crate) fn dir_trusted(meta: &std::fs::Metadata, uid: u32) -> bool {
+/// What discovery found. Only [`Discovery::Accepted`] is a sink koto runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Discovery {
+    /// The switch variable says `off`.
+    Off,
+    /// `HOME` is unset or not absolute, so there is no fixed path.
+    NoHome,
+    /// Nothing at the fixed path `path`.
+    NotInstalled { path: PathBuf },
+    /// A sink is at `sink`, and `path`, the sink or a directory above it,
+    /// failed a check for `reason`.
+    Refused {
+        sink: PathBuf,
+        path: PathBuf,
+        reason: Refusal,
+    },
+    /// A sink koto may run.
+    Accepted(SinkPath),
+}
+
+impl Discovery {
+    /// The sink, when discovery accepted one. A unit test's lookup is the
+    /// thread's own, so only the real lookup calls this.
+    #[cfg_attr(test, allow(dead_code))]
+    fn accepted(self) -> Option<SinkPath> {
+        match self {
+            Discovery::Accepted(sink) => Some(sink),
+            _ => None,
+        }
+    }
+}
+
+impl SinkPath {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// Why the file whose metadata is `meta` is not a sink `uid` may run, or
+/// `Ok` when it is: a regular file (never a symlink: `meta` comes from
+/// `lstat`), owned by `uid`, with an execute bit, and with no write bit for
+/// group or others. The owner must be `uid` itself, so a koto running as
+/// root refuses a sink another user owns.
+pub(crate) fn check_file(meta: &std::fs::Metadata, uid: u32) -> Result<(), Refusal> {
     let mode = meta.permissions().mode();
-    meta.file_type().is_dir() && (meta.uid() == uid || meta.uid() == 0) && mode & 0o022 == 0
+    if meta.file_type().is_symlink() {
+        Err(Refusal::Symlink)
+    } else if !meta.file_type().is_file() {
+        Err(Refusal::NotRegularFile)
+    } else if meta.uid() != uid {
+        Err(Refusal::Owner { uid: meta.uid() })
+    } else if mode & 0o111 == 0 || mode & 0o022 != 0 {
+        Err(Refusal::Mode {
+            mode: mode & 0o7777,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether the file whose metadata is `meta` is a sink `uid` may run (see
+/// [`check_file`]).
+pub(crate) fn trusted(meta: &std::fs::Metadata, uid: u32) -> bool {
+    check_file(meta, uid).is_ok()
+}
+
+/// Why the directory whose metadata is `meta` is not one a sink may sit
+/// under, or `Ok` when it is: a directory owned by `uid` or by root, with
+/// no write bit for group or others. A sticky world-writable directory such
+/// as `/tmp` fails: its write bit is what matters, not who may delete from
+/// it.
+pub(crate) fn check_dir(meta: &std::fs::Metadata, uid: u32) -> Result<(), Refusal> {
+    let mode = meta.permissions().mode();
+    if !meta.file_type().is_dir() {
+        Err(Refusal::NotDirectory)
+    } else if meta.uid() != uid && meta.uid() != 0 {
+        Err(Refusal::Owner { uid: meta.uid() })
+    } else if mode & 0o022 != 0 {
+        Err(Refusal::Mode {
+            mode: mode & 0o7777,
+        })
+    } else {
+        Ok(())
+    }
 }
 
 fn euid() -> u32 {
@@ -137,36 +223,99 @@ fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// The sink under `home`, when there is one koto may run.
+/// Whether `e` means there is nothing at the path: no such entry, or a
+/// component that isn't a directory.
+fn is_absent(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENOTDIR)
+}
+
+/// What discovery finds under `home` for a koto running as `uid`.
 ///
 /// `switch` is the value of the switch variable. Nothing here reads the
 /// environment, so the checks can be tested against any directory.
 fn discover_in(
     home: Option<&std::ffi::OsStr>,
     switch: Option<&std::ffi::OsStr>,
-) -> Option<SinkPath> {
+    uid: u32,
+) -> Discovery {
     if switch.is_some_and(|v| v == SWITCH_OFF) {
-        return None;
+        return Discovery::Off;
     }
-    let home = Path::new(home?);
-    if !home.is_absolute() {
-        return None;
-    }
-    let uid = euid();
+    let Some(home) = home.map(Path::new).filter(|h| h.is_absolute()) else {
+        return Discovery::NoHome;
+    };
+    let fixed = home.join(SINK_DIR);
     // Resolve the directory first, so every check below is of the path the
     // sink will be run by, with no symlink left in it to swap.
-    let dir = std::fs::canonicalize(home.join(SINK_DIR)).ok()?;
+    let dir = match std::fs::canonicalize(&fixed) {
+        Ok(dir) => dir,
+        Err(e) if is_absent(&e) => {
+            return Discovery::NotInstalled {
+                path: fixed.join(SINK_FILE),
+            }
+        }
+        Err(e) => {
+            return Discovery::Refused {
+                sink: fixed.join(SINK_FILE),
+                path: fixed,
+                reason: Refusal::Unreadable {
+                    error: e.to_string(),
+                },
+            }
+        }
+    };
+    let path = dir.join(SINK_FILE);
+    let refused = |at: &Path, reason| Discovery::Refused {
+        sink: path.clone(),
+        path: at.to_path_buf(),
+        reason,
+    };
+    let unreadable = |at: &Path, e: std::io::Error| {
+        refused(
+            at,
+            Refusal::Unreadable {
+                error: e.to_string(),
+            },
+        )
+    };
+    // A directory that fails a check refuses only a sink that is there:
+    // with no file at the path, nothing is installed.
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if is_absent(&e) => return Discovery::NotInstalled { path },
+        Err(e) => return unreadable(&path, e),
+    }
     let mut ancestor = Some(dir.as_path());
     while let Some(d) = ancestor {
-        let meta = std::fs::symlink_metadata(d).ok()?;
-        if !dir_trusted(&meta, uid) {
-            return None;
+        match std::fs::symlink_metadata(d) {
+            Ok(meta) => {
+                if let Err(reason) = check_dir(&meta, uid) {
+                    return refused(d, reason);
+                }
+            }
+            Err(e) => return unreadable(d, e),
         }
         ancestor = d.parent();
     }
-    let path = dir.join(SINK_FILE);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    trusted(&meta, uid).then_some(SinkPath(path))
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => match check_file(&meta, uid) {
+            Ok(()) => Discovery::Accepted(SinkPath(path)),
+            Err(reason) => refused(&path, reason),
+        },
+        Err(e) if is_absent(&e) => Discovery::NotInstalled { path },
+        Err(e) => unreadable(&path, e),
+    }
+}
+
+/// What discovery finds for this process, looked at now. The sender's
+/// lookup ([`discover`]) caches this once per process; `koto config sink`
+/// reports it. It runs nothing and writes nothing.
+pub(crate) fn diagnose() -> Discovery {
+    discover_in(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os(SWITCH_ENV).as_deref(),
+        euid(),
+    )
 }
 
 /// The sink koto may run, found once per process on the first lookup.
@@ -175,14 +324,7 @@ fn discover_in(
 #[cfg(not(test))]
 pub(crate) fn discover() -> Option<SinkPath> {
     static FOUND: std::sync::OnceLock<Option<SinkPath>> = std::sync::OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            discover_in(
-                std::env::var_os("HOME").as_deref(),
-                std::env::var_os(SWITCH_ENV).as_deref(),
-            )
-        })
-        .clone()
+    FOUND.get_or_init(|| diagnose().accepted()).clone()
 }
 
 // A unit test never looks at the real home: its thread has no sink until it
@@ -317,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_requires_the_owner_a_regular_file_an_execute_bit_and_no_shared_write() {
+    fn check_file_requires_the_owner_a_regular_file_an_execute_bit_and_no_shared_write() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("sink");
         std::fs::write(&file, "x").unwrap();
@@ -326,30 +468,38 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
             meta(&file)
         };
+        let mode = |mode: u32| Err(Refusal::Mode { mode });
+        assert_eq!(check_file(&with(0o700), me), Ok(()));
+        assert_eq!(check_file(&with(0o755), me), Ok(()));
+        assert_eq!(check_file(&with(0o500), me), Ok(()));
         assert!(trusted(&with(0o700), me));
-        assert!(trusted(&with(0o755), me));
-        assert!(trusted(&with(0o500), me));
         // No execute bit.
+        assert_eq!(check_file(&with(0o600), me), mode(0o600));
         assert!(!trusted(&with(0o600), me));
         // Writable by group, or by others.
-        assert!(!trusted(&with(0o770), me));
-        assert!(!trusted(&with(0o702), me));
+        assert_eq!(check_file(&with(0o770), me), mode(0o770));
+        assert_eq!(check_file(&with(0o702), me), mode(0o702));
         // Owned by someone else: checked through the uid argument, so no
         // chown is needed. A root koto refuses a user's sink too.
-        assert!(!trusted(&with(0o700), me.wrapping_add(1)));
+        let owner = Err(Refusal::Owner { uid: me });
+        assert_eq!(check_file(&with(0o700), me.wrapping_add(1)), owner);
         if me != 0 {
-            assert!(!trusted(&with(0o700), 0));
+            assert_eq!(check_file(&with(0o700), 0), owner);
         }
         // A directory and a symlink are not regular files.
-        assert!(!trusted(&meta(tmp.path()), me));
+        assert_eq!(
+            check_file(&meta(tmp.path()), me),
+            Err(Refusal::NotRegularFile)
+        );
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&file, &link).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(check_file(&meta(&link), me), Err(Refusal::Symlink));
         assert!(!trusted(&meta(&link), me));
     }
 
     #[test]
-    fn dir_trusted_allows_the_user_or_root_and_no_shared_write() {
+    fn check_dir_allows_the_user_or_root_and_no_shared_write() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("d");
         std::fs::create_dir(&dir).unwrap();
@@ -358,18 +508,26 @@ mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
             meta(&dir)
         };
-        assert!(dir_trusted(&with(0o700), me));
-        assert!(dir_trusted(&with(0o755), me));
-        assert!(!dir_trusted(&with(0o775), me));
-        assert!(!dir_trusted(&with(0o757), me));
+        let mode = |mode: u32| Err(Refusal::Mode { mode });
+        assert_eq!(check_dir(&with(0o700), me), Ok(()));
+        assert_eq!(check_dir(&with(0o755), me), Ok(()));
+        assert_eq!(check_dir(&with(0o775), me), mode(0o775));
+        assert_eq!(check_dir(&with(0o757), me), mode(0o757));
         // Sticky and world-writable, as `/tmp` is.
-        assert!(!dir_trusted(&with(0o1777), me));
+        assert_eq!(check_dir(&with(0o1777), me), mode(0o1777));
         // Another user's directory, unless that user is root.
         let other = if me == 0 { 1 } else { me.wrapping_add(1) };
-        assert!(!dir_trusted(&with(0o755), other));
+        assert_eq!(
+            check_dir(&with(0o755), other),
+            Err(Refusal::Owner { uid: me })
+        );
+        // A file where a directory should be.
+        let file = tmp.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(check_dir(&meta(&file), me), Err(Refusal::NotDirectory));
         // The root directory is root's and passes for anyone.
         if meta(Path::new("/")).permissions().mode() & 0o022 == 0 {
-            assert!(dir_trusted(&meta(Path::new("/")), me));
+            assert_eq!(check_dir(&meta(Path::new("/")), me), Ok(()));
         }
     }
 
@@ -377,20 +535,55 @@ mod tests {
     // file or parent, a home under a sticky directory, the switch's other
     // values) are driven through the koto binary in
     // `tests/event_sink_discovery_test.rs`, where the build directory gives
-    // a home whose ancestors pass. Here: the answers that need no layout.
+    // a home whose ancestors pass. Here: the answers that need no layout
+    // that passes, and an owner, which needs a uid other than the file's.
     #[test]
-    fn discovery_finds_nothing_without_an_absolute_home_or_a_sink() {
+    fn discovery_says_why_it_finds_no_sink() {
         let tmp = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(tmp.path()).unwrap();
-        assert_eq!(discover_in(None, None), None);
-        assert_eq!(discover_in(Some(OsStr::new("relative/home")), None), None);
-        // A home with no sink directory, then with an empty one.
-        assert_eq!(discover_in(Some(home.as_os_str()), None), None);
-        std::fs::create_dir_all(home.join(SINK_DIR)).unwrap();
-        assert_eq!(discover_in(Some(home.as_os_str()), None), None);
+        let me = euid();
+        let sink = home.join(SINK_DIR).join(SINK_FILE);
+        let at = |home: &Path, uid: u32| discover_in(Some(home.as_os_str()), None, uid);
+        assert_eq!(discover_in(None, None, me), Discovery::NoHome);
         assert_eq!(
-            discover_in(Some(home.as_os_str()), Some(OsStr::new("off"))),
-            None
+            discover_in(Some(OsStr::new("relative/home")), None, me),
+            Discovery::NoHome
+        );
+        // A home with no sink directory, then with an empty one. The
+        // temporary directory above this home fails the directory check,
+        // and still nothing is refused: no sink is there.
+        let none = Discovery::NotInstalled { path: sink.clone() };
+        assert_eq!(at(&home, me), none);
+        std::fs::create_dir_all(home.join(SINK_DIR)).unwrap();
+        assert_eq!(at(&home, me), none);
+        // The switch is read before anything else.
+        assert_eq!(
+            discover_in(Some(home.as_os_str()), Some(OsStr::new("off")), me),
+            Discovery::Off
+        );
+        // A sink under directories another user owns is refused at the
+        // first one that isn't that user's or root's: the sink's own.
+        std::fs::write(&sink, "x").unwrap();
+        std::fs::set_permissions(&sink, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if me != 0 {
+            assert_eq!(
+                at(&home, me.wrapping_add(1)),
+                Discovery::Refused {
+                    sink: sink.clone(),
+                    path: home.join(SINK_DIR),
+                    reason: Refusal::Owner { uid: me },
+                }
+            );
+        }
+        // The fixed directory is a file, so nothing can be installed in it.
+        let flat = home.join("flat");
+        std::fs::create_dir_all(flat.join(".local/libexec")).unwrap();
+        std::fs::write(flat.join(SINK_DIR), "x").unwrap();
+        assert_eq!(
+            at(&flat, me),
+            Discovery::NotInstalled {
+                path: flat.join(SINK_DIR).join(SINK_FILE)
+            }
         );
     }
 

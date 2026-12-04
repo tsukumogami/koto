@@ -38,6 +38,7 @@ pub(crate) mod session_inventory;
 pub(crate) mod session_prune;
 pub(crate) mod session_reports;
 pub(crate) mod short_retention;
+mod sink_check;
 pub mod task_spawn_error;
 pub mod validate_feed;
 pub mod vars;
@@ -645,6 +646,16 @@ pub enum ConfigCommand {
     Trust,
     /// Stop applying this directory's project config
     Untrust,
+    /// Say whether koto will run the event sink, and if not, why: no sink
+    /// installed, a sink refused (the path that failed a check, and which
+    /// check), a sink accepted, or sending switched off with
+    /// FLEET_EVENT_SINK=off. Runs the sender's own checks. Never runs the
+    /// sink and writes nothing.
+    Sink {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4127,6 +4138,7 @@ fn handle_config(subcommand: ConfigCommand) -> Result<()> {
             print!("{}", config::trust::render_trust_report(&report));
             Ok(())
         }
+        ConfigCommand::Sink { json } => sink_check::run(json),
         ConfigCommand::Untrust => {
             if config::trust::untrust_here()? {
                 println!("This directory's project config is no longer trusted.");

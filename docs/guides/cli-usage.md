@@ -1797,6 +1797,20 @@ Stops applying the project config in the current directory.
 koto config untrust
 ```
 
+#### config sink
+
+Says whether koto will run the event sink (see [Sent copy](../reference/run-journal.md#sent-copy)), and when it won't, why.
+
+```bash
+koto config sink
+koto config sink --json
+```
+
+It runs the same checks the sender runs and prints one line: `accepted`, `not_installed`, `refused` with the path that failed and what was wrong with it (its owner, its mode, a symlink, or not a regular file), or `off` when `FLEET_EVENT_SINK=off` is set. On a host that isn't Unix it prints `unavailable`, since the sender doesn't run there. It never runs the sink and writes nothing, and it exits 0 whatever the answer.
+
+**Optional flags:**
+- `--json` -- The same answer as one object: `status`, `message`, and `sink`, `path`, `reason`, `mode`, `owner`, `error` or `variable` as they apply.
+
 #### config list
 
 Dumps the fully resolved config as TOML. Credential values are redacted in the output.

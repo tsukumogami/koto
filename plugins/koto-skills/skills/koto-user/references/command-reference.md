@@ -53,6 +53,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto context list` | Runner — primary |
 | `koto context history` | Runner — when a script checks how a key came to hold its value |
 | `koto config get/set/unset/list` | Runner — setup only |
+| `koto config sink` | Operator — why no records reach the event sink |
 | `koto decider answer` | Runner — primary, when a decider-check criterion waits on your answer |
 | `koto decider report` | Maintainer — decider promotion |
 | `koto template compile` | Author (brief mention) |
@@ -1639,7 +1640,18 @@ koto config list                 # Print merged config as TOML
 koto config list --json          # Print merged config as JSON
 koto config trust                # Apply this directory's .koto/config.toml as it is now
 koto config untrust              # Stop applying it
+koto config sink [--json]        # Say whether koto will run the event sink, and if not, why
 ```
+
+`koto config sink` answers whether koto will hand records to the event sink at `~/.local/libexec/fleet/event-sink`, which it otherwise refuses in silence. It runs the sender's own checks, never runs the sink and writes nothing. It prints one line, `<status>: <message>`, and exits 0 whatever the answer. `--json` prints one object with `status` and `message` and the fields that go with the status:
+
+| `status` | Meaning | Fields |
+|---|---|---|
+| `accepted` | koto runs the sink | `sink` |
+| `not_installed` | Nothing at the fixed path, or `HOME` is unset or relative | `sink` (absent when `HOME` isn't usable) |
+| `refused` | A sink is there and a check failed | `sink`, `path` (the sink or the directory above it that failed), `reason` (`owner`, `mode`, `symlink`, `not_regular_file`, `not_directory`, `unreadable`), and `owner` (a uid), `mode` (octal) or `error` with the reasons that have one |
+| `off` | `FLEET_EVENT_SINK=off` turns sending off | `variable` |
+| `unavailable` | Not a Unix host: the sender doesn't run here | none |
 
 A project's `.koto/config.toml` applies only after the user trusts it with `koto config trust` in that directory, and only until the file changes; until then koto ignores it and says so in a `note:` line on stderr. `koto config set` and `unset` without `--user` create or edit a trusted file and keep it trusted, and refuse a file that isn't trusted as it stands. Even a trusted file sets only `session.backend`, `session.cloud.endpoint`, `session.cloud.bucket`, `session.cloud.region`, `session.cloud.path_style`, the `retention.*` keys and `decider.mode`; anything else in it is ignored with a warning naming the key. `koto config list --json` and `koto session dir --json` report the file's state in a `project_config` object (`status`: `absent`, `untrusted`, `changed` or `trusted`).
 
