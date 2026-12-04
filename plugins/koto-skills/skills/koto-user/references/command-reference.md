@@ -779,7 +779,7 @@ koto decisions open --person <handle> --at <session-or-anchor> [--format v1]
 koto decisions open --person <handle> --at <session-or-anchor> --gate
 ```
 
-Lists open questions (`escalate` decisions with a typed recipient that nothing has closed) and records nothing. `--person` alone lists those waiting on `person:<handle>` in this host's store; `--at` alone lists those raised at, waiting on, or raised below a session or anchor. Neither exits 2.
+Lists open questions (`escalate` decisions with a typed recipient that nothing has closed) and records nothing. `--person` alone lists those waiting on `person:<handle>` in this host's store; `--at` alone lists those raised at, waiting on, or raised below a session or anchor. Giving neither flag is a usage error (exit 2).
 
 Both together is the fleet read a coordinator uses to see what waits on a person, or on a session or anchor of its tree (a question routed or passed up to a dispatcher), anywhere under its position, across machines sharing the bucket. `waiting_on` is the recipient each question waits on now:
 
