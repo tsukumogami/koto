@@ -174,3 +174,27 @@ fn shown_escapes_control_characters_and_cuts() {
     assert_eq!(shown("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
     assert_eq!(shown(&"x".repeat(1000)).len(), MAX_POINTER_FIELD);
 }
+
+#[test]
+fn a_close_marker_counts_only_for_the_session_it_names() {
+    let body = |v: u32, id: &str| {
+        serde_json::to_vec(&ClosedBody {
+            v,
+            anchor_session_id: id.to_string(),
+            machine: "m".to_string(),
+            at: "2026-01-01T00:00:00.000Z".to_string(),
+        })
+        .unwrap()
+    };
+    assert!(closes_session(&body(1, "s1"), "s1"));
+    assert!(!closes_session(&body(1, "s1"), "s2"));
+    assert!(!closes_session(&body(2, "s1"), "s1"));
+    assert!(!closes_session(b"not json", "s1"));
+    let mut big = body(1, "s1");
+    big.resize(MAX_CLOSED_BYTES + 1, b' ');
+    assert!(!closes_session(&big, "s1"));
+    assert_eq!(
+        closed_key("0123456789abcdef", "anchor-a"),
+        "0123456789abcdef/anchor-a/ctx/koto/closed"
+    );
+}

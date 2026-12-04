@@ -130,7 +130,9 @@ pub enum AnchorCommand {
     /// marker is KEY, in a close session of its own, `<anchor>-closed`.
     /// Never writes into an anchor. Prints `closed=<n>`, the number of
     /// anchors this call recorded; a repeat, or a key that matches no
-    /// anchor, prints `closed=0` and exits 0.
+    /// anchor, prints `closed=0` and exits 0. Under the cloud backend it
+    /// also publishes each close beside its anchor in the bucket, so other
+    /// machines see the anchor ended; a failed publish only warns.
     Close {
         /// The reap key the anchors were observed with
         #[arg(long, value_name = "KEY")]
@@ -223,6 +225,18 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
         } => {
             let outcome =
                 anchor::close(backend, &key, &harness_session).unwrap_or_else(|e| fail("close", e));
+            // The close session stays on this host; the bucket learns of
+            // the close from a marker beside the anchor, which a repeat
+            // close writes if an earlier one couldn't.
+            for closed in outcome.recorded.iter().chain(&outcome.already) {
+                if let Err(reason) = fleet::publish_closed(backend, closed) {
+                    eprintln!(
+                        "warning: the close of '{closed}' wasn't published to the bucket, so \
+                         other machines still see it open: {reason}; run the close again to \
+                         publish it"
+                    );
+                }
+            }
             println!("closed={}", outcome.recorded.len());
             Ok(())
         }

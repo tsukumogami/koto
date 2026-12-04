@@ -165,13 +165,23 @@ fn a_second_create_of_the_same_pointer_keeps_the_first() {
 fn an_owner_question_on_another_home_is_listed_from_the_dispatcher() {
     let p = pair();
     let id = p.b.raise(&p.child, "which-way", "person:owner");
-    // A question to someone else is not an owner item.
-    p.b.raise(&p.child, "ask-top", &format!("anchor:{}", p.top));
+    // A question to the dispatcher is listed there too, waiting on it.
+    let to_top = p.b.raise(&p.child, "ask-top", &format!("anchor:{}", p.top));
     let read = p.a.fleet_read(&p.top);
     assert_eq!(read["v"], 1);
-    assert_eq!(identities(&read), vec![id.clone()]);
+    let mut ids = identities(&read);
+    ids.sort();
+    let mut want = vec![id.clone(), to_top.clone()];
+    want.sort();
+    assert_eq!(ids, want);
     assert!(unread(&read).is_empty(), "{read}");
-    let item = &read["items"][0];
+    let items = read["items"].as_array().unwrap();
+    let asked = items.iter().find(|i| i["identity"] == to_top.as_str());
+    assert_eq!(
+        asked.unwrap()["waiting_on"],
+        format!("anchor:{}", p.top).as_str()
+    );
+    let item = items.iter().find(|i| i["identity"] == id.as_str()).unwrap();
     assert_eq!(item["question"], "which-way?");
     assert_eq!(item["raised_by"], p.child.as_str());
     assert_eq!(item["machine"], "machine-b");

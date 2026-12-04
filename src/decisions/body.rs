@@ -103,10 +103,11 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
     }];
     // The question passed up, by its raising session's name and the
     // escalation's id, and the typed recipient it now waits on, with the
-    // dispatcher the destination rule was judged against, when there was one.
+    // dispatcher the destination rule was judged against, when there was one,
+    // and `route: tree` when koto judged the destination on the fleet tree.
     const READDRESS: &[SubjectShape] = &[SubjectShape {
         required: &["session", "id", "recipient"],
-        optional: &["dispatcher"],
+        optional: &["dispatcher", "route"],
     }];
     match kind {
         "accept" => ACCEPT,

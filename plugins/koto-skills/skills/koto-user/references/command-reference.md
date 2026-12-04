@@ -780,13 +780,28 @@ koto decisions open --person <handle> --at <session-or-anchor> [--format v1]
 
 Lists open questions (`escalate` decisions with a typed recipient that nothing has closed) and records nothing. `--person` alone lists those waiting on `person:<handle>` in this host's store; `--at` alone lists those raised at, waiting on, or raised below a session or anchor. Neither exits 2.
 
-Both together is the fleet read a coordinator uses to see what waits on a person anywhere under its position, across machines sharing the bucket:
+Both together is the fleet read a coordinator uses to see what waits on a person, or on a session or anchor of its tree (a question routed or passed up to a dispatcher), anywhere under its position, across machines sharing the bucket. `waiting_on` is the recipient each question waits on now:
 
 ```json
 {"v":1,"items":[{"identity":"<session-id>/000000000001","question":"Postgres or SQLite?","raised_by":"anchor-child","machine":"build-2","age_seconds":42,"waiting_on":"person:owner","kind":null,"raiser_ended":false,"key":null,"links":[]}],"unread":[{"machine":"machine not known","part":"children of <prefix>/<anchor>","reason":"..."}]}
 ```
 
 Under the cloud backend it follows the children pointers anchors write when created with a dispatcher (see `koto session anchor` below), plus the sessions below the position in this host's store. A pointer counts only when the child's own record names this dispatcher. Workflows are reached through the holds pointer their anchor gets when they start under `KOTO_ANCHOR`; a workflow writes no children pointer of its own. The read is bounded: 3 s a request, 10 s a child's subtree, 20 s the whole listing, 32 levels deep and 256 pointers under one node, and a stalled part never holds up its siblings. `unread` names each part of the tree the read couldn't take (an unreachable bucket, a pointer failing validation, a deadline or cap reached), never with an empty field, with its machine, or `machine not known`; read a non-empty `unread` as "there may be more", never as nothing waiting. `kind`, `key` and `links` are placeholders for now. A position not in the local store exits 2 (`no session or anchor named '<name>' in the local store`), and a `--format` other than `v1` exits 2.
+
+---
+
+## Raising and passing up on the fleet tree
+
+```
+koto decisions record <session> --kind escalate --outcome escalated --subject question=<q> --subject text=<text> [--subject recipient=<recipient>]
+koto decisions readdress <raiser-session> <decision-id> --in <session> [--to <recipient>]
+```
+
+Leave the recipient out and koto routes the question to the live owner of your place: the anchor holding your session (or your anchor itself), then its dispatcher. An ended dispatcher (closed anchor, cancelled workflow) hands over to a live session continuing it, else the route climbs to the next dispatcher up. The question is stored as `session:<owner>`, which `koto decisions show` prints as its recipient, and the owner's fleet read lists it with that `waiting_on`. A pass-up with no `--to` routes the same way from the `--in` session's place.
+
+A named `session:` or `anchor:` recipient, when an anchor holds you, must be in your tree (its dispatcher chain reaches your root); a pass-up taken this way records `route: "tree"` in its subject. `person:owner` is always taken, within the limit of twenty. Refusals write nothing and exit 2: `no_live_owner` (nothing live above you; `climbed` lists the ended sessions), `recipient_outside_tree`, `recipient_unknown`; a failed read exits 3 with `routing_unreadable`. See error-handling.md for what to do with each. A session no anchor holds keeps the older rules: a pass-up names a person or its dispatcher.
+
+Under the cloud backend, `koto session anchor close` also writes `<prefix>/<anchor>/ctx/koto/closed` beside the anchor, which is how another machine learns it ended; a failed write warns, and closing again writes it.
 
 ---
 

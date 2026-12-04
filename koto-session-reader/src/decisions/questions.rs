@@ -230,6 +230,21 @@ pub fn destination_ok(to: &Recipient, dispatcher: Option<&str>) -> bool {
     }
 }
 
+/// The `route` subject value of a pass-up whose session or anchor
+/// destination koto judged on the fleet tree when it wrote it: the
+/// recording session's live owner, or a named recipient in its tree.
+pub const ROUTED_ON_TREE: &str = "tree";
+
+/// Whether a stored pass-up's destination keeps the rule: judged against
+/// its recorded dispatcher ([`destination_ok`]), as every pass-up was
+/// before the fleet tree, or routed on the tree when it was written
+/// (`route: tree`). A pass-up with no `route` field reads exactly as it did.
+pub fn destination_kept(pass: &DecisionBody, to: &Recipient) -> bool {
+    destination_ok(to, recorded_dispatcher(pass))
+        || (subject_str(pass, "route") == Some(ROUTED_ON_TREE)
+            && matches!(to, Recipient::Session(_) | Recipient::Anchor(_)))
+}
+
 /// The addressee history and the pass-ups that built it; see
 /// [`addressees`].
 fn walk<'i>(
@@ -249,9 +264,7 @@ fn walk<'i>(
             .expect("the history starts with one recipient");
         let next = pending.iter().position(|r| {
             recipient_of(r).is_some_and(|to| {
-                !matches!(to, Recipient::Untyped(_))
-                    && &to != current
-                    && destination_ok(&to, recorded_dispatcher(r))
+                !matches!(to, Recipient::Untyped(_)) && &to != current && destination_kept(r, &to)
             }) && may_pass(runs, question, current, &r.session.name, &r.session.id)
         });
         let Some(i) = next else { break };
@@ -270,7 +283,7 @@ fn walk<'i>(
 /// the earliest (time, then the recording session's name, then id) pass-up
 /// not yet applied that [`may_pass`] accepts against the current addressee,
 /// that names a typed recipient other than it, and whose destination keeps
-/// the rule ([`destination_ok`]), until none applies. A pass-up whose
+/// the rule ([`destination_kept`]), until none applies. A pass-up whose
 /// recorded time sorts before the one it depends on is still applied once
 /// that one is. The tie-break only decides between two pass-ups that are
 /// both valid against the same addressee, which can only happen when they

@@ -277,6 +277,148 @@ fn refuse_if_pointer_owed(backend: &Backend, session: &str, command: &str) {
     }
 }
 
+/// What routing decided for a raise or pass-up: the recipient to store,
+/// and whether the fleet tree judged it.
+struct Routed {
+    recipient: String,
+    on_tree: bool,
+}
+
+/// Route a raise or pass-up recorded in `session` ([`crate::decisions::route`]).
+///
+/// With no `named` recipient the question goes to the live owner of the
+/// session's place, stored as `session:<name>`; when none is live the
+/// command exits 2 naming the ended sessions climbed through. A named
+/// session or anchor recipient is checked against the tree when the
+/// session's place is an anchor (the session is one, or an anchor holds
+/// it): it must reach the same root, else exit 2 naming it. A person
+/// recipient, and any recipient of a session no anchor holds, is taken as
+/// it is, under the rules that held before. A read that fails exits 3.
+/// Every refusal writes nothing and names `field` and the recipient.
+fn route_recipient(
+    backend: &Backend,
+    session: &str,
+    named: Option<&str>,
+    command: &str,
+    field: &str,
+) -> Routed {
+    use crate::decisions::body::Recipient;
+    use crate::decisions::route::{self, RouteError, StoreReads};
+    let reads = StoreReads::new(backend);
+    let start = reads.local_place(session);
+    let shown = named.unwrap_or("");
+    let fail = |code: &'static str, message: String, extra: serde_json::Value| -> ! {
+        let mut out = serde_json::json!({
+            "error": message,
+            "code": code,
+            "command": command,
+            "field": field,
+            "recipient": shown,
+        });
+        if let (Some(out), Some(extra)) = (out.as_object_mut(), extra.as_object()) {
+            out.extend(extra.clone());
+        }
+        let exit = if code == codes::ROUTING_UNREADABLE {
+            super::EXIT_INFRASTRUCTURE
+        } else {
+            EXIT_CALLER_ERROR
+        };
+        exit_with_error_code(out, exit)
+    };
+    let unreadable = |e: String| -> ! {
+        fail(
+            codes::ROUTING_UNREADABLE,
+            format!(
+                "the sessions routing '{session}''s question has to read couldn't be read: {e}; \
+                 nothing was written"
+            ),
+            serde_json::Value::Null,
+        )
+    };
+    let (position, seen) = match route::position_of(&reads, &start) {
+        Ok(found) => found,
+        Err(RouteError::Unreadable(e)) => unreadable(e),
+        Err(_) => (start.clone(), route::Seen::default()),
+    };
+    let Some(named) = named else {
+        return match route::live_owner(&reads, &position, &seen) {
+            Ok(owner) => Routed {
+                recipient: format!("session:{}", owner.name),
+                on_tree: true,
+            },
+            Err(RouteError::Unreadable(e)) => unreadable(e),
+            Err(RouteError::NoLiveOwner { climbed }) if climbed.is_empty() => fail(
+                codes::NO_LIVE_OWNER,
+                format!(
+                    "'{position}' has no dispatcher, so a question recorded in '{session}' with \
+                     no recipient has no live owner to go to: name one, such as person:owner; \
+                     nothing was written"
+                ),
+                serde_json::json!({"climbed": []}),
+            ),
+            Err(RouteError::NoLiveOwner { climbed }) => fail(
+                codes::NO_LIVE_OWNER,
+                format!(
+                    "no live session owns '{position}': every dispatcher above it has ended with \
+                     no live successor ({}), so a question recorded in '{session}' with no \
+                     recipient has nowhere to go: name one, such as person:owner; nothing was \
+                     written",
+                    climbed.join(", ")
+                ),
+                serde_json::json!({"climbed": climbed}),
+            ),
+            Err(_) => fail(
+                codes::NO_LIVE_OWNER,
+                format!(
+                    "'{session}' can't be placed in the tree, so a question recorded there with \
+                     no recipient has no live owner to go to: name one, such as person:owner; \
+                     nothing was written"
+                ),
+                serde_json::json!({"climbed": []}),
+            ),
+        };
+    };
+    let name = match Recipient::parse(named) {
+        Recipient::Session(n) | Recipient::Anchor(n) => n,
+        _ => {
+            return Routed {
+                recipient: named.to_string(),
+                on_tree: false,
+            }
+        }
+    };
+    if seen.kind != crate::engine::types::SessionKind::Anchor {
+        return Routed {
+            recipient: named.to_string(),
+            on_tree: false,
+        };
+    }
+    match route::check_named(&reads, &position, &name) {
+        Ok(_) => Routed {
+            recipient: named.to_string(),
+            on_tree: true,
+        },
+        Err(RouteError::Unreadable(e)) => unreadable(e),
+        Err(RouteError::OutsideTree) => fail(
+            codes::RECIPIENT_OUTSIDE_TREE,
+            format!(
+                "'{named}' is outside the tree of '{session}': a question goes to a session or \
+                 anchor whose dispatcher chain reaches the same root as '{position}', or to \
+                 person:owner; nothing was written"
+            ),
+            serde_json::Value::Null,
+        ),
+        Err(_) => fail(
+            codes::RECIPIENT_UNKNOWN,
+            format!(
+                "no session or anchor named '{name}' was found for '{named}', in this host's \
+                 store or beside the tree of '{session}' in the bucket; nothing was written"
+            ),
+            serde_json::Value::Null,
+        ),
+    }
+}
+
 /// `koto decisions record <session> --kind <k> --outcome <o> ...`.
 pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<()> {
     const COMMAND: &str = "decisions record";
@@ -326,7 +468,20 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
     };
-    let subject = body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e));
+    // A raise with no recipient is routed to the raiser's live owner once
+    // the session is known; its other fields are checked now, as with one.
+    let unnamed = req.kind == "escalate" && !req.subject.iter().any(|(f, _)| f == "recipient");
+    let mut subject = if unnamed {
+        let mut probe = req.clone();
+        probe
+            .subject
+            .push(("recipient".to_string(), "person:owner".to_string()));
+        let mut subject = body::validate(&probe).unwrap_or_else(|e| refuse(COMMAND, &e));
+        subject.remove("recipient");
+        subject
+    } else {
+        body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e))
+    };
     let basis = body::parse_basis(&req.basis).unwrap_or_else(|e| refuse(COMMAND, &e));
     let evidence = body::parse_evidence(&req.evidence).unwrap_or_else(|e| refuse(COMMAND, &e));
 
@@ -352,6 +507,21 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
     }
     if req.kind == "escalate" {
         refuse_if_pointer_owed(backend, name, COMMAND);
+        let named = subject
+            .get("recipient")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let routed = route_recipient(
+            backend,
+            name,
+            named.as_deref(),
+            COMMAND,
+            "subject.recipient",
+        );
+        subject.insert(
+            "recipient".to_string(),
+            serde_json::Value::String(routed.recipient),
+        );
     }
 
     let flags = Flags {
@@ -1773,9 +1943,11 @@ pub struct ReaddressArgs {
     /// the session or anchor it waits on now
     #[arg(long = "in", value_name = "SESSION", required = true)]
     pub in_session: String,
-    /// The new recipient: session:<name>, anchor:<name> or person:<handle>
-    #[arg(long, required = true)]
-    pub to: String,
+    /// The new recipient: session:<name>, anchor:<name> or person:<handle>.
+    /// Without it the question goes to the recording session's live owner
+    /// in the fleet tree
+    #[arg(long)]
+    pub to: Option<String>,
     /// Who passed it up: session. A person's pass-up can't be recorded yet
     #[arg(long)]
     pub by: Option<String>,
@@ -1845,10 +2017,12 @@ pub fn handle_readdress(
     if args.by.as_deref().is_some_and(|b| b.starts_with("person:")) {
         refuse(COMMAND, &person_refusal());
     }
-    let to = Recipient::parse(&args.to);
-    if matches!(to, Recipient::Untyped(_)) {
-        let has_kind = args
-            .to
+    let named_to = args.to.clone();
+    if let Some(named) = named_to
+        .as_deref()
+        .filter(|t| matches!(Recipient::parse(t), Recipient::Untyped(_)))
+    {
+        let has_kind = named
             .split_once(':')
             .is_some_and(|(k, _)| body::RECIPIENT_KINDS.contains(&k));
         refuse(
@@ -1871,7 +2045,14 @@ pub fn handle_readdress(
         subject: vec![
             ("session".to_string(), name.to_string()),
             ("id".to_string(), id.to_string()),
-            ("recipient".to_string(), args.to.clone()),
+            // With no --to the recipient is routed once the recording
+            // session is known; the other fields are checked now.
+            (
+                "recipient".to_string(),
+                named_to
+                    .clone()
+                    .unwrap_or_else(|| "person:owner".to_string()),
+            ),
         ],
         basis: args.basis.clone(),
         evidence: args.evidence.clone(),
@@ -1996,17 +2177,31 @@ pub fn handle_readdress(
             ),
         );
     }
+    let routed = route_recipient(backend, &recorder, named_to.as_deref(), COMMAND, "to");
+    let to_text = routed.recipient.clone();
+    let to = Recipient::parse(&to_text);
+    subject.insert(
+        "recipient".to_string(),
+        serde_json::Value::String(to_text.clone()),
+    );
     if to == current {
         refuse(
             COMMAND,
             &DecisionError::invalid(
                 "to",
-                format!("decision {id} in '{name}' already waits on '{}'", args.to),
+                format!("decision {id} in '{name}' already waits on '{to_text}'"),
             ),
         );
     }
     let dispatcher = questions::dispatcher_for(backend, &recorder);
-    if !questions::destination_ok(&to, dispatcher.as_deref()) {
+    // A destination routed on the fleet tree is recorded as such, so a
+    // later read applies it from what the entry says.
+    if routed.on_tree && !matches!(to, Recipient::Person(_)) {
+        subject.insert(
+            "route".to_string(),
+            serde_json::Value::String(questions::ROUTED_ON_TREE.to_string()),
+        );
+    } else if !questions::destination_ok(&to, dispatcher.as_deref()) {
         refuse(
             COMMAND,
             &DecisionError::invalid(
@@ -2015,16 +2210,14 @@ pub fn handle_readdress(
                     Some(d) => format!(
                         "a pass-up goes to a person or to the recording session's dispatcher: \
                          '{recorder}' may pass a question to person:<handle> or session:{d}, \
-                         not '{}'",
-                        args.to
+                         not '{to_text}'"
                     ),
                     None => format!(
                         "a pass-up goes to a person or to the recording session's dispatcher: \
                          '{recorder}' has no recorded dispatcher, so it may pass a question \
-                         only to person:<handle>, not '{}'; while the run of '{name}' holds \
-                         twenty questions waiting on a person, '{recorder}' can only answer it \
-                         itself, or leave it waiting until that run closes one",
-                        args.to
+                         only to person:<handle>, not '{to_text}'; while the run of '{name}' \
+                         holds twenty questions waiting on a person, '{recorder}' can only \
+                         answer it itself, or leave it waiting until that run closes one"
                     ),
                 },
             ),

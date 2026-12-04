@@ -1030,7 +1030,7 @@ pub fn open_fleet_with(
     if let Backend::Cloud(cloud) = backend {
         let targets: BTreeSet<String> = candidates(&index, backend, &members, &want)
             .iter()
-            .map(|b| b.session.id.clone())
+            .map(|(b, _)| b.session.id.clone())
             .collect();
         let mut added = false;
         for target in targets {
@@ -1054,13 +1054,13 @@ pub fn open_fleet_with(
     }
 
     let mut open = candidates(&index, backend, &members, &want);
-    open.sort_by(|a, b| questions::order_key(a).cmp(&questions::order_key(b)));
+    open.sort_by(|(a, _), (b, _)| questions::order_key(a).cmp(&questions::order_key(b)));
     let now = std::time::SystemTime::now();
     let items = open
         .iter()
-        .map(|b| {
+        .map(|(b, waiting_on)| {
             let node = members.get(b.session.name.as_str()).copied();
-            item(backend, b, node, &want, now, &clock)
+            item(backend, b, node, waiting_on, now, &clock)
         })
         .collect();
     Combined { items, unread }
@@ -1099,13 +1099,15 @@ fn position_node(backend: &Backend, name: &str, prefix: &str, machine: &str) -> 
 }
 
 /// The open questions of `index` raised in a member of the tree, matched
-/// by name and session id, that wait on `want` now. Each once.
+/// by name and session id, that wait now on `want` or on a session or
+/// anchor of the tree (a question routed to the raiser's owner, or passed
+/// up to a manager), each with the recipient it waits on. Each once.
 fn candidates<'i>(
     index: &'i Index,
     backend: &Backend,
     members: &BTreeMap<&str, &Node>,
     want: &Recipient,
-) -> Vec<&'i DecisionBody> {
+) -> Vec<(&'i DecisionBody, Recipient)> {
     let runs = Runs::new(backend);
     let mut seen = BTreeSet::new();
     questions::decisions(index)
@@ -1116,7 +1118,13 @@ fn candidates<'i>(
         })
         .filter(|b| seen.insert((b.session.id.clone(), b.id.clone())))
         .filter(|b| is_open(index, &runs, b))
-        .filter(|b| addressees(index, &runs, b).last() == Some(want))
+        .filter_map(|b| {
+            let now = addressees(index, &runs, b).pop()?;
+            let listed = &now == want
+                || matches!(&now, Recipient::Session(n) | Recipient::Anchor(n)
+                    if members.contains_key(n.as_str()));
+            listed.then_some((b, now))
+        })
         .collect()
 }
 
@@ -1165,7 +1173,7 @@ fn item(
     backend: &Backend,
     b: &DecisionBody,
     node: Option<&Node>,
-    want: &Recipient,
+    waiting_on: &Recipient,
     now: std::time::SystemTime,
     clock: &Clock,
 ) -> Value {
@@ -1179,7 +1187,7 @@ fn item(
         "raised_by": b.session.name,
         "machine": node.map_or_else(|| MACHINE_NOT_KNOWN.to_string(), |n| n.machine.clone()),
         "age_seconds": age_seconds,
-        "waiting_on": label(want),
+        "waiting_on": label(waiting_on),
         "kind": Value::Null,
         "raiser_ended": node.is_some_and(|n| raiser_ended(backend, n, clock)),
         "key": Value::Null,
@@ -1188,8 +1196,9 @@ fn item(
 }
 
 /// Whether the session `node` names has ended: a workflow that was
-/// cancelled, or an anchor whose close session is there, on this host for
-/// the position and in the bucket beside it for every other node.
+/// cancelled, or an anchor whose close session is there on this host for
+/// the position, and for every other node whose close marker naming its
+/// session id (or close session) is in the bucket beside it.
 fn raiser_ended(backend: &Backend, node: &Node, clock: &Clock) -> bool {
     if node.cancelled {
         return true;
@@ -1203,8 +1212,15 @@ fn raiser_ended(backend: &Backend, node: &Node, clock: &Clock) -> bool {
     }
     match backend {
         Backend::Cloud(cloud) => {
+            let marker = crate::session::fleet::closed_key(&node.prefix, &node.name);
+            let marked = matches!(
+                get(cloud, clock, &marker, crate::session::fleet::MAX_CLOSED_BYTES),
+                Ok(Some(b)) if node.session_id.as_deref().is_some_and(|id| {
+                    crate::session::fleet::closes_session(&b, id)
+                })
+            );
             let key = format!("{}/{closed}/{}", node.prefix, state_file_name(&closed));
-            matches!(get(cloud, clock, &key, 1), Ok(Some(_)))
+            marked || matches!(get(cloud, clock, &key, 1), Ok(Some(_)))
         }
         Backend::Local(_) => false,
     }

@@ -799,7 +799,9 @@ fn an_anchor_is_a_position_like_a_session() {
     env.init_env(&held, "h", &[]);
     env.init("x", &[]);
     env.escalate("w", "q1", "session:x");
-    env.escalate("h", "q2", "session:x");
+    // An anchor holds h, so its named recipient must be in lead's tree:
+    // x is not, and a person is taken anywhere.
+    env.escalate("h", "q2", "person:owner");
     env.escalate("x", "q3", &format!("anchor:{lead}"));
 
     let at_lead = env.at(&lead);
@@ -911,7 +913,8 @@ fn a_held_session_with_its_own_dispatcher_is_below_both() {
     env.init("x", &[]);
     let held = [("KOTO_ANCHOR", lead.as_str())];
     env.init_env(&held, "hd", &["--dispatched-by", "boss"]);
-    env.escalate("hd", "q1", "session:x");
+    // hd is held by lead, so x, outside lead's tree, isn't taken.
+    env.escalate("hd", "q1", "person:owner");
 
     for position in [lead.as_str(), "boss"] {
         let qs = env.at(position);

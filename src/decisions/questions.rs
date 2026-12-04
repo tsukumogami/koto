@@ -55,14 +55,13 @@ pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
 pub const PERSON_LIMIT: usize = 20;
 
 pub use koto_session_reader::decisions::questions::{
-    addressed_to, addressees, destination_ok, gone_question_answer, history_labels, identity,
-    is_question, label, label_of, may_pass, need_of, person_handle, person_in_effect, question_of,
-    raised_by, reasons, recipient_of, resolve, settle_basis, unsettleable, verified_person,
-    waits_on_session, Judged, QuestionHost, Resolution, Runs,
+    addressed_to, addressees, destination_kept, destination_ok, gone_question_answer,
+    history_labels, identity, is_question, label, label_of, may_pass, need_of, person_handle,
+    person_in_effect, question_of, raised_by, reasons, recipient_of, resolve, settle_basis,
+    unsettleable, verified_person, waits_on_session, Judged, QuestionHost, Resolution, Runs,
+    ROUTED_ON_TREE,
 };
-pub(crate) use koto_session_reader::decisions::questions::{
-    order_key, recorded_dispatcher, same, subject_str,
-};
+pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
 /// koto's host reads for the question rules: its run chain and its
 /// host-local verified notes.
@@ -213,8 +212,7 @@ pub(crate) fn judge_resolved(index: &Index, body: &DecisionBody, r: &Resolution)
             governs: None,
         };
     }
-    let destination =
-        recipient_of(body).is_some_and(|to| !destination_ok(&to, recorded_dispatcher(body)));
+    let destination = recipient_of(body).is_some_and(|to| !destination_kept(body, &to));
     EntryJudgment {
         counted: false,
         reason: Some(if destination {

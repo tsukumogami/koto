@@ -44,6 +44,7 @@ pub mod precedent;
 pub mod prompt;
 pub mod questions;
 pub mod read;
+pub mod route;
 pub mod standing;
 pub mod store;
 
@@ -90,6 +91,18 @@ pub mod codes {
     /// children pointer is owed and the bucket answers: the next koto
     /// command run in the session writes it.
     pub const POINTER_OWED: &str = "pointer_owed";
+    /// A raise or pass-up named a session or anchor outside the tree the
+    /// recording session sits in.
+    pub const RECIPIENT_OUTSIDE_TREE: &str = "recipient_outside_tree";
+    /// A raise or pass-up named a session or anchor no session answers to,
+    /// in this host's store or in the bucket beside the tree.
+    pub const RECIPIENT_UNKNOWN: &str = "recipient_unknown";
+    /// A raise or pass-up named no recipient, and every dispatcher above
+    /// the recording session has ended with no live successor.
+    pub const NO_LIVE_OWNER: &str = "no_live_owner";
+    /// The sessions routing has to read couldn't be read; nothing was
+    /// decided and nothing was written.
+    pub const ROUTING_UNREADABLE: &str = "routing_unreadable";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names

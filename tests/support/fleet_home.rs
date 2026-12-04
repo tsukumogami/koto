@@ -107,16 +107,21 @@ impl Home {
     /// Open the anchor for harness session `harness` with `env` set, and
     /// return its name.
     pub fn anchor(&self, harness: &str, env: &[(&str, &str)]) -> String {
-        let out = self.run_env(
-            env,
-            &[
-                "session",
-                "anchor",
-                "open",
-                &format!("--harness-session={harness}"),
-                "--source=startup",
-            ],
-        );
+        self.anchor_with(harness, env, &[])
+    }
+
+    /// [`Home::anchor`] with `extra` arguments to the open.
+    pub fn anchor_with(&self, harness: &str, env: &[(&str, &str)], extra: &[&str]) -> String {
+        let harness_arg = format!("--harness-session={harness}");
+        let mut args = vec![
+            "session",
+            "anchor",
+            "open",
+            harness_arg.as_str(),
+            "--source=startup",
+        ];
+        args.extend_from_slice(extra);
+        let out = self.run_env(env, &args);
         assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
         out.stdout
             .lines()
@@ -137,9 +142,11 @@ impl Home {
         )
     }
 
-    /// Raise a question to `recipient` in `session`; its identity.
-    pub fn raise(&self, session: &str, question: &str, recipient: &str) -> String {
-        let q = self.ok(&[
+    /// Raise a question in `session`, to `recipient` when one is named.
+    pub fn raise_run(&self, session: &str, question: &str, recipient: Option<&str>) -> Out {
+        let q = format!("question={question}");
+        let text = format!("text={question}?");
+        let mut args = vec![
             "decisions",
             "record",
             session,
@@ -148,14 +155,30 @@ impl Home {
             "--outcome",
             "escalated",
             "--subject",
-            &format!("question={question}"),
+            q.as_str(),
             "--subject",
-            &format!("text={question}?"),
-            "--subject",
-            &format!("recipient={recipient}"),
+            text.as_str(),
             "--by",
             "session",
-        ]);
+        ];
+        let to = recipient.map(|r| format!("recipient={r}"));
+        if let Some(to) = &to {
+            args.extend(["--subject", to.as_str()]);
+        }
+        self.run(&args)
+    }
+
+    /// Raise a question to `recipient` in `session`; its identity.
+    pub fn raise(&self, session: &str, question: &str, recipient: &str) -> String {
+        self.raise_to(session, question, Some(recipient))
+    }
+
+    /// Raise a question in `session`, to `recipient` when one is named;
+    /// its identity.
+    pub fn raise_to(&self, session: &str, question: &str, recipient: Option<&str>) -> String {
+        let out = self.raise_run(session, question, recipient);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        let q = out.json();
         format!(
             "{}/{}",
             q["decision"]["session"]["id"].as_str().unwrap(),
@@ -275,6 +298,35 @@ impl Home {
             &[("KOTO_ANCHOR", anchor)],
             &["init", name, "--template", template.to_str().unwrap()],
         );
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    }
+
+    /// Close the anchors of harness session `harness`, opened with
+    /// `--observed-key key`.
+    pub fn close(&self, harness: &str, key: &str) {
+        let out = self.run(&[
+            "session",
+            "anchor",
+            "close",
+            &format!("--key={key}"),
+            &format!("--harness-session={harness}"),
+        ]);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.stdout.trim(), "closed=1", "{}", out.stderr);
+    }
+
+    /// Record that `successor` continues `pred`, which lives in workspace
+    /// `pred_prefix`.
+    pub fn continues(&self, successor: &str, pred: &str, pred_prefix: &str) {
+        let out = self.run(&[
+            "session",
+            "link",
+            successor,
+            "--continues",
+            pred,
+            "--continues-from",
+            pred_prefix,
+        ]);
         assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     }
 }

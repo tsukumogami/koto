@@ -440,6 +440,72 @@ fn try_write_pointer(backend: &Backend, anchor: &str) -> PointerWrite {
 }
 
 // ---------------------------------------------------------------------
+// The close marker
+// ---------------------------------------------------------------------
+
+/// Where an anchor's close is published beside it, under its `ctx/`.
+///
+/// A close session lives in the closing host's store only, so a host
+/// reading the tree from elsewhere learns that an anchor ended from this
+/// marker: `<prefix>/<anchor>/ctx/koto/closed`, body [`ClosedBody`].
+pub const CLOSED_AREA: &str = "koto/closed";
+
+/// The largest close marker body a reader takes.
+pub const MAX_CLOSED_BYTES: usize = 4 * 1024;
+
+/// A close marker's body: the closed anchor's session id, so a later
+/// anchor of the same name isn't taken for closed, and where and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedBody {
+    pub v: u32,
+    pub anchor_session_id: String,
+    pub machine: String,
+    pub at: String,
+}
+
+/// The close marker key of anchor `name` at `prefix`.
+pub fn closed_key(prefix: &str, name: &str) -> String {
+    format!("{prefix}/{name}/ctx/{CLOSED_AREA}")
+}
+
+/// Whether close marker `bytes` records the close of the anchor whose
+/// session id is `session_id`.
+pub fn closes_session(bytes: &[u8], session_id: &str) -> bool {
+    bytes.len() <= MAX_CLOSED_BYTES
+        && serde_json::from_slice::<ClosedBody>(bytes)
+            .is_ok_and(|b| b.v == POINTER_VERSION && b.anchor_session_id == session_id)
+}
+
+/// Publish that `anchor`, closed in this host's store, has ended: a
+/// create-only PUT of its close marker that leaves one already there as it
+/// is. Nothing to do without a bucket. A failure returns its reason for the
+/// caller to report; running the close again writes it then.
+pub fn publish_closed(backend: &Backend, anchor: &str) -> Result<(), String> {
+    let Backend::Cloud(cloud) = backend else {
+        return Ok(());
+    };
+    let (header, _) = backend
+        .read_events_local(anchor)
+        .map_err(|e| format!("reading '{anchor}' failed: {e:#}"))?;
+    let prefix = cloud.home(anchor);
+    if !is_workspace_prefix(&prefix) || !is_session_name(anchor) {
+        return Err(format!(
+            "the close marker for '{anchor}' can't be built: a prefix or a name doesn't check out"
+        ));
+    }
+    let body = ClosedBody {
+        v: POINTER_VERSION,
+        anchor_session_id: header.session_id,
+        machine: crate::session::version::machine_name(),
+        at: crate::engine::types::now_iso8601(),
+    };
+    let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    cloud
+        .fleet_create_checked(&closed_key(&prefix, anchor), &bytes)
+        .map(|_| ())
+}
+
+// ---------------------------------------------------------------------
 // Owed pointers, the ensure step and the store migration
 // ---------------------------------------------------------------------
 
