@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # check-release-required-checks_test.sh - tests for check-release-required-checks.sh
-#
 # Runs the check on the repository's own workflows first, then on fixture
 # workflow directories built in a scratch directory: a renamed job, a
 # path-filtered workflow, a pull-request-only workflow, a tag-only push, a
 # shared name, an empty list, matrix names (appended and substituted), a
-# matrix built from an expression, and an unreadable caller.
+# matrix built from an expression, an unreadable caller, and the
+# "<file>: <name>" lines the release dispatches: a path-filtered workflow
+# with workflow_dispatch, one without it, a missing file, a job of another
+# file, and a job whose if: skips it on a dispatch.
 #
 # Usage: bash scripts/check-release-required-checks_test.sh (from the repository root)
 # Needs yq (mikefarah v4) and jq.
+# Fixture workflows hold literal ${{ }} on purpose.
+# shellcheck disable=SC2016
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -67,8 +71,7 @@ jobs:
 
 # --- the repository's own list --------------------------------------------
 root=$(cd "$here/.." && pwd)
-out=$(cd "$root" && bash "$check" 2>&1)
-if [ $? -eq 0 ]; then pass "the repository's own list matches its always-run push jobs"
+if out=$(cd "$root" && bash "$check" 2>&1); then pass "the repository's own list matches its jobs"
 else fail "the repository's own list: $out"; fi
 
 # --- fixtures ----------------------------------------------------------------
@@ -144,6 +147,55 @@ d=$(fixture broken 'Tests')
 printf '%s\n' "$always_push" >"$d/ci.yml"
 printf 'jobs: [unclosed\n' >"$d/bad.yml"
 expect "an unreadable workflow is exit 2, never a pass" 2 "cannot read" "$d"
+
+# --- "<file>: <name>" lines: the release dispatches <file> -------------------
+filtered_dispatch='on:
+  push:
+    branches: [main]
+    paths: ["**/*.go"]
+  workflow_dispatch:
+jobs:
+  test:
+    name: Test
+    strategy: {matrix: {os: [ubuntu-latest]}}
+    runs-on: x
+    steps: [{run: "true"}]
+  mac:
+    name: "Mac ${{ matrix.shard }}"
+    if: github.event_name == '"'"'push'"'"' || github.event_name == '"'"'workflow_dispatch'"'"' || github.event.pull_request.draft == false
+    strategy: {matrix: {shard: [1, 2]}}
+    runs-on: x
+    steps: [{run: "true"}]
+  pr-only:
+    name: PR Only
+    if: github.event_name == '"'"'pull_request'"'"'
+    runs-on: x
+    steps: [{run: "true"}]'
+
+d=$(fixture dispatch 'test.yml: Test (ubuntu-latest)\ntest.yml: Mac 1\ntest.yml: Mac 2')
+printf '%s\n' "$filtered_dispatch" >"$d/test.yml"
+expect "a path-filtered workflow with workflow_dispatch counts on a test.yml: line" 0 - "$d"
+
+d=$(fixture dispatchbare 'Test (ubuntu-latest)')
+printf '%s\n' "$filtered_dispatch" >"$d/test.yml"
+expect "the same job as a bare name is still held to always-run push" 1 "^unknown: 'Test \\(ubuntu-latest\\)'" "$d"
+
+d=$(fixture nodispatch 'ci.yml: Tests')
+printf '%s\n' "$always_push" >"$d/ci.yml"
+expect "a workflow with no workflow_dispatch can't be dispatched" 1 "^undispatchable: 'ci.yml: Tests'" "$d"
+
+d=$(fixture nofile 'gone.yml: Test')
+printf '%s\n' "$filtered_dispatch" >"$d/test.yml"
+expect "a line naming a workflow file that doesn't exist is unknown" 1 "^unknown: 'gone.yml: Test' names gone.yml" "$d"
+
+d=$(fixture wrongfile 'test.yml: Tests')
+printf '%s\n' "$filtered_dispatch" >"$d/test.yml"
+printf '%s\n' "$always_push" >"$d/ci.yml"
+expect "a job of another workflow is unknown on a test.yml: line" 1 "^unknown: 'test.yml: Tests' is not a job of test.yml" "$d"
+
+d=$(fixture skipdispatch 'test.yml: PR Only')
+printf '%s\n' "$filtered_dispatch" >"$d/test.yml"
+expect "a job whose if: tests the event without workflow_dispatch is skipped on a dispatch" 1 "^skipped-on-dispatch: 'test.yml: PR Only'" "$d"
 
 if [ "$failures" -eq 0 ]; then
   echo "check-release-required-checks_test: all cases passed"

@@ -7,10 +7,20 @@
 # would refuse every release; a name two jobs share collapses to whichever
 # finished last. This check fails on either before the list reaches a release.
 #
-# A listed name must be the check-run name of a job in a workflow that runs on
-# every push to main: a push trigger that covers main, with no paths or
+# A list line is either a bare check name or "<workflow file>: <check name>".
+#
+# A bare name must be the check-run name of exactly one job in a workflow that
+# runs on every push to main: a push trigger that covers main, with no paths or
 # paths-ignore filter. A pull request's own checks never run on the merge
 # commit, and a path-filtered workflow skips some commits, so neither counts.
+#
+# A "<file>: <name>" line lets the release dispatch <file> on the release
+# commit when the check is missing there, so the workflow may be
+# path-filtered. <file> must exist in the workflows directory and have a
+# workflow_dispatch trigger, <name> must be the check-run name of exactly one
+# of its jobs, and that job's `if:`, when it tests github.event_name, must
+# name workflow_dispatch, or the dispatched run would skip it.
+#
 # Check-run names are worked out as GitHub does: the job's name (its id when it
 # has none), and for a matrix job one name per combination, either with the
 # matrix values substituted into the name or appended in parentheses. A name
@@ -22,8 +32,10 @@
 # Usage: scripts/check-release-required-checks.sh [caller] [workflows-dir]
 #   caller defaults to .github/workflows/prepare-release.yml,
 #   workflows-dir to the caller's directory.
-# Exit: 0 every name matches exactly one job; 1 a name fails (each printed);
+# Exit: 0 every line matches exactly one job; 1 a line fails (each printed);
 # 2 usage, or a file yq can't read. Needs yq (mikefarah v4) and jq.
+# The jq program and the workflow text hold literal ${{ }} on purpose.
+# shellcheck disable=SC2016
 set -euo pipefail
 
 caller=${1:-.github/workflows/prepare-release.yml}
@@ -48,18 +60,18 @@ if ! list=$(yq -o=json '.' "$caller" | jq -r '
   exit 2
 fi
 
-names=()
+lines=()
 while IFS= read -r line; do
   line=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-  [ -n "$line" ] && names+=("$line")
+  [ -n "$line" ] && lines+=("$line")
 done <<<"$list"
 
-if [ "${#names[@]}" -eq 0 ]; then
+if [ "${#lines[@]}" -eq 0 ]; then
   echo "empty: $caller passes no required-checks, so the release gate is off"
   exit 1
 fi
 
-# Every check-run name produced by an always-run push workflow, one per line.
+# One line per job of a workflow: "<always-run push 0|1>\t<dispatchable 0|1>\t<if>\t<check-run name>".
 # Unknowable names (still holding an expression) are dropped.
 JQ_JOBS='
 def on_obj:
@@ -91,37 +103,85 @@ def subst($c):
   reduce ($c | to_entries[]) as $e (.;
     gsub("\\$\\{\\{\\s*matrix\\." + $e.key + "\\s*\\}\\}"; ($e.value | tostring)));
 (.on | on_obj) as $on
-| if ($on | has("push")) and ($on.push | covers_main) then
-    .jobs | to_entries[] | select(.value.uses == null)
-    | (.value.name // .key) as $n
-    | combos(.value.strategy.matrix) as $cs
-    | $cs[] as $c
-    | if $c == null then $n
-      elif ($n | test("\\$\\{\\{")) then ($n | subst($c))
-      else "\($n) (\([$c[] | tostring] | join(", ")))"
-      end
-    | select(test("\\$\\{\\{") | not)
-  else empty end'
+| (if ($on | has("push")) and ($on.push | covers_main) then 1 else 0 end) as $always
+| (if ($on | has("workflow_dispatch")) then 1 else 0 end) as $disp
+| .jobs | to_entries[] | select(.value.uses == null)
+| (.value.name // .key) as $n
+| ((.value.if // "") | tostring | gsub("[\t\n]"; " ")) as $if
+| combos(.value.strategy.matrix) as $cs
+| $cs[] as $c
+| (if $c == null then $n
+   elif ($n | test("\\$\\{\\{")) then ($n | subst($c))
+   else "\($n) (\([$c[] | tostring] | join(", ")))"
+   end) as $name
+| select($name | test("\\$\\{\\{") | not)
+| "\($always)\t\($disp)\t\($if)\t\($name)"'
 
-produced=""
+# jobs_of <file>: the job lines of one workflow file.
+jobs_of() {
+  yq -o=json '.' "$1" | jq -r "$JQ_JOBS"
+}
+
+always=""
 for wf in "$dir"/*.yml "$dir"/*.yaml; do
   [ -f "$wf" ] || continue
-  if ! out=$(yq -o=json '.' "$wf" | jq -r "$JQ_JOBS"); then
+  if ! out=$(jobs_of "$wf"); then
     echo "check-release-required-checks: cannot read $wf" >&2
     exit 2
   fi
-  [ -n "$out" ] && produced+="$out"$'\n'
+  [ -n "$out" ] || continue
+  always+=$(printf '%s\n' "$out" | awk -F '\t' '$1 == 1 { print $4 }')$'\n'
 done
 
 fail=0
-for n in "${names[@]}"; do
-  count=$(printf '%s' "$produced" | grep -cxF -- "$n" || true)
+for l in "${lines[@]}"; do
+  # The same split the release's runner makes: a workflow file, a colon,
+  # at least one space, then the check name.
+  wf=$(printf '%s\n' "$l" | sed -n 's/^\([A-Za-z0-9._-]*\.ya*ml\):[[:space:]][[:space:]]*.*$/\1/p')
+  if [ -z "$wf" ]; then
+    count=$(printf '%s' "$always" | grep -cxF -- "$l" || true)
+    if [ "$count" -eq 0 ]; then
+      echo "unknown: '$l' is not a job of any workflow that runs on every push to main"
+      fail=1
+    elif [ "$count" -gt 1 ]; then
+      echo "ambiguous: '$l' is the name of $count always-run push jobs; the gate would read only the newest"
+      fail=1
+    fi
+    continue
+  fi
+  name=$(printf '%s\n' "$l" | sed 's/^[A-Za-z0-9._-]*\.ya*ml:[[:space:]]*//')
+  if [ ! -f "$dir/$wf" ]; then
+    echo "unknown: '$l' names $wf, which is not a workflow in $dir"
+    fail=1
+    continue
+  fi
+  if ! out=$(jobs_of "$dir/$wf"); then
+    echo "check-release-required-checks: cannot read $dir/$wf" >&2
+    exit 2
+  fi
+  if [ "$(printf '%s\n' "$out" | awk -F '\t' 'NR == 1 { print $2 }')" != 1 ]; then
+    echo "undispatchable: '$l' names $wf, which has no workflow_dispatch trigger, so the release can't run it"
+    fail=1
+    continue
+  fi
+  matches=$(printf '%s\n' "$out" | awk -F '\t' -v n="$name" '$4 == n')
+  count=$(printf '%s' "$matches" | grep -c . || true)
   if [ "$count" -eq 0 ]; then
-    echo "unknown: '$n' is not a job of any workflow that runs on every push to main"
+    echo "unknown: '$l' is not a job of $wf"
     fail=1
   elif [ "$count" -gt 1 ]; then
-    echo "ambiguous: '$n' is the name of $count always-run push jobs; the gate would read only the newest"
+    echo "ambiguous: '$l' is the name of $count jobs of $wf; the gate would read only the newest"
     fail=1
+  else
+    cond=$(printf '%s\n' "$matches" | awk -F '\t' '{ print $3 }')
+    case "$cond" in
+      *github.event_name*)
+        case "$cond" in
+          *workflow_dispatch*) ;;
+          *) echo "skipped-on-dispatch: '$l' is a job whose if: tests github.event_name without workflow_dispatch, so a dispatched $wf would skip it"
+             fail=1 ;;
+        esac ;;
+    esac
   fi
 done
 exit "$fail"

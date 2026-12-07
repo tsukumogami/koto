@@ -72,8 +72,9 @@ inline-evidence | pr,push | * | - | bash scripts/check-inline-evidence_test.sh
 # offline with nextest hidden, so it needs cargo, which the job installs.
 run-tests-test | pr,push | * | - | bash scripts/run-tests_test.sh
 
-# Every name prepare-release.yml passes to the release gate as a required
-# check is a job of a workflow that runs on each push to main, and no two
+# Every line prepare-release.yml passes to the release gate as a required
+# check names one job: a bare name a job of a workflow that runs on each
+# push to main, a "<file>: <name>" line a job of a dispatchable <file>; no two
 # such jobs share it. The test runs the check on the tree first, then on its
 # fixtures. Needs yq and jq, which the runner image has.
 release-required-checks | pr,push | * | - | bash scripts/check-release-required-checks_test.sh

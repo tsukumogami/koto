@@ -24,6 +24,15 @@ on:
 
 jobs:
   release:
+    # github.token is used only by the release's required-checks step: it
+    # reads the release commit's check runs and statuses, and re-runs the
+    # failed jobs of a required check that failed there (actions: write).
+    # The tag and push use RELEASE_PAT.
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      statuses: read
     uses: tsukumogami/shirabe/.github/workflows/release.yml@v0.65.0
     with:
       version: ${{ inputs.version }}
@@ -31,15 +40,17 @@ jobs:
       ref: ${{ inputs.ref }}
       dry-run: ${{ inputs.dry-run }}
       # The checks that must be green on the release commit before anything
-      # is stamped, tagged or pushed, dry-run included. The gate reads the
-      # newest result of each name on that exact commit and never re-runs
-      # one; a name that is missing, pending or not a success refuses the
-      # release. A squash-merge commit on main carries only the check runs of
-      # push, schedule and dispatch runs, so this lists every job of
-      # validate.yml, which runs on each push to main with no path filter.
+      # is stamped, tagged or pushed. One already green there is reused and
+      # one still running is waited on; one that failed or was cancelled has
+      # its failed jobs re-run, and the release goes on only once it is
+      # green on that same commit. A dry run only reads, and names what a
+      # release would re-run. A squash-merge commit on main carries only the
+      # check runs of push, schedule and dispatch runs, so this lists every
+      # job of validate.yml, which runs on each push to main with no path
+      # filter; that is why the names need no "validate.yml:" prefix, which
+      # would let the release dispatch a workflow the commit never ran.
       # benches.yml is left out: its jobs are reporting-only and exit 0 on a
-      # threshold breach. The default workflow token is read-all, which gives
-      # the gate the checks: read and statuses: read it needs.
+      # threshold breach.
       # scripts/check-release-required-checks.sh (in static-checks) fails when
       # a name here stops matching an always-run push job.
       required-checks: |
