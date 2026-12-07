@@ -7,7 +7,9 @@
 # matrix built from an expression, an unreadable caller, and the
 # "<file>: <name>" lines the release dispatches: a path-filtered workflow
 # with workflow_dispatch, one without it, a missing file, a job of another
-# file, and a job whose if: skips it on a dispatch.
+# file, and jobs whose if: could skip them on a dispatch (an event test
+# without workflow_dispatch, a gate on another job's output, a !=
+# comparison) beside a gated job that lets a dispatch through.
 #
 # Usage: bash scripts/check-release-required-checks_test.sh (from the repository root)
 # Needs yq (mikefarah v4) and jq.
@@ -170,6 +172,26 @@ jobs:
     name: PR Only
     if: github.event_name == '"'"'pull_request'"'"'
     runs-on: x
+    steps: [{run: "true"}]
+  filter:
+    runs-on: x
+    steps: [{run: "true"}]
+  gated:
+    name: Gated
+    needs: filter
+    if: ${{ needs.filter.outputs.code == '"'"'true'"'"' }}
+    runs-on: x
+    steps: [{run: "true"}]
+  gated-dispatch:
+    name: Gated Dispatch
+    needs: filter
+    if: ${{ github.event_name == '"'"'workflow_dispatch'"'"' || needs.filter.outputs.code == '"'"'true'"'"' }}
+    runs-on: x
+    steps: [{run: "true"}]
+  negated:
+    name: Negated
+    if: github.event_name != '"'"'workflow_dispatch'"'"'
+    runs-on: x
     steps: [{run: "true"}]'
 
 d=$(fixture dispatch 'test.yml: Test (ubuntu-latest)\ntest.yml: Mac 1\ntest.yml: Mac 2')
@@ -196,6 +218,18 @@ expect "a job of another workflow is unknown on a test.yml: line" 1 "^unknown: '
 d=$(fixture skipdispatch 'test.yml: PR Only')
 printf '%s\n' "$filtered_dispatch" >"$d/test.yml"
 expect "a job whose if: tests the event without workflow_dispatch is skipped on a dispatch" 1 "^skipped-on-dispatch: 'test.yml: PR Only'" "$d"
+
+d=$(fixture skipgated 'test.yml: Gated')
+printf '%s\n' "$filtered_dispatch" >"$d/test.yml"
+expect "a job gated only on another job's output can be skipped on a dispatch" 1 "^skipped-on-dispatch: 'test.yml: Gated'" "$d"
+
+d=$(fixture gateddispatch 'test.yml: Gated Dispatch')
+printf '%s\n' "$filtered_dispatch" >"$d/test.yml"
+expect "a gated job whose if: lets a dispatch through counts" 0 - "$d"
+
+d=$(fixture skipnegated 'test.yml: Negated')
+printf '%s\n' "$filtered_dispatch" >"$d/test.yml"
+expect "a job whose if: excludes workflow_dispatch is skipped on a dispatch" 1 "^skipped-on-dispatch: 'test.yml: Negated'" "$d"
 
 if [ "$failures" -eq 0 ]; then
   echo "check-release-required-checks_test: all cases passed"
