@@ -168,6 +168,18 @@ changes. A store koto can't write is refused with exit 3 and
 `store_unreadable`, and no record changes. Two sets for the same session never
 interleave: the record holds one of them whole.
 
+**R2a. A person setter is checked inside an agent session.** A set run inside
+an agent session (the environment carries an id-shaped `CLAUDE_CODE_SESSION_ID`
+or a `KOTO_ANCHOR`, koto's existing test for one) with setter `person` is
+refused with exit 2 and `person_turn_required`, and no record changes, unless
+the set targets that session's own chain and the latest prompt in its
+transcript is labelled a person's. koto refuses when it can't be sure: the
+transcript is missing, unreadable, over 8 MiB or not a Claude transcript, or
+the latest prompt is a task notification, a message from another session or a
+self-wake. The check reads origin labels and times, never message text. A set
+with setter `agent` is never refused by this rule, and a set run outside any
+agent session is taken as a person at a shell.
+
 **R3. Reading the mode.** A koto command reads one session's mode by runner id
 and prints one JSON object: `v` (`1`), `runner_id`, `recorded` (`true` or
 `false`), `source` (`koto` when the answer is koto's record, `caller` when it
@@ -328,6 +340,13 @@ passes only if every run holds.
   for a runner id with no anchor exits 2 with `no_anchor`; a set against a
   session directory made read-only exits 3 with `store_unreadable`; none
   changes the record.
+- [ ] Inside an agent session, a set with setter `person` on the session's own
+  chain succeeds when its transcript's latest prompt is labelled a person's,
+  and exits 2 with `person_turn_required`, changing nothing, when that prompt
+  is a task notification, a message from another session or a self-wake, when
+  the transcript is missing or unreadable, or when the set targets another
+  session's chain; a set with setter `agent` succeeds in each case, and a set
+  with setter `person` and neither variable in the environment succeeds.
 - [ ] Two sets for one session racing with different values leave a record
   equal to one of them in every field.
 - [ ] A set by one process is returned by a read in a new process started
@@ -417,9 +436,10 @@ passes only if every run holds.
 - Building any of it in this scoping phase. Documents only.
 - shirabe skills reading or setting the mode at their decision points, and how
   a skill tells that a person typed a turn; that is separate downstream work.
-- koto verifying that a `person` attribution came from a turn a person typed.
-  koto records the attribution its caller states; the rule that only a person
-  may switch a session to interactive belongs to the callers.
+- koto verifying a `person` attribution made outside any agent session, or
+  telling a prompt the watcher delivered from one a person typed (that needs
+  the watcher's own records, which koto doesn't read). R2a is the whole of
+  koto's check.
 - Answering, approving or dismissing any dialog on a session's behalf.
 - Telling a session its question was answered when the answer was given on
   another host, and waking it for an answer given after it left the dialog

@@ -48,7 +48,8 @@ neutrality check with the koto-user skill.
 - [ ] `koto session mode set <id> --mode auto --by agent --label route:test` on an anchored id exits 0 and prints the record it wrote: `v`, `runner_id`, `recorded: true`, `source: koto`, `mode: auto`, `set_by: agent`, the label, and a UTC `set_at` with milliseconds.
 - [ ] `koto session mode get <id>` run in a fresh process prints the same record.
 - [ ] `koto session mode get` on an anchored id with no record prints `recorded: false` and exits 0.
-- [ ] `koto session mode set` or `get` on an id with no anchor exits 2 with code `no_anchor`, and a bad mode or label exits 2 with `invalid_value`; neither writes anything.
+- [ ] `koto session mode set` on an id with no anchor exits 2 with code `no_anchor`, and `koto session mode get` on that id prints `recorded: false` and exits 0; neither writes anything.
+- [ ] `koto session mode set` with `--mode paused` or a label holding a character outside `[A-Za-z0-9._:-]` exits 2 with koto's `invalid_value` error object (not a usage error), and `get` shows the record unchanged.
 - [ ] `koto decisions waiting <id>` prints `anchored: true` and the held session's open question in `questions[]` by its identity, and an answered or withdrawn question no longer appears.
 - [ ] `koto decisions waiting` on an id with no anchor prints `anchored: false` with an empty list and exits 0.
 
@@ -60,22 +61,23 @@ neutrality check with the koto-user skill.
 
 ### Step 2: an agent can't record itself as a person
 
-**Goal**: An agent can't use `koto session mode set --by person` to switch its own session and get around the rule that only a person's turn may change it. Inside a harness session, koto accepts `--by person` only when the session's transcript shows the current turn began with a prompt a person typed, under the same rule the watcher's own person-turn check applies; a starting value is recorded once and never as a person.
+**Goal**: An agent can't use `koto session mode set --by person` to switch its own session as if a person did. Inside an agent session (an id-shaped `CLAUDE_CODE_SESSION_ID` or a `KOTO_ANCHOR` in the environment, koto's existing test), `--by person` is accepted only on that session's own chain and only when the latest prompt in its transcript is labelled a person's, as the PRD's R2a sets out. A starting value given to `get` is recorded once, never as a person.
 
 **Acceptance Criteria**:
-- [ ] Inside a harness session whose transcript's current turn began with a person-typed prompt, `set --by person` exits 0 and `get` shows `set_by: person`.
-- [ ] Inside a harness session whose current turn began with a tool result, a hook's injected text, or a resumed message, `set --by person` exits 2 with code `person_turn_required`, and `get` shows the record unchanged.
-- [ ] A harness session whose transcript can't be found or read refuses `set --by person` with `person_turn_required`, never accepting it.
-- [ ] Outside any harness session, `set --by person` exits 0 and records `set_by: person`.
-- [ ] `set --by agent` exits 0 in every one of the cases above.
-- [ ] `get --start-mode auto --start-by person --start-at <t>` on an unrecorded anchor records `set_by: starting-value` with label `starting-value:person` and `source: caller`, and a second `get` with a different starting value prints the first record unchanged.
-- [ ] Before the person-turn rule is coded, the step records in its PR which watcher rule it matched and where that rule is defined.
+- [ ] Inside an agent session whose transcript's latest prompt is labelled a person's, `set <own id> --by person` exits 0 and `get` shows `set_by: person`.
+- [ ] Inside an agent session whose latest prompt is a task notification, a message from another session or a self-wake, `set <own id> --by person` exits 2 with code `person_turn_required`, and `get` shows the record unchanged.
+- [ ] Inside an agent session whose transcript is missing, unreadable, over 8 MiB or not a Claude transcript, `set <own id> --by person` exits 2 with `person_turn_required`.
+- [ ] Inside an agent session, `set <another session's id> --by person` exits 2 with `person_turn_required`, whatever its own latest prompt.
+- [ ] With neither variable in the environment, `set <id> --by person` exits 0 and records `set_by: person`.
+- [ ] `set --by agent` exits 0 in every case above.
+- [ ] `get --start-mode auto --start-by person --start-at <t>` on an anchored id with no record records and prints `set_by: starting-value`, label `starting-value:person`, `source: koto`; a second `get` with a different starting value prints the first record unchanged.
+- [ ] The same `get` on an id with no anchor prints `recorded: false`, `source: caller` and the starting value's fields, and writes nothing.
 
-**Check**: `cargo test session_mode_person_turn` runs the cases above against fixture transcripts (a person-typed turn, a tool-result turn, a hook-injected turn, a resumed turn, a missing transcript) and with no harness environment; every case passes with the exit code and `get` output listed.
+**Check**: `cargo test session_mode_person_turn` runs the cases above against fixture transcripts (a person-labelled latest prompt, a task notification, a cross-session message, a self-wake, a missing file, an over-size file, a non-Claude file) with the environment set and cleared; every case passes with the exit code and `get` output listed.
 
 **Dependencies**: Step 1
 
-**Files**: `src/session/mode.rs`, `src/decisions/prompt.rs`, `src/cli/session_mode.rs`
+**Files**: `src/session/mode.rs`, `src/host_env.rs`, `src/cli/session_mode.rs`
 
 ### Step 3: the waiting read stays under two seconds on 5,000 sessions
 

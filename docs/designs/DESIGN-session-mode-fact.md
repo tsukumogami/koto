@@ -403,6 +403,10 @@ neutrality cleanup removes the one help mention of niwa.
   that takes these holders instead of looking each target up.
 - **`src/decisions/prompt.rs`** (edit). `find_record` and `read_call` become
   `pub(crate)` so the waiting read can find a call.
+- **`src/host_env.rs`** (edit). A `latest_prompt_is_person(transcript)` check
+  on origin labels and times, beside the existing agent-session test, so the
+  mode record and the reads both depend on `host_env` rather than on each
+  other.
 - **`src/decisions/session_reads.rs`** (new). `raisers(chain)` reads each
   anchor's `koto/holds/` pointers; `waiting(runner_id, call)` and
   `closed(runner_id, since, identity)` build `Index::bounded` over the raisers
@@ -553,25 +557,38 @@ id checks and read bounds the prompt check relies on today.
 mode set --by person` to switch its own session to auto and get its dialogs
 dismissed with nobody watching, and under final say that would get around the
 watcher's rule that an agent may change its own session's mode only in a turn
-a person typed. koto closes this at the source. When the caller runs inside a
-harness session (the environment names one, the same way the prompt check
-finds its transcript), `set --by person` is accepted only if that session's
-transcript shows the current turn began with a prompt a person typed, not a
-tool result, a hook's injected text or a resumed message, under the same rule
-the watcher's own person-turn check applies. Otherwise it's refused with exit
-2 and code `person_turn_required`, and nothing is written. Run from a
-terminal outside any harness session, `--by person` is taken as given, since
-that is a person at a shell. `--by agent` is never refused. Two further
+a person typed. koto closes this at the source, under the PRD's R2a. Inside
+an agent session, by koto's existing test for one (an id-shaped
+`CLAUDE_CODE_SESSION_ID` or a `KOTO_ANCHOR`), `set --by person` is accepted
+only when it targets that session's own chain and the latest prompt in the
+session's transcript, found by `find_record`, is labelled a person's.
+Otherwise it's refused with exit 2 and code `person_turn_required`, and
+nothing is written. The rule matches the watcher's in-session check on origin
+labels: a missing, unreadable, over-8-MiB or non-Claude transcript, or a
+latest prompt that is a task notification, a message from another session or
+a self-wake, is refused. It reads labels and times, never message text. Run
+outside any agent session, `--by person` is taken as given, since that is a
+person at a shell. `--by agent` is never refused.
+
+Two gaps remain and go to the contract owner. An agent can strip both
+variables from a command's environment and land in the outside-a-session
+branch; that is the same-user boundary, since such an agent can as easily
+write the anchor's file. And koto can't tell a prompt the watcher delivered (a
+retask or a continuation) from one a person typed without the watcher's own
+records, which koto doesn't read; the watcher's pre-record path already
+checks that before it calls koto. Two further
 mitigations stand: a starting value is always recorded as `starting-value`,
-never as the setter it names, so only a checked `set` records `person`; and an
-agent's first `get` with a starting value wins the create-once record, so
-under final say the adapter ranks a `starting-value` record below niwa's own
-record when the two disagree.
+never as the setter it names, so only a checked `set` records `person`. An
+agent's first `get` with a starting value can still win the create-once
+record; under the PRD's final-say rule koto's record stands, so whether the
+watcher should rank a `starting-value` record below its own goes to the
+contract owner as a proposal, not a rule here.
 
 Recording what koto can verify, an agent setter, and leaving the adapter to
 rank it below niwa's record was weighed and not taken: it would leave the
 forged switch on record for any reader that doesn't rank, and it would make
-koto's answer lose to niwa's exactly where final say is meant to apply. What
+koto's answer lose to the watcher's exactly where final say is meant to
+apply. What
 remains is a same-user process that forges the transcript itself, which is the
 trust boundary above.
 
