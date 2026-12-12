@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Accepted
+status: In Progress
 problem: |
   An agent session's mode, auto or interactive, has no home in koto. It lives
   only in a session watcher's private record, which a person or skill working
@@ -32,7 +32,7 @@ motivating_context: |
 
 ## Status
 
-Accepted
+In Progress
 
 Absorbed [BRIEF-session-mode-fact](docs/briefs/BRIEF-session-mode-fact.md); carried in Absorbed Brief.
 
