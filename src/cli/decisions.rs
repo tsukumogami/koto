@@ -267,8 +267,11 @@ fn check_person_limit(
 }
 
 /// Refuse a raise whose `links_to` names no question this machine's store
-/// holds: exit 2 naming the identity, and nothing is written.
-fn check_link(backend: &Backend, link: &str, command: &str) {
+/// holds and, under the cloud backend, none raised in the raiser's tree on
+/// any machine sharing the bucket
+/// ([`crate::decisions::fleet::question_in_tree`]): exit 2 naming the
+/// identity, and nothing is written.
+fn check_link(backend: &Backend, raiser: &str, link: &str, command: &str) {
     let (sid, did) = link.split_once('/').unwrap_or_default();
     let index = Index::scan(backend, false);
     let found = index.sessions().values().flatten().any(|e| {
@@ -276,19 +279,39 @@ fn check_link(backend: &Backend, link: &str, command: &str) {
             if b.session.id == sid && b.id == did
                 && crate::decisions::questions::is_question(b))
     });
-    if !found {
-        refuse(
-            command,
-            &DecisionError {
-                code: codes::DECISION_NOT_FOUND,
-                field: Some("subject.links_to".to_string()),
-                message: format!(
-                    "links_to '{link}' resolves to no question in this machine's store; nothing \
-                     was written"
-                ),
-            },
-        );
+    if found {
+        return;
     }
+    // A question raised on another machine sharing the bucket, in the
+    // raiser's tree: found through the tree, never a listing of the bucket.
+    let mut looked = "this machine's store";
+    let mut note = String::new();
+    if let Backend::Cloud(cloud) = backend {
+        looked = "this machine's store or the raiser's tree";
+        match crate::decisions::fleet::question_in_tree(cloud, backend, raiser, sid, did) {
+            Ok(lookup) if lookup.found => return,
+            Ok(lookup) if !lookup.unread.is_empty() => {
+                let parts: Vec<String> = lookup
+                    .unread
+                    .iter()
+                    .map(|u| format!("{} ({})", u.part, u.reason))
+                    .collect();
+                note = format!(" (parts of the tree not read: {})", parts.join("; "));
+            }
+            Ok(_) => {}
+            Err(e) => note = format!(" (the raiser's tree couldn't be read: {e})"),
+        }
+    }
+    refuse(
+        command,
+        &DecisionError {
+            code: codes::DECISION_NOT_FOUND,
+            field: Some("subject.links_to".to_string()),
+            message: format!(
+                "links_to '{link}' resolves to no question in {looked}{note}; nothing was written"
+            ),
+        },
+    );
 }
 
 /// Refuse a raise or pass-up recorded in `session` while a children
@@ -551,7 +574,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
     }
     if req.kind == "escalate" {
         if let Some(link) = subject.get("links_to").and_then(serde_json::Value::as_str) {
-            check_link(backend, link, COMMAND);
+            check_link(backend, name, link, COMMAND);
         }
         refuse_if_pointer_owed(backend, name, COMMAND);
         let named = subject
