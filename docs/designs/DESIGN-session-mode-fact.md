@@ -412,7 +412,7 @@ neutrality cleanup removes the one help mention of niwa.
   each open question against the call's input.
 - **`src/cli/session_mode.rs`** (new) and two subcommands in
   `src/cli/decisions.rs`. Parse, call the modules, print one object; map
-  errors to `no_anchor`, `invalid_value` (exit 2) and `store_unreadable`
+  errors to `no_anchor`, `invalid_value`, `person_turn_required` (exit 2) and `store_unreadable`
   (exit 3).
 - **Edits.** `src/cli/session_anchor.rs` drops "niwa" from the help of `koto
   session anchor correct`. A test walks every help text and every output and
@@ -516,8 +516,8 @@ boundary is the one koto already has for every session it keeps, and this
 design doesn't move it. What it does change is the stakes, since under final
 say koto's record decides whether a dialog is dismissed. That goes to niwa's
 contract owner with the five changes: a workspace that turns final say on
-trusts every same-user process on the host, and its own callers'
-attribution.
+trusts every same-user process on the host, including the harness transcripts
+koto checks a person turn against.
 
 **Values read back from disk.** Link targets, holds pointers and names in
 aimed records are read from files that a pull can bring from the bucket, so
@@ -549,18 +549,31 @@ runner's transcript, never joined onto a path, and the transcript is found and
 read through the existing `find_record` and `read_call`, which apply the same
 id checks and read bounds the prompt check relies on today.
 
-**Attribution through koto's commands.** An agent can run `koto session mode
-set` with `--by person`, or a first `get` with a starting value, to switch its
-own session to auto and get its dialogs dismissed with nobody watching. koto
-can't tell who typed the command. Two mitigations narrow it: a starting value
-is always recorded as `starting-value`, never as the setter it names, so only
-`set` can record `person`; and every record carries its label and time, so a
-change is visible in `get` and in niwa's view. The rest is residual and goes
-to niwa's contract owner: under final say, a same-user agent that calls `set`
-overrides niwa's rule on who may switch a session. With it goes a second
-point: an agent's first `get` with a starting value wins the create-once
-record, so under final say a `starting-value` record should rank below niwa's
-own record when the two disagree; whether niwa does that is its call.
+**Attribution through koto's commands.** An agent could run `koto session
+mode set --by person` to switch its own session to auto and get its dialogs
+dismissed with nobody watching, and under final say that would get around the
+watcher's rule that an agent may change its own session's mode only in a turn
+a person typed. koto closes this at the source. When the caller runs inside a
+harness session (the environment names one, the same way the prompt check
+finds its transcript), `set --by person` is accepted only if that session's
+transcript shows the current turn began with a prompt a person typed, not a
+tool result, a hook's injected text or a resumed message, under the same rule
+the watcher's own person-turn check applies. Otherwise it's refused with exit
+2 and code `person_turn_required`, and nothing is written. Run from a
+terminal outside any harness session, `--by person` is taken as given, since
+that is a person at a shell. `--by agent` is never refused. Two further
+mitigations stand: a starting value is always recorded as `starting-value`,
+never as the setter it names, so only a checked `set` records `person`; and an
+agent's first `get` with a starting value wins the create-once record, so
+under final say the adapter ranks a `starting-value` record below niwa's own
+record when the two disagree.
+
+Recording what koto can verify, an agent setter, and leaving the adapter to
+rank it below niwa's record was weighed and not taken: it would leave the
+forged switch on record for any reader that doesn't rank, and it would make
+koto's answer lose to niwa's exactly where final say is meant to apply. What
+remains is a same-user process that forges the transcript itself, which is the
+trust boundary above.
 
 **An agent closing its own question.** An agent can withdraw its question or
 mark it moot. That reads `closed`, and the watcher treats its dialog like any
