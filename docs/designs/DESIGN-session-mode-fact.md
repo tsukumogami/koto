@@ -464,6 +464,19 @@ the rule that only a person may switch a session to interactive belongs to the
 callers. Since the key lives under `koto/`, an agent writing context through
 koto's context commands can't forge it; only the new set command writes it.
 
+The residual risk is an agent running that set command itself with `--by
+person`, to switch its own session to auto and get its dialogs dismissed with
+nobody watching. koto can't prevent it. The record names the label and the
+time of every set, so the change is visible, and in a workspace without final
+say niwa's own rule on who may switch a session still governs. A workspace
+that turns final say on is trusting its callers' attribution, and the
+contract change should say so; this is named for niwa's contract owner with
+the five changes.
+
+**Locks.** The anchor lock is an advisory `flock` released when the process
+exits, so a crashed setter can't wedge a session's record; a reader never
+takes it except to record a starting value.
+
 **Same-host proof.** `answered-here` relies on the existing `verified_here`
 check, which binds a sealed line to this host's identity, the session
 directory and the stored answer. A copied session directory, a pulled answer
