@@ -16,7 +16,8 @@ goals: |
   session standing on the dialog for its own open question to a person, and
   wakes it with a message saying so once the question is answered on the same
   host. koto works the same with no watcher and never names one.
-upstream: docs/briefs/BRIEF-session-mode-fact.md
+absorbed:
+  - docs/briefs/BRIEF-session-mode-fact.md
 motivating_context: |
   niwa records a dispatched session's mode (tsukumogami/niwa#697) and gets a
   session stuck on a dialog moving again (tsukumogami/niwa#696,
@@ -32,6 +33,36 @@ motivating_context: |
 ## Status
 
 Accepted
+
+Absorbed [BRIEF-session-mode-fact](docs/briefs/BRIEF-session-mode-fact.md); carried in Absorbed Brief.
+
+## Absorbed Brief
+
+The feature exists because an agent session's mode has no home in koto. It
+lives only in a watcher's private record, which a person or skill working in
+a koto-driven session can't update, and a watcher deciding whether to get a
+stuck session moving can't tell that the session is standing on its own open
+question to a person. So it may dismiss a dialog meant for a person, and
+nothing wakes the session once the question is answered. This document's
+Problem Statement states that in full.
+
+The outcome it asked for is a mode that lives in koto with who set it and
+when, a watcher that follows it and treats a session waiting on its own
+question as waiting on purpose, a session woken and told when that question
+is answered on the same host, and koto that works the same with no watcher.
+That is this document's Goals. Its four journeys (a person switching a
+session's mode and the watcher following, an auto session asking the owner a
+question and waiting on purpose, koto used with no watcher, and a busy host
+whose watcher asks on every pass) are the User Stories, with the busy host's
+"a mode changed between two passes is acted on at the second" carried by
+R15 and the criteria.
+
+Its boundary kept the feature to koto's mode record and reads, the open
+questions koto already keeps, and what a watcher needs to ask through a
+configured command. It pushed out answering or approving any dialog on a
+session's behalf, skills reading the mode, and changes to the watcher's own
+checks and limits, and it left to this document how far koto's answer may
+override the watcher's record.
 
 ## Problem Statement
 
