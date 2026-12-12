@@ -113,7 +113,10 @@ setting of R13 on. A question's *identity* is the
 identity and shows with the question when it is put to a person. The
 contract's wire words (`auto`, `interactive`, `leave`, `go`, `gone`,
 `standing`) are the draft contract's own. Command names and flags are the
-design's to choose; the output fields named below are fixed here.
+design's to choose; the output fields named below are fixed here. Two niwa
+terms appear in the criteria: an *armed* host is one where the owner has
+switched the watcher on to act, and the *dialog wait* is how long niwa lets a
+dialog stand before it may act on it; both are niwa settings.
 
 ### Functional
 
@@ -121,8 +124,8 @@ design's to choose; the output fields named below are fixed here.
 its mode (`auto` or `interactive`); who set it (`person`, `agent`, or
 `starting-value` for a value a caller supplied under R5); a route label the
 caller gives, 1 to 64 characters from letters, digits, `.`, `_`, `:` and `-`;
-and the time it was set, in RFC 3339 UTC with millisecond precision. The
-record is keyed by the runner id, never by a process.
+and the time it was set, in RFC 3339 UTC with millisecond precision, taken
+from koto's clock at the set. The record is keyed by the runner id, never by a process.
 
 **R2. Setting the mode.** A koto command sets a session's mode by runner id,
 recording the fields in R1. Setting a mode, the same one or another, replaces
@@ -153,11 +156,13 @@ under an old id changes only the old id's record.
 setter (`person` or `agent`) and a time. When koto holds an anchor for the
 session but no record in its chain, it records the starting value as the
 session's first record, with `set_by` `starting-value`, label
-`starting-value:<setter>`, and the starting value's own time, and answers with
+`starting-value:<setter>`, and the starting value's own time converted to
+UTC with millisecond precision, and answers with
 it (`source` `koto`). When koto holds a record, the starting value is ignored.
 When koto holds no anchor for the runner id, it records nothing and answers
-with the starting value, `recorded` `false` and `source` `caller`. A starting
-value with a bad mode, setter or time is refused as R2 refuses a malformed
+with the starting value, `recorded` `false` and `source` `caller`, its
+`set_by`, `label` and `set_at` the same as a recorded starting value's. A starting
+value with a bad mode, a bad setter, or a time that isn't RFC 3339 is refused as R2 refuses a malformed
 set. Two first reads racing with different starting values record one of
 them, and both answer the recorded one.
 
@@ -167,7 +172,8 @@ that wait on a person, as a JSON object with `v` (`1`), `runner_id`,
 `anchored` and `questions`, each entry carrying its `identity`. Given the call
 id of a dialog the session stands on, it adds `asked_by_dialog`: the identity
 of the question that dialog asks, or null. A dialog asks a question when the
-call shows the question carrying koto's tag for it; a call id that names no
+call's input, as the runner's transcript records it, carries koto's tag for
+it; a call id that names no
 call in the session asks none. A runner id with no anchor reads `anchored`
 `false` and no questions, with exit 0.
 
@@ -193,7 +199,7 @@ command that maps koto's output to the draft contract's words:
 - `mode`: R3's read, with R5's starting value taken from the request;
   `mode` maps to `auto` or `interactive`.
 - `leave-standing`: R6's read given the dialog's call id. A non-null
-  `asked_by_dialog` maps to `leave`, with a reason holding that identity;
+  `asked_by_dialog` maps to `leave`, with the identity, exactly, as reason;
   null maps to `go`. An open question doesn't shield a permission prompt or a
   question dialog asking something else.
 - `reason-gone`: the request carries the reason given at `leave-standing`,
@@ -367,8 +373,9 @@ passes only if every run holds.
 - [ ] niwa-side: a `reason-gone` call whose reason names an identity koto
   never saw gets `gone` without the answered qualifier.
 - [ ] niwa-side: the same question withdrawn instead, or answered on another
-  host and pulled through the bucket, wakes with niwa's existing message, not
-  R11's; answered after the session left the dialog, or after it ended, it
+  host and pulled through the bucket, is treated like any other reason gone:
+  where niwa's other checks let it act, it wakes with niwa's existing message,
+  never R11's; answered after the session left the dialog, or after it ended, it
   wakes nothing.
 - [ ] niwa-side: a mode change through niwa in an opted-in workspace reads in
   koto with who set it and the label; with the configured command made to
