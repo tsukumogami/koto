@@ -520,3 +520,62 @@ fn the_listing_stops_at_its_deadline_and_names_everything_not_read() {
         assert_eq!(u.machine, MACHINE_NOT_KNOWN);
     }
 }
+
+// ===== The sessions below the position on this host =====
+
+/// A workflow session in `store` holding just a header.
+fn local_session(store: &crate::session::local::LocalBackend, name: &str) {
+    use crate::session::SessionBackend;
+    let mut h: crate::engine::types::StateFileHeader = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "workflow": name,
+        "template_hash": "abc",
+        "created_at": "2026-01-01T00:00:00Z",
+    }))
+    .unwrap();
+    h.session_id = format!("id-{name}");
+    store.create(name).unwrap();
+    store.append_header(name, &h).unwrap();
+}
+
+#[test]
+fn the_sessions_below_the_position_are_read_without_asking_the_bucket() {
+    use crate::session::cloud::test_support::{cloud_backend_at, serve};
+    use crate::session::links::{self, LinkHints, LinkKind};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let endpoint = serve(Vec::new());
+    let cloud = cloud_backend_at(&tmp.path().join("sessions"), endpoint.url.clone());
+    let store = cloud.local();
+    // coord dispatched w1, w1 dispatched w2, and w3 hangs off another
+    // coordinator.
+    for name in ["coord", "other", "w1", "w2", "w3"] {
+        local_session(store, name);
+    }
+    for (session, peer) in [("w1", "coord"), ("w2", "w1"), ("w3", "other")] {
+        links::write_link(
+            store,
+            session,
+            LinkKind::DispatchedBy,
+            peer,
+            &LinkHints::default(),
+        )
+        .unwrap();
+    }
+    let before = endpoint.requests().len();
+
+    let below = local_below(&Backend::Cloud(cloud), "coord");
+
+    assert_eq!(
+        below.into_iter().collect::<Vec<_>>(),
+        vec!["w1".to_string(), "w2".to_string()]
+    );
+    // Every link was read from the local copies: the walk over the local
+    // store sent nothing to the bucket, where each session would cost a
+    // listing of its own.
+    let asked: Vec<String> = endpoint.requests()[before..]
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(asked, Vec::<String>::new());
+}
