@@ -172,13 +172,18 @@ interleave: the record holds one of them whole.
 an agent session (the environment carries an id-shaped `CLAUDE_CODE_SESSION_ID`
 or a `KOTO_ANCHOR`, koto's existing test for one) with setter `person` is
 refused with exit 2 and `person_turn_required`, and no record changes, unless
-the set targets that session's own chain and the latest prompt in its
-transcript is labelled a person's. koto refuses when it can't be sure: the
+the set targets that session's own chain (the session's own runner id or any
+id before it in its R4 line) and the latest prompt in its transcript is
+labelled a person's. The session's own runner id is `CLAUDE_CODE_SESSION_ID`
+when it is id-shaped, else the runner id `KOTO_ANCHOR` names; when both are
+set and differ, the set is refused. koto refuses when it can't be sure: the
 transcript is missing, unreadable, over 8 MiB or not a Claude transcript, or
 the latest prompt is a task notification, a message from another session or a
 self-wake. The check reads origin labels and times, never message text. A set
-with setter `agent` is never refused by this rule, and a set run outside any
-agent session is taken as a person at a shell.
+with setter `agent` is never refused by this rule, so an agent may switch its
+own session to `auto`, recorded as its own; that is the callers' existing rule
+too, and the record says `agent`. A set run outside any agent session is taken
+as a person at a shell.
 
 **R3. Reading the mode.** A koto command reads one session's mode by runner id
 and prints one JSON object: `v` (`1`), `runner_id`, `recorded` (`true` or

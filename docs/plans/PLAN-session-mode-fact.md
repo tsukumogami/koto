@@ -67,17 +67,19 @@ neutrality check with the koto-user skill.
 - [ ] Inside an agent session whose transcript's latest prompt is labelled a person's, `set <own id> --by person` exits 0 and `get` shows `set_by: person`.
 - [ ] Inside an agent session whose latest prompt is a task notification, a message from another session or a self-wake, `set <own id> --by person` exits 2 with code `person_turn_required`, and `get` shows the record unchanged.
 - [ ] Inside an agent session whose transcript is missing, unreadable, over 8 MiB or not a Claude transcript, `set <own id> --by person` exits 2 with `person_turn_required`.
-- [ ] Inside an agent session, `set <another session's id> --by person` exits 2 with `person_turn_required`, whatever its own latest prompt.
+- [ ] Inside an agent session, `set <another session's id> --by person` exits 2 with `person_turn_required`, whatever its own latest prompt, while `set <an earlier id in its own line> --by person` is checked like its own id.
+- [ ] With `CLAUDE_CODE_SESSION_ID` and `KOTO_ANCHOR` naming different runner ids, `set --by person` exits 2 with `person_turn_required`.
+- [ ] A transcript whose last labelled entry is a person's but an earlier labelled entry is dated after it refuses `set --by person` with `person_turn_required`.
 - [ ] With neither variable in the environment, `set <id> --by person` exits 0 and records `set_by: person`.
 - [ ] `set --by agent` exits 0 in every case above.
 - [ ] `get --start-mode auto --start-by person --start-at <t>` on an anchored id with no record records and prints `set_by: starting-value`, label `starting-value:person`, `source: koto`; a second `get` with a different starting value prints the first record unchanged.
 - [ ] The same `get` on an id with no anchor prints `recorded: false`, `source: caller` and the starting value's fields, and writes nothing.
 
-**Check**: `cargo test session_mode_person_turn` runs the cases above against fixture transcripts (a person-labelled latest prompt, a task notification, a cross-session message, a self-wake, a missing file, an over-size file, a non-Claude file) with the environment set and cleared; every case passes with the exit code and `get` output listed.
+**Check**: `cargo test session_mode_person_turn` runs the cases above against fixture transcripts built from the design's label table (`turnOrigin` `human`, `scheduled`, `peer`, `task_notification`, a label-less tool result after a person's prompt, an out-of-order timestamp, a missing file, an over-size file, a non-Claude file) with the environment set, cleared and conflicting; every case passes with the exit code and `get` output listed.
 
 **Dependencies**: Step 1
 
-**Files**: `src/session/mode.rs`, `src/host_env.rs`, `src/cli/session_mode.rs`
+**Files**: `src/session/mode.rs`, `src/host_env.rs`, `src/decisions/prompt.rs`, `src/cli/session_mode.rs`
 
 ### Step 3: the waiting read stays under two seconds on 5,000 sessions
 

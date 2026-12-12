@@ -403,10 +403,12 @@ neutrality cleanup removes the one help mention of niwa.
   that takes these holders instead of looking each target up.
 - **`src/decisions/prompt.rs`** (edit). `find_record` and `read_call` become
   `pub(crate)` so the waiting read can find a call.
-- **`src/host_env.rs`** (edit). A `latest_prompt_is_person(transcript)` check
-  on origin labels and times, beside the existing agent-session test, so the
-  mode record and the reads both depend on `host_env` rather than on each
-  other.
+- **`src/host_env.rs`** (edit). The own-session id and a
+  `latest_prompt_is_person(path)` check on origin labels and times, beside the
+  existing agent-session test. `session::mode` finds the transcript through
+  `decisions::prompt::find_record`; that one call is the only edge from
+  `session` into `decisions`, and it reads a file koto already locates for the
+  prompt check.
 - **`src/decisions/session_reads.rs`** (new). `raisers(chain)` reads each
   anchor's `koto/holds/` pointers; `waiting(runner_id, call)` and
   `closed(runner_id, since, identity)` build `Index::bounded` over the raisers
@@ -569,6 +571,32 @@ latest prompt that is a task notification, a message from another session or
 a self-wake, is refused. It reads labels and times, never message text. Run
 outside any agent session, `--by person` is taken as given, since that is a
 person at a shell. `--by agent` is never refused.
+
+The labels are the harness's own, read the way the watcher reads them:
+
+| Transcript entry | Reads as |
+|------------------|----------|
+| `type` `user`, not `isSidechain`, `turnOrigin` `human` (or, with no `turnOrigin`, `origin.kind` `human`) | a person's prompt |
+| `turnOrigin` `scheduled` | a self-wake |
+| `turnOrigin` `peer` | a message from another session |
+| `turnOrigin` `task_notification` | a task notification |
+| `turnOrigin` `system` or `sdk` | the harness's own prompt |
+| a `user` entry with no `turnOrigin`, `promptSource` or `origin.kind` | a tool result, never a prompt |
+
+The latest prompt is the last `user` entry that carries a label. It counts as
+a person's only when its `timestamp` parses as RFC 3339 and no earlier labelled
+entry is dated after it; otherwise the turn is in doubt and the set is refused.
+The session's own id is `CLAUDE_CODE_SESSION_ID` when it is id-shaped, else
+the runner id `KOTO_ANCHOR` names, and both set and different is a refusal.
+Its own chain is that id and every id before it in its line of anchors.
+
+An agent switching its own session to `auto` with `--by agent` goes through,
+recorded as the agent's. That is deliberate: it's the watcher's existing rule
+that an agent may switch its own session to auto in any turn, and the record
+says who did it. Under final say a dialog in a session the agent set to auto
+can then be acted on with nobody watching, exactly as it can today through the
+watcher's own command; whether that should change is the contract owner's
+call.
 
 Two gaps remain and go to the contract owner. An agent can strip both
 variables from a command's environment and land in the outside-a-session
