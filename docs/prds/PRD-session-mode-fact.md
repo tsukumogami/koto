@@ -99,170 +99,223 @@ than this feature needs.
 
 ## Requirements
 
+Terms used below. A session's *runner id* is the session id its runner (the
+agent harness) gives it. A session's *anchor* is the record koto keeps for one
+runner id. A question *waits on a person* when it is an escalation in effect
+whose current recipient is a person and that no answer, withdrawal or moot
+entry has closed: the questions `koto decisions open --person` lists today.
+*The watcher* is niwa's session watcher; *a pass* is one run of its decision
+loop over the sessions it watches. *Opted in* means a workspace whose niwa
+configuration points the `mode` question at a command with the final-say
+setting of R13 on.
+
 ### Functional
 
 **R1. A mode record per agent session.** koto records, for each agent session,
-its mode (`auto` or `interactive`), who set it (`person` or `agent`, or that it
-is a starting value a caller supplied), a short label the caller gives for the
-route the change came by, and the time it was set. The record is keyed by the
-runner's session id, never by a process.
+its mode (`auto` or `interactive`); who set it (`person`, `agent`, or
+`starting-value` for a value a caller supplied under R5); a route label the
+caller gives, 1 to 64 characters from letters, digits, `.`, `_`, `:` and `-`;
+and the time it was set, in RFC 3339 UTC. The record is keyed by the runner
+id, never by a process.
 
-**R2. Setting the mode.** A koto command sets a session's mode by its runner
-session id, recording the fields in R1. Setting the same mode again updates
-who and when. A session koto holds no anchor for is refused with a koto error
-code, and the record is unchanged.
+**R2. Setting the mode.** A koto command sets a session's mode by runner id,
+recording the fields in R1. Setting a mode, the same one or another, replaces
+who, the label and the time. A runner id koto holds no anchor for, a mode
+other than `auto` or `interactive`, a setter other than `person` or `agent`,
+or a malformed label is refused with exit 2 and a koto error code
+(`no_anchor` for the first, `invalid_value` for the rest), and no record
+changes. Two sets for the same session never interleave: the record holds
+one of them whole.
 
-**R3. Reading the mode.** A koto command reads one session's mode by its runner
-session id and prints the mode, who set it, the route label and when, as
-versioned JSON. A session with no record reads as unrecorded, distinctly from a
-read that failed.
+**R3. Reading the mode.** A koto command reads one session's mode by runner id
+and prints one JSON object with `"v": 1`, the runner id, and either the
+mode, who set it, the label and the time, or `"recorded": false`. A read that
+fails prints no such object (R16).
 
-**R4. The record follows the session.** A mode set before a resume or a
-`/clear` that gives the session a new runner id is the mode read under the new
-id, until the mode is set again under the new id.
+**R4. The record follows the session.** When a resume or a `/clear` gives a
+session a new runner id, koto links the new anchor to the old one, as it does
+today. A read under the new id with no record of its own returns the record of
+the nearest earlier id in that chain, however many re-keys it spans. A set
+under the new id is then what reads under the new id; a set under an old id
+changes only the old id's record.
 
-**R5. A starting value.** A read may carry a starting value: a mode, who set
-it and when. When koto holds no record for the session, it records the starting
-value as the session's first record, marked as a starting value, and answers
-with it. When koto holds a record, the starting value is ignored and koto's
-record is the answer.
+**R5. A starting value.** A mode read may carry a starting value: a mode, who
+set it and when. When koto holds an anchor for the session but no record in
+its chain, it records the starting value as the session's first record, with
+`starting-value` as who set it, and answers with it. When koto holds a
+record, the starting value is ignored. When koto holds no anchor for the
+runner id, it records nothing and answers with the starting value, marked as
+coming from the caller with no koto record. A malformed starting value is
+refused as R2 refuses a malformed set. Two first reads racing with different
+starting values record one of them, and both answer the recorded one.
 
 **R6. Open questions for one session.** A koto command lists, for one runner
-session id, the questions that session (or its earlier ids under R4) raised and
-that wait on a person now, and, given the call id of a question dialog the
-session stands on, says whether that dialog asks one of them.
+id, the questions raised by that session or by an earlier id in its R4 chain
+that wait on a person, each with its identity. Given the call id of a dialog
+the session stands on, it says which of them, if any, that dialog asks: a
+dialog asks a question when the call shows the question carrying koto's tag
+for it. A call id that names no call in the session reads as asking none.
 
-**R7. Answered on this host.** A koto command says, for one runner session id,
-which of its questions to a person were answered on this host since a given
-time, and which since-answered ones were answered elsewhere. A question closed
-without a person's answer (withdrawn or made moot) is reported as closed, not
-answered.
+**R7. Answered on this host.** A koto command takes one runner id and a time
+in RFC 3339 and lists the questions raised by that session or its R4 chain
+that closed at or after that time, each with how it closed: `answered-here`
+for a person's answer this host verified, `answered-elsewhere` for a person's
+answer this host did not verify, and `closed` for a withdrawal, a moot entry
+or any other close without a person's answer. A question closed before the
+time is not listed.
 
-**R8. Answers to the watcher's questions.** In a workspace that connects
-niwa's questions to koto, one koto call per question gives the configured
-command everything it needs to answer:
+**R8. Reads enough for the watcher's questions.** Each of the watcher's three
+questions can be answered from one koto command's output, by a configured
+command that maps koto's output to the contract:
 
-- `mode`: koto's mode for the session under R3 and R5, with who set it and
-  when.
-- `leave-standing`: leave the dialog standing, with a reason naming the open
-  question, when the session stands on a question dialog that asks one of its
-  open questions to a person (R6); go otherwise. An open question doesn't
-  shield a permission prompt or a dialog asking anything else.
-- `reason-gone`: gone, marked as answered, when that question was answered on
-  this host (R7); gone, unmarked, when it closed any other way or was answered
-  elsewhere; standing while it is still open.
+- `mode`: R3's read, with R5's starting value taken from the request.
+- `leave-standing`: R6's read given the dialog's call id. When the dialog asks
+  a question that waits on a person, the answer is leave, with a reason that
+  carries the question's identity; otherwise go. An open question doesn't
+  shield a permission prompt or a question dialog asking something else.
+- `reason-gone`: the request names the dialog's call id and carries the
+  reason given at `leave-standing`, which holds the question's identity. R7's
+  read, from the time the hold was recorded, decides it: `answered-here` is
+  gone, marked as answered; `answered-elsewhere` and `closed` are gone,
+  unmarked; a question still waiting on a person is standing.
 
-**R9. koto has the final say on mode.** In a workspace that opts in, the
-watcher takes koto's answer to `mode` in place of its own record, in both
-directions: a session niwa records as interactive is treated as auto when koto
-says auto, and the reverse. niwa's own record only supplies the starting value
-under R5. This needs changes to the draft contract, listed in R13.
+**R9. koto has the final say on mode.** In an opted-in workspace the watcher
+takes koto's answer to `mode` in place of its own record, in both directions:
+a session niwa records as interactive is treated as auto when koto says auto,
+and a session niwa records as auto is treated as interactive when koto says
+interactive. niwa's own record only supplies the starting value under R5. A
+`mode` command that fails leaves the session alone, whatever either record
+says.
 
-**R10. A mode switched through niwa after dispatch reaches koto.** In a
-workspace that opts in to R9, a mode change made through niwa after dispatch
-is recorded in koto before niwa records it, with who set it and the route
-label, or it is refused and neither record changes.
+**R10. A mode switched through niwa reaches koto.** In an opted-in workspace,
+a mode change made through niwa after dispatch runs a configured command that
+records it in koto, under R2, before niwa records it. When that command fails,
+or none is configured, niwa refuses the change, and neither record changes.
 
 **R11. A wake that says the question was answered.** When the watcher gets a
-session moving because its question to a person was answered on this host, the
-message the session receives says its question was answered and where to read
-the answer. The message is fixed text niwa writes; nothing a command returns
-reaches the session.
+session moving because its question to a person was answered on this host,
+the message the session receives is fixed text, written by niwa, that says a
+question the session was waiting on was answered, that nothing was approved,
+and that the session should read the answer from the record where it raised
+the question and carry on. No text a command returned reaches the session. A
+question closed any other way wakes the session, if at all, with niwa's
+existing message. A question answered after the session has left the dialog
+or ended wakes nothing.
 
 **R12. koto never names niwa.** With niwa absent, setting and reading a mode
 and listing open questions all work, and no koto command name, help text,
-output or error names niwa. The one existing help mention is removed.
+output or error message names niwa. The one existing help mention is removed.
 
 **R13. Contract changes sent to niwa's contract owner.** The draft contract
 (tsukumogami/niwa#783) needs these changes for R8 to R11. This PRD names them;
-niwa makes them.
+niwa makes them, and the niwa-side criteria below pass only once it has.
 
-1. An opt-in setting on the `mode` question that makes its answer final, and
-   with it, the `mode` question asked before niwa's own `interactive` row for
-   any session niwa would otherwise act on if it were auto.
+1. An opt-in final-say setting on the `mode` question. Under it the `mode`
+   answer replaces niwa's recorded mode in both directions, so the question
+   is asked for every session the watcher would act on if its mode were auto,
+   before niwa's own `interactive` row.
 2. niwa's own recorded mode, who set it and when, carried in the `mode`
    request as the starting value.
-3. The mode niwa shows for a session in an opted-in workspace is the last
-   answer koto gave, naming koto's command as its source, and the watcher asks
-   `mode` on every pass for every dispatched session it shows, not only those
-   it is about to act on.
-4. A closed qualifier on a `reason-gone` answer of `gone` saying the reason
-   went because the question was answered, mapped to a second fixed wake
-   message.
-5. A configured command niwa runs before it records a mode change, refusing
-   the change when the command fails; under the opt-in setting with no such
-   command configured, niwa refuses the change.
+3. In an opted-in workspace the watcher asks `mode` on every pass for every
+   dispatched session it shows, and niwa's view of a session shows the last
+   answer, naming the configured command as its source.
+4. A closed qualifier on a `reason-gone` answer of `gone` saying the question
+   was answered, mapped to R11's message.
+5. A configured command niwa runs before it records a mode change, under R10.
 
 ### Non-functional
 
 **R14. Read time.** On a host whose koto store holds 5,000 sessions, a mode
-read (R3) and an open-question read (R6) for one session each finish in under
-two seconds, and neither reads every session in the store.
+read (R3), an open-question read (R6) and an answered read (R7) for one
+session each finish in under two seconds on the CI runner koto's benches use,
+and each opens only the sessions in the asked session's R4 chain and the
+questions it raised, never every session in the store.
 
-**R15. No stale answers.** A mode set between two reads is the mode the second
-read returns. koto caches no answer between calls.
+**R15. No stale answers.** koto caches no answer between invocations: a mode
+set by one invocation is what the next read returns.
 
-**R16. Fail safe.** Any read that can't decide exits non-zero with a koto error
-code and prints no answer, so the configured command reads it as a failure
-and the watcher leaves the session alone.
+**R16. Fail safe.** A read that can't decide (a session directory it can't
+read, a state log it can't parse) exits 3 with the koto error code
+`store_unreadable` and prints no answer object, so the configured command
+reads it as a failure and the watcher leaves the session alone.
 
-**R17. Same-host only.** An answer that arrived through the shared bucket from
-another host is never reported as answered on this host.
+**R17. Same-host only.** An answer that arrived through the shared bucket, or
+was copied from another host, is never reported `answered-here`.
 
 ## Acceptance Criteria
 
-- [ ] With niwa absent, a reviewer sets a session's mode to interactive by its
-  runner session id, reads it back, and sees the mode, `person`, the route
-  label and the time it was set; setting it to auto then reads auto with the
-  new time.
-- [ ] Setting a mode for a runner id koto holds no anchor for exits with a
-  koto error code and leaves no record.
-- [ ] A session never given a mode reads unrecorded; a read with a starting
-  value of auto then reads auto marked as a starting value, and a second read
-  with a starting value of interactive still reads auto.
-- [ ] A mode set before a resume under a new runner id reads the same under
-  the new id; setting it under the new id then reads the new value.
-- [ ] A session that raised a question to a person lists it as open; given
-  the call id of the question dialog asking it, the read says the dialog asks
-  it; given the call id of a permission prompt or another question dialog, it
-  says no.
-- [ ] After the person answers that question on this host, the answered read
-  reports it answered here; a copy of the same answer pulled from the bucket on
-  a second host reports it answered elsewhere there; a question withdrawn by
-  its raiser reports closed, not answered.
-- [ ] `koto --help`, every subcommand's help and the output of every command
-  used above contain no occurrence of "niwa", checked by a test that walks the
-  help tree.
-- [ ] On a store seeded with 5,000 sessions, a mode read and an open-question
-  read for one session each finish in under two seconds, measured by a test or
-  bench that fails above that bound.
-- [ ] A mode set between two reads 1 second apart is returned by the second.
-- [ ] A read against an unreadable store exits non-zero with a koto error code
-  and prints no answer.
-- [ ] In a workspace with the connection configured and the final-say setting
-  on, a reviewer switches a session's mode through koto, and after niwa's next
-  pass niwa reports the new mode naming koto's command as the source; asking
-  koto, they see who set it and when.
-- [ ] In the same workspace, a mode changed in koto between two passes is the
-  mode the second pass acts on: a session switched to interactive between
-  passes is left standing with reason `interactive` at the second pass.
-- [ ] A session niwa records as interactive, which koto says is auto, standing
-  on a permission prompt with nobody there past the dialog wait on an armed
-  host, is got moving; the same session with the final-say setting off is
-  left standing.
-- [ ] An auto session that raised a question to the owner and stands on the
-  question dialog asking it is left standing with a reason naming the
-  question; a permission prompt the same session raises later is got moving.
-- [ ] The owner answers that question on the same host; within two passes the
-  session is woken, and the message it receives says its question was
-  answered and where to read it, and contains no text from any command's
-  output.
-- [ ] The same question answered on another host and pulled through the bucket
-  wakes nothing on this host.
-- [ ] A mode change made through niwa after dispatch in an opted-in workspace
-  shows in koto with who set it and the route label; with the configured
-  command made to fail, the change is refused and neither niwa's nor koto's
-  record changes.
+koto's criteria run as koto's own tests, with no niwa installed. The niwa-side
+criteria run in niwa's functional tests with a stub runner, a workspace whose
+configured commands call koto, and the watcher's pass driven by the test, not
+by a clock.
+
+- [ ] A test sets a session's mode to interactive as `person` with label
+  `test:cli` and reads back `"v": 1`, `interactive`, `person`, `test:cli` and
+  the set time; setting `auto` as `agent` then reads `auto`, `agent` and a
+  later time; setting `auto` again as `person` reads `person` with a later
+  time.
+- [ ] Sets with mode `manual`, setter `robot`, an empty label, a 65-character
+  label and a label holding a space each exit 2 with `invalid_value`; a set
+  for a runner id with no anchor exits 2 with `no_anchor`; none leaves a
+  record.
+- [ ] Two sets started together for one session leave a record equal to one of
+  them in every field.
+- [ ] A session never given a mode reads `"recorded": false` with exit 0.
+- [ ] With an anchor and no record, a read with starting value `auto` reads
+  `auto` with `starting-value`; a following read with starting value
+  `interactive` still reads `auto`; two racing first reads with different
+  starting values both answer the same, recorded, value.
+- [ ] For a runner id with no anchor, a read with starting value
+  `interactive` answers `interactive` marked as having no koto record, and a
+  following read without one reads `"recorded": false`.
+- [ ] A mode set under id A reads the same under B after a resume from A to B,
+  and under C after a further `/clear` from B to C; a set under C reads under
+  C, and A still reads its own record.
+- [ ] A session that raised a question to a person, then re-keyed, lists it
+  under the new id; a question it raised to another session isn't listed; an
+  answered one isn't listed.
+- [ ] Given the call id of the question dialog asking it, the open-question
+  read names that question; given the call id of a permission prompt, of a
+  question dialog without koto's tag, or of no call in the session, it names
+  none.
+- [ ] After a person answers the question on this host, the answered read
+  from a time before the answer lists it `answered-here`, and from a time
+  after the answer doesn't list it.
+- [ ] On a second host, the same answer pulled from the bucket reads
+  `answered-elsewhere`; a question withdrawn by its raiser and one made moot
+  each read `closed`.
+- [ ] A test walks `koto --help` and every subcommand's help, runs every
+  command above including each refusal, and finds no occurrence of "niwa",
+  case-insensitively, in any of it.
+- [ ] A bench on a store seeded with 5,000 sessions runs each of the three
+  reads for one session under two seconds, and a test counting session
+  directories opened sees only the asked session's chain.
+- [ ] A read with the session directory made unreadable, and one with its state
+  log truncated mid-line, each exit 3 with `store_unreadable` and print no
+  answer object.
+- [ ] niwa-side: with the final-say setting on, a test sets a session's mode
+  through koto, runs one pass, and finds niwa's view of the session showing
+  the new mode with the configured command named as its source.
+- [ ] niwa-side: a session niwa records as auto, which koto says is
+  interactive, standing on a permission prompt, is left standing with reason
+  `interactive`; switched to auto in koto, the next pass gets it moving.
+- [ ] niwa-side: a session niwa records as interactive, which koto says is
+  auto, standing on a permission prompt past the dialog wait on an armed host,
+  is got moving; with the final-say setting off, it is left standing.
+- [ ] niwa-side: the first `mode` request for a session niwa dispatched as auto
+  carries that mode, and koto then reads `auto` as `starting-value`.
+- [ ] niwa-side: an auto session standing on the question dialog asking its
+  question to the owner is left standing, with a reason holding the question's
+  identity; a permission prompt the same session raises later is got moving.
+- [ ] niwa-side: after the owner answers on this host, the next pass wakes the
+  session with R11's message; a stub command whose output holds a hostile
+  instruction leaves no trace of it in the message.
+- [ ] niwa-side: the same question withdrawn instead wakes with niwa's existing
+  message; answered on another host and pulled through the bucket, it wakes
+  nothing.
+- [ ] niwa-side: a mode change through niwa in an opted-in workspace reads in
+  koto with who set it and the label; with the configured command made to
+  fail, or not configured, the change is refused and neither record changes.
 
 ## Out of Scope
 
@@ -273,7 +326,8 @@ another host is never reported as answered on this host.
   koto records the attribution its caller states; the rule that only a person
   may switch a session to interactive belongs to the callers.
 - Answering, approving or dismissing any dialog on a session's behalf.
-- Waking a session for an answer given on another host.
+- Waking a session for an answer given on another host, or after it left the
+  dialog that asked the question.
 - A new kind of question record. Open questions are the escalation records
   koto already keeps.
 - niwa reading koto's store, or any koto-specific code path in niwa outside
@@ -310,7 +364,10 @@ out by the decision that niwa reaches koto only through the contract.
 instead answer the starting value on every read without recording it, but then
 koto's own read would show nothing for a session the watcher has been treating
 as auto, and a skill reading koto would disagree with the watcher. Recording it
-once makes koto's record the single answer from then on.
+once makes koto's record the single answer from then on. A session koto holds
+no anchor for gets the starting value back unrecorded rather than a failure:
+in an opted-in workspace most dispatched sessions may never touch koto, and a
+failure there would leave every one of them alone for good.
 
 **Changes made through niwa reach koto through a configured command that runs
 first.** The other options were to compare timestamps on every read, which
