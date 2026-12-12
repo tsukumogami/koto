@@ -179,11 +179,15 @@ when it is id-shaped, else the runner id `KOTO_ANCHOR` names; when both are
 set and differ, the set is refused. koto refuses when it can't be sure: the
 transcript is missing, unreadable, over 8 MiB or not a Claude transcript, or
 the latest prompt is a task notification, a message from another session or a
-self-wake. The check reads origin labels and times, never message text. A set
-with setter `agent` is never refused by this rule, so an agent may switch its
-own session to `auto`, recorded as its own; that is the callers' existing rule
-too, and the record says `agent`. A set run outside any agent session is taken
-as a person at a shell.
+self-wake. The check reads origin labels and times, never message text.
+Inside an agent session, any set, whatever its setter, that targets a runner
+id outside the session's own chain is refused with exit 2 and
+`other_session`, and no record changes: a session sets only its own mode. A
+set with setter `agent` on the session's own chain is never refused, so an
+agent may switch its own session to `auto` in any turn, replacing a person's
+earlier record, and the record says `agent`; that is the callers' existing
+rule too. A set run outside any agent session is taken as a person at a
+shell.
 
 **R3. Reading the mode.** A koto command reads one session's mode by runner id
 and prints one JSON object: `v` (`1`), `runner_id`, `recorded` (`true` or
@@ -350,8 +354,10 @@ passes only if every run holds.
   and exits 2 with `person_turn_required`, changing nothing, when that prompt
   is a task notification, a message from another session or a self-wake, when
   the transcript is missing or unreadable, or when the set targets another
-  session's chain; a set with setter `agent` succeeds in each case, and a set
-  with setter `person` and neither variable in the environment succeeds.
+  session's chain; a set with setter `agent` on the session's own chain
+  succeeds in each case, a set with either setter on another session's chain
+  exits 2 with `other_session`, and a set with setter `person` and neither
+  variable in the environment succeeds.
 - [ ] Two sets for one session racing with different values leave a record
   equal to one of them in every field.
 - [ ] A set by one process is returned by a read in a new process started

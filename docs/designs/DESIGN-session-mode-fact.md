@@ -418,7 +418,7 @@ neutrality cleanup removes the one help mention of niwa.
   each open question against the call's input.
 - **`src/cli/session_mode.rs`** (new) and two subcommands in
   `src/cli/decisions.rs`. Parse, call the modules, print one object; map
-  errors to `no_anchor`, `invalid_value`, `person_turn_required` (exit 2) and `store_unreadable`
+  errors to `no_anchor`, `invalid_value`, `person_turn_required`, `other_session` (exit 2) and `store_unreadable`
   (exit 3).
 - **Edits.** `src/cli/session_anchor.rs` drops "niwa" from the help of `koto
   session anchor correct`. A test walks every help text and every output and
@@ -558,8 +558,8 @@ id checks and read bounds the prompt check relies on today.
 **Attribution through koto's commands.** An agent could run `koto session
 mode set --by person` to switch its own session to auto and get its dialogs
 dismissed with nobody watching, and under final say that would get around the
-watcher's rule that an agent may change its own session's mode only in a turn
-a person typed. koto closes this at the source, under the PRD's R2a. Inside
+watcher's rule that an agent may switch its own session to interactive only
+in a turn a person typed (to auto it may switch in any turn). koto closes this at the source, under the PRD's R2a. Inside
 an agent session, by koto's existing test for one (an id-shaped
 `CLAUDE_CODE_SESSION_ID` or a `KOTO_ANCHOR`), `set --by person` is accepted
 only when it targets that session's own chain and the latest prompt in the
@@ -590,8 +590,14 @@ The session's own id is `CLAUDE_CODE_SESSION_ID` when it is id-shaped, else
 the runner id `KOTO_ANCHOR` names, and both set and different is a refusal.
 Its own chain is that id and every id before it in its line of anchors.
 
+Inside an agent session, a set of either setter on a runner id outside the
+session's own chain is refused with exit 2 and `other_session`, matching the
+watcher's rule that a session changes only its own mode. So an agent can't
+set another session to auto.
+
 An agent switching its own session to `auto` with `--by agent` goes through,
-recorded as the agent's. That is deliberate: it's the watcher's existing rule
+recorded as the agent's, and replaces a person's earlier `interactive` record
+on that session. That is deliberate: it's the watcher's existing rule
 that an agent may switch its own session to auto in any turn, and the record
 says who did it. Under final say a dialog in a session the agent set to auto
 can then be acted on with nobody watching, exactly as it can today through the
