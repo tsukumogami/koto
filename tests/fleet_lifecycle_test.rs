@@ -797,22 +797,32 @@ fn an_owner_question_on_a_second_home_is_still_listed_with_its_place() {
 #[test]
 fn a_question_passed_up_past_the_tree_stays_listed_along_its_raise_chain() {
     let f = fleet();
-    // worker on B raises to its manager on A; the manager passes it up to
+    // worker on B raises to its manager on A; the manager carries it up to
     // top, its own dispatcher, outside the worker's and the manager's trees.
     let id = identity_of(&raise_with(&f.b, &f.worker, "which-way", None, &[]));
     let mgr = format!("session:{}", f.mgr);
-    assert_eq!(item(&f.b.fleet_read(&f.worker), &id)["waiting_on"], mgr.as_str());
-    written(&lifecycle(&f.a, "readdress", &f.worker, &id, &f.mgr, &[]));
+    assert_eq!(
+        item(&f.b.fleet_read(&f.worker), &id)["waiting_on"],
+        mgr.as_str()
+    );
     let top = format!("session:{}", f.top);
+    written(&lifecycle(
+        &f.a,
+        "carry",
+        &f.worker,
+        &id,
+        &f.mgr,
+        &["--to", &top, "--reason", "over my head"],
+    ));
 
     // Listed at the raiser, the manager and the coordinator, each waiting on
-    // top: the pass-up is read wherever it was recorded.
+    // top: the carry is read wherever it was recorded.
     for (home, at) in [(&f.b, &f.worker), (&f.a, &f.mgr), (&f.a, &f.top)] {
         let read = home.fleet_read(at);
         let it = item(&read, &id);
         assert_eq!(it["waiting_on"], top.as_str(), "at {at}: {read}");
         assert_eq!(it["raised_by"], f.worker.as_str());
-        assert_eq!(it["kind"], "open");
+        assert_eq!(it["kind"], "carried");
     }
 
     // A tree the question never passed through doesn't see it.
