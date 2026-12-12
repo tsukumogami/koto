@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   koto has no per-session mode, and no cheap way to answer, for one agent
   session, which of its questions wait on a person, whether a given dialog asks
@@ -8,14 +8,35 @@ problem: |
   watcher that asks on every pass needs all of this by name, for one session,
   in under two seconds on a store of 5,000 sessions, through commands that
   never name the watcher.
+decision: |
+  Each anchor carries a host-local key, `koto/anchor/mode`, written under a
+  per-anchor lock the way the anchor's authority key is, and read by walking
+  the anchor's dispatched-by links back to the start. Four commands answer by
+  runner id: `koto session mode set` and `get` (with an optional starting
+  value recorded once), and `koto decisions waiting` and `closed`, which find
+  a chain's questions through the holds pointers its anchors already carry and
+  read them through the existing bounded index. A workspace-owned adapter maps
+  their output onto the watcher's contract, and five changes to that contract
+  let koto's answer have the final say when a workspace opts in.
+rationale: |
+  Keeping the mode on the anchor reuses the one structure already keyed by the
+  runner id and already followed across /clear and resume, and keeping it
+  host-local matches where the watcher acts. Reading questions through holds
+  pointers and the bounded index keeps each read to the chain and its
+  questions without a new index, and a legacy chain falls back to the full
+  scan rather than a silently incomplete answer. Plain koto commands plus an
+  adapter keep koto free of any watcher's vocabulary, and an opt-in final say
+  resolves the contract's additive-only rule without changing it for
+  workspaces that don't use koto.
 upstream: docs/prds/PRD-session-mode-fact.md
+decision_provenance: inline-resolved
 ---
 
 # DESIGN: session-mode-fact
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
