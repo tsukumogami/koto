@@ -794,6 +794,96 @@ fn an_owner_question_on_a_second_home_is_still_listed_with_its_place() {
     assert_eq!(it["links"], json!([]));
 }
 
+#[test]
+fn a_question_passed_up_past_the_tree_stays_listed_along_its_raise_chain() {
+    let f = fleet();
+    // worker on B raises to its manager on A; the manager passes it up to
+    // top, its own dispatcher, outside the worker's and the manager's trees.
+    let id = identity_of(&raise_with(&f.b, &f.worker, "which-way", None, &[]));
+    let mgr = format!("session:{}", f.mgr);
+    assert_eq!(item(&f.b.fleet_read(&f.worker), &id)["waiting_on"], mgr.as_str());
+    written(&lifecycle(&f.a, "readdress", &f.worker, &id, &f.mgr, &[]));
+    let top = format!("session:{}", f.top);
+
+    // Listed at the raiser, the manager and the coordinator, each waiting on
+    // top: the pass-up is read wherever it was recorded.
+    for (home, at) in [(&f.b, &f.worker), (&f.a, &f.mgr), (&f.a, &f.top)] {
+        let read = home.fleet_read(at);
+        let it = item(&read, &id);
+        assert_eq!(it["waiting_on"], top.as_str(), "at {at}: {read}");
+        assert_eq!(it["raised_by"], f.worker.as_str());
+        assert_eq!(it["kind"], "open");
+    }
+
+    // A tree the question never passed through doesn't see it.
+    let other = root(&f.a, "other");
+    let read = f.a.fleet_read(&other);
+    assert!(!identities(&read).contains(&id), "{read}");
+
+    // The owner gate counts as it did before the widening: nothing open at
+    // the worker or the manager, the question at top, which it waits on.
+    for (home, at) in [(&f.b, &f.worker), (&f.a, &f.mgr)] {
+        let (code, v, _) = gate(home, at);
+        assert_eq!(code, Some(0), "at {at}: {v}");
+        assert_eq!(v["pass"], true);
+        assert_eq!(v["open"], json!([]), "at {at}: {v}");
+        assert_eq!(v["closed"], json!([]));
+    }
+    let (code, v, _) = gate(&f.a, &f.top);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["open"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(v["open"][0]["identity"], id.as_str());
+}
+
+#[test]
+fn links_to_resolves_a_question_raised_on_the_other_home_in_the_tree() {
+    let f = fleet();
+    // An open question raised on A, by mgr; B's store doesn't hold mgr.
+    let first = identity_of(&raise_with(&f.a, &f.mgr, "on-a", None, &[]));
+
+    // A raise on B linking to it is accepted, and the tree lookup lists no
+    // more of the bucket than each session's own keys.
+    f.s3.clear_requests();
+    let link = format!("links_to={first}");
+    let second = identity_of(&raise_with(&f.b, &f.worker, "on-b", None, &[&link]));
+    for r in f.s3.requests() {
+        if let Some(prefix) = &r.list_prefix {
+            let depth = prefix.split('/').filter(|p| !p.is_empty()).count();
+            assert!(depth >= 2, "a listing wider than one session: {prefix:?}");
+        } else {
+            assert!(!r.key.is_empty(), "a listing of the whole bucket: {r:?}");
+        }
+    }
+    let read = f.a.fleet_read(&f.top);
+    assert_eq!(item(&read, &second)["links"], json!([first]), "{read}");
+    assert_eq!(item(&read, &first)["links"], json!([second]), "{read}");
+
+    // A question raised in another tree is refused, naming it.
+    let other = root(&f.a, "other");
+    let elsewhere = identity_of(&raise_with(
+        &f.a,
+        &other,
+        "elsewhere",
+        Some("person:owner"),
+        &[],
+    ));
+    let before = snapshot(&f);
+    let link = format!("links_to={elsewhere}");
+    let v = refused(&raise_with(&f.b, &f.worker, "q2", None, &[&link]));
+    assert_eq!(v["code"], "decision_not_found", "{v}");
+    assert!(v["error"].as_str().unwrap().contains(&elsewhere), "{v}");
+    assert_eq!(snapshot(&f), before);
+
+    // An identity no question resolves to, on a session of the tree on the
+    // other home, is refused naming it.
+    let sid = first.split_once('/').unwrap().0;
+    let missing = format!("{sid}/000000000999");
+    let link = format!("links_to={missing}");
+    let v = refused(&raise_with(&f.b, &f.worker, "q3", None, &[&link]));
+    assert!(v["error"].as_str().unwrap().contains(&missing), "{v}");
+    assert_eq!(snapshot(&f), before);
+}
+
 // --- Bounded writes --------------------------------------------------------
 
 #[test]
