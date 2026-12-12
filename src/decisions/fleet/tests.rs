@@ -579,7 +579,6 @@ fn the_sessions_below_the_position_are_read_without_asking_the_bucket() {
         .collect();
     assert!(
         asked.is_empty(),
-        "the read asked the bucket once per local session, a time that grows with local \
-         sessions rather than with the session's own records: {asked:?}"
+        "the below walk must read local copies only, but it asked the bucket: {asked:?}"
     );
 }

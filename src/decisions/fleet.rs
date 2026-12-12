@@ -1292,13 +1292,14 @@ fn links_both_ways(index: &Index, open: &[Candidate]) -> BTreeMap<String, Vec<St
 /// `origin::below` here, though it type-checks: the cloud backend merges
 /// each session's bucket listing into every key listing, so a walk over
 /// every local session makes one or more bucket requests per session, one
-/// after another. On one host's store of about 60 sessions that took about
-/// 19 seconds and used up the listing deadline the reads after it share.
+/// after another, so the time grows with the number of local sessions and
+/// can use up the listing deadline the reads after it share (koto#889).
 ///
 /// A link this host's copy lacks (written to a local session from another
-/// machine and not pulled yet) isn't seen here. Such a session joins the
-/// tree only when the walk reaches it through a children pointer it can
-/// verify; a read the walk's deadlines cut is named in `unread`.
+/// machine and not pulled yet) isn't seen here, and this function drops
+/// that session silently. It joins the tree only through the bucket walk
+/// (`walk_from`), when a children pointer the walk verifies names it;
+/// what the walk's deadlines cut, the walk names in `unread`.
 fn local_below(backend: &Backend, position: &str) -> BTreeSet<String> {
     let mut at = BTreeSet::new();
     at.insert(position.to_string());
