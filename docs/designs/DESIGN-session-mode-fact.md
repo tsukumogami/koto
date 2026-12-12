@@ -125,24 +125,389 @@ The PRD's requirements, restated here so this design stands on its own:
 
 ## Considered Options
 
-Not written yet: a later /design phase replaces this line.
+### Decision 1: Where the mode lives and how a read follows the session
+
+Resolved inline.
+
+A session keeps one runner id until a resume or a `/clear` gives it a new
+one, and each new id gets a new anchor linked back to the one before. The
+record has to be readable under the newest id, writable under any id, and
+safe against two writers at once.
+
+Key assumptions:
+
+- niwa and the sessions it watches run on one host, as the PRD's same-host
+  scope says.
+- Chains are short, one link per resume or `/clear`. A walk stops at 256
+  links, and a longer chain reads as `store_unreadable`.
+
+#### Chosen: a host-local koto-owned key on each anchor
+
+The record is a koto-owned key, `koto/anchor/mode`, on the anchor
+`anchor-<runner id>`, written the way `koto/anchor/authority` is written:
+under a per-anchor lock, into a temporary file renamed over the key, with no
+manifest entry, no event, and nothing sent to the bucket. Agents can't write
+it, since koto refuses agent writes under `koto/`. A read opens the anchor
+for the asked id; when it has no record, it follows the dispatched-by link to
+the anchor before it and tries again, until it finds a record or reaches the
+start of the chain. A set writes only the asked id's anchor.
+
+This uses the link koto already writes at every re-key and the write pattern
+koto already trusts for a per-session fact on one host. A read costs one
+header read and one key read per anchor walked. The lock serializes
+read-check-write, which gives racing first reads their create-once result,
+and the rename means a reader never sees half a record.
+
+#### Alternatives Considered
+
+- **An ordinary context key that syncs through the bucket.** Rejected: a stale
+  write from another host could replace a person's switch here, and a by-name
+  get that misses locally may fall back to the bucket over the network, which
+  breaks the read bound.
+- **An event appended to the anchor's log.** Rejected: every read would parse
+  the log to find the latest, and the log is the anchor's history, not its
+  current value.
+- **A separate file tree under the koto root keyed by runner id.** Rejected: a
+  second home for session facts, outside the session directory that removal
+  and retention already handle.
+
+### Decision 2: Finding one session's questions without a scan
+
+Resolved inline.
+
+A question is raised by a workflow session the agent session holds, not by
+the anchor, and its answer, withdrawal or moot entry is written into whichever
+session the writer names. The open-question and closed reads must find both
+sides for one runner id without listing the store.
+
+Key assumptions:
+
+- Sessions opened by a koto build that predates holds pointers aren't found
+  from their anchor. Their questions read as `unknown`, never as answered.
+- `local_aimed_holders` lists directory names and checks one path per session
+  directory without opening any session file. That costs milliseconds on
+  5,000 sessions; the bench measures it.
+
+#### Chosen: walk the anchor chain, then read through the bounded index
+
+From the anchor chain of Decision 1, collect the raisers: each anchor itself
+and every session named under its `koto/holds/` pointers, which koto writes
+when a held session is opened or ticked. Hand those sessions to the existing
+`Index::bounded`, which reads the raisers, the writers, and the sessions
+holding records aimed at each raiser, and classify every question with the
+lifecycle rule every other decision read applies. A question waits on a person
+when that rule says it's in effect, open, and addressed to a person. A person's
+answer reads `answered-here` when `verified_here` finds this host's sealed
+line for it in the holder's `koto-verified-here`, and `answered-elsewhere`
+otherwise. A withdrawal, a moot entry, or any other close reads `closed`.
+
+`koto decisions carry` and `koto decisions moot` already read questions this
+way, so the new reads classify a question exactly as the rest of koto does.
+
+#### Alternatives Considered
+
+- **A new host-local index of answers per raiser**, appended wherever an
+  answer or a pull lands an aimed record. Rejected for now: faster, but a
+  second record of who answered what, which goes silently wrong the first time
+  a write path forgets it. The plan keeps it in reserve if the bench misses
+  its bound.
+- **The full `Index::scan` that `koto decisions open` uses.** Rejected: that
+  is the cost the PRD rules out.
+- **The raiser's wake file.** Rejected: a wake carries no state, only "look
+  again".
+
+### Decision 3: The command surface, and where the contract mapping lives
+
+Resolved inline.
+
+The watcher asks three questions through configured commands that print the
+draft contract's answer. That contract's schema carries the watcher's name,
+and koto may not name it.
+
+Key assumptions:
+
+- A workspace's configuration can carry a short script per question.
+
+#### Chosen: four neutral koto commands and a workspace-owned adapter
+
+`koto session mode set` and `koto session mode get` join the existing
+`koto session` group beside `koto session anchor`. `koto decisions waiting`
+and `koto decisions closed` join `koto decisions` beside `koto decisions
+open`. Each takes a runner id and prints one JSON object with `"v": 1`, as
+every koto read does, and each refuses with exit 2 or fails with exit 3 using
+koto's usual error object. A short adapter script, owned by the workspace and
+named in its configuration, reads the contract's request, calls one koto
+command, and maps its output to the contract's answer, as the PRD's R8 table
+says. koto ships no adapter and its help never describes one.
+
+#### Alternatives Considered
+
+- **One koto command that speaks the contract directly.** Rejected: it names
+  the watcher's schema inside koto and ties koto's releases to the contract's.
+- **New flags on `koto decisions open`.** Rejected: `open` lists the whole
+  store in its own shape; a per-session read with a different cost model in
+  the same command would be hard to bound and hard to document.
+- **A general hook protocol in koto.** Rejected: more surface than four
+  commands need.
+
+### Decision 4: Final say, a niwa-side switch, and the answered wake
+
+Resolved inline.
+
+The draft contract makes every answer additive: a command can only hold a
+session back. The PRD needs koto's mode answer to replace niwa's record in a
+workspace that asks for it, a mode change made through niwa to reach koto
+first, and a session woken with a message that says its question was
+answered. All of this is niwa's to build; this design states the contract
+changes, and they go to niwa's contract owner.
+
+Key assumptions:
+
+- niwa's contract owner accepts the changes. Until then koto's commands work
+  on their own and only the niwa-side criteria wait.
+- An answered wake counts against niwa's attempt and daily limits like any
+  other wake; that stays niwa's call.
+
+#### Chosen: opt-in final say, a pre-record command, and niwa's own pass
+
+1. **Opt-in final say on `mode`.** A `final` setting on the contract's
+   `[session.answers.mode]` table, off by default. With it on, niwa runs its
+   decision for the session with the mode taken as auto, and asks `mode` only
+   when that decision would act; the answer then replaces niwa's record for
+   the pass, so an `interactive` answer leaves the session standing and an
+   `auto` answer lets it act. The same holds at niwa's re-read just before it
+   acts.
+2. **niwa's record as the starting value.** The `mode` request carries niwa's
+   recorded mode, who set it and when; the adapter passes them to `koto
+   session mode get` as the starting value.
+3. **Shown every pass.** With final say on, niwa also asks `mode` once per
+   pass for each dispatched session it shows, and its view shows the last
+   answer naming the configured command as the source. One answer per session
+   per pass serves both uses.
+4. **An answered qualifier.** A closed `because: answered` on a
+   `reason-gone` answer of `gone`, which niwa maps to a second fixed message
+   of its own holding the PRD's three statements.
+5. **A pre-record command.** A configured command niwa runs before it records
+   a mode change, which calls `koto session mode set`; when it fails, or final
+   say is on and none is configured, niwa refuses the change.
+
+niwa's observer pass delivers the wake, as it already does for any session it
+gets moving; koto rings nothing new.
+
+#### Alternatives Considered
+
+- **Final say by default.** Rejected: it changes the meaning of every workspace
+  that configured `mode` for additive use.
+- **koto waking the session itself when the answer lands.** Rejected: it
+  reaches only sessions koto drives, can't stop or decline the standing
+  dialog, and would race niwa's pass.
+- **The adapter returning free text for the wake.** Rejected: command output
+  would reach the session, which the PRD forbids.
+- **niwa reading koto's mode record directly.** Rejected: niwa doesn't read
+  koto's store.
 
 ## Decision Outcome
 
-Not written yet: a later /design phase replaces this line.
+koto keeps each session's mode as a host-local key on its anchor and reads it
+by walking the anchor chain backward. Questions are found from the same chain,
+through the holds pointers to the sessions that raised them and the bounded
+index koto already uses for single-question reads, so all three reads cost
+what the chain and its questions cost, not what the store holds. Four neutral
+commands expose the record and the reads as versioned JSON. A workspace-owned
+adapter turns them into the contract's answers, so the watcher's name never
+enters koto. On niwa's side, an opt-in final-say setting lets koto's mode
+answer replace niwa's record, niwa's record becomes the starting value, a
+pre-record command carries a niwa-side switch to koto, and an answered
+qualifier selects a second fixed wake message that niwa's own pass delivers.
+
+The pieces meet at the runner id. The mode record, the question reads and the
+starting value all key on it, and the chain walk is shared code. That keeps
+the record and the questions consistent across a `/clear`: a question raised
+before it and a mode set before it both read under the new id.
+
+Five contract changes go to niwa's contract owner rather than into the niwa
+pull request: the opt-in `final` setting with `mode` asked before niwa's
+`interactive` row (item 1), the starting value in the `mode` request (item 2),
+`mode` asked and shown every pass under final say (item 3), the `because:
+answered` qualifier and its fixed message (item 4), and the pre-record command
+(item 5). Without them koto's side still works and is fully testable; the
+watcher just keeps treating every answer as additive.
 
 ## Solution Architecture
 
-Not written yet: a later /design phase replaces this line.
+### Overview
+
+Three new koto modules, each with one job, and a short list of edits.
+`session::mode` owns the record: the key, the lock, the chain walk, and the
+starting-value rule. `decisions::session_reads` owns the two question reads,
+built on the chain walk and the bounded index. The CLI adds `session mode`
+and two `decisions` subcommands, which print the PRD's output objects. The
+neutrality cleanup removes the one help mention of niwa.
+
+### Components
+
+- **`src/session/mode.rs`** (new). The record type (`mode`, `set_by`, `label`,
+  `set_at`), validation of each field, `chain(runner_id)` returning the anchor
+  names from the asked id back to the start (at most 256), `get(runner_id,
+  start)` and `set(runner_id, record)`. Writes go through the same lock-and-
+  rename helper `koto/anchor/authority` uses, with the lock held across the
+  read and write in `get` with a starting value and in `set`.
+- **`src/decisions/session_reads.rs`** (new). `raisers(chain)` reads each
+  anchor's `koto/holds/` pointers; `waiting(runner_id, call)` and
+  `closed(runner_id, since, identity)` build `Index::bounded` over the raisers
+  and classify with the existing lifecycle rule. `waiting` with a call id finds
+  the call through `find_record` and `read_call` and matches koto's tag for
+  each open question against the call's input.
+- **`src/cli/session_mode.rs`** (new) and two subcommands in
+  `src/cli/decisions.rs`. Parse, call the modules, print one object; map
+  errors to `no_anchor`, `invalid_value` (exit 2) and `store_unreadable`
+  (exit 3).
+- **Edits.** `src/cli/session_anchor.rs` drops "niwa" from the help of `koto
+  session anchor correct`. A test walks every help text and every output and
+  error this feature adds for the word. The koto-skills plugin documents the
+  four commands in koto-user.
+
+### Key Interfaces
+
+```text
+koto session mode set <runner-id> --mode auto|interactive --by person|agent --label <label>
+koto session mode get <runner-id> [--start-mode <m> --start-by <who> --start-at <rfc3339>]
+koto decisions waiting <runner-id> [--call <call-id>]
+koto decisions closed <runner-id> [--since <rfc3339>] [--question <identity>]
+```
+
+Outputs (fields fixed by the PRD):
+
+```json
+{"v":1,"runner_id":"S","recorded":true,"source":"koto","mode":"interactive",
+ "set_by":"person","label":"test:cli","set_at":"2026-12-12T03:04:05.678Z"}
+{"v":1,"runner_id":"S","anchored":true,"questions":[{"identity":"wf-1/000000000007"}],
+ "asked_by_dialog":"wf-1/000000000007"}
+{"v":1,"runner_id":"S","anchored":true,"closed":[{"identity":"wf-1/000000000007",
+ "closed_at":"2026-12-12T03:10:00.000Z","how":"answered-here"}],"question":"closed"}
+```
+
+`--start-*` flags come together or not at all. `asked_by_dialog` appears only
+with `--call`, and `question` only with `--question`.
+
+### Data Flow
+
+A person switches a session to interactive through koto: `koto session mode
+set S --mode interactive --by person --label <route>` takes the anchor lock,
+writes the record, and returns. On the watcher's next pass, final say on, the
+watcher's decision would act, so it asks `mode`; the adapter runs `koto
+session mode get S` with niwa's record as the starting value, gets
+`interactive`, and answers it. The watcher leaves the dialog standing and
+shows koto's answer as the source.
+
+An auto session asks the owner a question: the agent raises it in a workflow
+session the anchor holds, and the question dialog shows its tag. The watcher
+asks `leave-standing`; the adapter runs `koto decisions waiting S --call C`,
+gets the question's identity in `asked_by_dialog`, and answers `leave` with
+that identity as the reason. When the owner answers on this host, koto writes
+the answer and its verified-here line. On the next pass the watcher asks
+`reason-gone` with that reason; the adapter runs `koto decisions closed S
+--question <identity>`, gets `answered-here`, and answers `gone` with
+`because: answered`. The watcher gets the session moving with its fixed
+answered message.
 
 ## Implementation Approach
 
-Not written yet: a later /design phase replaces this line.
+### Phase 1: The mode record
+
+`session::mode` with its validation, chain walk and lock, and `koto session
+mode set` and `get` with every refusal. Tests cover the PRD's mode criteria:
+round trip, refusals, races behind a barrier, the starting-value rules, the
+chain cases, and a fresh-process read after a set.
+
+### Phase 2: The question reads
+
+`decisions::session_reads` and `koto decisions waiting` and `koto decisions
+closed`. Tests cover the open, tagged-dialog, closed, boundary-time, unknown,
+second-host and hand-copied cases, using a second koto root with its own host
+id and a shared test bucket.
+
+### Phase 3: Cost and fail-safe
+
+A bench seeding 5,000 sessions runs each read for one session, with a counter
+on session directories opened as the primary check and two seconds as the
+failure threshold. Tests for an unreadable session directory and a truncated
+log on each read. If the holders lookup misses the bound, this phase adds the
+host-local answer index Decision 2 holds in reserve.
+
+### Phase 4: Neutrality and the skills
+
+Remove the help mention, add the word test over help, output and errors, and
+document the four commands in the koto-user skill with its evals.
+
+The five contract changes are niwa's work and aren't phases here; the plan
+records them as an outside dependency of the niwa-side criteria.
 
 ## Security Considerations
 
-Not written yet: a later /design phase replaces this line.
+**External inputs.** The commands take a runner id, a label, a time, a call
+id and a question identity from their caller, who may be a workspace adapter
+passing values from a watcher's request. Each is validated before use: runner
+ids and session names against koto's existing session-id grammar before they
+become paths, labels against the PRD's character set and length, times as
+RFC 3339, identities as `<session id>/<decision id>` with both parts checked.
+A value that fails is refused with exit 2 and touches nothing. The call id is
+only compared against ids in the runner's transcript, never joined onto a
+path. The transcript is read through the existing `find_record` and
+`read_call`, which already treat the harness record as untrusted and bound
+what they read.
+
+**Who can set the mode.** Anyone who can run koto as the user can set any of
+that user's sessions' modes; koto records the attribution its caller states
+and can't tell that a person typed a turn. That's the PRD's stated boundary:
+the rule that only a person may switch a session to interactive belongs to the
+callers. Since the key lives under `koto/`, an agent writing context through
+koto's context commands can't forge it; only the new set command writes it.
+
+**Same-host proof.** `answered-here` relies on the existing `verified_here`
+check, which binds a sealed line to this host's identity, the session
+directory and the stored answer. A copied session directory, a pulled answer
+or a host with no identity all read remote. This design adds no new way to
+claim an answer was given here.
+
+**Nothing reaches the session.** The wake text is niwa's fixed message chosen
+by a closed qualifier; no string a koto command prints is shown to the
+session, so a crafted label or identity can't become an instruction.
+
+**Not applicable.** The feature downloads nothing, runs no external program,
+adds no dependency, and sends nothing over the network: the mode record never
+reaches the bucket, and the reads stay local. It needs no permission beyond
+the user's own koto root.
 
 ## Consequences
 
-Not written yet: a later /design phase replaces this line.
+### Positive
+
+- A person or a skill can set a session's mode in koto, and a watcher that
+  opts in follows it by its next pass.
+- A session waiting on its own question to a person is left alone and woken
+  with a message that says why.
+- The question reads start from one session and stay cheap as the store grows,
+  and they classify a question the same way every other koto read does.
+- koto stays neutral; the contract lives in the workspace's configuration.
+
+### Negative
+
+- The mode doesn't follow a session to another host; a session moved between
+  hosts starts from the starting value there.
+- Questions from sessions opened by a koto build older than holds pointers
+  read as `unknown`.
+- The niwa-side half depends on five contract changes koto can't make.
+- `local_aimed_holders` still lists the sessions directory once per raiser;
+  it opens no session, but it isn't free.
+
+### Mitigations
+
+- The starting value means a session on a new host begins from niwa's record,
+  not from nothing.
+- `unknown` maps to `gone` without the qualifier, so an old question never
+  shields a dialog forever; it just isn't announced as answered.
+- koto's commands are useful and tested on their own, so the koto half can
+  land before the contract changes.
+- The bench gates the holders lookup, and the reserve index is designed and
+  ready if it misses.
