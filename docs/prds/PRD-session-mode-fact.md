@@ -180,7 +180,11 @@ with `identity`, `closed_at` and `how`: `answered-here` for a person's answer
 this host verified, `answered-elsewhere` for a person's answer this host did
 not verify, and `closed` for a withdrawal, a moot entry or any other close
 without a person's answer. A question closed before the time is not listed. A
-runner id with no anchor reads `anchored` `false` and an empty list.
+runner id with no anchor reads `anchored` `false` and an empty list. Given an
+identity, it also prints `question`: `closed` when that question is listed,
+`waiting` when it is raised by the chain and still open, or `unknown` when the
+chain raised no question with that identity. A malformed time or identity,
+here or in R6, is refused with exit 2 and `invalid_value`.
 
 **R8. Reads enough for the watcher's questions.** Each of the watcher's three
 questions can be answered from one koto command's output, by a configured
@@ -196,8 +200,8 @@ command that maps koto's output to the draft contract's words:
   which holds the question's identity. R7's read for that identity, with no
   time, decides it: `answered-here` maps to `gone` with the answered
   qualifier of R13; `answered-elsewhere` and `closed` map to `gone` without
-  it; no entry, the question still waiting, maps to `standing`. An identity
-  koto can't find maps to `gone` without the qualifier.
+  it; `question` `waiting` maps to `standing`; `question` `unknown` maps to
+  `gone` without the qualifier.
 
 **R9. koto has the final say on mode.** In an opted-in workspace the watcher
 takes koto's answer to `mode` in place of its own record, in both directions:
@@ -214,14 +218,15 @@ or none is configured, niwa refuses the change, and neither record changes.
 
 **R11. A wake that says the question was answered.** When the watcher gets a
 session moving because its question to a person was answered on this host,
-the message the session receives is fixed text, written by niwa, that says a
-question the session was waiting on was answered, that nothing was approved,
-and that the session should read the answer from the record where it raised
-the question and carry on. No text a command returned reaches the session.
+the message the session receives is fixed text, written by niwa, that holds
+these three statements: a question the session was waiting on was answered;
+nothing was approved; read the answer from the record where the question was
+raised and carry on. No text a command returned reaches the session.
 A question that closed any other way releases the dialog like any other
 reason gone: the session is got moving, subject to niwa's other checks, with
-niwa's existing message. A question answered after the session has left the
-dialog that asked it, or after the session ended, wakes nothing.
+niwa's existing message. A session has left the dialog when the watcher no
+longer finds that call open in the session; a question answered after that,
+or after the session ended, wakes nothing.
 
 **R12. koto never names niwa.** With niwa absent, setting and reading a mode
 and listing open questions all work, and no koto command name, help text,
@@ -316,19 +321,27 @@ passes only if every run holds.
 - [ ] With a person's answer on this host closing a question at T, the closed
   read lists it `answered-here` from T and from before T, and not from just
   after T; read for its identity with no time, it lists it `answered-here`.
-- [ ] On a second host, the same answer pulled from the bucket reads
-  `answered-elsewhere`; a question withdrawn by its raiser and one made moot
-  each read `closed`; read for a question still waiting, the closed read lists
-  nothing.
+- [ ] A second koto root with its own host id, sharing a test bucket with the
+  first, reads the same answer, pulled from the bucket, as `answered-elsewhere`,
+  and so does a copy of the answer placed in its store by hand; a question
+  withdrawn by its raiser and one made moot each read `closed`.
+- [ ] Given an identity, the closed read prints `question` `waiting` for a
+  question still open, `unknown` for an identity the chain never raised, and
+  `closed` for one that closed; a question raised under an earlier id and
+  answered is listed under the session's new id; a malformed time or identity
+  exits 2 with `invalid_value`.
+- [ ] A set at a time with milliseconds reads back the same milliseconds.
 - [ ] A test walks `koto --help` and every subcommand's help, runs every
   command above including each refusal, and finds no occurrence of "niwa",
   case-insensitively, in any of it.
 - [ ] A bench on a store seeded with 5,000 sessions runs each of the three
   reads for one session under two seconds, and a test counting session
   directories opened sees only the asked session's chain.
-- [ ] A read with the session directory made unreadable, and one with its state
-  log truncated mid-line, each exit 3 with `store_unreadable` and print no
-  answer object.
+- [ ] For each of the mode, open-question and closed reads, a run with the
+  session directory made unreadable, and one with its state log truncated
+  mid-line, exits 3 with `store_unreadable` and prints no answer object. The
+  bench's time bound is a failure threshold; the directory count is the
+  primary check.
 - [ ] niwa-side: with the final-say setting on, a test sets a session's mode
   through koto, runs one pass, and finds niwa's view of the session showing
   the new mode with the configured command named as its source.
@@ -336,9 +349,10 @@ passes only if every run holds.
   interactive, standing on a permission prompt, is left standing with reason
   `interactive`; switched to auto in koto, the next pass gets it moving.
 - [ ] niwa-side: a session niwa records as interactive, which koto says is
-  auto, standing on a permission prompt past the dialog wait on an armed host
-  (niwa's own terms for its waiting period and its switch-on), is got moving;
-  with the final-say setting off, it is left standing.
+  auto, standing on a permission prompt, with the watcher switched on for the
+  host and the test clock moved past the watcher's configured wait for a
+  dialog, is got moving; with the final-say setting off, it is left standing.
+  One pass over the session makes exactly one `mode` call.
 - [ ] niwa-side: with the `mode` command made to fail, a session standing on a
   permission prompt that either record calls auto is left standing.
 - [ ] niwa-side: the first `mode` request for a session niwa dispatched as auto
@@ -348,11 +362,14 @@ passes only if every run holds.
   identity; while the question waits, each pass leaves it standing; a
   permission prompt the same session raises later is got moving.
 - [ ] niwa-side: after the owner answers on this host, the next pass wakes the
-  session with R11's message; a stub command whose output holds a hostile
-  instruction leaves no trace of it in the message.
+  session with a message holding R11's three statements; a stub command whose
+  output holds a hostile instruction leaves no trace of it in the message.
+- [ ] niwa-side: a `reason-gone` call whose reason names an identity koto
+  never saw gets `gone` without the answered qualifier.
 - [ ] niwa-side: the same question withdrawn instead, or answered on another
   host and pulled through the bucket, wakes with niwa's existing message, not
-  R11's; answered after the session left the dialog, it wakes nothing.
+  R11's; answered after the session left the dialog, or after it ended, it
+  wakes nothing.
 - [ ] niwa-side: a mode change through niwa in an opted-in workspace reads in
   koto with who set it and the label; with the configured command made to
   fail, or not configured, the change is refused and neither record changes.
