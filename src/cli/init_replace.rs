@@ -835,7 +835,7 @@ fn close_and_replace(backend: &Backend, job: &Replace<'_>) -> Result<()> {
         .filter(|(_, events)| cancelled_by(events, &close.fence))
         .and_then(|(_, events)| derive_state_from_log(&events))
     {
-        super::promote_cancel_onto_self_attached_leg(&dir, &state);
+        super::promote_cancel_onto_self_attached_leg(backend, old, &state);
     }
 
     let children = super::query_children(backend, old);

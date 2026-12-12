@@ -364,10 +364,12 @@ pub fn evaluate_gates_with_request_store(
 
 /// The structured output of a `request-leg` gate, before it becomes JSON.
 ///
-/// Every field is always emitted, so a `when` clause or an assignment can
-/// read any of them on any outcome. The key set is the schema
-/// `gate_type_schema("request-leg")` declares; `request_leg_output_keys_match_the_schema`
-/// holds the two together.
+/// Every field but `promoted_by` is always emitted, so a `when` clause or
+/// an assignment can read any of them on any outcome. That key set is the
+/// schema `gate_type_schema("request-leg")` declares;
+/// `request_leg_output_keys_match_the_schema` holds the two together.
+/// `promoted_by` is outside the schema on purpose (see the schema's
+/// comment) and is present only when the leg's result carries a stamp.
 #[derive(Debug, Default)]
 struct RequestLegOutput {
     found: bool,
@@ -377,6 +379,11 @@ struct RequestLegOutput {
     status: String,
     final_state: String,
     template: String,
+    /// The leg view's `promoted_by`: the observed stamp on the leg's
+    /// result. `None` (an absent key) when there is no result yet or the
+    /// result was written before koto stamped results; a value koto could
+    /// not read is the string `unknown` inside it.
+    promoted_by: Option<crate::engine::types::LegStamp>,
     outcome: String,
     step: String,
     reason: String,
@@ -387,7 +394,8 @@ struct RequestLegOutput {
 
 impl RequestLegOutput {
     fn into_json(self) -> serde_json::Value {
-        serde_json::json!({
+        let promoted_by = self.promoted_by.clone();
+        let mut out = serde_json::json!({
             "found": self.found,
             "disposition": self.disposition,
             "bound": self.bound,
@@ -401,7 +409,13 @@ impl RequestLegOutput {
             "valid": self.valid,
             "payload": serde_json::Value::Object(self.payload),
             "error": self.error,
-        })
+        });
+        if let (Some(stamp), Some(map)) = (promoted_by, out.as_object_mut()) {
+            if let Ok(v) = serde_json::to_value(stamp) {
+                map.insert("promoted_by".to_string(), v);
+            }
+        }
+        out
     }
 }
 
@@ -551,6 +565,9 @@ fn fill_resolved(out: &mut RequestLegOutput, leg: &LegView, gate: &Gate) {
         Some(LegResultSource::Refused) => "refused",
         None => "",
     };
+    // Every result path stamps the writing process, so this is reported
+    // whatever the source.
+    out.promoted_by = leg.promoted_by.clone();
     let Some(result) = &leg.result else {
         return;
     };
@@ -2211,6 +2228,10 @@ mod tests {
                     issued_by: None,
                     timestamp: TS.to_string(),
                     final_state: Some("ignored for explicit".to_string()),
+                    observed: crate::engine::types::LegStamp::observed(
+                        Some("sess-b"),
+                        Some("anchor-sess-b"),
+                    ),
                 },
             )
             .unwrap();
@@ -2260,6 +2281,7 @@ mod tests {
                     issued_by: None,
                     timestamp: TS.to_string(),
                     final_state: Some(final_state.to_string()),
+                    observed: crate::engine::types::LegStamp::observed(None, None),
                 },
             )
             .unwrap();
@@ -2292,7 +2314,21 @@ mod tests {
                 eval(root, &gate(&req, "scope")).output,
             ];
             resolve_explicit(root, &req, Some(serde_json::json!({"outcome": "scoped"})));
-            let resolved = eval(root, &gate(&req, "scope")).output;
+            let mut resolved = eval(root, &gate(&req, "scope")).output;
+            // `promoted_by` is the one key outside the schema: absent
+            // until a result exists, then the writer's stamp.
+            for out in &outputs {
+                assert!(out.get("promoted_by").is_none(), "no result yet: {out}");
+            }
+            assert_eq!(
+                resolved["promoted_by"],
+                serde_json::json!({
+                    "harness_id": "sess-b",
+                    "anchor": "anchor-sess-b",
+                    "label": "observed"
+                })
+            );
+            resolved.as_object_mut().unwrap().remove("promoted_by");
             for out in outputs.iter().chain(std::iter::once(&resolved)) {
                 assert_eq!(keys(out), schema, "output {out} must match the schema");
                 // And each value has the schema's type.
@@ -2480,6 +2516,7 @@ mod tests {
                     ),
                     issued_by: None,
                     timestamp: TS.to_string(),
+                    observed: crate::engine::types::LegStamp::observed(Some("refuser"), None),
                 },
             )
             .unwrap();

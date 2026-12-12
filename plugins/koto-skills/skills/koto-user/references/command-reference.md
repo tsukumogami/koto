@@ -522,6 +522,7 @@ Every subcommand except `list` and `watch` prints the same object:
 | `legs[*].disposition` | `open`, `resolved`, or `abandoned`. |
 | `legs[*].result_source` | `promoted` (from the bound session's terminal tick), `explicit` (recorded through `resolve`), or `refused` (koto refused the session that was to answer the leg and recorded why; no command writes this). |
 | `legs[*].result_final_state` | For a promoted result, the terminal state it came from. Omitted for explicit and refused results, and for results promoted by a koto that didn't record it. |
+| `legs[*].promoted_by` | Who wrote the result, as koto saw it in the writing process: `{"harness_id", "anchor", "label": "observed"}`, from `CLAUDE_CODE_SESSION_ID` and that session's `KOTO_ANCHOR`, never from `--issued-by`. Every result source carries it. A value koto couldn't read is `"unknown"`; the anchor is `unknown` too when the id is, or when the anchor isn't that session's own. Omitted while the leg has no result, and for a result written by a koto that didn't stamp results. It's attribution among processes run by the same user, not proof of identity. |
 | `legs[*].attach` | `"self"` when a root session attached itself through `attach`. Omitted otherwise. |
 | `legs[*].bound_template` | For a self-attached leg, the session's template identity: `name`, `hash`, and `source` (the template's file name). Omitted otherwise. |
 | `legs[*].declaration.template` | One template name, or a list of up to eight any of which may answer the leg. |

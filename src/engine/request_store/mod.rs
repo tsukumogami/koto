@@ -72,7 +72,7 @@ use crate::engine::persistence::{
 };
 use crate::engine::types::{
     CloseDisposition, Event, EventPayload, LegDeclaration, LegDisposition, LegResultSource,
-    LegTemplates, RequestState, WorkflowResult, MAX_LEG_TEMPLATES,
+    LegStamp, LegTemplates, RequestState, WorkflowResult, MAX_LEG_TEMPLATES,
 };
 
 pub use attach::{
@@ -1701,6 +1701,29 @@ pub struct LegResult {
     /// The terminal state a promoted result came from; `None` for an
     /// explicit result.
     pub final_state: Option<String>,
+    /// The writing process's identity, built with [`leg_stamp`] from what
+    /// koto read in that process. Required, so no path that records a
+    /// result can leave it unstamped.
+    pub observed: LegStamp,
+}
+
+/// The stamp koto writes on a leg result from what it read in its own
+/// process.
+///
+/// `harness_id` is the id-shaped harness session id, else `unknown`. The
+/// anchor counts only when that id is known and the anchor belongs to
+/// its family (`anchor-<id>` or a successor of it): an anchor variable
+/// left over from another session's shell is never paired with this
+/// process's id. Never fails: an identity that can't be read is written
+/// as `unknown`.
+pub fn leg_stamp(observed: &crate::decisions::decider::Observed) -> LegStamp {
+    use crate::session::anchor::{anchor_name, family_base};
+    let harness = observed.harness.as_deref();
+    let anchor = match (harness, observed.anchor.as_deref()) {
+        (Some(h), Some(a)) if family_base(a) == anchor_name(h) => Some(a),
+        _ => None,
+    };
+    LegStamp::observed(harness, anchor)
 }
 
 /// Record a leg's result.
@@ -1739,6 +1762,7 @@ pub fn record_result(
             LegResultSource::Promoted => result.final_state.clone(),
             _ => None,
         },
+        observed: Some(result.observed.clone()),
     };
     let hash = idempotency_hash(&result.leg_name, &payload);
     let probe = IdempotencyProbe {
@@ -1963,6 +1987,8 @@ pub struct LegRefusal {
     pub result: WorkflowResult,
     pub issued_by: Option<String>,
     pub timestamp: String,
+    /// The refusing process's identity; see [`LegResult::observed`].
+    pub observed: LegStamp,
 }
 
 /// Resolve a leg with `source: refused`.
@@ -1992,6 +2018,7 @@ pub fn record_refusal(
         source: LegResultSource::Refused,
         issued_by: refusal.issued_by.clone(),
         final_state: None,
+        observed: Some(refusal.observed.clone()),
     };
     let hash = idempotency_hash(&refusal.leg_name, &payload);
     let probe = IdempotencyProbe {
