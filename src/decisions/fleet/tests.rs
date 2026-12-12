@@ -577,5 +577,9 @@ fn the_sessions_below_the_position_are_read_without_asking_the_bucket() {
         .iter()
         .map(|r| format!("{} {}", r.method, r.path))
         .collect();
-    assert_eq!(asked, Vec::<String>::new());
+    assert!(
+        asked.is_empty(),
+        "the read asked the bucket once per local session, a time that grows with local \
+         sessions rather than with the session's own records: {asked:?}"
+    );
 }
