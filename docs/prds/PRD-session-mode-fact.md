@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Draft
+status: Accepted
 problem: |
   An agent session's mode, auto or interactive, has no home in koto. It lives
   only in a session watcher's private record, which a person or skill working
@@ -31,7 +31,7 @@ motivating_context: |
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
