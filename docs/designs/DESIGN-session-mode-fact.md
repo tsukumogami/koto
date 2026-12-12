@@ -51,12 +51,15 @@ a call in the runner's transcript by call id (`find_record` and `read_call` in
 `src/decisions/prompt.rs`).
 
 What's missing is any read that starts from one session. `koto decisions open
---person` enumerates every local session. Finding the answer to one question
-means finding which session holds `koto/aimed/<raiser>/`, and the only way
-koto does that today, `local_aimed_holders`, also lists every session
-directory. On a host holding 5,000 sessions that is the cost the PRD rules
-out: each of the three reads must touch only the asked session's chain and
-the questions it raised.
+--person` opens and parses every local session's log. On a host holding 5,000
+sessions that is the cost the PRD rules out: each of the three reads may open
+only the asked session's chain and the sessions holding its questions and
+their answers. Finding which sessions hold `koto/aimed/<raiser>/` is cheaper:
+`local_aimed_holders` in `src/decisions/read.rs` lists the sessions
+directory's names and checks one path in each, opening no session file. This
+design keeps that listing, once per read, and counts it as within the bound:
+it costs one directory read and a few thousand path checks, not a few
+thousand log parses.
 
 The PRD's requirements, restated here so this design stands on its own:
 
@@ -120,8 +123,8 @@ The PRD's requirements, restated here so this design stands on its own:
   verified-here note and the host identity exist and are tested; this design
   builds on them rather than adding parallel mechanisms.
 - **Small surface for the plan.** The implementation should split into a few
-  independently testable pieces: the record, the reads, the answer index and
-  the neutrality cleanup.
+  independently testable pieces: the record, the reads and the neutrality
+  cleanup.
 
 ## Considered Options
 
@@ -360,15 +363,25 @@ neutrality cleanup removes the one help mention of niwa.
 ### Components
 
 - **`src/session/mode.rs`** (new). The record type (`mode`, `set_by`, `label`,
-  `set_at`), validation of each field, `chain(runner_id)` returning the anchor
-  names from the asked id back to the start (at most 256), read through the
-  local `ChainSource` in `src/session/` rather than a new link reader, `get(runner_id,
+  `set_at`), validation of each field, using `anchor_chain::chain`, `get(runner_id,
   start)` and `set(runner_id, record)`. Writes go through the same lock-and-
   rename helper `koto/anchor/authority` uses: the temporary file created
   exclusively, mode 0600, opened without following symlinks, then renamed.
   The lock is held across the read and write in `get` with a starting value
   and in `set`, and is waited on for at most five seconds; a wait that runs
   out exits 3 with `store_unreadable`.
+- **`src/session/anchor_chain.rs`** (new). `chain(runner_id) -> Chain`, the
+  anchor names from the asked id back to the start (at most 256), each with
+  whether its header carries `holds_recorded`; shared by the mode record and
+  the question reads. It reads links through the local `ChainSource` and
+  checks every name it reads against koto's session-id grammar before using
+  it as a path.
+- **`src/decisions/read.rs`** (edit). `local_aimed_holders_many(base,
+  targets) -> BTreeMap<String, Vec<String>>`: one listing of the sessions
+  directory answering every target at once. `Index::bounded` gains a form
+  that takes these holders instead of looking each target up.
+- **`src/decisions/prompt.rs`** (edit). `find_record` and `read_call` become
+  `pub(crate)` so the waiting read can find a call.
 - **`src/decisions/session_reads.rs`** (new). `raisers(chain)` reads each
   anchor's `koto/holds/` pointers; `waiting(runner_id, call)` and
   `closed(runner_id, since, identity)` build `Index::bounded` over the raisers
@@ -406,7 +419,12 @@ Outputs (fields fixed by the PRD):
 ```
 
 `koto session mode set` prints the same object `get` prints for the record
-it wrote. `source` is `koto` or `caller`. `--start-*` flags come together or
+it wrote. For a runner id with no anchor, `waiting` and `closed` print
+`"anchored": false` with an empty list and exit 0. `closed_at` is the time
+the closing entry (answer, withdrawal or moot) was written; `--since` is
+inclusive. Given `--question`, `question` is `unknown` when no raiser in the
+chain holds a decision with that identity. A legacy anchor is one whose header
+lacks `holds_recorded`. `source` is `koto` or `caller`. `--start-*` flags come together or
 not at all. `asked_by_dialog` appears only
 with `--call`, and `question` only with `--question`.
 
@@ -442,7 +460,10 @@ a counter on session directories opened and paths checked, land here so every
 later phase is measured as it's built. Tests cover the PRD's mode criteria:
 round trip, refusals, races behind a barrier, the starting-value rules, the
 chain cases, a fresh-process read after a set, and no "niwa" in anything the
-two commands print.
+two commands print. The help mention in `koto session anchor correct` is
+removed here too. The phase ends with a spike: the holders listing run against
+the seeded store, so the biggest cost risk is measured before the reads are
+built on it.
 
 ### Phase 2: The question reads
 
@@ -455,10 +476,9 @@ The bench runs each read against the two-second threshold with the counter as
 the primary check; if the holders lookup misses, the reserve answer index is
 built here, before anything downstream depends on the reads.
 
-### Phase 3: Neutrality and the skills
+### Phase 3: The neutrality check and the skills
 
-Remove the help mention from `koto session anchor correct`, add the test that
-walks every help text, and document the four commands in the koto-user skill,
+Add the test that walks every help text, and document the four commands in the koto-user skill,
 with the adapter guidance from Security Considerations, and its evals.
 
 The five contract changes are niwa's work and aren't phases here; the plan
@@ -477,6 +497,25 @@ say koto's record decides whether a dialog is dismissed. That goes to niwa's
 contract owner with the five changes: a workspace that turns final say on
 trusts every same-user process on the host, and its own callers'
 attribution.
+
+**Values read back from disk.** Link targets, holds pointers and names in
+aimed records are read from files that a pull can bring from the bucket, so
+they're validated like command input before they become paths: a value that
+fails koto's session-id grammar ends the read with exit 3, and a pointer
+under another workspace prefix is refused, as `ChainSource` already does. The
+mode key isn't in the manifest, so neither a pull nor an import carries it; a
+test checks that an imported anchor arrives without one. A hand-copied anchor
+with a stray mode file is the same-user case above.
+
+**A forced slow path.** A chain with a legacy anchor takes the full scan. The
+scan has a deadline of five seconds; past it the read exits 3 with
+`store_unreadable`, and the watcher leaves the session alone, which is the
+safe outcome.
+
+**A decoy tag.** An agent writes its own dialog's input, so it can put a
+question's tag into an unrelated dialog and have it read as asking that
+question. That keeps the dialog standing longer, which only delays the
+watcher; it can't make a dialog get dismissed.
 
 **Inputs.** The commands take a runner id, a label, a time, a call id and a
 question identity from their caller, often an adapter passing values from a
@@ -497,7 +536,10 @@ is always recorded as `starting-value`, never as the setter it names, so only
 `set` can record `person`; and every record carries its label and time, so a
 change is visible in `get` and in niwa's view. The rest is residual and goes
 to niwa's contract owner: under final say, a same-user agent that calls `set`
-overrides niwa's rule on who may switch a session.
+overrides niwa's rule on who may switch a session. With it goes a second
+point: an agent's first `get` with a starting value wins the create-once
+record, so under final say a `starting-value` record should rank below niwa's
+own record when the two disagree; whether niwa does that is its call.
 
 **An agent closing its own question.** An agent can withdraw its question or
 mark it moot. That reads `closed`, and the watcher treats its dialog like any
@@ -554,5 +596,6 @@ dependency and downloads nothing.
   close.
 - koto's commands are useful and tested on their own, so the koto half can
   land before the contract changes.
-- The bench gates the holders lookup, and the reserve index is designed and
-  ready if it misses.
+- The bench gates the holders lookup. If it misses, the fallback is a
+  host-local pointer written beside each aimed record when it lands, which
+  would need its own design pass before it's built.
