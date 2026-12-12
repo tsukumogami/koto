@@ -1288,14 +1288,17 @@ fn links_both_ways(index: &Index, open: &[Candidate]) -> BTreeMap<String, Vec<St
 /// The sessions below `position` in this host's store, as `decisions open
 /// --at` reads them ([`crate::session::origin::below`]).
 ///
-/// The links are read from the local copies only, never through the cloud
-/// backend: that backend merges each session's bucket listing into every
-/// key listing, so a walk over every local session would make one or more
-/// bucket requests per session, one after another. On a store of a few
-/// dozen sessions that took about 20 seconds and used up the listing
-/// deadline the reads after it share. The sessions below the position that
-/// only the bucket knows about are the walk's to find, through the
-/// children pointers.
+/// The links are read from the local copies only. Don't pass `backend` to
+/// `origin::below` here, though it type-checks: the cloud backend merges
+/// each session's bucket listing into every key listing, so a walk over
+/// every local session makes one or more bucket requests per session, one
+/// after another. On one host's store of about 60 sessions that took about
+/// 19 seconds and used up the listing deadline the reads after it share.
+///
+/// A link this host's copy lacks (written to a local session from another
+/// machine and not pulled yet) isn't seen here. Such a session joins the
+/// tree only when the walk reaches it through a children pointer it can
+/// verify; a read the walk's deadlines cut is named in `unread`.
 fn local_below(backend: &Backend, position: &str) -> BTreeSet<String> {
     let mut at = BTreeSet::new();
     at.insert(position.to_string());
