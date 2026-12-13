@@ -801,6 +801,18 @@ fn new_id() -> String {
 /// a warning says only the entry is kept, for the next push to drop, and
 /// the existing pin is still reported.
 pub fn pin(backend: &Backend, name: &str, reason: &str) -> Result<PinOutcome, PinError> {
+    pin_as(backend, name, reason, &caller())
+}
+
+/// [`pin`] for the caller `caller`, which names the pin's setter, instead
+/// of the one `KOTO_ANCHOR` names. Unit tests call it so their outcome
+/// doesn't depend on the shell that runs them.
+pub(crate) fn pin_as(
+    backend: &Backend,
+    name: &str,
+    reason: &str,
+    caller: &Caller,
+) -> Result<PinOutcome, PinError> {
     validate_reason(reason).map_err(|why| PinError::refusal("invalid_reason", why))?;
     check_session(backend, name)?;
     let base = backend.local_base_dir();
@@ -870,7 +882,7 @@ pub fn pin(backend: &Backend, name: &str, reason: &str) -> Result<PinOutcome, Pi
         v: RECORD_VERSION,
         id: new_id(),
         reason: reason.to_string(),
-        set_by: setter(base, &caller()),
+        set_by: setter(base, caller),
         set_at: crate::engine::types::now_iso8601(),
     };
     let bytes = serde_json::to_vec(&pin).expect("a pin always serializes");
@@ -897,6 +909,19 @@ pub fn unpin(
     backend: &Backend,
     name: &str,
     reason: Option<&str>,
+) -> Result<Option<ReleaseRecord>, PinError> {
+    unpin_as(backend, name, reason, &caller())
+}
+
+/// [`unpin`] for the caller `caller` instead of the one `KOTO_ANCHOR`
+/// names: its authority is checked as [`unpin`] checks the ambient one.
+/// Unit tests call it so their outcome doesn't depend on the shell that
+/// runs them.
+pub(crate) fn unpin_as(
+    backend: &Backend,
+    name: &str,
+    reason: Option<&str>,
+    caller: &Caller,
 ) -> Result<Option<ReleaseRecord>, PinError> {
     if let Some(reason) = reason {
         validate_reason(reason).map_err(|why| PinError::refusal("invalid_reason", why))?;
@@ -925,11 +950,11 @@ pub fn unpin(
         },
         Guard::BucketUnchecked { error, .. } => return Err(bucket_unchecked(name, error)),
     };
-    let (released_by, granted) = match caller() {
+    let (released_by, granted) = match caller {
         Caller::ByHand => (None, None),
         Caller::Anchor(anchor) => {
-            let granted = check_release_authority(base, name, &anchor)?;
-            (Some(anchor), Some(granted))
+            let granted = check_release_authority(base, name, anchor)?;
+            (Some(anchor.clone()), Some(granted))
         }
     };
     let record = ReleaseRecord {

@@ -12,6 +12,22 @@ fn pin(reason: &str) -> Pin {
     }
 }
 
+/// [`super::pin`] by hand, whatever `KOTO_ANCHOR` the shell running the
+/// tests exports (koto#506).
+fn pin_by_hand(backend: &Backend, name: &str, reason: &str) -> Result<PinOutcome, PinError> {
+    super::pin_as(backend, name, reason, &Caller::ByHand)
+}
+
+/// [`super::unpin`] by hand, whatever `KOTO_ANCHOR` the shell running the
+/// tests exports (koto#506).
+fn unpin_by_hand(
+    backend: &Backend,
+    name: &str,
+    reason: Option<&str>,
+) -> Result<Option<ReleaseRecord>, PinError> {
+    super::unpin_as(backend, name, reason, &Caller::ByHand)
+}
+
 /// A session directory holding a header line, with `ctx/` and a manifest
 /// listing `listed`.
 fn session(base: &Path, name: &str, listed: &[&str]) -> std::path::PathBuf {
@@ -227,7 +243,7 @@ fn pin_and_unpin_write_only_their_records_and_log_nothing() {
     ));
     let log = fs::read(base.join("a").join(state_file_name("a"))).unwrap();
 
-    let set = super::pin(&backend, "a", "keep me").unwrap();
+    let set = pin_by_hand(&backend, "a", "keep me").unwrap();
     let PinOutcome::Set(first) = set else {
         panic!("{set:?}")
     };
@@ -241,10 +257,10 @@ fn pin_and_unpin_write_only_their_records_and_log_nothing() {
     // No per-key lock file next to the pin, which a scan would trip on.
     assert!(!base.join("a/ctx/koto/links/pin.lock").exists());
 
-    let again = super::pin(&backend, "a", "another").unwrap();
+    let again = pin_by_hand(&backend, "a", "another").unwrap();
     assert_eq!(again, PinOutcome::Existing(first.clone()));
 
-    let record = super::unpin(&backend, "a", Some("done with it"))
+    let record = unpin_by_hand(&backend, "a", Some("done with it"))
         .unwrap()
         .unwrap();
     assert_eq!(record.pin.id.as_deref(), Some(first.id.as_str()));
@@ -261,7 +277,7 @@ fn pin_and_unpin_write_only_their_records_and_log_nothing() {
     );
 
     // A new pin gets a new id, so it never reads as the one released.
-    let PinOutcome::Set(second) = super::pin(&backend, "a", "again").unwrap() else {
+    let PinOutcome::Set(second) = pin_by_hand(&backend, "a", "again").unwrap() else {
         panic!()
     };
     assert_ne!(second.id, first.id);
@@ -277,9 +293,9 @@ fn an_unreadable_pin_refuses_pinning_and_is_cleared_by_unpin() {
     let backend = Backend::Local(crate::session::local::LocalBackend::with_base_dir(
         base.clone(),
     ));
-    let err = super::pin(&backend, "a", "r").unwrap_err();
+    let err = pin_by_hand(&backend, "a", "r").unwrap_err();
     assert_eq!((err.code, err.exit), ("pin_unreadable", 2));
-    let record = super::unpin(&backend, "a", None).unwrap().unwrap();
+    let record = unpin_by_hand(&backend, "a", None).unwrap().unwrap();
     assert_eq!(
         record.pin,
         ReleasedPin {
@@ -289,6 +305,40 @@ fn an_unreadable_pin_refuses_pinning_and_is_cleared_by_unpin() {
             set_at: None
         }
     );
+    assert_eq!(read_local(&base, "a"), PinFact::None);
+}
+
+/// The caller passed in is the one judged, not the shell's `KOTO_ANCHOR`:
+/// an anchor caller whose anchor records no authority is refused and
+/// writes nothing, and the same unpin by hand releases the pin.
+#[test]
+fn unpin_judges_the_caller_it_is_given() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = tmp.path().join("sessions");
+    fs::create_dir_all(&base).unwrap();
+    session(&base, "a", &[]);
+    let backend = Backend::Local(crate::session::local::LocalBackend::with_base_dir(
+        base.clone(),
+    ));
+    let PinOutcome::Set(set) = pin_by_hand(&backend, "a", "keep me").unwrap() else {
+        panic!()
+    };
+    assert_eq!(set.set_by, None);
+
+    let err = super::unpin_as(
+        &backend,
+        "a",
+        None,
+        &Caller::Anchor("no-such-anchor".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!((err.code, err.exit), ("authority_required", 2));
+    assert_eq!(read_local(&base, "a"), PinFact::Present(set.clone()));
+    assert_eq!(read_release(&base, "a"), None);
+
+    let record = unpin_by_hand(&backend, "a", None).unwrap().unwrap();
+    assert_eq!(record.released_by, None);
+    assert_eq!(record.pin.id.as_deref(), Some(set.id.as_str()));
     assert_eq!(read_local(&base, "a"), PinFact::None);
 }
 
@@ -304,7 +354,7 @@ fn the_guard_keeps_a_pinned_session_and_clears_the_rest() {
     let backend = Backend::Local(crate::session::local::LocalBackend::with_base_dir(
         base.clone(),
     ));
-    let set = super::pin(&backend, "p", "keep me").unwrap();
+    let set = pin_by_hand(&backend, "p", "keep me").unwrap();
 
     assert_eq!(guard_removal(&backend, "u"), Guard::Clear);
     assert_eq!(guard_removal(&backend, "nosuch"), Guard::Clear);
