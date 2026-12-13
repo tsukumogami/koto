@@ -806,7 +806,9 @@ pub fn pin(backend: &Backend, name: &str, reason: &str) -> Result<PinOutcome, Pi
 
 /// [`pin`] for the caller `caller`, which names the pin's setter, instead
 /// of the one `KOTO_ANCHOR` names. Unit tests call it so their outcome
-/// doesn't depend on the shell that runs them.
+/// doesn't depend on the shell that runs them. `caller` is taken as given,
+/// not checked against the environment, so production code goes through
+/// [`pin`].
 pub(crate) fn pin_as(
     backend: &Backend,
     name: &str,
@@ -916,7 +918,8 @@ pub fn unpin(
 /// [`unpin`] for the caller `caller` instead of the one `KOTO_ANCHOR`
 /// names: its authority is checked as [`unpin`] checks the ambient one.
 /// Unit tests call it so their outcome doesn't depend on the shell that
-/// runs them.
+/// runs them. Which caller it is, is taken as given; production code goes
+/// through [`unpin`], which reads it from the environment.
 pub(crate) fn unpin_as(
     backend: &Backend,
     name: &str,
