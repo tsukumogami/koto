@@ -1148,11 +1148,10 @@ fn an_identical_resolve_retry_is_not_a_spurious_second_result_rejection() {
 
 #[test]
 fn a_retry_stamped_by_another_process_keeps_the_first_result_and_its_stamp() {
-    // The stamp is inside the payload the idempotency hash covers, so a
-    // retry of the same result from a different process doesn't replay as
-    // a no-op. It must still never become a second result: it's refused
-    // as `LegAlreadyResolved`, which promotion treats as success, and the
-    // leg keeps the first writer's stamp.
+    // The stamp says who wrote a result, not what it is, so the same
+    // result retried from a different process replays like any retry:
+    // nothing is refused, nothing new is written, and the leg keeps the
+    // first writer's stamp.
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     let id = seed(root);
@@ -1169,12 +1168,9 @@ fn a_retry_stamped_by_another_process_keeps_the_first_result_and_its_stamp() {
 
     let mut retry = first.clone();
     retry.observed = LegStamp::observed(Some("sess-c"), None);
-    let err = record_result(root, &id, &retry)
-        .expect_err("a differently stamped retry must not land a second result");
-    assert!(
-        matches!(err, RequestStoreError::LegAlreadyResolved { .. }),
-        "want LegAlreadyResolved, got {err:?}"
-    );
+    let replay = record_result(root, &id, &retry)
+        .expect("a retry from another process must replay, not be refused");
+    assert!(!replay.written, "a replay writes nothing");
 
     let view = read_view(root, &id).expect("read");
     assert_eq!(view.revision, 2, "one result event, not two");

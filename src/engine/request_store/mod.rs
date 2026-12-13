@@ -1494,10 +1494,10 @@ fn find_by_hash(
         if event.idempotency_hash.as_deref() != Some(hash) {
             continue;
         }
-        let recorded = serde_json::to_value(&event.payload)
+        let recorded = serde_json::to_value(without_stamp(&event.payload))
             .map_err(|e| RequestStoreError::Other(e.to_string()))?;
-        let incoming =
-            serde_json::to_value(payload).map_err(|e| RequestStoreError::Other(e.to_string()))?;
+        let incoming = serde_json::to_value(without_stamp(payload))
+            .map_err(|e| RequestStoreError::Other(e.to_string()))?;
         if recorded == incoming {
             return Ok(Some(event.seq));
         }
@@ -1506,6 +1506,19 @@ fn find_by_hash(
         });
     }
     Ok(None)
+}
+
+/// `payload` as a retry is compared: a leg result without its stamp.
+///
+/// The stamp says which process wrote the result, not what the result
+/// is, so two writers of the same result are one result. Leaving it out
+/// also keeps the hash of a result written before koto stamped results.
+fn without_stamp(payload: &EventPayload) -> EventPayload {
+    let mut bare = payload.clone();
+    if let EventPayload::RequestLegResult { observed, .. } = &mut bare {
+        *observed = None;
+    }
+    bare
 }
 
 /// Reject any leg mutation on a closed request.
@@ -1764,10 +1777,10 @@ pub fn record_result(
         },
         observed: Some(result.observed.clone()),
     };
-    // The stamp is hashed with the rest, so only the same result from the
-    // same process replays; another process's copy is a second result and
-    // is refused below.
-    let hash = idempotency_hash(&result.leg_name, &payload);
+    // The stamp is left out of the hash, so the same result retried from
+    // another process replays like any retry and keeps the first stamp:
+    // koto refuses nothing over who wrote a result.
+    let hash = idempotency_hash(&result.leg_name, &without_stamp(&payload));
     let probe = IdempotencyProbe {
         hash: hash.clone(),
         payload: payload.clone(),
@@ -2023,7 +2036,7 @@ pub fn record_refusal(
         final_state: None,
         observed: Some(refusal.observed.clone()),
     };
-    let hash = idempotency_hash(&refusal.leg_name, &payload);
+    let hash = idempotency_hash(&refusal.leg_name, &without_stamp(&payload));
     let probe = IdempotencyProbe {
         hash: hash.clone(),
         payload: payload.clone(),
