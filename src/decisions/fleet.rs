@@ -904,16 +904,26 @@ fn entries_from(
 // The combined read
 // ---------------------------------------------------------------------
 
-/// What the combined read found: the open questions waiting on the person
-/// that were raised at or below the position, and every part it couldn't
-/// read.
+/// What the combined read found: the open questions raised at or below the
+/// position that wait on the person, on a session or anchor of the tree,
+/// or on one outside it, and every part it couldn't read.
 pub struct Combined {
     pub items: Vec<Value>,
+    /// The parts the read couldn't take, besides those it read only for a
+    /// question waiting outside the tree.
     pub unread: Vec<Unread>,
-    /// The identities of listed questions whose question or some entry
-    /// about it carries no `written_by`: written by a koto older than
-    /// [`LIFECYCLE_SINCE`].
+    /// The identities of listed questions, besides those waiting outside
+    /// the tree, whose question or some entry about it carries no
+    /// `written_by`: written by a koto older than [`LIFECYCLE_SINCE`].
     pub unstamped: Vec<String>,
+    /// The identities of listed questions that wait on a session or anchor
+    /// outside the tree, passed or carried up past it. The listing shows
+    /// them; the owner gate counts as it did before they were listed, so
+    /// it leaves them out.
+    pub beyond: BTreeSet<String>,
+    /// The parts the read couldn't take that only a question waiting
+    /// outside the tree needed. The listing names them; the gate doesn't.
+    pub beyond_unread: Vec<Unread>,
 }
 
 /// The first koto version that stamps `written_by` and writes the
@@ -922,10 +932,11 @@ pub const LIFECYCLE_SINCE: &str = "0.48.0";
 
 impl Combined {
     pub fn to_json(&self) -> Value {
+        let unread: Vec<&Unread> = self.unread.iter().chain(&self.beyond_unread).collect();
         json!({
             "v": FORMAT_VERSION,
             "items": self.items,
-            "unread": self.unread,
+            "unread": unread,
         })
     }
 
@@ -933,16 +944,28 @@ impl Combined {
     /// question waits on the person, no part went unread, and every listed
     /// question was written by a koto at [`LIFECYCLE_SINCE`] or later. A
     /// question settled on the owner's intent is closed and reported by
-    /// its kind; an unread part is unknown for its machine, never zero.
+    /// its kind; an unread part is unknown for its machine, never zero. A
+    /// question waiting on a session or anchor outside the tree
+    /// ([`Combined::beyond`]) is listed but not counted here, and neither
+    /// is a part only such a question needed.
     pub fn gate_json(&self) -> Value {
-        let open: Vec<&Value> = self
+        let counted: Vec<&Value> = self
             .items
             .iter()
+            .filter(|i| {
+                !i["identity"]
+                    .as_str()
+                    .is_some_and(|id| self.beyond.contains(id))
+            })
+            .collect();
+        let open: Vec<&Value> = counted
+            .iter()
+            .copied()
             .filter(|i| i["kind"] != "settled-on-intent")
             .collect();
-        let closed: Vec<Value> = self
-            .items
+        let closed: Vec<Value> = counted
             .iter()
+            .copied()
             .filter(|i| i["kind"] == "settled-on-intent")
             .map(|i| json!({"identity": i["identity"], "kind": i["kind"]}))
             .collect();
@@ -1090,9 +1113,14 @@ pub fn open_fleet_with(
     // The records aimed at each candidate question, wherever the bucket's
     // index says they are held, so an answer given outside the tree and
     // off this host still closes its question.
+    let mut beyond_unread = Vec::new();
     if let Backend::Cloud(cloud) = backend {
-        let targets: BTreeSet<String> = candidates(&index, &runs, &members, &want)
+        let found = candidates(&index, &runs, &members, &want);
+        let targets: BTreeSet<String> = found.iter().map(|c| c.body.session.id.clone()).collect();
+        // The raisers a question the gate counts was raised by.
+        let counted: BTreeSet<String> = found
             .iter()
+            .filter(|c| !c.beyond)
             .map(|c| c.body.session.id.clone())
             .collect();
         let mut added = false;
@@ -1105,11 +1133,18 @@ pub fn open_fleet_with(
                         added = true;
                     }
                 }
-                Err(miss) => unread.push(Unread::new(
-                    MACHINE_NOT_KNOWN,
-                    format!("records aimed at questions of {target}"),
-                    miss.reason(reasons::ANSWERS_READ),
-                )),
+                Err(miss) => {
+                    let missed = Unread::new(
+                        MACHINE_NOT_KNOWN,
+                        format!("records aimed at questions of {target}"),
+                        miss.reason(reasons::ANSWERS_READ),
+                    );
+                    if counted.contains(&target) {
+                        unread.push(missed);
+                    } else {
+                        beyond_unread.push(missed);
+                    }
+                }
             }
         }
         if added {
@@ -1144,11 +1179,22 @@ pub fn open_fleet_with(
             odd.extend(odd_aimed(&objects, &this_machine, &holder));
         }
     }
+    // The questions the gate counts first, so a record aimed at one of
+    // them is named among the parts the gate reads.
     let mut named = BTreeSet::new();
-    for c in &open {
+    let counted_first = open
+        .iter()
+        .filter(|c| !c.beyond)
+        .chain(open.iter().filter(|c| c.beyond));
+    for c in counted_first {
         for o in odd.iter().filter(|o| o.target == c.body.session.id) {
             if named.insert((o.machine.clone(), o.holder.clone(), o.id.clone())) {
-                unread.push(Unread::new(
+                let into = if c.beyond {
+                    &mut beyond_unread
+                } else {
+                    &mut unread
+                };
+                into.push(Unread::new(
                     &o.machine,
                     format!(
                         "record {} in {} aimed at question {}",
@@ -1166,6 +1212,7 @@ pub fn open_fleet_with(
     // koto that didn't stamp `written_by`: its writer rules can't be read.
     let unstamped = open
         .iter()
+        .filter(|c| !c.beyond)
         .filter(|c| {
             let (sid, id) = (&c.body.session.id, &c.body.id);
             c.body.written_by.is_none()
@@ -1179,6 +1226,11 @@ pub fn open_fleet_with(
         .map(|c| identity(c.body))
         .collect();
 
+    let beyond = open
+        .iter()
+        .filter(|c| c.beyond)
+        .map(|c| identity(c.body))
+        .collect();
     let links = links_both_ways(&index, &open);
     let now = std::time::SystemTime::now();
     let items = open
@@ -1195,6 +1247,8 @@ pub fn open_fleet_with(
         items,
         unread,
         unstamped,
+        beyond,
+        beyond_unread,
     }
 }
 
@@ -1285,12 +1339,137 @@ fn links_both_ways(index: &Index, open: &[Candidate]) -> BTreeMap<String, Vec<St
         .collect()
 }
 
+/// Where a raise's `links_to` was looked for in the raiser's tree: whether
+/// the question was found, and each part of the tree that couldn't be read.
+pub struct TreeLookup {
+    pub found: bool,
+    pub unread: Vec<Unread>,
+}
+
+/// Look for the question `<session_id>/<decision_id>` raised in a member of
+/// the tree `raiser` (a session in this host's store) is in, on whichever
+/// machine sharing the bucket raised it: up the raiser's chain to each root
+/// it reaches ([`super::route::chain_up`]), down each root's tree through
+/// its pointers ([`walk_with`], reading no decisions), then the decisions of
+/// the member whose session id is `session_id` only. Never a listing of the
+/// bucket or of this host's store. `Err` when the raiser's chain can't be
+/// read.
+pub fn question_in_tree(
+    cloud: &crate::session::cloud::CloudBackend,
+    backend: &Backend,
+    raiser: &str,
+    session_id: &str,
+    decision_id: &str,
+) -> Result<TreeLookup, String> {
+    use super::route::{self, TreeReads};
+    let reads = route::StoreReads::new(backend);
+    let start = reads.local_place(raiser);
+    let chain = route::chain_up(&reads, &start)?;
+    let mut roots = Vec::new();
+    for place in &chain {
+        if reads
+            .read(place)?
+            .is_some_and(|seen| seen.parents().is_empty())
+        {
+            roots.push(place.clone());
+        }
+    }
+    if roots.is_empty() {
+        roots.extend(chain.last().cloned());
+    }
+    let this_machine = shown(&crate::session::version::machine_name());
+    let areas: Vec<String> = AREAS.iter().map(|a| a.to_string()).collect();
+    let opts = Walk {
+        deadlines: DEADLINES,
+        areas: Vec::new(),
+    };
+    let mut unread = Vec::new();
+    for root in roots {
+        let clock = Clock::start(DEADLINES);
+        let local = cloud.home(&root.name) == root.prefix && backend.exists(&root.name);
+        let node = if local {
+            position_node(backend, &root.name, &root.prefix, &this_machine)
+        } else {
+            match state_of(cloud, &clock, &root.prefix, &root.name) {
+                Ok(Some((header, events))) => Node {
+                    prefix: root.prefix.clone(),
+                    name: root.name.clone(),
+                    machine: MACHINE_NOT_KNOWN.to_string(),
+                    session_id: Some(header.session_id.clone()),
+                    depth: 0,
+                    kind: header.session_kind(),
+                    cancelled: cancelled(&events),
+                    held_by: None,
+                },
+                Ok(None) => continue,
+                Err(reason) => {
+                    unread.push(Unread::new(
+                        MACHINE_NOT_KNOWN,
+                        format!("{}/{}", root.prefix, root.name),
+                        reason,
+                    ));
+                    continue;
+                }
+            }
+        };
+        let tree = walk_with(cloud, node, &opts);
+        unread.extend(tree.unread);
+        for n in tree
+            .nodes
+            .iter()
+            .filter(|n| n.session_id.as_deref() == Some(session_id))
+        {
+            let objects = match objects_at(cloud, &n.prefix, &n.name, &areas) {
+                Ok(objects) => objects,
+                Err(reason) => {
+                    unread.push(Unread::new(&n.machine, n.part(), reason));
+                    continue;
+                }
+            };
+            let found = entries_from(backend, &n.name, objects, session_id)
+                .iter()
+                .any(|e| {
+                    matches!(e, Entry::Decision(b)
+                        if b.session.id == session_id && b.id == decision_id
+                            && questions::is_question(b))
+                });
+            if found {
+                return Ok(TreeLookup {
+                    found: true,
+                    unread: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(TreeLookup {
+        found: false,
+        unread,
+    })
+}
+
 /// The sessions below `position` in this host's store, as `decisions open
 /// --at` reads them ([`crate::session::origin::below`]).
+///
+/// The links are read from the local copies only. Don't pass `backend` to
+/// `origin::below` here, though it type-checks: the cloud backend merges
+/// each session's bucket listing into every key listing, so a walk over
+/// every local session makes one or more bucket requests per session, one
+/// after another, so the time grows with the number of local sessions and
+/// can use up the listing deadline the reads after it share (koto#889).
+///
+/// A link this host's copy lacks (written to a local session from another
+/// machine and not pulled yet) isn't seen here, and this function drops
+/// that session silently. It joins the tree only through the bucket walk
+/// (`walk_from`), when a children pointer the walk verifies names it;
+/// what the walk's deadlines cut, the walk names in `unread`.
 fn local_below(backend: &Backend, position: &str) -> BTreeSet<String> {
     let mut at = BTreeSet::new();
     at.insert(position.to_string());
-    crate::session::origin::below(backend, &read::local_sessions(backend), &at)
+    let local = match backend {
+        Backend::Local(l) => l,
+        Backend::Cloud(c) => c.local(),
+    };
+    crate::session::origin::below(local, &read::local_sessions(backend), &at)
 }
 
 /// The node for `name` on this host: its header's id and kind, read from
@@ -1326,12 +1505,19 @@ struct Candidate<'i> {
     waiting_on: Recipient,
     kind: &'static str,
     anomalies: Vec<Value>,
+    /// The question waits on a session or anchor outside the tree: it was
+    /// passed or carried up past the position's tree. It is listed, since
+    /// it was raised in the tree, and left out of the owner gate.
+    beyond: bool,
 }
 
 /// The questions of `index` raised in a member of the tree, matched by
 /// name and session id, that are open or settled on intent and wait on
-/// `want` or on a session or anchor of the tree (a question routed to the
-/// raiser's owner, or passed or carried up to a manager). Each once.
+/// `want` or on any session or anchor: one of the tree (a question routed
+/// to the raiser's owner, or passed or carried up to a manager), or one
+/// outside it, where a pass-up took it past the position's tree
+/// ([`Candidate::beyond`]). A question waiting on another person is left
+/// out. Each once.
 fn candidates<'i>(
     index: &'i Index,
     runs: &Runs,
@@ -1354,14 +1540,17 @@ fn candidates<'i>(
                 return None;
             }
             let now = r.current()?.clone();
-            let listed = &now == want
-                || matches!(&now, Recipient::Session(n) | Recipient::Anchor(n)
-                    if members.contains_key(n.as_str()));
-            listed.then(|| Candidate {
+            let beyond = match &now {
+                Recipient::Session(n) | Recipient::Anchor(n) => !members.contains_key(n.as_str()),
+                _ if &now == want => false,
+                _ => return None,
+            };
+            Some(Candidate {
                 body: b,
                 waiting_on: now,
                 kind,
                 anomalies: r.anomalies.iter().map(|a| a.to_json()).collect(),
+                beyond,
             })
         })
         .collect()
