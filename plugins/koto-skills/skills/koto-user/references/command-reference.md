@@ -524,6 +524,7 @@ Every subcommand except `list` and `watch` prints the same object:
 | `legs[*].result_final_state` | For a promoted result, the terminal state it came from. Omitted for explicit and refused results, and for results promoted by a koto that didn't record it. |
 | `legs[*].attach` | `"self"` when a root session attached itself through `attach`. Omitted otherwise. |
 | `legs[*].bound_template` | For a self-attached leg, the session's template identity: `name`, `hash`, and `source` (the template's file name). Omitted otherwise. |
+| `legs[*].bound_superseded` | For a bound leg, `true` when the bound session was replaced through `koto init --supersede`, so it will never answer; `false` while it is live, after it finished, or after `koto init --replace` closed it. Read from that session's log on every read; omitted for an unbound leg. |
 | `legs[*].declaration.template` | One template name, or a list of up to eight any of which may answer the leg. |
 | `written` | Present on mutating verbs only, so you can tell a real append from a no-op success — a rebind to the child the leg already has, a re-abandon, or a retry the idempotency hash recognized. Absent on reads, which keeps `get` byte-stable. |
 | `cli_contract` | Two integers, never a string — `"1.10"` sorts below `"1.9"` as a string, and that mistake is unavailable here. |

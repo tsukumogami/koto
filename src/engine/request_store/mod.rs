@@ -877,6 +877,29 @@ fn validate_leg_templates(
 
 // ===== Reading =====
 
+/// Whether `child` was replaced through `koto init --supersede`: its log
+/// carries a supersede fence that isn't marked `replaced`. A fence marked
+/// `replaced` comes from `koto init --replace`, which cancels the session
+/// in the same write, and the cancel answers any leg it was bound to, so
+/// that leg isn't stranded. A session that finished, or whose log can't
+/// be read, has no fence and reads `false`.
+pub fn bound_session_superseded(backend: &dyn crate::session::SessionBackend, child: &str) -> bool {
+    crate::session::links::supersede_fence(backend, child).is_some_and(|fence| !fence.replaced)
+}
+
+/// Set `bound_superseded` on every bound leg of `view` from its bound
+/// session's supersede fence; unbound legs stay unset. Reads each bound
+/// session's log once and writes nothing, so it's computed from the
+/// existing supersede record on every render and no input can set it.
+pub fn mark_bound_superseded(view: &mut RequestView, backend: &dyn crate::session::SessionBackend) {
+    for leg in view.legs.values_mut() {
+        leg.bound_superseded = leg
+            .bound_child
+            .as_deref()
+            .map(|child| bound_session_superseded(backend, child));
+    }
+}
+
 /// Replay a request log into its view.
 ///
 /// Takes no lock and writes nothing. A concurrent append can leave a

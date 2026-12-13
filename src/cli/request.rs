@@ -701,6 +701,14 @@ struct ListEnvelope {
 
 /// Render a view as the response envelope.
 fn render(view: &RequestView, written: Option<bool>) -> Result<String, RequestError> {
+    // `bound_superseded` lives in each bound session's own log, not the
+    // request's, so it's read here, on every rendered view. A session
+    // store that can't be opened leaves the flag out rather than guessing.
+    let mut marked = view.clone();
+    if let Ok(backend) = super::build_backend() {
+        request_store::mark_bound_superseded(&mut marked, &backend);
+    }
+    let view = &marked;
     let envelope = RequestEnvelope {
         request_id: &view.header.request_id,
         request_state: view.request_state,
@@ -2830,6 +2838,7 @@ mod tests {
             bound_epoch,
             attach: None,
             bound_template: None,
+            bound_superseded: None,
             result: None,
             result_source: None,
             result_final_state: None,
