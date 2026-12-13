@@ -73,7 +73,8 @@ pub struct LegView {
     /// request. Replay never sets it, since the request's log holds no
     /// such event: [`super::mark_bound_superseded`] reads it from the
     /// bound session's own supersede fence when the view is rendered.
-    /// Omitted for an unbound leg, and when nothing marked the view.
+    /// `None` on an unbound leg, on a view nothing marked, and on one
+    /// whose session store couldn't be opened; serialized only when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_superseded: Option<bool>,
     pub result: Option<WorkflowResult>,
