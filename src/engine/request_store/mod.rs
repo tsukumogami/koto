@@ -1764,6 +1764,9 @@ pub fn record_result(
         },
         observed: Some(result.observed.clone()),
     };
+    // The stamp is hashed with the rest, so only the same result from the
+    // same process replays; another process's copy is a second result and
+    // is refused below.
     let hash = idempotency_hash(&result.leg_name, &payload);
     let probe = IdempotencyProbe {
         hash: hash.clone(),
