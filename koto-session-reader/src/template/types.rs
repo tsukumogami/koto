@@ -976,7 +976,12 @@ pub fn gate_type_schema(gate_type: &str) -> Option<&'static [(&'static str, Gate
         ]),
         // Must stay in step with `request_leg_output()` in `src/gate.rs`; a
         // test there asserts every key the evaluator emits is listed here and
-        // the other way round.
+        // the other way round. The one exception is `promoted_by`, the
+        // result's observed stamp, which the evaluator emits but this list
+        // leaves out on purpose. The list is enforced on
+        // `override_default`, so adding a key here would break every
+        // template that already declares a request-leg override, and
+        // leaving it out also keeps any `when` clause from routing on it.
         GATE_TYPE_REQUEST_LEG => Some(&[
             ("found", Boolean),
             ("disposition", Str),

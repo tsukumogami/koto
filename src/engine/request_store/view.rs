@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::engine::request_store::{RequestHeader, RequestStoreError};
 use crate::engine::types::{
     CloseDisposition, Event, EventPayload, LegAttach, LegDeclaration, LegDisposition,
-    LegResultSource, RequestState, TemplateIdentity, WorkflowResult,
+    LegResultSource, LegStamp, RequestState, TemplateIdentity, WorkflowResult,
 };
 
 /// One mid-flight progress append on a leg.
@@ -77,6 +77,16 @@ pub struct LegView {
     /// results promoted before koto recorded it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_final_state: Option<String>,
+    /// The process that wrote the leg's result, as koto observed it in
+    /// that process: its harness session id, anchor and the label
+    /// `observed`, each value `unknown` when koto could not read it. Set
+    /// for every result path (promoted, explicit, refused), whatever
+    /// `issued_by` claims. Omitted when there is no result, and for a
+    /// result written before koto stamped them, so a missing stamp reads
+    /// differently from an unknown one. The event carries it as
+    /// `observed`; the view keeps the name `promoted_by` for every path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promoted_by: Option<LegStamp>,
     /// The rationale recorded when the leg was abandoned. Read by the
     /// abandonment notice, which needs the verbatim text.
     pub abandoned_rationale: Option<String>,
@@ -101,6 +111,7 @@ impl LegView {
             result: None,
             result_source: None,
             result_final_state: None,
+            promoted_by: None,
             abandoned_rationale: None,
             progress: Vec::new(),
         }
@@ -257,12 +268,14 @@ pub fn project(header: RequestHeader, events: &[Event]) -> Result<RequestView, R
                 result,
                 source,
                 final_state,
+                observed,
                 ..
             } => {
                 let leg = leg_mut(&mut view.legs, &request_id, leg_name, event.seq)?;
                 leg.result = Some(result.clone());
                 leg.result_source = Some(*source);
                 leg.result_final_state = final_state.clone();
+                leg.promoted_by = observed.clone();
                 // Abandonment wins if it got there first: the write
                 // path rejects a result on an abandoned leg, so a log
                 // carrying both can only be one written by a build

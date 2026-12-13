@@ -2171,6 +2171,11 @@ pub enum EventPayload {
         /// written before the field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         final_state: Option<String>,
+        /// The writing process's identity as koto observed it, never the
+        /// `issued_by` claim. Written on every result, whatever its source;
+        /// absent only on events written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed: Option<LegStamp>,
     },
     /// A leg the requester stopped waiting on
     /// (wire `type: "request.leg_abandoned"`).
@@ -2517,6 +2522,44 @@ impl From<&str> for LegTemplates {
 pub enum LegAttach {
     #[serde(rename = "self")]
     SelfAttached,
+}
+
+/// The identity of the process that wrote a leg event, as koto read it
+/// from its own environment in that process (wire field `observed`).
+///
+/// No flag or input sets it, which is what separates it from the
+/// caller-claimed `issued_by`. Each value is either what koto read or
+/// [`LegStamp::UNKNOWN`] when there was nothing readable: a stamp is
+/// always written whole, so an absent stamp means the event predates it,
+/// never that the identity was unreadable. `label` uses the decision
+/// record's source vocabulary; koto writes `observed` for every value it
+/// read itself.
+///
+/// This is attribution under a same-user model, not proof: a process
+/// running as the same user can choose its own environment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegStamp {
+    /// The harness session id, or [`LegStamp::UNKNOWN`].
+    pub harness_id: String,
+    /// The anchor session of that harness session, or
+    /// [`LegStamp::UNKNOWN`].
+    pub anchor: String,
+    pub label: crate::decisions::decider::Source,
+}
+
+impl LegStamp {
+    /// The value written for an identity koto could not read.
+    pub const UNKNOWN: &'static str = "unknown";
+
+    /// A stamp of values koto read itself; `None` reads as
+    /// [`LegStamp::UNKNOWN`].
+    pub fn observed(harness_id: Option<&str>, anchor: Option<&str>) -> Self {
+        Self {
+            harness_id: harness_id.unwrap_or(Self::UNKNOWN).to_string(),
+            anchor: anchor.unwrap_or(Self::UNKNOWN).to_string(),
+            label: crate::decisions::decider::Source::Observed,
+        }
+    }
 }
 
 /// The template identity of a session that attached itself to a leg.
@@ -3192,6 +3235,7 @@ impl<'de> Deserialize<'de> for Event {
                     source: p.source,
                     issued_by: p.issued_by,
                     final_state: p.final_state,
+                    observed: p.observed,
                 }
             }
             "request.leg_abandoned" => {
@@ -3793,6 +3837,8 @@ struct RequestLegResultPayload {
     issued_by: Option<String>,
     #[serde(default)]
     final_state: Option<String>,
+    #[serde(default)]
+    observed: Option<LegStamp>,
 }
 
 #[derive(Deserialize)]
@@ -6514,6 +6560,7 @@ mod tests {
                     source: LegResultSource::Promoted,
                     issued_by: None,
                     final_state: None,
+                    observed: None,
                 },
                 "request.leg_result",
             ),
@@ -6624,6 +6671,7 @@ mod tests {
                     source,
                     issued_by: Some("child-1".to_string()),
                     final_state: None,
+                    observed: None,
                 },
             );
             let json = serde_json::to_string(&e).unwrap();
@@ -6638,6 +6686,44 @@ mod tests {
                 EventPayload::RequestLegResult { source: s, .. } => assert_eq!(s, source),
                 other => panic!("expected RequestLegResult, got {:?}", other),
             }
+        }
+    }
+
+    #[test]
+    fn request_leg_result_round_trips_its_stamp_and_reads_an_old_line_as_unstamped() {
+        let stamp = LegStamp::observed(Some("sess-b"), None);
+        let e = request_event(
+            2,
+            EventPayload::RequestLegResult {
+                request_id: "r1".to_string(),
+                leg_name: "reviewer-a".to_string(),
+                result: WorkflowResult {
+                    status: TerminalOutcome::Success,
+                    summary: "done".to_string(),
+                    payload: None,
+                },
+                source: LegResultSource::Promoted,
+                issued_by: Some("someone-else".to_string()),
+                final_state: Some("done".to_string()),
+                observed: Some(stamp.clone()),
+            },
+        );
+        let json = serde_json::to_string(&e).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            val["payload"]["observed"],
+            serde_json::json!({"harness_id": "sess-b", "anchor": "unknown", "label": "observed"})
+        );
+        match serde_json::from_str::<Event>(&json).unwrap().payload {
+            EventPayload::RequestLegResult { observed, .. } => assert_eq!(observed, Some(stamp)),
+            other => panic!("expected RequestLegResult, got {other:?}"),
+        }
+
+        // A line written before the field existed has no stamp at all.
+        let old = r#"{"seq":2,"timestamp":"2026-01-01T00:00:00Z","type":"request.leg_result","payload":{"request_id":"r1","leg_name":"reviewer-a","result":{"status":"success","summary":"done"},"source":"promoted","final_state":"done"}}"#;
+        match serde_json::from_str::<Event>(old).unwrap().payload {
+            EventPayload::RequestLegResult { observed, .. } => assert_eq!(observed, None),
+            other => panic!("expected RequestLegResult, got {other:?}"),
         }
     }
 
