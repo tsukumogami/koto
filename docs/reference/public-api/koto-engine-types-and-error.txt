@@ -432,6 +432,7 @@ koto::engine::types::EventPayload::RequestLegBound::child_session_id: field: Str
 koto::engine::types::EventPayload::RequestLegBound::dispatch_epoch: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<u32>
 koto::engine::types::EventPayload::RequestLegBound::issued_by: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<String>
 koto::engine::types::EventPayload::RequestLegBound::leg_name: field: String
+koto::engine::types::EventPayload::RequestLegBound::observed: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<LegStamp>
 koto::engine::types::EventPayload::RequestLegBound::request_id: field: String
 koto::engine::types::EventPayload::RequestLegBound::template: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<TemplateIdentity>
 koto::engine::types::EventPayload::RequestLegProgress: variant struct

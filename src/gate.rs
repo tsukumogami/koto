@@ -2266,6 +2266,7 @@ mod tests {
                     },
                     issued_by: None,
                     timestamp: TS.to_string(),
+                    observed: crate::engine::types::LegStamp::observed(None, None),
                 },
             )
             .unwrap();
@@ -2438,6 +2439,7 @@ mod tests {
                     dispatch_epoch: Some(1),
                     issued_by: None,
                     timestamp: TS.to_string(),
+                    observed: crate::engine::types::LegStamp::observed(None, None),
                 },
             )
             .unwrap();

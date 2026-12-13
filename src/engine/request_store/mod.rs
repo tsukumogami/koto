@@ -1572,6 +1572,10 @@ pub struct BindLeg {
     pub dispatch_epoch: Option<u32>,
     pub issued_by: Option<String>,
     pub timestamp: String,
+    /// The process that ran the bind, as koto observed it there. Written
+    /// on the bind event as `observed` and read back as the leg's
+    /// `bound_by`. Never derived from `issued_by`.
+    pub observed: LegStamp,
 }
 
 /// Bind, or confirm an existing identical binding.
@@ -1622,6 +1626,7 @@ pub fn bind_leg(
                             issued_by: bind.issued_by.clone(),
                             attach: None,
                             template: None,
+                            observed: Some(bind.observed.clone()),
                         },
                         timestamp: bind.timestamp.clone(),
                         hash: None,
@@ -1643,6 +1648,7 @@ pub fn bind_leg(
                     issued_by: bind.issued_by.clone(),
                     attach: None,
                     template: None,
+                    observed: Some(bind.observed.clone()),
                 },
                 timestamp: bind.timestamp.clone(),
                 hash: None,

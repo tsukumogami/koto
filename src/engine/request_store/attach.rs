@@ -37,7 +37,8 @@ use crate::engine::persistence::derive_state_from_log;
 use crate::engine::request_store::view::LegView;
 use crate::engine::substitute::bindings_from_events;
 use crate::engine::types::{
-    Event, EventPayload, LegAttach, LegDisposition, RequestState, StateFileHeader, TemplateIdentity,
+    Event, EventPayload, LegAttach, LegDisposition, LegStamp, RequestState, StateFileHeader,
+    TemplateIdentity,
 };
 use crate::template::types::{CompiledTemplate, VariableDecl};
 
@@ -113,6 +114,10 @@ pub struct AttachLeg {
     pub session: AttachingSession,
     pub issued_by: Option<String>,
     pub timestamp: String,
+    /// The process that ran the attach, as koto observed it there. Written
+    /// on the bind event as `observed` and read back as the leg's
+    /// `bound_by`. Never derived from `issued_by`.
+    pub observed: LegStamp,
 }
 
 /// Check the session's own facts against the leg: terminal state,
@@ -340,6 +345,7 @@ fn admit(
             issued_by: attach.issued_by.clone(),
             attach: Some(LegAttach::SelfAttached),
             template: session.template.clone(),
+            observed: Some(attach.observed.clone()),
         },
         timestamp: attach.timestamp.clone(),
         hash: None,

@@ -2599,6 +2599,20 @@ The stamp is not part of what a retry is compared against. The same result writt
 
 `promoted_by` is outside the `request-leg` gate's schema, so a `when` clause can't route on it and an `override_default` doesn't list it.
 
+#### Who bound a leg, and a different driver
+
+Every bind carries the same kind of stamp for the process that made it: the session that ran `koto request attach` or `koto init --koto-leg` for a self-attach, and the caller of `koto request bind` (or of `attach` presenting a dispatched child) for a coordinator's bind. `koto request get` shows it on the leg as `bound_by`, with the same fields, the same `unknown` rule and the same meaning for a missing key: a bind written before koto stamped binds has none. It names the latest bind: when a coordinator re-records a bind at a new dispatch epoch, `bound_by` names the process that re-recorded it, and the request's log keeps every earlier stamp. `--issued-by` never feeds it, and it never changes a self-attach into a coordinator's bind; that's decided by the command, not by the claim.
+
+On a self-attached leg that has a result, the view compares the two stamps and shows `different_driver`:
+
+```json
+"bound_by":    {"harness_id": "3f1c...", "anchor": "anchor-3f1c...", "label": "observed"},
+"promoted_by": {"harness_id": "9a07...", "anchor": "anchor-9a07...", "label": "observed"},
+"different_driver": true
+```
+
+It's `true` when the harness ids differ, or when either one is `unknown`, since an id koto couldn't read can't show the two were the same session. It's `false` when both are the same known id. koto derives it from the two stamps when it reads the request, so it can't disagree with them; no event carries it, and koto refuses nothing on it. It's left out on a coordinator's bind, where the dispatched child that writes the result is a different process by design, before the leg has a result, and when either stamp is missing. Neither key is in the `request-leg` gate's output, which carries `promoted_by` alone; read them with `koto request get`. This catches a second driver taking over a bound session; it can't catch a session that bound the leg and then promoted under its own id.
+
 ### A bound session that was superseded
 
 Every bound leg in the request envelope carries `bound_superseded`. It's `true` when the bound session was replaced through `koto init <SUCC> --continues <PRED> --supersede`, and `false` while that session is live, after it finished, and after `koto init --replace` closed it. The replace cancels the session and answers a self-attached leg as failed, best-effort, so a leg that answer didn't reach stays open with the flag `false`. An unbound leg leaves the key out.

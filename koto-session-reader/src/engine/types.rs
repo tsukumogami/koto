@@ -2137,6 +2137,13 @@ pub enum EventPayload {
         /// reader can tell which template answered the leg. Additive.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         template: Option<TemplateIdentity>,
+        /// The process that wrote the bind, as koto observed it there:
+        /// harness session id, anchor and label, each `unknown` when koto
+        /// couldn't read it. Never taken from `issued_by`. Additive: a bind
+        /// written before koto stamped them replays as `None`, which reads
+        /// differently from an `unknown` stamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed: Option<LegStamp>,
     },
     /// A mid-flight progress append on a leg
     /// (wire `type: "request.leg_progress"`).
@@ -3213,6 +3220,7 @@ impl<'de> Deserialize<'de> for Event {
                     issued_by: p.issued_by,
                     attach: p.attach,
                     template: p.template,
+                    observed: p.observed,
                 }
             }
             "request.leg_progress" => {
@@ -3816,6 +3824,8 @@ struct RequestLegBoundPayload {
     attach: Option<LegAttach>,
     #[serde(default)]
     template: Option<TemplateIdentity>,
+    #[serde(default)]
+    observed: Option<LegStamp>,
 }
 
 #[derive(Deserialize)]
@@ -6536,6 +6546,7 @@ mod tests {
                     issued_by: None,
                     attach: None,
                     template: None,
+                    observed: None,
                 },
                 "request.leg_bound",
             ),
@@ -6728,6 +6739,41 @@ mod tests {
     }
 
     #[test]
+    fn request_leg_bound_round_trips_its_stamp_and_reads_an_old_line_as_unstamped() {
+        let stamp = LegStamp::observed(Some("sess-a"), Some("anchor-sess-a"));
+        let e = request_event(
+            2,
+            EventPayload::RequestLegBound {
+                request_id: "r1".to_string(),
+                leg_name: "reviewer-a".to_string(),
+                child_session_id: "a".to_string(),
+                dispatch_epoch: None,
+                issued_by: Some("someone-else".to_string()),
+                attach: Some(LegAttach::SelfAttached),
+                template: None,
+                observed: Some(stamp.clone()),
+            },
+        );
+        let json = serde_json::to_string(&e).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            val["payload"]["observed"],
+            serde_json::json!({"harness_id": "sess-a", "anchor": "anchor-sess-a", "label": "observed"})
+        );
+        match serde_json::from_str::<Event>(&json).unwrap().payload {
+            EventPayload::RequestLegBound { observed, .. } => assert_eq!(observed, Some(stamp)),
+            other => panic!("expected RequestLegBound, got {other:?}"),
+        }
+
+        // A bind written before the field existed has no stamp at all.
+        let old = r#"{"seq":2,"timestamp":"2026-01-01T00:00:00Z","type":"request.leg_bound","payload":{"request_id":"r1","leg_name":"reviewer-a","child_session_id":"a","attach":"self"}}"#;
+        match serde_json::from_str::<Event>(old).unwrap().payload {
+            EventPayload::RequestLegBound { observed, .. } => assert_eq!(observed, None),
+            other => panic!("expected RequestLegBound, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn request_leg_progress_round_trips_ordered_content() {
         let mut content = BTreeMap::new();
         content.insert("step".to_string(), serde_json::json!("parsed"));
@@ -6797,6 +6843,7 @@ mod tests {
                 issued_by: Some("coord".to_string()),
                 attach: None,
                 template: None,
+                observed: None,
             },
         );
         let back: Event = serde_json::from_str(&serde_json::to_string(&bound).unwrap()).unwrap();
