@@ -730,6 +730,81 @@ fn a_pinned_child_whose_lineage_was_removed_is_listed_by_its_parent() {
     assert_eq!(env.hashes("C2"), c2);
 }
 
+/// A child of `parent` that loses its lineage before it finishes, so the
+/// parent's log never records it: only the parent link `koto init --parent`
+/// wrote into it still names the parent. Pinned when `pinned`; returns the
+/// pin, or `Null`.
+fn orphan_before_completion(env: &Env, name: &str, parent: &str, pinned: bool) -> Value {
+    env.running(name, Some(parent));
+    let pin = if pinned { env.pin(name) } else { Value::Null };
+    env.drop_lineage(name);
+    env.tick(name, true);
+    let log = std::fs::read_to_string(env.state_file(parent)).unwrap();
+    assert!(
+        !log.lines()
+            .any(|l| l.contains("\"type\":\"child_completed\"") && l.contains(name)),
+        "{log}"
+    );
+    pin
+}
+
+#[test]
+fn a_pinned_child_whose_lineage_went_before_its_parent_recorded_it_is_listed_by_its_parent() {
+    // X's terminal tick: X is kept with C1, and lists C2 by its parent link
+    // and its pin. C4, unpinned and orphaned the same way, is in no report.
+    let env = Env::new();
+    env.running("X", None);
+    env.done("C1", Some("X"));
+    let pin = orphan_before_completion(&env, "C2", "X", true);
+    orphan_before_completion(&env, "C4", "X", false);
+    let c2 = env.hashes("C2");
+    let c4 = env.hashes("C4");
+    let out = env.tick("X", false);
+    assert_eq!(out["retention"]["retained"], true, "{out}");
+    assert_eq!(names(&out["kept_children"]), vec!["C1", "C2"], "{out}");
+    let kept = entry(&out["kept_children"], "C2");
+    assert_eq!(kept["reason"], "pinned", "{out}");
+    assert_names_pin(kept, &pin);
+
+    // koto workspace prune lists it as kept and removes the rest, leaving
+    // the unpinned orphan as it was, unreported.
+    settle();
+    let out = env.run(&["workspace", "prune", "--root", "X", "--yes"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = last_json(&out.stdout);
+    assert_eq!(names(&out["removed"]), vec!["C1", "X"], "{out}");
+    assert_eq!(names(&out["kept"]), vec!["C2"], "{out}");
+    assert_names_pin(entry(&out["kept"], "C2"), &pin);
+    assert_eq!(env.hashes("C2"), c2);
+    assert_eq!(env.hashes("C4"), c4);
+
+    // A parent whose log holds no child at all, kept by its own pin, lists
+    // it at its terminal tick too.
+    let env = Env::new();
+    env.running("X", None);
+    let pin = orphan_before_completion(&env, "C2", "X", true);
+    env.pin("X");
+    let out = env.tick("X", false);
+    assert_eq!(out["retention"]["retained"], true, "{out}");
+    assert_eq!(names(&out["kept_children"]), vec!["C2"], "{out}");
+    assert_names_pin(entry(&out["kept_children"], "C2"), &pin);
+
+    // A released same-name replace lists it too.
+    let env = Env::new();
+    env.running("X", None);
+    env.done("C1", Some("X"));
+    let pin = orphan_before_completion(&env, "C2", "X", true);
+    env.tick("X", true);
+    let c2 = env.hashes("C2");
+    settle();
+    let template = env.template.to_str().unwrap();
+    let out = env.ok(&["init", "X", "--template", template, "--replace-terminal"]);
+    assert_eq!(out["outcome"], "replaced", "{out}");
+    assert_names_pin(entry(&out["kept_children"], "C2"), &pin);
+    assert!(!env.exists("C1"));
+    assert_eq!(env.hashes("C2"), c2);
+}
+
 #[test]
 fn a_pinned_session_held_by_a_live_anchor_reports_the_pin_and_the_anchor() {
     let env = Env::new();

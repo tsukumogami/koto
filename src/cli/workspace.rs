@@ -1045,7 +1045,8 @@ impl LineageTree {
 /// when its template declares a `materialize_children` hook, which is how
 /// koto recognises a coordinator, or when its own log holds a
 /// `ChildCompleted` from a child created with `koto init --parent`. A leaf
-/// session, which is most terminal ticks, never lists sessions.
+/// session, which is most terminal ticks, never walks the store's lineage;
+/// it reads only its pinned children's parent links ([`kept_children`]).
 pub(crate) fn sweep_if_parent(
     backend: &dyn SessionBackend,
     context_store: &dyn crate::session::context::ContextStore,
@@ -1270,12 +1271,15 @@ fn lineage_of(tree: &LineageTree, root: &str) -> Vec<String> {
 
 /// The pinned children of `root` that its lineage no longer reaches: the
 /// finished sessions the log of `root`, or of one of its lineage
-/// descendants (`lineage`), names as a child (`ChildCompleted`), that
-/// aren't `root` or in `lineage`, and that hold a pin, readable or not.
-/// Each with its pin, sorted by name.
+/// descendants (`lineage`), names as a child (`ChildCompleted`), or whose
+/// own parent link (`koto/parent`, [`crate::session::parent_link`]) names
+/// one of them, that aren't `root` or in `lineage`, and that hold a pin,
+/// readable or not. Each with its pin, sorted by name.
 ///
 /// A pinned child is found by its own name and its own pin, never through
 /// its `parent_workflow`, which import doesn't carry and which can be gone.
+/// Its parent link covers a child whose lineage went before the parent's
+/// log recorded it, which no log names.
 /// These are never removed here (a walk of lineage never reaches them);
 /// they are listed so the parent's report names every child a pin keeps.
 /// A read only: it writes nothing into the child or its pin, and, being a
@@ -1302,6 +1306,7 @@ fn pinned_children_by_name(
             }
         }
     }
+    named.extend(children_linked_to(backend, root, &walked));
     named
         .into_iter()
         .filter(|n| validate_session_id(n).is_ok() && backend.exists(n))
@@ -1309,6 +1314,32 @@ fn pinned_children_by_name(
         .filter_map(|n| {
             let guard = crate::session::pin::local_guard(backend, &n);
             guard.keeps().then_some((n, guard))
+        })
+        .collect()
+}
+
+/// The sessions in `root`'s store, outside `walked`, whose parent link
+/// names a session in `walked`. One read of a small file per session, in
+/// this host's copy; a session whose link is missing or unreadable names
+/// nothing.
+fn children_linked_to(
+    backend: &dyn SessionBackend,
+    root: &str,
+    walked: &HashSet<&str>,
+) -> Vec<String> {
+    let Some(base) = backend.session_dir(root).parent().map(Path::to_path_buf) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !walked.contains(n.as_str()))
+        .filter(|n| {
+            crate::session::parent_link::read_at(&base.join(n))
+                .is_some_and(|p| walked.contains(p.as_str()))
         })
         .collect()
 }
@@ -1387,17 +1418,22 @@ fn pinned_child(name: &str, guard: &crate::session::pin::Guard) -> KeptChild {
 /// removed them at the parent's removal removes nothing; this lists what it
 /// would have walked instead (the same walk, which doesn't descend into a
 /// live child), so `koto session prune` can be pointed at it later. Only a
-/// session that can have children lists anything: one whose template
+/// session that can have children walks its lineage: one whose template
 /// declares a batch hook, or whose log holds a `ChildCompleted`. A pinned
 /// child its lineage no longer reaches is listed too, when a log in the
-/// tree names it ([`pinned_children_by_name`]).
+/// tree names it or its parent link names a session in the tree
+/// ([`pinned_children_by_name`]); a session that can't have children by
+/// those signs still lists the pinned children whose link names it.
 pub(crate) fn kept_children(
     backend: &dyn SessionBackend,
     name: &str,
     compiled: &CompiledTemplate,
 ) -> Vec<KeptChild> {
     if !may_have_children(backend, name, compiled) {
-        return Vec::new();
+        return pinned_children_by_name(backend, name, &[])
+            .iter()
+            .map(|(n, guard)| pinned_child(n, guard))
+            .collect();
     }
     let Ok(sessions) = backend.list() else {
         return Vec::new();
@@ -1477,7 +1513,8 @@ pub(crate) fn kept_children(
 /// Whether `name` can have koto children: its template declares a batch
 /// hook, which is how koto recognises a coordinator, or its own log holds a
 /// `ChildCompleted` from a child created with `koto init --parent`. A leaf
-/// session, which is most terminal ticks, never lists sessions.
+/// session, which is most terminal ticks, never walks the store's lineage;
+/// it reads only its pinned children's parent links ([`kept_children`]).
 fn may_have_children(
     backend: &dyn SessionBackend,
     name: &str,

@@ -24,6 +24,16 @@ It keeps that session only. The rest of its hierarchy is kept or released by
 the rule as before, so a pinned child doesn't keep its parent and a pinned
 parent doesn't keep its children.
 
+A pinned child is still reported as its parent's after its lineage is gone.
+`koto init --parent` writes a parent link, `koto/parent`, into the child it
+creates, naming the parent, and `koto session import` carries it to the copy.
+The parent's terminal tick, its sweep, a same-name replace and
+`koto workspace prune --root` list a finished pinned session as a kept child
+when a log in the parent's tree records it or its parent link names the parent
+or one of its lineage descendants. The link is the child's own record and
+keeps nothing: an unpinned session is reported exactly as it would be without
+it.
+
 A session that raised a question still open keeps its hierarchy too, with
 no expiry, and an answer or pass-up aimed at a question joins its holder to
 that hierarchy. A session holding a person's answer that reads `verified` on
