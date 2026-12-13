@@ -2778,3 +2778,196 @@ fn every_bind_path_puts_its_stamp_on_the_view() {
         "an on-behalf bind is never marked"
     );
 }
+
+// ===== bound_superseded =====
+
+mod bound_superseded {
+    use super::*;
+    use crate::engine::persistence::{
+        append_header, append_supersede_fence, SupersedeFence, FENCE_LOCK_WAIT,
+    };
+    use crate::engine::types::StateFileHeader;
+    use crate::session::local::LocalBackend;
+    use crate::session::SessionBackend;
+
+    fn sessions(dir: &Path) -> LocalBackend {
+        LocalBackend::with_base_dir(dir.join("sessions"))
+    }
+
+    fn make_session(backend: &LocalBackend, name: &str) {
+        let mut header: StateFileHeader = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "workflow": name,
+            "template_hash": "abc",
+            "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        header.session_id = format!("id-{name}");
+        backend.create(name).unwrap();
+        append_header(&log_path(backend, name), &header).unwrap();
+    }
+
+    fn log_path(backend: &LocalBackend, name: &str) -> PathBuf {
+        backend
+            .session_dir(name)
+            .join(crate::session::state_file_name(name))
+    }
+
+    fn fence(backend: &LocalBackend, name: &str, by: &str, replaced: bool) {
+        let fence = SupersedeFence {
+            by: by.to_string(),
+            by_session_id: format!("id-{by}"),
+            actor: Default::default(),
+            at: "2026-01-01T00:00:00Z".to_string(),
+            replaced,
+        };
+        append_supersede_fence(
+            &log_path(backend, name),
+            &fence,
+            "2026-01-01T00:00:00Z",
+            FENCE_LOCK_WAIT,
+        )
+        .unwrap();
+    }
+
+    fn bind(root: &Path, id: &ValidatedRequestId, leg: &str, child: &str) {
+        let bind = BindLeg {
+            leg_name: leg.to_string(),
+            child_session_id: child.to_string(),
+            dispatch_epoch: Some(1),
+            issued_by: None,
+            timestamp: ts(2),
+            observed: LegStamp::observed(None, None),
+        };
+        bind_leg(root, id, &bind).expect("bind");
+    }
+
+    fn marked(root: &Path, id: &ValidatedRequestId, backend: &LocalBackend) -> RequestView {
+        let mut view = read_view(root, id).expect("read");
+        mark_bound_superseded(&mut view, backend);
+        view
+    }
+
+    #[test]
+    fn a_bound_session_replaced_through_supersede_reads_true() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        make_session(&backend, "child-b");
+        bind(root, &id, "reviewer-a", "child-a");
+        fence(&backend, "child-a", "child-b", false);
+
+        let view = marked(root, &id, &backend);
+        assert_eq!(view.leg("reviewer-a").unwrap().bound_superseded, Some(true));
+    }
+
+    #[test]
+    fn a_live_bound_session_reads_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        bind(root, &id, "reviewer-a", "child-a");
+
+        let view = marked(root, &id, &backend);
+        assert_eq!(
+            view.leg("reviewer-a").unwrap().bound_superseded,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_bound_session_that_finished_reads_false() {
+        // A finished root session is cleaned up on its terminal tick unless it
+        // was ticked with --no-cleanup: either way its log holds no fence.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        bind(root, &id, "reviewer-a", "child-a");
+        record_result(
+            root,
+            &id,
+            &LegResult {
+                leg_name: "reviewer-a".to_string(),
+                result: result("done"),
+                source: LegResultSource::Promoted,
+                issued_by: None,
+                timestamp: ts(3),
+                final_state: None,
+                observed: LegStamp::observed(None, None),
+            },
+        )
+        .expect("promote");
+        assert_eq!(
+            marked(root, &id, &backend)
+                .leg("reviewer-a")
+                .unwrap()
+                .bound_superseded,
+            Some(false),
+            "a finished session that was kept has no fence"
+        );
+
+        std::fs::remove_dir_all(backend.session_dir("child-a")).unwrap();
+        assert_eq!(
+            marked(root, &id, &backend)
+                .leg("reviewer-a")
+                .unwrap()
+                .bound_superseded,
+            Some(false),
+            "a finished session that was cleaned up has no log, so no fence"
+        );
+    }
+
+    #[test]
+    fn a_bound_session_closed_through_replace_reads_false() {
+        // `init --replace` cancels the old session in the fence's write, and
+        // that cancel answers the leg, so the leg is not stranded.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        bind(root, &id, "reviewer-a", "child-a");
+        fence(&backend, "child-a", "child-b", true);
+
+        let view = marked(root, &id, &backend);
+        assert_eq!(
+            view.leg("reviewer-a").unwrap().bound_superseded,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn an_unbound_leg_loads_and_is_not_marked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+
+        let view = marked(root, &id, &backend);
+        let leg = view.leg("reviewer-a").unwrap();
+        assert_eq!(leg.bound_child, None);
+        assert_eq!(leg.bound_superseded, None);
+        let json = serde_json::to_value(leg).unwrap();
+        assert!(json.get("bound_superseded").is_none(), "{json}");
+    }
+
+    #[test]
+    fn replay_alone_never_sets_the_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        bind(root, &id, "reviewer-a", "child-a");
+        fence(&backend, "child-a", "child-b", false);
+
+        let view = read_view(root, &id).expect("read");
+        assert_eq!(view.leg("reviewer-a").unwrap().bound_superseded, None);
+    }
+}

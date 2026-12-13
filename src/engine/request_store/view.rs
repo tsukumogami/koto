@@ -77,6 +77,16 @@ pub struct LegView {
     /// epoch replaces it, while the log keeps every earlier one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_by: Option<LegStamp>,
+    /// Whether the bound session was replaced through `koto init
+    /// --supersede`, which strands the leg: the successor can't bind it,
+    /// so a coordinator waiting on it closes it by abandoning its
+    /// request. Replay never sets it, since the request's log holds no
+    /// such event: [`super::mark_bound_superseded`] reads it from the
+    /// bound session's own supersede fence when the view is rendered.
+    /// `None` on an unbound leg, on a view nothing marked, and on one
+    /// whose session store couldn't be opened; serialized only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_superseded: Option<bool>,
     pub result: Option<WorkflowResult>,
     /// Which path recorded the result: promoted from the bound
     /// session's terminal tick, recorded explicitly, or recorded by koto
@@ -143,6 +153,7 @@ impl LegView {
             attach: None,
             bound_template: None,
             bound_by: None,
+            bound_superseded: None,
             result: None,
             result_source: None,
             result_final_state: None,

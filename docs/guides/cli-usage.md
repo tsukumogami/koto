@@ -2613,6 +2613,14 @@ On a self-attached leg that has a result, the view compares the two stamps and s
 
 It's `true` when the harness ids differ, or when either one is `unknown`, since an id koto couldn't read can't show the two were the same session. It's `false` when both are the same known id. koto derives it from the two stamps when it reads the request, so it can't disagree with them; no event carries it, and koto refuses nothing on it. It's left out on a coordinator's bind, where the dispatched child that writes the result is a different process by design, before the leg has a result, and when either stamp is missing. Neither key is in the `request-leg` gate's output, which carries `promoted_by` alone; read them with `koto request get`. This catches a second driver taking over a bound session; it can't catch a session that bound the leg and then promoted under its own id.
 
+### A bound session that was superseded
+
+Every bound leg in the request envelope carries `bound_superseded`. It's `true` when the bound session was replaced through `koto init <SUCC> --continues <PRED> --supersede`, and `false` while that session is live, after it finished, and after `koto init --replace` closed it. The replace cancels the session and answers a self-attached leg as failed, best-effort, so a leg that answer didn't reach stays open with the flag `false`. An unbound leg leaves the key out.
+
+A superseded session never answers its leg: the fence stops every tick of it, and the successor can't bind a leg that's already bound. A coordinator that sees `true` on an open leg isn't waiting on anything, and releases it by abandoning the request, as it would for any session it wants to re-attach elsewhere.
+
+The flag isn't recorded in the request's log and nothing sets it. Each command that prints the envelope reads it from the bound session's own log, where `--supersede` wrote its fence, so it reflects that log as it is when the command runs: once the superseded session's log is cleaned up the flag reads `false` again, and only this machine's copy of the log is read. When the session store can't be opened the key is left out of every leg and a warning goes to stderr, so a bound leg without the key means unknown, not live. It isn't in the `request-leg` gate's output.
+
 ### Leg wakes and request watch
 
 A session parked on a `request-leg` gate learns that its leg changed when it next ticks. koto tells the harness running that session when to tick. There is one contract: a per-session wake file, which the request store rings and every subscriber reads. `koto request watch` is koto's own reader over that file, with a cursor; a harness may read the file directly instead.
