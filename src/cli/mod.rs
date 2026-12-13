@@ -4695,6 +4695,14 @@ pub(crate) fn create_session(
         record_default_intent(backend, name);
     }
 
+    // `--parent`: the child's parent link, in the new session only, so a
+    // pinned child stays reported as the parent's once its lineage is gone
+    // (koto#461). A failed write costs only that report, so it warns.
+    if let Some(p) = parent {
+        if let Err(e) = crate::session::parent_link::write(backend, name, p) {
+            eprintln!("warning: could not record that '{name}' is a child of '{p}': {e:#}");
+        }
+    }
     // `--continues`, checked before anything was written: the relation, in
     // the new session only, before the session is reported.
     if let Some(target) = continues {
