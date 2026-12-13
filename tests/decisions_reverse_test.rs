@@ -895,6 +895,146 @@ fn a_losing_reverse_records_its_refusal() {
     assert_eq!(refusals(&env.list("a", &[])).len(), 1, "recorded twice");
 }
 
+/// One state whose failing command gate the edge to `done` depends on, so
+/// `overrides record` and `next --to` pass it.
+const GATED_TEMPLATE: &str = r#"---
+name: gated
+version: "1.0"
+initial_state: work
+states:
+  work:
+    gates:
+      ci:
+        type: command
+        command: "exit 1"
+    transitions:
+      - target: done
+  done:
+    terminal: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.
+"#;
+
+/// An id-shaped harness session identifier, so a gate pass with no `--by`
+/// has a defaulted session decider.
+const HARNESS: (&str, &str) = (
+    "CLAUDE_CODE_SESSION_ID",
+    "0f0e0d0c-1111-4222-8333-444455556666",
+);
+
+#[test]
+fn a_gate_pass_records_the_refusal_of_a_reversal_that_lost_unseen() {
+    // koto#654: each writer that records a gate pass or a judgment settles
+    // its session first, so a reversal that lost a race its own `reverse`
+    // couldn't see gets its `refused` when the next write is one of them.
+    // The write itself goes ahead: settling never blocks it.
+    let writers: [(&str, &[(&str, &str)], &[&str], bool); 5] = [
+        (
+            "overrides record",
+            &[HARNESS],
+            &[
+                "overrides",
+                "record",
+                "a",
+                "--gate",
+                "ci",
+                "--rationale",
+                "flaky",
+            ],
+            true,
+        ),
+        (
+            "next --to past the gate",
+            &[HARNESS],
+            &["next", "a", "--to", "done", "--no-cleanup"],
+            true,
+        ),
+        (
+            "decisions record --with-data",
+            &[],
+            &[
+                "decisions",
+                "record",
+                "a",
+                "--with-data",
+                r#"{"choice":"retry","rationale":"flaky"}"#,
+            ],
+            true,
+        ),
+        (
+            "disputes record",
+            &[],
+            &[
+                "disputes", "record", "a", "--gate", "ci", "--rule", "ci", "--reason", "wrong",
+            ],
+            true,
+        ),
+        (
+            "refused gate pass with no decider",
+            &[],
+            &[
+                "overrides",
+                "record",
+                "a",
+                "--gate",
+                "ci",
+                "--rationale",
+                "flaky",
+            ],
+            false,
+        ),
+    ];
+    for (what, envs, args, succeeds) in writers {
+        let env = Env::new();
+        let gated = env.root.join("gated.md");
+        std::fs::write(&gated, GATED_TEMPLATE).unwrap();
+        env.ok(&["init", "a", "--template", gated.to_str().unwrap()]);
+        env.run_env(&[], &["next", "a"]);
+        env.init("b", &[]);
+        env.init("c", &["--dispatched-by", "a"]);
+        env.ok(&["session", "link", "c", "--dispatched-by", "b"]);
+        let call = env.judgment("c", "use postgres");
+        let b_rid = env.reversed(&call, "b", &[])["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let out = env.reverse_env(&[HIDE_ALL], &call, "a", &[]);
+        assert_eq!(out.code, 0, "{what}: {}", out.stdout);
+        let a_rid = out.json()["id"].as_str().unwrap().to_string();
+        assert!(refusals(&env.list("a", &[])).is_empty(), "{what}");
+
+        let out = env.run_env(envs, args);
+        assert_eq!(
+            out.code == 0,
+            succeeds,
+            "{what}: exit {}\n{}\n{}",
+            out.code,
+            out.stdout,
+            out.stderr
+        );
+        let refused: Vec<Value> = refusals(&env.list("a", &[]))
+            .into_iter()
+            .filter(|d| d["decision"]["refusal"]["reason"] == "lost_race")
+            .collect();
+        assert_eq!(
+            refused.len(),
+            1,
+            "{what}: the lost reversal never gets its `refused` recorded: {refused:?}"
+        );
+        let refusal = &refused[0]["decision"]["refusal"];
+        assert_eq!(refusal["reason"], "lost_race", "{what}");
+        assert_eq!(refusal["winner"], json!({"session": "b", "id": b_rid}));
+        assert_eq!(refusal["reversal"], json!({"session": "a", "id": a_rid}));
+    }
+}
+
 // ===== R20: restoring takes a new decision =====
 
 #[test]
