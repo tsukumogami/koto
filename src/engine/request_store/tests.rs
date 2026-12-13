@@ -1147,6 +1147,42 @@ fn an_identical_resolve_retry_is_not_a_spurious_second_result_rejection() {
 }
 
 #[test]
+fn a_retry_stamped_by_another_process_keeps_the_first_result_and_its_stamp() {
+    // The stamp is inside the payload the idempotency hash covers, so a
+    // retry of the same result from a different process doesn't replay as
+    // a no-op. It must still never become a second result: it's refused
+    // as `LegAlreadyResolved`, which promotion treats as success, and the
+    // leg keeps the first writer's stamp.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    let first = LegResult {
+        leg_name: "reviewer-a".to_string(),
+        result: result("the answer"),
+        source: LegResultSource::Promoted,
+        issued_by: None,
+        timestamp: ts(3),
+        final_state: Some("done".to_string()),
+        observed: LegStamp::observed(Some("sess-b"), Some("anchor-sess-b")),
+    };
+    record_result(root, &id, &first).expect("first");
+
+    let mut retry = first.clone();
+    retry.observed = LegStamp::observed(Some("sess-c"), None);
+    let err = record_result(root, &id, &retry)
+        .expect_err("a differently stamped retry must not land a second result");
+    assert!(
+        matches!(err, RequestStoreError::LegAlreadyResolved { .. }),
+        "want LegAlreadyResolved, got {err:?}"
+    );
+
+    let view = read_view(root, &id).expect("read");
+    assert_eq!(view.revision, 2, "one result event, not two");
+    let leg = view.leg("reviewer-a").expect("leg");
+    assert_eq!(leg.promoted_by.as_ref().unwrap().harness_id, "sess-b");
+}
+
+#[test]
 fn a_bounded_lock_wait_surfaces_contention_rather_than_hanging() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
