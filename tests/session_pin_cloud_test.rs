@@ -1170,3 +1170,204 @@ fn an_import_carries_the_pin_and_its_release_record_and_leaves_the_source_inert(
     assert!(h.s3.object(&h.key("P", PIN)).is_none());
     assert!(h.s3.object(&moved("P", "koto-P.state.jsonl")).is_some());
 }
+
+/// The lines of `out`'s stdout up to the JSON object a prompted run prints
+/// after them: the preview.
+fn preview_text(out: &std::process::Output) -> String {
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    match text.find("\n{") {
+        Some(end) => text[..end].to_string(),
+        None => text,
+    }
+}
+
+/// The preview's line for member `name` under `keep`, if it lists one.
+fn kept_line(preview: &str, name: &str) -> Option<String> {
+    let keep = preview.split_once("keep (")?.1;
+    keep.lines()
+        .find(|l| l.trim_start().starts_with(&format!("{name}: ")))
+        .map(str::to_string)
+}
+
+#[test]
+fn a_workspace_prune_preview_on_a_stale_copy_names_the_buckets_pin() {
+    let h = stale_copy_fixture();
+    let before = h.objects("P");
+    h.s3.clear_requests();
+
+    // The dry run lists P kept with the bucket's pin and plans no removal
+    // of it, deleting nothing.
+    let out = h.run(2, &["workspace", "prune", "--root", "X", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let preview = preview_text(&out);
+    let line = kept_line(&preview, "P").unwrap_or_else(|| panic!("{preview}"));
+    assert!(
+        line.contains(&format!("pinned: {REASON} (set by hand")),
+        "{preview}"
+    );
+    assert!(!preview.contains("  P: terminal"), "{preview}");
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert_eq!(h.objects("P"), before);
+
+    // A prompted run answered yes keeps P on the preview's check: it is
+    // listed as kept, never reaches the delete-time guard, and its objects
+    // stay as they were.
+    let out = h
+        .cmd_on(2, true)
+        .args(["workspace", "prune", "--root", "X"])
+        .write_stdin("y\n")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let preview = preview_text(&out);
+    assert!(kept_line(&preview, "P").is_some(), "{preview}");
+    let printed = printed_json(&out.stdout);
+    assert_bucket_pin(entry(&printed["kept"], "P"));
+    assert!(
+        !names(&printed["skipped"]).contains(&"P".to_string()),
+        "{printed:#}"
+    );
+    assert!(
+        !names(&printed["removed"]).contains(&"P".to_string()),
+        "{printed:#}"
+    );
+    assert_eq!(h.objects("P"), before);
+}
+
+#[test]
+fn a_session_prune_applied_from_its_plan_on_a_stale_copy_keeps_the_pinned_session() {
+    let h = stale_copy_fixture();
+    let before = h.objects("P");
+
+    let preview = h.ok(2, &["session", "prune", "--all"]);
+    let token = preview["plan"].as_str().unwrap().to_string();
+    assert_bucket_pin(entry(&preview["kept"], "P"));
+    assert!(
+        names(&preview["remove"]).contains(&"U".to_string()),
+        "{preview:#}"
+    );
+
+    // The apply judges afresh from this host's copy, which holds no pin;
+    // the bucket check for what the plan left out keeps P, so the plan
+    // isn't refused as stale and only U goes.
+    let applied = h.ok(2, &["session", "prune", "--apply", "--plan", &token]);
+    assert!(
+        names(&applied["removed"]).contains(&"U".to_string()),
+        "{applied:#}"
+    );
+    assert!(
+        !names(&applied["removed"]).contains(&"P".to_string()),
+        "{applied:#}"
+    );
+    // Kept by the plan's bucket check, before any delete: not reported as
+    // skipped by the delete-time guard.
+    assert_bucket_pin(entry(&applied["kept"], "P"));
+    assert!(
+        !names(&applied["skipped"]).contains(&"P".to_string()),
+        "{applied:#}"
+    );
+    assert_eq!(h.objects("P"), before);
+    assert!(h.objects("U").is_empty(), "{:?}", h.objects("U").keys());
+}
+
+#[test]
+fn a_workspace_prune_keeps_a_member_whose_bucket_cannot_be_checked() {
+    let h = stale_copy_fixture();
+    let before = h.objects("P");
+    h.s3.fail("LIST", &h.key("P", "ctx/koto/"), 500);
+
+    // The dry run lists P kept, saying the bucket wasn't checked.
+    let out = h.run(2, &["workspace", "prune", "--root", "X", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let preview = preview_text(&out);
+    let line = kept_line(&preview, "P").unwrap_or_else(|| panic!("{preview}"));
+    assert!(
+        line.contains("kept: bucket not checked for a pin (unreachable)"),
+        "{preview}"
+    );
+    assert_eq!(h.objects("P"), before);
+
+    // --yes skips the preview's check, and the delete-time guard keeps P,
+    // reporting why.
+    h.s3.clear_requests();
+    let out = h.ok(
+        2,
+        &[
+            "workspace",
+            "prune",
+            "--root",
+            "X",
+            "--yes",
+            "--confirm-short-retention",
+        ],
+    );
+    assert!(
+        !names(&out["removed"]).contains(&"P".to_string()),
+        "{out:#}"
+    );
+    let p = entry(&out["skipped"], "P");
+    assert_eq!(p["bucket_unchecked"]["error"], "unreachable", "{out:#}");
+    let p_prefix = format!("{}/P/", h.prefix());
+    assert!(
+        !h.writes()
+            .iter()
+            .any(|(m, k)| m == "DELETE" && k.starts_with(&p_prefix)),
+        "{:?}",
+        h.writes()
+    );
+    assert_eq!(h.objects("P"), before);
+}
+
+#[test]
+fn a_pin_that_cannot_be_read_after_its_listing_keeps_the_session() {
+    let h = stale_copy_fixture();
+    let pin_key = h.key("P", PIN);
+    let before = h.objects("P");
+    let p_prefix = format!("{}/P/", h.prefix());
+    let deletes_under_p = |h: &Hosts| {
+        h.writes()
+            .into_iter()
+            .filter(|(m, k)| m == "DELETE" && k.starts_with(&p_prefix))
+            .collect::<Vec<_>>()
+    };
+
+    // The listing shows the pin and its read fails: the bucket wasn't
+    // checked, which keeps.
+    h.s3.fail("GET", &pin_key, 500);
+    h.s3.clear_requests();
+    let out = h.fails(3, &["session", "cleanup", "P"], 3);
+    assert_eq!(out["error"]["code"], "bucket_unchecked", "{out}");
+    assert_eq!(
+        out["error"]["bucket_unchecked"]["error"], "unreachable",
+        "{out}"
+    );
+    assert!(deletes_under_p(&h).is_empty(), "{:?}", h.writes());
+    assert_eq!(h.objects("P"), before);
+    h.s3.clear_faults();
+
+    // The listing shows the pin and it is gone by the read, as when another
+    // host unpinned between the two: read as a pin without content, which
+    // keeps.
+    h.s3.remove_after("LIST", &h.key("P", "ctx/koto/"), &pin_key);
+    h.s3.clear_requests();
+    let out = h.fails(3, &["session", "cleanup", "P"], 2);
+    assert_eq!(out["error"]["code"], "pin_unreadable", "{out}");
+    assert_eq!(out["error"]["pin_unreadable"], "missing_content", "{out}");
+    assert!(deletes_under_p(&h).is_empty(), "{:?}", h.writes());
+    let mut expected = before.clone();
+    expected.remove(&pin_key);
+    assert_eq!(h.objects("P"), expected);
+    assert!(!h.sessions(3).join("P").exists());
+}

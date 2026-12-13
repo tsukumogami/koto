@@ -1844,8 +1844,20 @@ pub(crate) fn init_record_refusal(
             result,
             issued_by: None,
             timestamp: now_iso8601(),
+            observed: stamp_here(),
         },
     );
+}
+
+/// The writing process's stamp for a result this command records, read
+/// through the same store `koto next` uses so the anchor can be checked.
+/// A store that can't be opened leaves the anchor `unknown`; nothing
+/// here fails the command.
+fn stamp_here() -> crate::engine::types::LegStamp {
+    match super::build_backend() {
+        Ok(backend) => super::observed_leg_stamp(Some(&backend)),
+        Err(_) => super::observed_leg_stamp(None),
+    }
 }
 
 /// Locate a child's session directory, honoring the same backend
@@ -1951,6 +1963,7 @@ fn resolve(
             issued_by,
             timestamp: now_iso8601(),
             final_state: None,
+            observed: stamp_here(),
         },
     )
     .map_err(map_store_error)?;
@@ -2857,6 +2870,7 @@ mod tests {
             result: None,
             result_source: None,
             result_final_state: None,
+            promoted_by: None,
             abandoned_rationale: None,
             progress: Vec::new(),
         };

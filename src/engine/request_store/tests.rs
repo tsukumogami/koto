@@ -66,6 +66,7 @@ fn resolve(root: &Path, id: &ValidatedRequestId, leg: &str, summary: &str) -> Ap
             issued_by: Some("coord-a".to_string()),
             timestamp: ts(3),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("resolve must succeed")
@@ -553,6 +554,7 @@ fn a_second_result_on_a_resolved_leg_is_rejected() {
             issued_by: None,
             timestamp: ts(7),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect_err("a second result must be rejected");
@@ -600,6 +602,7 @@ fn a_result_on_an_abandoned_leg_is_rejected_distinctly() {
             issued_by: None,
             timestamp: ts(7),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect_err("a result on an abandoned leg must be rejected");
@@ -1063,6 +1066,7 @@ fn two_simultaneous_resolves_of_one_leg_leave_exactly_one_winner() {
                             issued_by: None,
                             timestamp: ts(3),
                             final_state: None,
+                            observed: LegStamp::observed(None, None),
                         },
                     )
                 })
@@ -1130,6 +1134,7 @@ fn an_identical_resolve_retry_is_not_a_spurious_second_result_rejection() {
         issued_by: None,
         timestamp: ts(3),
         final_state: None,
+        observed: LegStamp::observed(None, None),
     };
 
     record_result(root, &id, &payload).expect("first");
@@ -1139,6 +1144,38 @@ fn an_identical_resolve_retry_is_not_a_spurious_second_result_rejection() {
 
     let view = read_view(root, &id).expect("read");
     assert_eq!(view.revision, 2, "one event, not two");
+}
+
+#[test]
+fn a_retry_stamped_by_another_process_keeps_the_first_result_and_its_stamp() {
+    // The stamp says who wrote a result, not what it is, so the same
+    // result retried from a different process replays like any retry:
+    // nothing is refused, nothing new is written, and the leg keeps the
+    // first writer's stamp.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    let first = LegResult {
+        leg_name: "reviewer-a".to_string(),
+        result: result("the answer"),
+        source: LegResultSource::Promoted,
+        issued_by: None,
+        timestamp: ts(3),
+        final_state: Some("done".to_string()),
+        observed: LegStamp::observed(Some("sess-b"), Some("anchor-sess-b")),
+    };
+    record_result(root, &id, &first).expect("first");
+
+    let mut retry = first.clone();
+    retry.observed = LegStamp::observed(Some("sess-c"), None);
+    let replay = record_result(root, &id, &retry)
+        .expect("a retry from another process must replay, not be refused");
+    assert!(!replay.written, "a replay writes nothing");
+
+    let view = read_view(root, &id).expect("read");
+    assert_eq!(view.revision, 2, "one result event, not two");
+    let leg = view.leg("reviewer-a").expect("leg");
+    assert_eq!(leg.promoted_by.as_ref().unwrap().harness_id, "sess-b");
 }
 
 #[test]
@@ -2074,6 +2111,7 @@ fn the_fenced_writes_are_refused_on_a_self_attached_leg_inside_the_store() {
             issued_by: None,
             timestamp: ts(3),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .unwrap_err();
@@ -2122,6 +2160,7 @@ fn the_fenced_writes_are_refused_on_a_self_attached_leg_inside_the_store() {
             issued_by: None,
             timestamp: ts(4),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("promotion onto a self-attached leg");
@@ -2162,6 +2201,7 @@ fn refusal(reason: &str) -> LegRefusal {
         },
         issued_by: None,
         timestamp: ts(5),
+        observed: LegStamp::observed(None, None),
     }
 }
 
@@ -2215,6 +2255,7 @@ fn a_refusal_is_rejected_on_a_bound_resolved_abandoned_or_closed_leg() {
             issued_by: None,
             timestamp: ts(3),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("resolve");
@@ -2276,6 +2317,7 @@ fn record_result_cannot_write_the_refused_source() {
             issued_by: None,
             timestamp: ts(3),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .unwrap_err();
@@ -2410,6 +2452,7 @@ fn every_disposition_write_rings_before_it_returns() {
             issued_by: None,
             timestamp: ts(3),
             final_state: Some("done".to_string()),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("promoted result");
@@ -2515,6 +2558,120 @@ fn an_unwritable_wakes_directory_does_not_fail_the_write() {
     assert_eq!(
         view.leg("reviewer-a").unwrap().disposition,
         LegDisposition::Resolved
+    );
+}
+
+// ===== koto#930: the observed stamp on a leg result =====
+
+fn observed(harness: Option<&str>, anchor: Option<&str>) -> crate::decisions::decider::Observed {
+    crate::decisions::decider::Observed {
+        harness: harness.map(str::to_string),
+        anchor: anchor.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_stamp_carries_the_known_id_and_its_own_anchor() {
+    let s = leg_stamp(&observed(Some("sess-b"), Some("anchor-sess-b")));
+    assert_eq!(s.harness_id, "sess-b");
+    assert_eq!(s.anchor, "anchor-sess-b");
+    assert_eq!(s.label, crate::decisions::decider::Source::Observed);
+    // A successor in the same family still belongs to the session.
+    let s = leg_stamp(&observed(Some("sess-b"), Some("anchor-sess-b-s2")));
+    assert_eq!(s.anchor, "anchor-sess-b-s2");
+}
+
+#[test]
+fn an_anchor_from_another_family_reads_unknown() {
+    // An anchor variable left in the shell from session A never pairs
+    // with session B's id.
+    let s = leg_stamp(&observed(Some("sess-b"), Some("anchor-sess-a")));
+    assert_eq!(s.harness_id, "sess-b");
+    assert_eq!(s.anchor, LegStamp::UNKNOWN);
+}
+
+#[test]
+fn an_unknown_id_makes_the_anchor_unknown_too() {
+    let s = leg_stamp(&observed(None, Some("anchor-sess-a")));
+    assert_eq!(s.harness_id, LegStamp::UNKNOWN);
+    assert_eq!(s.anchor, LegStamp::UNKNOWN);
+    let s = leg_stamp(&observed(None, None));
+    assert_eq!(
+        (s.harness_id.as_str(), s.anchor.as_str()),
+        ("unknown", "unknown")
+    );
+}
+
+#[test]
+fn every_result_path_puts_its_stamp_on_the_view() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    let stamp = LegStamp::observed(Some("sess-b"), Some("anchor-sess-b"));
+    record_result(
+        root,
+        &id,
+        &LegResult {
+            leg_name: "reviewer-a".to_string(),
+            result: result("explicit"),
+            source: LegResultSource::Explicit,
+            issued_by: Some("someone-else".to_string()),
+            timestamp: ts(3),
+            final_state: None,
+            observed: stamp.clone(),
+        },
+    )
+    .expect("record");
+    let mut refusal = refusal("var_mismatch");
+    refusal.leg_name = "reviewer-b".to_string();
+    refusal.observed = LegStamp::observed(Some("sess-c"), None);
+    record_refusal(root, &id, &refusal).expect("refusal");
+
+    let view = read_view(root, &id).expect("view");
+    let a = view.leg("reviewer-a").unwrap();
+    // The stamp names the writing process, never the issued_by claim.
+    assert_eq!(a.promoted_by.as_ref(), Some(&stamp));
+    let b = view.leg("reviewer-b").unwrap();
+    assert_eq!(b.promoted_by.as_ref().unwrap().harness_id, "sess-c");
+    assert_eq!(b.promoted_by.as_ref().unwrap().anchor, "unknown");
+    // The rendered view spells the label out.
+    let json = serde_json::to_value(a).unwrap();
+    assert_eq!(json["promoted_by"]["label"], "observed");
+}
+
+#[test]
+fn a_result_written_before_the_stamp_reads_missing_and_the_view_loads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    // A result line as koto wrote it before the stamp existed.
+    let old = serde_json::json!({
+        "seq": 2,
+        "timestamp": ts(3),
+        "type": "request.leg_result",
+        "payload": {
+            "request_id": id.as_str(),
+            "leg_name": "reviewer-a",
+            "result": {"status": "success", "summary": "old"},
+            "source": "promoted",
+            "final_state": "done"
+        }
+    });
+    let path = log_path(root, &id);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(old.to_string().as_bytes());
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).unwrap();
+
+    let view = read_view(root, &id).expect("an old result must still load");
+    let a = view.leg("reviewer-a").unwrap();
+    assert_eq!(a.disposition, LegDisposition::Resolved);
+    assert_eq!(a.promoted_by, None, "missing, not unknown");
+    let json = serde_json::to_value(a).unwrap();
+    assert!(
+        json.get("promoted_by").is_none(),
+        "a missing stamp is an absent key: {json}"
     );
 }
 
@@ -2637,6 +2794,7 @@ mod bound_superseded {
                 issued_by: None,
                 timestamp: ts(3),
                 final_state: None,
+                observed: LegStamp::observed(None, None),
             },
         )
         .expect("promote");

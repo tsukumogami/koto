@@ -2585,6 +2585,20 @@ On a self-attached leg, `koto request progress`, `koto request resolve` and `kot
 
 A dispatched child (one `koto request bind` accepts) presented to `attach` is bound exactly as `bind` binds it. Any other child session is refused with `child_not_fenceable`.
 
+#### Who wrote a leg's result
+
+Every result koto writes onto a leg carries a stamp of the process that wrote it: the session that ran the terminal tick or `koto cancel` for a promoted result, the caller of `koto request resolve` for an explicit one, and the refused `koto init` for a refusal. `koto request get` shows it on the leg as `promoted_by`, and a `request-leg` gate's output carries the same object:
+
+```json
+"promoted_by": {"harness_id": "3f1c...", "anchor": "anchor-3f1c...", "label": "observed"}
+```
+
+`harness_id` is `CLAUDE_CODE_SESSION_ID` as koto read it in that process, and `anchor` is its `KOTO_ANCHOR`, counted only when it names an anchor in the store that belongs to that harness session (its own `anchor-<id>`, or a successor of it). Neither comes from `--issued-by`, which stays the caller's claim. A value koto couldn't read (the variable unset, empty, or not shaped like an id) is written as `"unknown"`, and the result is recorded all the same. A result written before koto stamped results has no `promoted_by` at all, so a missing key and `unknown` mean different things. The stamp lives in the request's log, so it outlasts `koto session cleanup` of the session that wrote it. It's attribution among processes run by the same user, not proof: such a process can set its own environment.
+
+The stamp is not part of what a retry is compared against. The same result written again replays with nothing new recorded, whichever process sends it, and the leg keeps the first result's stamp. That holds for a promoted result and for `koto request resolve` alike: koto refuses nothing over who wrote a result.
+
+`promoted_by` is outside the `request-leg` gate's schema, so a `when` clause can't route on it and an `override_default` doesn't list it.
+
 ### A bound session that was superseded
 
 Every bound leg in the request envelope carries `bound_superseded`. It's `true` when the bound session was replaced through `koto init <SUCC> --continues <PRED> --supersede`, and `false` while that session is live, after it finished, and after `koto init --replace` closed it. The replace cancels the session and answers a self-attached leg as failed, best-effort, so a leg that answer didn't reach stays open with the flag `false`. An unbound leg leaves the key out.

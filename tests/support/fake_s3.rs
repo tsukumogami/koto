@@ -129,7 +129,8 @@ struct Trigger {
     method: String,
     key: String,
     put_key: String,
-    bytes: Vec<u8>,
+    /// What to store under `put_key`; `None` removes it instead.
+    bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -354,7 +355,20 @@ impl FakeS3 {
             method: method.to_string(),
             key: key.to_string(),
             put_key: put_key.to_string(),
-            bytes: bytes.to_vec(),
+            bytes: Some(bytes.to_vec()),
+        });
+    }
+
+    /// [`FakeS3::put_after`], removing the object under `remove_key`
+    /// instead of storing one: after a listing that shows it, the GET that
+    /// reads it finds nothing, as when another host deleted it between the
+    /// two.
+    pub fn remove_after(&self, method: &str, key: &str, remove_key: &str) {
+        lock(&self.state).triggers.push(Trigger {
+            method: method.to_string(),
+            key: key.to_string(),
+            put_key: remove_key.to_string(),
+            bytes: None,
         });
     }
 
@@ -652,8 +666,16 @@ fn fire_triggers(req: &Incoming, bucket: &str, state: &Mutex<State>) {
         .partition(|t| t.method == method && t.key == key);
     st.triggers = kept;
     for t in fired {
-        st.modified.insert(t.put_key.clone(), SystemTime::now());
-        st.objects.insert(t.put_key, t.bytes);
+        match t.bytes {
+            Some(bytes) => {
+                st.modified.insert(t.put_key.clone(), SystemTime::now());
+                st.objects.insert(t.put_key, bytes);
+            }
+            None => {
+                st.modified.remove(&t.put_key);
+                st.objects.remove(&t.put_key);
+            }
+        }
     }
 }
 
