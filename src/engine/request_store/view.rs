@@ -93,7 +93,8 @@ pub struct LegView {
     /// for every result path (promoted, explicit, refused), whatever
     /// `issued_by` claims. Omitted when there is no result, and for a
     /// result written before koto stamped them, so a missing stamp reads
-    /// differently from an unknown one.
+    /// differently from an unknown one. The event carries it as
+    /// `observed`; the view keeps the name `promoted_by` for every path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promoted_by: Option<LegStamp>,
     /// Whether the result on a self-attached leg was written by a process

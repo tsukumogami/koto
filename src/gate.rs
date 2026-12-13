@@ -410,7 +410,7 @@ impl RequestLegOutput {
             "payload": serde_json::Value::Object(self.payload),
             "error": self.error,
         });
-        // `LegStamp` is three strings, so `to_value` can't fail; the
+        // `LegStamp` is two strings and a unit enum, so `to_value` can't fail; the
         // `if let` only keeps a would-be failure from panicking a gate.
         if let (Some(stamp), Some(map)) = (promoted_by, out.as_object_mut()) {
             if let Ok(v) = serde_json::to_value(stamp) {
