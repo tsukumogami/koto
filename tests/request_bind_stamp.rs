@@ -265,6 +265,23 @@ fn an_unknown_id_on_either_side_is_marked() {
     assert_eq!(leg_2["different_driver"], true, "{leg_2}");
 }
 
+/// Both ids unreadable: the two stamps carry the same `unknown` id, so
+/// comparing ids alone would call them one driver. Two ids koto couldn't
+/// read show nothing about whether one session made both writes, so the
+/// leg is still marked.
+#[test]
+fn an_unknown_id_on_both_sides_is_marked() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let id = attached(dir, NO_HARNESS, &[]);
+    run_ok(dir, NO_HARNESS, &["next", "scope-t1", "--no-cleanup"]);
+
+    let leg = leg(dir, &id);
+    assert_eq!(leg["bound_by"], stamp("unknown", "unknown"), "{leg}");
+    assert_eq!(leg["promoted_by"], stamp("unknown", "unknown"), "{leg}");
+    assert_eq!(leg["different_driver"], true, "{leg}");
+}
+
 /// `--issued-by` naming another session neither turns a self-attach into
 /// an on-behalf bind nor changes who the bind is stamped with.
 #[test]
