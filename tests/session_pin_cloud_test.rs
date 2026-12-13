@@ -1371,3 +1371,72 @@ fn a_pin_that_cannot_be_read_after_its_listing_keeps_the_session() {
     assert_eq!(h.objects("P"), expected);
     assert!(!h.sessions(3).join("P").exists());
 }
+
+#[test]
+fn pin_and_unpin_on_the_owning_host_leave_the_sessions_own_records_byte_identical() {
+    // koto#445: pin and unpin write into the pinned session, a bounded
+    // exception to the one-writer rule. From the host that owns the
+    // session's full copy, they write the pin and release objects and
+    // nothing else: the log, the state and, in the bucket, the manifest and
+    // version objects keep their bytes.
+    let h = Hosts::new();
+    h.init(1, "P", &[]);
+    // A context key, so the bucket holds a manifest for the pin to leave.
+    let added = h
+        .cmd_on(1, true)
+        .args(["context", "add", "P", "note.md"])
+        .write_stdin("a note")
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    h.done(1, "P");
+    settle();
+    let pin_key = h.key("P", PIN);
+    let release_key = h.key("P", RELEASE);
+    let own = |h: &Hosts| {
+        let mut objects = h.objects("P");
+        objects.remove(&pin_key);
+        objects.remove(&release_key);
+        objects
+    };
+    let local_log = |h: &Hosts| std::fs::read(h.sessions(1).join("P").join(log_name("P"))).unwrap();
+    let bucket_before = own(&h);
+    let log_before = local_log(&h);
+    assert!(
+        bucket_before.contains_key(&h.key("P", "ctx/manifest.json")),
+        "{:?}",
+        bucket_before.keys()
+    );
+    assert!(
+        bucket_before.contains_key(&h.key("P", &log_name("P"))),
+        "{:?}",
+        bucket_before.keys()
+    );
+    assert!(
+        bucket_before.contains_key(&h.key("P", "version.json")),
+        "{:?}",
+        bucket_before.keys()
+    );
+
+    h.s3.clear_requests();
+    h.pin(1, "P");
+    assert_eq!(h.writes(), [("PUT".to_string(), pin_key.clone())]);
+    assert_eq!(own(&h), bucket_before);
+    assert_eq!(local_log(&h), log_before);
+
+    h.s3.clear_requests();
+    h.ok(1, &["session", "unpin", "P"]);
+    assert_eq!(
+        h.writes(),
+        [
+            ("PUT".to_string(), release_key.clone()),
+            ("DELETE".to_string(), pin_key.clone()),
+        ]
+    );
+    assert_eq!(own(&h), bucket_before);
+    assert_eq!(local_log(&h), log_before);
+}
