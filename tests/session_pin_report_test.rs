@@ -803,6 +803,17 @@ fn a_pinned_child_whose_lineage_went_before_its_parent_recorded_it_is_listed_by_
     assert_names_pin(entry(&out["kept_children"], "C2"), &pin);
     assert!(!env.exists("C1"));
     assert_eq!(env.hashes("C2"), c2);
+
+    // The new X took the name, not the old one's children: kept by its own
+    // pin, it lists none of them at its terminal tick.
+    env.pin("X");
+    let out = env.tick("X", false);
+    assert_eq!(out["retention"]["retained"], true, "{out}");
+    assert!(
+        out.get("kept_children")
+            .is_none_or(|k| k.as_array().is_some_and(Vec::is_empty)),
+        "{out}"
+    );
 }
 
 #[test]

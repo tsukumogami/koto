@@ -1319,9 +1319,11 @@ fn pinned_children_by_name(
 }
 
 /// The sessions in `root`'s store, outside `walked`, whose parent link
-/// names a session in `walked`. One read of a small file per session, in
-/// this host's copy; a session whose link is missing or unreadable names
-/// nothing.
+/// names a session in `walked`: by name, and by the header id it recorded
+/// when both sides have one, so a session that took a parent's name later
+/// claims none of the old one's children. One read of a small file per
+/// session, in this host's copy; a session whose link is missing or
+/// unreadable names nothing.
 fn children_linked_to(
     backend: &dyn SessionBackend,
     root: &str,
@@ -1338,8 +1340,15 @@ fn children_linked_to(
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| !walked.contains(n.as_str()))
         .filter(|n| {
-            crate::session::parent_link::read_at(&base.join(n))
-                .is_some_and(|p| walked.contains(p.as_str()))
+            crate::session::parent_link::read_at(&base.join(n)).is_some_and(|link| {
+                walked.contains(link.session.as_str()) && {
+                    let id = backend
+                        .read_header(&link.session)
+                        .map(|h| h.session_id)
+                        .unwrap_or_default();
+                    link.names(&link.session, &id)
+                }
+            })
         })
         .collect()
 }

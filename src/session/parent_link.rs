@@ -45,6 +45,11 @@ pub struct ParentLink {
     pub v: u32,
     /// The parent's session name, as `koto init --parent` named it.
     pub session: String,
+    /// The parent's header `session_id` when the child was created, so a
+    /// later session under the same name isn't read as this child's parent.
+    /// Absent when the parent's header recorded none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// When the child was created.
     pub at: String,
 }
@@ -60,9 +65,15 @@ where
     if store.ctx_exists(child, PARENT_KEY) {
         return Ok(());
     }
+    let session_id = store
+        .read_header(parent)
+        .ok()
+        .map(|h| h.session_id)
+        .filter(|id| !id.is_empty());
     let body = ParentLink {
         v: RECORD_VERSION,
         session: parent.to_string(),
+        session_id,
         at: crate::engine::types::now_iso8601(),
     };
     let content = serde_json::to_vec(&body)?;
@@ -75,22 +86,36 @@ where
     Ok(())
 }
 
-/// The parent a parent link's bytes name: `None` for bytes over
+/// The parent link `bytes` hold: `None` for bytes over
 /// [`MAX_PARENT_BYTES`], that don't parse, or whose `session` isn't a valid
 /// session name.
-pub fn parent_of_bytes(bytes: &[u8]) -> Option<String> {
+pub fn parent_of_bytes(bytes: &[u8]) -> Option<ParentLink> {
     if bytes.len() > MAX_PARENT_BYTES {
         return None;
     }
     let link: ParentLink = serde_json::from_slice(bytes).ok()?;
     validate_session_id(&link.session).ok()?;
-    Some(link.session)
+    Some(link)
 }
 
-/// The parent the session in `session_dir` names in its parent link, read
-/// from this host's copy: `None` when it holds none, or one that is a
-/// symlink, not a regular file, or unreadable as [`parent_of_bytes`] says.
-pub fn read_at(session_dir: &Path) -> Option<String> {
+impl ParentLink {
+    /// Whether this link names the session `name` whose header records
+    /// `session_id` (empty for none): the name matches, and so does the id
+    /// when both sides recorded one. A session that took the name later,
+    /// under another id, isn't this child's parent.
+    pub fn names(&self, name: &str, session_id: &str) -> bool {
+        self.session == name
+            && match &self.session_id {
+                Some(id) if !session_id.is_empty() => id == session_id,
+                _ => true,
+            }
+    }
+}
+
+/// The parent link of the session in `session_dir`, read from this host's
+/// copy: `None` when it holds none, or one that is a symlink, not a regular
+/// file, or unreadable as [`parent_of_bytes`] says.
+pub fn read_at(session_dir: &Path) -> Option<ParentLink> {
     let path = session_dir.join("ctx").join(PARENT_KEY);
     let meta = fs::symlink_metadata(&path).ok()?;
     if !meta.file_type().is_file() {
@@ -111,13 +136,26 @@ mod tests {
 
     #[test]
     fn a_parent_link_names_its_parent_and_nothing_else_reads_as_one() {
-        let bytes = serde_json::to_vec(&ParentLink {
+        let link = ParentLink {
             v: RECORD_VERSION,
             session: "X".to_string(),
+            session_id: Some("id-1".to_string()),
             at: "2026-12-13T00:00:00Z".to_string(),
-        })
-        .unwrap();
-        assert_eq!(parent_of_bytes(&bytes).as_deref(), Some("X"));
+        };
+        let bytes = serde_json::to_vec(&link).unwrap();
+        assert_eq!(parent_of_bytes(&bytes), Some(link.clone()));
+        // The parent it was created under, or one whose header has no id.
+        assert!(link.names("X", "id-1"));
+        assert!(link.names("X", ""));
+        // A later session under the same name, or another name.
+        assert!(!link.names("X", "id-2"));
+        assert!(!link.names("Y", "id-1"));
+        // A link written without the parent's id names any X.
+        let no_id = ParentLink {
+            session_id: None,
+            ..link
+        };
+        assert!(no_id.names("X", "id-2"));
         assert_eq!(parent_of_bytes(b"garbage"), None);
         assert_eq!(
             parent_of_bytes(br#"{"v":1,"session":"../x","at":""}"#),
@@ -142,7 +180,7 @@ mod tests {
             fs::remove_file(dir.join("ctx/koto/parent")).unwrap();
         }
         fs::write(dir.join("ctx/koto/parent"), body).unwrap();
-        assert_eq!(read_at(dir).as_deref(), Some("X"));
+        assert_eq!(read_at(dir).map(|l| l.session).as_deref(), Some("X"));
     }
 
     #[test]
