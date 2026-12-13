@@ -72,7 +72,9 @@ pub struct LegView {
     /// when koto couldn't read it. Set for a self-attach and for a
     /// coordinator's bind alike, whatever `issued_by` claims. Omitted for
     /// an unbound leg and for a bind written before koto stamped them, so a
-    /// missing stamp reads differently from an unknown one.
+    /// missing stamp reads differently from an unknown one. It is the
+    /// latest bind's stamp: a coordinator's re-record at a new dispatch
+    /// epoch replaces it, while the log keeps every earlier one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_by: Option<LegStamp>,
     pub result: Option<WorkflowResult>,
@@ -119,6 +121,8 @@ impl LegView {
     }
 
     /// `different_driver` as the leg's fields now stand; see that field.
+    /// Replay calls it after every event that sets `attach`, `bound_by` or
+    /// the result, so an arm that changes one of them must call it too.
     fn derive_different_driver(&self) -> Option<bool> {
         if !self.is_self_attached() || self.result.is_none() {
             return None;
