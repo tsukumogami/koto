@@ -929,13 +929,17 @@ const HARNESS: (&str, &str) = (
     "0f0e0d0c-1111-4222-8333-444455556666",
 );
 
+/// A decision writer to run: what it is, its environment, its arguments and
+/// whether it succeeds.
+type Writer<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str], bool);
+
 #[test]
 fn a_gate_pass_records_the_refusal_of_a_reversal_that_lost_unseen() {
     // koto#654: each writer that records a gate pass or a judgment settles
     // its session first, so a reversal that lost a race its own `reverse`
     // couldn't see gets its `refused` when the next write is one of them.
     // The write itself goes ahead: settling never blocks it.
-    let writers: [(&str, &[(&str, &str)], &[&str], bool); 5] = [
+    let writers: [Writer; 5] = [
         (
             "overrides record",
             &[HARNESS],
