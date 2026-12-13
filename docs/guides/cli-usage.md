@@ -2595,7 +2595,7 @@ Every result koto writes onto a leg carries a stamp of the process that wrote it
 
 `harness_id` is `CLAUDE_CODE_SESSION_ID` as koto read it in that process, and `anchor` is its `KOTO_ANCHOR`, counted only when it names an anchor in the store that belongs to that harness session (its own `anchor-<id>`, or a successor of it). Neither comes from `--issued-by`, which stays the caller's claim. A value koto couldn't read (the variable unset, empty, or not shaped like an id) is written as `"unknown"`, and the result is recorded all the same. A result written before koto stamped results has no `promoted_by` at all, so a missing key and `unknown` mean different things. The stamp lives in the request's log, so it outlasts `koto session cleanup` of the session that wrote it. It's attribution among processes run by the same user, not proof: such a process can set its own environment.
 
-The stamp is part of the result a retry is compared against. The same result written again by the same process replays as before, with nothing new recorded. Written by a different process, it's a second result for a leg that already has one: the first result and its stamp stay, and the retry is refused with `LegAlreadyResolved`, for a promoted result and for `koto request resolve` alike.
+The stamp is not part of what a retry is compared against. The same result written again replays with nothing new recorded, whichever process sends it, and the leg keeps the first result's stamp. That holds for a promoted result and for `koto request resolve` alike: koto refuses nothing over who wrote a result.
 
 `promoted_by` is outside the `request-leg` gate's schema, so a `when` clause can't route on it and an `override_default` doesn't list it.
 

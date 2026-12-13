@@ -6375,10 +6375,10 @@ fn promote_leg_result(
     );
     match promotion {
         Ok(_) => false,
-        // Two writers reaching the same conclusion is not news. The stamp
-        // is part of the result's idempotency hash, so a second promoter's
-        // identical result lands here rather than replaying: the first
-        // result and its stamp stay.
+        // Two writers reaching the same conclusion is not news. A second
+        // promoter's identical result replays above whatever its stamp,
+        // since the stamp is left out of the retry comparison; a different
+        // result lands here. Either way the first result and its stamp stay.
         Err(RequestStoreError::LegAlreadyResolved { .. }) => false,
         Err(e) => {
             let retryable = matches!(
