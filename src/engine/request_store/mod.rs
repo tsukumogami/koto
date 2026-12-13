@@ -880,9 +880,12 @@ fn validate_leg_templates(
 /// Whether `child` was replaced through `koto init --supersede`: its log
 /// carries a supersede fence that isn't marked `replaced`. A fence marked
 /// `replaced` comes from `koto init --replace`, which cancels the session
-/// in the same write, and the cancel answers any leg it was bound to, so
-/// that leg isn't stranded. A session that finished, or whose log can't
-/// be read, has no fence and reads `false`.
+/// in the same write and then answers a self-attached leg as failed,
+/// best-effort; that case reads `false`, and a leg the answer didn't reach
+/// stays open with the flag `false`. A session that finished has no fence
+/// and reads `false`, and so does one whose log is gone or can't be read,
+/// a superseded session's included: the flag reflects the log as it is.
+/// Only this host's copy of the log is read, with no pull.
 pub fn bound_session_superseded(backend: &dyn crate::session::SessionBackend, child: &str) -> bool {
     crate::session::links::supersede_fence(backend, child).is_some_and(|fence| !fence.replaced)
 }
