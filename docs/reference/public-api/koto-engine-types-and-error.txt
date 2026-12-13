@@ -443,6 +443,7 @@ koto::engine::types::EventPayload::RequestLegResult: variant struct
 koto::engine::types::EventPayload::RequestLegResult::final_state: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<String>
 koto::engine::types::EventPayload::RequestLegResult::issued_by: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<String>
 koto::engine::types::EventPayload::RequestLegResult::leg_name: field: String
+koto::engine::types::EventPayload::RequestLegResult::observed: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<LegStamp>
 koto::engine::types::EventPayload::RequestLegResult::request_id: field: String
 koto::engine::types::EventPayload::RequestLegResult::result: field: WorkflowResult
 koto::engine::types::EventPayload::RequestLegResult::source: field: LegResultSource
@@ -574,6 +575,19 @@ koto::engine::types::LegResultSource: impl StructuralPartialEq
 koto::engine::types::LegResultSource::Explicit: variant
 koto::engine::types::LegResultSource::Promoted: variant
 koto::engine::types::LegResultSource::Refused: variant
+koto::engine::types::LegStamp: impl Clone
+koto::engine::types::LegStamp: impl Debug
+koto::engine::types::LegStamp: impl Deserialize<'de>
+koto::engine::types::LegStamp: impl Eq
+koto::engine::types::LegStamp: impl PartialEq
+koto::engine::types::LegStamp: impl Serialize
+koto::engine::types::LegStamp: impl StructuralPartialEq
+koto::engine::types::LegStamp: struct plain
+koto::engine::types::LegStamp::UNKNOWN: const: &'static str = "unknown"
+koto::engine::types::LegStamp::anchor: field: String
+koto::engine::types::LegStamp::harness_id: field: String
+koto::engine::types::LegStamp::label: field: crate::decisions::decider::Source
+koto::engine::types::LegStamp::observed: fn(harness_id: Option<&str>, anchor: Option<&str>) -> Self
 koto::engine::types::LegTemplates: #[serde(untagged)] enum
 koto::engine::types::LegTemplates: impl Clone
 koto::engine::types::LegTemplates: impl Debug

@@ -72,7 +72,7 @@ use crate::engine::persistence::{
 };
 use crate::engine::types::{
     CloseDisposition, Event, EventPayload, LegDeclaration, LegDisposition, LegResultSource,
-    LegTemplates, RequestState, WorkflowResult, MAX_LEG_TEMPLATES,
+    LegStamp, LegTemplates, RequestState, WorkflowResult, MAX_LEG_TEMPLATES,
 };
 
 pub use attach::{
@@ -1494,10 +1494,10 @@ fn find_by_hash(
         if event.idempotency_hash.as_deref() != Some(hash) {
             continue;
         }
-        let recorded = serde_json::to_value(&event.payload)
+        let recorded = serde_json::to_value(without_stamp(&event.payload))
             .map_err(|e| RequestStoreError::Other(e.to_string()))?;
-        let incoming =
-            serde_json::to_value(payload).map_err(|e| RequestStoreError::Other(e.to_string()))?;
+        let incoming = serde_json::to_value(without_stamp(payload))
+            .map_err(|e| RequestStoreError::Other(e.to_string()))?;
         if recorded == incoming {
             return Ok(Some(event.seq));
         }
@@ -1506,6 +1506,19 @@ fn find_by_hash(
         });
     }
     Ok(None)
+}
+
+/// `payload` as a retry is compared: a leg result without its stamp.
+///
+/// The stamp says which process wrote the result, not what the result
+/// is, so two writers of the same result are one result. Leaving it out
+/// also keeps the hash of a result written before koto stamped results.
+fn without_stamp(payload: &EventPayload) -> EventPayload {
+    let mut bare = payload.clone();
+    if let EventPayload::RequestLegResult { observed, .. } = &mut bare {
+        *observed = None;
+    }
+    bare
 }
 
 /// Reject any leg mutation on a closed request.
@@ -1701,6 +1714,29 @@ pub struct LegResult {
     /// The terminal state a promoted result came from; `None` for an
     /// explicit result.
     pub final_state: Option<String>,
+    /// The writing process's identity, built with [`leg_stamp`] from what
+    /// koto read in that process. Required, so no path that records a
+    /// result can leave it unstamped.
+    pub observed: LegStamp,
+}
+
+/// The stamp koto writes on a leg result from what it read in its own
+/// process.
+///
+/// `harness_id` is the id-shaped harness session id, else `unknown`. The
+/// anchor counts only when that id is known and the anchor belongs to
+/// its family (`anchor-<id>` or a successor of it): an anchor variable
+/// left over from another session's shell is never paired with this
+/// process's id. Never fails: an identity that can't be read is written
+/// as `unknown`.
+pub fn leg_stamp(observed: &crate::decisions::decider::Observed) -> LegStamp {
+    use crate::session::anchor::{anchor_name, family_base};
+    let harness = observed.harness.as_deref();
+    let anchor = match (harness, observed.anchor.as_deref()) {
+        (Some(h), Some(a)) if family_base(a) == anchor_name(h) => Some(a),
+        _ => None,
+    };
+    LegStamp::observed(harness, anchor)
 }
 
 /// Record a leg's result.
@@ -1739,8 +1775,12 @@ pub fn record_result(
             LegResultSource::Promoted => result.final_state.clone(),
             _ => None,
         },
+        observed: Some(result.observed.clone()),
     };
-    let hash = idempotency_hash(&result.leg_name, &payload);
+    // The stamp is left out of the hash, so the same result retried from
+    // another process replays like any retry and keeps the first stamp:
+    // koto refuses nothing over who wrote a result.
+    let hash = idempotency_hash(&result.leg_name, &without_stamp(&payload));
     let probe = IdempotencyProbe {
         hash: hash.clone(),
         payload: payload.clone(),
@@ -1963,6 +2003,8 @@ pub struct LegRefusal {
     pub result: WorkflowResult,
     pub issued_by: Option<String>,
     pub timestamp: String,
+    /// The refusing process's identity; see [`LegResult::observed`].
+    pub observed: LegStamp,
 }
 
 /// Resolve a leg with `source: refused`.
@@ -1992,8 +2034,9 @@ pub fn record_refusal(
         source: LegResultSource::Refused,
         issued_by: refusal.issued_by.clone(),
         final_state: None,
+        observed: Some(refusal.observed.clone()),
     };
-    let hash = idempotency_hash(&refusal.leg_name, &payload);
+    let hash = idempotency_hash(&refusal.leg_name, &without_stamp(&payload));
     let probe = IdempotencyProbe {
         hash: hash.clone(),
         payload: payload.clone(),

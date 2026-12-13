@@ -5798,7 +5798,7 @@ fn finish_terminal_tick(
     // crash between them cannot leave a permanently skipped session with
     // a forever-open leg.
     let defer_for_promotion = match &pointer {
-        Some(pointer) => promote_leg_result(pointer, result, final_state),
+        Some(pointer) => promote_leg_result(backend, pointer, result, final_state),
         None => false,
     };
 
@@ -6317,9 +6317,12 @@ fn terminal_relation(
 /// promotion is unaffected by the cleanup that follows it.
 ///
 /// `final_state` is recorded on the promotion so a `request-leg` gate can
-/// report which terminal state answered the leg.
+/// report which terminal state answered the leg, and the promoting
+/// process's identity as koto reads it here ([`observed_leg_stamp`]), which
+/// never fails the tick: an identity it can't read is written `unknown`.
 #[cfg(unix)]
 fn promote_leg_result(
+    backend: &dyn SessionBackend,
     pointer: &crate::engine::leg_pointer::LegPointer,
     result: &crate::engine::types::WorkflowResult,
     final_state: &str,
@@ -6367,11 +6370,15 @@ fn promote_leg_result(
             issued_by: None,
             timestamp: now_iso8601(),
             final_state: Some(final_state.to_string()),
+            observed: observed_leg_stamp(Some(backend)),
         },
     );
     match promotion {
         Ok(_) => false,
-        // Two writers reaching the same conclusion is not news.
+        // Two writers reaching the same conclusion is not news. A second
+        // promoter's identical result replays above whatever its stamp,
+        // since the stamp is left out of the retry comparison; a different
+        // result lands here. Either way the first result and its stamp stay.
         Err(RequestStoreError::LegAlreadyResolved { .. }) => false,
         Err(e) => {
             let retryable = matches!(
@@ -6401,11 +6408,12 @@ fn promote_leg_result(
 /// still abandon it under the epoch fence. That is why the leg is read
 /// here before `promote_leg_result`, which would promote onto any leg.
 #[cfg(unix)]
-fn promote_cancel_onto_self_attached_leg(session_dir: &std::path::Path, state: &str) {
+fn promote_cancel_onto_self_attached_leg(backend: &dyn SessionBackend, name: &str, state: &str) {
     use crate::engine::request_store::{self, ValidatedRequestId};
     use crate::engine::types::{LegDisposition, TerminalOutcome, WorkflowResult};
 
-    let Some(pointer) = crate::engine::leg_pointer::read_pointer_best_effort(session_dir) else {
+    let session_dir = backend.session_dir(name);
+    let Some(pointer) = crate::engine::leg_pointer::read_pointer_best_effort(&session_dir) else {
         return;
     };
     let (Some(root), Ok(request_id)) = (
@@ -6433,7 +6441,24 @@ fn promote_cancel_onto_self_attached_leg(session_dir: &std::path::Path, state: &
     );
     // No later tick retries a cancel, so a retryable failure is only
     // warned about, as promote_leg_result already does.
-    promote_leg_result(&pointer, &result, "cancelled");
+    promote_leg_result(backend, &pointer, &result, "cancelled");
+}
+
+/// The stamp a leg result carries: the writing process's identity as koto
+/// reads it here, through [`request_store::leg_stamp`]. Without a store
+/// to check the anchor against, the anchor reads `unknown` and the
+/// harness id is still read. Never fails.
+pub(crate) fn observed_leg_stamp(
+    backend: Option<&dyn SessionBackend>,
+) -> crate::engine::types::LegStamp {
+    let observed = match backend {
+        Some(store) => crate::decisions::decider::Observed::from_env(store),
+        None => crate::decisions::decider::Observed {
+            harness: crate::telemetry::driver::driver(),
+            ..Default::default()
+        },
+    };
+    crate::engine::request_store::leg_stamp(&observed)
 }
 
 // ===========================================================
@@ -11554,7 +11579,7 @@ fn handle_cancel(
 
     // Before any `--cleanup` removal, which takes the leg pointer with it.
     #[cfg(unix)]
-    promote_cancel_onto_self_attached_leg(&backend.session_dir(name), current_state);
+    promote_cancel_onto_self_attached_leg(backend, name, current_state);
 
     let children = query_children(backend, name);
 
