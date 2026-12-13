@@ -2599,6 +2599,14 @@ The stamp is not part of what a retry is compared against. The same result writt
 
 `promoted_by` is outside the `request-leg` gate's schema, so a `when` clause can't route on it and an `override_default` doesn't list it.
 
+### A bound session that was superseded
+
+Every bound leg in the request envelope carries `bound_superseded`. It's `true` when the bound session was replaced through `koto init <SUCC> --continues <PRED> --supersede`, and `false` while that session is live, after it finished, and after `koto init --replace` closed it. The replace cancels the session and answers a self-attached leg as failed, best-effort, so a leg that answer didn't reach stays open with the flag `false`. An unbound leg leaves the key out.
+
+A superseded session never answers its leg: the fence stops every tick of it, and the successor can't bind a leg that's already bound. A coordinator that sees `true` on an open leg isn't waiting on anything, and releases it by abandoning the request, as it would for any session it wants to re-attach elsewhere.
+
+The flag isn't recorded in the request's log and nothing sets it. Each command that prints the envelope reads it from the bound session's own log, where `--supersede` wrote its fence, so it reflects that log as it is when the command runs: once the superseded session's log is cleaned up the flag reads `false` again, and only this machine's copy of the log is read. When the session store can't be opened the key is left out of every leg and a warning goes to stderr, so a bound leg without the key means unknown, not live. It isn't in the `request-leg` gate's output.
+
 ### Leg wakes and request watch
 
 A session parked on a `request-leg` gate learns that its leg changed when it next ticks. koto tells the harness running that session when to tick. There is one contract: a per-session wake file, which the request store rings and every subscriber reads. `koto request watch` is koto's own reader over that file, with a cursor; a harness may read the file directly instead.
