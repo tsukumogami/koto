@@ -1462,6 +1462,7 @@ fn bind_dispatched(
             dispatch_epoch: Some(header.dispatch_epoch),
             issued_by,
             timestamp: timestamp.clone(),
+            observed: stamp_here(),
         },
     )
     .map_err(map_store_error)?;
@@ -1573,6 +1574,7 @@ fn attach(
             session: facts,
             issued_by,
             timestamp: timestamp.clone(),
+            observed: stamp_here(),
         },
     )
     .map_err(map_store_error)?;
@@ -1743,6 +1745,7 @@ pub(crate) fn init_precheck_leg(
             session: session.clone(),
             issued_by: None,
             timestamp: now_iso8601(),
+            observed: stamp_here(),
         },
     )
     .map_err(InitLegRefusal::from_store)
@@ -1767,6 +1770,7 @@ pub(crate) fn init_attach_leg(
             session,
             issued_by: None,
             timestamp: timestamp.clone(),
+            observed: stamp_here(),
         },
     )
     .map_err(InitLegRefusal::from_store)?;
@@ -2843,10 +2847,12 @@ mod tests {
             bound_epoch,
             attach: None,
             bound_template: None,
+            bound_by: None,
             result: None,
             result_source: None,
             result_final_state: None,
             promoted_by: None,
+            different_driver: None,
             abandoned_rationale: None,
             progress: Vec::new(),
         };

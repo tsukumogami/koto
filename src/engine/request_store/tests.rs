@@ -625,6 +625,7 @@ fn rebinding_to_the_same_child_is_a_no_op_success() {
         dispatch_epoch: Some(3),
         issued_by: None,
         timestamp: ts(2),
+        observed: LegStamp::observed(None, None),
     };
 
     let first = bind_leg(root, &id, &bind).expect("first bind");
@@ -656,6 +657,7 @@ fn rebinding_to_a_different_child_is_rejected() {
             dispatch_epoch: Some(1),
             issued_by: None,
             timestamp: ts(2),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("first bind");
@@ -669,6 +671,7 @@ fn rebinding_to_a_different_child_is_rejected() {
             dispatch_epoch: Some(1),
             issued_by: None,
             timestamp: ts(3),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect_err("a conflicting rebind must be rejected");
@@ -1810,6 +1813,7 @@ fn attach_req(session: AttachingSession) -> AttachLeg {
         session,
         issued_by: None,
         timestamp: ts(2),
+        observed: LegStamp::observed(None, None),
     }
 }
 
@@ -1963,6 +1967,7 @@ fn the_bound_child_check_is_made_under_the_lock() {
             dispatch_epoch: Some(0),
             issued_by: None,
             timestamp: ts(1),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("bind");
@@ -2377,6 +2382,7 @@ fn a_pre_attach_bind_event_replays_with_no_attach_or_identity() {
             dispatch_epoch: Some(0),
             issued_by: None,
             timestamp: ts(1),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("bind");
@@ -2507,6 +2513,7 @@ fn creating_binding_and_progress_do_not_ring() {
             dispatch_epoch: Some(1),
             issued_by: None,
             timestamp: ts(2),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("bind");
@@ -2676,5 +2683,102 @@ fn a_result_written_before_the_stamp_reads_missing_and_the_view_loads() {
     assert!(
         json.get("promoted_by").is_none(),
         "a missing stamp is an absent key: {json}"
+    );
+}
+
+// ===== koto#931: the observed stamp on a leg's bind =====
+
+#[test]
+fn a_bind_written_before_the_stamp_reads_missing_and_the_view_loads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    // A self-attach line as koto wrote it before binds were stamped.
+    let old = serde_json::json!({
+        "seq": 2,
+        "timestamp": ts(2),
+        "type": "request.leg_bound",
+        "payload": {
+            "request_id": id.as_str(),
+            "leg_name": "reviewer-a",
+            "child_session_id": "scope-t1",
+            "attach": "self"
+        }
+    });
+    let path = log_path(root, &id);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(old.to_string().as_bytes());
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).unwrap();
+
+    let view = read_view(root, &id).expect("an old bind must still load");
+    let leg = view.leg("reviewer-a").unwrap();
+    assert!(leg.is_self_attached());
+    assert_eq!(leg.bound_by, None, "missing, not unknown");
+
+    // A stamped promotion onto it: with no binder stamp there is nothing to
+    // compare, so the mark is left out rather than guessed.
+    record_result(
+        root,
+        &id,
+        &LegResult {
+            leg_name: "reviewer-a".to_string(),
+            result: result("promoted"),
+            source: LegResultSource::Promoted,
+            issued_by: None,
+            timestamp: ts(3),
+            final_state: Some("done".to_string()),
+            observed: LegStamp::observed(Some("sess-b"), None),
+        },
+    )
+    .expect("promotion");
+    let view = read_view(root, &id).expect("view");
+    let leg = view.leg("reviewer-a").unwrap();
+    assert_eq!(leg.different_driver, None);
+    let json = serde_json::to_value(leg).unwrap();
+    assert!(json.get("bound_by").is_none(), "{json}");
+    assert!(json.get("different_driver").is_none(), "{json}");
+}
+
+#[test]
+fn every_bind_path_puts_its_stamp_on_the_view() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    let stamp = LegStamp::observed(Some("sess-coord"), None);
+    bind_leg(
+        root,
+        &id,
+        &BindLeg {
+            leg_name: "reviewer-a".to_string(),
+            child_session_id: "child-1".to_string(),
+            dispatch_epoch: Some(0),
+            issued_by: Some("someone-else".to_string()),
+            timestamp: ts(2),
+            observed: stamp.clone(),
+        },
+    )
+    .expect("bind");
+    // The epoch re-record is a bind too, and re-stamps the leg.
+    let rebind = LegStamp::observed(Some("sess-coord-2"), None);
+    bind_leg(
+        root,
+        &id,
+        &BindLeg {
+            leg_name: "reviewer-a".to_string(),
+            child_session_id: "child-1".to_string(),
+            dispatch_epoch: Some(1),
+            issued_by: None,
+            timestamp: ts(3),
+            observed: rebind.clone(),
+        },
+    )
+    .expect("re-record");
+    let view = read_view(root, &id).expect("view");
+    let leg = view.leg("reviewer-a").unwrap();
+    assert_eq!(leg.bound_by.as_ref(), Some(&rebind));
+    assert_eq!(
+        leg.different_driver, None,
+        "an on-behalf bind is never marked"
     );
 }
