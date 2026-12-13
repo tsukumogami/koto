@@ -1449,10 +1449,27 @@ pub fn question_in_tree(
 
 /// The sessions below `position` in this host's store, as `decisions open
 /// --at` reads them ([`crate::session::origin::below`]).
+///
+/// The links are read from the local copies only. Don't pass `backend` to
+/// `origin::below` here, though it type-checks: the cloud backend merges
+/// each session's bucket listing into every key listing, so a walk over
+/// every local session makes one or more bucket requests per session, one
+/// after another, so the time grows with the number of local sessions and
+/// can use up the listing deadline the reads after it share (koto#889).
+///
+/// A link this host's copy lacks (written to a local session from another
+/// machine and not pulled yet) isn't seen here, and this function drops
+/// that session silently. It joins the tree only through the bucket walk
+/// (`walk_from`), when a children pointer the walk verifies names it;
+/// what the walk's deadlines cut, the walk names in `unread`.
 fn local_below(backend: &Backend, position: &str) -> BTreeSet<String> {
     let mut at = BTreeSet::new();
     at.insert(position.to_string());
-    crate::session::origin::below(backend, &read::local_sessions(backend), &at)
+    let local = match backend {
+        Backend::Local(l) => l,
+        Backend::Cloud(c) => c.local(),
+    };
+    crate::session::origin::below(local, &read::local_sessions(backend), &at)
 }
 
 /// The node for `name` on this host: its header's id and kind, read from
