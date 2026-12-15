@@ -24,8 +24,10 @@ rationale: |
   touching the secrets-using cloud job, the check names and branch
   protection. The validator self-check is what stops the recipe step from
   silently passing again if tsuku's command ever changes.
-upstream: docs/prds/PRD-koto-recipe-required-check.md
 decision_provenance: inline-resolved
+absorbed:
+  - docs/briefs/BRIEF-koto-recipe-required-check.md
+  - docs/prds/PRD-koto-recipe-required-check.md
 ---
 
 # DESIGN: CI checks that can't pass without running
@@ -33,6 +35,131 @@ decision_provenance: inline-resolved
 ## Status
 
 Accepted
+
+Absorbed [BRIEF-koto-recipe-required-check](docs/briefs/BRIEF-koto-recipe-required-check.md); carried in Absorbed Brief.
+
+Absorbed [PRD-koto-recipe-required-check](docs/prds/PRD-koto-recipe-required-check.md); carried in Absorbed PRD.
+
+## Absorbed Brief
+
+**Why this exists.** koto's pull requests merge on one check, `validate`,
+that people read as "every job behind it ran and passed". Two parts of that
+check pass without having tested anything: the recipe entry calls a tsuku
+command that doesn't exist and turns the error into success, and the
+aggregate lets the cloud integration job through when it was skipped or
+cancelled, without saying so.
+
+**The outcome.** A contributor who breaks the recipe sees `validate` go red
+with the recipe named; one who leaves it alone sees the same green as today.
+A maintainer can trust a green `validate`: every job behind it ran and
+succeeded, or the check's own output names the one job it let through as
+exempt, the cloud job on a draft pull request, and says why.
+
+**Who it serves.** A contributor editing the recipe; a contributor opening a
+draft pull request, who should learn what still has to run when it's marked
+ready; a maintainer merging on the one required check without opening each
+job.
+
+**The boundary.** In: the pull-request form of the recipe entry and the
+`validate` job's result check, including how a draft's skipped cloud job is
+reported. Out: branch protection and required-check settings, the
+push-to-main install, the cloud job's own early success without storage
+secrets (as on a fork), running the cloud job on drafts, test time bounds,
+session-environment leaks, tool download retries, and product code.
+
+## Absorbed PRD
+
+**Terms.** The recipe entry's pull-request path is
+`scripts/ci/tsuku-distributed-install.sh` run with `SUITE_EVENT=pr` or with
+`SUITE_EVENT` unset (a local run); `push` is the push-to-main path; any other
+value is refused as today. A draft pull request is a run whose event is
+`pull_request` and whose `github.event.pull_request.draft` is `true`; a ready
+pull request and a push to main are not drafts.
+
+**Requirements.**
+
+- **R1.** The pull-request path validates `.tsuku-recipes/koto.toml` with
+  `tsuku validate --strict` and exits non-zero whenever that fails, whatever
+  the cause: an invalid recipe, a missing recipe file, or a tsuku without
+  the command.
+- **R2.** Nothing on that path turns the failure into success: no `||`
+  fallback, no `set +e` around it, no `continue-on-error` on its step.
+- **R3.** Every failure of the pull-request path prints the repository path
+  `.tsuku-recipes/koto.toml`, besides whatever tsuku prints.
+- **R4.** Before validating the real recipe, the path runs the same command
+  on a file that isn't TOML, in a temporary directory outside the work tree.
+  If that exits 0, the entry fails with a line containing `validator
+  accepted a non-recipe`. The temporary file is removed on every exit and
+  the real recipe is never modified.
+- **R5.** `validate` fails unless all six needed jobs are `success`, except
+  that `cloud-integration` may be `skipped` on a draft pull request.
+  `cancelled`, `failure`, and `skipped` outside a draft are never accepted.
+- **R6.** When `validate` passes under that exception, it prints a
+  `::notice::` annotation and appends a step-summary line, each containing
+  `Cloud Integration Tests`, `exempt` and `draft`; otherwise it prints
+  neither.
+- **R7.** When `validate` fails, it names every job whose result it didn't
+  accept, with that result.
+- **R8.** The push-to-main path still installs koto through the distributed
+  recipe and runs the installed `koto version`, unchanged.
+- **R9.** The rule in R5 to R7 runs outside GitHub Actions given six results
+  and a draft flag, and a test of it runs in CI on every pull request.
+- **R10.** Changes stay under `.github/workflows/`, `scripts/ci/` and
+  `docs/`; no product code, and nothing left under `wip/`.
+- **R11.** The names `validate` and `Cloud Integration Tests` stay, since
+  the release gate keys on them, and the `cloud-integration` job is
+  byte-for-byte unchanged.
+- **R12.** Each `needs.<job>.result` for the six needed jobs stays literal
+  in the `validate` job's `run:` text, where the workflow-reservation check
+  looks for it.
+
+**Acceptance criteria.** For the recipe entry, run from the repository root
+as `SUITE_EVENT=pr bash scripts/ci/tsuku-distributed-install.sh` with tsuku
+0.15.2 or later unless a stub is named:
+
+- [ ] The recipe replaced by the line `this is not a recipe`, or deleted:
+      exits non-zero, output contains `.tsuku-recipes/koto.toml`. (R1, R3)
+- [ ] The recipe unchanged: exits 0, and `git status --porcelain` is empty
+      afterwards. (R1, R4)
+- [ ] A stub `tsuku` that always exits 0: exits non-zero with `validator
+      accepted a non-recipe`. A stub that always exits 1: exits non-zero
+      with `.tsuku-recipes/koto.toml`. (R1 to R4)
+- [ ] No `||`, `set +e` or `continue-on-error` on the pull-request path or
+      the static-checks job; the `push)` branch still runs `tsuku install
+      tsukumogami/koto -y` then `koto version`. (R2, R8)
+
+For the aggregate rule, run outside Actions (R9):
+
+- [ ] All six `success`, draft or not: passes with no exemption notice.
+      (R5, R6)
+- [ ] Cloud `skipped` on a draft: passes with the notice and summary line.
+      Cloud `skipped` not on a draft, or `cancelled` either way: fails,
+      naming `cloud-integration` and its result. (R5 to R7)
+- [ ] Any other job at `skipped`, `cancelled` or `failure`: fails, naming
+      it and its result, draft or not; `tests` `failure` with `msrv`
+      `cancelled` names both. (R5, R7)
+- [ ] The test is an entry of a list `validate.yml` runs on pull requests,
+      and `bash scripts/ci/run-suites_test.sh` passes. (R9)
+
+For the workflow and diff:
+
+- [ ] All six `needs.<job>.result` appear literally in the `validate` run
+      text, and `scripts/check-workflow-reservations.sh` reports no dropped
+      or unchecked needed job. (R12)
+- [ ] The diff leaves the `cloud-integration` job and both check names
+      unchanged (R11), and touches only `.github/workflows/`, `scripts/ci/`
+      and `docs/`, nothing under `wip/` (R10).
+- [ ] On the implementation's draft pull request, the `validate` log shows
+      the exemption notice for `Cloud Integration Tests`. (R6)
+- [ ] The pull request references koto#242 and closes it.
+
+**Known limitations.** `--strict` makes a future tsuku warning on the recipe
+a failure, which can happen only when the recipe or the tsuku pin changes.
+The aggregate trusts cloud-integration's own `success`, which a fork reports
+without testing storage. `tsuku validate` checks structure, not downloads;
+the push-to-main install catches a wrong URL or checksum. Removing the
+`|| echo` line is itself flagged by the workflow-reservation check for a
+person to approve.
 
 ## Context and Problem Statement
 
@@ -61,36 +188,13 @@ without `--strict`), and exits 1 with a TOML parse error for a file that isn't
 a recipe. On failure it names the recipe (`koto.toml`) but not the repository
 path.
 
-The PRD this design answers asks for these behaviors, restated here so the
-design stands on its own:
-
-- The pull-request path of the recipe step runs `tsuku validate --strict
-  .tsuku-recipes/koto.toml` and exits non-zero on any failure, including a
-  missing recipe file or a missing `tsuku` (R1). No `||` fallback, `set +e`
-  or `continue-on-error` may hide that (R2), and any failure prints the path
-  `.tsuku-recipes/koto.toml` (R3).
-- Before it trusts the validator, the step feeds it a temporary file that
-  isn't TOML, outside the work tree. If the validator accepts it, the step
-  fails with the line `validator accepted a non-recipe`. The temp file is
-  removed on every exit and the real recipe is never modified (R4).
-- `validate` passes only when all six needed jobs are `success`, with one
-  exception: cloud-integration may be `skipped` on a draft pull request (event
-  `pull_request` and `github.event.pull_request.draft` true). `cancelled` and
-  `failure` are never accepted, and `skipped` isn't accepted outside a draft
-  (R5).
-- When the exception is used, the job emits a `::notice::` annotation and a
-  step-summary line, each naming `Cloud Integration Tests`, the word `exempt`
-  and the word `draft`. Neither appears otherwise (R6). On failure, the job
-  names every job whose result it didn't accept, with that result (R7).
-- The push path of the recipe step (install through the distributed recipe,
-  then `koto version`) is unchanged (R8).
-- The aggregate rule can run outside Actions, given six results and a draft
-  flag, and a test of it runs in CI on pull requests (R9).
-- Changes stay in `.github/workflows/`, `scripts/ci/` and `docs/`, with
-  nothing under `wip/` (R10). The check names `validate` and
-  `Cloud Integration Tests` don't change, and the cloud-integration job is
-  byte-for-byte unchanged (R11). Every `needs.<job>.result` expression stays
-  literal in the `validate` job's `run:` text (R12).
+The requirements this design answers are R1 to R12 in Absorbed PRD above:
+the recipe step must fail closed and name the recipe path (R1 to R4), the
+aggregate must accept only `success` apart from a draft's cloud skip, name
+that exemption, and name every rejected job (R5 to R7), the push path stays
+as it is (R8), the rule must be testable outside Actions (R9), and the
+change must keep to CI files, the check names, an unchanged cloud job and
+literal `needs.<job>.result` expressions (R10 to R12).
 
 Three existing guards shape where code can go. `scripts/check-workflow-reservations.sh`
 flags any change to a job that uses secrets (cloud-integration), any added or
@@ -105,7 +209,7 @@ last. `prepare-release.yml` keys the release gate on the check names
 ## Decision Drivers
 
 - A green `validate` has to mean each job ran and passed, or the output names
-  the one job it let through and why (PRD R5 to R7).
+  the one job it let through and why (R5 to R7).
 - The recipe step must fail closed: a missing tool, missing file or a
   validator that accepts anything must turn red, not skip (R1 to R4).
 - No change to the cloud-integration job, the check names, or branch
@@ -218,7 +322,7 @@ in YAML keeps the test free of event JSON.
 - **Extend the inline YAML.** Can't run outside Actions, so the case matrix
   would be checked only by live pull requests.
 - **Run cloud-integration on drafts, or stop skipping it.** Changes the job
-  that uses secrets, which the reservation guard flags and the PRD forbids,
+  that uses secrets, which the reservation guard flags and R11 forbids,
   and puts secret-bearing runs on drafts.
 - **A composite action or reusable workflow.** More machinery for a short
   rule, and it would still need a separate harness to test outside Actions.
@@ -471,7 +575,7 @@ messages about the recipe, which is already public in the repository.
 
 - cloud-integration exits 0 when its R2 secrets are empty, which happens on
   fork pull requests. `validate` accepts that `success`, so a fork's cloud
-  job can pass without running. This is the PRD's known limitation and is
+  job can pass without running. This is a known limitation in Absorbed PRD and is
   called out in the pull request description; changing that job is out of
   scope.
 - A re-run of an old workflow run reuses the event payload it was created
@@ -512,5 +616,5 @@ messages about the recipe, which is already public in the repository.
   small next to the jobs it waits on.
 - The pull request description explains the reservation flag, so the
   reviewer can accept it knowingly.
-- The fork case is recorded in the PRD's known limitations and stays out of
+- The fork case is recorded in the known limitations above and stays out of
   scope here.
