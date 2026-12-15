@@ -358,56 +358,71 @@ fn write_area(
             ));
         }
     }
+    under_session_lock(backend, session, || {
+        repair_locked(backend, session)?;
+        let listing = list(backend, session);
+        if let Some(problem) = &listing.problem {
+            return Ok(Err(DecisionError::new(
+                    codes::INVALID_DECISION,
+                    format!("'{session}' holds decision files koto can't read, so it records no more: {problem}"),
+                )));
+        }
+        let ids = listing.ids();
+        if ids.len() >= MAX_AREA_ENTRIES {
+            return Ok(Err(DecisionError::new(
+                codes::INVALID_DECISION,
+                format!("'{session}' holds {MAX_AREA_ENTRIES} decisions, the most one session may"),
+            )));
+        }
+        let next = ids
+            .iter()
+            .filter_map(|id| id.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let id = super::format_id(next);
+        let body = match build(&id) {
+            Ok(b) => b,
+            Err(e) => return Ok(Err(e)),
+        };
+        let bytes = body.to_bytes()?;
+        if bytes.len() > MAX_BODY_BYTES {
+            return Ok(Err(DecisionError::invalid(
+                "body",
+                format!("the decision body is larger than {MAX_BODY_BYTES} bytes"),
+            )));
+        }
+        if let Some(commit) = commit.as_mut() {
+            if let Err(e) = commit(&body) {
+                return Ok(Err(e));
+            }
+            crash_at("after-event");
+        }
+        let key = area.key(&id);
+        Ok(publish_both(backend, session, &key, &bytes)?.map(|()| body))
+    })
+}
+
+/// Run `f` under `session`'s manifest lock, the lock every decision and
+/// context write in the session takes, waiting for it as a decision writer
+/// may (koto#938): a line on stderr naming the lock and its holder after
+/// [`LOCK_NOTE_AFTER`], and [`codes::STORE_LOCK_HELD`], with `f` never run,
+/// once [`LOCK_WAIT`] has passed. Every decision write goes through here.
+pub(super) fn under_session_lock<T>(
+    backend: &Backend,
+    session: &str,
+    f: impl FnOnce() -> anyhow::Result<Result<T, DecisionError>>,
+) -> Result<T, DecisionError> {
     let local = match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
     };
-    let infra = |e: anyhow::Error| DecisionError::new("decision_write_failed", format!("{e:#}"));
     let locked = local
         .with_manifest_lock_reporting(session, LOCK_NOTE_AFTER, lock_wait(), || {
-            repair_locked(backend, session)?;
-            let listing = list(backend, session);
-            if let Some(problem) = &listing.problem {
-                return Ok(Err(DecisionError::new(
-                    codes::INVALID_DECISION,
-                    format!("'{session}' holds decision files koto can't read, so it records no more: {problem}"),
-                )));
-            }
-            let ids = listing.ids();
-            if ids.len() >= MAX_AREA_ENTRIES {
-                return Ok(Err(DecisionError::new(
-                    codes::INVALID_DECISION,
-                    format!("'{session}' holds {MAX_AREA_ENTRIES} decisions, the most one session may"),
-                )));
-            }
-            let next = ids
-                .iter()
-                .filter_map(|id| id.parse::<u64>().ok())
-                .max()
-                .unwrap_or(0)
-                + 1;
-            let id = super::format_id(next);
-            let body = match build(&id) {
-                Ok(b) => b,
-                Err(e) => return Ok(Err(e)),
-            };
-            let bytes = body.to_bytes()?;
-            if bytes.len() > MAX_BODY_BYTES {
-                return Ok(Err(DecisionError::invalid(
-                    "body",
-                    format!("the decision body is larger than {MAX_BODY_BYTES} bytes"),
-                )));
-            }
-            if let Some(commit) = commit.as_mut() {
-                if let Err(e) = commit(&body) {
-                    return Ok(Err(e));
-                }
-                crash_at("after-event");
-            }
-            let key = area.key(&id);
-            Ok(publish_both(backend, session, &key, &bytes)?.map(|()| body))
+            crash_at("locked");
+            f()
         })
-        .map_err(infra)?;
+        .map_err(|e| DecisionError::new("decision_write_failed", format!("{e:#}")))?;
     match locked {
         Ok(written) => written,
         Err(held) => Err(DecisionError::new(
@@ -522,13 +537,10 @@ pub fn needs_repair(
 /// session's manifest lock. A body that fails the checks a fresh record
 /// gets ([`super::body::validate_stored`]) is skipped with a warning.
 pub fn repair(backend: &Backend, session: &str) -> Result<(), DecisionError> {
-    let local = match backend {
-        Backend::Local(l) => l,
-        Backend::Cloud(c) => c.local(),
-    };
-    local
-        .with_manifest_lock(session, || repair_locked(backend, session))
-        .map_err(|e| DecisionError::new("decision_write_failed", format!("{e:#}")))
+    under_session_lock(backend, session, || {
+        repair_locked(backend, session)?;
+        Ok(Ok(()))
+    })
 }
 
 /// [`repair`]'s work, run with the manifest lock already held.

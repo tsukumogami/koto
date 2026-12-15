@@ -229,21 +229,32 @@ fn a_record_behind_a_held_manifest_lock_names_it_and_gives_up_in_time() {
 
 /// A koto command that takes the manifest lock stamps it with its pid and
 /// its subcommand words, never its arguments, so the next waiter can name
-/// it.
+/// it; once it lets the lock go, the stamp is cleared, so a waiter never
+/// names a holder that has gone. The debug build's fault hook stops the
+/// record while it holds the lock, which leaves the stamp to read.
 #[test]
 fn a_manifest_lock_taken_by_koto_carries_its_holder() {
     let (_s3, home, lock) = home_with_workflow();
-    let run = run_bounded(&home, &[], &record("w"), Duration::from_secs(20));
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let fault = [("KOTO_TEST_DECISION_FAULT", "locked")];
+    let run = run_bounded(&home, &fault, &record("w"), Duration::from_secs(20));
+    assert_eq!(run.code, Some(86), "{}\n{}", run.stdout, run.stderr);
     let stamp = std::fs::read_to_string(&lock).unwrap();
     let parts: Vec<&str> = stamp.trim().splitn(3, ' ').collect();
     assert_eq!(parts.len(), 3, "{stamp:?}");
     assert!(parts[0].parse::<u32>().is_ok(), "{stamp:?}");
     assert!(parts[1].parse::<u64>().is_ok(), "{stamp:?}");
     assert_eq!(parts[2], "koto decisions record", "{stamp:?}");
+
+    let run = run_bounded(&home, &[], &record("w"), Duration::from_secs(20));
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&lock).unwrap(),
+        "",
+        "a released lock kept its stamp"
+    );
 }
 
-/// A record reads only its own session: with many other sessions in the
+/// A record reads only its own session: with 1,600 other sessions in the
 /// store whose state files are FIFOs, which block any process that opens
 /// one to read, the record still finishes at once. A write that walked the
 /// store, and so took longer the more sessions it held, would hang here.
@@ -251,19 +262,24 @@ fn a_manifest_lock_taken_by_koto_carries_its_holder() {
 fn a_record_opens_no_other_session() {
     let (_s3, home, lock) = home_with_workflow();
     let sessions = lock.parent().unwrap().parent().unwrap().parent().unwrap();
-    for i in 0..200 {
+    for i in 0..1600 {
         let id = format!("other{i}");
         let dir = sessions.join(&id);
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join(format!("koto-{id}.state.jsonl"));
-        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
-        assert!(status.success());
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
+            0,
+            "{}",
+            fifo.display()
+        );
     }
     let run = run_bounded(&home, &[], &record("w"), Duration::from_secs(30));
     assert_eq!(
         run.code,
         Some(0),
-        "decisions record with 200 other sessions did not finish ({:?}): {}\n{}",
+        "decisions record with 1,600 other sessions did not finish ({:?}): {}\n{}",
         run.took,
         run.stdout,
         run.stderr

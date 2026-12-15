@@ -1325,6 +1325,10 @@ struct ManifestLock {
 impl Drop for ManifestLock {
     fn drop(&mut self) {
         if let Some(file) = &self.file {
+            // Clear the stamp before letting go, so a waiter that reads it
+            // after the next holder takes the lock, and before that holder
+            // stamps, finds no holder rather than this one.
+            let _ = file.set_len(0);
             LocalBackend::release_flock(file);
         }
     }
