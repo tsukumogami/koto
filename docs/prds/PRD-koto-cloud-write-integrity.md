@@ -263,10 +263,11 @@ object carries the applied flag and the owed list as in R7.
 without the bucket. With it, the command makes no request to the bucket even
 when the bucket is reachable, applies its write on this host, exits 0, and its
 output says the write is local and lists what is owed. The log records that
-the write was made offline. The option is accepted by every writing command
-except those that remove a session and those whose whole job is to push or
-reconcile (`koto session flush`, `koto session resolve`), including the one that starts a session,
-where it also skips the existence check of R20. A removal has nothing to keep
+the write was made offline. The option is accepted by every writing command,
+including the one that starts a session, where it also skips the existence
+check of R20. The exceptions are the commands that remove a session and those
+whose whole job is to push or reconcile (`koto session flush`,
+`koto session resolve`). A removal has nothing to keep
 owed, so a removal command given the offline option or the override of R3 is
 refused as a usage error and removes nothing. With no such option on the
 command, no configuration file, environment variable or default produces this
@@ -533,7 +534,7 @@ Codes and exit status:
   exit status equals 3. (R26)
 - [ ] The store-mismatch, missing-bucket, push-owed, conflict,
   removal-unconfirmed and lookup-failed criteria above yield six different
-  `code` values. (R27)
+  `code` values. (R21, R27)
 
 Callers, verified in the repository that owns each:
 

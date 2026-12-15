@@ -56,8 +56,8 @@ The order follows from four of the design's decisions:
 - An overridden or offline write is an owed write, so the two flags ship with
   the failing command (unit 6), not with the guard.
 - A release that fails a tick but still removes the local copy first could
-  delete a record the bucket doesn't match. Units 4 to 8 merge one at a time
-  and ship in one release. Unit 4 adds a release hold and unit 10 removes it,
+  delete a record the bucket doesn't match. Units 4 to 8 merge one at a time,
+  and units 4, 6, 7 and 8 ship in one release. Unit 4 adds a release hold and unit 10 removes it,
   after the caller changes in units 1 and 2 are merged.
 
 The hold blocks every koto release between unit 4's merge and unit 10,
@@ -82,7 +82,7 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 **Context**: Read in the workspace configuration: `[session.on_reap]` and `[session.before_remove]` both declare `env = ["KOTO_HOME"]`, so on a cloud workspace the koto they start resolves the local backend. The reclaim hook runs `koto session anchor close`, a write, and follows it with `;` and a trailing `|| true`, so koto's exit status never reaches niwa: a refusal there would be invisible. The before-remove hook runs `koto session needed`, which is read-only but answers from the wrong store, and niwa removes a worktree on its answer. Both declarations are in this repository; nothing in niwa needs to change. Repository: `tsukumogami/dot-niwa`.
 
 **Acceptance Criteria**:
-- [ ] `[session.on_reap]` and `[session.before_remove]` list the session backend settings (every `KOTO_SESSION_*` variable `src/config/resolve.rs` in koto reads, by exact name) and the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` pair among the variables they receive.
+- [ ] `[session.on_reap]` and `[session.before_remove]` list the session backend settings (`KOTO_SESSION_BACKEND`, `KOTO_SESSION_CLOUD_BUCKET`, `KOTO_SESSION_CLOUD_ENDPOINT`, `KOTO_SESSION_CLOUD_REGION`, `KOTO_SESSION_CLOUD_PATH_STYLE`, `KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS`, `KOTO_SESSION_CLOUD_MARKER_RETAIN_DAYS`, `KOTO_SESSION_CLOUD_ACCESS_KEY`, `KOTO_SESSION_CLOUD_SECRET_KEY`; koto defines them in `src/config/session_env.rs` and `src/config/resolve.rs`) and the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` pair among the variables they receive.
 - [ ] A test runs each of the two hooks with those variables exported, and the koto process the hook starts sees all of them unchanged.
 - [ ] With a stub koto that exits 3 from `koto session anchor close` and prints an error object, the reclaim hook's exit status is non-zero and its output carries the object's `code`; the rest of the hook's command still runs.
 - [ ] With none of those variables exported, each hook runs the same koto command line as today, and the before-remove hook returns the same exit status as today.

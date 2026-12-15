@@ -353,7 +353,7 @@ Key assumptions:
 
 A new file in the session directory, `cloud-owed.json`, holds the owed
 classes other than context keys: `state_log`, `template`, `context_manifest`,
-`version_record`, and the optional `summary`, `name_index` and `pointers`. It
+`version_record`, and the optional `name_index` and `pointers`. It
 is written under the same lock discipline as `cloud-ctx-owed.json`, marked
 before the local apply (as `mark_owed_before_write` does for keys) and
 cleared class by class when the bucket's response confirms the object.
