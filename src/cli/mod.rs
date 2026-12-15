@@ -8160,9 +8160,11 @@ fn handle_next(
             .map(|_| ())
             .map_err(|e| {
                 let code = match e.code {
-                    crate::decisions::gate_pass::EVENT_APPEND_FAILED | "decision_write_failed" => {
-                        NextErrorCode::PersistenceError
-                    }
+                    // A held lock is a wait, not a wrong input: exit 3, so
+                    // the agent runs the tick again instead of changing it.
+                    crate::decisions::gate_pass::EVENT_APPEND_FAILED
+                    | "decision_write_failed"
+                    | crate::decisions::codes::STORE_LOCK_HELD => NextErrorCode::PersistenceError,
                     _ => NextErrorCode::InvalidDecision,
                 };
                 (code, e.message)

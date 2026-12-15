@@ -297,6 +297,22 @@ A raise (`koto decisions record --kind escalate`) with no `recipient`, or a pass
 
 ---
 
+## store_lock_held
+
+A decision write (`koto decisions record`, and the other decision commands that write into a session) takes the session's manifest lock, `ctx/manifest.lock` in the session directory, which every decision and context write in that session also takes. When another koto command holds it, the writer waits. After one second it prints a line on stderr naming the lock and its holder, and after six seconds in all it refuses. Flat shape, exit 3, nothing written:
+
+```json
+{"error":"nothing was written in 'w': another koto command (pid 4242, `koto context add`, holding it for 7 seconds) holds /home/u/.koto/sessions/w/ctx/manifest.lock, and it was still held after 6.0 seconds. Every decision and context write in a session takes this lock; run the command again once that one ends","code":"store_lock_held","command":"decisions record"}
+```
+
+The holder's pid, the koto subcommand it was running and how long it has held the lock come from a stamp the holder writes into the lock file; a holder that left no stamp is named by the lock alone. Run the command again once the holder ends. If the same pid keeps holding the lock, that command is stuck: tell the user which pid and command it is.
+
+The same wait ends the same way in the other commands that write a decision, always with exit 3 and nothing written, so running the same command again is the remedy there too. `koto decider answer` refuses with `store_lock_held` in its own error shape. `koto next --to` past a gate it records a pass for refuses with `persistence_error`, its message the one above.
+
+Two commands write their own event first and the decision after it: `koto decisions record --with-data` (the choice) and `koto disputes record` (the dispute). When the lock is still held at the decision, the command still succeeds and prints a warning on stderr that the choice or dispute was recorded and the decision wasn't. Don't run that command again: it would record the choice or dispute a second time. The warning says how to add the decision on its own.
+
+---
+
 ## Session configuration refusals
 
 koto can take its session backend, cloud location and bucket credentials from `KOTO_SESSION_*` environment variables (`KOTO_SESSION_BACKEND`, `KOTO_SESSION_CLOUD_ENDPOINT`, `KOTO_SESSION_CLOUD_BUCKET`, `KOTO_SESSION_CLOUD_REGION`, `KOTO_SESSION_CLOUD_PATH_STYLE`, `KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS`, `KOTO_SESSION_CLOUD_ACCESS_KEY`, `KOTO_SESSION_CLOUD_SECRET_KEY`), which win over the config files. When their values can't be used, every command that opens a session (`koto init`, `koto next`, `koto status`, the `koto context` and `koto session` commands) fails before it touches a session or the bucket, with a plain error on stderr and a non-zero exit:

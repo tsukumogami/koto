@@ -98,6 +98,19 @@ pub struct AnswerArgs {
 
 /// A typed refusal: exit 2, nothing appended.
 fn refuse(code: &str, message: String, gate: &str, criterion: &str, state: Option<&str>) -> ! {
+    refuse_with(2, code, message, gate, criterion, state)
+}
+
+/// [`refuse`] with `exit` as the status: 3 for a refusal the agent meets by
+/// running the same answer again, such as a held lock.
+fn refuse_with(
+    exit: i32,
+    code: &str,
+    message: String,
+    gate: &str,
+    criterion: &str,
+    state: Option<&str>,
+) -> ! {
     let mut error = serde_json::json!({
         "code": code,
         "message": message,
@@ -107,7 +120,10 @@ fn refuse(code: &str, message: String, gate: &str, criterion: &str, state: Optio
     if let Some(state) = state {
         error["state"] = serde_json::json!(state);
     }
-    exit_with_error_code(serde_json::json!({"error": error, "command": COMMAND}), 2);
+    exit_with_error_code(
+        serde_json::json!({"error": error, "command": COMMAND}),
+        exit,
+    );
 }
 
 /// A plain failure with `code` as the exit status.
@@ -347,6 +363,16 @@ pub fn handle_answer(backend: &crate::session::Backend, args: AnswerArgs) -> Res
     let decision_refused = |e: DecisionError| -> ! {
         if e.code == "decision_write_failed" {
             fail(EXIT_INFRASTRUCTURE, e.message);
+        }
+        if e.code == crate::decisions::codes::STORE_LOCK_HELD {
+            refuse_with(
+                EXIT_INFRASTRUCTURE,
+                e.code,
+                e.message,
+                &gate,
+                &criterion,
+                Some(&state),
+            );
         }
         refuse(e.code, e.message, &gate, &criterion, Some(&state))
     };

@@ -148,6 +148,11 @@ pub mod codes {
     /// The sessions routing has to read couldn't be read; nothing was
     /// decided and nothing was written.
     pub const ROUTING_UNREADABLE: &str = "routing_unreadable";
+    /// Another koto command held the session's manifest lock for the whole
+    /// of the writer's bounded wait; the message names the lock and, from
+    /// its stamp, the holder's pid, command and how long it has held it.
+    /// Nothing was written.
+    pub const STORE_LOCK_HELD: &str = "store_lock_held";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names
@@ -157,6 +162,10 @@ pub struct DecisionError {
     pub code: &'static str,
     pub field: Option<String>,
     pub message: String,
+    /// For [`codes::STORE_LOCK_HELD`], the held lock and its holder alone,
+    /// without the message's advice, so a command that appended its own
+    /// event before the decision can say what was and wasn't written.
+    pub lock_held: Option<String>,
 }
 
 impl DecisionError {
@@ -165,6 +174,7 @@ impl DecisionError {
             code: codes::INVALID_DECISION,
             field: Some(field.to_string()),
             message: message.into(),
+            lock_held: None,
         }
     }
 
@@ -173,6 +183,26 @@ impl DecisionError {
             code,
             field: None,
             message: message.into(),
+            lock_held: None,
+        }
+    }
+
+    /// The warning a command prints when it appended `what` (its own event)
+    /// and the decision written after it failed. A held lock gets its own
+    /// wording: the event is in, the decision isn't, and running the command
+    /// again would append `what` a second time.
+    pub fn after_event_warning(&self, session: &str, what: &str) -> String {
+        match &self.lock_held {
+            Some(held) => format!(
+                "warning: the {what} was recorded in '{session}', but not as a decision: {held}. \
+                 Don't run the command again, which would record the {what} a second time; \
+                 to add the decision, run `koto decisions record` with `--kind judgment` once \
+                 that command ends"
+            ),
+            None => format!(
+                "warning: the {what} recorded in '{session}' wasn't recorded as a decision: {}",
+                self.message
+            ),
         }
     }
 }

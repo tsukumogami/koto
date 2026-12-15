@@ -1025,12 +1025,15 @@ addressee passing up an older session's question counts that session's successor
 or `to`. The raiser's run is counted whoever records the pass-up. The count and the write are
 serialized on this host by an exclusive `flock` on a file under the koto root
 (`person-limit/<sha256 of the run's earliest session id>`), taken before the count and held until
-the write returns. A writer waits at most five seconds for it; a lock still held then, or one that
+the write returns. A writer waits at most three seconds for it, so this wait and the manifest-lock wait
+after it stay inside the ten seconds a caller gives a write; a lock still held then, or one that
 can't be taken, refuses the command with a message naming the lock file and the run, and nothing
 is written. The writer that takes the lock stamps its pid and the time into the file, so the
 refusal also names the pid holding it and for how long. The lock files are never removed: each
 holds only its last holder's stamp, keyed by a session id, and one left by a finished run costs a
-directory entry and nothing else. Two hosts are not serialized,
+directory entry and nothing else. The stamp also names the koto subcommand the holder was
+running, and every holder of a session's manifest lock writes the same stamp, so a decision write
+waiting on that lock names its holder the same way (below). Two hosts are not serialized,
 since each counts its own store. A read never refuses, so the count can pass twenty without a
 write by the run: a settle counts only while the person answer it cites governs, so twenty settles
 resting on one answer reopen together when that person answers the earlier question again. A
@@ -1038,6 +1041,14 @@ question can also be stranded: while its raiser's run holds twenty, an addressee
 dispatcher can pass it neither to a person (the limit) nor to a session (the destination rule).
 The refusal names the raiser and says what is left to the addressee: answer the question itself,
 or leave it waiting until the raiser's run closes one of its twenty.
+
+A decision write takes its session's manifest lock (`ctx/manifest.lock`), which every decision and
+context write in the session takes too, and under the cloud backend a context write holds it across
+its bucket round trips. A writer waits at most six seconds for it, inside the ten seconds a caller
+such as `shirabe question attempt` gives a write. After one second it says on stderr which lock it
+waits on and who holds it; when the wait runs out it refuses with `store_lock_held` (exit 3), naming
+the lock file and, from the holder's stamp, its pid, subcommand and how long it has held the lock,
+and nothing is written (koto#938).
 
 **One test of open.** The open reads, the `questions` read on `koto next`, the terminal tick, the
 retention engine and the cleanup refusal all decide open through `is_open` in

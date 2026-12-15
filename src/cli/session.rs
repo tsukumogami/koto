@@ -2195,8 +2195,9 @@ pub fn handle_dir(backend: &dyn SessionBackend, name: &str) -> Result<()> {
 
 /// Print all sessions as a JSON array.
 ///
-/// Each row's `template_source_status` (already populated by the backend's
-/// `list()`, no new I/O here) gains a `note` field when its `exists` is
+/// Each row's `template_source_status` is checked here, one `stat` of its
+/// recorded `template_source_dir` per printed row (the backend's `list()`
+/// leaves it out), and gains a `note` field when its `exists` is
 /// `false`, worded via `format_stale_template_source_note` and gated on
 /// `backend.is_cloud()` -- softened for `CloudBackend` sessions, direct for
 /// `LocalBackend`. Takes `&Backend` (the concrete enum) rather than `&dyn
@@ -2232,6 +2233,14 @@ pub fn handle_list(backend: &Backend, execution_dir: Option<&str>, with_state: b
         });
     }
     let with_state = with_state || execution_dir.is_some();
+    // The backend leaves this out of its walk; it is checked here, for the
+    // rows this command prints and no others.
+    for s in &mut sessions {
+        s.template_source_status =
+            crate::engine::template_source_status::check_template_source_path(
+                s.template_source_dir.as_deref(),
+            );
+    }
 
     let mut rows = serde_json::to_value(&sessions)?;
     if let serde_json::Value::Array(rows) = &mut rows {
