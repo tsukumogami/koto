@@ -302,7 +302,7 @@ A raise (`koto decisions record --kind escalate`) with no `recipient`, or a pass
 A decision write (`koto decisions record`, and the other decision commands that write into a session) takes the session's manifest lock, `ctx/manifest.lock` in the session directory, which every decision and context write in that session also takes. When another koto command holds it, the writer waits. After one second it prints a line on stderr naming the lock and its holder, and after six seconds in all it refuses. Flat shape, exit 3, nothing written:
 
 ```json
-{"error":"koto wrote nothing in 'w': another koto command (pid 4242, `koto context add`, holding it for 7 seconds) holds /home/u/.koto/sessions/w/ctx/manifest.lock, and it was still held after 6.0 seconds. Every decision and context write in a session takes this lock; run the command again once that one ends","code":"store_lock_held","command":"decisions record"}
+{"error":"nothing was written in 'w': another koto command (pid 4242, `koto context add`, holding it for 7 seconds) holds /home/u/.koto/sessions/w/ctx/manifest.lock, and it was still held after 6.0 seconds. Every decision and context write in a session takes this lock; run the command again once that one ends","code":"store_lock_held","command":"decisions record"}
 ```
 
 The holder's pid, the koto subcommand it was running and how long it has held the lock come from a stamp the holder writes into the lock file; a holder that left no stamp is named by the lock alone. Run the command again once the holder ends. If the same pid keeps holding the lock, that command is stuck: tell the user which pid and command it is.

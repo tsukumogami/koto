@@ -413,7 +413,7 @@ fn write_area(
         Err(held) => Err(DecisionError::new(
             codes::STORE_LOCK_HELD,
             format!(
-                "koto wrote nothing in '{session}': {held}. Every decision and context write \
+                "nothing was written in '{session}': {held}. Every decision and context write \
                  in a session takes this lock; run the command again once that one ends"
             ),
         )),
