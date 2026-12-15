@@ -426,7 +426,9 @@ fn a_stalled_subtree_stops_at_its_deadline_and_is_named() {
     // past the subtree's. A subtree's areas and its objects are each read
     // at once, so the reads that follow one another are four: the pointer,
     // the state file, the area listings and the objects.
-    let step = Duration::from_millis(2800);
+    // 2.6 s keeps each read well under the 3 s request deadline and the
+    // four together over the subtree's 10 s.
+    let step = Duration::from_millis(2600);
     p.s3.stall("GET", &pointer_key(&ap, &p.top, &bp, &slow), step);
     p.s3.stall("GET", &format!("{bp}/{slow}/koto-{slow}.state.jsonl"), step);
     for area in ["decisions", "aimed", "packs"] {
