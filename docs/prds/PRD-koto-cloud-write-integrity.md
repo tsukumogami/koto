@@ -14,13 +14,14 @@ goals: |
   stable code on stdout that says what was kept on this host and how to push it.
   A write aimed at a store other than the session's own is refused before it
   lands. Working without the bucket stays possible, but only when asked for.
-upstream: docs/briefs/BRIEF-koto-cloud-write-integrity.md
 motivating_context: |
   koto#671 and koto#672 reported the two shapes. An exploration on 2026-12-14
   read every write path of the cloud backend at v0.50.0 and reproduced both by
   hand, including one run where the last transition of a cloud session was
   written locally by a process without cloud settings and then cleaned up, so
   the end of the run existed nowhere.
+absorbed:
+  - docs/briefs/BRIEF-koto-cloud-write-integrity.md
 ---
 
 # PRD: Cloud write integrity
@@ -28,6 +29,45 @@ motivating_context: |
 ## Status
 
 Accepted
+
+Absorbed [BRIEF-koto-cloud-write-integrity](docs/briefs/BRIEF-koto-cloud-write-integrity.md); carried in Absorbed Brief.
+
+## Absorbed Brief
+
+The feature was framed around one question a caller of koto can't answer
+today: after a writing command exits 0 on the cloud backend, is the write in
+the bucket? The framing found two ways the answer is no without any signal a
+script reads. The bucket can't be reached and koto keeps the write locally
+behind a warning, or the process never had the cloud settings and koto writes
+to the session's local copy as though it were a local session. Both come from
+one deliberate policy, that this host's copy is the truth and the bucket
+catches up, which suited a person at a terminal and doesn't suit the scripts,
+hooks and agents that now drive koto.
+
+The outcome it set is that exit 0 can be trusted, that a write which missed
+the session's store is reported on the channel callers read and says what was
+kept here, that a write aimed at the wrong store is refused before it lands,
+and that "this session doesn't exist" and "the bucket couldn't be asked" never
+read the same. Five journeys carried it: an agent ticking during an outage, a
+hook with a trimmed environment, a coordinator reading a worker's session, a
+person choosing to work offline, and an agent starting a session while the
+bucket is down. They are the User Stories below, with a sixth for removal.
+
+The boundary it drew holds every default writing command, the store check,
+the ways a process lands on the wrong store unasked, the version record,
+existence checks that feed a write, removal order, a pull onto a fresh host,
+stable codes, and the callers in sibling repositories that would otherwise
+break or stay blind. It left out the name index's operator experience,
+sessions that land under another directory's prefix, the request cost of a
+tick, a minimum koto version in the bucket, any change to sessions that never
+belonged to a bucket, and making a local and a bucket write atomic. Those are
+the Out of Scope list below. The framing drew on koto#671, koto#672, koto#691,
+koto#657, koto#667, koto#647, koto#473, koto#370 and koto#378, on the shipped
+rule in `docs/designs/current/DESIGN-cloud-missing-session-lookup.md` that a
+check which can't finish is never answered as not-found, and on
+`docs/designs/current/DESIGN-koto-cloud-session-config.md` and
+`docs/designs/current/DESIGN-config-and-cloud-sync.md`, where bucket failures
+were made non-fatal.
 
 ## Problem Statement
 
