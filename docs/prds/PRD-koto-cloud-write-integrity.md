@@ -264,7 +264,8 @@ without the bucket. With it, the command makes no request to the bucket even
 when the bucket is reachable, applies its write on this host, exits 0, and its
 output says the write is local and lists what is owed. The log records that
 the write was made offline. The option is accepted by every writing command
-except those that remove a session, including the one that starts a session,
+except those that remove a session and those whose whole job is to push or
+reconcile (`koto session flush`, `koto session resolve`), including the one that starts a session,
 where it also skips the existence check of R20. A removal has nothing to keep
 owed, so a removal command given the offline option or the override of R3 is
 refused as a usage error and removes nothing. With no such option on the
@@ -333,7 +334,8 @@ object they had to fetch or write failed, and name the objects.
 **R25.** Each `code` introduced here is listed in koto's error code reference
 with a sentence on what it means and a sentence on what the caller does next.
 
-**R26.** Every refusal and failure introduced here exits 3.
+**R26.** Every refusal and failure introduced here exits 3, except the usage
+error of R13, which exits as koto's other usage errors do.
 
 **R27.** With stderr discarded, a caller can tell apart, from stdout and the
 exit status, these six cases: store mismatch, missing bucket setting, push
@@ -527,9 +529,11 @@ Codes and exit status:
 - [ ] A test collects every `code` the criteria above produce and finds each
   one in the error code reference with a non-empty meaning and a non-empty
   next step. The test that checks names in docs passes. (R25)
-- [ ] Every failing case above asserts that the exit status equals 3. (R26)
-- [ ] The store-mismatch, missing-bucket, push-owed, conflict and
-  lookup-failed criteria above yield five different `code` values. (R27)
+- [ ] Every failing case above other than the usage error asserts that the
+  exit status equals 3. (R26)
+- [ ] The store-mismatch, missing-bucket, push-owed, conflict,
+  removal-unconfirmed and lookup-failed criteria above yield six different
+  `code` values. (R27)
 
 Callers, verified in the repository that owns each:
 
@@ -578,8 +582,9 @@ Non-functional:
 - A minimum koto version recorded in the bucket (koto#669).
 - Making a local write and a bucket write atomic with each other. This work
   reports the gap; it doesn't remove the possibility of one.
-- The help text that says the cloud backend can't continue a session
-  (koto#681). The behaviour works; correcting the text needs no requirements.
+- Any change to how the cloud backend continues a session (koto#681). The
+  behaviour works; only the help text is stale, and the plan corrects it
+  without a requirement.
 - The real-bucket integration job. Every criterion here runs against the
   in-process bucket; widening the real-bucket job is separate.
 

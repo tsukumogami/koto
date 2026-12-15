@@ -82,7 +82,7 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 **Context**: Read in the workspace configuration: `[session.on_reap]` and `[session.before_remove]` both declare `env = ["KOTO_HOME"]`, so on a cloud workspace the koto they start resolves the local backend. The reclaim hook runs `koto session anchor close`, a write, and follows it with `;` and a trailing `|| true`, so koto's exit status never reaches niwa: a refusal there would be invisible. The before-remove hook runs `koto session needed`, which is read-only but answers from the wrong store, and niwa removes a worktree on its answer. Both declarations are in this repository; nothing in niwa needs to change. Repository: `tsukumogami/dot-niwa`.
 
 **Acceptance Criteria**:
-- [ ] `[session.on_reap]` and `[session.before_remove]` list the session backend settings (`KOTO_SESSION_BACKEND`, the `KOTO_SESSION_CLOUD_*` variables) and the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` pair among the variables they receive.
+- [ ] `[session.on_reap]` and `[session.before_remove]` list the session backend settings (every `KOTO_SESSION_*` variable `src/config/resolve.rs` in koto reads, by exact name) and the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` pair among the variables they receive.
 - [ ] A test runs each of the two hooks with those variables exported, and the koto process the hook starts sees all of them unchanged.
 - [ ] With a stub koto that exits 3 from `koto session anchor close` and prints an error object, the reclaim hook's exit status is non-zero and its output carries the object's `code`; the rest of the hook's command still runs.
 - [ ] With none of those variables exported, each hook runs the same koto command line as today, and the before-remove hook returns the same exit status as today.
@@ -173,7 +173,7 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 - [ ] After a full successful push the fake bucket holds no object named `cloud-owed.json`, and a pull or an import of a session never writes one.
 - [ ] `push_state_after_write`, `init_state_file`, `push_template`, `finalize_version_after_push` and `flush_batch` return a failure whose reason is `unreachable` for a refused connection, a timeout and a TLS failure, `credentials_rejected` for a 403, and, for the conditional state-log PUT only, a conflict for a 412; a test beside each function asserts the variants that function can return.
 - [ ] A session written by v0.50.0 with an existing `cloud-ctx-owed.json` reports those keys as owed through `owed()`.
-- [ ] Every command's stdout and exit status are unchanged by this unit; the existing suite passes without edits to its exit-status assertions.
+- [ ] Callers keep discarding the typed failure until the failing-command unit, so every command's stdout and exit status are unchanged by this unit; the existing suite passes without edits to its exit-status assertions.
 - [ ] `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` and `cargo test --test doc_names` pass.
 
 **Dependencies**: None
@@ -275,7 +275,7 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 - [ ] A search of `koto-user`, `koto-author` and `koto-adhoc` finds `store_mismatch`, `cloud_bucket_unset`, `push_owed`, `session_conflict`, `removal_unconfirmed` and `session_lookup_failed` with the recovery for each, both option names (`--offline`, `--allow-store-mismatch`), and the sequence `koto session flush` then `koto next`.
 - [ ] No skill tells an agent to add either flag after an exit 3; each says the flags are a person's decision.
 - [ ] `koto-user`'s evals include one where a tick fails with `push_owed`, graded on the agent running `koto session flush` and then `koto next` without evidence. `scripts/run-evals.sh --all` comes back fully graded and the results table is in the pull request description.
-- [ ] A test collects every `code` the tests of the earlier units produce and finds each in `docs/reference/error-codes.md` with a non-empty meaning and a non-empty next step; it also asserts the six codes above are six different values and that every failing case asserts exit status 3.
+- [ ] A test collects every `code` the tests of the earlier units produce and finds each in `docs/reference/error-codes.md` with a non-empty meaning and a non-empty next step; it also asserts the six codes above are six different values and that every failing case other than the exit-2 usage error asserts exit status 3.
 - [ ] `docs/guides/cloud-sync-setup.md` describes the refusal on a wrong store, the owed record and `koto session flush`, and no longer says bucket failures are non-fatal.
 - [ ] A draft of the release notes is in the pull request description: what changes for a caller that treats exit 0 as pushed, the six codes, and the two flags.
 - [ ] `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` and `cargo test --test doc_names` pass.
@@ -296,7 +296,7 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 - [ ] The tag of the release is created after those merges; comparing merge and tag times shows it.
 - [ ] The release notes carry the text drafted in the skills unit.
 - [ ] On the released binary, in a scratch home against the fake bucket or a throwaway local endpoint, the reproduction from the exploration is re-run: a cloud-origin session ticked by a local-backend process is refused with `store_mismatch` and its local copy is intact.
-- [ ] koto#671, koto#672, koto#691, koto#667, koto#647, koto#473, koto#370, koto#378 and koto#681 are each re-checked against the released binary and closed with a one-line comment naming the pull request that fixed them, or left open with what remains.
+- [ ] koto#671, koto#672, koto#691, koto#667, koto#647, koto#473, koto#370, koto#378, koto#681 and koto#657 are each re-checked against the released binary and closed with a one-line comment naming the pull request that fixed them, or left open with what remains.
 
 **Dependencies**: Blocked by <<ISSUE:1>>, <<ISSUE:2>>, <<ISSUE:9>>
 
@@ -350,7 +350,8 @@ same shared file. Unit 9 follows both, and unit 10 closes the work.
 
 The critical path is 3, 4, 6, then 7 or 8, then 9, then 10.
 
-Nothing from units 4 to 8 is released until unit 10, and unit 10 doesn't tag
+Nothing from units 4, 6, 7 and 8 is released until unit 10 (unit 5 changes no
+behaviour and can be released as it merges), and unit 10 doesn't tag
 until the pull requests from units 1 and 2 are merged. Unit 10 is also where
 the issues this work answers are re-checked against the released binary and
 closed.

@@ -154,7 +154,8 @@ consults. Two places compare it with the header:
   rewrite, cleanup and relocate.
 
 Both return a typed `StoreMismatch { recorded, resolved }` error. The header
-read is the one bounded-line read `read_header_line` already does, so the
+read is the first line of the content the append path has already loaded
+(`prepare_append`'s tail), so the
 check costs no request and no extra file read on the append path.
 
 The CLI adds `refuse_if_store_mismatch(name)` at the top of `run()`'s
@@ -358,7 +359,7 @@ before the local apply (as `mark_owed_before_write` does for keys) and
 cleared class by class when the bucket's response confirms the object.
 Context keys stay in their existing file. One function,
 `owed(session) -> Vec<OwedObject>`, unions the two files and the summary
-flag; it is the only source for the error object's `owed` list, for
+flag, which stays where it is and is reported as the `summary` class; it is the only source for the error object's `owed` list, for
 `koto status`, and for the removal check in Decision 6. The version record
 is marked owed whenever any other required class is, because it describes
 them.
