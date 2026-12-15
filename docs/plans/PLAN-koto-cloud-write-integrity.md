@@ -337,7 +337,7 @@ graph TD
     class I4,I6,I7,I8,I9,I10 blocked
 ```
 
-**Legend**: Green = done, Blue = ready, Yellow = blocked.
+**Legend**: Green = done, Blue = ready, Yellow = blocked
 
 ## Implementation Sequence
 
