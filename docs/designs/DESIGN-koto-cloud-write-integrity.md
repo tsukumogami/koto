@@ -815,7 +815,78 @@ Deliverables:
 
 ## Security Considerations
 
-Not written yet: a later /design phase replaces this line.
+This design changes when koto talks to a bucket and what it prints when it
+can't. It adds no dependency, no new network destination and no new
+credential.
+
+**Which bucket koto contacts.** The store guard compares the bucket a
+session's header names with the bucket the process resolved; it never uses
+the header's value to make a request. Every request still goes to the bucket
+in the process's own configuration, with the process's own credentials. A
+header altered on disk, or pulled from a bucket another party can write to,
+can therefore cause a refusal but can't redirect a write, a delete or a
+credential to a bucket of its choosing. The removal changes keep this
+property: `delete_remote_session_checked` deletes under the session's home
+prefix in the configured bucket and keeps its existing ownership check.
+
+**The default bucket name.** Removing the fallback to a bucket named
+`koto-sessions` closes an exposure that exists today: a process with cloud
+credentials and no bucket setting would write session logs, which hold
+evidence and context an agent submitted, to a globally named bucket that
+someone else may own on a shared endpoint. After this change that process
+makes no request.
+
+**What the error objects disclose.** The new objects print bucket names,
+session names, state names and context keys on stdout, where callers log
+them. All of these already appear in koto's output and stderr warnings. The
+`error` text must be composed by koto and must not embed the client
+library's raw error, which can contain request URLs and header values; the
+`reason` field carries one of two fixed words. The implementation checks
+this with a test that fails a request with a 403 and asserts the object
+holds no credential-shaped string and no query string.
+
+**The override flag.** `--allow-store-mismatch` lets a process write to a
+cloud session's local copy with no bucket involved, which is the behaviour
+this work otherwise removes. The risks are habit (an agent or script adding
+it to every command) and concealment. It can't be set by environment or
+configuration, so it has to appear in the command line that a hook, a skill
+or a shell history shows; each use appends a `store_exception_recorded`
+event that other hosts see once the log is pushed; and the write is listed
+as owed until a correctly configured process pushes it. It grants nothing a
+user with write access to the session directory doesn't already have. It
+isn't accepted by removal commands, so it can't be used to delete the only
+confirmed-local copy while skipping the bucket.
+
+**Local files as trust anchors.** The owed record, the version lock and the
+header are files in the session directory. Someone who can write there can
+clear the owed record and make koto believe a push happened, or edit the
+header to defeat the guard. That is the same access that lets them edit the
+log itself, so no boundary is crossed; the files are created with the mode
+of their sibling files and under the existing lock discipline. koto doesn't
+treat the owed record as evidence about the bucket for any purpose other
+than deciding whether to push and whether to remove the local copy, and an
+emptied record at worst reproduces today's behaviour.
+
+**Availability.** A bucket that is down or rejecting credentials now stops
+every writing command on its sessions. Anyone able to degrade the bucket or
+revoke a credential can halt runs that depend on it, where today those runs
+would continue locally and diverge. Stopping is the intended trade: a halted
+run is visible and recoverable, a diverged one isn't. `--offline` is the
+way through for a person who accepts the divergence. No retry is added, so
+a failing bucket doesn't receive more traffic than a working one.
+
+**Not applicable.** The design downloads and executes nothing: objects
+pulled from the bucket are session logs and context content that koto
+already parses, and no parsing path changes. It needs no permission koto
+doesn't already use: the same directory, the same bucket operations (list,
+get, put, delete).
+
+**Residual risk.** A local log written by a wrong-store process before this
+ships is pushed by the first correct command. If that log was written by
+something that shouldn't have had the session at all, its events reach the
+bucket then. They are attributable (each event records its writer) and the
+conflict path applies if another host advanced meanwhile, but koto doesn't
+quarantine them.
 
 ## Consequences
 
