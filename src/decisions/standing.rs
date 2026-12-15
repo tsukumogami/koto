@@ -154,6 +154,17 @@ const SCAN_WORKERS: usize = 16;
 /// distant bucket's round trips added up to most of a minute (koto#954).
 const SWEEP_WORKERS: usize = 64;
 
+/// Set once a read in this process swept every local session's aimed area
+/// because the bucket's index of aimed records isn't marked complete.
+static SWEPT_UNINDEXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a read in this process had to sweep every local session's aimed
+/// area for want of a complete index, so the command can start the
+/// backfill that lets later reads skip the sweep (koto#954).
+pub fn swept_without_index() -> bool {
+    SWEPT_UNINDEXED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Run `jobs` with [`SCAN_WORKERS`] threads at most, returning each result
 /// with its job, in the jobs' order. Each job is one session's bucket read,
 /// so it also reports them to a read's deadline, which names the sessions
@@ -371,6 +382,7 @@ impl Index {
                 // those are listed; otherwise every local session is.
                 if !Self::read_index(cloud, &local, &mut got, &asked.targets) {
                     got.swept = true;
+                    SWEPT_UNINDEXED.store(true, std::sync::atomic::Ordering::Relaxed);
                     let jobs: Vec<String> = local
                         .iter()
                         .filter(|s| !got.full.contains_key(*s) && !got.aimed.contains_key(*s))

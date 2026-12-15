@@ -198,6 +198,10 @@ pub(crate) const AIMED_INDEX_ROOT: &str = "koto-aimed/";
 /// pointer has no records, and sweeps as before.
 pub(crate) const AIMED_INDEX_COMPLETE: &str = "koto-aimed/_complete";
 
+/// How many listings and pointer writes [`CloudBackend::backfill_aimed_index`]
+/// keeps in flight.
+const BACKFILL_WORKERS: usize = 64;
+
 /// What [`CloudBackend::backfill_aimed_index`] found and wrote.
 #[derive(Debug, Default, serde::Serialize)]
 pub(crate) struct AimedBackfill {
@@ -3717,9 +3721,21 @@ impl CloudBackend {
 
     /// Write the index pointer of every aimed record in the bucket, every
     /// workspace's, then [`AIMED_INDEX_COMPLETE`], so readers trust the
-    /// index from then on. Create-only throughout, so a second run writes
-    /// nothing new. Any failure stops before the marker.
+    /// index from then on. Create-only throughout, so a second run, or two
+    /// at once, writes nothing new. Any failure stops before the marker.
+    ///
+    /// It is safe while other sessions write: every koto since the index
+    /// began (0.45.0) puts a record's pointer before the record, so a
+    /// record this run's listing misses already has its pointer. A koto
+    /// older than that, still writing aimed records to the bucket after the
+    /// marker lands, would leave records the index never names.
+    ///
+    /// Each workspace's sessions are listed, then every session's aimed
+    /// area and the pointers to write [`BACKFILL_WORKERS`] at a time, so a
+    /// bucket of thousands of sessions takes seconds rather than one
+    /// request after another (koto#954).
     pub(crate) fn backfill_aimed_index(&self) -> anyhow::Result<AimedBackfill> {
+        use crate::decisions::in_parallel;
         self.refuse_if_read_only("backfilling the index of aimed decisions")?;
         let list = |prefix: String, delimiter: Option<String>| {
             self.bucket.list(prefix.clone(), delimiter).map_err(|e| {
@@ -3739,31 +3755,39 @@ impl CloudBackend {
                 .collect())
         };
         let mut done = AimedBackfill::default();
-        for workspace in below("")?.into_iter().filter(|p| is_workspace_prefix(p)) {
-            done.workspaces += 1;
-            for session in below(&format!("{workspace}/"))? {
-                let aimed = format!("{workspace}/{session}/ctx/koto/aimed/");
-                for obj in list(aimed.clone(), None)?
+        let workspaces: Vec<String> = below("")?
+            .into_iter()
+            .filter(|p| is_workspace_prefix(p))
+            .collect();
+        done.workspaces = workspaces.len();
+        let mut sessions: Vec<(String, String)> = Vec::new();
+        let named = in_parallel(&workspaces, BACKFILL_WORKERS, |w| below(&format!("{w}/")));
+        for (workspace, names) in workspaces.iter().zip(named) {
+            sessions.extend(names?.into_iter().map(|s| (workspace.clone(), s)));
+        }
+        let areas = in_parallel(&sessions, BACKFILL_WORKERS, |(workspace, session)| {
+            let aimed = format!("{workspace}/{session}/ctx/koto/aimed/");
+            Ok::<_, anyhow::Error>(
+                list(aimed.clone(), None)?
                     .iter()
                     .flat_map(|p| p.contents.iter())
-                {
-                    let Some((target, record)) = obj
-                        .key
-                        .strip_prefix(&aimed)
-                        .and_then(|rest| rest.split_once('/'))
-                    else {
-                        continue;
-                    };
-                    if target.is_empty() || record.is_empty() || record.contains('/') {
-                        continue;
-                    }
-                    done.records += 1;
-                    let pointer =
-                        format!("{AIMED_INDEX_ROOT}{target}/{workspace}/{session}/{record}");
-                    if self.put_pointer(&pointer).map_err(anyhow::Error::msg)? {
-                        done.written += 1;
-                    }
-                }
+                    .filter_map(|obj| {
+                        let (target, record) = obj.key.strip_prefix(&aimed)?.split_once('/')?;
+                        (!target.is_empty() && !record.is_empty() && !record.contains('/')).then(
+                            || format!("{AIMED_INDEX_ROOT}{target}/{workspace}/{session}/{record}"),
+                        )
+                    })
+                    .collect::<Vec<String>>(),
+            )
+        });
+        let mut pointers = Vec::new();
+        for area in areas {
+            pointers.extend(area?);
+        }
+        done.records = pointers.len();
+        for put in in_parallel(&pointers, BACKFILL_WORKERS, |p| self.put_pointer(p)) {
+            if put.map_err(anyhow::Error::msg)? {
+                done.written += 1;
             }
         }
         self.put_pointer(AIMED_INDEX_COMPLETE)

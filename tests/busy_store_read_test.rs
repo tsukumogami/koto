@@ -275,13 +275,116 @@ fn scale_probe_owner_reads_on_a_busy_store() {
     let busy = busy_store(sessions);
     eprintln!("set up {sessions} unrelated sessions in {:?}", t.elapsed());
     busy.s3.set_latency(latency);
-    for round in 0..2 {
+    let cpu = || {
+        // SAFETY: getrusage fills the struct it is handed.
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut u) };
+        let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        secs(u.ru_utime) + secs(u.ru_stime)
+    };
+    let open_args = open_args(&busy.top);
+    let list_args = ["decisions", "list", "mine1", "--kind=escalate"];
+    let timed_cpu = |label: &str, args: &[&str]| {
         busy.s3.clear_requests();
-        let (open, list) = read_both(&busy, 1);
+        let before = cpu();
+        let (out, took) = timed(&busy.home, args);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
         eprintln!(
-            "round {round}: decisions open {open:?}, decisions list --kind=escalate {list:?}, \
-             {} requests for both",
+            "{label}: wall {took:?}, cpu {:.2}s, {} requests",
+            cpu() - before,
             busy.s3.requests().len()
         );
+        out
+    };
+    for round in 0..2 {
+        let open = timed_cpu(&format!("round {round} decisions open"), &open_args);
+        assert_eq!(identities(&open.json()).len(), 2, "{}", open.stdout);
+        let list = timed_cpu(
+            &format!("round {round} decisions list --kind=escalate"),
+            &list_args,
+        );
+        assert!(list.stdout.contains("q-top"), "{}", list.stdout);
     }
+    timed_cpu(
+        "decisions backfill-aimed-index",
+        &["decisions", "backfill-aimed-index"],
+    );
+    let list = timed_cpu("after backfill: decisions list --kind=escalate", &list_args);
+    assert!(list.stdout.contains("q-top"), "{}", list.stdout);
+}
+
+/// The key that marks the bucket's index of aimed records complete.
+const AIMED_INDEX_COMPLETE: &str = "koto-aimed/_complete";
+
+/// Listings of some session's `koto/aimed/` area in what the bucket
+/// recorded: one per session the escalate list sweeps.
+fn aimed_area_listings(s3: &FakeS3) -> usize {
+    s3.requests()
+        .iter()
+        .filter(|r| {
+            r.list_prefix
+                .as_deref()
+                .is_some_and(|p| p.ends_with("/ctx/koto/aimed/"))
+        })
+        .count()
+}
+
+/// A list on a bucket whose aimed index isn't marked complete answers
+/// from the sweep of every local session's aimed area and says on stderr
+/// that the index is missing, naming the command that builds it; once the
+/// backfill has run, the same list reads only the index and the sessions
+/// it names, with the same answer and no such line.
+#[test]
+fn a_list_that_has_to_sweep_names_the_backfill_and_the_backfill_ends_the_sweep() {
+    let busy = busy_store(40);
+    assert!(busy.s3.object(AIMED_INDEX_COMPLETE).is_none());
+    let list = ["decisions", "list", "mine1", "--kind=escalate"];
+
+    busy.s3.clear_requests();
+    let swept = busy.home.run(&list);
+    assert_eq!(swept.code, Some(0), "{}\n{}", swept.stdout, swept.stderr);
+    assert!(swept.stdout.contains("q-top"), "{}", swept.stdout);
+    assert!(
+        aimed_area_listings(&busy.s3) > 40,
+        "the first list didn't sweep: {} aimed listings",
+        aimed_area_listings(&busy.s3)
+    );
+    assert!(
+        swept
+            .stderr
+            .contains("run `koto decisions backfill-aimed-index` once"),
+        "{}",
+        swept.stderr
+    );
+
+    let backfill = busy.home.run(&["decisions", "backfill-aimed-index"]);
+    assert_eq!(
+        backfill.code,
+        Some(0),
+        "{}\n{}",
+        backfill.stdout,
+        backfill.stderr
+    );
+    assert!(busy.s3.object(AIMED_INDEX_COMPLETE).is_some());
+
+    busy.s3.clear_requests();
+    let indexed = busy.home.run(&list);
+    assert_eq!(
+        indexed.code,
+        Some(0),
+        "{}\n{}",
+        indexed.stdout,
+        indexed.stderr
+    );
+    assert_eq!(indexed.stdout, swept.stdout);
+    assert!(
+        aimed_area_listings(&busy.s3) < 5,
+        "the list after the backfill still swept: {} aimed listings",
+        aimed_area_listings(&busy.s3)
+    );
+    assert!(
+        !indexed.stderr.contains("backfill-aimed-index"),
+        "{}",
+        indexed.stderr
+    );
 }
