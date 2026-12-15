@@ -1025,7 +1025,8 @@ addressee passing up an older session's question counts that session's successor
 or `to`. The raiser's run is counted whoever records the pass-up. The count and the write are
 serialized on this host by an exclusive `flock` on a file under the koto root
 (`person-limit/<sha256 of the run's earliest session id>`), taken before the count and held until
-the write returns. A writer waits at most five seconds for it; a lock still held then, or one that
+the write returns. A writer waits at most three seconds for it, so this wait and the manifest-lock wait
+after it stay inside the ten seconds a caller gives a write; a lock still held then, or one that
 can't be taken, refuses the command with a message naming the lock file and the run, and nothing
 is written. The writer that takes the lock stamps its pid and the time into the file, so the
 refusal also names the pid holding it and for how long. The lock files are never removed: each

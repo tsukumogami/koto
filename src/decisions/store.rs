@@ -425,13 +425,17 @@ pub(super) fn under_session_lock<T>(
         .map_err(|e| DecisionError::new("decision_write_failed", format!("{e:#}")))?;
     match locked {
         Ok(written) => written,
-        Err(held) => Err(DecisionError::new(
-            codes::STORE_LOCK_HELD,
-            format!(
-                "nothing was written in '{session}': {held}. Every decision and context write \
-                 in a session takes this lock; run the command again once that one ends"
-            ),
-        )),
+        Err(held) => Err(DecisionError {
+            lock_held: Some(held.to_string()),
+            ..DecisionError::new(
+                codes::STORE_LOCK_HELD,
+                format!(
+                    "nothing was written in '{session}': {held}. Every decision and context \
+                     write in a session takes this lock; run the command again once that one \
+                     ends"
+                ),
+            )
+        }),
     }
 }
 

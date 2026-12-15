@@ -435,8 +435,19 @@ pub fn run_ids(backend: &Backend, raiser: &str, raiser_id: &str) -> Run {
 pub const PERSON_LIMIT_LOCKS_DIR: &str = "person-limit";
 
 /// How long a writer waits for another writer of the same run to release
-/// the limit's lock before it refuses.
-pub const PERSON_LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// the limit's lock before it refuses. A record that escalates to a person
+/// holds this lock while it then waits on the session's manifest lock
+/// ([`super::store::LOCK_WAIT`]), so the two waits add up, and together they
+/// stay inside the ten seconds a caller such as `shirabe question attempt`
+/// gives a write (koto#938).
+pub const PERSON_LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The person-limit wait and the manifest-lock wait after it, end to end,
+/// leave at least a second of a caller's ten for the write itself.
+const _: () = assert!(
+    PERSON_LIMIT_LOCK_WAIT.as_secs() + super::store::LOCK_WAIT.as_secs() <= 9,
+    "the person-limit and manifest-lock waits must leave a second of a caller's ten"
+);
 
 /// The limit's lock on one run, held until dropped.
 pub struct LimitLock {

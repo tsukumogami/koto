@@ -352,10 +352,7 @@ fn record_judgment(
         gate_pass::record(backend, &prepared)
     })();
     if let Err(e) = written {
-        eprintln!(
-            "warning: the dispute in '{name}' wasn't recorded as a decision: {}",
-            e.message
-        );
+        eprintln!("{}", e.after_event_warning(name, "dispute"));
     }
 }
 

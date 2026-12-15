@@ -224,6 +224,7 @@ impl Check {
             code: super::codes::PROMPT_UNVERIFIED,
             field: Some("prompt".to_string()),
             message: self.message(pointer),
+            lock_held: None,
         }
     }
 

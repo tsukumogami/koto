@@ -307,6 +307,10 @@ A decision write (`koto decisions record`, and the other decision commands that 
 
 The holder's pid, the koto subcommand it was running and how long it has held the lock come from a stamp the holder writes into the lock file; a holder that left no stamp is named by the lock alone. Run the command again once the holder ends. If the same pid keeps holding the lock, that command is stuck: tell the user which pid and command it is.
 
+The same wait ends the same way in the other commands that write a decision, always with exit 3 and nothing written, so running the same command again is the remedy there too. `koto decider answer` refuses with `store_lock_held` in its own error shape. `koto next --to` past a gate it records a pass for refuses with `persistence_error`, its message the one above.
+
+Two commands write their own event first and the decision after it: `koto decisions record --with-data` (the choice) and `koto disputes record` (the dispute). When the lock is still held at the decision, the command still succeeds and prints a warning on stderr that the choice or dispute was recorded and the decision wasn't. Don't run that command again: it would record the choice or dispute a second time. The warning says how to add the decision on its own.
+
 ---
 
 ## Session configuration refusals

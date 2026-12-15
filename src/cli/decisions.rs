@@ -310,6 +310,7 @@ fn check_link(backend: &Backend, raiser: &str, link: &str, command: &str) {
             message: format!(
                 "links_to '{link}' resolves to no question in {looked}{note}; nothing was written"
             ),
+            lock_held: None,
         },
     );
 }
@@ -737,10 +738,7 @@ pub fn record_choice_judgment(
         gate_pass::record(backend, &prepared)
     })();
     if let Err(e) = written {
-        eprintln!(
-            "warning: the choice recorded in '{name}' wasn't recorded as a decision: {}",
-            e.message
-        );
+        eprintln!("{}", e.after_event_warning(name, "choice"));
     }
 }
 
@@ -784,10 +782,12 @@ pub fn directed_gate_pass(
             )
         })
         .unwrap_or_else(|e| {
-            let code = if e.code == codes::DECIDER_MISSING {
-                NextErrorCode::DeciderMissing
-            } else {
-                NextErrorCode::InvalidDecision
+            let code = match e.code {
+                codes::DECIDER_MISSING => NextErrorCode::DeciderMissing,
+                // Recording the refusal hit a held lock or a failed write:
+                // exit 3, as the tick's own write would.
+                codes::STORE_LOCK_HELD | "decision_write_failed" => NextErrorCode::PersistenceError,
+                _ => NextErrorCode::InvalidDecision,
             };
             let err = NextError {
                 code,
@@ -1801,6 +1801,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                          citing it: {e}",
                         p.display()
                     ),
+                    lock_held: None,
                 },
             ),
         }
