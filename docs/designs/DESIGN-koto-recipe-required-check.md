@@ -369,7 +369,37 @@ runs and `validate` waits on it.
 
 ## Security Considerations
 
-Not written yet: a later /design phase replaces this line.
+**Author-controlled input.** The recipe step now hands
+`.tsuku-recipes/koto.toml`, which a pull request author controls, to
+`tsuku validate`. That is an offline parse: nothing is downloaded and no
+recipe step runs, so a hostile recipe can at most make the parse fail, which
+fails the step. The self-check's temporary file holds a fixed byte string the
+script writes itself, sits outside the work tree, and is removed by an EXIT
+trap on every exit path.
+
+**Execution in the validate job.** The `validate` job gains a checkout and
+runs `scripts/ci/check-needs.sh` from the pull request's tree. On a
+`pull_request` event the workflow file already comes from the pull request,
+so an author could rewrite the inline rule today; moving it into a script
+adds no new reach. The job has no secrets and no write token, and the
+cloud-integration job, the only one with secrets, is unchanged. The values
+interpolated into the step's command line are GitHub's job results (`success`,
+`failure`, `cancelled`, `skipped`) and a boolean expression, never
+author-written text, so there's no expression-injection path. A later edit
+that weakens the script or the recipe step adds or removes a line the
+reservation check matches under `scripts/ci/`, which routes it to a person.
+
+**Supply chain.** tsuku still arrives through the setup-tsuku action pinned by
+commit SHA. The new checkout uses `actions/checkout@v4`, the reference every
+other job in this workflow already uses. No new tool or download is added.
+
+**Data exposure.** None. The script prints job names and results, which are
+already public on the repository's checks page.
+
+**Residual risk.** A tag-pinned checkout action, as elsewhere in the file, and
+the existing fork limitation (cloud-integration reporting success without
+secrets) remain. Neither is introduced or widened here, and neither needs
+escalation.
 
 ## Consequences
 
