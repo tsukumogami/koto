@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   Two shell fragments in koto's CI turn a missing check into a pass. The
   pull-request branch of scripts/ci/tsuku-distributed-install.sh calls
@@ -8,14 +8,31 @@ problem: |
   with `|| echo`. The `validate` job's Check results step accepts any
   cloud-integration result except `failure`, so a skipped or cancelled run
   goes through without a word.
+decision: |
+  The recipe step checks that tsuku and the recipe are present, proves the
+  validator rejects a file that isn't TOML, then runs `tsuku validate
+  --strict .tsuku-recipes/koto.toml` with no fallback, naming the recipe
+  path on every failure. The aggregate rule moves into
+  scripts/ci/check-needs.sh, which knows the six needed jobs, accepts only
+  `success` except a cloud-integration skip on a draft pull request, and
+  reports that exemption as a notice and a step-summary line. A new
+  static-checks entry runs its test on every pull request.
+rationale: |
+  A script is the only form of the rule that can be tested outside Actions,
+  and passing literal `needs.<job>.result` arguments keeps the reservation
+  check working unchanged. Keeping the draft skip and naming it avoids
+  touching the secrets-using cloud job, the check names and branch
+  protection. The validator self-check is what stops the recipe step from
+  silently passing again if tsuku's command ever changes.
 upstream: docs/prds/PRD-koto-recipe-required-check.md
+decision_provenance: inline-resolved
 ---
 
 # DESIGN: CI checks that can't pass without running
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
