@@ -285,3 +285,186 @@ fn a_record_opens_no_other_session() {
         run.stderr
     );
 }
+
+/// One state with a failing, overridable command gate in front of `done`.
+const GATED: &str = r#"---
+name: gated
+version: "1.0"
+initial_state: work
+states:
+  work:
+    gates:
+      ci:
+        type: command
+        command: "exit 1"
+    transitions:
+      - target: done
+  done:
+    terminal: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.
+"#;
+
+/// A local home with workflow `g` blocked on its gate, the path of its
+/// manifest lock and the path of its event log.
+fn home_with_blocked_gate() -> (FakeS3, Home, PathBuf, PathBuf) {
+    let s3 = FakeS3::start(BUCKET);
+    let home = Home::new(&s3, "machine-a");
+    let template = home.ws.join("gated.md");
+    std::fs::write(&template, GATED).unwrap();
+    let limit = Duration::from_secs(60);
+    let init = run_bounded(
+        &home,
+        &[],
+        &["init", "g", "--template", template.to_str().unwrap()],
+        limit,
+    );
+    assert_eq!(init.code, Some(0), "{}\n{}", init.stdout, init.stderr);
+    let tick = run_bounded(&home, &[], &["next", "g"], limit);
+    assert!(tick.code.is_some(), "{}", tick.stderr);
+    let dir = run_bounded(&home, &[], &["session", "dir", "g"], limit);
+    assert_eq!(dir.code, Some(0), "{}", dir.stderr);
+    let dir = PathBuf::from(dir.stdout.trim());
+    std::fs::create_dir_all(dir.join("ctx")).unwrap();
+    (
+        s3,
+        home,
+        dir.join("ctx/manifest.lock"),
+        dir.join("koto-g.state.jsonl"),
+    )
+}
+
+/// The types of the events in the log at `log`, in order.
+fn event_types(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["type"].as_str().unwrap_or_default().to_string()
+        })
+        .collect()
+}
+
+/// A `koto next --to` past an unmet gate records the gate pass with its
+/// transition. Behind a held manifest lock it refuses with exit 3, a wait
+/// to sit out, not exit 2, which tells an agent to change its input, and
+/// appends nothing.
+#[test]
+fn a_to_past_a_gate_behind_a_held_lock_exits_3_and_appends_nothing() {
+    let (_s3, home, lock, log) = home_with_blocked_gate();
+    let before = event_types(&log);
+    let holder = Holder::hold(&lock, "koto context add");
+    let wait = [("KOTO_TEST_DECISION_LOCK_WAIT_MS", "1500")];
+    let to = ["next", "g", "--to", "done", "--no-cleanup"];
+
+    let run = run_bounded(&home, &wait, &to, Duration::from_secs(20));
+    assert_eq!(run.code, Some(3), "{}\n{}", run.stdout, run.stderr);
+    let out: serde_json::Value = serde_json::from_str(run.stdout.trim())
+        .unwrap_or_else(|e| panic!("no JSON refusal ({e}): {}\n{}", run.stdout, run.stderr));
+    assert_eq!(out["error"]["code"], "persistence_error", "{out}");
+    let message = out["error"]["message"].as_str().unwrap();
+    assert!(message.contains("nothing was written"), "{message}");
+    assert!(
+        message.contains(&format!("pid {}", holder.pid)),
+        "{message}"
+    );
+    assert_eq!(
+        event_types(&log),
+        before,
+        "the refused --to appended an event"
+    );
+
+    drop(holder);
+    let run = run_bounded(&home, &[], &to, Duration::from_secs(60));
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(event_types(&log).contains(&"directed_transition".to_string()));
+}
+
+/// `koto decisions record --with-data` appends its choice event before it
+/// writes the choice's decision. When the lock is held at the decision, the
+/// command keeps its output and says the choice was recorded and the
+/// decision wasn't, and that running it again would record the choice
+/// twice: it never tells the agent to run it again.
+#[test]
+fn a_choice_recorded_before_a_held_lock_says_not_to_run_it_again() {
+    let (_s3, home, lock, log) = home_with_blocked_gate();
+    let holder = Holder::hold(&lock, "koto context add");
+    let wait = [("KOTO_TEST_DECISION_LOCK_WAIT_MS", "1500")];
+    let data = r#"{"choice":"keep the gate","rationale":"it is right"}"#;
+
+    let run = run_bounded(
+        &home,
+        &wait,
+        &["decisions", "record", "g", "--with-data", data],
+        Duration::from_secs(20),
+    );
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let out: serde_json::Value = serde_json::from_str(run.stdout.trim()).unwrap();
+    assert_eq!(out["decisions_recorded"], 1, "{out}");
+    for part in [
+        "the choice was recorded in 'g', but not as a decision",
+        &format!("pid {}", holder.pid),
+        "Don't run the command again",
+    ] {
+        assert!(
+            run.stderr.contains(part),
+            "missing {part:?}: {}",
+            run.stderr
+        );
+    }
+    assert!(
+        !run.stderr.contains("nothing was written"),
+        "{}",
+        run.stderr
+    );
+    let choices = event_types(&log)
+        .into_iter()
+        .filter(|t| t == "decision_recorded")
+        .count();
+    assert_eq!(choices, 1, "the choice is in the log once");
+}
+
+/// `koto disputes record` appends its dispute before its decision, and
+/// says the same as a choice does when the lock is held at the decision.
+#[test]
+fn a_dispute_recorded_before_a_held_lock_says_not_to_run_it_again() {
+    let (_s3, home, lock, log) = home_with_blocked_gate();
+    let holder = Holder::hold(&lock, "koto context add");
+    let wait = [("KOTO_TEST_DECISION_LOCK_WAIT_MS", "1500")];
+
+    let run = run_bounded(
+        &home,
+        &wait,
+        &[
+            "disputes", "record", "g", "--gate", "ci", "--rule", "r1", "--reason", "wrong", "--by",
+            "agent",
+        ],
+        Duration::from_secs(20),
+    );
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    for part in [
+        "the dispute was recorded in 'g', but not as a decision",
+        &format!("pid {}", holder.pid),
+        "Don't run the command again",
+    ] {
+        assert!(
+            run.stderr.contains(part),
+            "missing {part:?}: {}",
+            run.stderr
+        );
+    }
+    let disputes = event_types(&log)
+        .into_iter()
+        .filter(|t| t == "finding_disputed")
+        .count();
+    assert_eq!(disputes, 1, "the dispute is in the log once");
+}

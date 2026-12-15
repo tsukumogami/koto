@@ -1968,3 +1968,58 @@ fn an_answer_is_recorded_while_another_tick_holds_the_lock() {
     let out = run(&h, "auto");
     assert_eq!(state_of(&out), "done", "{}", out);
 }
+
+/// An answer behind a session's held manifest lock is refused with
+/// `store_lock_held` and exit 3, a wait to sit out rather than an answer
+/// to change, and appends nothing (koto#938).
+#[test]
+fn an_answer_behind_a_held_manifest_lock_exits_3() {
+    use std::io::BufRead;
+    let h = harness(&check_template(&criterion("r", "veto")), SLICE);
+    h.stub.push(Reply::status(401));
+    run(&h, "auto");
+    let before = h.events().len();
+    let ctx = h.session_dir().join("ctx");
+    std::fs::create_dir_all(&ctx).unwrap();
+    let mut holder = std::process::Command::new("perl")
+        .arg("-e")
+        .arg(
+            r#"use Fcntl qw(:flock);
+               open(my $h, "+>", $ARGV[0]) or die "open: $!";
+               flock($h, LOCK_EX) or die "flock: $!";
+               $| = 1;
+               print "held\n";
+               sleep 300;"#,
+        )
+        .arg(ctx.join("manifest.lock"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("perl runs");
+    let mut line = String::new();
+    std::io::BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "held");
+
+    let mut cmd = gate_passer(&h);
+    cmd.env("KOTO_TEST_DECISION_LOCK_WAIT_MS", "1500");
+    cmd.args([
+        "decider",
+        "answer",
+        WF,
+        "--gate",
+        "comments",
+        "--criterion",
+        "r",
+        "--answer",
+        "pass",
+    ]);
+    let out = cmd.output().unwrap();
+    let _ = holder.kill();
+    let _ = holder.wait();
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let body = json_out(&out);
+    assert_eq!(body["error"]["code"], "store_lock_held", "{}", body);
+    assert_eq!(body["command"], "decider answer");
+    assert_eq!(h.events().len(), before, "nothing appended");
+}
