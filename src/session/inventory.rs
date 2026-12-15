@@ -119,9 +119,11 @@ pub struct StepEntry {
 pub struct Steps {
     /// False when part of the log, or all of it, couldn't be read.
     pub complete: bool,
-    /// Why the read is incomplete: `unreadable` when no event could be read
-    /// at all, otherwise the code of the [`LogBreak`] where the read
-    /// stopped. Absent when `complete` is true.
+    /// Why the read is incomplete: `unreadable` when the session directory
+    /// is missing or a symlink, or the log or its header can't be read,
+    /// otherwise the code of the [`LogBreak`] where the read stopped (which
+    /// may leave no entries, when the first event is the broken line).
+    /// Absent when `complete` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     /// What was read, which may be nothing.
@@ -163,7 +165,7 @@ pub fn inspect_with_steps(
 }
 
 /// The states `events` moved a session into, oldest first.
-pub fn steps_of(events: &[Event]) -> Vec<StepEntry> {
+fn steps_of(events: &[Event]) -> Vec<StepEntry> {
     events
         .iter()
         .filter_map(|e| match &e.payload {

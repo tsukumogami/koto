@@ -2319,6 +2319,11 @@ pub fn list_rows(
 /// `koto session list` with `--steps`: their first two words, past a global
 /// `--workspace` and its value, are `session list`, and `--steps` is among
 /// the rest.
+///
+/// `parse_app` asks this before clap prints a usage error, because under
+/// `--steps` a refusal must be one JSON object on stderr and clap only
+/// renders text. `--workspace` is the one flag that goes before the verb,
+/// so it is the only one skipped.
 pub(super) fn names_list_steps(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
     let mut words = Vec::new();
     let mut args = args.into_iter().map(|a| a.to_string_lossy().into_owned());
