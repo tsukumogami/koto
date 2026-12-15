@@ -200,9 +200,11 @@ such option on the command, no configuration file, environment variable or
 default produces the override. An overridden command makes no request to any
 bucket.
 
-**R4.** Read-only commands are not refused under R1 and write nothing. When a
-read-only command serves a cloud session from a process that resolved another
+**R4.** Read-only commands are not refused under R1 and write nothing. When
+`koto status` serves a cloud session from a process that resolved another
 store, its JSON output says that the answer comes from the local copy only.
+Read-only commands whose stdout is the stored content itself or a bare list
+keep that output unchanged.
 
 **R5.** A project configuration file that sets session options without naming a
 backend leaves the backend as the other configuration sources resolved it.
@@ -260,10 +262,13 @@ object carries the applied flag and the owed list as in R7.
 without the bucket. With it, the command makes no request to the bucket even
 when the bucket is reachable, applies its write on this host, exits 0, and its
 output says the write is local and lists what is owed. The log records that
-the write was made offline. The option is accepted by every writing command,
-including the one that starts a session, where it also skips the existence
-check of R20. With no such option on the command, no configuration file,
-environment variable or default produces this behaviour.
+the write was made offline. The option is accepted by every writing command
+except those that remove a session, including the one that starts a session,
+where it also skips the existence check of R20. A removal has nothing to keep
+owed, so a removal command given the offline option or the override of R3 is
+refused as a usage error and removes nothing. With no such option on the
+command, no configuration file, environment variable or default produces this
+behaviour.
 
 **R14.** The offline option of R13 and the override of R3 are separate. The
 offline option doesn't lift R1: a process that resolved another store is still
@@ -400,8 +405,12 @@ The wrong store:
 - [ ] The mismatched command with only the offline option fails with the
   store-mismatch `code`. (R14)
 - [ ] In the mismatched process, `koto status`, `koto context get` and
-  `koto context list` exit 0, mark their JSON answer as local-only, and leave
-  the session directory byte-identical. (R4)
+  `koto context list` exit 0 and leave the session directory byte-identical;
+  `koto status` marks its JSON answer as local-only, and the other two print
+  what they print at v0.50.0. (R4)
+- [ ] `koto session cleanup` given the offline option, and given the
+  override, exits non-zero as a usage error and leaves the local copy and the
+  bucket's copy in place. (R13)
 - [ ] With `cloud` set at user level and a project file whose `[session]`
   table has no backend key, a new session's record names the bucket. (R5)
 - [ ] With the cloud backend selected and no bucket set, `koto init`,
