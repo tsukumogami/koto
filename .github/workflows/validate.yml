@@ -6,6 +6,20 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     branches: [main]
+  # A hand-triggered run, for showing the download retries work: with
+  # inject-download-failure on, every covered download fails its first
+  # attempt on purpose and must pass on a retry.
+  workflow_dispatch:
+    inputs:
+      inject-download-failure:
+        description: Fail the first attempt of every covered tool download
+        type: boolean
+        default: false
+
+# Read by .github/actions/ci-download/ and every script that sources
+# retry-download.sh there. Only a dispatch that asks for it sets `true`.
+env:
+  CI_INJECT_DOWNLOAD_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.inject-download-failure && 'true' || 'false' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -38,12 +52,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Prebuilt, checksum-verified binaries at pinned versions; fallback: none
-      # fails the step rather than build a tool from source.
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      # Prebuilt, checksum-verified binaries at pinned versions, through
+      # taiki-e/install-action with fallback: none, retried once when the
+      # download fails (.github/actions/ci-download/action.yml).
+      - name: Install cargo-llvm-cov and cargo-nextest
+        uses: ./.github/actions/ci-download
         with:
-          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.150
-          fallback: none
+          cargo-tools: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.150
 
       # One of the five default checks in .claude/shirabe-extensions/work-on.md (the /work-on verification map); change both together.
       # Locally it is `bash scripts/run-tests.sh -p koto -p koto-session-reader -p koto-session-list`: the same nextest `ci`
@@ -88,6 +103,9 @@ jobs:
     # Bounds a hung entry. The jobs this one replaced set no timeout and ran
     # a few minutes each; thirty minutes is well above their sum.
     timeout-minutes: 30
+    # The install steps carry the workflow's token; it reads, nothing more.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -97,8 +115,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # tsuku 0.15.6 through setup-tsuku, retried once when the download fails.
       - name: Install tsuku
-        uses: tsukumogami/tsuku/.github/actions/setup-tsuku@d45bd520886554384942a6e017908bdf6b8cf0b9  # installs tsuku 0.15.2
+        uses: ./.github/actions/ci-download
+        with:
+          setup-tsuku: 'true'
+
+      # The audit entry runs this prebuilt, checksum-verified cargo-audit
+      # (scripts/ci/audit.sh) instead of compiling one from crates.io.
+      - name: Install cargo-audit
+        uses: ./.github/actions/ci-download
+        with:
+          cargo-tools: cargo-audit@0.22.2
 
       # check-artifacts is `ready-only`: SUITE_READY is 1 on a ready pull
       # request and on a push, and 0 on a draft.
@@ -136,15 +164,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Same pinned install as the `tests` job.
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      # Same pinned, retried install as the `tests` job.
+      - name: Install cargo-nextest
+        uses: ./.github/actions/ci-download
         with:
-          tool: cargo-nextest@0.9.150
-          fallback: none
+          cargo-tools: cargo-nextest@0.9.150
 
       # The release binary is fetched into its own directory and checked
       # against the SHA-256 the repository records for it
       # (tests/fixtures/koto-v0.23.0.sha256, the release's checksums.txt).
+      # A failed fetch or mismatch is retried; scripts/ci/floor-koto.sh says how.
       - name: Fetch and verify the v0.23.0 binary
         run: bash scripts/ci/floor-koto.sh install v0.23.0
 
@@ -217,6 +246,9 @@ jobs:
     # Bounds a hung entry: two release compiles and about five minutes of
     # suites fit well inside it.
     timeout-minutes: 45
+    # The install step carries the workflow's token; it reads, nothing more.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -226,8 +258,12 @@ jobs:
 
       # Each installer is fetched at the commit its tag points to and checked
       # against a recorded SHA-256 before it runs; scripts/ci/floor-koto.sh
-      # holds the pins and prints each release's version.
+      # holds the pins, retries a failed fetch or mismatch, and prints each
+      # release's version. The installer reads GITHUB_TOKEN when it asks the
+      # GitHub API for a release.
       - name: Install koto v0.12.2, v0.14.1 and v0.38.0 through the pinned installer
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           for version in v0.12.2 v0.14.1 v0.38.0; do
@@ -277,6 +313,21 @@ jobs:
             exit 0
           fi
           cargo test --features cloud-integration-tests --test cloud_integration_test -- --test-threads=1
+
+  # Runs only on a dispatch with inject-download-failure on, to show the
+  # retried koto install in check-template-freshness.yml, which other
+  # repositories call, working. It is not in `validate`'s needs: on a push or
+  # pull request it is skipped. It checks the one template whose diagram the
+  # pinned koto exports unchanged, since the install is what it proves.
+  template-freshness-proof:
+    name: template-freshness-proof
+    if: inputs.inject-download-failure
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check-template-freshness.yml
+    with:
+      template-paths: plugins/koto-skills/skills/koto-author/references/examples/evidence-routing-workflow.md
+      inject-download-failure: ${{ inputs.inject-download-failure }}
 
   validate:
     name: validate

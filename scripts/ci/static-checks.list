@@ -56,7 +56,9 @@ decider-checks | pr,push | * | - | bash scripts/ci/decider-dependency-tree.sh &&
 # on crates.io.
 reader-version | pr,push | * | - | bash scripts/ci/reader-version.sh && cargo package -p koto-session-reader --locked
 
-audit | pr,push | * | - | cargo install cargo-audit --locked && cargo audit
+# cargo audit with the prebuilt cargo-audit the job installs, against a
+# retried, checked clone of the RustSec advisory database.
+audit | pr,push | * | - | bash scripts/ci/audit.sh
 
 # The polling gate and clear-on-entry code stay free of any forge and of
 # credentials: koto runs the command a template names and nothing else.
@@ -78,6 +80,12 @@ run-tests-test | pr,push | * | - | bash scripts/run-tests_test.sh
 # such jobs share it. The test runs the check on the tree first, then on its
 # fixtures. Needs yq and jq, which the runner image has.
 release-required-checks | pr,push | * | - | bash scripts/check-release-required-checks_test.sh
+
+# Tool downloads in CI go through .github/actions/ci-download/ and its
+# retry-download.sh: the static check refuses a setup-tsuku use or a
+# `tsuku install` outside them, and the tests cover the check, the helper and
+# the audit entry's retried clone. Needs yq and jq, which the runner image has.
+ci-downloads | pr | * | - | bash scripts/ci/check-ci-downloads_test.sh && bash scripts/ci/retry-download_test.sh && bash scripts/ci/audit_test.sh
 
 # Keep this entry last: on a push it puts a released koto on PATH.
 tsuku-distributed-install | pr,push | * | - | bash scripts/ci/tsuku-distributed-install.sh
