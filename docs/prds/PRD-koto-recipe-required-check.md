@@ -12,8 +12,8 @@ goals: |
   A green `validate` means each job it stands for ran and succeeded, or its
   own output names the job it let through as exempt and why. A pull request
   that breaks the recipe turns red, and the failure names the recipe file.
-upstream: docs/briefs/BRIEF-koto-recipe-required-check.md
 source_issue: 242
+absorbed: docs/briefs/BRIEF-koto-recipe-required-check.md
 ---
 
 # PRD: CI checks that can't pass without running
@@ -21,6 +21,32 @@ source_issue: 242
 ## Status
 
 Accepted
+
+Absorbed [BRIEF](docs/briefs/BRIEF-koto-recipe-required-check.md); carried in Absorbed Brief.
+
+## Absorbed Brief
+
+**Why this exists.** koto's pull requests merge on one check, `validate`,
+that people read as "every job behind it ran and passed". Two parts of
+that check pass without having tested anything: the recipe entry calls a
+tsuku command that doesn't exist and turns the error into success, and the
+aggregate lets the cloud integration job through when it was skipped or
+cancelled, without saying so.
+
+**The outcome.** A contributor who breaks the recipe sees `validate` go
+red with the recipe named; one who leaves it alone sees the same green as
+today. A maintainer can trust a green `validate`: every job behind it ran
+and succeeded, or the check's own output names the one job it let through
+as exempt, the cloud job on a draft pull request, and says why.
+
+**Who it serves.** A contributor editing the recipe; a contributor opening
+a draft pull request; a maintainer merging on the one required check.
+
+**The boundary.** In: the pull-request form of the recipe entry and the
+`validate` job's result check, including how a draft's skipped cloud job
+is reported. Out: branch protection settings, the push-to-main install,
+the cloud job's own behavior without secrets, test time bounds,
+session-environment leaks, tool download retries, and product code.
 
 ## Problem Statement
 
