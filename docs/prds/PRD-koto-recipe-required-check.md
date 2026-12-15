@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Draft
+status: Accepted
 problem: |
   koto pull requests merge on one aggregate check, `validate`, that
   reviewers read as "every job behind it ran and passed". The recipe entry
@@ -20,7 +20,7 @@ source_issue: 242
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
