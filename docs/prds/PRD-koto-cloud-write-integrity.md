@@ -157,7 +157,8 @@ or an option that forces a local root.
 overridden write is recorded in the session's log as an override, and the
 command's output reports the override and that the write is owed. With no
 such option on the command, no configuration file, environment variable or
-default produces the override.
+default produces the override. An overridden command makes no request to any
+bucket.
 
 **R4.** Read-only commands are not refused under R1 and write nothing. When a
 read-only command serves a cloud session from a process that resolved another
@@ -168,7 +169,8 @@ backend leaves the backend as the other configuration sources resolved it.
 
 **R6.** With the cloud backend selected and no bucket configured, every command
 that would use the backend, reading or writing, exits 3 with a configuration
-error naming the missing setting and makes no request. koto never substitutes
+error naming the missing setting, the applied flag false, and makes no
+request. This holds whatever session the command names, cloud or not. koto never substitutes
 a default bucket name. Other incomplete settings are not covered here: an
 endpoint is optional, and missing or wrong credentials surface as rejected
 requests under R12.
@@ -177,12 +179,16 @@ requests under R12.
 
 **R7.** When a writing command on a cloud session applies its write on this
 host but can't confirm every required object in the bucket, it exits 3 and
-prints an error object with a push-owed `code`, the applied flag true, the
-state the session is in on this host, the exact list of required objects that
-are owed, and the command that pushes them. This holds for every writing
-command: starting a session, ticking with evidence, rewinding, cancelling,
-recording a decision or an override, adding and removing context, and
-updating, linking and pinning a session.
+prints an error object with the push-owed `code`, the applied flag true, a
+`reason`, the state the session is in on this host, the exact list of required
+objects that are owed, and the command that pushes them. The `reason` is one
+of two values: the bucket couldn't be reached, or the bucket rejected the
+credentials. The push-owed `code` is the same for both. The version record is
+owed whenever any other required object is owed, because it describes them.
+This holds for every writing command, for whichever required objects that
+command writes: starting a session, ticking with evidence, rewinding,
+cancelling, recording a decision or an override, adding and removing context,
+and any other command that appends to the session's log.
 
 **R8.** After R7 the caller resubmits nothing. Once the owed writes are pushed,
 `koto next` with no evidence returns the directive for the state the failed
@@ -194,7 +200,8 @@ caller uses to avoid it.
 **R9.** What is owed is recorded on this host so that it survives the process.
 Every later writing command on that session pushes the owed required objects
 before applying its own write. If it can't, it applies nothing, exits 3 with
-the push-owed `code` and the applied flag false, and lists what is owed.
+the applied flag false, and lists what is owed; the `code` is push-owed with
+its `reason`, or the conflict `code` of R12 when another host wrote first.
 Read-only commands never push.
 
 **R10.** `koto session flush` pushes everything owed for the session, required
@@ -205,8 +212,9 @@ exits 3 with the push-owed `code` and lists what remains.
 its JSON output, required and optional.
 
 **R12.** A push that the bucket rejects because another host wrote first is
-reported with its own `code`, distinct from an unreachable bucket and from
-rejected credentials. The three are distinguishable from stdout alone.
+reported with a conflict `code` of its own, not the push-owed `code`, because
+the caller's next step differs: `koto session resolve`, not a flush. The
+object carries the applied flag and the owed list as in R7.
 
 **R13.** A writing command accepts an explicit per-invocation option to work
 without the bucket. With it, the command makes no request to the bucket even
@@ -240,7 +248,8 @@ never produce a version conflict with each other.
 
 **R19.** When koto can't read the bucket's version record, it treats the
 bucket's version as unknown, not as absent. A writing command in that
-situation follows R7 or R9: it never pushes as though the bucket were empty.
+situation applies its write on this host, sends no write to the bucket, and
+fails under R7 with the reason that the bucket couldn't be reached.
 
 ### Functional: checks and removal
 
@@ -248,15 +257,16 @@ situation follows R7 or R9: it never pushes as though the bucket were empty.
 command that creates a session. `koto init` and `koto session start` in that
 situation create nothing on this host, exit 3, and reply with the error koto's
 session lookups already use for a check that couldn't finish, including its
-reason.
+reason, with the applied flag false.
 
 **R21.** koto removes this host's copy of a cloud session only after the
-bucket's side is confirmed. When the session is being kept in the bucket,
-confirmed means every required object is confirmed there at this host's
-version. When the session is being removed everywhere, confirmed means the
+bucket's side is confirmed. Which side each command leaves in the bucket is
+unchanged from v0.50.0: the cleanup a last tick performs keeps the bucket's
+copy, and `koto session cleanup` and `koto session prune` delete it. Where
+the bucket's copy is kept, confirmed means every required object is confirmed
+there at this host's version. Where it is deleted, confirmed means the
 bucket's delete succeeded. If koto can't confirm, the local copy stays and the
-command exits 3. This covers `koto session cleanup`, the cleanup a last tick
-performs, and `koto session prune`.
+command exits 3.
 
 **R22.** `koto session prune` run in one workspace removes only local copies
 that sit under that workspace and only the bucket objects those copies'
@@ -277,9 +287,11 @@ with a sentence on what it means and a sentence on what the caller does next.
 **R26.** Every refusal and failure introduced here exits 3.
 
 **R27.** With stderr discarded, a caller can tell apart, from stdout and the
-exit status: store mismatch, missing bucket setting, push owed, bucket
-unreachable, credentials rejected, conflict with another host, and a check
-that couldn't finish.
+exit status, these six cases: store mismatch, missing bucket setting, push
+owed because the bucket couldn't be reached, push owed because credentials
+were rejected, conflict with another host, and a check that couldn't finish.
+Four are separate `code` values; the two push-owed cases share a `code` and
+differ in `reason`.
 
 ### Functional: callers
 
@@ -313,7 +325,8 @@ as many bucket requests as the same command makes when it succeeds, plus the
 one retry per request the client library already performs.
 
 **R35.** Sessions whose record names no bucket behave exactly as they do at
-v0.50.0 on every command: same stdout, same exit status.
+v0.50.0 on every command: same stdout, same exit status. The one exception
+is a process that selected the cloud backend with no bucket, which R6 fails.
 
 **R36.** The tests for the criteria below that use the in-process bucket are in
 koto's default test target, behind no feature flag, so the test job required
@@ -340,7 +353,7 @@ The wrong store:
 - [ ] The same, where the option that forces a local root is set. (R2)
 - [ ] The mismatched command with the override option exits 0; its output
   reports the override and lists the write as owed; the log holds an override
-  record. (R3, R14)
+  record; no bucket received a request. (R3, R14)
 - [ ] With the override named in a configuration file and in an environment
   variable but absent from the command, the mismatched command still fails
   with the store-mismatch `code`. (R3)
@@ -353,7 +366,8 @@ The wrong store:
   table has no backend key, a new session's record names the bucket. (R5)
 - [ ] With the cloud backend selected and no bucket set, `koto init`,
   `koto next` and `koto status` each fail with a configuration `code` naming
-  the bucket setting, and the test bucket counts zero requests. (R6)
+  the bucket setting and the applied flag false, and the test bucket counts
+  zero requests. (R6)
 
 The right store, unavailable:
 
@@ -362,15 +376,15 @@ The right store, unavailable:
   naming the state log, the template and the version record. (R7)
 - [ ] With the state log write failing, each of these fails with the push-owed
   `code` and the applied flag true, and the object names the state the local
-  log is in and a push command: `koto next` with evidence, `koto rewind`,
-  `koto cancel`, a decision record, an override record, `koto session update`,
-  `koto session link` and `koto session pin`. (R7)
+  log is in, an owed list holding the state log and the version record, and a
+  push command: `koto next` with evidence, `koto rewind`, `koto cancel`, a
+  decision record and an override record. (R7)
 - [ ] With context object writes failing, `koto context add` and
-  `koto context remove` fail with the push-owed `code` and list the context
-  key as owed. (R7)
+  `koto context remove` fail with the push-owed `code` and an owed list holding
+  the context key, the context manifest and the version record. (R7)
 - [ ] With the template write failing and every other write succeeding,
-  `koto init` fails and the owed list holds the template and nothing else.
-  (R7)
+  `koto init` fails and the owed list holds the template and the version
+  record and nothing else. (R7)
 - [ ] After a failed tick and with the bucket restored, `koto session flush`
   exits 0, and `koto next` with no evidence returns the directive of the state
   the failed tick reached. The bucket's log equals the local log. (R8, R10)
@@ -387,10 +401,14 @@ The right store, unavailable:
   the test bucket counts no write request from it. (R9, R11)
 - [ ] With the bucket still failing, `koto session flush` fails with the
   push-owed `code` and lists what remains owed. (R10)
-- [ ] Three runs of `koto next` with evidence, one with the bucket refusing
-  connections, one with it rejecting credentials, one with another host's
-  write already in the bucket's log, yield three different `code` values.
-  (R12, R27)
+- [ ] `koto next` with evidence against a bucket refusing connections fails
+  with the push-owed `code` and the unreachable `reason`; against a bucket
+  rejecting credentials, with the push-owed `code` and the credentials
+  `reason`; with another host's write already in the bucket's log, with the
+  conflict `code`. (R7, R12, R27)
+- [ ] After a failed tick, another host advances the bucket's copy; a further
+  `koto next` with evidence fails with the conflict `code` and the applied
+  flag false. (R9, R12)
 - [ ] With the bucket reachable, `koto next` with evidence and the offline
   option exits 0, marks the write as local, lists it as owed, records an
   offline write in the log, and the test bucket counts zero requests. (R13)
@@ -420,8 +438,9 @@ The version record:
   session all exit 0; a following `koto next` exits 0; the bucket's version
   equals the local one. (R18)
 - [ ] With reads of the bucket's version record failing and writes succeeding,
-  `koto next` with evidence fails with the `code` for an unreachable bucket,
-  and the bucket's state log object is unchanged by the command. (R19)
+  `koto next` with evidence fails with the push-owed `code`, the unreachable
+  `reason` and the applied flag true, and the test bucket counts no write
+  request from the command. (R19)
 
 Checks and removal:
 
@@ -434,7 +453,9 @@ Checks and removal:
   push-owed `code` and leaves the local copy in place. (R21)
 - [ ] `koto session cleanup` with the bucket's delete succeeding exits 0 and
   removes the local copy; with the delete failing it exits 3 and leaves the
-  local copy in place. The same pair holds for `koto session prune`. (R21)
+  local copy in place. The same pair holds for `koto session prune`, which in
+  the succeeding case also removes the bucket objects the copy's record names.
+  (R21, R22)
 - [ ] A session is imported into a second workspace on the same host.
   `koto session prune` run in the first workspace leaves the second
   workspace's session directory and every bucket object its record names in
@@ -451,7 +472,8 @@ Codes and exit status:
   one in the error code reference with a non-empty meaning and a non-empty
   next step. The test that checks names in docs passes. (R25)
 - [ ] Every failing case above asserts that the exit status equals 3. (R26)
-- [ ] The seven cases R27 names produce seven different `code` values. (R27)
+- [ ] The store-mismatch, missing-bucket, push-owed, conflict and
+  lookup-failed criteria above yield five different `code` values. (R27)
 
 Callers, verified in the repository that owns each:
 
@@ -469,8 +491,9 @@ Callers, verified in the repository that owns each:
 - [ ] A search of the three koto skills finds each new `code`, both option
   names, and the flush-then-`koto next` sequence. Their evals are run and the
   results are in the pull request that changes them. (R31)
-- [ ] The pull requests for R28, R29 and R30 are merged before the tag of the
-  koto release containing R1 and R7 is created. (R32)
+- [ ] Release checklist item, checked by comparing merge and tag times: the
+  pull requests for R28, R29 and R30 are merged before the tag of the koto
+  release containing R1 and R7 is created. (R32)
 
 Non-functional:
 
@@ -482,7 +505,7 @@ Non-functional:
 - [ ] For a session with no bucket record, `koto init`, `koto next` with
   evidence, `koto context add`, `koto session cleanup` and `koto status`
   produce the stdout and exit status they produce at v0.50.0, with the cloud
-  settings present and with them absent. (R35)
+  settings complete and with them absent. (R35)
 - [ ] No test for the criteria above is behind a feature flag, and no test in
   the suite asserts exit 0 from a writing command whose required object failed
   to reach the bucket without the offline option or the override. (R36)
