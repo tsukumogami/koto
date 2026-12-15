@@ -684,6 +684,17 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
     })
     .unwrap_or_else(|e| refuse(COMMAND, &e));
 
+    // A question waits on its recipient now: ring it, after the write.
+    if written.kind == "escalate" {
+        if let Some(r) = written
+            .subject
+            .get("recipient")
+            .and_then(serde_json::Value::as_str)
+        {
+            ring_addressee(backend, &crate::decisions::body::Recipient::parse(r));
+        }
+    }
+
     println!(
         "{}",
         serde_json::to_string(&serde_json::json!({
@@ -1991,20 +2002,69 @@ fn answer_index(
 /// FIFO at the path) is one warning on stderr, and the path is left as it
 /// was.
 fn ring_asker(backend: &Backend, asker: &str) {
+    ring_with_successor(backend, asker);
+}
+
+/// Ring `session`'s wake file and, when it was superseded, the newest
+/// session continuing it. Best-effort: each failure is one warning on
+/// stderr.
+fn ring_with_successor(backend: &Backend, session: &str) {
     use crate::engine::wake_signal::ring;
     let Some(root) = crate::koto_home::koto_home() else {
-        eprintln!("warning: no wake delivered to {asker:?}: the koto root can't be resolved");
+        eprintln!("warning: no wake delivered to {session:?}: the koto root can't be resolved");
         return;
     };
     // The succession is read from the sessions directory this command
     // used, wherever it sits, so a moved sessions base still reaches the
-    // newest session continuing the asker.
-    let newest = crate::engine::supersede_chain::newest_member(backend.local_base_dir(), asker);
-    for session in std::iter::once(asker.to_string()).chain(newest) {
-        if let Err(e) = ring(&root, &session) {
-            eprintln!("warning: could not deliver a wake to {session:?}: {e}");
+    // newest session continuing it.
+    let newest = crate::engine::supersede_chain::newest_member(backend.local_base_dir(), session);
+    for name in std::iter::once(session.to_string()).chain(newest) {
+        if let Err(e) = ring(&root, &name) {
+            eprintln!("warning: could not deliver a wake to {name:?}: {e}");
         }
     }
+}
+
+/// Ring the wake file of the session a question now waits on, after the
+/// entry that put it there (an escalation, a pass-up or a carry) was
+/// written, so a session waiting on its wake file hears a question
+/// addressed to it. A wake carries no content: the addressee's next read
+/// of the store finds the question.
+///
+/// A `session:` recipient rings that session, and the newest session
+/// continuing it when it was superseded, as [`ring_asker`] rings a raiser.
+/// An `anchor:` recipient rings the anchor's live session
+/// ([`live_anchor`]); an anchor with none rings nothing. A person rings
+/// nothing. Ringing never fails the command, whose entry is already
+/// written: any refusal is one warning on stderr.
+pub(super) fn ring_addressee(backend: &Backend, recipient: &crate::decisions::body::Recipient) {
+    use crate::decisions::body::Recipient;
+    match recipient {
+        Recipient::Session(name) => ring_with_successor(backend, name),
+        Recipient::Anchor(name) => {
+            if let Some(live) = live_anchor(backend, name) {
+                ring_with_successor(backend, &live);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The live session of the anchor `name` in this host's store: the anchor
+/// itself while it doesn't read closed; once it reads closed, its
+/// family's current anchor when that is a later one that doesn't read
+/// closed. `None` when `name` isn't an anchor here or none of its family
+/// is still open.
+fn live_anchor(backend: &Backend, name: &str) -> Option<String> {
+    use crate::session::anchor;
+    if !anchor::is_anchor(backend, name) {
+        return None;
+    }
+    if !anchor::close_check(backend, name).is_closed() {
+        return Some(name.to_string());
+    }
+    let current = anchor::current_of_family(backend, anchor::family_base(name));
+    (current != name && !anchor::close_check(backend, &current).is_closed()).then_some(current)
 }
 
 /// The checks `answer` makes against the question's resolution before
@@ -2503,6 +2563,10 @@ pub fn handle_readdress(
         })
     })
     .unwrap_or_else(|e| refuse(COMMAND, &e));
+
+    // The question waits on its new addressee now; the previous one isn't
+    // rung.
+    ring_addressee(backend, &to);
 
     let mut addressees: Vec<serde_json::Value> = history.iter().map(Recipient::to_json).collect();
     addressees.push(to.to_json());
