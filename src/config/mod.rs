@@ -1099,6 +1099,24 @@ mod tests {
     }
 
     #[test]
+    fn config_get_prints_the_marker_list_prints_for_the_cloud_pair() {
+        let mut config = KotoConfig::default();
+        config.session.cloud.access_key = Some("koto-access-value".to_string());
+        config.session.cloud.secret_key = Some("koto-secret-value".to_string());
+        let listed = redact(&config);
+        for (key, listed) in [
+            ("session.cloud.access_key", &listed.session.cloud.access_key),
+            ("session.cloud.secret_key", &listed.session.cloud.secret_key),
+        ] {
+            assert_eq!(
+                get_value(&config, key).as_ref(),
+                listed.as_ref(),
+                "config get {key} prints what config list redacts"
+            );
+        }
+    }
+
+    #[test]
     fn test_redact_unset_credentials() {
         let config = KotoConfig::default();
         let redacted = redact(&config);
