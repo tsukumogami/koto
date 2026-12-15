@@ -54,7 +54,7 @@ This is the safe way to switch one workspace on a host that runs other sessions:
 
 Values are trimmed, and an empty or whitespace-only variable counts as unset, so the setting falls through to the files. `KOTO_SESSION_BACKEND` must be `local` or `cloud`, `KOTO_SESSION_CLOUD_PATH_STYLE` `true` or `false`, in lower case, and `KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS` a whole number of seconds. Any other value never falls back to a file or to the local backend: every command that opens a session refuses with an error naming the variable, while `koto config list` and `koto config get` still show it so you can see what's wrong.
 
-The commands a session runs (gates, actions) get the `KOTO_SESSION_*` variables that set its configuration, so a `koto` command a gate runs reaches the same backend.
+The commands a session runs (gates, actions) get the `KOTO_SESSION_*` variables that set its configuration, so a `koto` command a gate runs reaches the same backend. The credential pair, `KOTO_SESSION_CLOUD_ACCESS_KEY` and `KOTO_SESSION_CLOUD_SECRET_KEY`, goes along only when the session's resolved backend is `cloud`: on the local backend nothing the tick runs reaches the bucket, so the commands don't get the keys.
 
 ### Endpoints given as an IP address, and self-hosted stores
 

@@ -340,7 +340,8 @@ impl std::fmt::Display for MissingRecord {
 /// session setting, with the values koto resolved
 /// (`crate::config::session_env::command_vars`). Every command gets them,
 /// legacy or not, so a koto that a gate or action runs resolves the same
-/// backend, location and credentials as the tick.
+/// backend, location and credentials as the tick. The credential pair is
+/// among them only when the tick's backend is `cloud`.
 ///
 /// This is the only public way to build a tick's environment, so a tick's
 /// commands can't run without the known set.

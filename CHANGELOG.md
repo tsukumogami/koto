@@ -825,6 +825,16 @@ to `0.9.x`).
 
 ### Fixed
 
+- **Gates and actions on the local backend no longer get the koto
+  credential pair
+  ([koto#366](https://github.com/tsukumogami/koto/issues/366)).** `koto next`
+  passes the `KOTO_SESSION_*` variables that set the session's configuration
+  to every command a tick runs, and it passed
+  `KOTO_SESSION_CLOUD_ACCESS_KEY` and `KOTO_SESSION_CLOUD_SECRET_KEY` even
+  when the session ran on the local backend and never reached the bucket.
+  The pair now goes along only when the resolved backend is `cloud`. The
+  location variables are still passed, so a `koto` command a gate runs
+  resolves the same store.
 - **A prune says which stop released each session it removes
   ([koto#565](https://github.com/tsukumogami/koto/issues/565)).** Inside the
   retention, a kept session's `detail` named the member whose stop released
