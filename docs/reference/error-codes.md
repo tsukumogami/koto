@@ -10,6 +10,18 @@ The `error` field is a human-readable message. The `command` field identifies wh
 
 Three surfaces use a structured envelope instead, where `error` is an object carrying a machine-readable `code`: `koto next`'s domain errors, the batch-scoped errors, and the whole `koto request` noun group. Those envelopes carry no `command` field — the code identifies the condition, so there's nothing to string-match.
 
+## Session configuration errors
+
+These come from every command that opens the session store, before it reads or writes anything and before any request reaches a bucket. Each prints one JSON object on stdout carrying a `code` and `applied` (always `false`: nothing changed).
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `cloud_bucket_unset` | 3 | The cloud backend is selected (`session.backend = "cloud"` or `KOTO_SESSION_BACKEND=cloud`) but no bucket is set. koto no longer falls back to a default bucket, so the command refuses whatever session it names, including one created under the local backend. | `setting` (`session.cloud.bucket`), `variable` (`KOTO_SESSION_CLOUD_BUCKET`) | Set the bucket with `koto config set session.cloud.bucket <name>` or `KOTO_SESSION_CLOUD_BUCKET`, or select the local backend. |
+
+```json
+{"error":"the cloud session backend is selected but no bucket is set; set session.cloud.bucket (or KOTO_SESSION_CLOUD_BUCKET) to the bucket koto should use, or select the local backend","code":"cloud_bucket_unset","applied":false,"setting":"session.cloud.bucket","variable":"KOTO_SESSION_CLOUD_BUCKET"}
+```
+
 ## Error conditions by command
 
 ### init

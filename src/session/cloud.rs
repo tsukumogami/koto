@@ -3294,6 +3294,18 @@ impl CloudBackend {
             self.record_synced(id, Some(&remote_etag), response.bytes(), false);
             Ok(())
         };
+        // A host that never held the session has no directory for it yet,
+        // and the lock and the pulled log both live there (koto#647).
+        if let Some(dir) = state_path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| {
+                format!(
+                    "cloud sync: failed to create the directory for the pulled state of \
+                     session '{}' at {}",
+                    id,
+                    dir.display()
+                )
+            })?;
+        }
         match held {
             Some(held) => {
                 crate::engine::persistence::with_held_log_lock(held, &state_path, replace)
@@ -9000,7 +9012,8 @@ pub(crate) fn without_url_userinfo(text: &str) -> String {
     out
 }
 
-/// Construct an S3 `Bucket` from cloud configuration.
+/// Construct an S3 `Bucket` from cloud configuration. A bucket that isn't
+/// set is [`crate::config::session_env::CloudBucketUnset`].
 fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
     let region = Region::Custom {
         region: config.region.clone().unwrap_or_default(),
@@ -9013,12 +9026,14 @@ fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
         None,
         None,
     )?;
-    let bucket = Bucket::new(
-        config.bucket.as_deref().unwrap_or("koto-sessions"),
-        region,
-        credentials,
-    )?
-    .with_request_timeout(REQUEST_TIMEOUT)?;
+    // No default bucket: a cloud backend with none set would otherwise
+    // write to one nobody chose.
+    let name = config
+        .bucket
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+        .ok_or(crate::config::session_env::CloudBucketUnset)?;
+    let bucket = Bucket::new(name, region, credentials)?.with_request_timeout(REQUEST_TIMEOUT)?;
     if config.path_style == Some(true) {
         return Ok(bucket.with_path_style());
     }

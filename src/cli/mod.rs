@@ -226,8 +226,8 @@ pub enum Command {
         /// this session, or a session continuing it, is pinned, alive or
         /// within its own retention. PRED is checked before anything is
         /// written: a name that fails the session-name rule or is this
-        /// session's own, a name with no session, an anchor or close
-        /// record, and, in this release, the cloud backend exit 2.
+        /// session's own, a name with no session, and an anchor or close
+        /// record exit 2.
         #[arg(long = "continues", value_name = "PRED")]
         continues: Option<String>,
 
@@ -947,9 +947,8 @@ pub enum SessionCommand {
     /// needs no anchor, authority, request leg or dispatcher, and grants no
     /// authority. A session continues at most one predecessor. Exits 2 and
     /// writes nothing for a name that fails the session-name rule or is
-    /// SESSION's own, a name with no session, an anchor or close record, a
-    /// SESSION already continuing another session, and, in this release,
-    /// the cloud backend.
+    /// SESSION's own, a name with no session, an anchor or close record, and
+    /// a SESSION already continuing another session.
     ///
     /// When SESSION is held by an anchor whose dispatcher differs from the
     /// current dispatcher of the anchor holding PRED, recording the
@@ -2230,6 +2229,13 @@ pub fn parse_app() -> App {
 /// (`session_superseded`), and 1 with the error's text for anything else.
 pub fn report_failure(e: &anyhow::Error) -> i32 {
     crate::read_deadline::settle();
+    if let Some(unset) = cloud_bucket_unset(e) {
+        println!(
+            "{}",
+            serde_json::to_string(&cloud_bucket_unset_json(unset)).unwrap_or_default()
+        );
+        return EXIT_INFRASTRUCTURE;
+    }
     match crate::engine::persistence::session_superseded(e) {
         Some(refused) => {
             eprintln!("{refused}");
@@ -2246,6 +2252,31 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
             }
         }
     }
+}
+
+/// The [`crate::config::session_env::CloudBucketUnset`] refusal in `err`'s
+/// chain of causes, if there is one.
+fn cloud_bucket_unset(
+    err: &anyhow::Error,
+) -> Option<&crate::config::session_env::CloudBucketUnset> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<crate::config::session_env::CloudBucketUnset>())
+}
+
+/// The one JSON object a command prints on stdout, exit 3, when the cloud
+/// backend is selected with no bucket: nothing was applied and no request
+/// was made.
+fn cloud_bucket_unset_json(
+    unset: &crate::config::session_env::CloudBucketUnset,
+) -> serde_json::Value {
+    use crate::config::session_env::CloudBucketUnset;
+    serde_json::json!({
+        "error": unset.to_string(),
+        "code": "cloud_bucket_unset",
+        "applied": false,
+        "setting": CloudBucketUnset::SETTING,
+        "variable": CloudBucketUnset::VARIABLE,
+    })
 }
 
 /// Whether `err` is a [`crate::session::SessionMigrated`] refusal, at its

@@ -1859,7 +1859,7 @@ The output says whether the directory's project config applied. With `--json` th
 |-----|--------|---------|:--------------:|
 | `session.backend` | `"local"`, `"cloud"` | `"local"` | yes |
 | `session.cloud.endpoint` | S3-compatible endpoint URL | -- | yes |
-| `session.cloud.bucket` | Bucket name | `"koto-sessions"` | yes |
+| `session.cloud.bucket` | Bucket name (required with the cloud backend; unset is refused as `cloud_bucket_unset`) | -- | yes |
 | `session.cloud.region` | AWS region | -- | yes |
 | `session.cloud.access_key` | Access key ID | -- | no |
 | `session.cloud.secret_key` | Secret access key | -- | no |

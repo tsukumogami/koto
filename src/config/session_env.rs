@@ -173,6 +173,34 @@ pub fn echo(raw: Option<&str>, config: &KotoConfig) -> String {
     shown
 }
 
+/// The cloud backend is selected but no bucket is set. koto refuses it
+/// before building the backend, so no request is made: it used to fall back
+/// to a bucket named `koto-sessions` that nobody chose. The CLI reports it
+/// as `cloud_bucket_unset`, exit 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudBucketUnset;
+
+impl CloudBucketUnset {
+    /// The setting that names the bucket.
+    pub const SETTING: &'static str = "session.cloud.bucket";
+    /// The variable that sets it from the environment.
+    pub const VARIABLE: &'static str = ENV_BUCKET;
+}
+
+impl std::fmt::Display for CloudBucketUnset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the cloud session backend is selected but no bucket is set; set {} (or {}) \
+             to the bucket koto should use, or select the local backend",
+            Self::SETTING,
+            Self::VARIABLE
+        )
+    }
+}
+
+impl std::error::Error for CloudBucketUnset {}
+
 /// Refuse a session configuration koto must not build a backend from.
 ///
 /// An unusable `KOTO_SESSION_*` value, and a backend from the environment
@@ -180,7 +208,8 @@ pub fn echo(raw: Option<&str>, config: &KotoConfig) -> String {
 /// backend a half-set koto credential pair refuses, naming the missing
 /// variable, and so does an endpoint or bucket from the project file when
 /// the koto pair supplies the credentials: a committed file never chooses
-/// where they're sent. A backend value from a config file is left to the
+/// where they're sent. A cloud backend with no bucket refuses with
+/// [`CloudBucketUnset`]. A backend value from a config file is left to the
 /// caller's own `unknown backend` error, as before.
 pub fn check(config: &KotoConfig) -> anyhow::Result<()> {
     let env = &config.session_env;
@@ -233,6 +262,15 @@ pub fn check(config: &KotoConfig) -> anyhow::Result<()> {
                 );
             }
         }
+    }
+    if config
+        .session
+        .cloud
+        .bucket
+        .as_deref()
+        .is_none_or(|b| b.trim().is_empty())
+    {
+        return Err(anyhow::Error::new(CloudBucketUnset));
     }
     Ok(())
 }

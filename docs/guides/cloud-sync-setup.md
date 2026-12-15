@@ -52,6 +52,8 @@ export KOTO_SESSION_CLOUD_PATH_STYLE=false   # optional
 
 This is the safe way to switch one workspace on a host that runs other sessions: koto re-reads `$HOME/.koto/config.toml` on every command, so changing that file moves every running session on the host to the new backend at once.
 
+A config file sets `session.backend` only when it names the key: a project file whose `[session]` table sets only `[session.cloud]` values leaves the backend the user file or the default chose.
+
 Values are trimmed, and an empty or whitespace-only variable counts as unset, so the setting falls through to the files. `KOTO_SESSION_BACKEND` must be `local` or `cloud`, `KOTO_SESSION_CLOUD_PATH_STYLE` `true` or `false`, in lower case, and `KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS` a whole number of seconds. Any other value never falls back to a file or to the local backend: every command that opens a session refuses with an error naming the variable, while `koto config list` and `koto config get` still show it so you can see what's wrong.
 
 The commands a session runs (gates, actions) get the `KOTO_SESSION_*` variables that set its configuration, so a `koto` command a gate runs reaches the same backend.
@@ -508,7 +510,7 @@ Context keys are compared one at a time when they're read. When this host's copy
 |-----|----------|-------------|---------|---------------|
 | `session.backend` | `KOTO_SESSION_BACKEND` | Storage backend | `local` | Yes |
 | `session.cloud.endpoint` | `KOTO_SESSION_CLOUD_ENDPOINT` | S3-compatible endpoint URL | (none) | Yes |
-| `session.cloud.bucket` | `KOTO_SESSION_CLOUD_BUCKET` | Bucket name | `koto-sessions` (used when the key is unset; `koto config get` shows it as unset) | Yes |
+| `session.cloud.bucket` | `KOTO_SESSION_CLOUD_BUCKET` | Bucket name | (none: required with the cloud backend; every command refuses with `cloud_bucket_unset`, exit 3, before any request when it's unset) | Yes |
 | `session.cloud.region` | `KOTO_SESSION_CLOUD_REGION` | Region | (none) | Yes |
 | `session.cloud.path_style` | `KOTO_SESSION_CLOUD_PATH_STYLE` | Address the bucket in the path (`true`) rather than as a subdomain; needed for an IP-address endpoint | `false` | Yes |
 | `session.cloud.marker_retain_days` | (none) | No longer decides anything: `koto session prune --migrated-from` accepts it but ignores it, and reports it as `ignored` | `30` | No (user only, as before; it decides nothing now) |
