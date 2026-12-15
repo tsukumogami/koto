@@ -143,9 +143,16 @@ struct Got {
     ids: std::cell::RefCell<BTreeMap<String, Option<String>>>,
 }
 
-/// How many bucket listings [`Index::printing`] makes at once, so one read
-/// doesn't send a store's worth of listings together.
+/// How many sessions [`Index::printing`] reads in full at once, so one read
+/// doesn't send a store's worth of listings together. Each such read keeps
+/// its own few requests in flight ([`super::OBJECT_WORKERS`]).
 const SCAN_WORKERS: usize = 16;
+
+/// How many `koto/aimed` listings the sweep of every local session makes at
+/// once. Each is one listing of a usually empty area, and a store with
+/// thousands of sessions lists one per session, so at [`SCAN_WORKERS`] a
+/// distant bucket's round trips added up to most of a minute (koto#954).
+const SWEEP_WORKERS: usize = 64;
 
 /// Run `jobs` with [`SCAN_WORKERS`] threads at most, returning each result
 /// with its job, in the jobs' order. Each job is one session's bucket read,
@@ -153,6 +160,15 @@ const SCAN_WORKERS: usize = 16;
 /// the bucket hadn't answered for when it passed; when no deadline is armed
 /// that reporting does nothing.
 fn concurrently<J: Sync, R: Send>(jobs: Vec<J>, run: impl Fn(&J) -> R + Sync) -> Vec<(J, R)> {
+    concurrently_by(SCAN_WORKERS, jobs, run)
+}
+
+/// [`concurrently`] with `workers` threads at most.
+fn concurrently_by<J: Sync, R: Send>(
+    workers: usize,
+    jobs: Vec<J>,
+    run: impl Fn(&J) -> R + Sync,
+) -> Vec<(J, R)> {
     crate::read_deadline::sessions_asked(jobs.len());
     let run = |j: &J| {
         let r = run(j);
@@ -171,7 +187,7 @@ fn concurrently<J: Sync, R: Send>(jobs: Vec<J>, run: impl Fn(&J) -> R + Sync) ->
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     std::thread::scope(|scope| {
-        for _ in 0..SCAN_WORKERS.min(jobs.len()) {
+        for _ in 0..workers.min(jobs.len()) {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(job) = jobs.get(i) else { break };
@@ -360,8 +376,9 @@ impl Index {
                         .filter(|s| !got.full.contains_key(*s) && !got.aimed.contains_key(*s))
                         .cloned()
                         .collect();
-                    let listed =
-                        concurrently(jobs, |s| cloud.area_objects(s, AIMED_AREA).map_err(fail));
+                    let listed = concurrently_by(SWEEP_WORKERS, jobs, |s| {
+                        cloud.area_objects(s, AIMED_AREA).map_err(fail)
+                    });
                     got.aimed.extend(listed);
                 }
             }

@@ -64,6 +64,44 @@ pub const AREAS: [&str; 3] = [DECISIONS_AREA, AIMED_AREA, PACKS_AREA];
 /// write-once as they are.
 pub const PACKETS_AREA: &str = "koto/packets";
 
+/// How many bucket requests one session's read keeps in flight: its area
+/// listings, then the GETs of the objects they list.
+pub(crate) const OBJECT_WORKERS: usize = 8;
+
+/// `run` over every item of `items`, at most `workers` at once, each
+/// result in its item's place. A read of a session's bucket objects asks
+/// for each area and each object on its own, and against a distant bucket
+/// asking them one after another costs one round trip each (koto#954).
+pub(crate) fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    run: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() <= 1 || workers <= 1 {
+        return items.iter().map(run).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<std::sync::Mutex<Option<R>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(items.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let r = run(item);
+                *done[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+            });
+        }
+    });
+    done.into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .expect("every item ran")
+        })
+        .collect()
+}
+
 /// The id `n` formats to.
 pub fn format_id(n: u64) -> String {
     format!("{n:0width$}", width = ID_WIDTH)

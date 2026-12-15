@@ -3548,13 +3548,20 @@ impl CloudBackend {
         areas: impl IntoIterator<Item = String>,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
         use crate::decisions::body::MAX_BODY_BYTES;
+        use crate::decisions::{in_parallel, OBJECT_WORKERS};
         let ctx = format!("{}ctx/", self.session_prefix(id));
-        let mut out = Vec::new();
-        for area in areas {
-            let pages = self
-                .bucket
+        let areas: Vec<String> = areas.into_iter().collect();
+        // The areas are listed at once, and then their objects fetched at
+        // once (koto#954); the first area to fail, in the areas' order,
+        // fails the read.
+        let listings = in_parallel(&areas, OBJECT_WORKERS, |area| {
+            self.bucket
                 .list(format!("{ctx}{area}/"), None)
-                .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))?;
+                .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))
+        });
+        let mut wanted = Vec::new();
+        for (area, pages) in areas.iter().zip(listings) {
+            let pages = pages?;
             let mut count = 0usize;
             for obj in pages.iter().flat_map(|p| p.contents.iter()) {
                 let Some(key) = obj.key.strip_prefix(&ctx) else {
@@ -3564,19 +3571,24 @@ impl CloudBackend {
                 if count > crate::decisions::MAX_AREA_ENTRIES {
                     anyhow::bail!("the bucket's {area}/ holds too many objects");
                 }
-                let bytes = if obj.size > MAX_BODY_BYTES as u64 {
-                    Err(format!("is larger than {MAX_BODY_BYTES} bytes"))
-                } else {
-                    match self.bucket.get_object(&obj.key) {
-                        Ok(r) if r.status_code() == 200 => Ok(r.bytes().to_vec()),
-                        Ok(r) => Err(format!("the bucket answered {}", r.status_code())),
-                        Err(e) => Err(without_url_userinfo(&e.to_string())),
-                    }
-                };
-                out.push((key.to_string(), bytes));
+                wanted.push((key.to_string(), obj.key.clone(), obj.size));
             }
         }
-        Ok(out)
+        let fetched = in_parallel(&wanted, OBJECT_WORKERS, |(_, object, size)| {
+            if *size > MAX_BODY_BYTES as u64 {
+                return Err(format!("is larger than {MAX_BODY_BYTES} bytes"));
+            }
+            match self.bucket.get_object(object) {
+                Ok(r) if r.status_code() == 200 => Ok(r.bytes().to_vec()),
+                Ok(r) => Err(format!("the bucket answered {}", r.status_code())),
+                Err(e) => Err(without_url_userinfo(&e.to_string())),
+            }
+        });
+        Ok(wanted
+            .into_iter()
+            .zip(fetched)
+            .map(|((key, _, _), bytes)| (key, bytes))
+            .collect())
     }
 
     /// PUT decision `key` of session `id` as its own object, create-only:
@@ -3643,14 +3655,21 @@ impl CloudBackend {
     /// Whether a backfill finished the bucket's index of aimed records
     /// ([`AIMED_INDEX_COMPLETE`]), so a target with no pointer has no
     /// aimed record anywhere. `Err` when that can't be told.
+    ///
+    /// The marker is looked for with a listing of its key rather than a
+    /// GET: rust-s3 retries a failed request a second later, and a GET of
+    /// an absent object fails, so on a bucket with no marker every read
+    /// that asked waited a second for a second 404 (koto#954). A listing
+    /// answers 200 either way.
     pub(crate) fn aimed_index_complete(&self) -> anyhow::Result<bool> {
-        match self.bucket.get_object(AIMED_INDEX_COMPLETE) {
-            Ok(r) if r.status_code() == 200 => Ok(true),
-            Ok(r) if r.status_code() == 404 => Ok(false),
-            Err(e) if is_not_found(&e) => Ok(false),
-            Ok(r) => anyhow::bail!("GET {AIMED_INDEX_COMPLETE} answered {}", r.status_code()),
-            Err(e) => anyhow::bail!("{}", without_url_userinfo(&e.to_string())),
-        }
+        let pages = self
+            .bucket
+            .list(AIMED_INDEX_COMPLETE.to_string(), None)
+            .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))?;
+        Ok(pages
+            .iter()
+            .flat_map(|p| p.contents.iter())
+            .any(|o| o.key == AIMED_INDEX_COMPLETE))
     }
 
     /// The sessions the index names as holding a record aimed at

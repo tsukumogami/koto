@@ -79,7 +79,10 @@ impl Holder {
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let held: usize = line.trim().parse().expect("the helper says how many it holds");
+        let held: usize = line
+            .trim()
+            .parse()
+            .expect("the helper says how many it holds");
         assert!(held > 0, "the helper holds no file");
         Holder(child)
     }
@@ -221,7 +224,10 @@ fn read_both(busy: &Busy, runs: usize) -> (Duration, Duration) {
         assert!(unread(&read).is_empty(), "{read}");
         best.0 = best.0.min(took);
 
-        let (list, took) = timed(&busy.home, &["decisions", "list", "mine1", "--kind=escalate"]);
+        let (list, took) = timed(
+            &busy.home,
+            &["decisions", "list", "mine1", "--kind=escalate"],
+        );
         assert_eq!(list.code, Some(0), "{}\n{}", list.stdout, list.stderr);
         assert!(list.stdout.contains("q-top"), "{}", list.stdout);
         best.1 = best.1.min(took);
@@ -231,8 +237,9 @@ fn read_both(busy: &Busy, runs: usize) -> (Duration, Duration) {
 
 /// Each reply of the bucket takes `LATENCY`, so a read's wall time is
 /// about its count of round trips made one after another. Before koto#954
-/// the open read here made about 22 of them and the list about 16 plus a
-/// one-second retry; the bounds allow some 14 and 10.
+/// the open read here took about 7 s (some 17 round trips) and the list
+/// about 7.5 s (a one-second retry and some 16); the bounds allow 14 and
+/// 10, and both reads now take about 11 and 7.
 #[test]
 fn owner_reads_on_a_slow_bucket_finish_in_a_few_round_trips() {
     const LATENCY: Duration = Duration::from_millis(400);
