@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Proposed
+status: Accepted
 problem: |
   Two shell fragments in koto's CI turn a missing check into a pass. The
   pull-request branch of scripts/ci/tsuku-distributed-install.sh calls
@@ -32,7 +32,7 @@ decision_provenance: inline-resolved
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context and Problem Statement
 
