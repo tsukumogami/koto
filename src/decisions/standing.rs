@@ -181,39 +181,12 @@ fn concurrently_by<J: Sync, R: Send>(
     run: impl Fn(&J) -> R + Sync,
 ) -> Vec<(J, R)> {
     crate::read_deadline::sessions_asked(jobs.len());
-    let run = |j: &J| {
+    let results = super::fan_out(&jobs, workers, |j| {
         let r = run(j);
         crate::read_deadline::session_answered();
         r
-    };
-    if jobs.len() <= 1 {
-        return jobs
-            .into_iter()
-            .map(|j| {
-                let r = run(&j);
-                (j, r)
-            })
-            .collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers.min(jobs.len()) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(job) = jobs.get(i) else { break };
-                let r = run(job);
-                done.lock().unwrap_or_else(|p| p.into_inner()).push((i, r));
-            });
-        }
     });
-    let mut done = done.into_inner().unwrap_or_else(|p| p.into_inner());
-    done.sort_by_key(|(i, _)| *i);
-    let mut results: Vec<Option<R>> = done.into_iter().map(|(_, r)| Some(r)).collect();
-    jobs.into_iter()
-        .zip(results.iter_mut())
-        .map(|(j, r)| (j, r.take().expect("every job ran")))
-        .collect()
+    jobs.into_iter().zip(results).collect()
 }
 
 impl Index {

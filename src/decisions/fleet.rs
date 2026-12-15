@@ -855,11 +855,11 @@ fn objects_within<B: FleetBucket>(
     areas: &[String],
 ) -> Result<Vec<RemoteObject>, Miss> {
     use super::body::MAX_BODY_BYTES;
-    use crate::decisions::{in_parallel, OBJECT_WORKERS};
+    use crate::decisions::{fan_out, OBJECT_WORKERS};
     let ctx = format!("{prefix}/{name}/ctx/");
     // The areas are listed at once, and then their objects fetched at
     // once; the first area to fail, in the areas' order, fails the read.
-    let listings = in_parallel(areas, OBJECT_WORKERS, |area| {
+    let listings = fan_out(areas, OBJECT_WORKERS, |area| {
         list(bucket, clock, &format!("{ctx}{area}/"))
     });
     let mut wanted = Vec::new();
@@ -875,7 +875,7 @@ fn objects_within<B: FleetBucket>(
             Some((key, obj))
         }));
     }
-    let fetched = in_parallel(&wanted, OBJECT_WORKERS, |(_, obj)| {
+    let fetched = fan_out(&wanted, OBJECT_WORKERS, |(_, obj)| {
         if obj.size > MAX_BODY_BYTES as u64 {
             return Ok(Err(format!("is larger than {MAX_BODY_BYTES} bytes")));
         }
@@ -1159,7 +1159,7 @@ pub fn open_fleet_with(
         // Each target's records are read at once (koto#954); what they
         // find is taken in the targets' order.
         let targets: Vec<String> = targets.into_iter().collect();
-        let reads = super::in_parallel(&targets, LEVEL_WORKERS, |target| {
+        let reads = super::fan_out(&targets, LEVEL_WORKERS, |target| {
             aimed_elsewhere(cloud, backend, target, &sessions, &clock)
         });
         for (target, read) in targets.into_iter().zip(reads) {

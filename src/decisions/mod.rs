@@ -68,11 +68,17 @@ pub const PACKETS_AREA: &str = "koto/packets";
 /// listings, then the GETs of the objects they list.
 pub(crate) const OBJECT_WORKERS: usize = 8;
 
-/// `run` over every item of `items`, at most `workers` at once, each
-/// result in its item's place. A read of a session's bucket objects asks
-/// for each area and each object on its own, and against a distant bucket
-/// asking them one after another costs one round trip each (koto#954).
-pub(crate) fn in_parallel<T: Sync, R: Send>(
+/// `run` over every item of `items`, at most `workers` threads at once,
+/// each result in its item's place, every item run whatever the others
+/// returned. Bucket reads and writes that don't depend on each other (a
+/// session's area listings and objects, the aimed records of each target,
+/// the aimed index's backfill) go through it, since against a distant
+/// bucket asking one after another costs one round trip each (koto#954).
+/// It reports nothing to the read deadline; `standing`'s `concurrently`
+/// counts each job as a session asked and answered on top of it. Not the
+/// cloud backend's private `in_parallel`, which runs writes in chunks and
+/// stops at a failing chunk.
+pub(crate) fn fan_out<T: Sync, R: Send>(
     items: &[T],
     workers: usize,
     run: impl Fn(&T) -> R + Sync,

@@ -3552,13 +3552,13 @@ impl CloudBackend {
         areas: impl IntoIterator<Item = String>,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
         use crate::decisions::body::MAX_BODY_BYTES;
-        use crate::decisions::{in_parallel, OBJECT_WORKERS};
+        use crate::decisions::{fan_out, OBJECT_WORKERS};
         let ctx = format!("{}ctx/", self.session_prefix(id));
         let areas: Vec<String> = areas.into_iter().collect();
         // The areas are listed at once, and then their objects fetched at
         // once (koto#954); the first area to fail, in the areas' order,
         // fails the read.
-        let listings = in_parallel(&areas, OBJECT_WORKERS, |area| {
+        let listings = fan_out(&areas, OBJECT_WORKERS, |area| {
             self.bucket
                 .list(format!("{ctx}{area}/"), None)
                 .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))
@@ -3578,7 +3578,7 @@ impl CloudBackend {
                 wanted.push((key.to_string(), obj.key.clone(), obj.size));
             }
         }
-        let fetched = in_parallel(&wanted, OBJECT_WORKERS, |(_, object, size)| {
+        let fetched = fan_out(&wanted, OBJECT_WORKERS, |(_, object, size)| {
             if *size > MAX_BODY_BYTES as u64 {
                 return Err(format!("is larger than {MAX_BODY_BYTES} bytes"));
             }
@@ -3735,7 +3735,7 @@ impl CloudBackend {
     /// bucket of thousands of sessions takes seconds rather than one
     /// request after another (koto#954).
     pub(crate) fn backfill_aimed_index(&self) -> anyhow::Result<AimedBackfill> {
-        use crate::decisions::in_parallel;
+        use crate::decisions::fan_out;
         self.refuse_if_read_only("backfilling the index of aimed decisions")?;
         let list = |prefix: String, delimiter: Option<String>| {
             self.bucket.list(prefix.clone(), delimiter).map_err(|e| {
@@ -3761,11 +3761,11 @@ impl CloudBackend {
             .collect();
         done.workspaces = workspaces.len();
         let mut sessions: Vec<(String, String)> = Vec::new();
-        let named = in_parallel(&workspaces, BACKFILL_WORKERS, |w| below(&format!("{w}/")));
+        let named = fan_out(&workspaces, BACKFILL_WORKERS, |w| below(&format!("{w}/")));
         for (workspace, names) in workspaces.iter().zip(named) {
             sessions.extend(names?.into_iter().map(|s| (workspace.clone(), s)));
         }
-        let areas = in_parallel(&sessions, BACKFILL_WORKERS, |(workspace, session)| {
+        let areas = fan_out(&sessions, BACKFILL_WORKERS, |(workspace, session)| {
             let aimed = format!("{workspace}/{session}/ctx/koto/aimed/");
             Ok::<_, anyhow::Error>(
                 list(aimed.clone(), None)?
@@ -3785,7 +3785,7 @@ impl CloudBackend {
             pointers.extend(area?);
         }
         done.records = pointers.len();
-        for put in in_parallel(&pointers, BACKFILL_WORKERS, |p| self.put_pointer(p)) {
+        for put in fan_out(&pointers, BACKFILL_WORKERS, |p| self.put_pointer(p)) {
             if put.map_err(anyhow::Error::msg)? {
                 done.written += 1;
             }
