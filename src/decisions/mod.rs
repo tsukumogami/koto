@@ -148,6 +148,11 @@ pub mod codes {
     /// The sessions routing has to read couldn't be read; nothing was
     /// decided and nothing was written.
     pub const ROUTING_UNREADABLE: &str = "routing_unreadable";
+    /// Another koto command held the session's manifest lock for the whole
+    /// of the writer's bounded wait; the message names the lock and, from
+    /// its stamp, the holder's pid, command and how long it has held it.
+    /// Nothing was written.
+    pub const STORE_LOCK_HELD: &str = "store_lock_held";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names

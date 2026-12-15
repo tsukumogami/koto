@@ -486,7 +486,7 @@ fn lock_person_limit_within(
             // The stamp is a courtesy for a writer that has to wait: a
             // write that fails leaves the lock held and serializing all
             // the same.
-            let _ = stamp_holder(&mut file);
+            let _ = crate::lock_holder::stamp(&mut file);
             return Ok(LimitLock { _file: file });
         }
         let err = std::io::Error::last_os_error();
@@ -496,9 +496,7 @@ fn lock_person_limit_within(
             _ => return Err(err),
         }
         if std::time::Instant::now() >= deadline {
-            let holder = holder_of(&path)
-                .map(|(pid, held)| format!(" (pid {pid}, holding it for {held} seconds)"))
-                .unwrap_or_default();
+            let holder = crate::lock_holder::describe(&path);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
@@ -510,33 +508,6 @@ fn lock_person_limit_within(
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-}
-
-/// Write this process's pid and the time into the limit lock `file`, which
-/// it holds: `<pid> <unix seconds>`.
-fn stamp_holder(file: &mut std::fs::File) -> std::io::Result<()> {
-    use std::io::{Seek, Write};
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default();
-    file.set_len(0)?;
-    file.seek(std::io::SeekFrom::Start(0))?;
-    file.write_all(format!("{} {now}\n", std::process::id()).as_bytes())
-}
-
-/// The pid the holder of the limit lock at `path` stamped, and how many
-/// seconds ago it took the lock; `None` when the file holds no stamp.
-fn holder_of(path: &std::path::Path) -> Option<(u32, u64)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut parts = text.split_whitespace();
-    let pid = parts.next()?.parse().ok()?;
-    let since: u64 = parts.next()?.parse().ok()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some((pid, now.saturating_sub(since)))
 }
 
 /// One element of an open read: the question, what it asks for, the
@@ -1289,7 +1260,8 @@ mod limit_lock_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         let message = err.to_string();
         assert!(
-            message.contains(&format!("(pid {}, holding it for ", std::process::id())),
+            message.contains(&format!("(pid {}, ", std::process::id()))
+                && message.contains("holding it for "),
             "{message}"
         );
         assert!(message.contains(PERSON_LIMIT_LOCKS_DIR), "{message}");
@@ -1309,8 +1281,8 @@ mod limit_lock_tests {
             .unwrap()
             .unwrap()
             .path();
-        let (pid, held) = holder_of(&file).expect("a stamp");
-        assert_eq!(pid, std::process::id());
-        assert!(held < 60);
+        let holder = crate::lock_holder::read(&file).expect("a stamp");
+        assert_eq!(holder.pid, std::process::id());
+        assert!(holder.held_secs < 60);
     }
 }

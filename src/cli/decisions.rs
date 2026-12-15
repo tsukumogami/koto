@@ -183,7 +183,7 @@ pub(crate) fn refuse(command: &str, err: &DecisionError) -> ! {
     if let Some(field) = &err.field {
         out["field"] = serde_json::json!(field);
     }
-    let code = if err.code == "decision_write_failed" {
+    let code = if err.code == "decision_write_failed" || err.code == codes::STORE_LOCK_HELD {
         EXIT_INFRASTRUCTURE
     } else {
         EXIT_CALLER_ERROR

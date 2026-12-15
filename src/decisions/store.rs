@@ -363,8 +363,8 @@ fn write_area(
         Backend::Cloud(c) => c.local(),
     };
     let infra = |e: anyhow::Error| DecisionError::new("decision_write_failed", format!("{e:#}"));
-    local
-        .with_manifest_lock(session, || {
+    let locked = local
+        .with_manifest_lock_reporting(session, LOCK_NOTE_AFTER, lock_wait(), || {
             repair_locked(backend, session)?;
             let listing = list(backend, session);
             if let Some(problem) = &listing.problem {
@@ -407,7 +407,44 @@ fn write_area(
             let key = area.key(&id);
             Ok(publish_both(backend, session, &key, &bytes)?.map(|()| body))
         })
-        .map_err(infra)?
+        .map_err(infra)?;
+    match locked {
+        Ok(written) => written,
+        Err(held) => Err(DecisionError::new(
+            codes::STORE_LOCK_HELD,
+            format!(
+                "koto wrote nothing in '{session}': {held}. Every decision and context write \
+                 in a session takes this lock; run the command again once that one ends"
+            ),
+        )),
+    }
+}
+
+/// How long a decision writer waits on its session's manifest lock before it
+/// says on stderr who holds it.
+const LOCK_NOTE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a decision writer waits on its session's manifest lock before it
+/// refuses with [`codes::STORE_LOCK_HELD`] (koto#938): inside the ten
+/// seconds a caller such as `shirabe question attempt` gives a write, so
+/// the caller gets the refusal and its reason instead of stopping a write
+/// that says nothing.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// The environment variable a debug build reads for a shorter [`LOCK_WAIT`],
+/// in milliseconds, so a test of the refusal doesn't wait six seconds.
+const LOCK_WAIT_ENV: &str = "KOTO_TEST_DECISION_LOCK_WAIT_MS";
+
+fn lock_wait() -> std::time::Duration {
+    if cfg!(debug_assertions) {
+        if let Some(ms) = std::env::var(LOCK_WAIT_ENV)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    LOCK_WAIT
 }
 
 /// Publish `bytes` at `key`: under the cloud backend the bucket object
