@@ -791,6 +791,24 @@ A row for a session koto keeps for its own bookkeeping also carries `kind`: `anc
 ```
 
 `excluded_remote_only` counts the cloud backend's remote-only placeholder rows the filter left out: they have no header on this machine, so their execution directory isn't known. A teardown that wants the sessions a piece of work left runs `koto session list --execution-dir <its directory>` and reads `status` to tell the finished ones from the running ones.
+- `--steps` -- With `--execution-dir` only (exit 2 otherwise). Adds `steps` to each row that isn't an anchor or an anchor close session: every state the session entered, oldest first, with the time it entered each one. It reads the same logs `--state` reads, from the same store, and writes nothing.
+
+```json
+"steps": {
+  "complete": true,
+  "entries": [
+    {"state": "plan", "entered_at": "2026-12-13T14:00:01.123Z"},
+    {"state": "implement", "entered_at": "2026-12-13T14:05:40.002Z"},
+    {"state": "plan", "entered_at": "2026-12-13T14:20:11.917Z"}
+  ]
+}
+```
+
+Each `transitioned`, `directed_transition` and `rewound` event in the log is one entry: the initial state through the transition `koto init` writes, and a state entered again by a loop or a rewind once more each time. `entered_at` is that event's timestamp as the log records it, the same form as `finished_at`; evidence, context writes and gate checks never add an entry or move a time. On a readable session the last entry is the row's `state`.
+
+`complete` is `false` when part of the log can't be read, with `reason` naming where the read stopped, and `entries` holds what was read before it, which may be nothing: `truncated_tail` for a final line cut short (the row is still read, as `--state` always has), `malformed_event` for a line before the last that isn't an event, and `sequence_gap` for an event out of sequence (both of which leave the row `unreadable`, as before). A session whose log can't be read at all is `unreadable` with `"steps": {"complete": false, "reason": "unreadable", "entries": []}`. `reason` is absent when `complete` is `true`.
+
+Under `--steps` a refusal prints nothing on stdout and one JSON object, `{"error": "...", "command": "session list"}`, on stderr: exit 2 for a usage error, 3 when the store can't be opened (a user or project config that doesn't parse, say). Without `--steps` the listing's errors are unchanged.
 
 #### session needed
 

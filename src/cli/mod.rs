@@ -760,11 +760,19 @@ pub enum SessionCommand {
         #[arg(long)]
         state: bool,
 
+        /// With `--execution-dir`, add each session's `steps`: every state
+        /// it entered, oldest first, with the time it entered each one, and
+        /// whether its whole log could be read. Implies `--state`. Under
+        /// this flag a refusal prints one JSON object on stderr: exit 2 for
+        /// usage, 3 when the store can't be read.
+        #[arg(long, requires = "execution_dir")]
+        steps: bool,
+
         /// List only the pinned sessions, sorted by name, each with its pin
         /// (or `pin_unreadable`), whether it is running or finished, and
         /// where the pin was read; under the cloud backend, pins in the
         /// bucket too. Prints text unless `--json` is given.
-        #[arg(long, conflicts_with_all = ["execution_dir", "state"])]
+        #[arg(long, conflicts_with_all = ["execution_dir", "state", "steps"])]
         pinned: bool,
 
         /// With `--pinned`, print JSON instead of text.
@@ -2211,6 +2219,9 @@ pub fn parse_app() -> App {
     if !help && session_chain::names_this_verb(std::env::args_os().skip(1)) {
         session_chain::refuse_usage(&err);
     }
+    if !help && session::names_list_steps(std::env::args_os().skip(1)) {
+        session::refuse_list_steps_usage(&err);
+    }
     err.exit()
 }
 
@@ -3377,6 +3388,29 @@ pub fn run(app: App) -> Result<()> {
                 }
             }
         }
+        // `--steps` (which clap admits only with `--execution-dir`): the
+        // listing with each row's steps, and a failure to build the backend
+        // or read the store refused as one JSON object, exit 3, with
+        // nothing on stdout.
+        Command::Session {
+            subcommand:
+                SessionCommand::List {
+                    execution_dir: Some(dir),
+                    steps: true,
+                    state,
+                    ..
+                },
+        } => {
+            let listed = build_backend()
+                .and_then(|backend| session::list_rows(&backend, Some(&dir), state, true));
+            match listed {
+                Ok(rows) => {
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                    Ok(())
+                }
+                Err(e) => session::refuse_list_steps(&format!("{e:#}"), EXIT_INFRASTRUCTURE),
+            }
+        }
         Command::Session { subcommand } => {
             let backend = build_backend()?;
             match subcommand {
@@ -3415,7 +3449,7 @@ pub fn run(app: App) -> Result<()> {
                     execution_dir,
                     state,
                     ..
-                } => session::handle_list(&backend, execution_dir.as_deref(), state),
+                } => session::handle_list(&backend, execution_dir.as_deref(), state, false),
                 SessionCommand::Cleanup { name, force } => {
                     // A session holding what an open question depends on, or
                     // whose decisions can't be read to tell, is refused before
