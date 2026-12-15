@@ -905,7 +905,7 @@ With no name, `koto session dir` prints the koto root instead: `$KOTO_HOME` when
 ## koto session list
 
 ```
-koto session list [--state] [--execution-dir <dir>]
+koto session list [--state] [--execution-dir <dir> [--steps]]
 ```
 
 Lists all sessions as a JSON array, sorted alphabetically by `id`.
@@ -927,6 +927,7 @@ Note: this command uses `id` where `koto workflows` uses `name`. Both refer to t
 
 - `--state` adds `state`, `status` (`running`, `terminal`, `cancelled` or `unreadable`), `failure` and `finished_at` to each row.
 - `--execution-dir <dir>` keeps only sessions whose `execution_dir` is `<dir>` or lies under it (whole path components, so `/work/a` doesn't match `/work/ab`), implies `--state`, and prints `{"sessions": [...], "excluded_remote_only": N}`. Use it to find the sessions a piece of work left in a directory and which of them are finished.
+- `--steps` (only with `--execution-dir`, exit 2 otherwise) adds `steps` to each non-anchor row: `{"complete": bool, "entries": [{"state", "entered_at"}, ...]}`, every state the session entered, oldest first, loops and rewinds included, each with the timestamp of the event that moved it there; the last entry is the row's `state`. `complete: false` comes with a `reason` (`truncated_tail`, `malformed_event`, `sequence_gap`, or `unreadable` with no entries). Under `--steps` a refusal is one JSON object on stderr, exit 2 for usage or 3 when the store can't be opened.
 
 ---
 

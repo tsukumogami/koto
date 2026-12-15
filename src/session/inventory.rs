@@ -8,13 +8,16 @@
 //! [`TemplateCache`] reads and parses once per path for a whole listing:
 //! most sessions in a store share a handful of templates. Nothing here
 //! writes, and nothing reaches a remote store.
+//!
+//! [`inspect_with_steps`] is the same read, adding the states the session
+//! entered from the log it already read (`koto session list --steps`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::engine::persistence;
+use crate::engine::persistence::{self, LogBreak};
 use crate::engine::types::{Event, EventPayload};
 use crate::session::state_file_name;
 use crate::template::types::CompiledTemplate;
@@ -97,6 +100,95 @@ pub fn inspect_full(
     name: &str,
     cache: &mut TemplateCache,
 ) -> (Inspection, Option<HeaderFields>) {
+    let (inspection, fields, _) = read_session(base, name, cache);
+    (inspection, fields)
+}
+
+/// One state a session entered, as `koto session list --steps` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepEntry {
+    /// The state's name.
+    pub state: String,
+    /// The timestamp of the event that moved the session into the state,
+    /// as the log records it.
+    pub entered_at: String,
+}
+
+/// The states a session entered, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Steps {
+    /// False when part of the log, or all of it, couldn't be read.
+    pub complete: bool,
+    /// Why the read is incomplete: `unreadable` when no event could be read
+    /// at all, otherwise the code of the [`LogBreak`] where the read
+    /// stopped. Absent when `complete` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// What was read, which may be nothing.
+    pub entries: Vec<StepEntry>,
+}
+
+/// [`inspect`], plus the states the session entered, from the same read of
+/// its log.
+///
+/// Every `transitioned`, `directed_transition` and `rewound` event is an
+/// entry, the state it moved the session into and its timestamp: the
+/// initial state through the transition `koto init` writes, and a state
+/// entered again (a loop or a rewind) once per entry. Those are the events
+/// the current state is derived from, so on a readable session the last
+/// entry is [`Inspection::state`]. A log that can't be read past some line
+/// gives the entries before it, with `complete: false` and the
+/// [`LogBreak`]'s code; one whose header can't be read, or a session
+/// directory that is missing or a symlink, gives no entries and the reason
+/// `unreadable`.
+pub fn inspect_with_steps(
+    base: &Path,
+    name: &str,
+    cache: &mut TemplateCache,
+) -> (Inspection, Steps) {
+    let (inspection, _, read) = read_session(base, name, cache);
+    let steps = match read {
+        None => Steps {
+            complete: false,
+            reason: Some("unreadable"),
+            entries: Vec::new(),
+        },
+        Some((events, stop)) => Steps {
+            complete: stop.is_none(),
+            reason: stop.map(LogBreak::code),
+            entries: steps_of(&events),
+        },
+    };
+    (inspection, steps)
+}
+
+/// The states `events` moved a session into, oldest first.
+pub fn steps_of(events: &[Event]) -> Vec<StepEntry> {
+    events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Transitioned { to, .. }
+            | EventPayload::DirectedTransition { to, .. }
+            | EventPayload::Rewound { to, .. } => Some(StepEntry {
+                state: to.clone(),
+                entered_at: e.timestamp.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The events a log read gave, with where the read stopped short.
+type ReadEvents = (Vec<Event>, Option<LogBreak>);
+
+/// The one read behind [`inspect_full`] and [`inspect_with_steps`]: the
+/// inspection, the header fields, and the events read with where the read
+/// stopped, `None` when not even the header could be read.
+fn read_session(
+    base: &Path,
+    name: &str,
+    cache: &mut TemplateCache,
+) -> (Inspection, Option<HeaderFields>, Option<ReadEvents>) {
     let unreadable = || Inspection {
         status: SessionStatus::Unreadable,
         state: None,
@@ -108,13 +200,22 @@ pub fn inspect_full(
     let session_dir = base.join(name);
     match std::fs::symlink_metadata(&session_dir) {
         Ok(meta) if meta.file_type().is_dir() => {}
-        _ => return (unreadable(), None),
+        _ => return (unreadable(), None, None),
     }
     let state_path = session_dir.join(state_file_name(name));
 
-    let Ok((header, events)) = persistence::read_events(&state_path) else {
-        return (unreadable(), None);
+    let Ok(prefix) = persistence::read_events_prefix(&state_path) else {
+        return (unreadable(), None, None);
     };
+    let stop = prefix.stop;
+    // A stop the whole-log read refuses leaves the session unreadable, with
+    // no header fields, exactly as when `read_events` fails.
+    let refused = matches!(stop, Some(LogBreak::MalformedEvent | LogBreak::SequenceGap));
+    let header = prefix.header;
+    let events = prefix.events;
+    if refused {
+        return (unreadable(), None, Some((events, stop)));
+    }
     let fields = HeaderFields {
         session_id: Some(header.session_id.clone()).filter(|id| !id.is_empty()),
         execution_dir: header.execution_dir.clone(),
@@ -123,10 +224,10 @@ pub fn inspect_full(
     let finished_at = events.last().map(|e| e.timestamp.clone());
 
     let Some(machine) = persistence::derive_machine_state(&header, &events, &session_dir) else {
-        return (unreadable(), Some(fields));
+        return (unreadable(), Some(fields), Some((events, stop)));
     };
     let Some(compiled) = cache.get(&machine.template_path) else {
-        return (unreadable(), Some(fields));
+        return (unreadable(), Some(fields), Some((events, stop)));
     };
     let template_state = compiled.states.get(&machine.current_state);
 
@@ -142,6 +243,7 @@ pub fn inspect_full(
             stopped_at,
         },
         Some(fields),
+        Some((events, stop)),
     )
 }
 
@@ -319,5 +421,184 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let got = inspect(tmp.path(), "absent", &mut TemplateCache::new());
         assert_eq!(got.status, SessionStatus::Unreadable);
+    }
+
+    /// A log for session `name` under `base`: a header, then `lines` as its
+    /// event lines, exactly as given.
+    fn write_log(base: &Path, name: &str, lines: &[String]) {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = format!(
+            "{{\"schema_version\":1,\"workflow\":\"{name}\",\"template_hash\":\"abc\",\
+             \"created_at\":\"2026-12-13T14:00:00.000Z\"}}\n"
+        );
+        for l in lines {
+            text.push_str(l);
+            text.push('\n');
+        }
+        std::fs::write(dir.join(state_file_name(name)), text).unwrap();
+    }
+
+    fn line(seq: u64, ms: u32, kind: &str, payload: &str) -> String {
+        format!(
+            "{{\"seq\":{seq},\"timestamp\":\"2026-12-13T14:00:01.{ms:03}Z\",\
+             \"type\":\"{kind}\",\"payload\":{payload}}}"
+        )
+    }
+
+    /// Init, then a, b, a again through a rewind, b through a directed
+    /// transition, with evidence and a context write between that move
+    /// nothing.
+    fn looping_log() -> Vec<String> {
+        vec![
+            line(
+                1,
+                1,
+                "workflow_initialized",
+                r#"{"template_path":"t.json","variables":{}}"#,
+            ),
+            line(
+                2,
+                2,
+                "transitioned",
+                r#"{"from":null,"to":"a","condition_type":"auto"}"#,
+            ),
+            line(
+                3,
+                3,
+                "evidence_submitted",
+                r#"{"state":"a","fields":{"go":"yes"}}"#,
+            ),
+            line(
+                4,
+                4,
+                "transitioned",
+                r#"{"from":"a","to":"b","condition_type":"evidence"}"#,
+            ),
+            line(5, 5, "rewound", r#"{"from":"b","to":"a"}"#),
+            line(6, 6, "directed_transition", r#"{"from":"a","to":"b"}"#),
+        ]
+    }
+
+    fn entries(steps: &Steps) -> Vec<(&str, &str)> {
+        steps
+            .entries
+            .iter()
+            .map(|e| (e.state.as_str(), e.entered_at.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn steps_list_every_state_entered_repeats_included() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_log(tmp.path(), "s", &looping_log());
+        let (seen, steps) = inspect_with_steps(tmp.path(), "s", &mut TemplateCache::new());
+        assert!(steps.complete);
+        assert_eq!(steps.reason, None);
+        assert_eq!(
+            entries(&steps),
+            vec![
+                ("a", "2026-12-13T14:00:01.002Z"),
+                ("b", "2026-12-13T14:00:01.004Z"),
+                ("a", "2026-12-13T14:00:01.005Z"),
+                ("b", "2026-12-13T14:00:01.006Z"),
+            ]
+        );
+        // The template is missing, so the row itself is unreadable; the log
+        // was read whole, so its steps are complete.
+        assert_eq!(seen.status, SessionStatus::Unreadable);
+        assert_eq!(
+            serde_json::to_value(&steps).unwrap()["reason"],
+            serde_json::Value::Null
+        );
+        assert!(serde_json::to_value(&steps)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("reason")
+            .is_none());
+    }
+
+    #[test]
+    fn a_truncated_tail_gives_what_was_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut log = looping_log();
+        log.push(r#"{"seq":7,"timestamp":"2026-12-13T14:00:01.007Z","type":"transi"#.to_string());
+        write_log(tmp.path(), "s", &log);
+        let (_, steps) = inspect_with_steps(tmp.path(), "s", &mut TemplateCache::new());
+        assert!(!steps.complete);
+        assert_eq!(steps.reason, Some("truncated_tail"));
+        assert_eq!(steps.entries.len(), 4);
+    }
+
+    #[test]
+    fn a_broken_line_stops_the_read_and_leaves_the_row_unreadable() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut log = looping_log();
+        log.insert(4, "not an event".to_string());
+        write_log(tmp.path(), "malformed", &log);
+        let (seen, steps) = inspect_with_steps(tmp.path(), "malformed", &mut TemplateCache::new());
+        assert_eq!(seen.status, SessionStatus::Unreadable);
+        assert!(!steps.complete);
+        assert_eq!(steps.reason, Some("malformed_event"));
+        assert_eq!(
+            entries(&steps),
+            vec![
+                ("a", "2026-12-13T14:00:01.002Z"),
+                ("b", "2026-12-13T14:00:01.004Z"),
+            ]
+        );
+
+        let mut log = looping_log();
+        log[4] = line(9, 5, "rewound", r#"{"from":"b","to":"a"}"#);
+        write_log(tmp.path(), "gap", &log);
+        let (seen, steps) = inspect_with_steps(tmp.path(), "gap", &mut TemplateCache::new());
+        assert_eq!(seen.status, SessionStatus::Unreadable);
+        assert_eq!(steps.reason, Some("sequence_gap"));
+        assert_eq!(steps.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_at_all_has_no_steps() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let unreadable = Steps {
+            complete: false,
+            reason: Some("unreadable"),
+            entries: Vec::new(),
+        };
+        let (seen, steps) = inspect_with_steps(tmp.path(), "absent", &mut TemplateCache::new());
+        assert_eq!(seen.status, SessionStatus::Unreadable);
+        assert_eq!(steps, unreadable);
+
+        let dir = tmp.path().join("garbled");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(state_file_name("garbled")), "not a header\n").unwrap();
+        let (_, steps) = inspect_with_steps(tmp.path(), "garbled", &mut TemplateCache::new());
+        assert_eq!(steps, unreadable);
+
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, tmp.path().join("linked")).unwrap();
+        let (_, steps) = inspect_with_steps(tmp.path(), "linked", &mut TemplateCache::new());
+        assert_eq!(steps, unreadable);
+    }
+
+    #[test]
+    fn the_steps_read_inspects_as_the_plain_read_does() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_log(tmp.path(), "s", &looping_log());
+        let mut log = looping_log();
+        log.insert(2, "not an event".to_string());
+        write_log(tmp.path(), "broken", &log);
+        for name in ["s", "broken", "absent"] {
+            let (plain, fields) = inspect_full(tmp.path(), name, &mut TemplateCache::new());
+            let (with, _) = inspect_with_steps(tmp.path(), name, &mut TemplateCache::new());
+            assert_eq!(plain.status, with.status, "{name}");
+            assert_eq!(plain.state, with.state, "{name}");
+            assert_eq!(plain.finished_at, with.finished_at, "{name}");
+            // A log the whole-log read refuses gives no header fields, as
+            // before the steps read existed.
+            assert_eq!(fields.is_some(), name == "s", "{name}");
+        }
     }
 }

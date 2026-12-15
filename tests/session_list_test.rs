@@ -1,6 +1,7 @@
-//! `koto session list --execution-dir` and `--state`, driven through the real
-//! binary against sessions koto itself created, in a scratch HOME. The cloud
-//! case runs against the in-process fake S3 endpoint.
+//! `koto session list --execution-dir`, `--state` and `--steps`, driven
+//! through the real binary against sessions koto itself created, in a
+//! scratch HOME. The cloud cases run against the in-process fake S3
+//! endpoint.
 
 #![cfg(unix)]
 
@@ -102,7 +103,17 @@ impl Env {
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("KOTO_SESSIONS_BASE")
             .env_remove("KOTO_WORKFLOWS_DIR")
-            .env_remove("CLAUDE_CODE_SESSION_ID");
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("KOTO_ANCHOR")
+            .env_remove("KOTO_DISPATCHER_ANCHOR")
+            .env_remove("KOTO_DISPATCHER_PREFIX");
+        // Nothing of the host's session settings (its backend among them)
+        // reaches the run.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("KOTO_SESSION_") {
+                cmd.env_remove(name);
+            }
+        }
         cmd
     }
 
@@ -156,6 +167,28 @@ fn names(rows: &Value) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Point `w` at a cloud backend on `s3`'s bucket and trust it.
+fn cloud_workspace(env: &Env, s3: &FakeS3, bucket: &str, w: &Path) {
+    std::fs::create_dir_all(w.join(".koto")).unwrap();
+    std::fs::write(
+        w.join(".koto/config.toml"),
+        format!(
+            "[session]\nbackend = \"cloud\"\n\n[session.cloud]\nendpoint = {:?}\n\
+             bucket = {:?}\nregion = \"us-east-1\"\npath_style = true\n",
+            s3.endpoint(),
+            bucket
+        ),
+    )
+    .unwrap();
+    project_trust::trust(&env.home.join(".koto"), w);
+}
+
+/// The workspace prefix the cloud backend keys `w`'s sessions under.
+fn bucket_prefix(w: &Path) -> String {
+    let digest = Sha256::digest(w.to_string_lossy().as_bytes());
+    hex::encode(digest)[..16].to_string()
 }
 
 fn row<'a>(rows: &'a Value, id: &str) -> &'a Value {
@@ -449,4 +482,474 @@ fn a_thousand_sessions_list_with_state_in_under_two_seconds() {
     assert_eq!(out["sessions"].as_array().unwrap().len(), 1001);
     println!("listed 1001 sessions with state in {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+}
+
+/// `a` goes to `b`; `b` goes back to `a` or on to the terminal `end`.
+const STEPS_TEMPLATE: &str = r#"---
+name: list-steps
+version: "1.0"
+initial_state: a
+states:
+  a:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: ["next"]
+    transitions:
+      - target: b
+        when:
+          go: "next"
+  b:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: ["back", "finish"]
+    transitions:
+      - target: a
+        when:
+          go: "back"
+      - target: end
+        when:
+          go: "finish"
+  end:
+    terminal: true
+---
+
+## a
+
+A.
+
+## b
+
+B.
+
+## end
+
+End.
+"#;
+
+impl Env {
+    fn steps_template(&self) -> PathBuf {
+        let path = self.root.join("list-steps.md");
+        std::fs::write(&path, STEPS_TEMPLATE).unwrap();
+        path
+    }
+
+    fn init_steps(&self, cwd: &Path, name: &str) {
+        let template = self.steps_template();
+        self.ok(
+            cwd,
+            &["init", name, "--template", template.to_str().unwrap()],
+        );
+    }
+
+    /// The `(state, timestamp)` of every event in `name`'s log that moved
+    /// it into a state, read straight from the file.
+    fn state_changes(&self, name: &str) -> Vec<(String, String)> {
+        std::fs::read_to_string(self.state_path(name))
+            .unwrap()
+            .lines()
+            .skip(1)
+            .filter_map(|l| {
+                let e: Value = serde_json::from_str(l).ok()?;
+                match e["type"].as_str()? {
+                    "transitioned" | "directed_transition" | "rewound" => Some((
+                        e["payload"]["to"].as_str()?.to_string(),
+                        e["timestamp"].as_str()?.to_string(),
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
+fn step_entries(r: &Value) -> Vec<(String, String)> {
+    r["steps"]["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no steps entries in {r}"))
+        .iter()
+        .map(|e| {
+            let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
+            assert_eq!(keys, vec!["entered_at", "state"], "{e}");
+            (
+                e["state"].as_str().unwrap().to_string(),
+                e["entered_at"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// RFC 3339 UTC with milliseconds: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+fn is_utc_millis(t: &str) -> bool {
+    let b = t.as_bytes();
+    b.len() == 24
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b'T',
+            13 | 16 => *c == b':',
+            19 => *c == b'.',
+            23 => *c == b'Z',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+#[test]
+fn steps_follow_loops_and_rewinds_with_the_time_each_state_was_entered() {
+    let env = Env::new();
+    let w = env.dir("work");
+    env.init_steps(&w, "looped");
+    let go = |v: &str| {
+        let data = format!("{{\"go\": \"{v}\"}}");
+        env.ok(
+            &w,
+            &["next", "looped", "--with-data", &data, "--no-cleanup"],
+        );
+    };
+    go("next");
+    go("back");
+    go("next");
+    env.ok(&w, &["rewind", "looped"]);
+    // Neither a context write nor a read moves the session, so neither is
+    // an entry.
+    let mut add = env.cmd(&w);
+    add.args(["context", "add", "looped", "note"])
+        .write_stdin("hello");
+    assert!(add.output().unwrap().status.success());
+    env.ok(&w, &["status", "looped"]);
+    env.init_steps(&w, "fresh");
+
+    let out = env.list(&["--execution-dir", w.to_str().unwrap(), "--steps"]);
+    let looped = row(&out["sessions"], "looped");
+    assert_eq!(looped["steps"]["complete"], true, "{looped}");
+    assert!(looped["steps"].get("reason").is_none(), "{looped}");
+    let entries = step_entries(looped);
+    let states: Vec<&str> = entries.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(states, vec!["a", "b", "a", "b", "a"]);
+    // Each time is the one the log records for the event that moved the
+    // session there, oldest first.
+    assert_eq!(entries, env.state_changes("looped"));
+    assert!(entries.iter().all(|(_, t)| is_utc_millis(t)), "{entries:?}");
+    assert!(entries.windows(2).all(|p| p[0].1 <= p[1].1), "{entries:?}");
+    // The last entry is the row's current state.
+    assert_eq!(looped["state"], "a");
+    assert_eq!(looped["status"], "running");
+
+    // A session only initialized has its initial state, entered at init.
+    let fresh = row(&out["sessions"], "fresh");
+    assert_eq!(fresh["steps"]["complete"], true);
+    let entries = step_entries(fresh);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "a");
+    assert_eq!(entries, env.state_changes("fresh"));
+}
+
+#[test]
+fn steps_add_one_field_and_change_nothing_else() {
+    let env = Env::new();
+    let w = env.dir("work");
+    env.init_steps(&w, "one");
+    env.init(&w, "two");
+    env.next(&w, "two", "yes");
+    let dir = w.to_str().unwrap();
+
+    let plain = env.list(&["--execution-dir", dir]);
+    let mut with = env.list(&["--execution-dir", dir, "--steps"]);
+    for r in with["sessions"].as_array_mut().unwrap() {
+        assert!(r.as_object_mut().unwrap().remove("steps").is_some(), "{r}");
+    }
+    assert_eq!(plain, with);
+    assert!(plain["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r.get("steps").is_none()));
+
+    // `--state` with `--execution-dir` is the same listing.
+    let stated = env.list(&["--execution-dir", dir, "--state", "--steps"]);
+    let steps = env.list(&["--execution-dir", dir, "--steps"]);
+    assert_eq!(stated, steps);
+}
+
+#[test]
+fn steps_say_how_much_of_a_damaged_log_was_read() {
+    let env = Env::new();
+    let w = env.dir("work");
+    for name in ["broken", "torn", "fine"] {
+        env.init_steps(&w, name);
+        env.ok(
+            &w,
+            &[
+                "next",
+                name,
+                "--with-data",
+                r#"{"go": "next"}"#,
+                "--no-cleanup",
+            ],
+        );
+    }
+
+    // A line that isn't an event before the last: the listing reads the
+    // session as unreadable, as it always has; the steps hold what came
+    // before the line.
+    let path = env.state_path("broken");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    let first_move = lines
+        .iter()
+        .position(|l| l.contains("\"evidence_submitted\""))
+        .unwrap();
+    lines.insert(first_move, "not an event");
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+    // A final line cut short: the listing recovers the rest, and the steps
+    // say a line was lost.
+    let path = env.state_path("torn");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}{{\"seq\":99,\"timest\n")).unwrap();
+
+    let out = env.list(&["--execution-dir", w.to_str().unwrap(), "--steps"]);
+    let rows = &out["sessions"];
+
+    let broken = row(rows, "broken");
+    assert_eq!(broken["status"], "unreadable");
+    assert_eq!(broken["state"], Value::Null);
+    assert_eq!(broken["steps"]["complete"], false, "{broken}");
+    assert_eq!(broken["steps"]["reason"], "malformed_event", "{broken}");
+    let entries = step_entries(broken);
+    assert_eq!(entries.len(), 1, "{broken}");
+    assert_eq!(entries[0].0, "a");
+
+    let torn = row(rows, "torn");
+    assert_eq!(torn["status"], "running");
+    assert_eq!(torn["steps"]["complete"], false, "{torn}");
+    assert_eq!(torn["steps"]["reason"], "truncated_tail", "{torn}");
+    let entries = step_entries(torn);
+    let states: Vec<&str> = entries.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(states, vec!["a", "b"]);
+    assert_eq!(torn["state"], "b");
+
+    let fine = row(rows, "fine");
+    assert_eq!(fine["steps"]["complete"], true);
+    assert_eq!(step_entries(fine), env.state_changes("fine"));
+}
+
+#[test]
+fn an_anchor_row_has_no_steps() {
+    let env = Env::new();
+    let w = env.dir("work");
+    env.ok(
+        &w,
+        &[
+            "session",
+            "anchor",
+            "open",
+            "--harness-session",
+            "h1",
+            "--source",
+            "startup",
+        ],
+    );
+    env.init_steps(&w, "run");
+    let out = env.list(&["--execution-dir", w.to_str().unwrap(), "--steps"]);
+    let rows = &out["sessions"];
+    let anchor = row(rows, "anchor-h1");
+    assert_eq!(anchor["kind"], "anchor", "{anchor}");
+    assert!(anchor.get("steps").is_none(), "{anchor}");
+    assert!(row(rows, "run")["steps"]["entries"].is_array());
+}
+
+#[test]
+fn steps_refusals_are_one_json_object_on_stderr() {
+    let env = Env::new();
+    let w = env.dir("work");
+    env.init_steps(&w, "one");
+    let refused = |args: &[&str], code: i32| {
+        let mut all = vec!["session", "list"];
+        all.extend_from_slice(args);
+        let out = env.koto(&env.root, &all);
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 1, "{args:?}: {stderr}");
+        let body: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(body["command"], "session list", "{body}");
+        body["error"].as_str().unwrap().to_string()
+    };
+
+    let error = refused(&["--steps"], 2);
+    assert!(error.contains("--execution-dir"), "{error}");
+    refused(&["--state", "--steps"], 2);
+    refused(&["--steps", "--pinned"], 2);
+    refused(&["--execution-dir", "/", "--steps", "--bogus"], 2);
+
+    // Without `--steps` a usage error is clap's text, as before.
+    let out = env.koto(&env.root, &["session", "list", "--pinned", "--state"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("error:"));
+
+    // A store that can't be opened is exit 3: here the user config the
+    // backend is chosen from doesn't parse.
+    let broken = Env::new();
+    std::fs::create_dir_all(broken.home.join(".koto")).unwrap();
+    std::fs::write(broken.home.join(".koto/config.toml"), "not [toml\n").unwrap();
+    let out = broken.koto(
+        &broken.root,
+        &["session", "list", "--execution-dir", "/", "--steps"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    let body: Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(body["command"], "session list");
+    // Without `--steps` the same failure is what it was: text, exit 1.
+    let out = broken.koto(&broken.root, &["session", "list", "--execution-dir", "/"]);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn steps_under_the_cloud_backend_read_the_local_copies() {
+    const BUCKET: &str = "koto-session-list-steps";
+    let s3 = FakeS3::start(BUCKET);
+    let env = Env::new();
+    let w = env.dir("ws");
+    cloud_workspace(&env, &s3, BUCKET, &w);
+    s3.put(
+        &format!(
+            "{}/remote-only/koto-remote-only.state.jsonl",
+            bucket_prefix(&w)
+        ),
+        b"{}\n",
+    );
+    let template = env.steps_template();
+    let run = |args: &[&str]| {
+        let mut cmd = env.cmd(&w);
+        cmd.env("AWS_ACCESS_KEY_ID", "test-access-key")
+            .env("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+            .args(args);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    run(&[
+        "init",
+        "cloud-one",
+        "--template",
+        template.to_str().unwrap(),
+    ]);
+    run(&[
+        "next",
+        "cloud-one",
+        "--with-data",
+        r#"{"go": "next"}"#,
+        "--no-cleanup",
+    ]);
+    run(&["rewind", "cloud-one"]);
+
+    let out: Value = serde_json::from_slice(&run(&[
+        "session",
+        "list",
+        "--execution-dir",
+        "/",
+        "--steps",
+    ]))
+    .unwrap();
+    assert_eq!(names(&out["sessions"]), vec!["cloud-one"]);
+    assert_eq!(out["excluded_remote_only"], 1);
+    let r = row(&out["sessions"], "cloud-one");
+    assert_eq!(r["steps"]["complete"], true, "{r}");
+    let entries = step_entries(r);
+    let states: Vec<&str> = entries.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(states, vec!["a", "b", "a"]);
+    assert_eq!(entries, env.state_changes("cloud-one"));
+    assert_eq!(r["state"], "a");
+}
+
+/// The budget the first consumer set: about ten runs of up to 500 events
+/// each, listed with their steps in under a second from the local store.
+/// Each run is a copy of one koto initialized, grown to 500 events by
+/// looping between two states.
+#[test]
+fn ten_runs_of_five_hundred_events_list_with_steps_in_under_a_second() {
+    let env = Env::new();
+    let w = env.dir("work");
+    env.init_steps(&w, "seed");
+    let seed = std::fs::read_to_string(env.state_path("seed")).unwrap();
+    let mut lines = seed.lines();
+    let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let mut events: Vec<String> = lines.map(str::to_string).collect();
+    let mut seq = events.len() as u64;
+    let mut at = "b";
+    while events.len() < 500 {
+        seq += 1;
+        let from = if at == "b" { "a" } else { "b" };
+        events.push(format!(
+            "{{\"seq\":{seq},\"timestamp\":\"2026-12-13T14:{:02}:{:02}.{:03}Z\",\
+             \"type\":\"transitioned\",\"payload\":{{\"from\":\"{from}\",\"to\":\"{at}\",\
+             \"condition_type\":\"evidence\"}}}}",
+            seq / 3600 % 60,
+            seq / 60 % 60,
+            seq % 1000
+        ));
+        at = from;
+    }
+
+    let sessions = env.home.join(".koto/sessions");
+    let seed_dir = sessions.join("seed");
+    for i in 0..10 {
+        let name = format!("run-{i}");
+        let dir = sessions.join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = header.clone();
+        h["workflow"] = Value::from(name.clone());
+        let mut body = serde_json::to_string(&h).unwrap();
+        body.push('\n');
+        for l in &events {
+            body.push_str(l);
+            body.push('\n');
+        }
+        std::fs::write(dir.join(format!("koto-{name}.state.jsonl")), body).unwrap();
+        for entry in std::fs::read_dir(&seed_dir).unwrap().flatten() {
+            let f = entry.file_name();
+            if f.to_string_lossy().starts_with("koto-") || entry.path().is_dir() {
+                continue;
+            }
+            std::fs::copy(entry.path(), dir.join(f)).unwrap();
+        }
+    }
+
+    let dir = w.to_str().unwrap();
+    // Warm the store and the binary once, then time the read.
+    env.list(&["--execution-dir", dir, "--steps"]);
+    let started = std::time::Instant::now();
+    let out = env.list(&["--execution-dir", dir, "--steps"]);
+    let elapsed = started.elapsed();
+    let rows = out["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 11);
+    for i in 0..10 {
+        let r = row(&out["sessions"], &format!("run-{i}"));
+        assert_eq!(r["steps"]["complete"], true, "{r}");
+        let name = format!("run-{i}");
+        assert_eq!(step_entries(r), env.state_changes(&name), "{name}");
+        assert!(step_entries(r).len() > 450, "{name}");
+        assert_eq!(
+            step_entries(r).last().unwrap().0,
+            r["state"].as_str().unwrap()
+        );
+    }
+    println!("listed 10 runs of 500 events with steps in {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
 }

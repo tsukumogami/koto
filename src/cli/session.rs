@@ -2211,9 +2211,30 @@ pub fn handle_dir(backend: &dyn SessionBackend, name: &str) -> Result<()> {
 /// counts the cloud backend's remote-only rows, which have no header to
 /// match. `with_state` adds each row's `state`, `status`, `failure` and
 /// `finished_at` from one inspection per session; the filter runs on the
-/// header first, so only matching rows are inspected.
-pub fn handle_list(backend: &Backend, execution_dir: Option<&str>, with_state: bool) -> Result<()> {
-    use crate::cli::session_inventory::{inspect, normalize_filter, under_dir, TemplateCache};
+/// header first, so only matching rows are inspected. `with_steps` (given
+/// only with `execution_dir`) adds each non-anchor row's `steps`, read with
+/// its state from one read of its log.
+pub fn handle_list(
+    backend: &Backend,
+    execution_dir: Option<&str>,
+    with_state: bool,
+    with_steps: bool,
+) -> Result<()> {
+    let rows = list_rows(backend, execution_dir, with_state, with_steps)?;
+    println!("{}", serde_json::to_string_pretty(&rows)?);
+    Ok(())
+}
+
+/// The rows [`handle_list`] prints, built without printing anything.
+pub fn list_rows(
+    backend: &Backend,
+    execution_dir: Option<&str>,
+    with_state: bool,
+    with_steps: bool,
+) -> Result<serde_json::Value> {
+    use crate::cli::session_inventory::{
+        inspect, inspect_with_steps, normalize_filter, under_dir, TemplateCache,
+    };
 
     let mut sessions = backend.list()?;
     let base = backend.local_base_dir().to_path_buf();
@@ -2254,7 +2275,16 @@ pub fn handle_list(backend: &Backend, execution_dir: Option<&str>, with_state: b
                         row[key] = serde_json::Value::Null;
                     }
                 } else {
-                    let seen = inspect(&base, &id, &mut cache);
+                    // An anchor or its close session is bookkeeping, not a
+                    // run, and has no steps.
+                    let anchor = row.get("kind").is_some_and(|k| !k.is_null());
+                    let seen = if with_steps && !anchor {
+                        let (seen, steps) = inspect_with_steps(&base, &id, &mut cache);
+                        row["steps"] = serde_json::to_value(steps)?;
+                        seen
+                    } else {
+                        inspect(&base, &id, &mut cache)
+                    };
                     row["state"] = serde_json::json!(seen.state);
                     row["status"] = serde_json::json!(seen.status);
                     row["failure"] = serde_json::json!(seen.failure);
@@ -2282,8 +2312,57 @@ pub fn handle_list(backend: &Backend, execution_dir: Option<&str>, with_state: b
             "excluded_remote_only": excluded_remote_only,
         });
     }
-    println!("{}", serde_json::to_string_pretty(&rows)?);
-    Ok(())
+    Ok(rows)
+}
+
+/// Whether `args` (the process's arguments after the program name) run
+/// `koto session list` with `--steps`: their first two words, past a global
+/// `--workspace` and its value, are `session list`, and `--steps` is among
+/// the rest.
+pub(super) fn names_list_steps(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let mut words = Vec::new();
+    let mut args = args.into_iter().map(|a| a.to_string_lossy().into_owned());
+    while words.len() < 2 {
+        let Some(arg) = args.next() else {
+            return false;
+        };
+        if words.is_empty() && arg == "--workspace" {
+            args.next();
+            continue;
+        }
+        if words.is_empty() && arg.starts_with("--workspace=") {
+            continue;
+        }
+        words.push(arg);
+    }
+    words == ["session", "list"] && args.any(|a| a == "--steps")
+}
+
+/// Refuse `koto session list --steps`: one JSON object on stderr naming the
+/// error, nothing on stdout, and exit `code`.
+pub(super) fn refuse_list_steps(error: &str, code: i32) -> ! {
+    let body = serde_json::json!({ "error": error, "command": "session list" });
+    crate::read_deadline::settle();
+    eprintln!("{body}");
+    crate::exit::exit(code);
+}
+
+/// Refuse a usage error clap found in `koto session list --steps`, exit 2.
+/// The message is clap's first line, without its usage text; a `--steps`
+/// given without `--execution-dir` is named as such.
+pub(super) fn refuse_list_steps_usage(err: &clap::Error) -> ! {
+    use clap::error::ErrorKind;
+    let message = match err.kind() {
+        ErrorKind::MissingRequiredArgument => {
+            "--steps is valid only with --execution-dir".to_string()
+        }
+        _ => {
+            let rendered = err.render().to_string();
+            let first = rendered.lines().next().unwrap_or_default();
+            first.strip_prefix("error: ").unwrap_or(first).to_string()
+        }
+    };
+    refuse_list_steps(&message, super::EXIT_CALLER_ERROR)
 }
 
 /// Report, and with `apply` restore, the sessions the old-layout migration
