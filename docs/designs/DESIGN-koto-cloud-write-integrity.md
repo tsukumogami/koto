@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   koto's cloud backend writes to this host first and pushes to the bucket
   afterwards, and a push that fails is a stderr warning with exit 0. The
@@ -8,14 +8,33 @@ problem: |
   session, so a process without the cloud settings appends to a cloud
   session's local copy as if it were a local session. Scripts and agents that
   read only the exit status can't tell either case from success.
+decision: |
+  Every writing command on a cloud session passes a store guard in the
+  storage layer, pushes whatever an earlier command left owed, applies its
+  write, and pushes in the command path before printing, so the push result
+  decides stdout and the exit status. A per-session owed record makes the
+  owed list exact. The version record keeps its format and gains a lock and a
+  real failure path, removal waits for the bucket, and two top-level flags,
+  `--offline` and `--allow-store-mismatch`, are the only ways to get exit 0
+  from a write the bucket didn't confirm.
+rationale: |
+  Each rule sits where every path already goes: the guard beside the fence
+  checks in the append path, the push result on the call chain the write
+  took, the owed record in the code that applies a write. New verbs inherit
+  all three, and a tick that succeeds makes no additional request because
+  the checks read local files and confirmation is the response to a PUT koto
+  already sends. Choosing the backend from the session, reporting from an
+  exit hook, and dropping the version record were each rejected for failing
+  one of those tests.
 upstream: docs/prds/PRD-koto-cloud-write-integrity.md
+decision_provenance: inline-resolved
 ---
 
 # DESIGN: koto cloud write integrity
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
