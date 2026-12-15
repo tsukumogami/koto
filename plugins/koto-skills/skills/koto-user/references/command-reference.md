@@ -853,7 +853,7 @@ koto decisions settle-on-intent <raiser-session> <decision-id> --in <session> --
 
 Each records one entry, written by a session (`--by person:...` is refused; `--agent` and `--run-mode` work as for `record`), in the `--in` session's aimed area for the raiser. koto stamps `written_by` from the writer's own anchor; a `written_by` subject or flag is refused. `settle-on-intent` also stamps `at` and `relayed_by`. A raise takes `--subject key=<key>` and `--subject links_to=<identity>`; a `links_to` naming no question is refused naming it. Under the cloud backend the question may have been raised on any machine sharing the bucket, as long as it's in the raiser's tree: koto finds it by walking that tree, never by listing the bucket.
 
-- **carry** moves the question to `--to`, which must be in the raiser's fleet tree (`recipient_outside_tree` otherwise). It counts when written by the raiser, a session continuing it, or one on its dispatcher chain.
+- **carry** moves the question to `--to`, which must be in the raiser's fleet tree (`recipient_outside_tree` otherwise), and rings the new holder's wake file (an anchor's live session for `anchor:`), never the previous one. It counts when written by the raiser, a session continuing it, or one on its dispatcher chain.
 - **moot** closes the question as no longer needing an answer, under the same writer rule. `--superseded-by` names the question replacing it.
 - **settle-on-intent** closes the question on the owner's relayed words, and counts only when written by the root of the question's tree. A verified person answer given later replaces it.
 

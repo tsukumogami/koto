@@ -403,7 +403,7 @@ when it was superseded, before `koto decisions answer` returns, so a harness
 running `koto request watch --session <raiser>` knows to tick. The wake is one
 opaque line with nothing of the question or the answer in it; the raiser's
 next `koto next` reads the answer from the store and reports it in its
-`questions` array. A refused answer and a pass-up ring nothing, and a ring
+`questions` array. A refused answer rings nothing; a question raised, passed up or carried to a session or anchor rings its new addressee instead. A ring
 that fails is one warning on stderr, never a failed answer. The
 [CLI usage guide](cli-usage.md#leg-wakes-and-request-watch) covers the wake
 file and the watch.
