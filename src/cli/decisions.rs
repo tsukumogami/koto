@@ -846,7 +846,25 @@ pub fn handle_list(backend: &Backend, name: &str, args: &ListArgs) -> Result<()>
     let out = serde_json::to_string(&standing::list(backend, name, args.below, &filters))?;
     crate::read_deadline::settle();
     println!("{out}");
+    hint_aimed_backfill();
     Ok(())
+}
+
+/// The line on stderr after a read that had to list every local session's
+/// aimed area because the bucket's index of aimed records isn't marked
+/// complete ([`standing::swept_without_index`]): the answer is complete,
+/// but every such read costs one listing per session until the index is
+/// built (koto#954).
+pub const AIMED_INDEX_MISSING_HINT: &str = "koto: this bucket's index of aimed records isn't \
+     marked complete, so this read listed every session's aimed area; run `koto decisions \
+     backfill-aimed-index` once to build it";
+
+/// Print [`AIMED_INDEX_MISSING_HINT`] when a read in this process had to
+/// sweep for want of the index.
+fn hint_aimed_backfill() {
+    if standing::swept_without_index() {
+        eprintln!("{AIMED_INDEX_MISSING_HINT}");
+    }
 }
 
 /// `koto decisions show <session> <id>`.
@@ -878,6 +896,7 @@ pub fn handle_show(backend: &Backend, name: &str, id: &str) -> Result<()> {
             let out = serde_json::to_string(&out)?;
             crate::read_deadline::settle();
             println!("{out}");
+            hint_aimed_backfill();
         }
         None => refuse(
             COMMAND,

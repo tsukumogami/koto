@@ -1027,8 +1027,10 @@ serialized on this host by an exclusive `flock` on a file under the koto root
 (`person-limit/<sha256 of the run's earliest session id>`), taken before the count and held until
 the write returns. A writer waits at most five seconds for it; a lock still held then, or one that
 can't be taken, refuses the command with a message naming the lock file and the run, and nothing
-is written. The lock files are never removed: each is empty, keyed by a session id, and one left
-by a finished run costs a directory entry and nothing else. Two hosts are not serialized,
+is written. The writer that takes the lock stamps its pid and the time into the file, so the
+refusal also names the pid holding it and for how long. The lock files are never removed: each
+holds only its last holder's stamp, keyed by a session id, and one left by a finished run costs a
+directory entry and nothing else. Two hosts are not serialized,
 since each counts its own store. A read never refuses, so the count can pass twenty without a
 write by the run: a settle counts only while the person answer it cites governs, so twenty settles
 resting on one answer reopen together when that person answers the earlier question again. A

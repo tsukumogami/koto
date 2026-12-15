@@ -855,34 +855,43 @@ fn objects_within<B: FleetBucket>(
     areas: &[String],
 ) -> Result<Vec<RemoteObject>, Miss> {
     use super::body::MAX_BODY_BYTES;
+    use crate::decisions::{fan_out, OBJECT_WORKERS};
     let ctx = format!("{prefix}/{name}/ctx/");
-    let mut out = Vec::new();
-    for area in areas {
-        let listed = list(bucket, clock, &format!("{ctx}{area}/"))?;
+    // The areas are listed at once, and then their objects fetched at
+    // once; the first area to fail, in the areas' order, fails the read.
+    let listings = fan_out(areas, OBJECT_WORKERS, |area| {
+        list(bucket, clock, &format!("{ctx}{area}/"))
+    });
+    let mut wanted = Vec::new();
+    for (area, listed) in areas.iter().zip(listings) {
+        let listed = listed?;
         if listed.len() > crate::decisions::MAX_AREA_ENTRIES {
             return Err(Miss::Failed(format!(
                 "the bucket's {area}/ holds too many objects"
             )));
         }
-        for obj in listed {
-            let Some(key) = obj.key.strip_prefix(&ctx) else {
-                continue;
-            };
-            let bytes = if obj.size > MAX_BODY_BYTES as u64 {
-                Err(format!("is larger than {MAX_BODY_BYTES} bytes"))
-            } else {
-                match get(bucket, clock, &obj.key, MAX_BODY_BYTES) {
-                    Ok(Some(b)) if b.len() <= MAX_BODY_BYTES => Ok(b),
-                    Ok(Some(_)) => Err(format!("is larger than {MAX_BODY_BYTES} bytes")),
-                    Ok(None) => Err("was listed and then couldn't be found".to_string()),
-                    // A deadline ends the session's read: what it held is
-                    // named unread, never read as partial.
-                    Err(Miss::Cut(r)) => return Err(Miss::Cut(r)),
-                    Err(Miss::Failed(e)) => Err(e),
-                }
-            };
-            out.push((key.to_string(), bytes));
+        wanted.extend(listed.into_iter().filter_map(|obj| {
+            let key = obj.key.strip_prefix(&ctx)?.to_string();
+            Some((key, obj))
+        }));
+    }
+    let fetched = fan_out(&wanted, OBJECT_WORKERS, |(_, obj)| {
+        if obj.size > MAX_BODY_BYTES as u64 {
+            return Ok(Err(format!("is larger than {MAX_BODY_BYTES} bytes")));
         }
+        match get(bucket, clock, &obj.key, MAX_BODY_BYTES) {
+            Ok(Some(b)) if b.len() <= MAX_BODY_BYTES => Ok(Ok(b)),
+            Ok(Some(_)) => Ok(Err(format!("is larger than {MAX_BODY_BYTES} bytes"))),
+            Ok(None) => Ok(Err("was listed and then couldn't be found".to_string())),
+            // A deadline ends the session's read: what it held is named
+            // unread, never read as partial.
+            Err(Miss::Cut(r)) => Err(Miss::Cut(r)),
+            Err(Miss::Failed(e)) => Ok(Err(e)),
+        }
+    });
+    let mut out = Vec::with_capacity(wanted.len());
+    for ((key, _), bytes) in wanted.into_iter().zip(fetched) {
+        out.push((key, bytes?));
     }
     Ok(out)
 }
@@ -1019,6 +1028,8 @@ pub fn open_fleet_with(
     // The aimed records this koto can't read, wherever they were found;
     // each one at a listed question names its branch unread.
     let mut odd: Vec<OddAimed> = Vec::new();
+    let local_names: BTreeSet<String> = read::local_sessions(backend).into_iter().collect();
+    let mut position_entries: Option<Vec<Entry>> = None;
     let (tree, remote) = match backend {
         Backend::Cloud(cloud) => {
             let root = position_node(backend, position, &cloud.home(position), &this_machine);
@@ -1026,7 +1037,22 @@ pub fn open_fleet_with(
                 deadlines,
                 areas: AREAS.iter().map(|a| a.to_string()).collect(),
             };
-            let mut tree = walk_from(cloud, root, &opts, clock);
+            // The position's own bucket objects are read while the walk
+            // runs: neither needs the other, and against a distant bucket
+            // each costs round trips the other would wait on (koto#954).
+            let (mut tree, position_read) = std::thread::scope(|scope| {
+                let read = scope.spawn(|| {
+                    local_names
+                        .contains(position)
+                        .then(|| read::read_session_with(backend, position, true))
+                });
+                let tree = walk_from(cloud, root, &opts, clock);
+                (
+                    tree,
+                    read.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                )
+            });
+            position_entries = position_read;
             let mut remote: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
             let unread = std::mem::take(&mut tree.unread);
             for node in &tree.nodes[1..] {
@@ -1084,13 +1110,19 @@ pub fn open_fleet_with(
     // it: an answer recorded here is found wherever it was given.
     let mut cutoffs = BTreeMap::new();
     let mut sessions: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-    for s in read::local_sessions(backend) {
+    for s in local_names {
         if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
             cutoffs.insert(s.clone(), m.decisions_through);
         }
-        // The position is read with its bucket objects too.
-        let remote_too = s == position && matches!(backend, Backend::Cloud(_));
-        sessions.insert(s.clone(), read::read_session_with(backend, &s, remote_too));
+        // The position is read with its bucket objects too, alongside the
+        // walk above.
+        let ahead = if s == position {
+            position_entries.take()
+        } else {
+            None
+        };
+        let entries = ahead.unwrap_or_else(|| read::read_session_with(backend, &s, false));
+        sessions.insert(s, entries);
     }
     sessions.extend(remote);
     let mut unread = tree.unread;
@@ -1124,8 +1156,14 @@ pub fn open_fleet_with(
             .map(|c| c.body.session.id.clone())
             .collect();
         let mut added = false;
-        for target in targets {
-            match aimed_elsewhere(cloud, backend, &target, &sessions, &clock) {
+        // Each target's records are read at once (koto#954); what they
+        // find is taken in the targets' order.
+        let targets: Vec<String> = targets.into_iter().collect();
+        let reads = super::fan_out(&targets, LEVEL_WORKERS, |target| {
+            aimed_elsewhere(cloud, backend, target, &sessions, &clock)
+        });
+        for (target, read) in targets.into_iter().zip(reads) {
+            match read {
                 Ok((found, unreadable)) => {
                     odd.extend(unreadable);
                     for (name, entries) in found {

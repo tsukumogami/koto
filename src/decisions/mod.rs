@@ -64,6 +64,50 @@ pub const AREAS: [&str; 3] = [DECISIONS_AREA, AIMED_AREA, PACKS_AREA];
 /// write-once as they are.
 pub const PACKETS_AREA: &str = "koto/packets";
 
+/// How many bucket requests one session's read keeps in flight: its area
+/// listings, then the GETs of the objects they list.
+pub(crate) const OBJECT_WORKERS: usize = 8;
+
+/// `run` over every item of `items`, at most `workers` threads at once,
+/// each result in its item's place, every item run whatever the others
+/// returned. Bucket reads and writes that don't depend on each other (a
+/// session's area listings and objects, the aimed records of each target,
+/// the aimed index's backfill) go through it, since against a distant
+/// bucket asking one after another costs one round trip each (koto#954).
+/// It reports nothing to the read deadline; `standing`'s `concurrently`
+/// counts each job as a session asked and answered on top of it. Not the
+/// cloud backend's private `in_parallel`, which runs writes in chunks and
+/// stops at a failing chunk.
+pub(crate) fn fan_out<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    run: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() <= 1 || workers <= 1 {
+        return items.iter().map(run).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<std::sync::Mutex<Option<R>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(items.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let r = run(item);
+                *done[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+            });
+        }
+    });
+    done.into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .expect("every item ran")
+        })
+        .collect()
+}
+
 /// The id `n` formats to.
 pub fn format_id(n: u64) -> String {
     format!("{n:0width$}", width = ID_WIDTH)
