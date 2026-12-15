@@ -105,19 +105,267 @@ last. `prepare-release.yml` keys the release gate on the check names
 
 ## Considered Options
 
-Not written yet: a later /design phase replaces this line.
+### Decision 1: How the recipe step validates the recipe
+
+Resolved inline.
+
+The pull-request branch of `scripts/ci/tsuku-distributed-install.sh` needs a
+command that exists, fails on a broken recipe, and can't quietly turn into a
+pass again. `tsuku validate <file>` is that command in both tsuku versions in
+play. It names `koto.toml` on failure, not `.tsuku-recipes/koto.toml`, so the
+script has to print the path itself.
+
+Key assumptions:
+
+- `tsuku validate` keeps exiting non-zero for a file that isn't a recipe; the
+  self-check is there to catch the release where it stops doing so.
+- The runner can create a temporary file outside the work tree (`mktemp`
+  under `$RUNNER_TEMP` or `/tmp`).
+- Today's recipe produces no `--strict` warnings, so it passes as it is.
+
+#### Chosen: Self-check, then `tsuku validate --strict`, failing closed
+
+The pr branch first checks that `.tsuku-recipes/koto.toml` exists, so a
+missing file fails with the path in the message rather than in tsuku's
+wording. It then writes a few bytes that aren't TOML to a `mktemp` file
+outside the work tree, sets an EXIT trap that removes it, and runs
+`tsuku validate` on that file. If tsuku exits 0, the script prints
+`validator accepted a non-recipe` and exits 1. Last it runs
+`tsuku validate --strict .tsuku-recipes/koto.toml`. Any non-zero exit there,
+or `tsuku` missing from PATH, prints
+`::error file=.tsuku-recipes/koto.toml::recipe validation failed for
+.tsuku-recipes/koto.toml` and exits 1. There is no `||` fallback, no
+`set +e`, and no `continue-on-error` anywhere on the path.
+
+This fails closed on all three ways the step can lie today (a wrong
+subcommand, a missing tool, a validator that accepts anything), stays
+offline, and needs no tool the runner doesn't already have.
+
+#### Alternatives Considered
+
+- **Validate only, without the self-check.** Simpler, but a future tsuku
+  whose `validate` accepts every file would make the step green for a broken
+  recipe again, which is the exact failure this design removes.
+- **Install from the tree's recipe.** Exercises the release assets rather
+  than the recipe's structure, needs the network and a download, and repeats
+  what the push path already does.
+- **A koto-side TOML schema check (python or yq).** Copies tsuku's recipe
+  schema into koto, where it drifts from what tsuku actually accepts.
+
+### Decision 2: Where the aggregate pass rule lives and how it's tested
+
+Resolved inline.
+
+The rule sits in an inline `run:` block of the `validate` job. It has to
+accept cloud-integration `skipped` only on a draft pull request, say so when
+it does, name every job it rejects, run outside Actions, and keep each
+`needs.<job>.result` literal in the run text so the reservation guard still
+sees all six jobs.
+
+Key assumptions:
+
+- `github.event.pull_request.draft` is the draft signal and is empty on a
+  push.
+- The reservation guard reads the `validate` job's step `run:` text, so
+  arguments written there with literal `${{ needs.<job>.result }}` satisfy
+  it.
+- A new static-checks list entry needs a matching pin in
+  `scripts/ci/run-suites_test.sh` and has to sit before
+  `tsuku-distributed-install`.
+
+#### Chosen: A script under `scripts/ci/` with its own test
+
+`scripts/ci/check-needs.sh` takes `--draft true|false` and one `job=result`
+argument per needed job. Every job must be `success`, except that
+`cloud-integration=skipped` passes when `--draft true`. On that exemption the
+script prints a `::notice::` line and, when `GITHUB_STEP_SUMMARY` is set,
+appends a line to it; both name `Cloud Integration Tests` and say it is
+exempt because the pull request is a draft. Any other result prints one
+`::error::` line per rejected job, naming the job and its result, and the
+script exits 1. The Check results step calls it with all six results written
+as literal expressions, and computes the draft flag in the workflow, so the
+script never reads a GitHub event payload. `scripts/ci/check-needs_test.sh`
+runs the script over the full case matrix with no GitHub context.
+
+Only a script can run and be tested outside Actions. Literal arguments keep
+the reservation guard's check working unchanged, and computing the draft flag
+in YAML keeps the test free of event JSON.
+
+#### Alternatives Considered
+
+- **Extend the inline YAML.** Can't run outside Actions, so the case matrix
+  would be checked only by live pull requests.
+- **Run cloud-integration on drafts, or stop skipping it.** Changes the job
+  that uses secrets, which the reservation guard flags and the PRD forbids,
+  and puts secret-bearing runs on drafts.
+- **A composite action or reusable workflow.** More machinery for a short
+  rule, and it would still need a separate harness to test outside Actions.
+- **Read `$GITHUB_EVENT_PATH` inside the script.** Ties the script to
+  Actions and makes the test build event payloads.
+
+### Decision 3: How the new test reaches CI
+
+Resolved inline.
+
+The aggregate-rule test has to run on pull requests. The static-checks job
+already runs a list of small shell tests (`run-suites-test`,
+`workflow-reservations-test`, `run-tests-test`), each a list entry pinned in
+`run-suites_test.sh`.
+
+#### Chosen: A new static-checks list entry, `check-needs-test`
+
+`check-needs-test | pr,push | * | - | bash scripts/ci/check-needs_test.sh`,
+inserted immediately before `tsuku-distributed-install`, which stays last.
+The `static_names` pin in `scripts/ci/run-suites_test.sh` gains the name in
+the same position for both events.
+
+#### Alternatives Considered
+
+- **Fold the cases into `run-suites_test.sh`.** That file tests the suite
+  runner; mixing in the aggregate rule blurs what a failure there means.
+- **Run the test as a step in the `validate` job itself.** A test that fails
+  inside the gate it tests reports as a red gate with no separate signal, and
+  it would only run at the end of every workflow.
 
 ## Decision Outcome
 
-Not written yet: a later /design phase replaces this line.
+The two changes are independent, and together they make `validate` mean what
+reviewers already read it as. The recipe step stops pretending: it uses the
+validator that exists, proves the validator still rejects junk, and names the
+recipe path when anything goes wrong, so a broken recipe turns static-checks
+red and `validate` with it. The aggregate's rule moves out of inline YAML into
+`scripts/ci/check-needs.sh`, where it accepts exactly one non-success result,
+the draft skip of cloud-integration, and announces it in the job's own
+annotations and step summary. A cancelled cloud run, or a skip on a ready
+pull request or a push, now turns `validate` red and names the job.
+
+Nothing about the cloud-integration job, the check names or branch protection
+changes, so the release gate and required-check settings keep working as
+they are. The one guard that reacts is the reservation check, which flags the
+removed `|| echo` line under `scripts/ci/` for a person; that flag is the
+intended effect of removing a weakening pattern, and the pull request says so.
 
 ## Solution Architecture
 
-Not written yet: a later /design phase replaces this line.
+### Overview
+
+Two shell scripts change or appear under `scripts/ci/`, one workflow step
+changes, and one list entry plus its pin are added. No product code moves.
+
+### Components
+
+- `scripts/ci/tsuku-distributed-install.sh` (changed). The `pr)` branch
+  becomes: check the recipe file exists; create the temp non-recipe and its
+  EXIT trap; self-check the validator; `tsuku validate --strict
+  .tsuku-recipes/koto.toml`. The `push)` branch and the `*)` branch are
+  untouched. The header comment is updated to describe the new pr behavior.
+- `scripts/ci/check-needs.sh` (new). The aggregate rule.
+- `scripts/ci/check-needs_test.sh` (new). Runs `check-needs.sh` over the case
+  matrix and checks exit codes and output lines.
+- `.github/workflows/validate.yml` (changed). The `validate` job gains an
+  `actions/checkout@v4` step (the job has no checkout today, and the script
+  lives in the tree), and its Check results step calls the script. The
+  comment above the step is rewritten to describe the rule. No other job
+  changes.
+- `scripts/ci/static-checks.list` (changed). New entry `check-needs-test`
+  before `tsuku-distributed-install`.
+- `scripts/ci/run-suites_test.sh` (changed). `static_names` gains
+  `check-needs-test` before `tsuku-distributed-install`.
+
+### Key Interfaces
+
+`check-needs.sh`:
+
+```
+Usage: scripts/ci/check-needs.sh --draft <true|false> <job>=<result>...
+Exit: 0 all accepted; 1 a result was not accepted; 2 usage error
+```
+
+- `--draft` is required. Only the literal `true` turns the exemption on; any
+  other value, including empty, means not a draft.
+- Each `<job>=<result>` is one needed job. The accepted results are
+  `success` for any job, and `skipped` for `cloud-integration` when the draft
+  flag is true.
+- Exemption output, both lines containing `Cloud Integration Tests`,
+  `exempt` and `draft`:
+  `::notice title=Cloud Integration Tests exempt::Cloud Integration Tests was skipped and is exempt because this pull request is a draft`
+  and the same sentence appended to `$GITHUB_STEP_SUMMARY` when set.
+- Failure output: one line per rejected job,
+  `::error::<job> result was <result>; validate requires success`, then a
+  closing line and exit 1. Every rejected job is listed, not just the first.
+- A missing argument, an argument without `=`, or no `--draft` is a usage
+  error, exit 2, which also fails the step.
+
+Check results step:
+
+```yaml
+- uses: actions/checkout@v4
+- name: Check results
+  run: |
+    bash scripts/ci/check-needs.sh \
+      --draft "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}" \
+      tests=${{ needs.tests.result }} \
+      static-checks=${{ needs.static-checks.result }} \
+      debug-suites=${{ needs.debug-suites.result }} \
+      msrv=${{ needs.msrv.result }} \
+      release-suites=${{ needs.release-suites.result }} \
+      cloud-integration=${{ needs.cloud-integration.result }}
+```
+
+On a push the draft expression evaluates to `false`, so a skipped cloud run
+there is rejected.
+
+### Data Flow
+
+GitHub fills the six `needs.<job>.result` values (`success`, `failure`,
+`cancelled` or `skipped`) and the draft expression into the step's command
+line. The script compares them against the rule and writes annotations to
+stdout, which Actions turns into check annotations, plus the summary line.
+Its exit code is the step's, and the step's is `validate`'s. For the recipe,
+`run-suites.sh` runs the list entry with `SUITE_EVENT=pr` on pull requests;
+the script's exit code becomes the entry's, and a failed entry fails
+static-checks, which `check-needs.sh` then rejects.
 
 ## Implementation Approach
 
-Not written yet: a later /design phase replaces this line.
+The work is small enough for one pull request with three commits.
+
+### Phase 1: Recipe step
+
+Rewrite the `pr)` branch of `scripts/ci/tsuku-distributed-install.sh` and its
+header comment. Check by hand: the real recipe passes; a branch copy of the
+recipe holding text that isn't TOML fails and names
+`.tsuku-recipes/koto.toml`; a stub `tsuku` that always exits 0 trips
+`validator accepted a non-recipe`; a missing file and a missing `tsuku` both
+exit non-zero; `git status` is clean afterwards.
+
+Deliverables:
+- `scripts/ci/tsuku-distributed-install.sh`
+
+### Phase 2: Aggregate rule and its test
+
+Add `scripts/ci/check-needs.sh` and `scripts/ci/check-needs_test.sh`, then the
+list entry and its pin.
+
+Deliverables:
+- `scripts/ci/check-needs.sh`
+- `scripts/ci/check-needs_test.sh`
+- `scripts/ci/static-checks.list`
+- `scripts/ci/run-suites_test.sh`
+
+### Phase 3: Wire the workflow
+
+Add the checkout step and replace the Check results body in the `validate`
+job. Run `scripts/check-workflow-reservations.sh` against the base to confirm
+it flags only the removed `|| echo` line, and confirm with a diff that the
+cloud-integration job is byte-for-byte the same.
+
+Deliverables:
+- `.github/workflows/validate.yml`
+
+Verification on the pull request itself: opened as a draft, its `validate`
+run shows the exemption notice and summary line; marked ready, the cloud job
+runs and `validate` waits on it.
 
 ## Security Considerations
 
@@ -125,4 +373,34 @@ Not written yet: a later /design phase replaces this line.
 
 ## Consequences
 
-Not written yet: a later /design phase replaces this line.
+### Positive
+
+- A broken recipe turns a pull request red with the recipe path named,
+  where today it has never been checked at all.
+- `validate` rejects a cancelled cloud run, and a skipped one outside a
+  draft, and says which job and why.
+- The rule has a test that runs on every pull request, so a later edit that
+  weakens it fails in CI rather than in production.
+- The draft exemption is visible in the run's own output instead of being
+  inferred from the absence of a failure.
+
+### Negative
+
+- `--strict` makes any future tsuku warning on the recipe blocking.
+- The `validate` job now checks out the repository, adding a few seconds to
+  the end of every run.
+- Removing `|| echo` from a script under `scripts/ci/` trips the reservation
+  check, so this pull request needs a person to accept that flag.
+- A fork pull request still reports cloud-integration as success without
+  secrets; this design doesn't change that.
+
+### Mitigations
+
+- A new `--strict` warning is a one-line recipe fix or a deliberate removal
+  of `--strict` in review; either is visible in the diff.
+- The checkout is shallow and the job does nothing else, so its cost stays
+  small next to the jobs it waits on.
+- The pull request description explains the reservation flag, so the
+  reviewer can accept it knowingly.
+- The fork case is recorded in the PRD's known limitations and stays out of
+  scope here.
