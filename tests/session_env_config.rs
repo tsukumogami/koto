@@ -690,7 +690,8 @@ Done.
 "#;
     std::fs::write(b.ws.join("leaky.md"), template).unwrap();
     // The file holds the values as set (padded) and as koto uses them
-    // (trimmed); the gate also echoes the variable koto passes it.
+    // (trimmed); the gate also echoes the variable, which koto doesn't pass
+    // it: the session is on the local backend, so the pair stays with koto.
     std::fs::write(
         b.ws.join("secrets.txt"),
         "padded=[ koto-secret-key-value ] trimmed=koto-secret-key-value id=koto-access-key-id\n",
@@ -715,8 +716,8 @@ Done.
         "the access key is labeled with its variable: {all}"
     );
     assert!(
-        all.contains("env=[REDACTED:KOTO_SESSION_CLOUD_SECRET_KEY]"),
-        "the gate received the secret from koto and its echo is redacted: {all}"
+        all.contains("env=\\n"),
+        "a gate on the local backend gets no koto credentials: {all}"
     );
 }
 
