@@ -469,7 +469,7 @@ enum TailReport {
 /// the truncated-final-line recovery; both log families funnel through
 /// it (DESIGN-request-lifecycle.md Decision 1).
 pub fn read_log<H: LogHeader>(path: &Path) -> anyhow::Result<(H, Vec<Event>)> {
-    read_log_inner(path, TailReport::Warn)
+    read_log_inner(path, TailReport::Warn)?.into_whole()
 }
 
 /// [`read_log`] with the truncated-final-line warning suppressed.
@@ -477,20 +477,19 @@ pub fn read_log<H: LogHeader>(path: &Path) -> anyhow::Result<(H, Vec<Event>)> {
 /// For lock-free readers of a multi-writer log, where a torn tail is an
 /// expected race rather than evidence of a crash.
 pub fn read_log_quiet<H: LogHeader>(path: &Path) -> anyhow::Result<(H, Vec<Event>)> {
-    read_log_inner(path, TailReport::Quiet)
+    read_log_inner(path, TailReport::Quiet)?.into_whole()
 }
 
-fn read_log_inner<H: LogHeader>(
-    path: &Path,
-    report: TailReport,
-) -> anyhow::Result<(H, Vec<Event>)> {
+/// The one open of a log file, shared by the whole-log readers and
+/// [`read_events_prefix`]: the log read as far as its events can be read.
+fn read_log_inner<H: LogHeader>(path: &Path, report: TailReport) -> anyhow::Result<LogPrefix<H>> {
     let content = crate::fs_read::open_plain(path)
         .and_then(|mut file| {
             let mut content = String::new();
             file.read_to_string(&mut content).map(|_| content)
         })
         .map_err(|e| anyhow::anyhow!("failed to open state file {}: {}", path.display(), e))?;
-    parse_log_content(&content, &path.display().to_string(), report)
+    parse_log_prefix(&content, &path.display().to_string(), report)
 }
 
 /// Parse a session's state log held in memory, as [`read_events`] parses
@@ -603,13 +602,7 @@ impl<H> LogPrefix<H> {
 /// returned with the reason in [`LogPrefix::stop`]. A truncated final line
 /// is dropped with the same warning on stderr.
 pub fn read_events_prefix(path: &Path) -> anyhow::Result<LogPrefix<StateFileHeader>> {
-    let content = crate::fs_read::open_plain(path)
-        .and_then(|mut file| {
-            let mut content = String::new();
-            file.read_to_string(&mut content).map(|_| content)
-        })
-        .map_err(|e| anyhow::anyhow!("failed to open state file {}: {}", path.display(), e))?;
-    parse_log_prefix(&content, &path.display().to_string(), TailReport::Warn)
+    read_log_inner(path, TailReport::Warn)
 }
 
 /// The one parse of a log's text, shared by the file and in-memory readers.
