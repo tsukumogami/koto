@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Accepted
+status: In Progress
 problem: |
   koto pull requests merge on one aggregate check, `validate`, that
   reviewers read as "every job behind it ran and passed". The recipe entry
@@ -20,7 +20,7 @@ absorbed: docs/briefs/BRIEF-koto-recipe-required-check.md
 
 ## Status
 
-Accepted
+In Progress
 
 Absorbed [BRIEF](docs/briefs/BRIEF-koto-recipe-required-check.md); carried in Absorbed Brief.
 
