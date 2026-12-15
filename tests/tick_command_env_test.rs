@@ -34,18 +34,28 @@ use std::time::{Duration, Instant};
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 struct Env {
-    home: TempDir,
+    _tmp: TempDir,
+    /// The temporary directory's canonical path. koto resolves the
+    /// toolchain path it records, so on a host whose temporary directory
+    /// sits behind a symlink (macOS: `/var` -> `/private/var`) a
+    /// non-canonical root would never compare equal to it.
+    root: PathBuf,
     cwd: PathBuf,
 }
 
 impl Env {
     fn new() -> Self {
-        let home = TempDir::new().unwrap();
-        let cwd = home.path().join("work");
+        let tmp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let cwd = root.join("work");
         for dir in ["work", "sessions", "out", "koto-root"] {
-            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+            std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        Env { home, cwd }
+        Env {
+            _tmp: tmp,
+            root,
+            cwd,
+        }
     }
 
     /// Every background run's runner, as `(pid, start token)` from its
@@ -78,7 +88,7 @@ impl Env {
     }
 
     fn home(&self) -> &Path {
-        self.home.path()
+        &self.root
     }
 
     fn out(&self) -> PathBuf {
@@ -486,7 +496,11 @@ fn a_relaunch_on_an_unflagged_tick_gets_the_recorded_environment() {
     assert!(again.success, "{}", again.stderr);
     let runs = env.runs("wf");
     assert_eq!(runs.len(), 2, "{runs:?}");
-    wait_for(&runs[1].join("result.json"), Duration::from_secs(20));
+    // Run directories are named by random id, so the sorted list doesn't
+    // say which run is the new one: wait for both.
+    for run in &runs {
+        wait_for(&run.join("result.json"), Duration::from_secs(20));
+    }
 
     assert_eq!(
         env.read_out("suite.txt"),
