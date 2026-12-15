@@ -142,7 +142,8 @@ The CLI adds `refuse_if_store_mismatch(name)` at the top of `run()`'s
 dispatch for every verb classified as writing, so the refusal is printed
 before a verb does anything else (evaluating gates, running a command,
 opening a write window). The storage guard is what makes the rule hold; the
-CLI call is what makes the refusal early and well formed. A verb added later
+CLI call is what makes the refusal early and well formed, and that is its
+only purpose. A verb added later
 without the CLI call is still refused at its first write, through the same
 typed error and the same printer.
 
@@ -190,8 +191,10 @@ declared as plain fields on `App` in `src/cli/mod.rs` the way `--workspace`
 is, with no `env` attribute and no configuration key. `run()` reads them
 once, records them in the same process-wide cell as the store identity, and
 refuses them with a usage error (exit 2) on verbs where they have no
-meaning: read-only verbs and the verbs that remove a session. A removal has
-nothing to keep owed, so it accepts neither flag.
+meaning: read-only verbs, the verbs that remove a session, and
+`koto session flush` and `koto session resolve`, whose whole purpose is to
+talk to the bucket. A removal has nothing to keep owed, so it accepts
+neither flag.
 
 Each flagged write is preceded by one log event, `store_exception_recorded`,
 with `kind` `offline` or `store_mismatch` and the two store identities. The
@@ -355,8 +358,14 @@ exits 3 with the remaining list when any class is still owed. Its
 was owed.
 
 With `--offline` or `--allow-store-mismatch`, `settle_owed` is skipped, the
-write is marked owed and not pushed, and the success output gains
-`"store": {"local_only": true, "owed": [...]}`.
+write is marked owed and not pushed, and the success output gains the same
+`store` and `owed` fields `koto status` shows.
+
+`cloud-owed.json` is local bookkeeping. It is never uploaded, pulled or
+imported; it moves with the session directory on a rename and goes when the
+directory goes. Its classes are a closed set, and a file that can't be
+parsed is read as "every required class owed", so damage to it can make
+koto push or refuse but never skip.
 
 When the bucket's version can't be read at the start of a write (Decision
 5), the command applies its write here, marks everything owed, sends no
@@ -406,7 +415,10 @@ Key assumptions:
 
 A dedicated lock file beside the local `version.json` is taken around the
 whole sequence: read local, read remote, increment, push the objects, PUT
-the version, save `last_sync_base`. Lock order is append lock, manifest
+the version, save `last_sync_base`. Each request inside it is bounded by the
+client's existing request timeout, and a second process waits for the lock
+with the bounded wait the session lock already uses, then fails as locked;
+no unbounded wait is introduced. Lock order is append lock, manifest
 lock, version lock, so the paths that already hold the first two take the
 third last. `fetch_remote_version` returns
 `Result<Option<SessionVersion>>`: `Ok(None)` is a bucket with no record,
@@ -439,14 +451,16 @@ conditional PUT.
 Resolved inline.
 
 koto must remove this host's copy of a cloud session only after the bucket's
-side is confirmed. Which side each command leaves in the bucket doesn't
-change: the cleanup after a last tick keeps the bucket's copy, and
-`koto session cleanup` and `koto session prune` delete it. An existence
-check that can't finish must never be read as "absent" by a command that
-creates a session.
+side is confirmed. What each command does to the bucket's copy doesn't
+change: the cleanup after a last tick, `koto session cleanup` and
+`koto session prune` all delete it, as they do today. Confirmed means that
+nothing required was owed, so the bucket held the whole record, and that the
+bucket's delete then succeeded. An existence check that can't finish must
+never be read as "absent" by a command that creates a session.
 
 `CloudBackend::cleanup` removes the local copy first and treats a failed
-bucket delete as a warning. The terminal tick takes the same path. Prune's
+bucket delete as a warning. The terminal tick takes the same path, through
+`remove_by_rule`. Prune's
 `remove_member` is already remote-first but skips `local_guard`, the check
 that protects a same-host imported copy. `s3_session_exists` is
 `.is_ok()`, and `koto init` and `koto session start` create when it says no.
@@ -457,15 +471,28 @@ Key assumptions:
   sufficient proof that the bucket holds this host's version; no extra
   request is needed before the terminal cleanup.
 
-#### Chosen: bucket first, checked; an empty owed record gates the terminal cleanup
+#### Chosen: nothing owed, then the bucket's delete, then the local copy
 
-`CloudBackend::cleanup` calls `delete_remote_session_checked` before
-`local.cleanup` and returns its error; the two callers that discard cleanup
-errors (`src/cli/batch.rs`, `src/cli/init_entry.rs`) stop discarding them.
-The terminal-tick cleanup runs only when `owed()` is empty after the tick's
-flush; otherwise the local copy stays and the tick has already failed as
-push-owed. `remove_member` calls `local_guard` before its bucket delete, and
-deletes only the objects under the prefix its own copy's header names.
+`CloudBackend::cleanup` refuses when `owed()` lists a required class, then
+calls `delete_remote_session_checked`, then `local.cleanup`, returning the
+first error; the two callers that discard cleanup errors
+(`src/cli/batch.rs`, `src/cli/init_entry.rs`) stop discarding them. All
+three removal routes go through it.
+
+`koto session cleanup` and `koto session prune` report a failure as exit 3
+with `code` `removal_unconfirmed`, `applied` false and the objects that
+remain. The terminal tick differs in one respect: its own write was
+confirmed by the flush before removal is attempted, so a failed delete
+doesn't fail the tick. It exits 0, keeps both copies, and reports
+`retention.retained: true` with a reason in its usual output. If the flush
+failed, the tick has already exited 3 as push-owed and removal isn't
+attempted.
+
+`remove_member` calls `local_guard` before its bucket delete. The prefix it
+deletes under is the one the configured backend computes for that session's
+home; the header is used only to check that the copy is the session's own,
+as `check_copy_to_delete` does today, and a copy that fails the check is
+refused.
 
 A new `exists_checked` on the cloud backend returns `Result<bool>` and
 raises the existing `LookupFailed` error; `koto init` and
@@ -490,6 +517,12 @@ a home outside the directory being removed and something to sweep it;
 neither exists, and until the sweep runs the command has reported a removal
 that didn't happen.
 
+**Fail the last tick when the delete fails.** Exit 3 from the terminal tick
+whenever its cleanup can't finish. Rejected because the tick's write is
+confirmed in the bucket at that point; failing it would tell the caller to
+recover from something that isn't broken. The kept session is reported and a
+later `koto session cleanup` removes it.
+
 **Confirm with a HEAD before the terminal cleanup.** Ask the bucket for each
 required object before removing the local copy. Rejected because it adds
 requests to every successful last tick, and the PUT responses already say
@@ -503,7 +536,7 @@ don't create anything.
 
 ## Decision Outcome
 
-**Chosen: a storage-layer store guard, two top-level flags, a flush that runs before the answer is printed, one owed record, a locked version record, and bucket-first removal**
+**Chosen: a storage-layer store guard, two top-level flags, a flush that runs before the answer is printed, one owed record, a locked version record, and removal that waits for the bucket**
 
 ### Summary
 
@@ -516,8 +549,8 @@ Third, after the command's own write is applied locally, the push runs in
 the command path and its result decides what is printed and the exit status.
 Exit 0 means every required object was confirmed by the bucket's own
 responses; exit 3 comes with one JSON object whose `code` is
-`store_mismatch`, `cloud_bucket_unset`, `push_owed`, `session_conflict` or
-`session_lookup_failed`, and whose `applied` flag says whether this host's
+`store_mismatch`, `cloud_bucket_unset`, `push_owed`, `session_conflict`,
+`removal_unconfirmed` or `session_lookup_failed`, and whose `applied` flag says whether this host's
 copy changed.
 
 The owed record makes the middle step possible and gives `koto status` and
@@ -587,7 +620,11 @@ compares `header.origin.store` with the process store context:
 
 With `--allow-store-mismatch`, the last two rows are allowed, the write is
 treated as offline, and a `store_exception_recorded` event is appended
-first. The CLI's `refuse_if_store_mismatch(name)` in `src/cli/mod.rs` runs
+first. A process that never set the store context (library use, unit tests
+that call the append path directly) is not checked; every CLI path sets it
+in `build_backend()`. Verbs that name no existing session have no header to
+compare: `koto init` creating a new session passes, and attaching to an
+existing one keeps its `origin_mismatch` check. The CLI's `refuse_if_store_mismatch(name)` in `src/cli/mod.rs` runs
 the same comparison at dispatch for writing verbs and prints:
 
 ```json
@@ -650,6 +687,7 @@ the caller's next step:
 | `cloud_bucket_unset` | 3 | false | Set the bucket |
 | `push_owed` (`reason`: `unreachable`, `credentials_rejected`) | 3 | true, or false when raised while settling | `koto session flush`, then `koto next` with no evidence |
 | `session_conflict` | 3 | as above | `koto session resolve` |
+| `removal_unconfirmed` | 3 | false | Retry the removal when the bucket answers |
 | `session_lookup_failed` (existing) | 3 | false | Retry when the bucket answers |
 
 `koto status` gains two fields in its JSON object, both read from local
@@ -660,7 +698,8 @@ session names. `koto context get` and `koto context list` print stored
 content and a bare array, so their stdout is unchanged.
 
 A successful command run with `--offline` or `--allow-store-mismatch` adds
-`"store": {"local_only": true, "owed": [...]}` to its usual JSON output.
+the same two fields, `store` and `owed`, in the same shape, to its usual
+JSON output. No error object names either flag as a next step.
 
 The new log event:
 
@@ -699,14 +738,19 @@ local backend; the CLI pre-check finds the header's bucket; output
 tells its owner that the settings are missing.
 
 A last tick: the flush confirms every required class; `owed()` is empty; the
-local copy is removed, as today. If the flush failed, the tick has already
-exited 3 and the local copy stays.
+bucket's copy is deleted and then the local one, both as today but in that
+order. If the flush failed, the tick has already exited 3 and nothing is
+removed. If the delete failed, the tick exits 0 and reports the session as
+kept.
 
 ## Implementation Approach
 
-Every phase after the first two changes what a running koto does, so each
-lands with its tests and with the tests that pinned the old behaviour
-flipped in the same change. The fake bucket in `tests/support/fake_s3.rs`
+Every phase after the first changes what a running koto does, so each lands
+with its tests and with the tests that pinned the old behaviour flipped in
+the same change. Phases 3 to 7 may merge one at a time, but the first koto
+release that contains phase 3 contains all of them: a release with the
+failing tick and without the removal order would still be able to remove a
+local copy the bucket doesn't match. The fake bucket in `tests/support/fake_s3.rs`
 already fails chosen requests by method, key and status, counts requests,
 answers 412 on conditional PUTs and can answer 403, so no new test
 infrastructure is needed.
@@ -727,9 +771,10 @@ Deliverables:
 
 ### Phase 2: Configuration fixes and small corrections
 
-The project `[session]` merge, the missing-bucket error, the fresh-host
-directory creation in `sync_pull_state_held`, and the stale help text that
-says the cloud backend can't continue a session.
+The project `[session]` merge, the missing-bucket error (printed through
+the existing `exit_with_error_code`, with its row in the error code
+reference), the fresh-host directory creation in `sync_pull_state_held`, and
+the stale help text that says the cloud backend can't continue a session.
 
 Deliverables:
 - `src/config/resolve.rs`, `src/config/session_env.rs`,
@@ -737,43 +782,48 @@ Deliverables:
 - `src/session/cloud.rs` (`sync_pull_state_held`), test in
   `tests/cloud_bound_dir_test.rs`
 - `src/cli/mod.rs` help text; `docs/guides/cloud-sync-setup.md`,
-  `docs/guides/cli-usage.md`
+  `docs/guides/cli-usage.md`, `docs/reference/error-codes.md`
 
-### Phase 3: Store context, store guard and the override flag
+### Phase 3: Store context and store guard
 
 The process store context, the guard in `append_under_lock` and the backend
-mutators, the CLI pre-check and printer, `--allow-store-mismatch`, the
-`store_exception_recorded` event, and the `store` field in `koto status`.
+mutators, the CLI pre-check and printer, and the `store` field in
+`koto status`. The override flag waits for phase 5, because an overridden
+write is an owed write.
 
 Deliverables:
 - `src/session/store_context.rs`, `src/engine/persistence/append.rs`,
   `src/session/mod.rs`, `src/cli/mod.rs`
-- `koto-session-reader/src/engine/types.rs`,
-  `docs/reference/session-feed.md`, `docs/reference/error-codes.md`
+- `docs/reference/error-codes.md`
 - `tests/store_mismatch_test.rs`
 
 ### Phase 4: Owed record and typed push failures
 
 `src/session/owed.rs`, `PushFailure`, and the conversion of
-`push_state_after_write`, `init_state_file`, `push_template` and
-`flush_batch` to return it. No change to exit statuses yet except where a
+`push_state_after_write`, `init_state_file`, `push_template`,
+`finalize_version_after_push` and `flush_batch` to return it. No change to exit statuses yet except where a
 caller already propagated; this phase makes the information exist.
 
 Deliverables:
 - `src/session/owed.rs`, `src/session/cloud.rs`, `src/session/sync.rs`
 - unit tests beside each converted function
 
-### Phase 5: Fail the command, settle first, and the offline flag
+### Phase 5: Fail the command, settle first, and the two flags
 
 The flush moves ahead of the print in `handle_next`; every writing verb
 propagates `PushFailure` to `exit_with_push_failure`; `settle_owed` runs
 before each write; `koto session flush` and `koto status` report from the
-owed record; `--offline`. The tests that assert exit 0 with a warning flip
-here.
+owed record; `--offline`, `--allow-store-mismatch` and the
+`store_exception_recorded` event; and the terminal tick removes nothing
+while a required class is owed. The tests that assert exit 0 with a warning
+flip here. Until phase 6, an unreadable bucket version is still read as
+absent, so a tick in that situation sends its writes and fails on their
+responses.
 
 Deliverables:
 - `src/cli/mod.rs`, `src/cli/context.rs`, `src/cli/session.rs`,
-  `src/cli/request.rs`
+  `src/cli/request.rs`, `koto-session-reader/src/engine/types.rs`,
+  `docs/reference/session-feed.md`
 - `tests/push_owed_test.rs`; changes to `tests/cloud_context_batch_test.rs`,
   `tests/cloud_name_index_test.rs`, `tests/session_migration_test.rs` and
   the `*_non_fatal_*` and `*_tolerates_*` unit tests in
@@ -793,8 +843,9 @@ Deliverables:
 ### Phase 7: Checks, removal, resolve and relocate
 
 `exists_checked` and its use in `koto init` and `koto session start`;
-bucket-first cleanup; the owed check before terminal cleanup; `local_guard`
-in prune; failure lists from `force_pull_session` and `relocate`.
+`CloudBackend::cleanup` in its new order with `removal_unconfirmed`;
+`local_guard` in prune; failure lists from `force_pull_session` and
+`relocate`.
 
 Deliverables:
 - `src/session/cloud.rs`, `src/cli/session.rs`,
@@ -805,7 +856,7 @@ Deliverables:
 
 The three koto skills name each code, both flags and the flush-then-next
 recovery; their evals are run; a test finds every code in
-`docs/reference/error-codes.md`. The release that contains phases 3 and 5 is
+`docs/reference/error-codes.md`. The release that contains phases 3 to 7 is
 tagged only after phase 1's pull requests are merged.
 
 Deliverables:
@@ -826,8 +877,13 @@ in the process's own configuration, with the process's own credentials. A
 header altered on disk, or pulled from a bucket another party can write to,
 can therefore cause a refusal but can't redirect a write, a delete or a
 credential to a bucket of its choosing. The removal changes keep this
-property: `delete_remote_session_checked` deletes under the session's home
-prefix in the configured bucket and keeps its existing ownership check.
+property: `delete_remote_session_checked` deletes under the home prefix the
+configured backend computes for the session, in the configured bucket; the
+header is read only for the existing ownership check, and a copy that fails
+it is refused. A header with kind `cloud` and no bucket, written by an older
+release, matches any cloud process, so such a session is pushed to whichever
+bucket the process resolved. That is what happens today, and it is left as
+it is.
 
 **The default bucket name.** Removing the fallback to a bucket named
 `koto-sessions` closes an exposure that exists today: a process with cloud
@@ -843,12 +899,26 @@ them. All of these already appear in koto's output and stderr warnings. The
 library's raw error, which can contain request URLs and header values; the
 `reason` field carries one of two fixed words. The implementation checks
 this with a test that fails a request with a 403 and asserts the object
-holds no credential-shaped string and no query string.
+holds no credential-shaped string and no query string, repeated for a
+timeout, a name-resolution failure, a TLS failure and an endpoint URL that
+contains credentials.
+
+The same objects are read by agents, and they carry strings koto didn't
+write: a bucket name from a header, a context key, a state name. They are
+emitted as JSON string values, never as prose in `error`, so a caller that
+parses the object gets them as data. Session names and context keys already
+pass koto's name grammar; the header's bucket name is printed as found.
 
 **The override flag.** `--allow-store-mismatch` lets a process write to a
 cloud session's local copy with no bucket involved, which is the behaviour
 this work otherwise removes. The risks are habit (an agent or script adding
-it to every command) and concealment. It can't be set by environment or
+it to every command, or adding it because some text it read said to) and
+concealment. The same applies to `--offline`. koto's main callers are
+agents, so the mitigations don't rely on a person noticing: no error object
+names either flag as a way out of an exit 3, and the koto skills present
+them as choices a person makes, not as recovery steps. The log event is
+written by the process that used the flag, so it is a trace for honest
+callers and not an audit control. It can't be set by environment or
 configuration, so it has to appear in the command line that a hook, a skill
 or a shell history shows; each use appends a `store_exception_recorded`
 event that other hosts see once the log is pushed; and the write is listed
@@ -865,7 +935,9 @@ log itself, so no boundary is crossed; the files are created with the mode
 of their sibling files and under the existing lock discipline. koto doesn't
 treat the owed record as evidence about the bucket for any purpose other
 than deciding whether to push and whether to remove the local copy, and an
-emptied record at worst reproduces today's behaviour.
+emptied record at worst reproduces today's behaviour. The record is parsed
+strictly into a closed set of classes, is never uploaded or pulled, and
+reads as "everything owed" when it can't be parsed.
 
 **Availability.** A bucket that is down or rejecting credentials now stops
 every writing command on its sessions. Anyone able to degrade the bucket or
@@ -873,20 +945,37 @@ revoke a credential can halt runs that depend on it, where today those runs
 would continue locally and diverge. Stopping is the intended trade: a halted
 run is visible and recoverable, a diverged one isn't. `--offline` is the
 way through for a person who accepts the divergence. No retry is added, so
-a failing bucket doesn't receive more traffic than a working one.
+a failing bucket doesn't receive more traffic than a working one. The
+version lock is held across requests, so a bucket that answers slowly delays
+other writers on the same session on this host; each request keeps the
+client's existing timeout and the wait for the lock is bounded, so the delay
+has a ceiling and ends in a reported failure.
 
-**Not applicable.** The design downloads and executes nothing: objects
-pulled from the bucket are session logs and context content that koto
-already parses, and no parsing path changes. It needs no permission koto
-doesn't already use: the same directory, the same bucket operations (list,
-get, put, delete).
+**What the bucket can make a host do.** koto pulls templates from the
+bucket, and a template can define gates that run commands. Write access to
+the bucket is therefore the ability to run commands on every host that
+attaches to its sessions. This design doesn't change that, and doesn't
+widen it: it pulls the same objects on the same occasions, plus the session
+directory it now creates on a fresh host. It is stated here because the pull
+paths are touched. The same trust covers `version.json`, whose PUT stays
+unconditional: a party that can write to the bucket can set it back. The
+parsers this design adds are one event type, read by the existing event
+deserializer, and the local owed record.
 
-**Residual risk.** A local log written by a wrong-store process before this
-ships is pushed by the first correct command. If that log was written by
-something that shouldn't have had the session at all, its events reach the
-bucket then. They are attributable (each event records its writer) and the
-conflict path applies if another host advanced meanwhile, but koto doesn't
-quarantine them.
+**Not applicable.** No dependency is added, and no permission koto doesn't
+already use: the same directory and the same bucket operations (list, get,
+put, delete).
+
+**Residual risk.** Whatever local history is ahead of the bucket is pushed
+by the first correctly configured writing command, without review: writes
+made with either flag, a log written by a wrong-store process before this
+ships, and a copy someone edited by hand. koto doesn't quarantine them. A
+caller that wants to discard local history instead runs
+`koto session resolve --keep remote`, which is the existing way to take the
+bucket's side; the conflict path applies if another host advanced meanwhile.
+Two properties are accepted as they stand and named above: bucket write
+access implies command execution through templates, and `version.json` isn't
+protected against a writer with bucket access.
 
 ## Consequences
 
@@ -933,6 +1022,7 @@ quarantine them.
   log event and an owed list.
 - A flag placed after the verb is rejected by clap with a usage error that
   names the right position.
-- Each phase is behaviour-changing on its own and is released with its
-  tests; the phases are ordered so that information (the owed record, typed
-  failures) exists one phase before anything fails because of it.
+- Every koto phase is behaviour-changing and merges with its tests; the
+  phases are ordered so that information (the owed record, typed failures)
+  exists one phase before anything fails because of it, and they are
+  released together.

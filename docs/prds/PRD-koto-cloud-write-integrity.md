@@ -102,7 +102,8 @@ Three ordinary situations produce such a process today: a hook run with a
 trimmed environment, a child launched by a policy that strips the settings, and
 a project configuration file whose `[session]` table omits the backend and so
 resets it to local. A cloud session ticked to its last state this way was then
-cleaned up locally, and the end of the run existed nowhere. The session's
+cleaned up locally while the bucket kept a copy that stops short of the end:
+no store held the run's last state. The session's
 header records the bucket it belongs to; only `koto init` reads that record.
 
 Three smaller defects sit on the same paths. An existence check that fails is
@@ -305,13 +306,16 @@ session lookups already use for a check that couldn't finish, including its
 reason, with the applied flag false.
 
 **R21.** koto removes this host's copy of a cloud session only after the
-bucket's side is confirmed. Which side each command leaves in the bucket is
-unchanged from v0.50.0: the cleanup a last tick performs keeps the bucket's
-copy, and `koto session cleanup` and `koto session prune` delete it. Where
-the bucket's copy is kept, confirmed means every required object is confirmed
-there at this host's version. Where it is deleted, confirmed means the
-bucket's delete succeeded. If koto can't confirm, the local copy stays and the
-command exits 3.
+bucket's side is confirmed. What each command does to the bucket's copy is
+unchanged from v0.50.0: the cleanup a last tick performs, `koto session
+cleanup` and `koto session prune` all delete it. Confirmed means two things
+in order: nothing required is owed for the session, so the bucket held the
+whole record before it was removed, and the bucket's delete then succeeded.
+If koto can't confirm, the local copy stays. `koto session cleanup` and
+`koto session prune` then exit 3 with a `code` of their own for a removal
+the bucket didn't confirm. A last tick whose push was confirmed and whose
+delete failed exits 0, because its write is safe, and its output says the
+session was kept and why.
 
 **R22.** `koto session prune` run in one workspace removes only local copies
 that sit under that workspace and only the bucket objects those copies'
@@ -497,12 +501,15 @@ Checks and removal:
   `koto session start` each fail with the lookup-failed `code` and a reason,
   and no session directory exists afterwards. With the bucket holding the name
   and reachable, `koto init` replies as it does at v0.50.0. (R20)
-- [ ] A last tick with every required object confirmed exits 0 and removes the
-  local copy. A last tick with the state log write failing fails with the
-  push-owed `code` and leaves the local copy in place. (R21)
+- [ ] A last tick with every required object confirmed and the bucket's
+  delete succeeding exits 0 and removes the local copy. A last tick with the
+  state log write failing fails with the push-owed `code`, leaves the local
+  copy in place, and sends no delete. A last tick with the push confirmed and
+  the delete failing exits 0, reports the session as kept, and leaves the
+  local copy in place. (R21)
 - [ ] `koto session cleanup` with the bucket's delete succeeding exits 0 and
-  removes the local copy; with the delete failing it exits 3 and leaves the
-  local copy in place. The same pair holds for `koto session prune`, which in
+  removes the local copy; with the delete failing it exits 3 with the
+  removal-unconfirmed `code` and leaves the local copy in place. The same pair holds for `koto session prune`, which in
   the succeeding case also removes the bucket objects the copy's record names.
   (R21, R22)
 - [ ] A session is imported into a second workspace on the same host.
