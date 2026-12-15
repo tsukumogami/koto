@@ -726,3 +726,108 @@ fn credentials_stay_out_of_the_project_file() {
     let out = b.koto(&["config", "set", "session.cloud.access_key", "x"], &[]);
     assert!(!out.status.success(), "{}", describe(&out));
 }
+
+/// The variable that sets each secret setting, for the walk below. A secret
+/// added to `SECRET_KEYS` without a line here fails the walk, so it can't
+/// reach one verb's redaction and miss the other's.
+fn secret_variable(key: &str) -> &'static str {
+    match key {
+        "session.cloud.access_key" => "KOTO_SESSION_CLOUD_ACCESS_KEY",
+        "session.cloud.secret_key" => "KOTO_SESSION_CLOUD_SECRET_KEY",
+        "decider.api_key" => "KOTO_DECIDER_API_KEY",
+        other => panic!("{other} is in SECRET_KEYS; name the variable that sets it here"),
+    }
+}
+
+#[test]
+fn config_get_and_config_list_hide_every_secret_key() {
+    let b = Box_::new();
+    let values: Vec<(&str, &str, String)> = koto::config::SECRET_KEYS
+        .iter()
+        .map(|k| {
+            (
+                *k,
+                secret_variable(k),
+                format!("raw-{}-value", k.replace('.', "-")),
+            )
+        })
+        .collect();
+    let env: Vec<(&str, &str)> = values
+        .iter()
+        .map(|(_, v, raw)| (*v, raw.as_str()))
+        .collect();
+
+    let list_toml = b.koto(&["config", "list"], &env);
+    assert!(
+        list_toml.status.success(),
+        "config list: {}",
+        describe(&list_toml)
+    );
+    let list_toml = String::from_utf8_lossy(&list_toml.stdout).into_owned();
+    let list = list_json(&b, &env);
+
+    for (key, _, raw) in &values {
+        let out = b.koto(&["config", "get", key], &env);
+        assert!(out.status.success(), "config get {key}: {}", describe(&out));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            koto::config::SECRET_MARKER,
+            "config get {key}"
+        );
+        let (table, field) = key.rsplit_once('.').unwrap();
+        let mut node = &list;
+        for part in table.split('.') {
+            node = &node[part];
+        }
+        assert_eq!(
+            node[field],
+            koto::config::SECRET_MARKER,
+            "config list {key}"
+        );
+        assert!(
+            !list.to_string().contains(raw.as_str()),
+            "config list --json shows {key}"
+        );
+        assert!(!list_toml.contains(raw.as_str()), "config list shows {key}");
+    }
+}
+
+#[test]
+fn config_get_show_secret_prints_the_cloud_pair_and_never_the_decider_key() {
+    let b = Box_::new();
+    let env = [
+        ("KOTO_SESSION_CLOUD_ACCESS_KEY", "koto-access-key-id"),
+        ("KOTO_SESSION_CLOUD_SECRET_KEY", "koto-secret-key-value"),
+        ("KOTO_DECIDER_API_KEY", "decider-key-value"),
+    ];
+    for (key, want) in [
+        ("session.cloud.access_key", "koto-access-key-id"),
+        ("session.cloud.secret_key", "koto-secret-key-value"),
+    ] {
+        let out = b.koto(&["config", "get", "--show-secret", key], &env);
+        assert!(
+            out.status.success(),
+            "config get --show-secret {key}: {}",
+            describe(&out)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want);
+    }
+    // Unset still exits 1 with the flag.
+    let out = b.koto(
+        &["config", "get", "--show-secret", "session.cloud.secret_key"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(out.stdout.is_empty());
+    // The decider key and keys that aren't secrets are refused, printing nothing.
+    for key in ["decider.api_key", "session.backend"] {
+        let out = b.koto(&["config", "get", "--show-secret", key], &env);
+        assert!(
+            !out.status.success(),
+            "config get --show-secret {key}: {}",
+            describe(&out)
+        );
+        assert!(out.stdout.is_empty(), "{}", describe(&out));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("decider-key-value"));
+    }
+}

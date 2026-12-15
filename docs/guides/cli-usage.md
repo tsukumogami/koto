@@ -1748,7 +1748,10 @@ koto config get <key>
 **Positional argument:**
 - `<key>` -- Dotted config key (e.g., `session.backend`).
 
-Exits 0 and prints the value if set. Exits 1 if the key is unset.
+**Optional flags:**
+- `--show-secret` -- Print the real value of `session.cloud.access_key` or `session.cloud.secret_key` instead of `<set>`. Refused for `decider.api_key`, which is never printed, and for any key that isn't a secret.
+
+Exits 0 and prints the value if set. Exits 1 if the key is unset. Secret keys (`session.cloud.access_key`, `session.cloud.secret_key` and `decider.api_key`) print `<set>` when set, the same marker `koto config list` shows, so a value doesn't end up in scrollback or a CI log by accident. A script that needs the cloud credential itself asks for it with `--show-secret`.
 
 #### config set
 

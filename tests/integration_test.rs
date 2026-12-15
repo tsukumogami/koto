@@ -6131,7 +6131,7 @@ fn config_env_var_overrides_config_file() {
         cmd.env("HOME", &home);
         cmd.env("AWS_ACCESS_KEY_ID", "env-key");
         cmd.env_remove("AWS_SECRET_ACCESS_KEY");
-        cmd.args(["config", "get", "session.cloud.access_key"]);
+        cmd.args(["config", "get", "--show-secret", "session.cloud.access_key"]);
         cmd.output().unwrap()
     };
 

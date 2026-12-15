@@ -10,6 +10,16 @@ to `0.9.x`).
 
 ### Compatibility
 
+- **`koto config get` prints `<set>` for the session cloud credentials
+  ([koto#367](https://github.com/tsukumogami/koto/issues/367)).** This is a
+  breaking change for scripts. `koto config get session.cloud.access_key`
+  and `koto config get session.cloud.secret_key` used to print the value
+  while `koto config list` redacted it; both now print `<set>` when the key
+  is set, as `decider.api_key` already did. A script that needs the value
+  adds `--show-secret`: `koto config get --show-secret
+  session.cloud.secret_key`. Exit codes are unchanged (0 set, 1 unset), so a
+  script that only tests whether a key is set needs no change.
+  `decider.api_key` is still never printed; `--show-secret` refuses it.
 - **`koto session chain` and `koto session reports` read through
   `koto_session_reader`
   ([koto#895](https://github.com/tsukumogami/koto/issues/895)).** Over every

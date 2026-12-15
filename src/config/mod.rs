@@ -513,16 +513,49 @@ fn default_backend() -> String {
     "local".to_string()
 }
 
-/// Dotted key paths supported by the config system.
-/// Returns the value at a dotted key path from a resolved config.
+/// The marker `koto config get` and `koto config list` print in place of a
+/// secret that is set.
+pub const SECRET_MARKER: &str = "<set>";
+
+/// The settings that hold a secret. `koto config get` and `koto config list`
+/// both print [`SECRET_MARKER`] for each one that is set, never the value; a
+/// new secret setting goes here so both verbs keep it hidden.
+pub const SECRET_KEYS: [&str; 3] = [
+    "session.cloud.access_key",
+    "session.cloud.secret_key",
+    "decider.api_key",
+];
+
+/// The real value of a secret setting, for `koto config get --show-secret`.
+/// `Ok(None)` when it is unset. `decider.api_key` is never printed, flag or
+/// not, so it is refused; any other key isn't a secret and is refused too.
+pub fn get_secret_value(config: &KotoConfig, key: &str) -> anyhow::Result<Option<String>> {
+    match key {
+        "session.cloud.access_key" => Ok(config.session.cloud.access_key.clone()),
+        "session.cloud.secret_key" => Ok(config.session.cloud.secret_key.clone()),
+        "decider.api_key" => {
+            anyhow::bail!("decider.api_key is never printed, --show-secret or not")
+        }
+        _ => anyhow::bail!(
+            "--show-secret applies only to {} and {}; {} isn't a secret, so drop the flag",
+            SECRET_KEYS[0],
+            SECRET_KEYS[1],
+            key
+        ),
+    }
+}
+
+/// Returns the value at a dotted key path from a resolved config, with every
+/// key in [`SECRET_KEYS`] shown as [`SECRET_MARKER`] when it is set.
 pub fn get_value(config: &KotoConfig, key: &str) -> Option<String> {
+    let marker = |v: &Option<String>| v.as_ref().map(|_| SECRET_MARKER.to_string());
     match key {
         "session.backend" => Some(config.session.backend.clone()),
         "session.cloud.endpoint" => config.session.cloud.endpoint.clone(),
         "session.cloud.bucket" => config.session.cloud.bucket.clone(),
         "session.cloud.region" => config.session.cloud.region.clone(),
-        "session.cloud.access_key" => config.session.cloud.access_key.clone(),
-        "session.cloud.secret_key" => config.session.cloud.secret_key.clone(),
+        "session.cloud.access_key" => marker(&config.session.cloud.access_key),
+        "session.cloud.secret_key" => marker(&config.session.cloud.secret_key),
         "session.cloud.path_style" => match config.session_env.invalid_for(key) {
             Some(bad) => Some(session_env::echo(bad.raw.as_deref(), config)),
             None => config.session.cloud.path_style.map(|b| b.to_string()),
@@ -588,7 +621,7 @@ pub fn get_value(config: &KotoConfig, key: &str) -> Option<String> {
             }
         }
         // Never the key itself.
-        "decider.api_key" => config.decider.api_key.as_ref().map(|_| "<set>".to_string()),
+        "decider.api_key" => marker(&config.decider.api_key),
         "decider.endpoint" => config
             .decider
             .endpoint
@@ -962,17 +995,19 @@ pub const ALL_KEYS: &[&str] = &[
 ];
 
 /// Produce a redacted copy of the config for display.
-/// Credential values are replaced with "<set>" if present.
+/// Every key in [`SECRET_KEYS`] is replaced with [`SECRET_MARKER`] if present.
 pub fn redact(config: &KotoConfig) -> KotoConfig {
     let mut redacted = config.clone();
-    if redacted.session.cloud.access_key.is_some() {
-        redacted.session.cloud.access_key = Some("<set>".to_string());
-    }
-    if redacted.session.cloud.secret_key.is_some() {
-        redacted.session.cloud.secret_key = Some("<set>".to_string());
-    }
-    if redacted.decider.api_key.is_some() {
-        redacted.decider.api_key = Some("<set>".to_string());
+    for key in SECRET_KEYS {
+        let field = match key {
+            "session.cloud.access_key" => &mut redacted.session.cloud.access_key,
+            "session.cloud.secret_key" => &mut redacted.session.cloud.secret_key,
+            "decider.api_key" => &mut redacted.decider.api_key,
+            other => unreachable!("SECRET_KEYS names {other}, which redact doesn't hide"),
+        };
+        if field.is_some() {
+            *field = Some(SECRET_MARKER.to_string());
+        }
     }
     if let Some(endpoint) = redacted.decider.endpoint.as_deref() {
         redacted.decider.endpoint = Some(validate::display_decider_endpoint(endpoint));
