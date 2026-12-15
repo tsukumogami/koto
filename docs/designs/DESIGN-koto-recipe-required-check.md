@@ -125,17 +125,19 @@ Key assumptions:
 
 #### Chosen: Self-check, then `tsuku validate --strict`, failing closed
 
-The pr branch first checks that `.tsuku-recipes/koto.toml` exists, so a
-missing file fails with the path in the message rather than in tsuku's
-wording. It then writes a few bytes that aren't TOML to a `mktemp` file
-outside the work tree, sets an EXIT trap that removes it, and runs
-`tsuku validate` on that file. If tsuku exits 0, the script prints
-`validator accepted a non-recipe` and exits 1. Last it runs
-`tsuku validate --strict .tsuku-recipes/koto.toml`. Any non-zero exit there,
-or `tsuku` missing from PATH, prints
-`::error file=.tsuku-recipes/koto.toml::recipe validation failed for
-.tsuku-recipes/koto.toml` and exits 1. There is no `||` fallback, no
-`set +e`, and no `continue-on-error` anywhere on the path.
+The pr branch first checks that `tsuku` is on PATH and that
+`.tsuku-recipes/koto.toml` exists, so either gap fails with the recipe path
+in the message rather than in tsuku's wording, and a missing tool can't pass
+for a validator that rejected the junk file. It then writes a few bytes that
+aren't TOML to a `mktemp` file outside the work tree, sets an EXIT trap that
+removes it, and runs `tsuku validate` on that file. If tsuku exits 0, the
+script prints `::error file=.tsuku-recipes/koto.toml::validator accepted a
+non-recipe; .tsuku-recipes/koto.toml was not checked` and exits 1. Last it
+runs `tsuku validate --strict .tsuku-recipes/koto.toml`; a non-zero exit
+there prints `::error file=.tsuku-recipes/koto.toml::recipe validation
+failed for .tsuku-recipes/koto.toml` and exits 1. Every failure line names
+the recipe path. There is no `||` fallback, no `set +e`, and no
+`continue-on-error` anywhere on the path.
 
 This fails closed on all three ways the step can lie today (a wrong
 subcommand, a missing tool, a validator that accepts anything), stays
@@ -176,7 +178,10 @@ Key assumptions:
 #### Chosen: A script under `scripts/ci/` with its own test
 
 `scripts/ci/check-needs.sh` takes `--draft true|false` and one `job=result`
-argument per needed job. Every job must be `success`, except that
+argument per needed job. The script holds the six job names itself and
+rejects a run that is missing one, repeats one, or names a job it doesn't
+know, so a later edit that drops an argument from the workflow can't pass
+silently. Every job must be `success`, except that
 `cloud-integration=skipped` passes when `--draft true`. On that exemption the
 script prints a `::notice::` line and, when `GITHUB_STEP_SUMMARY` is set,
 appends a line to it; both name `Cloud Integration Tests` and say it is
@@ -249,22 +254,33 @@ intended effect of removing a weakening pattern, and the pull request says so.
 
 ### Overview
 
-Two shell scripts change or appear under `scripts/ci/`, one workflow step
-changes, and one list entry plus its pin are added. No product code moves.
+One script under `scripts/ci/` changes and two are added, the `validate`
+job gains a checkout and a new Check results body, and one list entry plus
+its pin in `scripts/ci/run-suites_test.sh` are added. No product code moves.
 
 ### Components
 
 - `scripts/ci/tsuku-distributed-install.sh` (changed). The `pr)` branch
-  becomes: check the recipe file exists; create the temp non-recipe and its
-  EXIT trap; self-check the validator; `tsuku validate --strict
+  becomes: check `tsuku` is on PATH and the recipe file exists; create the
+  temp non-recipe and its EXIT trap; self-check the validator; `tsuku validate --strict
   .tsuku-recipes/koto.toml`. The `push)` branch and the `*)` branch are
   untouched. The header comment is updated to describe the new pr behavior.
 - `scripts/ci/check-needs.sh` (new). The aggregate rule.
 - `scripts/ci/check-needs_test.sh` (new). Runs `check-needs.sh` over the case
-  matrix and checks exit codes and output lines.
-- `.github/workflows/validate.yml` (changed). The `validate` job gains an
-  `actions/checkout@v4` step (the job has no checkout today, and the script
-  lives in the tree), and its Check results step calls the script. The
+  matrix and checks exit codes and output lines. The matrix: all six
+  `success` passes, draft or not, with no notice; cloud-integration
+  `skipped` with `--draft true` passes with the notice and summary line;
+  cloud-integration `skipped` with `--draft false`, and `cancelled` or
+  `failure` with either flag, fail; each of the other five jobs at
+  `failure`, `cancelled` and `skipped` fails and is named; two failing jobs
+  are both named; a missing, repeated or unknown job and a missing `--draft`
+  exit 2; the summary line goes to a temporary `GITHUB_STEP_SUMMARY` and is
+  absent when that variable is unset.
+- `.github/workflows/validate.yml` (changed). The `validate` job gains
+  `permissions: contents: read` and an `actions/checkout@v4` step without
+  persisted credentials, sparse to `scripts/ci` (the job has no checkout
+  today, and the script lives in the tree), and its Check results step calls
+  the script. The
   comment above the step is rewritten to describe the rule. No other job
   changes.
 - `scripts/ci/static-checks.list` (changed). New entry `check-needs-test`
@@ -293,13 +309,20 @@ Exit: 0 all accepted; 1 a result was not accepted; 2 usage error
 - Failure output: one line per rejected job,
   `::error::<job> result was <result>; validate requires success`, then a
   closing line and exit 1. Every rejected job is listed, not just the first.
-- A missing argument, an argument without `=`, or no `--draft` is a usage
-  error, exit 2, which also fails the step.
+- The six expected job names live in the script. A job missing from the
+  arguments, a job given twice, an unknown job name, an argument without
+  `=`, or no `--draft` is a usage error, exit 2, which also fails the step.
 
 Check results step:
 
 ```yaml
+permissions:
+  contents: read
+steps:
 - uses: actions/checkout@v4
+  with:
+    persist-credentials: false
+    sparse-checkout: scripts/ci
 - name: Check results
   run: |
     bash scripts/ci/check-needs.sh \
@@ -313,7 +336,15 @@ Check results step:
 ```
 
 On a push the draft expression evaluates to `false`, so a skipped cloud run
-there is rejected.
+there is rejected. The job gets an explicit `contents: read`, as the `tests`
+and `debug-suites` jobs already have, and the checkout keeps no credentials
+and fetches only `scripts/ci`.
+
+In the recipe step, tsuku's own output can quote text from the recipe, which
+the pull request author controls. The script wraps the two `tsuku validate`
+calls in `::stop-commands::<token>` and the matching resume line, with a
+random token, so a recipe line beginning with `::`
+can't act as a runner command.
 
 ### Data Flow
 
@@ -356,8 +387,10 @@ Deliverables:
 ### Phase 3: Wire the workflow
 
 Add the checkout step and replace the Check results body in the `validate`
-job. Run `scripts/check-workflow-reservations.sh` against the base to confirm
-it flags only the removed `|| echo` line, and confirm with a diff that the
+job. Run `scripts/check-workflow-reservations.sh` against the base and
+confirm it flags nothing beyond the intended lines: the removed `|| echo`
+and the `exit` and brace lines of the new scripts, with no `|| true` or
+`|| exit` fallback among them. Confirm with a diff that the
 cloud-integration job is byte-for-byte the same.
 
 Deliverables:
@@ -369,37 +402,66 @@ runs and `validate` waits on it.
 
 ## Security Considerations
 
-**Author-controlled input.** The recipe step now hands
-`.tsuku-recipes/koto.toml`, which a pull request author controls, to
-`tsuku validate`. That is an offline parse: nothing is downloaded and no
-recipe step runs, so a hostile recipe can at most make the parse fail, which
-fails the step. The self-check's temporary file holds a fixed byte string the
-script writes itself, sits outside the work tree, and is removed by an EXIT
-trap on every exit path.
+This design guards against accidents: a recipe that breaks, a validator that
+changes, a workflow edit that drops a job. It doesn't defend against a
+hostile pull request author. On a `pull_request` event the workflow file, the
+new script, its test and the reservation check all come from the pull
+request, so an author can rewrite any of them; human review is the control
+for that, as it is for the inline rule today.
 
-**Execution in the validate job.** The `validate` job gains a checkout and
-runs `scripts/ci/check-needs.sh` from the pull request's tree. On a
-`pull_request` event the workflow file already comes from the pull request,
-so an author could rewrite the inline rule today; moving it into a script
-adds no new reach. The job has no secrets and no write token, and the
-cloud-integration job, the only one with secrets, is unchanged. The values
-interpolated into the step's command line are GitHub's job results (`success`,
-`failure`, `cancelled`, `skipped`) and a boolean expression, never
-author-written text, so there's no expression-injection path. A later edit
-that weakens the script or the recipe step adds or removes a line the
-reservation check matches under `scripts/ci/`, which routes it to a person.
+**Author-controlled recipe text.** The recipe step hands
+`.tsuku-recipes/koto.toml` to `tsuku validate`. That is an offline parse:
+nothing is downloaded and no recipe step runs. tsuku's error output can quote
+recipe text, though, and a line beginning with `::` in the log is read as a
+runner command (a forged annotation, an `add-mask`). The script wraps both
+`tsuku validate` calls in `::stop-commands::` with a random token and resumes
+command processing afterwards, so quoted recipe text stays plain log text.
+The self-check's temporary file holds a fixed byte string the script writes
+itself, sits outside the work tree, and is removed by an EXIT trap.
 
-**Supply chain.** tsuku still arrives through the setup-tsuku action pinned by
-commit SHA. The new checkout uses `actions/checkout@v4`, the reference every
-other job in this workflow already uses. No new tool or download is added.
+**What the validate job can do.** The job gets an explicit
+`permissions: contents: read`, matching the `tests` and `debug-suites` jobs,
+instead of inheriting the repository default. Its checkout sets
+`persist-credentials: false` and is sparse to `scripts/ci`. The job uses no
+secrets, and the cloud-integration job, the only one with secrets, is
+unchanged. The values interpolated into the step's command line are GitHub's
+job results (`success`, `failure`, `cancelled`, `skipped`) and a boolean
+expression, never author-written text, so there's no expression-injection
+path.
 
-**Data exposure.** None. The script prints job names and results, which are
-already public on the repository's checks page.
+**A job left out of the rule.** The reservation check only greps the run text
+for each `needs.<job>.result`; it can't tell whether every value reaches the
+script. `check-needs.sh` therefore holds the six job names itself and exits 2
+on a missing, repeated or unknown job.
 
-**Residual risk.** A tag-pinned checkout action, as elsewhere in the file, and
-the existing fork limitation (cloud-integration reporting success without
-secrets) remain. Neither is introduced or widened here, and neither needs
-escalation.
+**Weakening the rule later.** The reservation check flags a narrow set of
+patterns (`|| echo`, `|| true`, `continue-on-error`, `permissions:` and
+similar). It wouldn't flag, say, a change that adds `cancelled` to the
+accepted results. The test and its list pin catch that change only if they
+aren't edited in the same pull request. Review of `scripts/ci/` stays the
+real control; requiring a code owner for those files is a repository
+setting outside this change.
+
+**Supply chain.** tsuku still arrives through the setup-tsuku action pinned
+by commit SHA. The new checkout uses `actions/checkout@v4`, the reference
+every other job in this workflow already uses.
+
+**Data exposure.** No secret or token is read or written. The log, the
+annotations and the step summary carry job names, results and tsuku's
+messages about the recipe, which is already public in the repository.
+
+**Residual risk, named rather than fixed here:**
+
+- cloud-integration exits 0 when its R2 secrets are empty, which happens on
+  fork pull requests. `validate` accepts that `success`, so a fork's cloud
+  job can pass without running. This is the PRD's known limitation and is
+  called out in the pull request description; changing that job is out of
+  scope.
+- A re-run of an old workflow run reuses the event payload it was created
+  with. Re-running a run from while the pull request was a draft applies the
+  draft exemption again, even after the pull request is ready. The exemption
+  notice in that run says what happened, and marking a pull request ready
+  starts a new run whose cloud job does run.
 
 ## Consequences
 
@@ -419,8 +481,9 @@ escalation.
 - `--strict` makes any future tsuku warning on the recipe blocking.
 - The `validate` job now checks out the repository, adding a few seconds to
   the end of every run.
-- Removing `|| echo` from a script under `scripts/ci/` trips the reservation
-  check, so this pull request needs a person to accept that flag.
+- Removing `|| echo` from a script under `scripts/ci/`, and adding new
+  scripts there whose lines hold `exit` or braces, plus the new `permissions:` line, trips the reservation
+  check, so this pull request needs a person to accept those flags.
 - A fork pull request still reports cloud-integration as success without
   secrets; this design doesn't change that.
 
