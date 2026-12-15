@@ -1,16 +1,18 @@
 ---
 schema: plan/v1
 status: Active
-execution_mode: multi-pr
-split_mode_source: intent
+execution_mode: coordinated
+split_mode_source: flag
 split_rationale: |
   Hard Constraint. The first two units land in other repositories (dot-niwa
-  and shirabe) and must be merged before any koto release that refuses a
-  wrong-store process, so the work can't be one pull request.
+  and shirabe) and must be merged before koto refuses a wrong-store process,
+  so the work can't be one pull request. koto splits once more on
+  Incremental Value: the configuration fix is useful and safe on its own and
+  merges first.
 tracking_level: none
 upstream: docs/designs/DESIGN-koto-cloud-write-integrity.md
 milestone: "koto cloud write integrity"
-issue_count: 10
+issue_count: 9
 ---
 
 # PLAN: koto cloud write integrity
@@ -56,13 +58,15 @@ The order follows from four of the design's decisions:
 - An overridden or offline write is an owed write, so the two flags ship with
   the failing command (unit 6), not with the guard.
 - A release that fails a tick but still removes the local copy first could
-  delete a record the bucket doesn't match. Units 4 to 8 merge one at a time,
-  and units 4, 6, 7 and 8 ship in one release. Unit 4 adds a release hold and unit 10 removes it,
-  after the caller changes in units 1 and 2 are merged.
+  delete a record the bucket doesn't match. Units 4 to 9 therefore land in
+  koto as one pull request (group `integrity`), so no release can carry part
+  of them, and that pull request merges only after the caller changes in
+  units 1 and 2 have merged. No release hold is needed.
 
-The hold blocks every koto release between unit 4's merge and unit 10,
-including releases other work in koto may want. Units 1, 2, 3 and 5 are
-outside it and can be released as they merge.
+The plan runs coordinated: one pull request per node, in merge order, behind
+a coordination pull request that merges last. The nodes are dot-niwa
+(unit 1), shirabe (unit 2), koto `config` (unit 3) and koto `integrity`
+(units 4 to 9). A release gate follows the `integrity` node.
 
 Every koto unit from 3 on, except unit 5 and the documentation, changes what
 a running koto does. Each lands with its tests, changes the tests that pinned
@@ -71,11 +75,16 @@ in its description. Every test and reproduction uses the in-process fake
 bucket and a scratch home; none points at a real bucket or at the host's own
 koto home.
 
-Units 1, 2, 3 and 5 have no dependency and can start at once.
+Units 1, 2 and 3 have no dependency and can start at once. Unit 4 waits on
+all three, which puts the `integrity` node after every other node.
 
 ## Issue Outlines
 
 ### Issue 1: fix(hooks): pass the session store settings to the reclaim and before-remove hooks, and stop discarding koto's exit
+
+**Repo**: tsukumogami/dot-niwa
+
+**Group**: default
 
 **Goal**: The workspace's reclaim and before-remove hooks run koto with the same store settings and credentials as the session they act on, and the reclaim hook reports a koto failure instead of swallowing it.
 
@@ -96,6 +105,10 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 
 ### Issue 2: fix(koto-callers): keep the store settings on launched koto and read error codes, not message text
 
+**Repo**: tsukumogami/shirabe
+
+**Group**: default
+
 **Goal**: shirabe's tick-launch policy check and its test guard stop stripping `KOTO_SESSION_*` from a child koto unless they also give that child its own koto home, and the two call sites that decide by koto's message text decide by the `code` field instead.
 
 **Context**: Read by code during the exploration: the launch policy check and the test guard remove `KOTO_SESSION_*`, which turns the child into a local-backend process acting on cloud sessions; `core_flush_window` and the Rust `not_found()` helper match koto's English message. The last criterion is an addition to the design, from an inference that wasn't reproduced: the eval runner isolates koto by `HOME` alone, so a shell exporting cloud settings could send eval sessions to a real bucket. If reading the runner shows it already clears the settings, the criterion is met by a test that says so. Repository: `tsukumogami/shirabe`.
@@ -113,6 +126,10 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 **Complexity**: testable
 
 ### Issue 3: fix(config): keep the configured backend across layers, name a missing bucket, and pull onto a fresh host
+
+**Repo**: tsukumogami/koto
+
+**Group**: config
 
 **Goal**: A cloud configuration resolves to the cloud backend in every layer order, a cloud backend with no bucket is refused by name instead of using a default bucket, a pull onto a host that never held the session succeeds, and the help text stops saying the cloud backend can't continue a session.
 
@@ -134,6 +151,10 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 
 ### Issue 4: feat(session): refuse a write when the process's store isn't the session's
 
+**Repo**: tsukumogami/koto
+
+**Group**: integrity
+
 **Goal**: Every command that would change an existing session compares the store the process resolved with the store recorded in the session's header and refuses on a mismatch before anything is written or sent; `koto status` says when the copy it reads is local-only.
 
 **Context**: Reproduced on v0.50.0 with a scratch home and an endpoint that refuses connections: after `koto config unset --user session.backend`, `koto next` on a cloud-origin session ran to its last state with exit 0 and no warning, and the local copy was then removed (koto#671). The design puts the check in the storage layer (`append_under_lock` and the backend's mutating methods) so a verb added later inherits it, with a CLI pre-check only so the refusal is early and well formed. A `local` header is allowed whatever the process resolved. Depends on the configuration fix, because the layer-merge bug would otherwise produce false mismatches. No override flag ships in this unit, so from its merge until the failing-command unit a mismatch has no way through. Behaviour-changing. Repository: `tsukumogami/koto`.
@@ -149,16 +170,19 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 - [ ] A test records as a constant the requests, by method and key, that a successful `koto next` with evidence makes on v0.50.0 and asserts a tick on a matching store makes the same. Later units may lower the count, never raise it.
 - [ ] No refusal object contains a credential or a query string, and none names a flag as a next step.
 - [ ] `docs/reference/error-codes.md` has a row for `store_mismatch` with a meaning and a next step.
-- [ ] The pull request adds a release hold: the release preparation workflow fails with a message naming this plan while the hold is present, shown by a dry run linked in the pull request, and the tag-triggered release workflow checks the same hold. The release unit removes it.
 - [ ] The pull request updates the three koto skills for what it changes, or its description names the gap that the skills unit closes.
 - [ ] `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` and `cargo test --test doc_names` pass.
 
-**Dependencies**: Blocked by <<ISSUE:3>>
+**Dependencies**: Blocked by <<ISSUE:1>>, <<ISSUE:2>>, <<ISSUE:3>>
 
 **Type**: code
 **Complexity**: critical
 
 ### Issue 5: feat(session): record exactly what the bucket is owed and return typed push failures
+
+**Repo**: tsukumogami/koto
+
+**Group**: integrity
 
 **Goal**: Each session keeps one strict record of the object classes the bucket hasn't confirmed, written before the push is attempted, and the push functions return a typed failure that says whether the bucket was unreachable, rejected the credentials, or holds a conflicting log, instead of printing a warning and returning success.
 
@@ -182,6 +206,10 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 **Complexity**: testable
 
 ### Issue 6: feat(cli): fail a command whose push isn't confirmed, settle what is owed first, and add the two exception flags
+
+**Repo**: tsukumogami/koto
+
+**Group**: integrity
 
 **Goal**: A writing command on a cloud session pushes before it prints, exits 3 with what is still owed when the bucket doesn't confirm, pushes anything an earlier command left owed before applying its own write, and accepts `--offline` and `--allow-store-mismatch` as the only ways to get exit 0 from an unconfirmed write.
 
@@ -221,6 +249,10 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 
 ### Issue 7: fix(session): make the version record's update atomic on one host and honest about the bucket
 
+**Repo**: tsukumogami/koto
+
+**Group**: integrity
+
 **Goal**: Two commands on the same session and host can no longer lose a version increment, a bucket whose version can't be read is treated as unknown instead of absent, and the local record is marked synced only after the bucket confirmed.
 
 **Context**: Read by code: the read-increment-save of `version.json` is unlocked; `fetch_remote_version` turns any failure into "no remote version"; `finalize_version_after_push` runs after a failed key push; the local file is saved as synced before the PUT (koto#672, koto#691). Which interleaving produces koto#691 wasn't reproduced; the concurrency test below is the evidence for it. Behaviour-changing. Repository: `tsukumogami/koto`.
@@ -243,6 +275,10 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 **Complexity**: critical
 
 ### Issue 8: fix(session): confirm the bucket before removing a local copy, and never read a failed check as absent
+
+**Repo**: tsukumogami/koto
+
+**Group**: integrity
 
 **Goal**: `koto session cleanup`, `koto session prune` and the cleanup after a last tick remove this host's copy only after nothing was owed and the bucket's delete succeeded; `koto init` and `koto session start` refuse when the existence check can't finish; `koto session resolve`, `koto session rebind` and a rename report the objects they couldn't move.
 
@@ -267,6 +303,10 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 
 ### Issue 9: docs(skills): teach the codes, the flush-then-retry recovery and the two flags
 
+**Repo**: tsukumogami/koto
+
+**Group**: integrity
+
 **Goal**: The three koto skills and the reference pages describe the new exit-3 codes and how to recover from each, and a test keeps the error-code reference complete.
 
 **Context**: The skills drift silently when koto changes. Agents are koto's main callers, so the skills present `--offline` and `--allow-store-mismatch` as choices a person makes, never as the way out of an exit 3. This unit closes whatever gaps the earlier units' pull requests named. Repository: `tsukumogami/koto`.
@@ -285,23 +325,11 @@ Units 1, 2, 3 and 5 have no dependency and can start at once.
 **Type**: docs
 **Complexity**: testable
 
-### Issue 10: chore(release): release the enforcing units together, after the callers
+### Gate: koto-release
 
-**Goal**: One koto release carries the store guard, the owed record, the failing command, the version record and the removal units together, tagged only after the caller changes are merged, and the issues this work answers are re-checked against it.
+**After**: Issue 9
 
-**Context**: A release with the failing command and without the removal order can still delete a copy the bucket doesn't match, and a release that refuses wrong-store processes before the hooks carry their settings breaks session reclaim. The hold added with the store guard blocks every koto release in the window, including ones other work in koto may want; keep the window short, and lift the hold early only by reverting the store guard. Its one pull request removes the hold; the unit stays open past that merge until the tag exists and the issues are re-checked. Repository: `tsukumogami/koto`.
-
-**Acceptance Criteria**:
-- [ ] The pull request that removes the release hold lists, with merge times, the pull requests from the hooks unit and the shirabe unit, and shows the commits of units 4 to 8 on the release commit.
-- [ ] The tag of the release is created after those merges; comparing merge and tag times shows it.
-- [ ] The release notes carry the text drafted in the skills unit.
-- [ ] On the released binary, in a scratch home against the fake bucket or a throwaway local endpoint, the reproduction from the exploration is re-run: a cloud-origin session ticked by a local-backend process is refused with `store_mismatch` and its local copy is intact.
-- [ ] koto#671, koto#672, koto#691, koto#667, koto#647, koto#473, koto#370, koto#378, koto#681 and koto#657 are each re-checked against the released binary and closed with a one-line comment naming the pull request that fixed them, or left open with what remains.
-
-**Dependencies**: Blocked by <<ISSUE:1>>, <<ISSUE:2>>, <<ISSUE:9>>
-
-**Type**: task
-**Complexity**: simple
+**Condition**: a koto release whose tag points at a commit containing the `integrity` pull request's merge commit is published, tagged after the dot-niwa and shirabe pull requests merged, with release notes carrying the text drafted in unit 9. On the released binary, in a scratch home against a throwaway local endpoint, the exploration's reproduction (a cloud-origin session ticked by a local-backend process) is refused with `store_mismatch` and its local copy is intact. koto#671, koto#672, koto#691, koto#667, koto#647, koto#473, koto#370, koto#378, koto#681 and koto#657 are each re-checked against it and closed with a one-line comment naming the pull request that fixed them, or left open with what remains.
 
 ## Dependency Graph
 
@@ -316,8 +344,10 @@ graph TD
     I7["7: version record"]
     I8["8: checks and removal"]
     I9["9: skills and reference"]
-    I10["10: release"]
+    G1(["gate: koto release"])
 
+    I1 --> I4
+    I2 --> I4
     I3 --> I4
     I4 --> I6
     I5 --> I6
@@ -325,33 +355,26 @@ graph TD
     I6 --> I8
     I7 --> I9
     I8 --> I9
-    I1 --> I10
-    I2 --> I10
-    I9 --> I10
+    I9 --> G1
 
     classDef done fill:#c8e6c9
     classDef ready fill:#bbdefb
     classDef blocked fill:#fff9c4
 
-    class I1,I2,I3,I5 ready
-    class I4,I6,I7,I8,I9,I10 blocked
+    class I1,I2,I3 ready
+    class I4,I6,I7,I8,I9 blocked
 ```
 
 **Legend**: Green = done, Blue = ready, Yellow = blocked
 
 ## Implementation Sequence
 
-Start units 1, 2 and 3 together; they are in three repositories and share no
-file. Unit 5 can start alongside them; it and unit 3 both edit
-`src/session/cloud.rs`, so the second to merge rebases. Unit 4 follows unit 3.
-Unit 6 needs both 4 and 5 and is the largest: it changes the exit status of
-`koto next`. Units 7 and 8 follow unit 6 and can run in parallel, with the
-same shared file. Unit 9 follows both, and unit 10 closes the work.
+The run works node by node in merge order. dot-niwa (unit 1), shirabe
+(unit 2) and koto `config` (unit 3) have no predecessor. The koto
+`integrity` node (units 4 to 9, one pull request) starts once all three have
+merged, and builds its units in order: 4 and 5, then 6, then 7 and 8, then 9.
+Unit 6 is the largest: it changes the exit status of `koto next`.
 
-The critical path is 3, 4, 6, then 7 or 8, then 9, then 10.
-
-Nothing from units 4, 6, 7 and 8 is released until unit 10 (unit 5 changes no
-behaviour and can be released as it merges), and unit 10 doesn't tag
-until the pull requests from units 1 and 2 are merged. Unit 10 is also where
-the issues this work answers are re-checked against the released binary and
-closed.
+The `koto-release` gate follows the `integrity` merge: the release is cut,
+the reproduction re-run on the released binary, and the issues this work
+answers re-checked and closed. The coordination pull request merges last.
