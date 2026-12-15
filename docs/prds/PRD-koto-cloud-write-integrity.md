@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Draft
+status: Accepted
 problem: |
   On the cloud backend a koto write can miss the bucket and still exit 0. With
   the bucket unreachable, koto keeps the write on this host and warns on stderr.
@@ -27,7 +27,7 @@ motivating_context: |
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
