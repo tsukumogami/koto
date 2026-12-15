@@ -1,0 +1,271 @@
+//! A decision write that waits on its session's manifest lock says which
+//! lock and who holds it, and gives up inside the ten seconds its callers
+//! allow (koto#938).
+//!
+//! Before, `koto decisions record` waited on the lock with no bound and no
+//! word: a caller that stopped it after ten seconds could only guess that
+//! "koto may be waiting on a store lock".
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+#[path = "support/fleet_home.rs"]
+mod fleet_home;
+
+use fake_s3::FakeS3;
+use fleet_home::*;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const AGENT: &str = "11111111-2222-3333-4444-555555555555";
+
+/// A helper process holding an exclusive `flock` on `path` until dropped,
+/// with the stamp a koto holder writes: its pid, the time and `command`.
+struct Holder {
+    child: std::process::Child,
+    pid: u32,
+}
+
+impl Holder {
+    fn hold(path: &Path, command: &str) -> Holder {
+        let mut child = Command::new("perl")
+            .arg("-e")
+            .arg(
+                r#"use Fcntl qw(:flock);
+                   open(my $h, "+>", $ARGV[0]) or die "open: $!";
+                   flock($h, LOCK_EX) or die "flock: $!";
+                   print $h "$$ " . time() . " $ARGV[1]\n";
+                   $h->flush();
+                   $| = 1;
+                   print "held\n";
+                   sleep 300;"#,
+            )
+            .arg(path)
+            .arg(command)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("perl runs");
+        let pid = child.id();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "held");
+        Holder { child, pid }
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    took: Duration,
+}
+
+/// Run koto on `home` with the local backend and `env`, killing it after
+/// `limit`: a run that hasn't finished by then comes back with no code.
+fn run_bounded(home: &Home, env: &[(&str, &str)], args: &[&str], limit: Duration) -> Run {
+    let koto_dir = koto_command::koto_bin().parent().unwrap().to_path_buf();
+    let mut cmd = koto_command::koto_std();
+    cmd.env_clear()
+        .current_dir(&home.ws)
+        .env("PATH", format!("{}:{SYSTEM_PATH}", koto_dir.display()))
+        .env("HOME", &home.home)
+        .env("XDG_CACHE_HOME", &home.cache)
+        .env("KOTO_SESSION_BACKEND", "local")
+        .env("CLAUDE_CODE_SESSION_ID", AGENT)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let started = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    let code = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status.code();
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let took = started.elapsed();
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    use std::io::Read;
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut stdout);
+    }
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut stderr);
+    }
+    Run {
+        code,
+        stdout,
+        stderr,
+        took,
+    }
+}
+
+fn record(session: &str) -> Vec<&str> {
+    vec![
+        "decisions",
+        "record",
+        session,
+        "--kind=judgment",
+        "--outcome=settled",
+        "--subject",
+        "what=probe",
+        "--by=session",
+    ]
+}
+
+/// A local home with one workflow, `w`, and the path of its manifest lock.
+fn home_with_workflow() -> (FakeS3, Home, PathBuf) {
+    let s3 = FakeS3::start(BUCKET);
+    let home = Home::new(&s3, "machine-a");
+    let template = home.ws.join("work.md");
+    std::fs::write(&template, TEMPLATE).unwrap();
+    let init = run_bounded(
+        &home,
+        &[],
+        &["init", "w", "--template", template.to_str().unwrap()],
+        Duration::from_secs(60),
+    );
+    assert_eq!(init.code, Some(0), "{}\n{}", init.stdout, init.stderr);
+    let dir = run_bounded(
+        &home,
+        &[],
+        &["session", "dir", "w"],
+        Duration::from_secs(60),
+    );
+    assert_eq!(dir.code, Some(0), "{}", dir.stderr);
+    let ctx = PathBuf::from(dir.stdout.trim()).join("ctx");
+    std::fs::create_dir_all(&ctx).unwrap();
+    (s3, home, ctx.join("manifest.lock"))
+}
+
+/// While another process holds the session's manifest lock, a record
+/// waits a bounded time, says on stderr which lock it waits on and who
+/// holds it, then refuses with `store_lock_held`, naming the lock and the
+/// holder's pid and command, and writes nothing. Once the lock is free the
+/// same record goes through.
+#[test]
+fn a_record_behind_a_held_manifest_lock_names_it_and_gives_up_in_time() {
+    let (_s3, home, lock) = home_with_workflow();
+    let holder = Holder::hold(&lock, "koto context add");
+    let wait = [("KOTO_TEST_DECISION_LOCK_WAIT_MS", "2500")];
+
+    let run = run_bounded(&home, &wait, &record("w"), Duration::from_secs(20));
+    assert!(
+        run.code.is_some(),
+        "decisions record was still waiting on a held lock after {:?} and never said which lock and who holds it; its stderr: {}",
+        run.took,
+        run.stderr
+    );
+    assert_eq!(run.code, Some(3), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.took < Duration::from_secs(8),
+        "the refusal took {:?}",
+        run.took
+    );
+    // The refusal is JSON on stdout, where `shirabe question attempt` reads
+    // a koto refusal's code and message.
+    let err: serde_json::Value = serde_json::from_str(run.stdout.trim())
+        .unwrap_or_else(|e| panic!("no JSON refusal ({e}): {}\n{}", run.stdout, run.stderr));
+    assert_eq!(err["code"], "store_lock_held", "{err}");
+    let message = err["error"].as_str().unwrap();
+    for part in [
+        lock.display().to_string(),
+        format!("pid {}", holder.pid),
+        "`koto context add`".to_string(),
+        "holding it for".to_string(),
+    ] {
+        assert!(message.contains(&part), "no {part:?} in: {message}");
+    }
+    let waiting = run
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("koto: waiting for "))
+        .unwrap_or_else(|| panic!("no waiting line on stderr: {}", run.stderr));
+    assert!(waiting.contains(&lock.display().to_string()), "{waiting}");
+    assert!(
+        waiting.contains(&format!("pid {}", holder.pid)),
+        "{waiting}"
+    );
+
+    let decisions = lock.parent().unwrap().join("koto").join("decisions");
+    let written = std::fs::read_dir(&decisions)
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(written, 0, "the refused record wrote a decision");
+
+    drop(holder);
+    let run = run_bounded(&home, &wait, &record("w"), Duration::from_secs(20));
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        !run.stderr.contains("koto: waiting for"),
+        "a free lock still printed a wait: {}",
+        run.stderr
+    );
+}
+
+/// A koto command that takes the manifest lock stamps it with its pid and
+/// its subcommand words, never its arguments, so the next waiter can name
+/// it.
+#[test]
+fn a_manifest_lock_taken_by_koto_carries_its_holder() {
+    let (_s3, home, lock) = home_with_workflow();
+    let run = run_bounded(&home, &[], &record("w"), Duration::from_secs(20));
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let stamp = std::fs::read_to_string(&lock).unwrap();
+    let parts: Vec<&str> = stamp.trim().splitn(3, ' ').collect();
+    assert_eq!(parts.len(), 3, "{stamp:?}");
+    assert!(parts[0].parse::<u32>().is_ok(), "{stamp:?}");
+    assert!(parts[1].parse::<u64>().is_ok(), "{stamp:?}");
+    assert_eq!(parts[2], "koto decisions record", "{stamp:?}");
+}
+
+/// A record reads only its own session: with many other sessions in the
+/// store whose state files are FIFOs, which block any process that opens
+/// one to read, the record still finishes at once. A write that walked the
+/// store, and so took longer the more sessions it held, would hang here.
+#[test]
+fn a_record_opens_no_other_session() {
+    let (_s3, home, lock) = home_with_workflow();
+    let sessions = lock.parent().unwrap().parent().unwrap().parent().unwrap();
+    for i in 0..200 {
+        let id = format!("other{i}");
+        let dir = sessions.join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join(format!("koto-{id}.state.jsonl"));
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+    }
+    let run = run_bounded(&home, &[], &record("w"), Duration::from_secs(30));
+    assert_eq!(
+        run.code,
+        Some(0),
+        "decisions record with 200 other sessions did not finish ({:?}): {}\n{}",
+        run.took,
+        run.stdout,
+        run.stderr
+    );
+}
