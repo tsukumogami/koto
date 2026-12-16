@@ -725,3 +725,62 @@ fn prune_with_allow_store_mismatch_judges_another_stores_session_by_retention() 
     assert!(host.session_dir("u").exists(), "u is kept");
     assert!(s3.requests().is_empty(), "{:?}", s3.requests());
 }
+
+/// The same prune from a process on another bucket: the session's store
+/// isn't that bucket, so the prune sends it no request for the session (no
+/// listing, read or delete under its name) and none to the session's own
+/// bucket either. Only this host's copy is removed.
+#[test]
+fn prune_with_allow_store_mismatch_from_another_bucket_sends_nothing_for_the_session() {
+    let s3 = FakeS3::start(BUCKET);
+    let other = FakeS3::start(OTHER_BUCKET);
+    let host = Host::new();
+    let env = cloud_env(&s3);
+    let koto_dir = host.home.join(".koto");
+    std::fs::create_dir_all(&koto_dir).unwrap();
+    std::fs::write(koto_dir.join("config.toml"), "[retention]\nkeep = \"1s\"\n").unwrap();
+    let init = host.koto(&["init", "t", "--template", "demo.md"], &env);
+    assert!(init.status.success(), "init: {}", describe(&init));
+    let done = host.koto(
+        &[
+            "next",
+            "t",
+            "--no-cleanup",
+            "--with-data",
+            r#"{"choice":"go"}"#,
+        ],
+        &env,
+    );
+    assert!(done.status.success(), "next t: {}", describe(&done));
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    s3.clear_requests();
+    let out = host.koto(
+        &[
+            "--allow-store-mismatch",
+            "session",
+            "prune",
+            "--apply",
+            "--all",
+            "--confirm-short-retention",
+        ],
+        &cloud_env(&other),
+    );
+    assert!(out.status.success(), "{}", describe(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["store_exceptions"][0]["session"], "t", "{v}");
+    assert!(!host.session_dir("t").exists(), "t is removed here");
+    let about_t: Vec<String> = other
+        .requests()
+        .iter()
+        .filter(|r| {
+            r.key.contains("/t/")
+                || r.list_prefix
+                    .as_deref()
+                    .is_some_and(|p| p.contains("/t/") || p.ends_with("/t"))
+        })
+        .map(|r| format!("{} {} {:?}", r.method, r.key, r.list_prefix))
+        .collect();
+    assert!(about_t.is_empty(), "{about_t:#?}");
+    assert!(s3.requests().is_empty(), "{:?}", s3.requests());
+}
