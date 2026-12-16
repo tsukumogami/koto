@@ -80,6 +80,8 @@ Under the cloud backend a session is removed from the bucket first and from this
 
 A last tick (a `koto next` that reaches a terminal state koto would remove the session after) pushes its own writes first, then removes the session the same way. When that removal fails the tick still exits 0, since its own write is confirmed, and its answer says the session was kept: `"retention": {"retained": true, "reason": "removal_unconfirmed"}`. Run `koto session cleanup <name>` once the bucket answers.
 
+A last tick run with `--offline` or `--allow-store-mismatch` sends no request, so it can't delete the bucket's copy, and its own transition is owed: it keeps the session the same way, exits 0, and reports `"retention": {"retained": true, "reason": "removal_unconfirmed"}` beside its `store` and `owed`. From the session's own store, run `koto session flush <name>`, then `koto session cleanup <name>`.
+
 ### The two exception flags
 
 `--offline` and `--allow-store-mismatch` go before the verb (`koto --offline next ...`) and are read from the command line only: a configuration file or an environment variable naming them has no effect. A verb that writes an existing session takes either, and so does `koto init`. Under either, the command sends no request to any bucket, writes this host's copy only, appends a `store_exception_recorded` event to the session's log, and adds `store` (`local_only`, `exception`, `recorded`, `resolved`) and `owed` to its answer, exiting 0. The next command without the flag pushes what is owed, or fails with `session_conflict` if another host wrote the bucket's copy in the meantime.

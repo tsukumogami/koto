@@ -283,7 +283,7 @@ Under the cloud backend `koto session cleanup` and `koto session prune` remove a
 
 `reason` is `owed` (this host's copy still owes the bucket a required object, so it is the only whole copy: nothing was deleted), `delete_failed` (a delete failed; `remaining` lists the bucket's keys still there) `listing_failed` (the bucket's copy couldn't be listed; nothing was deleted) or `copy_unreadable` (the header of the bucket's copy couldn't be read to confirm it is this session; nothing was deleted). With `owed`, run `koto session flush <name>` first, then the removal again; otherwise run the removal again once the bucket answers. `koto session prune` keeps its usual report and adds `code`, `applied: false` and `unconfirmed`, one entry per session it kept (`name`, `reason`, `owed`, `remaining`); the other sessions of the run were removed as listed.
 
-A last `koto next` that would remove its session doesn't fail when that removal can't be confirmed: its own write is in the bucket, it exits 0, and its answer says the session was kept, `"retention": {"retained": true, "reason": "removal_unconfirmed"}`. Run `koto session cleanup <name>` later if the session isn't wanted.
+A last `koto next` that would remove its session doesn't fail when that removal can't be confirmed: its own write is in the bucket, it exits 0, and its answer says the session was kept, `"retention": {"retained": true, "reason": "removal_unconfirmed"}`. Run `koto session cleanup <name>` later if the session isn't wanted. A last tick a person ran with `--offline` or `--allow-store-mismatch` keeps its session the same way, since it sent no request: the bucket's copy is still there and the tick's transition is owed.
 
 ---
 

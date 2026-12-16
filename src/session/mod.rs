@@ -514,6 +514,10 @@ pub enum RemovalReason {
     /// The header of the bucket's copy couldn't be read, so koto couldn't
     /// confirm the copy is this session's and deleted nothing.
     CopyUnreadable,
+    /// The command sends no request to the session's bucket (`--offline`,
+    /// or `--allow-store-mismatch` on a session of another store), so the
+    /// bucket's copy couldn't be deleted. Nothing was deleted.
+    Offline,
 }
 
 impl RemovalReason {
@@ -524,6 +528,7 @@ impl RemovalReason {
             RemovalReason::DeleteFailed => "delete_failed",
             RemovalReason::ListingFailed => "listing_failed",
             RemovalReason::CopyUnreadable => "copy_unreadable",
+            RemovalReason::Offline => "offline",
         }
     }
 }
@@ -556,6 +561,13 @@ impl fmt::Display for RemovalUnconfirmed {
                 "the bucket's copy of session '{}' couldn't be read to confirm it is this \
                  session, so nothing was deleted and its copy here was kept; run the removal \
                  again once the bucket answers",
+                self.session
+            ),
+            RemovalReason::Offline => write!(
+                f,
+                "this command sends no request to the bucket of session '{}', so its copy \
+                 there wasn't deleted and its copy here was kept; nothing was deleted. Run the \
+                 removal again from a command on the session's own store",
                 self.session
             ),
         }

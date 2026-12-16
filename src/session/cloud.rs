@@ -6528,10 +6528,26 @@ impl SessionBackend for CloudBackend {
         // A workspace whose copy was imported on this host must not delete
         // the imported session that now holds the name.
         self.local_guard(id)?;
-        // A session of another store that `koto session prune
-        // --allow-store-mismatch` removes: this host's copy only, with no
-        // request to a bucket that isn't the session's.
         if offline(id) {
+            // Nothing is removed while this host's copy owes the bucket a
+            // required object: it is the only whole copy.
+            self.check_removable(id)?;
+            // `--offline`, or `--allow-store-mismatch` on a writing verb:
+            // the bucket's delete can't be sent, so it can't be confirmed,
+            // and the bucket would keep a copy no host could then finish or
+            // remove by name. This host's copy stays for a removal from the
+            // session's own store.
+            if crate::session::store_context::offline() {
+                return Err(anyhow::Error::new(RemovalUnconfirmed {
+                    session: id.to_string(),
+                    reason: RemovalReason::Offline,
+                    owed: Vec::new(),
+                    remaining: Vec::new(),
+                }));
+            }
+            // A session of another store that `koto session prune
+            // --allow-store-mismatch` removes: this host's copy only, with
+            // no request to a bucket that isn't the session's.
             return self.local.cleanup(id);
         }
         // Nothing required owed, then the bucket's delete, then the local
