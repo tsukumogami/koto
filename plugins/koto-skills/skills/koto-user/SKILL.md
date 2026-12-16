@@ -641,11 +641,11 @@ Under the cloud backend every writing command (`koto init`, `koto next` with evi
 
 - `applied: true`: the write happened on this host. koto doesn't deduplicate evidence, so sending the same `--with-data` again would be evaluated against the state the write reached, not the one before it. Don't resubmit.
 - Recover with `koto session flush <name>` once the bucket answers (exit 0 means nothing is owed any more), then `koto next <name>` with no evidence to read the directive of `state`.
-- `applied: false`: this command changed nothing, because an earlier write is still owed and still couldn't be pushed. Flush, then run the command again.
+- `applied: false`: this command changed nothing. Every writing command first pushes what an earlier command left owed, and that push failed again. Flush, then run the command again.
 - `code: "session_conflict"` instead: another host wrote the session. Don't flush or retry; escalate so someone runs `resolve_command` (`koto session resolve <name> --keep local` or `--keep remote`).
 - If it keeps failing, tell the user the bucket is unreachable or refusing the credentials (`reason`).
 
-`koto status <name>` lists whatever is still owed under `owed` and sends no write. The summary, the name-index entry and pin records are optional: they can be listed there while every command still exits 0.
+`koto status <name>` lists whatever is still owed under `owed` and sends no write. The summary, the name-index entry and pin records are optional: they can be listed there while every command still exits 0, though `koto session flush` keeps exiting 3 until they are pushed too. A `koto session cleanup` or `koto session prune` whose removal the bucket can't confirm exits 3 with `removal_unconfirmed` and keeps the session here; see the [troubleshooting entry](#troubleshooting).
 
 `--offline` and `--allow-store-mismatch` (given before the verb, `koto --offline next ...`) let a person write this host's copy with no request to the bucket. They are not a recovery step: never add either one on your own after a `push_owed`, `session_conflict` or `store_mismatch`. If a response carries `"store": {"local_only": true, "exception": ...}`, someone ran it under one of them; the write is owed until a command without the flag pushes it.
 

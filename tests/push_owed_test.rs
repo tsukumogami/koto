@@ -1008,6 +1008,7 @@ fn the_flags_on_a_verb_that_doesnt_take_them_are_a_usage_error() {
 /// credential-shaped (an access key id, a secret, a signed query's parts, a
 /// URL with user info) and names neither exception flag as a next step.
 fn assert_no_credentials(what: &str, out: &std::process::Output, code: &str) {
+    assert_eq!(out.status.code(), Some(3), "{what}: {}", describe(out));
     let object = only_object(out);
     assert_eq!(object["code"], code, "{what}: {}", describe(out));
     let text = String::from_utf8_lossy(&out.stdout);

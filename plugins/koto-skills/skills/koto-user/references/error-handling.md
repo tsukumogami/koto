@@ -300,16 +300,16 @@ Under the cloud backend every command that writes a session pushes the write bef
 What to do:
 
 1. When `applied` is `true`, the write happened on this host. Don't send the same evidence again: koto doesn't deduplicate it, and a resubmission would be evaluated against `state`.
-2. Run `koto session flush <name>` once the bucket answers. Exit 0 means nothing required is owed; a non-zero exit prints the same object again.
+2. Run `koto session flush <name>` once the bucket answers. Exit 0 means nothing is owed any more. It exits 3 with the same object while anything is still owed, an optional object (the summary, the name-index entry, a pin record) included, so a flush that keeps failing on one of those still leaves `koto next` free to run.
 3. Run `koto next <name>` with no evidence to get the directive of `state`, and carry on.
-4. When `applied` is `false`, this command changed nothing: an earlier write is still owed and couldn't be pushed first. Flush, then run the command again.
+4. When `applied` is `false`, this command changed nothing: every writing command first pushes what an earlier command left owed, and that push failed again. Flush, then run the command again.
 5. If the flush keeps failing, tell the user (`credentials_rejected` needs new credentials, not a retry).
 
 `code: "session_conflict"` means another host wrote the bucket's copy since this host read it. Same fields, with `resolve_command` in place of `push_command`. Don't flush or resubmit; escalate so a person runs `koto session resolve <name> --keep local` or `--keep remote`. A conflict found before the write landed comes with `applied: false`: nothing of the command happened.
 
 A `push_owed` can also come from a write whose check of the bucket couldn't be answered (its version record or migration marker unreadable): the write is on this host (`applied: true`) and nothing was sent. Handle it as above.
 
-A move the bucket only half took is reported, not read as done. `koto session rebind` and `koto rewind` (when it renames the children of a rewound state) finish on this host; an object the bucket didn't take under the new name is owed there, and the command exits 3 with `push_owed`, `applied: true`, naming it in `owed`. Handle it as above. `koto session resolve <name> --keep remote` fetches every object first: when one fetch fails it exits 3 with `applied: false` and `objects` naming the keys, and this host's copy is left as it was. Run it again once the bucket answers.
+A move the bucket only half took is reported, not read as done. `koto session rebind` and `koto rewind` (when it renames the children of a rewound state) finish on this host; an object the bucket didn't take under the new name is owed there, and the command exits 3 with `push_owed`, `applied: true`, naming it in `owed`. Handle it as above. A rebind's `push_owed` is the object alone: it doesn't carry the rebind's usual report of the from and to locations. The rebind still finished on this host, so don't run it again; flush. A rewind that renames several children names only the first child with objects it couldn't move; the flush pushes every owed object, whichever child it belongs to. `koto session resolve <name> --keep remote` fetches every object first: when one fetch fails it exits 3 with `applied: false` and `objects` naming the keys, and this host's copy is left as it was. Run it again once the bucket answers.
 
 A command that fails saying the session's version record is locked waited more than ten seconds for another koto process on this host to finish updating it, and wrote nothing. Run it again.
 
