@@ -371,7 +371,11 @@ pub fn is_lifecycle(kind: &str) -> bool {
 /// - `settled-on-intent` only from a root of the question's own tree.
 ///
 /// The writer is the anchor koto stamped in `written_by` when it wrote the
-/// entry, never one the caller named.
+/// entry, never one the caller named. It stands for itself and the
+/// sessions it continues through a confirmed succession
+/// ([`Runs::stands_for`]): a session that superseded one at the raiser's
+/// place or on its chain holds that place, and one that superseded a root
+/// is the root.
 pub fn lifecycle_rule(
     index: &Index,
     runs: &Runs,
@@ -385,9 +389,14 @@ pub fn lifecycle_rule(
         .iter()
         .any(|h| raised_by(runs, question, h, &e.session.id));
     let tree = runs.raiser_tree(raiser);
-    let on_chain = tree
-        .as_ref()
-        .is_some_and(|t| t.position == writer || t.above.iter().any(|a| a == writer));
+    // A writer stands for itself and every session it superseded: a run
+    // that replaced a session on the chain, or a root, holds its place.
+    let stands = runs.stands_for(writer);
+    let on_chain = tree.as_ref().is_some_and(|t| {
+        stands
+            .iter()
+            .any(|w| &t.position == w || t.above.contains(w))
+    });
     match e.kind.as_str() {
         "carried" => {
             if !(by_raiser || on_chain) {
@@ -404,7 +413,7 @@ pub fn lifecycle_rule(
         }
         "moot" => (!(by_raiser || on_chain)).then_some(reasons::WRITER),
         "settled-on-intent" => {
-            let root = tree.is_some_and(|t| t.roots.iter().any(|r| r == writer));
+            let root = tree.is_some_and(|t| stands.iter().any(|w| t.roots.contains(w)));
             (!root).then_some(reasons::WRITER)
         }
         _ => Some(reasons::WRITER),

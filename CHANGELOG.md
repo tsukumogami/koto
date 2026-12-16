@@ -837,6 +837,24 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A question carries to the run that superseded a root lane
+  ([koto#978](https://github.com/tsukumogami/koto/issues/978)).** After
+  `koto init <new> --continues <old> --supersede` replaced a session with no
+  dispatcher, `koto decisions carry --to session:<new>` was refused with
+  `recipient_outside_tree`, so its workers' questions stayed waiting on the
+  fenced `<old>`. A superseding session, directly or through a chain of
+  supersedes, now counts as inside every tree its predecessor was in, with or
+  without a dispatched-by link of its own, and so does every session
+  dispatched below it: a carry to any of them is accepted and counts on read,
+  the successor may moot what its predecessor could, and the successor of a
+  root is the root that may settle on intent. Only a confirmed supersede
+  counts: a plain `--continues`, or a continues link the predecessor's fence
+  doesn't name, gives no standing, and a predecessor that can't be read gives
+  none rather than failing the check. A carried question lists once at
+  `<new>` under `koto decisions open --at` with its original raiser and raise
+  time, and no longer at `<old>`. A carry to a session in neither tree is
+  refused as before.
+
 - **A prune says which stop released each session it removes
   ([koto#565](https://github.com/tsukumogami/koto/issues/565)).** Inside the
   retention, a kept session's `detail` named the member whose stop released

@@ -9,6 +9,8 @@ use super::*;
 struct Fake {
     seen: BTreeMap<Place, Seen>,
     successors: BTreeMap<Place, Vec<Place>>,
+    superseded: BTreeMap<Place, Vec<Place>>,
+    broken: std::collections::BTreeSet<Place>,
     reads: RefCell<Vec<String>>,
 }
 
@@ -45,6 +47,9 @@ impl Fake {
 impl TreeReads for Fake {
     fn read(&self, place: &Place) -> Result<Option<Seen>, String> {
         self.reads.borrow_mut().push(place.name.clone());
+        if self.broken.contains(place) {
+            return Err(format!("reading '{}' failed", place.name));
+        }
         Ok(self.seen.get(place).cloned())
     }
 
@@ -54,6 +59,10 @@ impl TreeReads for Fake {
 
     fn locate(&self, name: &str, _near: &[Place]) -> Result<Option<Place>, String> {
         Ok(self.seen.contains_key(&p(name)).then(|| p(name)))
+    }
+
+    fn superseded(&self, place: &Place) -> Result<Vec<Place>, String> {
+        Ok(self.superseded.get(place).cloned().unwrap_or_default())
     }
 }
 
@@ -169,6 +178,90 @@ fn a_named_recipient_is_checked_against_the_tree() {
         Err(RouteError::OutsideTree)
     );
     assert_eq!(check_named(&f, &p("a"), "ghost"), Err(RouteError::Unknown));
+}
+
+#[test]
+fn a_session_superseding_one_in_the_tree_is_in_the_tree() {
+    let mut f = Fake::default();
+    // A root lane with a worker, replaced by a run with no link of its
+    // own, then replaced again.
+    f.workflow("lane1", None, None);
+    f.workflow("lane1w", None, Some("lane1"));
+    f.workflow("lane2", None, None);
+    f.workflow("lane3", None, None);
+    f.superseded.insert(p("lane2"), vec![p("lane1")]);
+    f.superseded
+        .insert(p("lane3"), vec![p("lane2"), p("lane1")]);
+    // Another root, and a run superseding it.
+    f.workflow("other", None, None);
+    f.workflow("other2", None, None);
+    f.superseded.insert(p("other2"), vec![p("other")]);
+
+    assert_eq!(check_named(&f, &p("lane1w"), "lane2"), Ok(p("lane2")));
+    assert_eq!(check_named(&f, &p("lane1w"), "lane3"), Ok(p("lane3")));
+    assert_eq!(check_named(&f, &p("lane1"), "lane2"), Ok(p("lane2")));
+    assert_eq!(same_tree(&f, &p("lane2"), &p("lane1w")), Ok(true));
+    for outside in ["other", "other2"] {
+        assert_eq!(
+            check_named(&f, &p("lane1w"), outside),
+            Err(RouteError::OutsideTree),
+            "{outside}"
+        );
+    }
+    // Superseding gives no standing to the predecessor in the successor's
+    // own tree beyond what it shared: two unrelated roots stay apart.
+    assert_eq!(same_tree(&f, &p("other2"), &p("lane2")), Ok(false));
+}
+
+#[test]
+fn standing_passes_down_the_tree_below_a_superseding_session() {
+    let mut f = Fake::default();
+    // A root lane with a worker, replaced by lane2, which dispatched a
+    // worker of its own.
+    f.workflow("lane1", None, None);
+    f.workflow("lane1w", None, Some("lane1"));
+    f.workflow("lane2", None, None);
+    f.workflow("lane2w", None, Some("lane2"));
+    f.superseded.insert(p("lane2"), vec![p("lane1")]);
+    assert_eq!(check_named(&f, &p("lane1w"), "lane2w"), Ok(p("lane2w")));
+    assert_eq!(check_named(&f, &p("lane2w"), "lane1w"), Ok(p("lane1w")));
+
+    // A director replaced by d2: a worker under the old director's lane
+    // reaches a lane d2 dispatched.
+    f.workflow("d", None, None);
+    f.workflow("l", None, Some("d"));
+    f.workflow("w", None, Some("l"));
+    f.workflow("d2", None, None);
+    f.workflow("l2", None, Some("d2"));
+    f.superseded.insert(p("d2"), vec![p("d")]);
+    assert_eq!(check_named(&f, &p("w"), "l2"), Ok(p("l2")));
+
+    f.workflow("other", None, None);
+    f.workflow("otherw", None, Some("other"));
+    assert_eq!(
+        check_named(&f, &p("lane1w"), "otherw"),
+        Err(RouteError::OutsideTree)
+    );
+}
+
+#[test]
+fn an_unreadable_predecessor_gives_no_standing_and_refuses_nothing() {
+    let mut f = Fake::default();
+    f.workflow("top", None, None);
+    f.workflow("a", None, Some("top"));
+    f.workflow("b", None, Some("top"));
+    f.workflow("lost", None, None);
+    f.broken.insert(p("lost"));
+    f.superseded.insert(p("a"), vec![p("lost")]);
+    f.superseded.insert(p("b"), vec![p("lost")]);
+    // The direct chains share top: accepted, as before any supersede.
+    assert_eq!(check_named(&f, &p("a"), "b"), Ok(p("b")));
+    assert_eq!(same_tree(&f, &p("a"), &p("b")), Ok(true));
+    // A session whose only tie is through the unreadable predecessor is
+    // outside the tree, not unreadable.
+    f.workflow("c", None, None);
+    f.superseded.insert(p("c"), vec![p("lost")]);
+    assert_eq!(check_named(&f, &p("a"), "c"), Err(RouteError::OutsideTree));
 }
 
 #[test]

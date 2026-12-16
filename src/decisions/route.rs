@@ -105,6 +105,13 @@ pub trait TreeReads {
     /// bucket under the prefixes of `near`, then the children of each
     /// place of `near`. `near` is the raiser's chain, nearest first.
     fn locate(&self, name: &str, near: &[Place]) -> Result<Option<Place>, String>;
+    /// The sessions `place` superseded (`koto init --continues
+    /// --supersede`), nearest first, through every confirmed hop: the
+    /// places it stands in for on the tree. None by default.
+    fn superseded(&self, place: &Place) -> Result<Vec<Place>, String> {
+        let _ = place;
+        Ok(Vec::new())
+    }
 }
 
 /// Why routing refused.
@@ -236,11 +243,50 @@ pub fn chain_up<R: TreeReads>(reads: &R, place: &Place) -> Result<Vec<Place>, St
     Ok(out)
 }
 
-/// Whether `x` and `y` reach a common session going up: they are in the
-/// same tree.
+/// Every session `place` stands for on the tree: [`chain_up`] from
+/// `place`, then, at every level of that climb, [`chain_up`] from each
+/// session it superseded ([`TreeReads::superseded`]), and so on up. A
+/// superseding run takes over its predecessor's place, so it, and every
+/// session below it, is in every tree the predecessor was in, whether or
+/// not it was linked under the predecessor's dispatcher.
+///
+/// Only `place`'s own chain can fail the read. A predecessor whose chain
+/// can't be read adds no standing and is passed over, so an unreadable
+/// predecessor never refuses what the direct chains already share. At most
+/// [`MAX_CLIMB`] predecessors are followed, each climb bounded as
+/// [`chain_up`] bounds it.
+pub fn standing_up<R: TreeReads>(reads: &R, place: &Place) -> Result<BTreeSet<Place>, String> {
+    let direct = chain_up(reads, place)?;
+    let mut out: BTreeSet<Place> = direct.iter().cloned().collect();
+    let mut queue = direct;
+    let mut followed = 0;
+    while let Some(at) = queue.pop() {
+        for pred in reads.superseded(&at).unwrap_or_default() {
+            if out.contains(&pred) {
+                continue;
+            }
+            followed += 1;
+            if followed > MAX_CLIMB {
+                return Ok(out);
+            }
+            let Ok(up) = chain_up(reads, &pred) else {
+                continue;
+            };
+            for p in up {
+                if out.insert(p.clone()) {
+                    queue.push(p);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `x` and `y` reach a common session going up, counting the
+/// sessions each superseded ([`standing_up`]): they are in the same tree.
 pub fn same_tree<R: TreeReads>(reads: &R, x: &Place, y: &Place) -> Result<bool, String> {
-    let up: BTreeSet<Place> = chain_up(reads, x)?.into_iter().collect();
-    Ok(chain_up(reads, y)?.iter().any(|p| up.contains(p)))
+    let up = standing_up(reads, x)?;
+    Ok(standing_up(reads, y)?.iter().any(|p| up.contains(p)))
 }
 
 /// Whether `x` is above `y` on `y`'s dispatcher chain: `y`'s dispatcher,
@@ -262,7 +308,10 @@ pub fn writer_anchor(backend: &Backend, session: &str) -> String {
 }
 
 /// Check a named session recipient `name` against the raiser's position:
-/// accepted, with its place, when it is in the same tree.
+/// accepted, with its place, when it is in the same tree ([`same_tree`]).
+/// A session superseding one in the tree is in it, so a question waiting on
+/// a replaced root, or raised below it, can still be carried to the run
+/// that replaced it.
 pub fn check_named<R: TreeReads>(
     reads: &R,
     position: &Place,
@@ -276,8 +325,12 @@ pub fn check_named<R: TreeReads>(
         .locate(name, &near)
         .map_err(RouteError::Unreadable)?
         .ok_or(RouteError::Unknown)?;
-    let up: BTreeSet<Place> = near.into_iter().collect();
     let theirs = chain_up(reads, &place).map_err(RouteError::Unreadable)?;
+    if theirs.iter().any(|p| near.contains(p)) {
+        return Ok(place);
+    }
+    let up = standing_up(reads, position).map_err(RouteError::Unreadable)?;
+    let theirs = standing_up(reads, &place).map_err(RouteError::Unreadable)?;
     if theirs.iter().any(|p| up.contains(p)) {
         Ok(place)
     } else {
@@ -570,6 +623,21 @@ impl TreeReads for StoreReads<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Read from this host's store only: the supersede marker and the
+    /// successor's continues link that confirm a hop are local files, so a
+    /// session held only in the bucket stands for nothing more than itself.
+    fn superseded(&self, place: &Place) -> Result<Vec<Place>, String> {
+        if !self.is_local(place) {
+            return Ok(Vec::new());
+        }
+        Ok(
+            crate::decisions::chain::run_predecessors(self.local(), &place.name)
+                .iter()
+                .map(|n| self.local_place(n))
+                .collect(),
+        )
     }
 
     fn locate(&self, name: &str, near: &[Place]) -> Result<Option<Place>, String> {

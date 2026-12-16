@@ -136,15 +136,19 @@ impl QuestionHost for Placed<'_> {
 }
 
 /// The place of `session` in this host's store, its position and the
-/// chain above that position, nearest first: where a writer looks for a
-/// raiser below it.
+/// chain above that position, nearest first, then every other session that
+/// chain stands for through a supersede hop ([`super::route::standing_up`]):
+/// where a writer looks for a raiser below it. A run that replaced a lane,
+/// or one below such a run, looks below the lane it replaced too.
 pub fn chain_places(backend: &Backend, session: &str) -> Vec<super::route::Place> {
     use super::route;
     let reads = route::StoreReads::new(backend);
     let start = reads.local_place(session);
     let mut out = vec![start.clone()];
     if let Ok((position, _)) = route::position_of(&reads, &start) {
-        for p in route::chain_up(&reads, &position).unwrap_or_else(|_| vec![position]) {
+        let chain = route::chain_up(&reads, &position).unwrap_or_else(|_| vec![position.clone()]);
+        let standing = route::standing_up(&reads, &position).unwrap_or_default();
+        for p in chain.into_iter().chain(standing) {
             if !out.contains(&p) {
                 out.push(p);
             }
@@ -582,6 +586,11 @@ pub fn open(backend: &Backend, person: &str) -> Value {
 /// `relation` is `both` when the question was raised at the position and
 /// waits on it, `raised` or `addressee` when only one holds, and `below`
 /// when it was raised below the position and waits elsewhere.
+///
+/// Every question whose addressee now is a session superseding the
+/// position (one whose run includes the position) is left out, whatever its
+/// relation here would be: it waits on the run that replaced the position
+/// and is listed there, as `addressee`.
 pub fn open_at(backend: &Backend, position: &str) -> Value {
     let index = Index::scan(backend, false);
     let mut at: BTreeSet<String> = BTreeSet::new();
@@ -600,6 +609,18 @@ pub fn open_at(backend: &Backend, position: &str) -> Value {
             let addressed = h
                 .last()
                 .is_some_and(|r| at.iter().any(|p| waits_on_session(r, p)));
+            let superseded_here = !addressed
+                && match h.last() {
+                    Some(Recipient::Session(n) | Recipient::Anchor(n)) => {
+                        chain::run_predecessors(backend, n)
+                            .iter()
+                            .any(|p| at.contains(p))
+                    }
+                    _ => false,
+                };
+            if superseded_here {
+                return None;
+            }
             let relation = match (raised, addressed) {
                 (true, true) => "both",
                 (true, false) => "raised",
