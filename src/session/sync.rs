@@ -899,7 +899,9 @@ pub fn remote_key_meta(
 
 /// Delete a context key from S3 and upload the updated manifest.
 ///
-/// Failures are logged to stderr but do not propagate.
+/// Failures are logged to stderr but do not propagate. Returns whether the
+/// bucket confirmed the manifest that no longer names the key: until it
+/// does, the session's version record must not be pushed as synced.
 pub fn delete_context_key(
     local: &LocalBackend,
     bucket: &Bucket,
@@ -907,7 +909,7 @@ pub fn delete_context_key(
     session: &str,
     key: &str,
     cache: &ManifestCache,
-) {
+) -> bool {
     let s3_key = format!("{}/{}/ctx/{}", prefix, session, key);
     if let Err(e) = bucket.delete_object(&s3_key) {
         eprintln!(
@@ -927,10 +929,11 @@ pub fn delete_context_key(
     let dir = local.session_dir(session);
     crate::session::owed::mark_failed(&dir, crate::session::owed::OwedClass::ContextManifest);
     let manifest_s3_key = format!("{}/{}/ctx/manifest.json", prefix, session);
-    if let Err(e) = settle_manifest(bucket, &dir, prefix, &manifest_s3_key, &withheld, true) {
+    let settled = settle_manifest(bucket, &dir, prefix, &manifest_s3_key, &withheld, true);
+    if let Err(e) = &settled {
         eprintln!("warning: {:#}", e);
         let failure = crate::session::cloud::PushFailure::Owed {
-            reason: crate::session::cloud::PushReason::in_chain(&e)
+            reason: crate::session::cloud::PushReason::in_chain(e)
                 .unwrap_or(crate::session::cloud::PushReason::Unreachable),
             owed: crate::session::owed::owed(&dir),
         };
@@ -938,6 +941,7 @@ pub fn delete_context_key(
     }
 
     cache.invalidate();
+    settled.is_ok()
 }
 
 /// Check if a key exists in the remote manifest.

@@ -8096,7 +8096,7 @@ impl ContextStore for CloudBackend {
             return Ok(());
         }
 
-        sync::delete_context_key(
+        let confirmed = sync::delete_context_key(
             &self.local,
             &self.bucket,
             &self.home(session),
@@ -8106,7 +8106,17 @@ impl ContextStore for CloudBackend {
         );
         self.forget_remote_manifest(session);
 
-        let _ = self.finalize_version_after_push(session);
+        // The record is marked synced only once the bucket confirmed the
+        // manifest that drops the key, as an add's is only once its key is
+        // confirmed: after a failed upload it stays unsynced and owed, for
+        // the push that sends the manifest to confirm.
+        if confirmed {
+            let _ = self.finalize_version_after_push(session);
+        } else if let Err(e) =
+            owed::mark(&self.local.session_dir(session), OwedClass::VersionRecord)
+        {
+            eprintln!("warning: cloud sync: {:#}", e);
+        }
 
         Ok(())
     }
