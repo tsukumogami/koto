@@ -3046,6 +3046,47 @@ mod session_env_tests {
     }
 
     #[test]
+    fn command_vars_leave_the_credential_pair_out_on_the_local_backend() {
+        // A local session never touches the bucket, so the commands it runs
+        // get no koto credentials. The location variables still go along, so
+        // a nested koto resolves the same store.
+        for backend in [Some("local"), None] {
+            let mut env = vec![
+                (ENV_BUCKET, "env-bucket"),
+                (ENV_ACCESS_KEY, "koto-access"),
+                (ENV_SECRET_KEY, "koto-secret"),
+            ];
+            if let Some(b) = backend {
+                env.insert(0, (ENV_BACKEND, b));
+            }
+            let c = resolve("", "", &env);
+            assert_eq!(c.session.backend, "local");
+            let mut want = Vec::new();
+            if let Some(b) = backend {
+                want.push((ENV_BACKEND.to_string(), b.to_string()));
+            }
+            want.push((ENV_BUCKET.to_string(), "env-bucket".to_string()));
+            assert_eq!(crate::config::session_env::command_vars(&c), want);
+        }
+        // A cloud backend named only in a file still forwards the pair.
+        let c = resolve(
+            "[session]\nbackend = \"cloud\"\n",
+            "",
+            &[
+                (ENV_ACCESS_KEY, "koto-access"),
+                (ENV_SECRET_KEY, "koto-secret"),
+            ],
+        );
+        assert_eq!(
+            crate::config::session_env::command_vars(&c),
+            vec![
+                (ENV_ACCESS_KEY.to_string(), "koto-access".to_string()),
+                (ENV_SECRET_KEY.to_string(), "koto-secret".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn redaction_labels_the_koto_variable() {
         let c = resolve(
             "",

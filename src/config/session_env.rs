@@ -280,15 +280,24 @@ pub fn check(config: &KotoConfig) -> anyhow::Result<()> {
 /// a koto that a gate or action calls then resolves the same backend,
 /// location and credentials. Settings from a config file aren't included;
 /// a nested koto reads the same files.
+///
+/// The credential pair goes along only when the resolved backend is
+/// `cloud`. A session on the local backend never reaches the bucket, so the
+/// commands it runs have no use for the keys; the location variables still go
+/// along, so a nested koto resolves the same store.
 pub fn command_vars(config: &KotoConfig) -> Vec<(String, String)> {
     let env = &config.session_env;
     let cloud = &config.session.cloud;
+    let on_cloud = config.session.backend == "cloud";
     let mut vars = Vec::new();
     for setting in SETTINGS {
         let Origin::Env(var) = env.origin(setting) else {
             continue;
         };
         if !var.starts_with("KOTO_SESSION_") {
+            continue;
+        }
+        if !on_cloud && (var == ENV_ACCESS_KEY || var == ENV_SECRET_KEY) {
             continue;
         }
         let value = match setting {
