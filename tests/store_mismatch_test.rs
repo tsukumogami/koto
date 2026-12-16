@@ -189,22 +189,6 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
-/// Copies `from`'s recorded origin into `to`'s header.
-fn record_origin_of(host: &Host, from: &str, to: &str) {
-    let header = |name: &str| {
-        host.session_dir(name)
-            .join(format!("koto-{name}.state.jsonl"))
-    };
-    let source = std::fs::read_to_string(header(from)).unwrap();
-    let first: serde_json::Value = serde_json::from_str(source.lines().next().unwrap()).unwrap();
-    let target = std::fs::read_to_string(header(to)).unwrap();
-    let mut lines: Vec<String> = target.lines().map(str::to_string).collect();
-    let mut head: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
-    head["origin"] = first["origin"].clone();
-    lines[0] = serde_json::to_string(&head).unwrap();
-    std::fs::write(header(to), lines.join("\n") + "\n").unwrap();
-}
-
 /// Asserts two snapshots hold the same files with the same bytes, naming
 /// the files that differ.
 fn assert_same(
@@ -350,10 +334,6 @@ fn every_writing_verb_is_refused_from_a_local_process() {
         &env,
     );
     assert!(open.status.success(), "anchor open: {}", describe(&open));
-    // An anchor records no store of its own, so the no-origin rule lets
-    // every anchor verb through; give this one the session's, as a header
-    // that records the cloud store would, to show the anchor verbs are guarded.
-    record_origin_of(&host, "s", "anchor-h1");
     let init = host.koto(&["init", "t", "--template", "demo.md"], &env);
     assert!(init.status.success(), "init t: {}", describe(&init));
     let done = host.koto(
@@ -422,6 +402,21 @@ fn every_writing_verb_is_refused_from_a_local_process() {
             "session link",
             vec!["session", "link", "s", "--dispatched-by", "t"],
             "s",
+        ),
+        // The anchor recorded the cloud store when it was opened, so its
+        // close from a local process is refused like any other write.
+        (
+            "session anchor close",
+            vec![
+                "session",
+                "anchor",
+                "close",
+                "--key",
+                "k1",
+                "--harness-session",
+                "h1",
+            ],
+            "anchor-h1",
         ),
     ];
     for (verb, args, session) in verbs {
