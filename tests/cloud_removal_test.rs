@@ -979,3 +979,188 @@ fn rewind_with_one_move_failing_reports_push_owed_naming_it() {
     let out = f.koto(&["rewind", "orch"]);
     assert_push_owed_naming(&out, "notes.md");
 }
+
+// ---------------------------------------------------------------------------
+// The callers that once discarded a cleanup error
+// ---------------------------------------------------------------------------
+
+/// A batch child the scheduler finds half-initialised (its log holds a
+/// header and no event) is removed so it can be spawned again. With the
+/// bucket's delete failing, the tick reports the child kept, among its
+/// errored tasks, and both copies stay: neither the answer nor the store
+/// reads it as removed.
+#[test]
+fn a_half_initialised_batch_child_whose_delete_fails_is_reported_kept() {
+    let f = Fixture::new();
+    f.ok(&["init", "orch", "--template", "parent.md"]);
+    f.ok(&["next", "orch"]);
+    let tasks = serde_json::json!({
+        "tasks": [{"name": "task-a", "waits_on": [], "vars": {}}]
+    })
+    .to_string();
+    f.ok(&["next", "orch", "--with-data", &tasks]);
+    let child = "orch.task-a";
+    let log = f
+        .session_dir(child)
+        .join(format!("koto-{child}.state.jsonl"));
+    assert!(log.is_file(), "the child wasn't materialized");
+
+    // Both copies of the child's log cut back to the header: the position
+    // a spawn that crashed after writing it leaves.
+    let text = std::fs::read_to_string(&log).unwrap();
+    let header = format!("{}\n", text.lines().next().unwrap());
+    std::fs::write(&log, &header).unwrap();
+    f.s3.put(&f.log_key(child), header.as_bytes());
+
+    f.s3.fail("DELETE", &f.log_key(child), 500);
+    let out = f.koto(&["next", "orch"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        text.contains(child) && text.contains("was kept"),
+        "the tick must name the child it kept: {}",
+        describe(&out)
+    );
+    assert!(
+        !text.contains("removed"),
+        "the tick must not report the child removed: {}",
+        describe(&out)
+    );
+    assert!(
+        f.deletes().contains(&f.log_key(child)),
+        "the bucket's delete was never asked: {}",
+        describe(&out)
+    );
+    assert!(
+        log.is_file(),
+        "the local copy was removed: {}",
+        describe(&out)
+    );
+    assert!(
+        f.s3.object(&f.log_key(child)).is_some(),
+        "the bucket's copy was removed: {}",
+        describe(&out)
+    );
+}
+
+const SCOPE_TEMPLATE: &str = r#"---
+name: scope
+version: "1.0"
+initial_state: work
+variables:
+  TOPIC:
+    required: true
+states:
+  work:
+    accepts:
+      status:
+        type: string
+        required: true
+    transitions:
+      - target: done
+  done:
+    terminal: true
+---
+
+## work
+
+Scope {{TOPIC}}.
+
+## done
+
+Done.
+"#;
+
+/// `koto init --koto-leg` creates a session for the leg, then binds it; a
+/// bind that loses the race removes the session it made. With the bucket's
+/// delete failing, the refusal says the session was kept (`kept: true`)
+/// and the session stays on this host and in the bucket.
+#[test]
+fn a_leg_init_whose_bind_and_removal_fail_reports_the_session_kept() {
+    use std::os::unix::io::AsRawFd;
+
+    let f = Fixture::new();
+    std::fs::write(f.host.ws.join("scope.md"), SCOPE_TEMPLATE).unwrap();
+    let legs = r#"[{"name":"scope","role":"scope","template":"scope.md","inputs":{"TOPIC":"t1"}}]"#;
+    let envelope = json_of(&f.ok(&[
+        "request",
+        "create",
+        "--with-data",
+        &format!(r#"{{"legs":{legs}}}"#),
+        "--requested-by",
+        "deliver-a",
+        "--coordinator-of-record",
+        "deliver-a",
+    ]));
+    let id = envelope["request_id"].as_str().unwrap().to_string();
+    let vars = f.host.ws.join("v.json");
+    std::fs::write(&vars, r#"[["TOPIC","t1"]]"#).unwrap();
+
+    // Holding the request's write lock puts the bind where losing a race
+    // to a concurrent writer does.
+    let lock_path = find_dir(&f.root, &id)
+        .unwrap_or_else(|| panic!("no request directory for {id} under {:?}", f.root))
+        .join("request.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    let held = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(held, 0, "the test should hold the request lock");
+
+    let name = "scope-t1";
+    f.s3.fail("DELETE", &f.log_key(name), 500);
+    let out = f.koto(&[
+        "init",
+        name,
+        "--template",
+        "scope.md",
+        "--vars-file",
+        vars.to_str().unwrap(),
+        "--koto-leg",
+        &format!("{id}:scope"),
+    ]);
+    drop(lock);
+
+    let v = json_of(&out);
+    assert_ne!(out.status.code(), Some(0), "{}", describe(&out));
+    assert!(
+        f.deletes().contains(&f.log_key(name)),
+        "the bucket's delete was never asked: {}",
+        describe(&out)
+    );
+    assert_eq!(v["kept"], true, "{}", describe(&out));
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("was kept"),
+        "{}",
+        describe(&out)
+    );
+    assert!(
+        f.session_dir(name).is_dir(),
+        "the local copy was removed: {}",
+        describe(&out)
+    );
+    assert!(
+        f.s3.object(&f.log_key(name)).is_some(),
+        "the bucket's copy was removed: {}",
+        describe(&out)
+    );
+}
+
+/// The first directory named `name` under `root`, searched depth first.
+fn find_dir(root: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if entry.file_name() == name {
+            return Some(path);
+        }
+        if let Some(found) = find_dir(&path, name) {
+            return Some(found);
+        }
+    }
+    None
+}
