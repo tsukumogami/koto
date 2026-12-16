@@ -1034,6 +1034,10 @@ fn an_option_the_message_did_not_put_is_refused() {
             &["--option", "Defer it"],
         );
         refused(&env, &out, 0, "'offered' check");
+        // It says to ask again, never to record the reply as the person's
+        // words, which carry no option check.
+        assert!(out.all().contains("ask the person again"), "{}", out.all());
+        assert!(!out.all().contains("--words"), "{}", out.all());
         assert_eq!(env.open_to_owner(), 1, "{message}");
     }
 }

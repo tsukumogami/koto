@@ -204,8 +204,9 @@ impl Check {
             }
             Check::Unoffered => {
                 "the session's message the person replied to doesn't name the option picked, \
-                 so the reply isn't shown to choose it; record the person's own words with \
-                 --words instead"
+                 so the reply isn't shown to choose it; ask the person again, naming the \
+                 question's #header and each option's label word for word, and record their \
+                 reply to that message"
             }
             Check::Digest => "the turn's typed text does not hash to the digest given",
             Check::Words => {
