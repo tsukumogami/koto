@@ -67,6 +67,10 @@ impl Home {
             .current_dir(&self.ws)
             .env("PATH", format!("{}:{SYSTEM_PATH}", koto_dir.display()))
             .env("HOME", &self.home)
+            .env(
+                koto_command::TEST_ACCOUNT_HOME,
+                koto_command::test_account_home(),
+            )
             .env("XDG_CACHE_HOME", &self.cache)
             .env("KOTO_MACHINE_NAME", &self.machine)
             .env("KOTO_SESSION_BACKEND", "cloud")

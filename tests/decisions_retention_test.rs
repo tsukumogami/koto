@@ -2340,6 +2340,10 @@ fn a_cloud_cleanup_refusal_deletes_nothing_from_the_bucket() {
             .current_dir(&ws)
             .env("PATH", format!("{}:{}", koto_dir.display(), SYSTEM_PATH))
             .env("HOME", &home)
+            .env(
+                koto_command::TEST_ACCOUNT_HOME,
+                koto_command::test_account_home(),
+            )
             .env("XDG_CACHE_HOME", &cache)
             .env("KOTO_SESSION_BACKEND", "cloud")
             .env("KOTO_SESSION_CLOUD_ENDPOINT", s3.endpoint())

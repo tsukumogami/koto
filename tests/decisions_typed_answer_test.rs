@@ -4,9 +4,9 @@
 //!
 //! Every test runs the real binary with `HOME`, `KOTO_HOME` and
 //! `KOTO_SESSIONS_BASE` in its own temporary directory, writes a harness
-//! record holding the typed turn under the account home's
-//! `.claude/projects/` (as `support/prompt_fixture.rs` does for prompt
-//! records), and runs the answer with `CLAUDE_CODE_SESSION_ID` naming that
+//! record holding the typed turn under the stand-in account home's
+//! `.claude/projects/` (a temporary directory the debug build reads through
+//! `KOTO_TEST_ACCOUNT_HOME`; see `support/prompt_fixture.rs`), and runs the answer with `CLAUDE_CODE_SESSION_ID` naming that
 //! harness session. Each refusal asserts the exit code, that the answering
 //! session holds no new entry, and the check or field named.
 
@@ -906,4 +906,42 @@ fn hex_bytes(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
+}
+
+#[test]
+fn a_test_account_home_naming_no_usable_directory_is_ignored() {
+    // The debug build reads KOTO_TEST_ACCOUNT_HOME only when it names an
+    // existing absolute directory. Otherwise it reads the account database's
+    // home, never $HOME, so the record installed under the stand-in home
+    // (and a copy under the command's $HOME) is not found.
+    let env = Env::new();
+    let id = env.raise();
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
+    let stand_in = koto_command::test_account_home();
+    let in_home = env
+        .root
+        .join("home/.claude/projects/p")
+        .join(format!("{}.jsonl", fx::harness()));
+    std::fs::create_dir_all(in_home.parent().unwrap()).unwrap();
+    std::fs::copy(fx::record_path(&fx::harness()), &in_home).unwrap();
+    let file = env.root.join("not-a-dir");
+    std::fs::write(&file, "x").unwrap();
+    let missing = stand_in.join("missing");
+    let file = file.display().to_string();
+    let missing = missing.display().to_string();
+    for value in [missing.as_str(), file.as_str(), "relative/home", ""] {
+        let out = env.answer_with(
+            RAISER,
+            &id,
+            "person:owner",
+            "P2",
+            &digest(REPLY),
+            &["--option", "Defer it"],
+            &[(koto_command::TEST_ACCOUNT_HOME, value)],
+            None,
+        );
+        assert_ne!(out.code, 0, "{value:?}: {}", out.all());
+        assert_eq!(env.entries(), 0, "{value:?}: a refusal wrote an entry");
+    }
+    assert_eq!(env.open_to_owner(), 1);
 }

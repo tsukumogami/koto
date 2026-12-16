@@ -715,6 +715,10 @@ fn show_from(reader: &Home, holder: &Home, session: &str, id: &str) -> Value {
         .current_dir(&holder.ws)
         .env("PATH", format!("{}:{SYSTEM_PATH}", koto_dir.display()))
         .env("HOME", &reader.home)
+        .env(
+            koto_command::TEST_ACCOUNT_HOME,
+            koto_command::test_account_home(),
+        )
         .env("XDG_CACHE_HOME", &reader.cache)
         .env("KOTO_MACHINE_NAME", &reader.machine)
         .env("KOTO_SESSION_BACKEND", "cloud")

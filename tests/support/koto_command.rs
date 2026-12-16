@@ -103,5 +103,31 @@ pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
     for name in host_session::HOST_SESSION_ENV {
         cmd.env_remove(name);
     }
+    cmd.env(TEST_ACCOUNT_HOME, test_account_home());
     cmd
+}
+
+/// The variable a debug koto reads as the account home in place of the
+/// account database's (`decisions::prompt::account_home`). A command that
+/// clears its environment sets it again.
+pub const TEST_ACCOUNT_HOME: &str = "KOTO_TEST_ACCOUNT_HOME";
+
+/// This test process's stand-in account home: a temporary directory, made
+/// on first use, that every koto the tests run reads harness records under,
+/// so no test writes into the real `~/.claude/projects`.
+pub fn test_account_home() -> PathBuf {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "koto-test-account-home-{}-{nanos:x}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join(".claude/projects")).unwrap();
+        dir
+    })
+    .clone()
 }

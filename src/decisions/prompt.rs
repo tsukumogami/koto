@@ -581,8 +581,26 @@ pub fn take_marker(
 /// The effective user's home directory from the account database, never
 /// from `$HOME`. `None` when there is no entry or it names no absolute
 /// directory.
-#[cfg(unix)]
+///
+/// A debug build reads `KOTO_TEST_ACCOUNT_HOME` first. It exists so the
+/// test suites (koto's and shirabe's) put the harness records they make in a
+/// temporary directory instead of the real `~/.claude/projects`, which other
+/// tools read. It counts only when it names an existing absolute directory,
+/// and is ignored otherwise; nothing falls back to `$HOME`. Release builds
+/// compile it out, so an installed koto trusts only the account database.
+/// No other code reads the variable.
 pub fn account_home() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("KOTO_TEST_ACCOUNT_HOME").map(PathBuf::from) {
+        if dir.is_absolute() && std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Some(dir);
+        }
+    }
+    account_database_home()
+}
+
+#[cfg(unix)]
+fn account_database_home() -> Option<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: geteuid has no preconditions and can't fail.
@@ -619,7 +637,7 @@ pub fn account_home() -> Option<PathBuf> {
 
 /// Without an account database there is no home koto trusts.
 #[cfg(not(unix))]
-pub fn account_home() -> Option<PathBuf> {
+fn account_database_home() -> Option<PathBuf> {
     None
 }
 
