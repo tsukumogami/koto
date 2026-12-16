@@ -136,17 +136,25 @@ impl QuestionHost for Placed<'_> {
 }
 
 /// The place of `session` in this host's store, its position and the
-/// chain above that position, nearest first: where a writer looks for a
-/// raiser below it.
+/// chain above that position, nearest first, then the same for each
+/// session it superseded: where a writer looks for a raiser below it. A
+/// run that replaced a lane looks below the lane it replaced too.
 pub fn chain_places(backend: &Backend, session: &str) -> Vec<super::route::Place> {
-    use super::route;
+    use super::route::{self, TreeReads};
     let reads = route::StoreReads::new(backend);
     let start = reads.local_place(session);
-    let mut out = vec![start.clone()];
-    if let Ok((position, _)) = route::position_of(&reads, &start) {
-        for p in route::chain_up(&reads, &position).unwrap_or_else(|_| vec![position]) {
-            if !out.contains(&p) {
-                out.push(p);
+    let mut starts = vec![start.clone()];
+    starts.extend(reads.superseded(&start).unwrap_or_default());
+    let mut out = Vec::new();
+    for start in starts {
+        if !out.contains(&start) {
+            out.push(start.clone());
+        }
+        if let Ok((position, _)) = route::position_of(&reads, &start) {
+            for p in route::chain_up(&reads, &position).unwrap_or_else(|_| vec![position]) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
             }
         }
     }
@@ -582,6 +590,11 @@ pub fn open(backend: &Backend, person: &str) -> Value {
 /// `relation` is `both` when the question was raised at the position and
 /// waits on it, `raised` or `addressee` when only one holds, and `below`
 /// when it was raised below the position and waits elsewhere.
+///
+/// A question that waits on a session superseding the position (one whose
+/// run includes it) has moved to the run that replaced the position, so it
+/// is listed there, as `addressee`, and not here: a fenced lane lists
+/// nothing it handed on.
 pub fn open_at(backend: &Backend, position: &str) -> Value {
     let index = Index::scan(backend, false);
     let mut at: BTreeSet<String> = BTreeSet::new();
@@ -600,6 +613,18 @@ pub fn open_at(backend: &Backend, position: &str) -> Value {
             let addressed = h
                 .last()
                 .is_some_and(|r| at.iter().any(|p| waits_on_session(r, p)));
+            let handed_on = !addressed
+                && match h.last() {
+                    Some(Recipient::Session(n) | Recipient::Anchor(n)) => {
+                        chain::run_predecessors(backend, n)
+                            .iter()
+                            .any(|p| at.contains(p))
+                    }
+                    _ => false,
+                };
+            if handed_on {
+                return None;
+            }
             let relation = match (raised, addressed) {
                 (true, true) => "both",
                 (true, false) => "raised",

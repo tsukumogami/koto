@@ -9,6 +9,7 @@ use super::*;
 struct Fake {
     seen: BTreeMap<Place, Seen>,
     successors: BTreeMap<Place, Vec<Place>>,
+    superseded: BTreeMap<Place, Vec<Place>>,
     reads: RefCell<Vec<String>>,
 }
 
@@ -54,6 +55,10 @@ impl TreeReads for Fake {
 
     fn locate(&self, name: &str, _near: &[Place]) -> Result<Option<Place>, String> {
         Ok(self.seen.contains_key(&p(name)).then(|| p(name)))
+    }
+
+    fn superseded(&self, place: &Place) -> Result<Vec<Place>, String> {
+        Ok(self.superseded.get(place).cloned().unwrap_or_default())
     }
 }
 
@@ -169,6 +174,39 @@ fn a_named_recipient_is_checked_against_the_tree() {
         Err(RouteError::OutsideTree)
     );
     assert_eq!(check_named(&f, &p("a"), "ghost"), Err(RouteError::Unknown));
+}
+
+#[test]
+fn a_session_superseding_one_in_the_tree_is_in_the_tree() {
+    let mut f = Fake::default();
+    // A root lane with a worker, replaced by a run with no link of its
+    // own, then replaced again.
+    f.workflow("lane1", None, None);
+    f.workflow("lane1w", None, Some("lane1"));
+    f.workflow("lane2", None, None);
+    f.workflow("lane3", None, None);
+    f.superseded.insert(p("lane2"), vec![p("lane1")]);
+    f.superseded
+        .insert(p("lane3"), vec![p("lane2"), p("lane1")]);
+    // Another root, and a run superseding it.
+    f.workflow("other", None, None);
+    f.workflow("other2", None, None);
+    f.superseded.insert(p("other2"), vec![p("other")]);
+
+    assert_eq!(check_named(&f, &p("lane1w"), "lane2"), Ok(p("lane2")));
+    assert_eq!(check_named(&f, &p("lane1w"), "lane3"), Ok(p("lane3")));
+    assert_eq!(check_named(&f, &p("lane1"), "lane2"), Ok(p("lane2")));
+    assert_eq!(same_tree(&f, &p("lane2"), &p("lane1w")), Ok(true));
+    for outside in ["other", "other2"] {
+        assert_eq!(
+            check_named(&f, &p("lane1w"), outside),
+            Err(RouteError::OutsideTree),
+            "{outside}"
+        );
+    }
+    // Superseding gives no standing to the predecessor in the successor's
+    // own tree beyond what it shared: two unrelated roots stay apart.
+    assert_eq!(same_tree(&f, &p("other2"), &p("lane2")), Ok(false));
 }
 
 #[test]
