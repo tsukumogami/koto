@@ -49,11 +49,6 @@ while [ $# -gt 0 ]; do
       draft="$2"
       shift 2
       ;;
-    --draft=*)
-      have_draft=1
-      draft="${1#--draft=}"
-      shift
-      ;;
     *=*)
       job="${1%%=*}"
       case " $jobs " in
