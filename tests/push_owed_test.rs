@@ -1172,3 +1172,32 @@ fn a_last_tick_under_an_exception_flag_keeps_the_session() {
         assert_eq!(f.bucket_log("s"), Some(f.local_log("s")), "{flag}");
     }
 }
+
+/// A tick whose push finds the session imported elsewhere since the tick
+/// read it: the bucket refuses the push, so the write is never confirmed and
+/// the command fails with the refusal's code instead of its answer.
+#[test]
+fn a_tick_whose_push_finds_a_migration_marker_fails_with_the_refusal() {
+    let f = Fixture::new();
+    f.init("s");
+    let listing = format!("{}/s/", f.prefix());
+    f.s3.put_after(
+        "LIST",
+        &listing,
+        &f.key("s", "migrated.json"),
+        br#"{"target":{"prefix":"elsewhere","session":"s","workspace":"/elsewhere"}}"#,
+    );
+    let out = f.next("s", STAY);
+    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("session_migrated: session 's' was migrated to 's' in /elsewhere"),
+        "{}",
+        describe(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("\"state\":\"start\""),
+        "the answer printed as if the write were confirmed: {}",
+        describe(&out)
+    );
+}
