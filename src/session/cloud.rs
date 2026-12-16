@@ -3632,12 +3632,10 @@ impl CloudBackend {
             if e.downcast_ref::<CopyNotOwn>().is_some() {
                 return Err(e);
             }
-            // The copy's header couldn't be read: nothing was deleted.
+            // The copy's header couldn't be read: no delete was tried, so
+            // none is reported failed.
             eprintln!("koto: {e:#}");
-            return Err(unconfirmed(
-                RemovalReason::DeleteFailed,
-                deletable.iter().map(|k| k.to_string()).collect(),
-            ));
+            return Err(unconfirmed(RemovalReason::CopyUnreadable, Vec::new()));
         }
         self.drop_own_backref(id);
         let mut remaining = Vec::new();
@@ -4644,7 +4642,9 @@ impl CloudBackend {
                     S3Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => {
                         LookupFailedReason::TimedOut
                     }
-                    S3Error::HttpFailWithBody(..) => LookupFailedReason::ListingFailed,
+                    // The bucket answered, so it isn't unreachable, and no
+                    // listing ran.
+                    S3Error::HttpFailWithBody(..) => LookupFailedReason::CheckFailed,
                     _ => LookupFailedReason::Unreachable,
                 };
                 // The cause goes to stderr only: the refusal's message is

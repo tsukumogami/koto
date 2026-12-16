@@ -459,7 +459,8 @@ version record it couldn't push) is the only whole copy, so it isn't removed:
 `removal_unconfirmed`, `reason: owed`, exit 3, and nothing is deleted. Run
 `koto session flush <name>`, then the removal again. A delete or listing the
 bucket doesn't confirm keeps this host's copy the same way, with `reason`
-`delete_failed` or `listing_failed`. A last tick that fails to remove its
+`delete_failed` or `listing_failed`, and a bucket copy whose header can't be
+read to confirm it is this session keeps both with `copy_unreadable`. A last tick that fails to remove its
 session keeps it and reports `"retention": {"retained": true, "reason":
 "removal_unconfirmed"}`, exiting 0. The
 [error code reference](../reference/error-codes.md#removal_unconfirmed-and-session_lookup_failed)

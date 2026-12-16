@@ -1164,3 +1164,19 @@ fn find_dir(root: &Path, name: &str) -> Option<PathBuf> {
     }
     None
 }
+
+/// The existence check a create makes is one HEAD, no listing: a bucket
+/// that answers it with an error is named as such (`check_failed`), not
+/// as unreachable and not as a failed listing.
+#[test]
+fn init_names_a_check_the_bucket_answered_with_an_error() {
+    let f = Fixture::new();
+    for status in [503, 403] {
+        f.s3.clear_faults();
+        f.s3.fail("HEAD", &f.log_key("s"), status);
+        let out = f.koto(&["init", "s", "--template", "demo.md"]);
+        let object = assert_refused(&out, "session_lookup_failed");
+        assert_eq!(object["reason"], "check_failed", "{status}: {object}");
+        assert!(!f.session_dir("s").exists(), "{status}: {}", describe(&out));
+    }
+}

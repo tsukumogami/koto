@@ -975,7 +975,9 @@ fn create(
                 if let Err(cleanup) = backend.cleanup(name) {
                     eprintln!("koto: removing '{name}' after the refused bind failed: {cleanup:#}");
                     let kept = format!(
-                        "{}; session '{name}' was created for this leg and couldn't be removed,                          so it was kept: run `koto session cleanup {name}` once the bucket                          answers",
+                        "{}; session '{name}' was created for this leg and couldn't be removed, \
+                         so it was kept: run `koto session cleanup {name}` once the bucket \
+                         answers",
                         r.body
                             .get("error")
                             .and_then(|v| v.as_str())

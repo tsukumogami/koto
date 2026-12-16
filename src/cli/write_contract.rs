@@ -743,6 +743,7 @@ mod tests {
             (RemovalReason::Owed, "owed"),
             (RemovalReason::DeleteFailed, "delete_failed"),
             (RemovalReason::ListingFailed, "listing_failed"),
+            (RemovalReason::CopyUnreadable, "copy_unreadable"),
         ] {
             let e = RemovalUnconfirmed {
                 session: "wf".to_string(),

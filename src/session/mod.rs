@@ -420,6 +420,10 @@ pub enum LookupFailedReason {
     /// The bucket answered a listing with a failure or a throttle, still,
     /// once asked again.
     ListingFailed,
+    /// The bucket answered the existence check a create makes (a HEAD of
+    /// the session's state object, no listing) with a failure other than
+    /// not-found, such as a 5xx or a 403.
+    CheckFailed,
 }
 
 impl LookupFailedReason {
@@ -429,6 +433,7 @@ impl LookupFailedReason {
             LookupFailedReason::TimedOut => "timed_out",
             LookupFailedReason::Unreachable => "unreachable",
             LookupFailedReason::ListingFailed => "listing_failed",
+            LookupFailedReason::CheckFailed => "check_failed",
         }
     }
 }
@@ -506,6 +511,9 @@ pub enum RemovalReason {
     /// The bucket couldn't list the session's objects, so nothing was
     /// deleted and what it holds is unknown.
     ListingFailed,
+    /// The header of the bucket's copy couldn't be read, so koto couldn't
+    /// confirm the copy is this session's and deleted nothing.
+    CopyUnreadable,
 }
 
 impl RemovalReason {
@@ -515,6 +523,7 @@ impl RemovalReason {
             RemovalReason::Owed => "owed",
             RemovalReason::DeleteFailed => "delete_failed",
             RemovalReason::ListingFailed => "listing_failed",
+            RemovalReason::CopyUnreadable => "copy_unreadable",
         }
     }
 }
@@ -540,6 +549,13 @@ impl fmt::Display for RemovalUnconfirmed {
                 f,
                 "the bucket couldn't list the objects of session '{}', so nothing was deleted \
                  and its copy here was kept; run the removal again once the bucket answers",
+                self.session
+            ),
+            RemovalReason::CopyUnreadable => write!(
+                f,
+                "the bucket's copy of session '{}' couldn't be read to confirm it is this \
+                 session, so nothing was deleted and its copy here was kept; run the removal \
+                 again once the bucket answers",
                 self.session
             ),
         }
