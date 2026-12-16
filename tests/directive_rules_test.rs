@@ -356,6 +356,18 @@ fn a_failed_print_keeps_the_delivery_appended_before_it() {
         .count();
     assert_eq!(gate_runs, 2, "the failed tick still evaluated its gate");
     assert_eq!(env.directive_events().len(), 2);
+
+    // What keeps that direction safe: the caller that never saw the answer
+    // asks again, and the repeat tick prints the same state's directive and
+    // records that delivery too, so nothing the failed print withheld stays
+    // withheld.
+    let resp = env.koto(&["next", "wf"]);
+    assert_eq!(resp["state"], "work", "{resp}");
+    assert!(
+        resp["directive"].as_str().is_some_and(|d| !d.is_empty()),
+        "the repeat tick must print the directive: {resp}"
+    );
+    assert_eq!(env.directive_events().len(), 3);
 }
 
 #[test]
