@@ -10196,13 +10196,6 @@ pub struct FailedPush {
     cause: anyhow::Error,
 }
 
-impl FailedPush {
-    /// The error the push failed with.
-    pub fn cause(&self) -> &anyhow::Error {
-        &self.cause
-    }
-}
-
 impl std::fmt::Display for FailedPush {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The cause's own message only: its causes follow through
@@ -10260,11 +10253,6 @@ fn crash_before_push() {
     }
 }
 
-/// [`CloudBackend::push_state_after_write`]'s result with an owed push
-/// failure set aside: printed as the warning a failed push has always
-/// printed, and not the write's error. A conflict and every refusal stay
-/// errors, as before. This is where a later change acts on the failure
-/// instead (DESIGN-koto-cloud-write-integrity, phase 5).
 /// How a state push that failed has always been reported: a refusal as an
 /// error, anything else as a warning; neither stops the command.
 fn print_state_push_error(e: &anyhow::Error) {
@@ -10275,6 +10263,11 @@ fn print_state_push_error(e: &anyhow::Error) {
     }
 }
 
+/// [`CloudBackend::push_state_after_write`]'s result with an owed push
+/// failure set aside: printed as the warning a failed push has always
+/// printed, and not the write's error. A conflict and every refusal stay
+/// errors, as before. This is where a later change acts on the failure
+/// instead (DESIGN-koto-cloud-write-integrity, phase 5).
 fn discard_owed(result: anyhow::Result<()>) -> anyhow::Result<()> {
     match result {
         Err(e) if matches!(PushFailure::of(&e), Some(PushFailure::Owed { .. })) => {
