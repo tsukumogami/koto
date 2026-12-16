@@ -278,7 +278,7 @@ any of it open.
 **Dependencies:** Milestone 1
 **Status:** Not started
 
-### Milestone 9: Only a session's holder writes its context, and every write names its writer
+### Milestone 9: Only the holder writes a context and every write names its writer
 
 **Outcome:** A process that tries to write into a context it doesn't hold is
 refused unless it asks explicitly, and every context write records which
@@ -398,7 +398,7 @@ the cloud half of the fence reach.
 **Dependencies:** Milestone 5, Milestone 6, Milestone 12
 **Status:** Not started
 
-### Milestone 14: A parent with children can be superseded or imported, and its children follow
+### Milestone 14: A parent with children can be superseded or imported with its children
 
 **Outcome:** A user can supersede or import a session that has children, and
 the children stay reachable from the new parent and from the coordinator that
@@ -547,7 +547,92 @@ or replaced source does (Milestone 4).
 
 | Milestone | Issues | Dependencies | Status |
 |-----------|--------|--------------|--------|
-
+| A writing command's exit says whether the bucket has the write | None | None | Not started |
+| _A user on the cloud backend who runs any writing koto command gets exit 0 only when every required object reached the session's own bucket; otherwise the command exits 3, keeps the local write,..._ | | | |
+| A reviewer can exercise cloud behaviour without a real bucket | None | None | Not started |
+| _A contributor or reviewer can run any cloud-backend scenario in this roadmap, including two hosts sharing one bucket, against a disposable local store, with no credentials and no risk of touching..._ | | | |
+| An interrupted context write leaves the old value or the new one | None | None | Not started |
+| _A user whose `koto context add` is killed, runs out of disk, or loses power mid-write finds the key holding either its previous content or the complete new content, never a partial file._ | | | |
+| A contributor can answer any supersede question from the docs | needs-design | None | needs-design |
+| _A contributor who asks what `--supersede` does to a session that is mid-rebind, mid-tick, already fenced, a child, or on another host gets the answer, with its refusal code and exit status, from..._ | | | |
+| A lineage move never lands inside another move or strands its runs | None | F1 | Not started |
+| _A user who starts a supersede, import, takeover or whole rebind against a session that is partway through another move gets a refusal naming the move in progress, instead of a half-moved session..._ | | | |
+| An older koto refuses to write a bucket newer koto has raised | needs-spike | F1 | needs-spike |
+| _An operator can record in the bucket the oldest koto that may write it._ | | | |
+| An interrupted pull leaves the previous local copy intact | None | F1, F3 | Not started |
+| _A user whose pull from the bucket is interrupted, whether a fresh host's first command or a resolve, finds the previous local state log and keys intact, or a refusal naming the incomplete pull,..._ | | | |
+| Removal never takes what another workspace or a running tick still needs | None | F1 | Not started |
+| _An operator who runs prune or cleanup in one workspace never removes a session another workspace imported, a session in the middle of a tick, or a session its own retention rule would keep; and a..._ | | | |
+| Only the holder writes a context and every write names its writer | needs-decision | F1 | needs-decision |
+| _A process that tries to write into a context it doesn't hold is refused unless it asks explicitly, and every context write records which session wrote it, so a reader can tell a session's own..._ | | | |
+| A session and its children share one home after a move | needs-design | F1 | needs-design |
+| _After a parent session is rebound or imported, a child it creates or already has lives under the same bucket prefix as the parent, and a session's prefix no longer depends on the directory a..._ | | | |
+| A decision recorded from the wrong store refuses like a context write | needs-design | F1 | needs-design |
+| _A user who records a decision into a cloud session from a process using the wrong store gets the same refusal a context write gets, and a decision publish whose bucket write fails says so with the..._ | | | |
+| Every chain reader names the same newest member | needs-design | F4 | needs-design |
+| _For any run built from continues, supersede, replace and import hops, `koto session chain`, the hierarchy view, the wake ring, decision standing, retention and the dashboard all name the same..._ | | | |
+| Succession holds across hosts that share a bucket | needs-design | F5, F6, F12 | needs-design |
+| _Two hosts sharing a bucket can't give a session two predecessors or two successors, a supersede fence stops writes from every host's copy rather than only the one it was written on, and chain..._ | | | |
+| A parent with children can be superseded or imported with its children | needs-prd | F6, F10, F12 | needs-prd |
+| _A user can supersede or import a session that has children, and the children stay reachable from the new parent and from the coordinator that dispatched them; a successor can start at its..._ | | | |
 ## Dependency Graph
 
 <!-- Populated by `shirabe roadmap populate`. Do not fill manually. -->
+
+```mermaid
+graph TD
+    F1["A writing command's exit says whether..."]
+    F2["A reviewer can exercise cloud behaviour..."]
+    F3["An interrupted context write leaves the..."]
+    F4["A contributor can answer any supersede..."]
+    F5["A lineage move never lands inside..."]
+    F6["An older koto refuses to write a bucket..."]
+    F7["An interrupted pull leaves the previous..."]
+    F8["Removal never takes what another..."]
+    F9["Only the holder writes a context and..."]
+    F10["A session and its children share one..."]
+    F11["A decision recorded from the wrong..."]
+    F12["Every chain reader names the same..."]
+    F13["Succession holds across hosts that..."]
+    F14["A parent with children can be..."]
+
+    F1 --> F5
+    F1 --> F6
+    F1 --> F7
+    F3 --> F7
+    F1 --> F8
+    F1 --> F9
+    F1 --> F10
+    F1 --> F11
+    F4 --> F12
+    F5 --> F13
+    F6 --> F13
+    F12 --> F13
+    F6 --> F14
+    F10 --> F14
+    F12 --> F14
+
+    classDef ready fill:#bbdefb
+    classDef blocked fill:#fff9c4
+    classDef needsDesign fill:#e1bee7
+    classDef needsPrd fill:#b3e5fc
+    classDef needsSpike fill:#ffcdd2
+    classDef needsDecision fill:#d1c4e9
+
+    class F1 ready
+    class F2 ready
+    class F3 ready
+    class F4 needsDesign
+    class F5 blocked
+    class F6 needsSpike
+    class F7 blocked
+    class F8 blocked
+    class F9 needsDecision
+    class F10 needsDesign
+    class F11 needsDesign
+    class F12 needsDesign
+    class F13 needsDesign
+    class F14 needsPrd
+```
+
+**Legend**: Blue = ready, Yellow = blocked, Purple = needsDesign, Cyan = needsPrd, Red = needsSpike, Indigo = needsDecision
