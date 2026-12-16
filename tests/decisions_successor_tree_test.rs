@@ -393,3 +393,55 @@ fn the_successor_of_a_non_root_lane_is_not_a_root() {
     assert_eq!(out.json()["counts"], false, "{}", out.stdout);
     assert_eq!(listed(&env.at("lane1w"), &q).len(), 1);
 }
+
+#[test]
+fn a_worker_of_the_old_lane_carries_to_a_worker_of_the_new_one() {
+    let env = Env::new();
+    let q = root_lane(&env);
+    env.supersede("rlane2", "rlane1");
+    env.init("rlane2w", &["--dispatched-by", "rlane2"]);
+
+    counted(&env.carry(&q, "rlane1w", "rlane2w"));
+    assert_eq!(listed(&env.at("rlane2w"), &q).len(), 1);
+}
+
+#[test]
+fn a_lane_under_a_superseding_director_is_in_the_old_directors_tree() {
+    let env = Env::new();
+    env.init("d", &[]);
+    env.init("l", &["--dispatched-by", "d"]);
+    env.init("w", &["--dispatched-by", "l"]);
+    let q = env.raise("w", "q1", "session:l");
+    env.supersede("d2", "d");
+    env.init("l2", &["--dispatched-by", "d2"]);
+
+    counted(&env.carry(&q, "w", "l2"));
+    assert_eq!(listed(&env.at("l2"), &q).len(), 1);
+}
+
+#[test]
+fn a_plain_continues_gains_no_standing() {
+    let env = Env::new();
+    let q = root_lane(&env);
+    // Continues the lane, but nothing fenced it: no supersede hop.
+    env.init("rlane2", &["--continues", "rlane1"]);
+
+    let before = env.snapshot();
+    outside_tree(&env.carry(&q, "rlane1w", "rlane2"));
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn a_continuation_the_fence_does_not_name_gains_no_standing() {
+    let env = Env::new();
+    let q = root_lane(&env);
+    // The fence and its marker name rlane2; rlane3 only claims to
+    // continue the lane.
+    env.supersede("rlane2", "rlane1");
+    env.init("rlane3", &[]);
+    env.ok(&["session", "link", "rlane3", "--continues", "rlane1"]);
+
+    let before = env.snapshot();
+    outside_tree(&env.carry(&q, "rlane1w", "rlane3"));
+    assert_eq!(env.snapshot(), before);
+}

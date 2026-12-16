@@ -243,15 +243,41 @@ pub fn chain_up<R: TreeReads>(reads: &R, place: &Place) -> Result<Vec<Place>, St
     Ok(out)
 }
 
-/// Every session `place` stands for on the tree, and every session above
-/// each: [`chain_up`] from `place` and from each session it superseded
-/// ([`TreeReads::superseded`]). A superseding run takes over its
-/// predecessor's place, so it is in every tree the predecessor was in,
-/// whether or not it was linked under the predecessor's dispatcher.
+/// Every session `place` stands for on the tree: [`chain_up`] from
+/// `place`, then, at every level of that climb, [`chain_up`] from each
+/// session it superseded ([`TreeReads::superseded`]), and so on up. A
+/// superseding run takes over its predecessor's place, so it, and every
+/// session below it, is in every tree the predecessor was in, whether or
+/// not it was linked under the predecessor's dispatcher.
+///
+/// Only `place`'s own chain can fail the read. A predecessor whose chain
+/// can't be read adds no standing and is passed over, so an unreadable
+/// predecessor never refuses what the direct chains already share. At most
+/// [`MAX_CLIMB`] predecessors are followed, each climb bounded as
+/// [`chain_up`] bounds it.
 pub fn standing_up<R: TreeReads>(reads: &R, place: &Place) -> Result<BTreeSet<Place>, String> {
-    let mut out: BTreeSet<Place> = chain_up(reads, place)?.into_iter().collect();
-    for pred in reads.superseded(place)? {
-        out.extend(chain_up(reads, &pred)?);
+    let direct = chain_up(reads, place)?;
+    let mut out: BTreeSet<Place> = direct.iter().cloned().collect();
+    let mut queue = direct;
+    let mut followed = 0;
+    while let Some(at) = queue.pop() {
+        for pred in reads.superseded(&at).unwrap_or_default() {
+            if out.contains(&pred) {
+                continue;
+            }
+            followed += 1;
+            if followed > MAX_CLIMB {
+                return Ok(out);
+            }
+            let Ok(up) = chain_up(reads, &pred) else {
+                continue;
+            };
+            for p in up {
+                if out.insert(p.clone()) {
+                    queue.push(p);
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -299,6 +325,10 @@ pub fn check_named<R: TreeReads>(
         .locate(name, &near)
         .map_err(RouteError::Unreadable)?
         .ok_or(RouteError::Unknown)?;
+    let theirs = chain_up(reads, &place).map_err(RouteError::Unreadable)?;
+    if theirs.iter().any(|p| near.contains(p)) {
+        return Ok(place);
+    }
     let up = standing_up(reads, position).map_err(RouteError::Unreadable)?;
     let theirs = standing_up(reads, &place).map_err(RouteError::Unreadable)?;
     if theirs.iter().any(|p| up.contains(p)) {
