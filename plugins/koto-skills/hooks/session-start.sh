@@ -67,6 +67,26 @@
 # `hooks/test/session-start.test.sh`. The hook always exits 0 and prints
 # nothing on stderr: without koto or jq it does nothing.
 #
+# Time. Each koto call gets KOTO_LIMIT seconds before a watchdog kills it,
+# and the synchronous part's calls together get HOOK_DEADLINE seconds: a
+# call that would run past the deadline gets only what is left, and one
+# with nothing left isn't run. So a slow store can hold a session's start
+# for at most about HOOK_DEADLINE seconds, inside the 30 seconds hooks.json
+# gives the hook. An anchor open on a cloud store under load takes about
+# five seconds (koto#985), which the old five-second limit cut off.
+#
+# Outcome log. Every koto call the hook or its watchers make appends one
+# line to `<koto root>/anchor-hook/<session id>.log`, where the koto root is
+# KOTO_HOME, else `~/.koto`: the time, the start's source, the verb, its
+# exit status, the milliseconds it took, the seconds it was allowed, whether
+# the watchdog killed it (`watchdog=fired`) or the deadline left it no time
+# (`watchdog=skipped`), and the first line of what koto printed on stderr.
+# The synchronous part then appends a `result` line naming the anchor the
+# open printed (`-` for none) and the one the shells were given. The log is
+# kept to about 64 KiB, the older half moved to `<session id>.log.1`. It is
+# written only into a directory that isn't a symlink, and nothing fails
+# when it can't be written.
+#
 # The watchers run this same script with a `--watch-key` or
 # `--watch-inherit` argument. Both stop after WATCH_LIMIT seconds; the
 # inherit watcher stops earlier, at the `inherit_until` koto gave it.
@@ -82,8 +102,63 @@ BLOCK_END='# <<< koto-skills'
 WATCH_INTERVAL=2
 WATCH_LIMIT=180
 # Seconds one koto call may take before it is killed, so a koto that stalls
-# (a slow cloud store, say) can't hold up the session's start.
-KOTO_LIMIT=5
+# can't hold up the session's start. An open on a cloud store under load
+# takes about five seconds, so this leaves it room several times over.
+KOTO_LIMIT=20
+# Seconds the synchronous part's koto calls may take together, the open and
+# its retries alike. It keeps the hook inside the 30-second timeout
+# hooks.json sets, with room for the env file and the watchdog's last tick.
+HOOK_DEADLINE=25
+# The deadline in force, in bash's SECONDS: none for the watchers, which
+# run detached and are bounded by WATCH_LIMIT instead.
+deadline=""
+# The outcome log, its error scratch file and the start's source, once
+# known. The watchers get the log's path as an argument.
+LOG=""
+ERRF=""
+LOG_SOURCE=""
+LOG_MAX=65536
+
+# Milliseconds since the epoch: from EPOCHREALTIME where bash has it (5.0
+# on), else from perl (the bash 3.2 macOS ships has neither EPOCHREALTIME
+# nor a millisecond `date`), else whole seconds.
+now_ms() {
+  local t="${EPOCHREALTIME:-}"
+  if [ -n "$t" ]; then
+    t="${t/[.,]/}"
+    printf '%s\n' "$((10#$t / 1000))"
+  elif ! perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; then
+    printf '%s\n' "$(($(date +%s) * 1000))"
+  fi
+}
+
+# log_line <text>: append one line to the outcome log, if there is one.
+log_line() {
+  [ -n "$LOG" ] || return 0
+  [ ! -L "$LOG" ] || return 0
+  local size
+  if [ -f "$LOG" ]; then
+    size="$(wc -c <"$LOG")"
+    if [ "${size// /}" -gt "$LOG_MAX" ] 2>/dev/null; then
+      mv -f "$LOG" "$LOG.1"
+    fi
+  fi
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$LOG"
+}
+
+# log_open <root> <session id>: point the log at <root>/anchor-hook/<id>.log,
+# creating the directory private to the user, when <root> is an absolute
+# path and nothing on the way is a symlink.
+log_open() {
+  local root="$1" dir
+  case "$root" in /*) ;; *) return 0 ;; esac
+  dir="$root/anchor-hook"
+  [ ! -L "$root" ] && [ ! -L "$dir" ] || return 0
+  (umask 077 && mkdir -p "$dir") || return 0
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  LOG="$dir/$2.log"
+  ERRF="$dir/.err.$$"
+}
 
 # Runs koto the way every call in this hook runs it, the open and the
 # watchers alike: with no anchor variable, so nothing acts under an
@@ -95,28 +170,58 @@ KOTO_LIMIT=5
 # when none is set). The watchers are started from this process and inherit
 # its whole environment, so they write to the store the open created the
 # anchor in.
-# The call is killed after KOTO_LIMIT seconds; its output is then whatever it
-# printed, which for an open is no valid `anchor=` line.
+# The call is killed after KOTO_LIMIT seconds, or what is left before the
+# deadline when that is less; its output is then whatever it printed, which
+# for an open is no valid `anchor=` line. A call with no time left isn't run
+# and returns 124. Each call appends its outcome to the log.
 koto_clean() {
-  local cmd dog status
-  env -u KOTO_ANCHOR -u KOTO_DISPATCHER_ANCHOR -u CLAUDE_CODE_SESSION_ID \
-    koto "$@" &
+  local cmd dog status limit end started err="" watch=no flag=""
+  limit="$KOTO_LIMIT"
+  if [ -n "$deadline" ] && [ $((deadline - SECONDS)) -lt "$limit" ]; then
+    limit=$((deadline - SECONDS))
+  fi
+  if [ "$limit" -le 0 ]; then
+    log_line "source=$LOG_SOURCE call=$3 status=124 ms=0 limit=0 watchdog=skipped"
+    return 124
+  fi
+  started="$(now_ms)"
+  if [ -n "$ERRF" ]; then
+    env -u KOTO_ANCHOR -u KOTO_DISPATCHER_ANCHOR -u CLAUDE_CODE_SESSION_ID \
+      koto "$@" 2>"$ERRF" &
+  else
+    env -u KOTO_ANCHOR -u KOTO_DISPATCHER_ANCHOR -u CLAUDE_CODE_SESSION_ID \
+      koto "$@" &
+  fi
   cmd=$!
   # A watchdog in plain shell: macOS has no `timeout` command. It checks
-  # every second, so it outlives a koto that finishes by at most a second.
+  # every second against the clock, so it outlives a koto that finishes by
+  # at most a second, and a loaded host's slow `sleep` doesn't stretch the
+  # limit. Before it kills the call it leaves a flag file beside the log,
+  # so the log can say the kill was the watchdog's.
+  [ -n "$ERRF" ] && flag="$ERRF.dog" && rm -f "$flag"
+  end=$((SECONDS + limit))
   (
-    i=0
-    while [ "$i" -lt "$KOTO_LIMIT" ]; do
+    while [ "$SECONDS" -lt "$end" ]; do
       sleep 1
       kill -0 "$cmd" || exit 0
-      i=$((i + 1))
     done
+    [ -z "$flag" ] || : >"$flag"
     kill "$cmd"
   ) </dev/null >/dev/null 2>&1 &
   dog=$!
   wait "$cmd"
   status=$?
   kill "$dog"
+  if [ -n "$flag" ] && [ -f "$flag" ]; then
+    watch=fired
+    rm -f "$flag"
+  fi
+  if [ -n "$ERRF" ] && [ -f "$ERRF" ]; then
+    IFS= read -r err <"$ERRF"
+    rm -f "$ERRF"
+    err="$(printf '%s' "$err" | LC_ALL=C tr -c '[:print:]' ' ' | cut -c1-300)"
+  fi
+  log_line "source=$LOG_SOURCE call=$3 status=$status ms=$(($(now_ms) - started)) limit=$limit watchdog=$watch${err:+ err=$err}"
   return "$status"
 }
 
@@ -125,7 +230,7 @@ agent_alive() {
   [ -z "$1" ] || kill -0 "$1"
 }
 
-# --watch-key <anchor> <env dir> <pid>: read, never source, the sibling env
+# --watch-key <anchor> <env dir> <pid> [log]: read, never source, the sibling env
 # files for niwa's `export NIWA_REAP_KEY='<value>'` line and record the value
 # as the anchor's observed marker.
 watch_key() {
@@ -161,7 +266,7 @@ epoch_of() {
   date -u -j -f '%Y-%m-%dT%H:%M:%S' "$t" +%s || date -u -d "${t}Z" +%s
 }
 
-# --watch-inherit <anchor> <inherit_until> <pid>: copy the /clear
+# --watch-inherit <anchor> <inherit_until> <pid> [log]: copy the /clear
 # predecessor's marker once it has one, until inherit_until and never longer
 # than the watch limit.
 watch_inherit() {
@@ -183,16 +288,34 @@ watch_inherit() {
   done
 }
 
+# watch_log <path>: log the watcher's calls to the file the start hook
+# named, when it is one the start hook could have named.
+watch_log() {
+  case "$1" in
+    /*/anchor-hook/*.log) ;;
+    *) return 0 ;;
+  esac
+  [ -d "${1%/*}" ] && [ ! -L "${1%/*}" ] || return 0
+  LOG="$1"
+  ERRF="${1%/*}/.err.$$"
+  LOG_SOURCE=watch
+}
+
 case "${1:-}" in
   --watch-key)
+    watch_log "${5:-}"
     watch_key "$2" "$3" "$4"
     exit 0
     ;;
   --watch-inherit)
+    watch_log "${5:-}"
     watch_inherit "$2" "$3" "$4"
     exit 0
     ;;
 esac
+
+# The synchronous part's deadline runs from here.
+deadline=$((SECONDS + HOOK_DEADLINE))
 
 command -v koto >/dev/null || exit 0
 command -v jq >/dev/null || exit 0
@@ -212,6 +335,12 @@ case "$start_source" in
   startup | resume | compact | clear) ;;
   *) start_source=other ;;
 esac
+LOG_SOURCE="$start_source"
+if [ -n "${KOTO_HOME:-}" ]; then
+  log_open "$KOTO_HOME" "$session_id"
+elif [ -n "${HOME:-}" ]; then
+  log_open "$HOME/.koto" "$session_id"
+fi
 
 # Prints "<ppid> <epoch-start> <command name>" for a pid.
 proc_info() {
@@ -399,6 +528,7 @@ elif open_refused; then
 else
   exported="$derived"
 fi
+log_line "source=$start_source result anchor=${anchor:--} exported=${exported:--} prefix=$([ -n "$prefix" ] && echo yes || echo no)"
 
 # The env file is written only when it is a regular file, or not there yet,
 # in a directory of this session's own that isn't a symlink.
@@ -461,9 +591,9 @@ fi
 # descriptor redirected, so the hook returns without waiting for it.
 detach() {
   if command -v setsid >/dev/null; then
-    setsid bash "${BASH_SOURCE[0]}" "$@" </dev/null >/dev/null 2>&1 &
+    setsid bash "${BASH_SOURCE[0]}" "$@" "$LOG" </dev/null >/dev/null 2>&1 &
   else
-    nohup bash "${BASH_SOURCE[0]}" "$@" </dev/null >/dev/null 2>&1 &
+    nohup bash "${BASH_SOURCE[0]}" "$@" "$LOG" </dev/null >/dev/null 2>&1 &
   fi
 }
 

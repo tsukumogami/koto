@@ -223,3 +223,61 @@ fn close_without_credentials_still_refuses_a_malformed_key() {
     assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
     assert!(!String::from_utf8_lossy(&out.stdout).contains("closed="));
 }
+
+/// The workspace migration markers koto has left under this host's root.
+fn migration_markers(host: &Host) -> Vec<String> {
+    match std::fs::read_dir(host.home.join(".koto/fleet/migrated-v1")) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The anchor verbs skip the fleet ensure step, whose once-per-workspace
+/// migration took over 20 seconds on a loaded cloud store and cut off the
+/// start hook's open (koto#985); the workspace's next ordinary command
+/// runs it.
+#[test]
+fn anchor_verbs_leave_the_workspace_migration_to_the_next_command() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = Host::new();
+    let full = full_env(&s3);
+    let open = host.koto(
+        &[
+            "session",
+            "anchor",
+            "open",
+            "--harness-session=h-mig",
+            "--source=startup",
+            "--observed-key=reap-key-1",
+        ],
+        &full,
+    );
+    assert_eq!(open.status.code(), Some(0), "{}", describe(&open));
+    let observe = host.koto(
+        &[
+            "session",
+            "anchor",
+            "observe",
+            "--anchor=anchor-h-mig",
+            "--key=reap-key-1",
+        ],
+        &full,
+    );
+    assert_eq!(observe.status.code(), Some(0), "{}", describe(&observe));
+    assert!(
+        migration_markers(&host).is_empty(),
+        "an anchor verb ran the migration: {:?}",
+        migration_markers(&host)
+    );
+
+    let origin = host.koto(&["session", "origin", "anchor-h-mig"], &full);
+    assert_eq!(origin.status.code(), Some(0), "{}", describe(&origin));
+    assert_eq!(
+        migration_markers(&host).len(),
+        1,
+        "the next ordinary command runs the migration once"
+    );
+}

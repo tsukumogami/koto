@@ -1624,6 +1624,24 @@ pub fn sweep_staging(base: &Path, now: SystemTime) {
     }
 }
 
+/// Refuse a close whose key or harness session id isn't a plain name, the
+/// same check whether or not the store can be opened.
+pub fn check_close_args(key: &str, harness: &str) -> anyhow::Result<()> {
+    if !valid_token(key) {
+        return refuse(format!(
+            "--key '{}' must match ^[A-Za-z0-9_-]{{1,128}}$",
+            preview(key)
+        ));
+    }
+    if !valid_token(harness) {
+        return refuse(format!(
+            "--harness-session '{}' must match ^[A-Za-z0-9_-]{{1,128}}$",
+            preview(harness)
+        ));
+    }
+    Ok(())
+}
+
 /// Record every anchor [`close_targets`] names as closed, each in its own
 /// close session. Never writes into an anchor.
 pub fn close<S: ContextStore + SessionBackend>(
@@ -1642,18 +1660,7 @@ pub fn close_with_hook<S: ContextStore + SessionBackend>(
     harness: &str,
     before_rename: &dyn Fn(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<CloseOutcome> {
-    if !valid_token(key) {
-        return refuse(format!(
-            "--key '{}' must match ^[A-Za-z0-9_-]{{1,128}}$",
-            preview(key)
-        ));
-    }
-    if !valid_token(harness) {
-        return refuse(format!(
-            "--harness-session '{}' must match ^[A-Za-z0-9_-]{{1,128}}$",
-            preview(harness)
-        ));
-    }
+    check_close_args(key, harness)?;
     let base = base_dir(store);
     sweep_staging(&base, SystemTime::now());
 

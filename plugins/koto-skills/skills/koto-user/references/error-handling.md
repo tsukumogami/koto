@@ -275,7 +275,7 @@ Under the cloud backend, an anchor created with a dispatcher writes a children p
 {"error":"the dispatched pointer <key> for anchor 'anchor-x' is owed: its write to the bucket failed, so the fleet tree can't reach this session's questions yet. The next koto command run in this session writes it; then run this one again","code":"pointer_owed","command":"decisions record"}
 ```
 
-Run any other koto command in the session (`koto decisions list <session>` will do): every cloud command except a raise or a pass-up writes the owed pointers first. Then run the raise again. If it keeps coming back, the bucket is refusing that write; tell the user. When the bucket doesn't answer at all, the raise isn't refused for this.
+Run any other koto command in the session (`koto decisions list <session>` will do): every cloud command except a raise, a pass-up or a `session anchor` verb writes the owed pointers first. Then run the raise again. If it keeps coming back, the bucket is refusing that write; tell the user. When the bucket doesn't answer at all, the raise isn't refused for this.
 
 ---
 

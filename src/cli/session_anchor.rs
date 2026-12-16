@@ -172,7 +172,10 @@ pub enum AnchorCommand {
     /// marker is KEY, in a close session of its own, `<anchor>-closed`.
     /// Never writes into an anchor. Prints `closed=<n>`, the number of
     /// anchors this call recorded; a repeat, or a key that matches no
-    /// anchor, prints `closed=0` and exits 0. Under the cloud backend it
+    /// anchor, prints `closed=0` and exits 0. When the store can't be
+    /// opened (no cloud credentials, say), a harness session with no anchor
+    /// on this host still prints `closed=0` and exits 0, and one whose
+    /// anchor is here exits 3, leaving it open. Under the cloud backend it
     /// also publishes each close beside its anchor in the bucket, so other
     /// machines see the anchor ended; a failed publish only warns.
     Close {
@@ -326,6 +329,47 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `koto session anchor close` when the configured store can't be opened,
+/// as when a reap passes the cloud backend's bucket but not its key pair
+/// (koto#985). A malformed key or id is refused as usual. A harness session
+/// with no anchor on this host has nothing to close: `closed=0`, exit 0,
+/// with no request made, the answer the store would give. When the anchor
+/// is on this host, closing it needs the store, so the close fails with
+/// exit 3 and `why` in its error, and the anchor stays open for a close
+/// that can open the store.
+pub fn close_without_store(key: &str, harness: &str, why: anyhow::Error) -> Result<()> {
+    if let Err(e) = anchor::check_close_args(key, harness) {
+        fail("close", e);
+    }
+    let root = anchor::anchor_name(harness);
+    let held = crate::config::resolve::load_config()
+        .ok()
+        .and_then(|config| {
+            let kind = if config.session.backend == "cloud" {
+                koto_session_reader::source::BackendKind::Cloud
+            } else {
+                koto_session_reader::source::BackendKind::Local
+            };
+            koto_session_reader::source::sessions_dir(Some(kind)).ok()
+        })
+        .map(|dir| match std::fs::symlink_metadata(dir.join(&root)) {
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            Ok(_) => true,
+        });
+    if held == Some(false) {
+        println!("closed=0");
+        return Ok(());
+    }
+    fail(
+        "close",
+        why.context(format!(
+            "the session store can't be opened, so anchor '{root}' on this host can't be \
+             closed; run the close again where the store's configuration, credentials \
+             included, is available"
+        )),
+    )
 }
 
 /// Write the children pointer a newly created anchor owes its dispatcher

@@ -837,6 +837,22 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A dispatched session on a loaded host gets its anchor, and a failed start
+  is recorded ([koto#985](https://github.com/tsukumogami/koto/issues/985)).**
+  The koto-skills start hook gave each koto call five seconds, and an anchor
+  open on a cloud store under load takes about that long, so most opens were
+  killed and nothing recorded why. Each call now gets 20 seconds, the start's
+  calls together get 25, inside the hook's 30-second timeout, and every call's
+  outcome goes to `anchor-hook/<session id>.log` under the koto root. The
+  `session anchor` verbs no longer run the cloud backend's ensure step: its
+  once-per-workspace pointer migration took over 20 seconds on a loaded host,
+  and a dispatched session's open is usually its workspace's first command.
+  The migration now runs on the workspace's next ordinary command.
+  `koto session anchor close` for a harness session with no anchor on this host
+  now prints `closed=0` and exits 0 even when the store can't be opened (a reap
+  with the cloud bucket but not its key pair), instead of exiting 1; with an
+  anchor on this host it exits 3, the verb's documented code.
+
 - **Prune no longer undoes a carry that stands on a supersede hop
   ([koto#982](https://github.com/tsukumogami/koto/issues/982)).** A carry to
   a session in the raiser's tree only through `koto init <new> --continues

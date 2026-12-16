@@ -501,16 +501,18 @@ test_no_koto() {
   check "a refusal with an anchor-name dispatcher is retried only without the authority flag" \
     [ "$(wc -l <"$T/refuse.calls" | tr -d ' ')" = 2 ]
 
-  # A koto that stalls is killed after the hook's limit.
+  # A koto that stalls is killed after the hook's limit (a copy of the hook
+  # with a two-second limit, so the test doesn't wait out the real one).
   mkdir -p "$T/hang"
   printf '#!/bin/sh\necho $$ >"%s/hang.pid"\nexec sleep 60\n' "$T" >"$T/hang/koto"
   chmod +x "$T/hang/koto"
   e="$(envfile K3)"
   p="$(payload K3 startup)"
-  PATH="$T/hang:$PATH" KOTO_ANCHOR=anchor-dispatcher KOTO_DISPATCHER_ANCHOR=anchor-dispatcher hook "$p" "$e"
+  PATH="$T/hang:$PATH" HOOK="$(fast_hook 2 3)" KOTO_ANCHOR=anchor-dispatcher \
+    KOTO_DISPATCHER_ANCHOR=anchor-dispatcher hook "$p" "$e"
   local ms
   ms="$(cat "$p.ms")"
-  check "a stalled koto is cut off within the limit (${ms} ms)" [ "$ms" -lt 10000 ]
+  check "a stalled koto is cut off within the limit (${ms} ms)" [ "$ms" -lt 6000 ]
   check "exit 0 when koto stalls" [ "$(rc_of "$p")" = 0 ]
   check "a stalled open exports the derived name" [ "$(anchor_in "$e")" = anchor-K3 ]
   check "a stalled open never leaves the dispatcher's anchor" sh -c '! grep -q anchor-dispatcher "$1"' sh "$e"
@@ -587,31 +589,60 @@ test_own_prefix() {
 
 # ===== A slow store =====
 
-# The hook's KOTO_LIMIT, as its source sets it.
-hook_limit() {
-  sed -n 's/^KOTO_LIMIT=\([0-9][0-9]*\)$/\1/p' "$HOOK"
+# A constant the hook's source sets on a line of its own: KOTO_LIMIT or
+# HOOK_DEADLINE.
+hook_const() {
+  sed -n "s/^$1=\\([0-9][0-9]*\\)\$/\\1/p" "${2:-$HOOK}"
 }
 
+# fast_hook <limit> <deadline>: prints the path of a copy of the hook with
+# those two in place of its own, so a test of a slow store waits seconds,
+# not the real budget. Everything else is the hook as it is.
+fast_hook() {
+  local f="$T/fast-$1-$2/session-start.sh"
+  if [ ! -f "$f" ]; then
+    mkdir -p "${f%/*}"
+    sed -e "s/^KOTO_LIMIT=[0-9]*\$/KOTO_LIMIT=$1/" \
+      -e "s/^HOOK_DEADLINE=[0-9]*\$/HOOK_DEADLINE=$2/" "$HOOK" >"$f"
+  fi
+  printf '%s\n' "$f"
+}
+
+# The fast hook's limit, which the slow store outlasts.
+FAST_LIMIT=2
+
 # slow_koto: puts in $T/slow a koto whose `session anchor open` sleeps five
-# seconds past the hook's limit, as an open against a slow store does, and
-# which runs the real koto for every other call.
+# seconds past the fast hook's limit, as an open against a slow store does,
+# and which runs the real koto for every other call.
 slow_koto() {
   mkdir -p "$T/slow"
   printf '#!/bin/sh\nif [ "$1 $2 $3" = "session anchor open" ]; then\n  echo $$ >>"%s/slow.pids"\n  exec sleep %s\nfi\nexec %s "$@"\n' \
-    "$T" "$(($(hook_limit) + 5))" "$(command -v koto)" >"$T/slow/koto"
+    "$T" "$((FAST_LIMIT + 5))" "$(command -v koto)" >"$T/slow/koto"
   chmod +x "$T/slow/koto"
 }
 
 test_slow_open() {
-  local limit e p ms pid
-  limit="$(hook_limit)"
-  check "the hook's limit is still five seconds (${limit:-none})" [ "$limit" = 5 ]
-  [ -n "$limit" ] || limit=5
+  local limit deadline timeout e p ms pid fast
+  # The real budget: twenty seconds a call, twenty-five for the synchronous
+  # part, inside the hook's timeout with room to write the env file. An
+  # open on a cloud store under load takes about five seconds (koto#985).
+  limit="$(hook_const KOTO_LIMIT)"
+  deadline="$(hook_const HOOK_DEADLINE)"
+  timeout="$(jq -r '.hooks.SessionStart[0].hooks[0].timeout' "$HERE/../hooks.json")"
+  check "the hook's per-call limit is twenty seconds (${limit:-none})" [ "$limit" = 20 ]
+  check "the hook's deadline is twenty-five seconds (${deadline:-none})" [ "$deadline" = 25 ]
+  check "the deadline, plus the watchdog's last tick and the env file, fits the hook's timeout (${timeout})" \
+    [ "$((${deadline:-99} + 3))" -le "${timeout:-0}" ]
+  check "the per-call limit is no more than the deadline" [ "${limit:-99}" -le "${deadline:-0}" ]
+  fast="$(fast_hook "$FAST_LIMIT" "$((FAST_LIMIT + 1))")"
+  check "the fast copy differs from the hook only in the two constants" \
+    sh -c '[ "$(diff "$1" "$2" | grep -c "^[<>]")" = 4 ]' sh "$HOOK" "$fast"
+  limit="$FAST_LIMIT"
   slow_koto
 
   e="$(envfile W1)"
   p="$(payload W1 startup)"
-  PATH="$T/slow:$PATH" hook "$p" "$e"
+  PATH="$T/slow:$PATH" HOOK="$fast" hook "$p" "$e"
   ms="$(cat "$p.ms")"
   # The watchdog checks once a second, so it can outlast the limit by that.
   check "a slow open returns within the limit (${ms} ms)" [ "$ms" -lt $(((limit + 2) * 1000)) ]
@@ -630,7 +661,7 @@ test_slow_open() {
 
   # With no env file, the fallback names only an anchor the open printed.
   p="$(payload W2 startup)"
-  PATH="$T/slow:$PATH" hook "$p" -
+  PATH="$T/slow:$PATH" HOOK="$fast" hook "$p" -
   check "with no env file a slow open writes no additionalContext" [ ! -s "$p.out" ]
 
   # A worker started from W1's shell passes the derived name to its open.
@@ -650,7 +681,7 @@ test_slow_open() {
   for id in "a'b" 'a"b' '$(touch pwned)' "$(printf 'a\nb')"; do
     f="$(envfile "$id")"
     p="$(payload "$id" startup)"
-    PATH="$T/slow:$PATH" hook "$p" "$f"
+    PATH="$T/slow:$PATH" HOOK="$fast" hook "$p" "$f"
     check "a hostile id exits 0 under a slow store" [ "$(rc_of "$p")" = 0 ]
     check "a hostile id writes nothing to stdout" [ ! -s "$p.out" ]
     check "a hostile id writes no export line" sh -c '! grep -q "^export " "$1"' sh "$f"
@@ -795,6 +826,8 @@ test_late_marker() {
   check "the anchor carries the marker within three minutes" observed anchor-L1
   check "the marker holds the unquoted value" \
     [ "$(koto session anchor close --key=key-late --harness-session=L1)" = "closed=1" ]
+  check "the watcher logs its observe to the start's log" \
+    grep -q ' source=watch call=observe status=0 .* watchdog=no' "$(log_of L1)"
 
   # Never written.
   e="$(envfile L2)"
@@ -1097,6 +1130,160 @@ test_authority() {
   check "and records no authority" [ "$(authorities anchor-O1)" = '[null,null]' ]
 }
 
+# ===== The outcome log =====
+
+# The outcome log of a session id, under the test's HOME.
+log_of() {
+  printf '%s\n' "$HOME/.koto/anchor-hook/$1.log"
+}
+
+test_outcome_log() {
+  local e p log
+  # A start that opens its anchor logs the open and the result.
+  e="$(envfile G1)"
+  p="$(payload G1 startup)"
+  NIWA_REAP_KEY=key-g1 hook "$p" "$e"
+  log="$(log_of G1)"
+  check "a start writes its log" [ -f "$log" ]
+  check "the open is logged with its status, time and limit" \
+    grep -Eq '^[0-9T:Z-]+ source=startup call=open status=0 ms=[0-9]+ limit=2[0-5] watchdog=no$' "$log"
+  check "the result names the anchor and what the shells got" \
+    grep -Eq ' source=startup result anchor=anchor-G1 exported=anchor-G1 prefix=no$' "$log"
+  check "the log directory is private to the user" \
+    sh -c '[ "$(ls -ld "$1" | cut -c1-10)" = drwx------ ]' sh "${log%/*}"
+  check "no error scratch file is left" sh -c '! ls -A "$1" | grep -q "^\.err"' sh "${log%/*}"
+
+  # A watchdog kill is logged as fired, with the derived name exported.
+  slow_koto
+  e="$(envfile G2)"
+  p="$(payload G2 startup)"
+  PATH="$T/slow:$PATH" HOOK="$(fast_hook "$FAST_LIMIT" "$((FAST_LIMIT + 1))")" hook "$p" "$e"
+  log="$(log_of G2)"
+  check "a killed open is logged as fired" \
+    grep -Eq " source=startup call=open status=(143|137) ms=[0-9]+ limit=$FAST_LIMIT watchdog=fired\$" "$log"
+  check "a killed open's result names no anchor and the derived export" \
+    grep -q ' result anchor=- exported=anchor-G2 prefix=no$' "$log"
+  check "a killed open is still exported under the derived name" [ "$(anchor_in "$e")" = anchor-G2 ]
+
+  # koto's first stderr line is kept, on one line and cut short.
+  mkdir -p "$T/noisy"
+  cat >"$T/noisy/koto" <<'KOTO'
+#!/bin/sh
+printf 'store unreachable: connection reset\nsecond line\n' >&2
+exit 3
+KOTO
+  chmod +x "$T/noisy/koto"
+  e="$(envfile G3)"
+  p="$(payload G3 startup)"
+  PATH="$T/noisy:$PATH" hook "$p" "$e"
+  log="$(log_of G3)"
+  check "a failed open logs its status and koto's first stderr line" \
+    grep -q ' call=open status=3 .* watchdog=no err=store unreachable: connection reset$' "$log"
+  check "only the first stderr line is kept" sh -c '! grep -q "second line" "$1"' sh "$log"
+  check "nothing on the hook's stderr when koto fails" [ ! -s "$p.err" ]
+
+  # A symlinked log directory is never written through.
+  mkdir -p "$T/elsewhere" "$HOME/.koto"
+  rm -rf "$HOME/.koto/anchor-hook"
+  ln -s "$T/elsewhere" "$HOME/.koto/anchor-hook"
+  e="$(envfile G4)"
+  p="$(payload G4 startup)"
+  hook "$p" "$e"
+  check "a symlinked log directory gets nothing" sh -c '[ -z "$(ls -A "$1")" ]' sh "$T/elsewhere"
+  check "the start still opens its anchor" [ "$(anchor_in "$e")" = anchor-G4 ]
+  rm -f "$HOME/.koto/anchor-hook"
+
+  # KOTO_HOME moves the log with koto's root.
+  mkdir -p "$T/kotohome"
+  e="$(envfile G5)"
+  p="$(payload G5 startup)"
+  PATH="$T/noisy:$PATH" KOTO_HOME="$T/kotohome" hook "$p" "$e"
+  check "KOTO_HOME holds the log" [ -f "$T/kotohome/anchor-hook/G5.log" ]
+
+  # A long log keeps its newer half.
+  log="$(log_of G6)"
+  mkdir -p "${log%/*}"
+  head -c 70000 /dev/zero | tr '\0' 'x' >"$log"
+  e="$(envfile G6)"
+  p="$(payload G6 startup)"
+  PATH="$T/noisy:$PATH" hook "$p" "$e"
+  check "a log past its size moves to .1" [ -f "$log.1" ]
+  check "the new log starts small" [ "$(wc -c <"$log" | tr -d ' ')" -lt 4096 ]
+}
+
+# ===== The deadline =====
+
+# A refused open with the authority flag retries without it; the retry gets
+# only what is left of the deadline, and nothing when none is left.
+test_deadline() {
+  local e p log ms limit
+  mkdir -p "$T/late"
+  cat >"$T/late/koto" <<KOTO
+#!/bin/sh
+for a in "\$@"; do
+  if [ "\$a" = --record-authority ]; then
+    sleep 2
+    echo "error: unexpected argument --record-authority" >&2
+    exit 2
+  fi
+done
+echo \$\$ >>"$T/late.pids"
+exec sleep 60
+KOTO
+  chmod +x "$T/late/koto"
+
+  e="$(envfile D1)"
+  p="$(payload D1 startup)"
+  PATH="$T/late:$PATH" HOOK="$(fast_hook 3 4)" hook "$p" "$e"
+  ms="$(cat "$p.ms")"
+  log="$(log_of D1)"
+  check "the refused first open is logged with koto's line" \
+    grep -q ' call=open status=2 .* limit=3 watchdog=no err=error: unexpected argument --record-authority$' "$log"
+  limit="$(sed -n 's/.* call=open status=1[34][0-9] ms=[0-9]* limit=\([0-9]*\) watchdog=fired$/\1/p' "$log")"
+  check "the retry gets what is left of the deadline, not a full limit (${limit:-none})" \
+    sh -c '[ -n "$1" ] && [ "$1" -lt 3 ]' sh "$limit"
+  check "the hook ends within the deadline and the watchdog's tick (${ms} ms)" [ "$ms" -lt 6500 ]
+  check "the retry is gone" sh -c '! kill -0 "$(cat "$1")" 2>/dev/null' sh "$T/late.pids"
+  check "the shells get the derived name" [ "$(anchor_in "$e")" = anchor-D1 ]
+
+  # With no time left, koto isn't run at all.
+  : >"$T/late.pids"
+  e="$(envfile D2)"
+  p="$(payload D2 startup)"
+  PATH="$T/late:$PATH" HOOK="$(fast_hook 3 0)" hook "$p" "$e"
+  log="$(log_of D2)"
+  check "a call with no time left is logged as skipped" \
+    grep -q ' call=open status=124 ms=0 limit=0 watchdog=skipped$' "$log"
+  check "a call with no time left doesn't run koto" [ ! -s "$T/late.pids" ]
+  check "the shells still get the derived name" [ "$(anchor_in "$e")" = anchor-D2 ]
+}
+
+# ===== An open the watchdog cut off =====
+
+# An open killed after it created the anchor but before it recorded the
+# reap key leaves an anchor with no observed marker (seen on a loaded cloud
+# store, koto#985). That state must not break origin or close, and a later
+# start with the key completes it.
+test_killed_open() {
+  local e p out
+  koto session anchor open --harness-session=X1 --source=startup >/dev/null
+  check "the half-made anchor exists" [ -d "$T/base/anchor-X1" ]
+  check "it carries no marker" sh -c '! koto context list anchor-X1 --prefix koto/anchor/ | grep -q observed'
+  out="$(koto session origin anchor-X1)"
+  check "origin reads it ($out)" sh -c 'printf "%s" "$1" | jq -e ".origin.state == \"none\"" >/dev/null' sh "$out"
+  out="$(koto session anchor close --key=key-x1 --harness-session=X1)"
+  check "a close with the key closes nothing and succeeds ($out)" [ "$out" = closed=0 ]
+
+  # The next start of the same session carries the key and completes it.
+  e="$(envfile X1)"
+  p="$(payload X1 compact)"
+  NIWA_REAP_KEY=key-x1 hook "$p" "$e"
+  check "the next start continues the anchor" [ "$(anchor_in "$e")" = anchor-X1 ]
+  check "the next start records the marker" observed anchor-X1
+  out="$(koto session anchor close --key=key-x1 --harness-session=X1)"
+  check "then the close records it ($out)" [ "$out" = closed=1 ]
+}
+
 # ===== The synchronous part's time =====
 
 test_timing() {
@@ -1119,7 +1306,8 @@ test_timing() {
 
 ALL="test_block test_env_file_cases test_one_anchor_per_session test_resume_cases
 test_no_koto test_own_prefix test_slow_open test_dispatcher_value test_late_marker test_inherited_key test_first_dispatch
-test_idle_close test_bare_shell test_no_niwa_hierarchy test_injection test_authority test_timing"
+test_idle_close test_bare_shell test_no_niwa_hierarchy test_injection test_authority
+test_outcome_log test_deadline test_killed_open test_timing"
 
 selected="${*:-$ALL}"
 for t in $selected; do
