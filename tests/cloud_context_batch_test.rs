@@ -611,9 +611,10 @@ fn a_tick_killed_mid_batch_leaves_the_bucket_consistent_and_an_import_refuses() 
     );
     assert!(s3.object(&a.key("migrated.json")).is_none());
 
-    // Any koto command on the source's host pushes the batch.
-    let out = a.koto(&["status", NAME]);
-    assert!(out.ok(), "status: {}", out.describe());
+    // A writing koto command on the source's host pushes the batch; a
+    // read such as `koto status` pushes nothing.
+    let out = a.koto(&["session", "flush", NAME]);
+    assert!(out.ok(), "flush: {}", out.describe());
     assert!(!a.session_dir().join("cloud-batch.jsonl").exists());
     assert!(s3.object(&a.key("batch-open.json")).is_none());
     let keys = assert_remote_consistent(&s3, &a);
@@ -685,11 +686,8 @@ fn a_version_conflict_is_still_a_hard_error() {
     s3.put(&a.key("version.json"), other);
     let out = a.next();
     assert_ne!(out.json()["state"], "wait", "{}", out.describe());
-    assert!(
-        out.stdout.contains("session conflict"),
-        "{}",
-        out.describe()
-    );
+    assert_eq!(out.code, Some(3), "{}", out.describe());
+    assert_eq!(out.json()["code"], "session_conflict", "{}", out.describe());
     assert!(s3.object(&a.key("ctx/one.md")).is_none());
     assert!(s3.object(&a.key("batch-open.json")).is_none());
 
@@ -702,21 +700,15 @@ fn a_version_conflict_is_still_a_hard_error() {
     assert!(a.add("base.md", b"base").ok());
     s3.put_after("GET", &a.key("version.json"), &a.key("version.json"), other);
     let out = a.next();
-    assert!(
-        out.stderr.contains("session conflict"),
-        "{}",
-        out.describe()
-    );
+    assert_eq!(out.code, Some(3), "{}", out.describe());
+    assert_eq!(out.json()["code"], "session_conflict", "{}", out.describe());
     assert!(s3.object(&a.key("ctx/one.md")).is_none());
     assert_eq!(s3.object(&a.key("version.json")).unwrap(), other);
     assert!(s3.object(&a.key("batch-open.json")).is_some());
     let out = a.add("later.md", b"later");
     assert!(!out.ok(), "{}", out.describe());
-    assert!(
-        out.stdout.contains("session conflict"),
-        "{}",
-        out.describe()
-    );
+    assert_eq!(out.json()["code"], "session_conflict", "{}", out.describe());
+    assert_eq!(out.json()["applied"], false, "{}", out.describe());
 }
 
 /// A session that has never pushed a `version.json` is asked about it with
@@ -870,8 +862,8 @@ fn a_write_killed_between_marker_and_journal_is_cleared_by_the_next_command() {
         out.describe()
     );
 
-    let out = a.koto(&["status", NAME]);
-    assert!(out.ok(), "status: {}", out.describe());
+    let out = a.koto(&["session", "flush", NAME]);
+    assert!(out.ok(), "flush: {}", out.describe());
     assert!(s3.object(&marker).is_none());
     assert!(!a.session_dir().join("cloud-batch.opening").exists());
     assert!(!a.session_dir().join("cloud-batch.jsonl").exists());
@@ -898,7 +890,7 @@ fn a_batch_a_live_write_is_opening_is_left_to_it() {
     assert!(a.add("base.md", b"base").ok());
 
     let marker = a.key("batch-open.json");
-    // Long enough for `koto status` to start and reach the lock while the
+    // Long enough for `koto session flush` to start and reach the lock while the
     // write still waits; the test waits it out either way.
     s3.hold("PUT", &marker, Duration::from_secs(5));
     let tick = a
@@ -911,14 +903,14 @@ fn a_batch_a_live_write_is_opening_is_left_to_it() {
         s3.object(&marker).is_some()
     });
     s3.clear_requests();
-    let out = a.koto(&["status", NAME]);
-    assert!(out.ok(), "status: {}", out.describe());
-    // `status` waited on the lock for the write and then flushed (or waited
-    // for the tick's flush): a status that cleared the marker without
+    let out = a.koto(&["session", "flush", NAME]);
+    assert!(out.ok(), "flush: {}", out.describe());
+    // The flush waited on the lock for the write and then flushed (or
+    // waited for the tick's flush): a flush that cleared the marker without
     // waiting would return while the write was still held.
     assert!(
         s3.object(&a.key("ctx/one.md")).is_some(),
-        "status returned before the write it should have waited for"
+        "the flush returned before the write it should have waited for"
     );
     let out = Host::out(tick.wait_with_output().unwrap());
     assert!(out.ok(), "next: {}", out.describe());
@@ -950,18 +942,14 @@ fn a_batch_a_live_write_is_opening_is_left_to_it() {
 /// (koto#381).
 #[test]
 fn a_failed_first_version_save_still_flushes_into_a_conflict() {
-    // SAFETY: a plain syscall with no arguments.
-    if unsafe { libc::geteuid() } == 0 {
-        eprintln!("skipped: root writes a read-only version file anyway");
-        return;
-    }
     let other = br#"{"version":9,"last_sync_base":9,"machine_id":"otherhost"}"#;
     let s3 = FakeS3::start(BUCKET);
     let a = Host::new(&s3);
     let version_path = a.session_dir().join("version.json");
+    // The version record is replaced by rename, so a read-only file no
+    // longer fails its save: the debug build's fault seam does.
     a.init(&format!(
-        "set -e\nchmod a-w {v}\nprintf one | koto context add {NAME} one.md\nchmod u+w {v}",
-        v = version_path.display()
+        "set -e\nprintf one | KOTO_TEST_VERSION_SAVE_FAULT=1 koto context add {NAME} one.md"
     ));
     assert!(a.add("base.md", b"base").ok());
     let before = std::fs::read(&version_path).unwrap();
@@ -969,11 +957,8 @@ fn a_failed_first_version_save_still_flushes_into_a_conflict() {
     // Another host pushes right after the batch's first write checked.
     s3.put_after("GET", &a.key("version.json"), &a.key("version.json"), other);
     let out = a.next();
-    assert!(
-        out.stderr.contains("session conflict"),
-        "{}",
-        out.describe()
-    );
+    assert_eq!(out.code, Some(3), "{}", out.describe());
+    assert_eq!(out.json()["code"], "session_conflict", "{}", out.describe());
     // The first write's save did fail: the local version never moved.
     assert_eq!(std::fs::read(&version_path).unwrap(), before);
     assert!(s3.object(&a.key("ctx/one.md")).is_none());
@@ -1174,8 +1159,8 @@ fn a_window_its_killed_caller_left_open_is_flushed_by_the_next_command() {
     assert!(s3.object(&a.key("batch-open.json")).is_some());
     assert!(a.session_dir().join("cloud-batch.jsonl").exists());
 
-    let out = a.koto(&["status", NAME]);
-    assert!(out.ok(), "status: {}", out.describe());
+    let out = a.koto(&["session", "flush", NAME]);
+    assert!(out.ok(), "flush: {}", out.describe());
     assert!(!a.session_dir().join("cloud-batch.jsonl").exists());
     assert!(s3.object(&a.key("batch-open.json")).is_none());
     let keys = assert_remote_consistent(&s3, &a);
@@ -1475,9 +1460,13 @@ fn a_tick_killed_after_its_own_appends_leaves_them_for_the_next_command() {
         out.describe()
     );
 
+    // A read pushes nothing; the flush pushes the killed tick's appends.
     let out = a.koto(&["status", NAME]);
     assert!(out.ok(), "status: {}", out.describe());
     assert_eq!(out.json()["current_state"], "s1", "{}", out.describe());
+    assert!(a.session_dir().join("cloud-batch.jsonl").exists());
+    let out = a.koto(&["session", "flush", NAME]);
+    assert!(out.ok(), "flush: {}", out.describe());
     assert!(!a.session_dir().join("cloud-batch.jsonl").exists());
     assert!(s3.object(&a.key("batch-open.json")).is_none());
     assert_eq!(
@@ -1494,8 +1483,8 @@ fn a_tick_killed_after_its_own_appends_leaves_them_for_the_next_command() {
 /// A read of the session during a tick sees the tick's own appends. While
 /// the tick runs, its appends wait in its batch and the bucket's copy lacks
 /// them. A command of the tick reads this host's copy, which holds them. A
-/// koto command on the same host outside the tick pushes the batch before
-/// it reads, so the bucket holds them from then on. The tick then goes on
+/// flush on the same host outside the tick pushes the batch (a read alone
+/// pushes nothing), so the bucket holds them from then on. The tick then goes on
 /// from where it was and pushes the rest once, before it returns.
 #[test]
 fn a_read_during_a_tick_sees_the_ticks_own_appends() {
@@ -1512,7 +1501,7 @@ fn a_read_during_a_tick_sees_the_ticks_own_appends() {
     };
     let reads = format!(
         "set -e\nkoto status {NAME} > {inside}\ntouch {before}\n{go1}\nKOTO_TICK_SESSION= koto \
-         status {NAME} > {outside}\ntouch {after}\n{go2}",
+         session flush {NAME} > /dev/null\nKOTO_TICK_SESSION= koto status {NAME} > {outside}\ntouch {after}\n{go2}",
         inside = file("inside.json"),
         before = file("before"),
         go1 = wait_file("go1"),
@@ -1549,8 +1538,8 @@ fn a_read_during_a_tick_sees_the_ticks_own_appends() {
         serde_json::from_slice(&std::fs::read(dir.join("inside.json")).unwrap()).unwrap();
     assert_eq!(inside["current_state"], "s1", "{inside}");
 
-    // A koto command outside the tick on the same host pushes the batch
-    // before it reads: it sees the move, and so does the bucket.
+    // A flush outside the tick on the same host pushes the batch: the read
+    // after it sees the move, and so does the bucket.
     std::fs::write(dir.join("go1"), "").unwrap();
     wait_for(limit, "the read outside the tick", || {
         dir.join("after").exists()
@@ -1560,7 +1549,7 @@ fn a_read_during_a_tick_sees_the_ticks_own_appends() {
     assert_eq!(outside["current_state"], "s1", "{outside}");
     assert!(
         has_s1(&s3.object(&h.state_key()).unwrap()),
-        "the read outside the tick pushed the tick's appends first"
+        "the flush outside the tick pushed the tick's appends first"
     );
     assert!(!h.session_dir().join("cloud-batch.jsonl").exists());
 
@@ -1569,7 +1558,7 @@ fn a_read_during_a_tick_sees_the_ticks_own_appends() {
     assert!(out.ok(), "next: {}", out.describe());
     assert_eq!(out.json()["state"], "wait", "{}", out.describe());
     let requests: Vec<String> = s3.requests().iter().map(describe).collect();
-    // One push of the state file by the read, one by the tick's flush.
+    // One push of the state file by the flush, one by the tick's own.
     assert_eq!(puts(&requests, ".state.jsonl"), 2, "{:#?}", requests);
     assert_eq!(
         s3.object(&h.state_key()).unwrap(),
@@ -1671,8 +1660,17 @@ fn owed_keys(h: &Host) -> Vec<String> {
     }
 }
 
-/// The failed add names the key on its JSON error and exits 3, and a later
-/// push of another key uploads the owed object before the manifest names it.
+/// Whether a `push_owed` object's `owed` list names context key `key`.
+fn owes_key(json: &serde_json::Value, key: &str) -> bool {
+    json["owed"].as_array().is_some_and(|owed| {
+        owed.iter()
+            .any(|o| o["object"] == "context" && o["key"] == key)
+    })
+}
+
+/// The failed add exits 3 with `push_owed` naming the key, a later add
+/// pushes the owed key first and changes nothing while it still can't go
+/// up, and once it can the owed object goes up before the manifest names it.
 #[test]
 fn a_failed_context_upload_fails_the_add_and_goes_up_with_the_next_push() {
     let s3 = FakeS3::start(BUCKET);
@@ -1682,24 +1680,24 @@ fn a_failed_context_upload_fails_the_add_and_goes_up_with_the_next_push() {
     s3.fail("PUT", &h.key("ctx/a.md"), 500);
     let failed = h.add("a.md", b"alpha");
     assert_eq!(failed.code, Some(3), "{}", failed.describe());
-    let error = failed.json()["error"].as_str().unwrap_or("").to_string();
-    assert!(error.contains("a.md"), "{}", failed.describe());
+    assert_eq!(failed.json()["code"], "push_owed", "{}", failed.describe());
+    assert_eq!(failed.json()["applied"], true, "{}", failed.describe());
+    assert!(owes_key(&failed.json(), "a.md"), "{}", failed.describe());
     assert_eq!(owed_keys(&h), ["a.md"]);
 
-    // A's object still can't go up: B's push leaves A out.
+    // A's object still can't go up: B's add settles A first, fails, and
+    // writes nothing.
     let out = h.add("b.md", b"beta");
-    assert!(out.ok(), "add b.md: {}", out.describe());
-    assert_eq!(
-        assert_bucket_manifest_names_only_present_objects(&s3, &h),
-        ["b.md"]
-    );
-    assert_remote_consistent(&s3, &h);
+    assert_eq!(out.code, Some(3), "add b.md: {}", out.describe());
+    assert_eq!(out.json()["applied"], false, "{}", out.describe());
+    assert!(owes_key(&out.json(), "a.md"), "{}", out.describe());
+    assert!(s3.object(&h.key("ctx/b.md")).is_none());
     assert_eq!(owed_keys(&h), ["a.md"]);
 
     s3.clear_faults();
     let out = h.add("c.md", b"gamma");
     assert!(out.ok(), "add c.md: {}", out.describe());
-    assert_eq!(assert_remote_consistent(&s3, &h), ["a.md", "b.md", "c.md"]);
+    assert_eq!(assert_remote_consistent(&s3, &h), ["a.md", "c.md"]);
     assert_eq!(
         s3.object(&h.key("ctx/a.md")).as_deref(),
         Some(&b"alpha"[..])
@@ -1772,8 +1770,11 @@ fn a_window_flush_leaves_an_owed_key_out_of_the_bucket_manifest() {
 
     let out = h.add_in_window("b.md", b"beta");
     assert!(out.ok(), "add b.md in window: {}", out.describe());
+    // The flush pushes the window, then fails while A is still owed.
     let out = h.flush();
-    assert!(out.ok(), "flush: {}", out.describe());
+    assert_eq!(out.code, Some(3), "flush: {}", out.describe());
+    assert_eq!(out.json()["code"], "push_owed", "{}", out.describe());
+    assert!(owes_key(&out.json(), "a.md"), "{}", out.describe());
     assert_eq!(
         assert_bucket_manifest_names_only_present_objects(&s3, &h),
         ["b.md"]

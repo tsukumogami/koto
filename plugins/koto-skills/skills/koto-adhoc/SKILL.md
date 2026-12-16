@@ -358,4 +358,15 @@ Rule of thumb: first time, ad-hoc; second time you reach for the same shape, mak
 
 **"session already exists"** — a session with this name is already active. Resume it with `koto next <name>`, or cancel and re-init: `koto cancel <name> --cleanup` then re-pipe.
 
+**A koto command exits 3 with a top-level `code`** — under the cloud backend koto stops rather than guess when the session's store doesn't line up or the bucket doesn't answer. It prints one JSON object on stdout; branch on its `code`, never on the message:
+
+- `push_owed` — the bucket didn't confirm a write. With `"applied": true` the evidence was applied on this host: don't send it again, since koto would evaluate it against the state it already reached. Run `koto session flush <name>` once the bucket answers, then `koto next <name>` with no evidence to get the current directive. `"applied": false` means the tick changed nothing because an earlier write is still owed; flush, then repeat it. A writing command settles what is owed before it writes, so skipping the flush only moves the failure to the next tick.
+- `session_conflict` — another host wrote the session since this one read it. Don't flush or retry: stop and ask the user, who settles it with `koto session resolve <name> --keep local` or `--keep remote`.
+- `store_mismatch` — this process resolved another store than the one the session was created on (the cloud settings are missing, or point at another bucket). Nothing was written. Don't change backend settings yourself; tell the user the session needs the settings it was created with.
+- `cloud_bucket_unset` — the cloud backend is selected but no bucket is set. Don't retry; tell the user to set `session.cloud.bucket` or `KOTO_SESSION_CLOUD_BUCKET`, or to select the local backend.
+- `session_lookup_failed` — koto couldn't finish checking whether the bucket already holds a session under the name, so `koto init` created nothing (`"applied": false`). Re-pipe the same definition once the bucket answers; don't switch to another name to get past it.
+- `removal_unconfirmed` — `koto session cleanup` or `koto session prune` couldn't confirm the removal in the bucket, so this host's copy was kept. With `"reason": "owed"` run `koto session flush <name>` first; otherwise run the removal again once the bucket answers.
+
+`--offline` and `--allow-store-mismatch` let a person write this host's copy without the bucket. They're a person's decision, never your recovery: don't add either one after an exit 3.
+
 **The workflow runs but a state does nothing useful** — that's a decomposition problem, not a koto error. Re-read the [quality bar](#decomposition-quality-bar): a state with one unconditional transition and no gate or evidence is filler and should be folded into its neighbor.

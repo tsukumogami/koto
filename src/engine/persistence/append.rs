@@ -204,6 +204,7 @@ fn append_under_lock<H: LogHeader>(
     // a fence another process just appended.
     refuse_if_fenced(path, &tail.content, payload)?;
     refuse_if_rebound(path, &tail.content, payload)?;
+    refuse_if_store_mismatch(path, &tail.content, payload)?;
 
     let event = Event {
         seq: tail.next_seq,
@@ -1085,6 +1086,24 @@ pub(crate) fn refuse_if_rebound(
     }
     let line = content.lines().next().unwrap_or_default();
     crate::session::fence_state::check(&extract_session_id_from_path(path), path, line)?;
+    Ok(())
+}
+
+/// Refuse appending `payload` to a log whose header (the first line of
+/// `content`, read under the append lock) records a session store other than
+/// the one this process resolved (`crate::session::store_context`). A
+/// `context_read` passes, as it does the fences: reads keep working from any
+/// process. Costs no read beyond the bytes the append already holds.
+fn refuse_if_store_mismatch(
+    path: &Path,
+    content: &str,
+    payload: &EventPayload,
+) -> anyhow::Result<()> {
+    if matches!(payload, EventPayload::ContextRead { .. }) {
+        return Ok(());
+    }
+    let line = content.lines().next().unwrap_or_default();
+    crate::session::store_context::check_header_line(&extract_session_id_from_path(path), line)?;
     Ok(())
 }
 

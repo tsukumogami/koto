@@ -190,7 +190,9 @@ pub fn handle_start(
         anyhow::bail!("parent workflow '{}' not found", validated_parent);
     }
 
-    if backend.exists(name) {
+    // A check that couldn't finish is refused (`session_lookup_failed`), never
+    // read as "absent": the name may be in use in the bucket (koto#667).
+    if backend.exists_checked(name)? {
         anyhow::bail!(
             "session '{}' already exists; run `koto session cleanup {}` first",
             name,
@@ -2098,8 +2100,16 @@ pub fn handle_rebind(backend: &dyn SessionBackend, name: &str, to: Option<&str>)
 
     // The rewrite pushed the state file to the new home; the context keys
     // go there too, or stderr names the ones that didn't (koto#524).
+    // A key that didn't is marked owed at the new home, and the rebind,
+    // already done, exits 3 with `push_owed` naming it: `koto session flush`
+    // sends it.
     if let (Some(cloud), Some(before)) = (backend.as_cloud(), home_before) {
-        cloud.carry_context_after_rebind(name, before.as_deref());
+        if !cloud
+            .carry_context_after_rebind(name, before.as_deref())
+            .is_empty()
+        {
+            super::write_contract::exit_push_owed_for(cloud.local().base_dir(), name);
+        }
     }
 
     println!(
@@ -2592,7 +2602,29 @@ pub fn handle_resolve(
     // The parent leg's time is reported: on a large session it is the one
     // that moves every object (koto#428).
     let started = std::time::Instant::now();
-    cloud.resolve_conflict(name, keep)?;
+    if let Err(e) = cloud.resolve_conflict(name, keep) {
+        // An object `--keep remote` couldn't fetch: nothing was written
+        // here, and the conflict stays to settle once the bucket answers.
+        if let Some(not_moved) = e.downcast_ref::<crate::session::ObjectsNotMoved>() {
+            super::exit_with_error_code(
+                serde_json::json!({
+                    "error": format!(
+                        "{} object(s) of session '{}' couldn't be fetched from the bucket, so \
+                         this host's copy was left as it was; run the resolve again once the \
+                         bucket answers",
+                        not_moved.objects.len(),
+                        not_moved.session
+                    ),
+                    "command": "session resolve",
+                    "applied": false,
+                    "session": not_moved.session,
+                    "objects": not_moved.objects,
+                }),
+                super::EXIT_INFRASTRUCTURE,
+            );
+        }
+        return Err(e);
+    }
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let children_result = apply_children_policy(cloud, backend, name, children);

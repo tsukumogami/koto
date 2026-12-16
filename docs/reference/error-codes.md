@@ -24,6 +24,74 @@ A few listing and diagnostic commands catch the same refusal and report it in th
 {"error":"the cloud session backend is selected but no bucket is set; set session.cloud.bucket (or KOTO_SESSION_CLOUD_BUCKET) to the bucket koto should use, or select the local backend","code":"cloud_bucket_unset","applied":false,"setting":"session.cloud.bucket","variable":"KOTO_SESSION_CLOUD_BUCKET"}
 ```
 
+### store_mismatch
+
+A command that would change an existing session (`koto next`, `koto rewind`, `koto cancel`, the `koto context` writes, `koto request` binds and attaches, and the `koto session` verbs that write: update, cleanup, prune, pin, link, the anchor verbs and the rest) compares the store this process resolved with the one the session's header records. When they differ it prints one JSON object on stdout and exits 3, before it writes a byte or sends a request to any bucket.
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `store_mismatch` | 3 | The session was created under the cloud backend, and this process resolved the local backend (the cloud settings are unset, a project file selects `local`, or `KOTO_HOME` forces the local root) or a cloud backend on another bucket. Writing would change only this host's copy, which the session's own store would then never see. A session whose header records the local store, or records no store, is never refused; a header that records the cloud backend with no bucket matches any cloud process. | `session`, `recorded` (`kind`, `bucket`), `resolved` (`kind`, and `bucket` for a cloud process) | Run the command with the settings the session was created with (`KOTO_SESSION_*` or `session.backend` and `session.cloud.*`). |
+
+```json
+{"error":"store_mismatch: session 'coord' belongs to the cloud store on bucket team-sessions, but this process resolved the local store; nothing was written. Run the command with the session's backend settings (the KOTO_SESSION_* variables or the session.backend configuration it was created with)","code":"store_mismatch","applied":false,"session":"coord","recorded":{"kind":"cloud","bucket":"team-sessions"},"resolved":{"kind":"local"}}
+```
+
+Reads still work from such a process. `koto status` then adds a `store` object, `{"local_only": true, "recorded": {...}, "resolved": {...}}`, saying the copy it read is this host's alone and may be behind the session's store; the object is absent when the stores match and for a session whose header records the local store. `koto context get` and `koto context list` print what they always print, and none of the three changes the session's directory.
+
+`koto --allow-store-mismatch <verb> ...` lets one write through on this host's copy (see [The two exception flags](#the-two-exception-flags)). It is for a person who knows why the stores differ, never an automatic next step.
+
+### push_owed and session_conflict
+
+Under the cloud backend a write lands on this host first and is pushed to the bucket before the command prints its answer. When the bucket doesn't confirm a required object (the state log, the template, a context key, the context manifest or the version record), the command prints one of these objects on stdout in place of its answer and exits 3. A command that finds writes an earlier command left owed pushes them before it makes its own; if that push fails too, it changes nothing and prints the same object with `applied: false`.
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `push_owed` | 3 | The bucket couldn't be reached (`reason: unreachable`) or refused the credentials (`reason: credentials_rejected`). With `applied: true` the write is on this host and owed to the bucket; with `applied: false` this command changed nothing, because writes an earlier command made are still owed. | `reason`, `applied`, `session`, `state` (the state this host's log is in), `owed` (each object still owed: `{"object": "<class>"}`, or `{"object": "context", "key": "<key>"}`), `push_command` | Run `push_command` (`koto session flush <name>`) once the bucket is reachable, then `koto next <name>` with no evidence to read the directive of `state`. Don't resubmit evidence the failed command carried when `applied` is true: it was applied, and the same evidence sent again is evaluated against the state it reached. |
+| `session_conflict` | 3 | Another host wrote the bucket's copy of the session since this host last read it, so this host's copy can't be pushed over it. `applied` says whether this command's own write is on this host. | `applied`, `session`, `state`, `owed`, `resolve_command` | Choose which copy stands with `koto session resolve <name> --keep local` (push this host's copy over the bucket's) or `--keep remote` (replace this host's copy with the bucket's), then run `koto next <name>` with no evidence. |
+
+```json
+{"error":"the write to session 'coord' is kept on this host, but the bucket didn't confirm it; run push_command to push what is owed","code":"push_owed","reason":"unreachable","applied":true,"session":"coord","state":"review","owed":[{"object":"state_log"},{"object":"version_record"}],"push_command":"koto session flush coord"}
+```
+
+```json
+{"error":"another host wrote the bucket's copy of session 'coord' since this one last read it, so this command changed nothing; run resolve_command to choose which copy stands","code":"session_conflict","applied":false,"session":"coord","state":"review","owed":[{"object":"state_log"},{"object":"version_record"}],"resolve_command":"koto session resolve coord --keep <local|remote>"}
+```
+
+The `error` text is fixed: nothing the bucket or the endpoint said is in it, so no endpoint URL, key or signature reaches stdout. The cause is printed on stderr. Optional objects (the summary, the name-index entry and pin records) may be listed in `owed`, but they never fail a command on their own; `koto status` lists them, and `koto session flush` pushes them. `koto session flush` exits 3 with `push_owed` while anything, required or optional, is still owed, and exits 0 with `"flushed": false` when nothing was.
+
+A last tick whose push failed keeps the session on this host instead of removing it, so nothing owed is lost.
+
+A write checks the bucket's version record and migration marker before it lands. When either can't be read (the request fails, or the version record doesn't parse), the answer is unknown rather than "none": the write is kept on this host, nothing is sent to the bucket, and the command exits 3 with `push_owed`, `reason: unreachable` and `applied: true`. When the bucket's version is ahead of the one this host's copy was last synced at, the write is refused before it lands: `session_conflict` with `applied: false`. When the migration marker appears after the write landed here (another host imported the session in between), the bucket refuses the push: the command exits 2 with `session_migrated` in place of its answer (`koto next` in its error envelope on stdout, other commands with the message on stderr), and the write stays on this host only. Commands on one host update a session's version record one at a time; a command that waits more than ten seconds for another koto process to finish with it fails, saying the session's version record is locked and nothing was written. Run it again.
+
+A command that moves objects in the bucket reports each object it couldn't move rather than reading the move as done. `koto session resolve <name> --keep remote` fetches every object of the bucket's copy before it writes anything here; when one fetch fails it exits 3 with `applied: false` and `objects` naming the keys it couldn't fetch, and this host's copy is left as it was. `koto session rebind` and `koto rewind` finish their move on this host; an object the bucket didn't take under the new name is owed there, and the command exits 3 with `push_owed`, `applied: true`, naming it in `owed`. Run `koto session flush <name>` once the bucket answers.
+
+### removal_unconfirmed and session_lookup_failed
+
+Under the cloud backend a session is removed from the bucket first and from this host second, and a session is created only once koto knows the name is free. When the bucket doesn't answer, these commands stop instead of guessing, and print one of these objects on stdout, exit 3.
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `removal_unconfirmed` | 3 | `koto session cleanup` or `koto session prune` couldn't confirm the session's removal from the bucket, so this host's copy is kept (`applied: false`). `reason` says why: `owed` (this host's copy still owes the bucket a required object, so it is the only whole copy and nothing was deleted), `delete_failed` (a delete failed; `remaining` lists the bucket's keys still there) `listing_failed` (the bucket's copy couldn't be listed, so nothing was deleted) or `copy_unreadable` (the header of the bucket's copy couldn't be read to confirm it is this session, so nothing was deleted). | `applied`, `session`, `reason`, `owed`, `remaining`; from `koto session prune`, `unconfirmed` (one entry per session kept, each with `name`, `reason`, `owed` and `remaining`) beside the usual report | With `reason: owed`, run `koto session flush <name>` first. Otherwise run the same removal again once the bucket answers. |
+| `session_lookup_failed` | 3 | `koto init` or `koto session start` couldn't finish checking whether the bucket already holds a session under the name: the check timed out (`reason: timed_out`), the bucket couldn't be reached (`unreachable`) or answered the check with an error such as a 5xx or a 403 (`check_failed`). Nothing was created (`applied: false`), since the name may be in use. | `applied`, `session`, `reason`, `index` | Run the command again once the bucket answers. |
+
+```json
+{"error":"the bucket couldn't list the objects of session 'coord', so nothing was deleted and its copy here was kept; run the removal again once the bucket answers","command":"session cleanup","code":"removal_unconfirmed","applied":false,"session":"coord","reason":"listing_failed","owed":[],"remaining":[]}
+```
+
+A last tick (a `koto next` that reaches a terminal state koto would remove the session after) pushes its own writes first, then removes the session the same way. When that removal fails the tick still exits 0, since its own write is confirmed, and its answer says the session was kept: `"retention": {"retained": true, "reason": "removal_unconfirmed"}`. Run `koto session cleanup <name>` once the bucket answers.
+
+A last tick run with `--offline` or `--allow-store-mismatch` sends no request, so it can't delete the bucket's copy, and its own transition is owed: it keeps the session the same way, exits 0, and reports `"retention": {"retained": true, "reason": "removal_unconfirmed"}` beside its `store` and `owed`. From the session's own store, run `koto session flush <name>`, then `koto session cleanup <name>`.
+
+### The two exception flags
+
+`--offline` and `--allow-store-mismatch` go before the verb (`koto --offline next ...`) and are read from the command line only: a configuration file or an environment variable naming them has no effect. A verb that writes an existing session takes either, and so does `koto init`. Under either, the command sends no request to any bucket, writes this host's copy only, appends a `store_exception_recorded` event to the session's log, and adds `store` (`local_only`, `exception`, `recorded`, `resolved`) and `owed` to its answer, exiting 0. The next command without the flag pushes what is owed, or fails with `session_conflict` if another host wrote the bucket's copy in the meantime.
+
+`--allow-store-mismatch` lets a write through only on a session whose header records another store; `--offline` alone on such a session is still refused with `store_mismatch`. `koto session prune` takes `--allow-store-mismatch`: it judges a session of another store by the same retention rule as any other and removes this host's copy only, listing each one under `store_exceptions`. It sends no request for such a session to either bucket: its pin, its relations and its removal are read and made from this host's copy.
+
+| Code | Exit | Meaning | Next step |
+|------|:----:|---------|-----------|
+| `invalid_usage` | 2 | Either flag on a verb that only reads, on `koto session cleanup`, `koto session flush`, `koto session resolve`, `koto session rebind` or `koto workspace prune`, on a verb that names no existing session, with `--workspace`, or `--offline` on `koto session prune`. Nothing was read or changed. | Run the command without the flag. |
+
 ## Error conditions by command
 
 ### init

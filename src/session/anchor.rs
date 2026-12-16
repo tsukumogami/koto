@@ -549,6 +549,25 @@ fn create_marked_session<S: SessionBackend + ?Sized>(
     .map_err(|e| SessionError::Other(e.into()))?;
     header.session_id = generate_session_id();
     header.template_name = Some(compiled.name.clone()).filter(|n| !n.is_empty());
+    // Record the store this process created the session on, as `koto init`
+    // does, so the store guard refuses a later write to it from a process
+    // on another store. Without it the no-origin rule let every anchor verb
+    // through from anywhere. Read after `create` so the store's base
+    // directory canonicalizes as a later reader's will; the anchor path is
+    // the workspace the open named, else where the process runs.
+    header.origin = store.store_identity().and_then(|identity| {
+        let anchor = execution_dir
+            .clone()
+            .or_else(|| std::env::current_dir().ok())?;
+        Some(crate::engine::types::SessionOrigin {
+            anchor,
+            store: identity,
+            anchor_epoch: 0,
+            retired_anchors: Vec::new(),
+            whole_epoch: 0,
+            whole_parts_owed: false,
+        })
+    });
     header.execution_dir = execution_dir;
     header.kind = Some(kind.to_string());
     header.holds_recorded = holds_recorded.then_some(true);

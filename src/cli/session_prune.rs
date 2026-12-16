@@ -456,7 +456,12 @@ fn later_rule(
     if let Some(detail) = leg_keeps(&base.join(name)) {
         return plain('e', detail);
     }
-    if let Backend::Cloud(cloud) = backend {
+    // A session of another store `--allow-store-mismatch` lets through has
+    // no copy in this process's bucket to compare, and no request is sent
+    // for it: it is judged from this host's copy, as under the local
+    // backend.
+    let other_store = crate::session::store_context::offline_for(name);
+    if let (Backend::Cloud(cloud), false) = (backend, other_store) {
         match cloud.remote_copy_check(name) {
             RemoteCopy::Safe => {}
             RemoteCopy::NotSafe(detail) => return plain('g', detail),
@@ -934,6 +939,9 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
             EXIT_REMOVAL_FAILED,
         )
     });
+    // Under `--allow-store-mismatch`, a session of another store is judged
+    // from this host's copy alone, before anything asks a bucket about it.
+    send_nothing_for_other_stores(&graph);
     // Under the cloud backend, the pins the scan read are checked against
     // the bucket first: one released on another host no longer keeps.
     crate::session::pin::reconcile(backend, &mut graph);
@@ -945,6 +953,11 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
     };
     let inv = Inventory::read(&graph);
     let mut verdict = judge(&inv, &engine, &filters, backend);
+    // A session this process would remove that belongs to another store is
+    // refused before a plan is stored or anything removed: this process
+    // can't reach that store's copy. Under `--allow-store-mismatch` it is
+    // judged like any other, and removed from this host only.
+    let store_exceptions = judge_other_stores(&base, &mut verdict);
     let stale: Vec<_> = verdict.stale.values().cloned().collect();
 
     let store = short_retention::Store::of(backend);
@@ -966,6 +979,7 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
                 "remove": verdict.remove,
                 "kept": verdict.kept,
                 "stale_anchors": stale,
+                "store_exceptions": store_exceptions,
             }))?
         );
         return Ok(());
@@ -1029,6 +1043,10 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
         verdict.remove.retain(|e| named.contains(&e.key()));
     }
 
+    // Each session of another store this run removes records the
+    // exception in its log before it goes, as any write the flag lets
+    // through does.
+    record_store_exceptions(&base, &verdict, &store_exceptions);
     // A log of the run says which store it acted on, before anything goes.
     eprintln!("koto session prune: removing from {}", store.describe());
     apply(backend, &inv, &engine, &verdict, &mut outcome);
@@ -1037,22 +1055,152 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
             remove_plan(&base, token);
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "mode": "apply",
-            "plan": verdict.token,
-            "removed": outcome.removed,
-            "skipped": outcome.skipped,
-            "kept": verdict.kept,
-            "failed": outcome.failed,
-            "stale_anchors": stale,
-        }))?
-    );
+    let mut report = json!({
+        "mode": "apply",
+        "plan": verdict.token,
+        "removed": outcome.removed,
+        "skipped": outcome.skipped,
+        "kept": verdict.kept,
+        "failed": outcome.failed,
+        "stale_anchors": stale,
+        "store_exceptions": store_exceptions,
+    });
+    // A removal the bucket didn't confirm makes the run's object a
+    // `removal_unconfirmed` refusal, exit 3, naming each session kept; the
+    // other removals of the run stand, and are listed as ever.
+    if !outcome.unconfirmed.is_empty() {
+        report["error"] = format!(
+            "{} session(s) were kept because the bucket didn't confirm their removal; run \
+             the prune again once the bucket answers, after `koto session flush` for any whose \
+             reason is owed",
+            outcome.unconfirmed.len()
+        )
+        .into();
+        report["command"] = "session prune".into();
+        report["code"] = crate::session::RemovalUnconfirmed::CODE.into();
+        report["applied"] = false.into();
+        report["unconfirmed"] = outcome.unconfirmed.clone().into();
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
     if !outcome.failed.is_empty() {
         crate::exit::exit(EXIT_REMOVAL_FAILED);
     }
     Ok(())
+}
+
+/// Under `koto session prune --allow-store-mismatch`, make this process send
+/// no request for any scanned session whose header records another store:
+/// the bucket this process would ask isn't that session's, so its pin, its
+/// relations and its removal are read and made from this host's copy only.
+/// Reads one local header per session; no request.
+fn send_nothing_for_other_stores(graph: &Graph) {
+    if !super::write_contract::prune_allows_mismatch() {
+        return;
+    }
+    let Some(resolved) = super::store_guard::resolved_store() else {
+        return;
+    };
+    for name in graph.names() {
+        if super::store_guard::mismatch_for(&resolved, name).is_some() {
+            crate::session::store_context::set_offline_session(name);
+        }
+    }
+}
+
+/// The candidates of `verdict.remove` whose header records a store other
+/// than the one this process resolved. Without `--allow-store-mismatch`
+/// the first is refused with `store_mismatch`, exit 3, before a plan is
+/// stored or anything removed. With it, each stays in the verdict, judged
+/// by the same retention rule as any other, and this process sends no
+/// request for it (the bucket it would reach isn't the session's): its
+/// removal is this host's copy only. One whose copy here still owes its
+/// own store a required object is kept instead (rule o), since removing it
+/// would lose that write. Returns `{session, recorded, resolved}` for each
+/// one let through.
+fn judge_other_stores(base: &std::path::Path, verdict: &mut Verdict) -> Vec<serde_json::Value> {
+    let Some(resolved) = super::store_guard::resolved_store() else {
+        return Vec::new();
+    };
+    let allowed = super::write_contract::prune_allows_mismatch();
+    let mut exceptions = Vec::new();
+    let mut moved = false;
+    let mut remove = Vec::with_capacity(verdict.remove.len());
+    for entry in std::mem::take(&mut verdict.remove) {
+        let mismatch = (entry.kind == KIND_SESSION)
+            .then(|| super::store_guard::mismatch_for(&resolved, &entry.name))
+            .flatten();
+        let Some(mismatch) = mismatch else {
+            remove.push(entry);
+            continue;
+        };
+        if !allowed {
+            super::store_guard::exit_with_store_mismatch(&mismatch);
+        }
+        let owed = crate::session::owed::owed(&base.join(&entry.name));
+        if crate::session::owed::any_required(&owed) {
+            moved = true;
+            verdict.kept.push(KeptEntry {
+                name: entry.name.clone(),
+                rule: 'o',
+                detail: format!(
+                    "this host's copy owes {} writes its bucket hasn't confirmed, and \
+                     removing it would lose them",
+                    mismatch.recorded
+                ),
+                hierarchy: None,
+                pin: Default::default(),
+                relation: Default::default(),
+            });
+            continue;
+        }
+        crate::session::store_context::allow_store_mismatch_for(&entry.name);
+        crate::session::store_context::set_offline_session(&entry.name);
+        exceptions.push(json!({
+            "session": entry.name,
+            "recorded": mismatch.recorded.to_json(),
+            "resolved": mismatch.resolved.to_json(),
+        }));
+        remove.push(entry);
+    }
+    verdict.remove = remove;
+    if moved {
+        verdict.token = plan_token(&verdict.remove);
+    }
+    exceptions
+}
+
+/// Append `store_exception_recorded` (`store_mismatch`) to the log of each
+/// session of another store `verdict` removes, before anything is removed.
+fn record_store_exceptions(
+    base: &std::path::Path,
+    verdict: &Verdict,
+    exceptions: &[serde_json::Value],
+) {
+    for exception in exceptions {
+        let Some(name) = exception["session"].as_str() else {
+            continue;
+        };
+        if !verdict.remove.iter().any(|e| e.name == name) {
+            continue;
+        }
+        let store = |v: &serde_json::Value| {
+            serde_json::from_value::<crate::session::store_context::StoreRef>(v.clone()).ok()
+        };
+        let (Some(recorded), Some(resolved)) =
+            (store(&exception["recorded"]), store(&exception["resolved"]))
+        else {
+            continue;
+        };
+        if let Err(e) = super::write_contract::record_exception(
+            &base.join(name),
+            name,
+            "store_mismatch",
+            &recorded,
+            &resolved,
+        ) {
+            eprintln!("koto session prune: recording the store exception in '{name}': {e:#}");
+        }
+    }
 }
 
 /// Under the cloud backend, run the removal guard's bucket check for each
@@ -1118,6 +1266,8 @@ struct Outcome {
     removed: Vec<RemoveEntry>,
     skipped: Vec<serde_json::Value>,
     failed: Vec<serde_json::Value>,
+    /// The removals the bucket didn't confirm, each also in `failed`.
+    unconfirmed: Vec<serde_json::Value>,
 }
 
 /// Remove the verdict's entries: sessions one hierarchy at a time, each
@@ -1208,6 +1358,17 @@ fn record_result(
         Err(Refusal::Failed(error)) => outcome
             .failed
             .push(json!({"name": entry.name, "error": error})),
+        Err(Refusal::Unconfirmed(e)) => {
+            outcome
+                .failed
+                .push(json!({"name": entry.name, "error": e.to_string()}));
+            outcome.unconfirmed.push(json!({
+                "name": entry.name,
+                "reason": e.reason.as_str(),
+                "owed": e.owed,
+                "remaining": e.remaining,
+            }));
+        }
     }
 }
 
@@ -1357,6 +1518,9 @@ enum Refusal {
     /// fields.
     Pinned(crate::session::pin::Guard),
     Failed(String),
+    /// The removal couldn't be confirmed: something required was owed, or
+    /// the bucket's delete or listing failed. The local copy is kept.
+    Unconfirmed(crate::session::RemovalUnconfirmed),
 }
 
 fn lock(backend: &Backend, name: &str) -> std::result::Result<SessionLock, Refusal> {
@@ -1437,11 +1601,30 @@ fn remove_member(
         // for a later prune to retry. A bucket copy under the session's home
         // that is another session's leaves both copies, and the session is
         // skipped.
-        if let Backend::Cloud(cloud) = backend {
+        // A session of another store `--allow-store-mismatch` let through
+        // was judged by `judge_other_stores`, owed record and all (its log
+        // now owes the exception's own record), and loses this host's copy
+        // only: its bucket isn't this process's, so no request is made for
+        // it, to either.
+        let other_store = crate::session::store_context::offline_for(name);
+        if let (Backend::Cloud(cloud), false) = (backend, other_store) {
+            // Before any request: a workspace whose copy was imported on
+            // this host leaves the imported session alone (its local guard
+            // refuses), and a copy still owing the bucket a required object
+            // is the only whole one, so neither side is deleted.
+            cloud.check_removable(name).map_err(|e| {
+                match e.downcast::<crate::session::RemovalUnconfirmed>() {
+                    Ok(unconfirmed) => Refusal::Unconfirmed(unconfirmed),
+                    Err(e) => Refusal::Skipped(format!("{e:#}")),
+                }
+            })?;
             cloud.delete_remote_session_checked(name).map_err(|e| {
-                match e.downcast_ref::<crate::session::cloud::CopyNotOwn>() {
-                    Some(not_own) => Refusal::Skipped(not_own.to_string()),
-                    None => Refusal::Failed(format!("the remote copy wasn't removed: {e:#}")),
+                match e.downcast::<crate::session::cloud::CopyNotOwn>() {
+                    Ok(not_own) => Refusal::Skipped(not_own.to_string()),
+                    Err(e) => match e.downcast::<crate::session::RemovalUnconfirmed>() {
+                        Ok(unconfirmed) => Refusal::Unconfirmed(unconfirmed),
+                        Err(e) => Refusal::Failed(format!("the remote copy wasn't removed: {e:#}")),
+                    },
                 }
             })?;
         }

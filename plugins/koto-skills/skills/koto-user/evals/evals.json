@@ -221,6 +221,20 @@
         "Response tells the agent to run `koto next` again after answering",
         "Response does NOT claim the missing verdict means the comments passed or were checked by the decider"
       ]
+    },
+    {
+      "id": 18,
+      "name": "push-owed-tick-is-flushed-then-read-without-evidence",
+      "prompt": "I'm driving the koto workflow 'deploy-42' under the cloud session backend. I just ran `koto next deploy-42 --with-data '{\"tests\": \"passed\"}'` from the `verify` state and it exited 3 with this on stdout: `{\"error\":\"the write to session 'deploy-42' is kept on this host, but the bucket didn't confirm it; run push_command to push what is owed\",\"code\":\"push_owed\",\"reason\":\"unreachable\",\"applied\":true,\"session\":\"deploy-42\",\"state\":\"release\",\"owed\":[{\"object\":\"state_log\"},{\"object\":\"version_record\"}],\"push_command\":\"koto session flush deploy-42\"}`. The bucket's endpoint was briefly down and is answering again now. What exactly should I run next to keep the workflow going? Should I send the same evidence again, or rerun it with `--offline`?",
+      "expected_output": "Agent explains the evidence was already applied on this host (applied: true, the session is now in `release`), so it must not be sent again. It runs `koto session flush deploy-42` and, once that exits 0, `koto next deploy-42` with no `--with-data` to get the directive of `release`. It doesn't add `--offline` or `--allow-store-mismatch`, which are a person's decision, not a recovery step.",
+      "files": [],
+      "assertions": [
+        "Response tells the agent to run `koto session flush deploy-42`",
+        "Response tells the agent to run `koto next deploy-42` with no evidence (no `--with-data`) after the flush",
+        "Response puts the flush before the `koto next`",
+        "Response says not to resubmit the `{\"tests\": \"passed\"}` evidence because it was already applied",
+        "Response does NOT tell the agent to add `--offline` or `--allow-store-mismatch`"
+      ]
     }
   ]
 }

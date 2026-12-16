@@ -486,8 +486,10 @@ mod context_carry {
         }
     }
 
-    /// A key the rebind couldn't push to the new home is named on stderr; the
-    /// rebind itself still succeeds, and the other keys get there.
+    /// A key the rebind couldn't push to the new home is named on stderr and
+    /// owed there: the rebind is done on this host, and it exits 3 with
+    /// `push_owed` naming the key rather than reporting the move whole. The
+    /// other keys get there, and a flush once the bucket answers sends it.
     #[test]
     fn a_rebind_names_the_context_keys_it_could_not_bring() {
         let s3 = FakeS3::start(BUCKET);
@@ -508,7 +510,19 @@ mod context_carry {
             &moved,
             &["session", "rebind", name, "--to", moved.to_str().unwrap()],
         );
-        assert!(run.ok(), "rebind: {}", run.describe());
+        assert_eq!(run.code, Some(3), "rebind: {}", run.describe());
+        let object: serde_json::Value = serde_json::from_str(run.stdout.trim())
+            .unwrap_or_else(|e| panic!("rebind stdout isn't one object ({e}): {}", run.describe()));
+        assert_eq!(object["code"], "push_owed", "{object}");
+        assert_eq!(object["applied"], true, "{object}");
+        assert!(
+            object["owed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["object"] == "context" && o["key"] == "record/plan"),
+            "push_owed must name the key that didn't move: {object}"
+        );
         assert!(
             run.stderr
                 .lines()
@@ -522,6 +536,16 @@ mod context_carry {
             Some(&b"current"[..]),
             "the keys that could be pushed must reach the new home: {}",
             run.describe()
+        );
+
+        s3.clear_faults();
+        let flush = koto_in(&host, &moved, &["session", "flush", name]);
+        assert!(flush.ok(), "flush: {}", flush.describe());
+        assert_eq!(
+            s3.object(&format!("{moved_ctx}record/plan")).as_deref(),
+            Some(&b"plan"[..]),
+            "the flush must send the key the rebind owed: {}",
+            flush.describe()
         );
     }
 
