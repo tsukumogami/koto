@@ -456,3 +456,96 @@ fn a_pin_record_the_bucket_does_not_take_owes_only_the_pointers() {
         [OwedObject::class(OwedClass::Pointers)]
     );
 }
+
+// -- settle_owed --
+
+#[test]
+fn settling_with_nothing_owed_sends_no_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let s3 = FakeS3::start(BUCKET);
+    let cloud = backend(dir.path(), &s3.endpoint());
+    seed_session(dir.path(), "s", None);
+    s3.clear_requests();
+    cloud.settle_owed("s").unwrap();
+    // A session with no copy here owes nothing either.
+    cloud.settle_owed("absent").unwrap();
+    assert!(s3.requests().is_empty(), "{:?}", s3.requests());
+}
+
+#[test]
+fn settling_pushes_each_owed_class_and_leaves_nothing_owed() {
+    let dir = tempfile::tempdir().unwrap();
+    let s3 = FakeS3::start(BUCKET);
+    let cloud = backend(dir.path(), &s3.endpoint());
+    let log = seed_session(dir.path(), "s", None);
+    seed_version(&cloud, "s");
+    let session = dir.path().join("s");
+    owed::mark(&session, OwedClass::StateLog).unwrap();
+    owed::mark(&session, OwedClass::VersionRecord).unwrap();
+    cloud.settle_owed("s").unwrap();
+    assert!(
+        owed::owed(&session).is_empty(),
+        "{:?}",
+        owed::owed(&session)
+    );
+    assert_eq!(
+        s3.object(&format!("{PREFIX}/s/{}", state_file_name("s"))),
+        Some(log)
+    );
+    assert!(s3.object(&format!("{PREFIX}/s/version.json")).is_some());
+}
+
+#[test]
+fn settling_stops_at_the_first_class_that_still_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let s3 = FakeS3::start(BUCKET);
+    let cloud = backend(dir.path(), &s3.endpoint());
+    seed_session(dir.path(), "s", None);
+    seed_version(&cloud, "s");
+    let session = dir.path().join("s");
+    owed::mark(&session, OwedClass::StateLog).unwrap();
+    owed::mark(&session, OwedClass::VersionRecord).unwrap();
+    s3.fail("PUT", &format!("{PREFIX}/s/{}", state_file_name("s")), 403);
+    s3.clear_requests();
+    let failure = typed(cloud.settle_owed("s"));
+    assert_eq!(reason_of(&failure), PushReason::CredentialsRejected);
+    assert_lists(&failure, OwedClass::StateLog);
+    // The version record wasn't tried once the log failed.
+    assert!(
+        s3.requests()
+            .iter()
+            .all(|r| !r.key.ends_with("version.json")),
+        "{:?}",
+        s3.requests()
+    );
+}
+
+#[test]
+fn settling_a_record_that_does_not_parse_pushes_every_context_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let s3 = FakeS3::start(BUCKET);
+    let cloud = backend(dir.path(), &s3.endpoint());
+    seed_session(dir.path(), "s", None);
+    seed_version(&cloud, "s");
+    for key in ["a.md", "b.md"] {
+        cloud.local().add("s", key, key.as_bytes()).unwrap();
+    }
+    let session = dir.path().join("s");
+    std::fs::write(session.join(owed::OWED_RECORD_FILE), b"{not json").unwrap();
+    cloud.settle_owed("s").unwrap();
+    for key in ["a.md", "b.md"] {
+        assert_eq!(
+            s3.object(&format!("{PREFIX}/s/ctx/{key}")),
+            Some(key.as_bytes().to_vec()),
+            "{key}"
+        );
+    }
+    assert!(s3
+        .object(&format!("{PREFIX}/s/ctx/manifest.json"))
+        .is_some());
+    assert!(
+        owed::owed(&session).is_empty(),
+        "{:?}",
+        owed::owed(&session)
+    );
+}

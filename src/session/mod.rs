@@ -1097,6 +1097,43 @@ impl Backend {
         }
     }
 
+    /// Push what an earlier command left owed of `id` before this one
+    /// writes ([`cloud::CloudBackend::settle_owed`]). The local backend owes
+    /// nothing.
+    pub fn settle_owed(&self, id: &str) -> anyhow::Result<()> {
+        match self {
+            Backend::Local(_) => Ok(()),
+            Backend::Cloud(b) => b.settle_owed(id),
+        }
+    }
+
+    /// Push the optional classes `id` owes, best effort
+    /// ([`cloud::CloudBackend::settle_optional`]).
+    pub fn settle_optional(&self, id: &str) {
+        if let Backend::Cloud(b) = self {
+            b.settle_optional(id);
+        }
+    }
+
+    /// What the bucket hasn't confirmed of `id` ([`owed::owed`]), read from
+    /// this host's files only. Always empty under the local backend.
+    pub fn owed(&self, id: &str) -> Vec<owed::OwedObject> {
+        match self {
+            Backend::Local(_) => Vec::new(),
+            Backend::Cloud(b) => owed::owed(&b.session_dir(id)),
+        }
+    }
+
+    /// Whether another process pushes this process's writes to `id` (the
+    /// tick that runs it, or a write window's flush). Never under the local
+    /// backend.
+    pub fn defers_to_another(&self, id: &str) -> bool {
+        match self {
+            Backend::Local(_) => false,
+            Backend::Cloud(b) => b.defers_to_another(id),
+        }
+    }
+
     /// Close a write window on `id` (`koto session flush`): push the writes
     /// it deferred ([`batch`]) and say whether there were any. The local
     /// backend writes nothing it defers, so it has nothing to push.

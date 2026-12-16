@@ -3026,6 +3026,9 @@ impl CloudBackend {
         } else {
             return e;
         };
+        // Noted for the command that made the write, which reports it at
+        // its print whatever this push's caller does with the error.
+        crate::session::store_context::note_push_failure(id, &failure);
         anyhow::Error::new(FailedPush { failure, cause: e })
     }
 
@@ -3095,10 +3098,12 @@ impl CloudBackend {
             Err(e) => {
                 eprintln!("warning: cloud sync failed for template upload: {:#}", e);
                 owed::mark_failed(&session_dir, OwedClass::Template);
-                Err(PushFailure::Owed {
+                let failure = PushFailure::Owed {
                     reason: PushReason::in_chain(&e).unwrap_or(PushReason::Unreachable),
                     owed: owed::owed(&session_dir),
-                })
+                };
+                crate::session::store_context::note_push_failure(id, &failure);
+                Err(failure)
             }
         }
     }
@@ -3200,6 +3205,15 @@ impl CloudBackend {
             return Ok(());
         }
         self.try_clear_unopened_batch(id);
+        // A verb that only reads keeps this host's copy, which holds the
+        // batch's writes, and pushes nothing: what is owed is the next
+        // writing command's to push (it settles it before its own write).
+        if crate::session::store_context::read_only_process() && self.journal(id).is_open() {
+            if own_tick {
+                self.mark_pulled(id);
+            }
+            return Ok(());
+        }
         if self.journal(id).is_open() {
             let flushed = self.flush_pending(id);
             if let Err(e) = &flushed {
@@ -4651,12 +4665,14 @@ impl CloudBackend {
             }
             if let Err(e) = self.push_version(id) {
                 eprintln!("warning: failed to push version to S3: {}", e);
-                return Err(PushFailure::Owed {
+                let failure = PushFailure::Owed {
                     // A version file that couldn't be read sent nothing,
                     // and the bucket lacks the record all the same.
                     reason: PushReason::in_chain(&e).unwrap_or(PushReason::Unreachable),
                     owed: owed::owed(&self.local.session_dir(id)),
-                });
+                };
+                crate::session::store_context::note_push_failure(id, &failure);
+                return Err(failure);
             }
         }
         Ok(())
@@ -4697,7 +4713,7 @@ impl CloudBackend {
     /// session flush` closing the write window it runs in
     /// ([`batch::in_window_of`]), or the holder of a
     /// [`CloudBackend::defer_writes_to`] guard.
-    fn defers_to_another(&self, id: &str) -> bool {
+    pub(crate) fn defers_to_another(&self, id: &str) -> bool {
         !self.probes.read_only
             && (reentrancy::runs_inside_tick_of(id)
                 || batch::in_window_of(id)
@@ -5033,6 +5049,11 @@ impl CloudBackend {
     /// [`CloudBackend::clear_unopened_batch`] for a caller with its own work
     /// to do whatever happens: a failure is a warning.
     fn try_clear_unopened_batch(&self, id: &str) {
+        // A verb that only reads sends no write request: the next writing
+        // command clears it.
+        if crate::session::store_context::read_only_process() {
+            return;
+        }
         if let Err(e) = self.clear_unopened_batch(id) {
             eprintln!("warning: cloud sync: {:#}", e);
         }
@@ -5077,6 +5098,154 @@ impl CloudBackend {
         let was_open = self.journal(id).is_open();
         self.flush_batch(id)?;
         Ok(was_open)
+    }
+
+    /// Push what an earlier command left owed of `id`
+    /// ([`crate::session::owed::owed`]) before this one writes
+    /// (DESIGN-koto-cloud-write-integrity, Decision 3), in the order a push
+    /// sends them: an open batch whole, then owed context keys, the
+    /// manifest, the state log, the template and the version record.
+    ///
+    /// Nothing owed reads local files only and sends no request, so a
+    /// command with nothing owed costs what it did before. The first class
+    /// that still fails stops the settle: each class is tried once, so an
+    /// outage costs at most one failed request per class. A record that
+    /// can't be read stands for every required class, and since it can't
+    /// say which context keys are owed, every key this host holds goes up.
+    /// Optional classes are left to [`CloudBackend::settle_optional`].
+    ///
+    /// The error carries the typed failure ([`PushFailure::of`]) when the
+    /// bucket's answer gave one, with what is still owed; a refusal (the
+    /// session imported elsewhere, rebound or superseded) is returned as it
+    /// is.
+    pub fn settle_owed(&self, id: &str) -> anyhow::Result<()> {
+        let dir = self.local.session_dir(id);
+        if !dir.is_dir() || !owed::any_required(&owed::owed(&dir)) {
+            return Ok(());
+        }
+        self.refuse_if_read_only(&format!("settling what '{}' owes the bucket", id))?;
+        if self.journal(id).is_open() {
+            self.flush_batch(id)?;
+        }
+        let still = |class: OwedClass| owed::owed(&dir).iter().any(|o| o.object == class);
+        let withheld = self.withheld_keys(id);
+        let home = self.home(id);
+        // A record that can't be read is first written back as what it
+        // stands for, so each push below can confirm its class; with the
+        // context keys' record unreadable, every key this host holds is
+        // listed, since which ones are owed is unknown.
+        let held: Vec<(String, String)> = self
+            .local
+            .read_manifest(id)
+            .unwrap_or_default()
+            .keys
+            .keys()
+            .filter(|k| !is_host_local_key(k) && !is_pin_record_key(k))
+            .filter_map(|k| {
+                let data = std::fs::read(dir.join("ctx").join(k)).ok()?;
+                Some((k.clone(), sync_stamp::sha256_hex(&data)))
+            })
+            .collect();
+        owed::rewrite_damaged(&dir, &held)?;
+        if still(OwedClass::Context) {
+            let missed = sync::push_owed_typed(&self.local, &self.bucket, &home, id, &withheld);
+            if let Some((key, why, reason)) = missed.into_iter().next() {
+                let failure = PushFailure::Owed {
+                    reason: reason.unwrap_or(PushReason::Unreachable),
+                    owed: owed::owed(&dir),
+                };
+                crate::session::store_context::note_push_failure(id, &failure);
+                return Err(anyhow::Error::new(FailedPush {
+                    failure,
+                    cause: anyhow::anyhow!(
+                        "cloud sync: context key '{}' of session '{}' is still owed to the \
+                         bucket: {}",
+                        key,
+                        id,
+                        why
+                    ),
+                }));
+            }
+        }
+        if still(OwedClass::ContextManifest) {
+            self.refuse_if_read_only(&format!("settling the manifest of '{}'", id))?;
+            let manifest_key = format!("{}/{}/ctx/manifest.json", home, id);
+            let settled =
+                sync::settle_manifest(&self.bucket, &dir, &home, &manifest_key, &withheld, true);
+            self.manifest_cache.invalidate();
+            self.forget_probe(id);
+            settled.map_err(|e| self.push_failed(id, e))?;
+        }
+        if still(OwedClass::StateLog) {
+            self.strict_push_state(id)?;
+        }
+        if still(OwedClass::Template) {
+            let template_path = self.local.read_events(id).ok().and_then(|(_, events)| {
+                events.into_iter().find_map(|e| match e.payload {
+                    crate::engine::types::EventPayload::WorkflowInitialized {
+                        template_path,
+                        ..
+                    } if !template_path.is_empty() => Some(template_path),
+                    _ => None,
+                })
+            });
+            match template_path {
+                Some(path) => self
+                    .push_template(id, &path)
+                    .map_err(|failure| self.typed_failure(failure, "the template upload failed"))?,
+                // A log that names no template has none to send.
+                None => owed::clear(&dir, OwedClass::Template)?,
+            }
+        }
+        if still(OwedClass::VersionRecord) {
+            // The version record is listed beside every other required
+            // class; only one the record names on its own needs a PUT here.
+            if owed::pending(&dir, OwedClass::VersionRecord).is_some() {
+                self.push_version(id).map_err(|e| self.push_failed(id, e))?;
+            }
+        }
+        let left = owed::owed(&dir);
+        if owed::any_required(&left) {
+            let failure = PushFailure::Owed {
+                reason: PushReason::Unreachable,
+                owed: left,
+            };
+            crate::session::store_context::note_push_failure(id, &failure);
+            return Err(self.typed_failure(failure, "the bucket didn't confirm every object"));
+        }
+        Ok(())
+    }
+
+    /// Push the optional classes `id` owes ([`OwedClass::Summary`],
+    /// [`OwedClass::NameIndex`], [`OwedClass::Pointers`]), once each. A
+    /// failure leaves the class owed and is never the command's error: the
+    /// session is in the bucket without them.
+    pub fn settle_optional(&self, id: &str) {
+        let dir = self.local.session_dir(id);
+        if self.probes.read_only || !dir.is_dir() {
+            return;
+        }
+        let owed = owed::owed(&dir);
+        let has = |class: OwedClass| owed.iter().any(|o| o.object == class);
+        if has(OwedClass::Summary) {
+            self.put_owed_summary(id);
+        }
+        if has(OwedClass::NameIndex) {
+            if let Err(e) = self.write_entry(id, &self.home(id)) {
+                eprintln!("warning: cloud sync: {:#}", e);
+            }
+        }
+        if has(OwedClass::Pointers) {
+            self.carry_pin_records(id);
+        }
+    }
+
+    /// `failure` as the error a push returns, its cause a fixed `what`.
+    fn typed_failure(&self, failure: PushFailure, what: &str) -> anyhow::Error {
+        anyhow::Error::new(FailedPush {
+            failure,
+            cause: anyhow::anyhow!("cloud sync: {what}"),
+        })
     }
 
     /// [`CloudBackend::flush_pending`] without the exemption for a process
@@ -5286,7 +5455,9 @@ impl CloudBackend {
         if !journal.is_open() {
             return None;
         }
-        if !self.defers(session) {
+        // A verb that only reads keeps the batch's keys local rather than
+        // pushing them: it sends no write request.
+        if !self.defers(session) && !crate::session::store_context::read_only_process() {
             match self.flush_pending(session) {
                 Ok(()) => return None,
                 Err(e) => eprintln!("warning: cloud sync: {:#}", e),
@@ -10264,10 +10435,12 @@ fn print_state_push_error(e: &anyhow::Error) {
 }
 
 /// [`CloudBackend::push_state_after_write`]'s result with an owed push
-/// failure set aside: printed as the warning a failed push has always
-/// printed, and not the write's error. A conflict and every refusal stay
-/// errors, as before. This is where a later change acts on the failure
-/// instead (DESIGN-koto-cloud-write-integrity, phase 5).
+/// failure set aside: the write is in this host's copy, so it isn't the
+/// write's error. The failure was noted for the command when it was typed
+/// ([`crate::session::store_context::note_push_failure`]), and the command
+/// reports it, with what is owed, where it prints its answer; the stderr
+/// line is for a person reading along. A conflict and every refusal stay
+/// errors, as before.
 fn discard_owed(result: anyhow::Result<()>) -> anyhow::Result<()> {
     match result {
         Err(e) if matches!(PushFailure::of(&e), Some(PushFailure::Owed { .. })) => {
@@ -11121,10 +11294,10 @@ mod tests {
         assert!(backend.cleanup("ghost").is_ok());
     }
 
-    // -- SessionBackend: init_state_file delegates to local, sync is non-fatal --
+    // -- SessionBackend: init_state_file keeps the local init and notes what the bucket is owed --
 
     #[test]
-    fn init_state_file_delegates_to_local_and_tolerates_s3_failure() {
+    fn init_state_file_keeps_the_local_init_and_notes_the_unconfirmed_push() {
         use crate::engine::types::{Event, EventPayload};
 
         let tmp = TempDir::new().unwrap();
@@ -11173,15 +11346,32 @@ mod tests {
             idempotency_hash: None,
         }];
 
-        // S3 push will fail (unreachable endpoint) but the call should
-        // still succeed because local write committed.
+        // The push fails (unreachable endpoint). The local init stands, the
+        // log and template are owed, and the failure is noted, typed, for
+        // the command to report in place of its answer.
         backend
             .init_state_file("wf", header.clone(), events)
             .unwrap();
         assert!(backend.exists("wf"));
-
         let got = backend.read_header("wf").unwrap();
         assert_eq!(got.workflow, "wf");
+        let owed = owed::owed(&tmp.path().join("wf"));
+        for class in [
+            OwedClass::StateLog,
+            OwedClass::Template,
+            OwedClass::VersionRecord,
+        ] {
+            assert!(
+                owed.contains(&owed::OwedObject::class(class)),
+                "{class:?} not in {owed:?}"
+            );
+        }
+        assert_eq!(
+            crate::session::store_context::noted_push_failure("wf"),
+            Some(crate::session::store_context::NotedPush::Owed(
+                PushReason::Unreachable
+            ))
+        );
     }
 
     #[test]
@@ -11471,38 +11661,63 @@ mod tests {
     // context_key and manifest_key construction is tested indirectly through
     // sync module functions that build the same S3 key format.
 
-    // -- Non-fatal S3 errors: sync methods don't panic --
+    // -- Failed S3 requests: the local copy stands, a failed push is owed and noted --
 
     #[test]
-    fn sync_push_state_non_fatal_on_missing_file() {
+    fn sync_push_state_with_no_state_file_owes_and_notes_nothing() {
         let tmp = TempDir::new().unwrap();
         let backend = test_cloud_backend(tmp.path());
-        // No state file exists, should silently return.
+        // No state file exists: nothing to push, so nothing is owed.
         backend.sync_push_state("nonexistent");
+        assert!(owed::owed(&tmp.path().join("nonexistent")).is_empty());
+        assert_eq!(
+            crate::session::store_context::noted_push_failure("nonexistent"),
+            None
+        );
     }
 
     #[test]
-    fn sync_push_state_non_fatal_on_s3_failure() {
+    fn sync_push_state_on_s3_failure_owes_the_log_and_notes_the_failure() {
         let tmp = TempDir::new().unwrap();
         let backend = test_cloud_backend(tmp.path());
         write_state_file(tmp.path(), "wf", "2026-01-01T00:00:00Z");
-        // S3 upload will fail (unreachable endpoint), should not panic.
+        let path = tmp.path().join("wf").join(state_file_name("wf"));
+        let before = std::fs::read(&path).unwrap();
+        // The upload fails (unreachable endpoint): the local log is kept as
+        // it was, the log is owed, and the failure is noted, typed.
         backend.sync_push_state("wf");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let owed = owed::owed(&tmp.path().join("wf"));
+        assert!(
+            owed.contains(&owed::OwedObject::class(OwedClass::StateLog)),
+            "{owed:?}"
+        );
+        assert_eq!(
+            crate::session::store_context::noted_push_failure("wf"),
+            Some(crate::session::store_context::NotedPush::Owed(
+                PushReason::Unreachable
+            ))
+        );
     }
 
     #[test]
-    fn sync_delete_session_non_fatal_on_s3_failure() {
+    fn sync_delete_session_on_s3_failure_owes_nothing() {
         let tmp = TempDir::new().unwrap();
         let backend = test_cloud_backend(tmp.path());
-        // S3 list will fail, should not panic.
+        // The listing fails; a delete is no push, so nothing is owed or noted.
         backend.sync_delete_session("wf", &backend.delete_target("wf"));
+        assert!(owed::owed(&tmp.path().join("wf")).is_empty());
+        assert_eq!(
+            crate::session::store_context::noted_push_failure("wf"),
+            None
+        );
     }
 
     #[test]
-    fn sync_push_context_non_fatal_on_missing_file() {
+    fn sync_push_context_with_no_file_owes_nothing() {
         let tmp = TempDir::new().unwrap();
         let backend = test_cloud_backend(tmp.path());
-        // No file, should silently return.
+        // No file: nothing goes up, so nothing is owed.
         sync::push_context_key(
             &backend.local,
             &backend.bucket,
@@ -11511,12 +11726,13 @@ mod tests {
             "missing.md",
             &backend.manifest_cache,
         );
+        assert!(owed::owed(&tmp.path().join("sess")).is_empty());
     }
 
-    // -- Sync: pull is non-fatal when S3 is unreachable --
+    // -- Sync: a pull from an unreachable bucket keeps the local copy --
 
     #[test]
-    fn sync_pull_non_fatal_on_s3_failure() {
+    fn sync_pull_on_s3_failure_keeps_the_local_copy() {
         let tmp = TempDir::new().unwrap();
         let backend = test_cloud_backend(tmp.path());
         fs::create_dir_all(tmp.path().join("sess")).unwrap();
@@ -11589,13 +11805,13 @@ mod tests {
         }
     }
 
-    // -- Sync: delete is non-fatal when S3 is unreachable --
+    // -- Sync: a context delete against an unreachable bucket --
 
     #[test]
-    fn sync_delete_context_non_fatal_on_s3_failure() {
+    fn sync_delete_context_on_s3_failure_returns() {
         let tmp = TempDir::new().unwrap();
         let backend = test_cloud_backend(tmp.path());
-        // S3 delete will fail, should not panic.
+        // The delete fails; nothing is owed or noted for it.
         sync::delete_context_key(
             &backend.local,
             &backend.bucket,
@@ -11603,6 +11819,11 @@ mod tests {
             "sess",
             "gone.md",
             &backend.manifest_cache,
+        );
+        assert!(owed::owed(&tmp.path().join("sess")).is_empty());
+        assert_eq!(
+            crate::session::store_context::noted_push_failure("sess"),
+            None
         );
     }
 

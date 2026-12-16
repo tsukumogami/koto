@@ -195,6 +195,78 @@ impl Drop for TestStoreGuard {
     }
 }
 
+/// A push failure this process noted for a session
+/// (DESIGN-koto-cloud-write-integrity, Decision 3): what the command that
+/// made the write reports once it reaches its print, in place of its own
+/// answer. Only the kind travels here, never an error's text, so nothing a
+/// bucket said can reach stdout through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotedPush {
+    /// The bucket couldn't be reached or refused the credentials.
+    Owed(crate::session::cloud::PushReason),
+    /// Another host wrote the session first.
+    Conflict,
+}
+
+type NotedMap = std::collections::HashMap<String, NotedPush>;
+
+#[cfg(not(test))]
+fn with_noted<R>(f: impl FnOnce(&mut NotedMap) -> R) -> R {
+    // Process-wide: a push can run on a worker thread of the write.
+    static NOTED: std::sync::Mutex<Option<NotedMap>> = std::sync::Mutex::new(None);
+    let mut guard = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(NotedMap::new))
+}
+
+// Per thread under test, so unit tests running side by side in one process
+// never read each other's failures.
+#[cfg(test)]
+thread_local! {
+    static TEST_NOTED: std::cell::RefCell<NotedMap> = std::cell::RefCell::new(NotedMap::new());
+}
+
+#[cfg(test)]
+fn with_noted<R>(f: impl FnOnce(&mut NotedMap) -> R) -> R {
+    TEST_NOTED.with(|c| f(&mut c.borrow_mut()))
+}
+
+/// Note that a push of `session` failed with `failure`. A conflict wins over
+/// an owed failure, since resolving it is what the caller must do first;
+/// otherwise the first failure noted stands.
+pub fn note_push_failure(session: &str, failure: &crate::session::cloud::PushFailure) {
+    use crate::session::cloud::PushFailure;
+    let noted = match failure {
+        PushFailure::Owed { reason, .. } => NotedPush::Owed(*reason),
+        PushFailure::Conflict { .. } => NotedPush::Conflict,
+    };
+    with_noted(|map| match map.get(session) {
+        Some(NotedPush::Conflict) => {}
+        Some(NotedPush::Owed(_)) if noted != NotedPush::Conflict => {}
+        _ => {
+            map.insert(session.to_string(), noted);
+        }
+    });
+}
+
+/// The push failure this process noted for `session`, if any.
+pub fn noted_push_failure(session: &str) -> Option<NotedPush> {
+    with_noted(|map| map.get(session).copied())
+}
+
+/// Whether this process runs a verb that only reads
+/// ([`set_read_only_process`]): a read then never pushes a batch another
+/// command left open, so a reader sends no write request.
+pub fn read_only_process() -> bool {
+    READ_ONLY_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Record that this process runs a verb that only reads.
+pub fn set_read_only_process() {
+    READ_ONLY_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+static READ_ONLY_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether a write by a process on `resolved` to a session recorded on
 /// `recorded` is allowed, by the table in this module's header.
 pub fn allowed(recorded: &StoreRef, resolved: &StoreRef) -> bool {
@@ -327,6 +399,27 @@ mod tests {
             serde_json::json!({"kind": "cloud", "bucket": "b"})
         );
         assert_eq!(json["resolved"], serde_json::json!({"kind": "local"}));
+    }
+
+    #[test]
+    fn a_noted_conflict_wins_over_an_owed_failure_and_the_first_owed_stands() {
+        use crate::session::cloud::{PushFailure, PushReason};
+        let owed = |reason| PushFailure::Owed {
+            reason,
+            owed: Vec::new(),
+        };
+        assert_eq!(noted_push_failure("n1"), None);
+        note_push_failure("n1", &owed(PushReason::CredentialsRejected));
+        note_push_failure("n1", &owed(PushReason::Unreachable));
+        assert_eq!(
+            noted_push_failure("n1"),
+            Some(NotedPush::Owed(PushReason::CredentialsRejected))
+        );
+        note_push_failure("n1", &PushFailure::Conflict { owed: Vec::new() });
+        note_push_failure("n1", &owed(PushReason::Unreachable));
+        assert_eq!(noted_push_failure("n1"), Some(NotedPush::Conflict));
+        // Kept per session.
+        assert_eq!(noted_push_failure("n2"), None);
     }
 
     #[test]

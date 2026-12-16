@@ -449,6 +449,23 @@ pub fn push_owed(
     session: &str,
     withheld: &[String],
 ) -> Vec<(String, String)> {
+    push_owed_typed(local, bucket, prefix, session, withheld)
+        .into_iter()
+        .map(|(key, why, _)| (key, why))
+        .collect()
+}
+
+/// [`push_owed`], each key that stays owed also carrying the reason the
+/// bucket's answer gave, when a request failed
+/// ([`crate::session::cloud::PushReason`]); `None` for a failure no request
+/// made.
+pub fn push_owed_typed(
+    local: &LocalBackend,
+    bucket: &Bucket,
+    prefix: &str,
+    session: &str,
+    withheld: &[String],
+) -> Vec<(String, String, Option<crate::session::cloud::PushReason>)> {
     use crate::session::sync_stamp::{clear_owed, forget_owed, sha256_hex, OwedKeys};
     let dir = local.session_dir(session);
     let owed = match OwedKeys::load(&dir) {
@@ -457,6 +474,7 @@ pub fn push_owed(
             return vec![(
                 crate::session::sync_stamp::OWED_FILE.to_string(),
                 format!("{e:#}"),
+                None,
             )]
         }
     };
@@ -470,7 +488,7 @@ pub fn push_owed(
             || crate::session::context::is_pin_record_key(&key)
         {
             if let Err(e) = forget_owed(&dir, &key) {
-                missed.push((key, format!("{e:#}")));
+                missed.push((key, format!("{e:#}"), None));
             }
             continue;
         }
@@ -481,12 +499,12 @@ pub fn push_owed(
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Err(e) = forget_owed(&dir, &key) {
-                    missed.push((key, format!("{e:#}")));
+                    missed.push((key, format!("{e:#}"), None));
                 }
                 continue;
             }
             Err(e) => {
-                missed.push((key, format!("reading it failed: {e}")));
+                missed.push((key, format!("reading it failed: {e}"), None));
                 continue;
             }
         };
@@ -501,7 +519,7 @@ pub fn push_owed(
                 let cleared = clear_owed(&dir, &key, &sha256_hex(&data))
                     .and_then(|()| clear_owed(&dir, &key, &marked));
                 if let Err(e) = cleared {
-                    missed.push((key, format!("{e:#}")));
+                    missed.push((key, format!("{e:#}"), None));
                 }
             }
             Err(e) => {
@@ -509,6 +527,7 @@ pub fn push_owed(
                 missed.push((
                     key,
                     crate::session::cloud::without_url_userinfo(&e.to_string()),
+                    Some(crate::session::cloud::PushReason::of(&e)),
                 ));
                 if transient {
                     break;
@@ -516,7 +535,9 @@ pub fn push_owed(
             }
         }
     }
-    missed.extend(keys.map(|(key, _)| (key, "an earlier owed upload failed first".to_string())));
+    missed.extend(
+        keys.map(|(key, _)| (key, "an earlier owed upload failed first".to_string(), None)),
+    );
     missed
 }
 

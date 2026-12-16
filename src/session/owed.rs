@@ -243,6 +243,37 @@ fn change(dir: &Path, f: impl FnOnce(&mut Record)) -> anyhow::Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
+/// Rewrite a record in `dir` that can't be read as the one it stands for:
+/// every required class owed, under fresh marks a push can confirm. Since
+/// neither damaged record can say which context keys are owed, each of
+/// `keys` (key, SHA-256 of this host's copy) is then listed owed, so a
+/// settle pushes every key the session holds. Returns whether a record was
+/// damaged; records that read are left as they are.
+pub fn rewrite_damaged(dir: &Path, keys: &[(String, String)]) -> anyhow::Result<bool> {
+    let record_damaged = dir.join(OWED_RECORD_FILE).exists() && Record::load(dir).is_err();
+    let keys_damaged = crate::session::sync_stamp::OwedKeys::load(dir).is_err();
+    if !record_damaged && !keys_damaged {
+        return Ok(false);
+    }
+    // `change` writes a damaged record back as every required class.
+    change(dir, |_| {})?;
+    if keys_damaged {
+        let path = dir.join(crate::session::sync_stamp::OWED_FILE);
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    for (key, hash) in keys {
+        crate::session::sync_stamp::mark_owed(dir, key, hash)?;
+    }
+    // The manifest that lists them goes up after them.
+    mark(dir, OwedClass::ContextManifest)?;
+    Ok(true)
+}
+
+/// Whether `owed` lists a required class: what fails a writing command.
+pub fn any_required(owed: &[OwedObject]) -> bool {
+    owed.iter().any(|o| o.object.required())
+}
+
 /// Everything the bucket hasn't confirmed of the session whose local
 /// directory is `dir`, read from local files only, in class order:
 ///
