@@ -23,6 +23,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+// Gives this test process a HOME of its own (tests/test_home_env.rs checks
+// every test crate does).
+#[path = "support/test_home.rs"]
+mod test_home;
+
 /// The integration tests of the units that introduced the codes: the
 /// configuration fix, the store check, the owed record, the failing command,
 /// the version record and the confirmed removal. Every code these assert is
