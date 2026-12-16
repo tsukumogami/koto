@@ -42,6 +42,17 @@ pub struct TypedTurn {
 }
 
 impl Prompt {
+    /// The kind of evidence behind the answer, as readers print it:
+    /// `typed-turn` for a reply the person typed in the session, `prompt`
+    /// for a pick at a question prompt.
+    pub fn evidence(&self) -> &'static str {
+        if self.typed.is_some() {
+            "typed-turn"
+        } else {
+            "prompt"
+        }
+    }
+
     /// The call position as a pointer prints it.
     pub fn display(&self) -> String {
         format!("{}/{}/{}", self.harness, self.call, self.position)

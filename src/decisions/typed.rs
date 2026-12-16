@@ -15,7 +15,13 @@
 //! an entry labelled as typed by a person, placed after the session's
 //! opening turn (so never a dispatch brief, which carries the same label),
 //! dated within [`TURN_WINDOW`] of now and after the question was raised,
-//! and its text must hash to the digest given. A turn carrying any label
+//! and its text must hash to the digest given. The session's message the
+//! person replied to, the assistant text between the entry before the turn
+//! and the turn, must name the question by its prompt header (`#` and
+//! eleven hex digits, [`super::prompt::tag`]) or its full identity: a reply
+//! answers only a question put to the person in the message they replied
+//! to, and one reply answers several questions only when that message named
+//! each. A turn carrying any label
 //! the harness gives to text no person typed (a background notice, a
 //! scheduled wake-up, another session's message, a hook's row, a harness
 //! notice) is refused.
@@ -124,6 +130,8 @@ pub enum Check {
     Window,
     /// The turn started before the question was raised.
     Time,
+    /// The message the person replied to doesn't name the question.
+    Unnamed,
     /// The turn's text doesn't hash to the digest given.
     Digest,
     /// The words given aren't the turn's whole typed text.
@@ -136,6 +144,8 @@ pub enum Check {
     Shape,
     /// An earlier answer to this question already cites this turn.
     Reused,
+    /// The typed text holds something shaped like a secret.
+    Secret,
 }
 
 impl Check {
@@ -150,12 +160,14 @@ impl Check {
             Check::Opening => "opening",
             Check::Window => "window",
             Check::Time => "time",
+            Check::Unnamed => "named",
             Check::Digest => "digest",
             Check::Words => "words",
             Check::Option => "option",
             Check::Content => "content",
             Check::Shape => "shape",
             Check::Reused => "turn-reused",
+            Check::Secret => "secret",
         }
     }
 
@@ -182,6 +194,11 @@ impl Check {
             }
             Check::Window => "the turn did not start within the last 15 minutes",
             Check::Time => "the turn started before the question was raised",
+            Check::Unnamed => {
+                "the session's message the person replied to doesn't name the question by its \
+                 prompt header (#<11 hex digits>) or its identity, so the reply isn't shown to \
+                 answer it"
+            }
             Check::Digest => "the turn's typed text does not hash to the digest given",
             Check::Words => {
                 "the words given are not the turn's whole typed text; give the person's own \
@@ -191,6 +208,10 @@ impl Check {
             Check::Content => "the question has no stored content holding its option labels",
             Check::Shape => "the record's shape is not recognized",
             Check::Reused => "an earlier answer to this question already cites this turn",
+            Check::Secret => {
+                "the typed text holds something shaped like a secret (a token or a private key), \
+                 which an answer would store and sync"
+            }
         }
     }
 
@@ -207,6 +228,32 @@ impl Check {
             lock_held: None,
         }
     }
+}
+
+/// The secret shapes a typed reply is refused for: the same list
+/// shirabe refuses question content for. The match is never returned.
+const SECRET_SHAPES: [&str; 6] = [
+    r"gh[pousr]_[A-Za-z0-9]{20,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"sk-ant-[A-Za-z0-9_-]{10,}",
+    r"AKIA[0-9A-Z]{16}",
+    r"xox[abprs]-[A-Za-z0-9-]{10,}",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+];
+
+/// Whether `text` holds something shaped like a secret.
+pub fn holds_secret(text: &str) -> bool {
+    use std::sync::OnceLock;
+    static SHAPES: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    SHAPES
+        .get_or_init(|| {
+            SECRET_SHAPES
+                .iter()
+                .map(|p| regex::Regex::new(p).expect("a secret shape compiles"))
+                .collect()
+        })
+        .iter()
+        .any(|re| re.is_match(text))
 }
 
 /// The digest of a turn's typed text: `sha256:` and the hex SHA-256 of its
@@ -239,6 +286,23 @@ pub fn entry_text(e: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether `message` names the question `identity`: holds its prompt
+/// header or the identity itself, with no id character running on either
+/// side.
+pub fn names(message: &str, identity: &str) -> bool {
+    let header = super::prompt::tag(identity);
+    bounded(message, &header) || bounded(message, identity)
+}
+
+fn bounded(hay: &str, needle: &str) -> bool {
+    let joins = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/');
+    !needle.is_empty()
+        && hay.match_indices(needle).any(|(i, _)| {
+            !hay[..i].chars().next_back().is_some_and(joins)
+                && !hay[i + needle.len()..].chars().next().is_some_and(joins)
+        })
 }
 
 /// How an entry of the turn is labelled.
@@ -301,13 +365,16 @@ pub struct Found {
 /// harness session `observed` at `now`, against the record under `root`,
 /// and return the turn's time and typed text. `recorded` is the harness
 /// session koto last recorded driving the answering koto session, when it
-/// holds one; `asked` is when the question was raised.
+/// holds one; `identity` is the question's and `asked` is when it was
+/// raised.
+#[allow(clippy::too_many_arguments)]
 pub fn verify(
     root: Option<&Path>,
     observed: Option<&str>,
     recorded: Option<&str>,
     pointer: &Pointer,
     digest_given: &str,
+    identity: &str,
     asked: Option<SystemTime>,
     now: SystemTime,
 ) -> Result<Found, Check> {
@@ -331,17 +398,17 @@ pub fn verify(
         return Err(Check::Latest);
     }
     let mut typed = Vec::new();
-    for e in &scan.entries {
+    for (e, replied) in &scan.entries {
         let restated =
             str_field(e, "turnPromptId").is_some_and(|t| Some(t) != str_field(e, "promptId"));
         match label(e) {
             Label::None => {}
             Label::Other => return Err(Check::NotTyped),
             Label::Typed if restated => return Err(Check::Opening),
-            Label::Typed => typed.push(e),
+            Label::Typed => typed.push((e, replied)),
         }
     }
-    let start = match typed.as_slice() {
+    let (start, replied) = match typed.as_slice() {
         [] => return Err(Check::NotTyped),
         [one] => *one,
         _ => return Err(Check::Shape),
@@ -375,6 +442,9 @@ pub fn verify(
     if digest(&text) != digest_given {
         return Err(Check::Digest);
     }
+    if !names(replied, identity) {
+        return Err(Check::Unnamed);
+    }
     Ok(Found {
         at: at.to_string(),
         text,
@@ -383,8 +453,9 @@ pub fn verify(
 
 /// What one pass over the record finds.
 struct Scan {
-    /// The user entries of the turn in the session's own conversation.
-    entries: Vec<Value>,
+    /// The user entries of the turn in the session's own conversation, each
+    /// with the assistant text between the entry before it and it.
+    entries: Vec<(Value, String)>,
     /// Whether a subagent's entry carries the turn's id.
     sidechain: bool,
     /// The id of the record's latest turn.
@@ -392,7 +463,9 @@ struct Scan {
 }
 
 /// Stream the record once: every user entry outside a sidechain and a
-/// compaction summary moves the latest turn, and those of `turn` are kept.
+/// compaction summary moves the latest turn, and those of `turn` are kept
+/// with the assistant text the session wrote since the user entry before
+/// (a harness row or a meta entry doesn't count as one).
 /// A line holding a user entry that isn't valid JSON, and a line or record
 /// past the limits a prompt's read keeps, fail the `shape` check.
 fn scan(path: &Path, turn: &str) -> Result<Scan, Check> {
@@ -408,6 +481,8 @@ fn scan(path: &Path, turn: &str) -> Result<Scan, Check> {
         latest: None,
     };
     let needle: &[u8] = br#""type":"user""#;
+    let spoke: &[u8] = br#""type":"assistant""#;
+    let mut since: Vec<String> = Vec::new();
     loop {
         line.clear();
         let n = (&mut reader)
@@ -420,12 +495,22 @@ fn scan(path: &Path, turn: &str) -> Result<Scan, Check> {
         if line.len() > MAX_RECORD_LINE_BYTES && line.last() != Some(&b'\n') {
             return Err(Check::Shape);
         }
-        if !line.windows(needle.len()).any(|w| w == needle) {
+        let user = line.windows(needle.len()).any(|w| w == needle);
+        if !user && !line.windows(spoke.len()).any(|w| w == spoke) {
             continue;
         }
         let Ok(e) = serde_json::from_slice::<Value>(&line) else {
-            return Err(Check::Shape);
+            if user {
+                return Err(Check::Shape);
+            }
+            continue;
         };
+        if str_field(&e, "type") == Some("assistant") {
+            if !is_true(&e, "isSidechain") {
+                since.extend(entry_text(&e));
+            }
+            continue;
+        }
         if str_field(&e, "type") != Some("user") || is_true(&e, "isCompactSummary") {
             continue;
         }
@@ -439,12 +524,19 @@ fn scan(path: &Path, turn: &str) -> Result<Scan, Check> {
         if e.get("isSidechain") != Some(&Value::Bool(false)) {
             return Err(Check::Shape);
         }
+        let replied = since.join("\n");
+        let row = str_field(&e, "rowSource") == Some("hook")
+            || is_true(&e, "hookText")
+            || is_true(&e, "isMeta");
+        if !row {
+            since.clear();
+        }
         let Some(id) = id.filter(|i| !i.is_empty()) else {
             continue;
         };
         out.latest = Some(id.to_string());
         if ours {
-            out.entries.push(e);
+            out.entries.push((e, replied));
         }
     }
     Ok(out)

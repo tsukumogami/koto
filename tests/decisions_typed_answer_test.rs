@@ -108,6 +108,17 @@ impl Env {
     }
 
     fn run_h(&self, harness: Option<&str>, args: &[&str]) -> Out {
+        self.run_full(harness, args, &[], None)
+    }
+
+    fn run_full(
+        &self,
+        harness: Option<&str>,
+        args: &[&str],
+        env: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> Out {
+        use std::io::Write;
         let mut cmd = koto_command::koto_std();
         for name in CLEARED_ENV {
             cmd.env_remove(name);
@@ -120,7 +131,25 @@ impl Env {
         cmd.env("KOTO_HOME", self.root.join("home"));
         cmd.env("KOTO_SESSIONS_BASE", self.root.join("sessions"));
         cmd.args(args);
-        let output = cmd.output().unwrap();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let output = match stdin {
+            None => cmd.output().unwrap(),
+            Some(text) => {
+                cmd.stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let mut child = cmd.spawn().unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(text.as_bytes())
+                    .unwrap();
+                child.wait_with_output().unwrap()
+            }
+        };
         Out {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -146,6 +175,11 @@ impl Env {
 
     /// Raise a question to `recipient` with stored content.
     fn raise_to(&self, recipient: &str) -> String {
+        self.raise_in(RAISER, recipient)
+    }
+
+    /// Raise a question in `raiser` to `recipient` with stored content.
+    fn raise_in(&self, raiser: &str, recipient: &str) -> String {
         let recipient = format!("recipient={recipient}");
         let labels: Vec<String> = LABELS.iter().map(|l| l.to_string()).collect();
         let content = fx::content(QUESTION, &labels);
@@ -154,7 +188,7 @@ impl Env {
             .ok(&[
                 "decisions",
                 "record",
-                RAISER,
+                raiser,
                 "--kind",
                 "escalate",
                 "--outcome",
@@ -180,7 +214,7 @@ impl Env {
             "decisions",
             "content",
             "write",
-            RAISER,
+            raiser,
             &id,
             "--file",
             file.to_str().unwrap(),
@@ -190,11 +224,28 @@ impl Env {
 
     /// Answer question `id` from turn `turn` with `extra` flags.
     fn answer(&self, id: &str, by: &str, turn: &str, digest: &str, extra: &[&str]) -> Out {
+        self.answer_with(RAISER, id, by, turn, digest, extra, &[], None)
+    }
+
+    /// Answer question `id` raised in `raiser`, with `env` set and `stdin`
+    /// piped in when given.
+    #[allow(clippy::too_many_arguments)]
+    fn answer_with(
+        &self,
+        raiser: &str,
+        id: &str,
+        by: &str,
+        turn: &str,
+        digest: &str,
+        extra: &[&str],
+        env: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> Out {
         let typed = format!("{}/{turn}", fx::harness());
         let mut args = vec![
             "decisions",
             "answer",
-            RAISER,
+            raiser,
             id,
             "--in",
             ANSWERER,
@@ -206,7 +257,7 @@ impl Env {
             digest,
         ];
         args.extend_from_slice(extra);
-        self.run_h(Some(fx::harness().as_str()), &args)
+        self.run_full(Some(fx::harness().as_str()), &args, env, stdin)
     }
 
     fn entries(&self) -> usize {
@@ -227,6 +278,31 @@ impl Env {
         }
         let ctx = self.root.join("sessions").join(ANSWERER).join("ctx/koto");
         count(&ctx.join("aimed")) + count(&ctx.join("decisions"))
+    }
+
+    /// The prompt header of question `id` in the raiser: the `#id` a
+    /// message putting it to the owner names.
+    fn header(&self, id: &str) -> String {
+        self.header_in(RAISER, id)
+    }
+
+    fn header_in(&self, session: &str, id: &str) -> String {
+        self.ok(&["decisions", "show", session, id]).json()["prompt_header"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no prompt_header for {session}:{id}"))
+            .to_string()
+    }
+
+    /// The lines this host's verified-here note holds for the answerer.
+    fn notes(&self) -> usize {
+        std::fs::read_to_string(
+            self.root
+                .join("sessions")
+                .join(ANSWERER)
+                .join("koto-verified-here"),
+        )
+        .map(|t| t.lines().count())
+        .unwrap_or(0)
     }
 
     fn open_to_owner(&self) -> usize {
@@ -263,9 +339,29 @@ fn typed_labels() -> Value {
     json!({"turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": "typed"})
 }
 
-/// Write the record: the session's opening turn, then `later`.
-fn install(later: &[Value]) {
-    let mut text = format!("{}\n", turn("P1", 1, "the brief", typed_labels()));
+/// The session's message putting the questions with `headers` to the
+/// owner.
+fn asking(headers: &[String]) -> Value {
+    json!({
+        "type": "assistant",
+        "isSidechain": false,
+        "sessionId": fx::harness(),
+        "timestamp": fx::now(),
+        "message": {"role": "assistant", "content": [{
+            "type": "text",
+            "text": format!("Waiting on you: {}. Which do you pick?", headers.join(", ")),
+        }]},
+    })
+}
+
+/// Write the record: the session's opening turn, the message putting the
+/// questions with `headers` to the owner, then `later`.
+fn install(headers: &[String], later: &[Value]) {
+    let mut text = format!(
+        "{}\n{}\n",
+        turn("P1", 1, "the brief", typed_labels()),
+        asking(headers)
+    );
     for l in later {
         text.push_str(&format!("{l}\n"));
     }
@@ -275,6 +371,7 @@ fn install(later: &[Value]) {
 fn refused(env: &Env, out: &Out, before: usize, needle: &str) {
     assert_eq!(out.code, 2, "{}", out.all());
     assert_eq!(env.entries(), before, "a refusal wrote an entry");
+    assert_eq!(env.notes(), before, "a refusal wrote a verified-here note");
     let message = out.json()["error"].as_str().unwrap().to_string();
     assert!(message.contains(needle), "expected {needle}: {message}");
 }
@@ -286,7 +383,7 @@ fn an_option_picked_in_a_typed_reply_is_the_owners_answer() {
     let env = Env::new();
     let id = env.raise();
     assert_eq!(env.open_to_owner(), 1);
-    install(&[turn("P2", 2, REPLY, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
     let out = env.answer(
         &id,
         "person:owner",
@@ -314,7 +411,7 @@ fn the_owners_own_words_are_recorded_as_typed() {
     let env = Env::new();
     let id = env.raise();
     let typed = "  defer part 3,\n  but keep the issue open  ";
-    install(&[turn("P2", 2, typed, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P2", 2, typed, typed_labels())]);
     let out = env.answer(
         &id,
         "person:owner",
@@ -336,7 +433,7 @@ fn part_of_the_typed_words_is_refused() {
     let env = Env::new();
     let id = env.raise();
     let typed = "don't defer part 3";
-    install(&[turn("P2", 2, typed, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P2", 2, typed, typed_labels())]);
     let out = env.answer(
         &id,
         "person:owner",
@@ -352,7 +449,7 @@ fn part_of_the_typed_words_is_refused() {
 fn words_the_turn_does_not_hash_to_are_refused() {
     let env = Env::new();
     let id = env.raise();
-    install(&[turn("P2", 2, REPLY, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
     let out = env.answer(
         &id,
         "person:owner",
@@ -367,7 +464,7 @@ fn words_the_turn_does_not_hash_to_are_refused() {
 fn an_option_the_question_lacks_is_refused() {
     let env = Env::new();
     let id = env.raise();
-    install(&[turn("P2", 2, REPLY, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
     let out = env.answer(
         &id,
         "person:owner",
@@ -387,7 +484,7 @@ fn a_turn_no_person_typed_is_refused() {
     ] {
         let env = Env::new();
         let id = env.raise();
-        install(&[turn("P2", 2, REPLY, labels.clone())]);
+        install(&[env.header(&id)], &[turn("P2", 2, REPLY, labels.clone())]);
         let out = env.answer(
             &id,
             "person:owner",
@@ -421,7 +518,7 @@ fn the_opening_turn_is_refused() {
 fn a_session_answer_never_carries_a_typed_turn() {
     let env = Env::new();
     let id = env.raise();
-    install(&[turn("P2", 2, REPLY, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
     let out = env.answer(
         &id,
         "session",
@@ -436,7 +533,7 @@ fn a_session_answer_never_carries_a_typed_turn() {
 fn a_closed_question_is_refused() {
     let env = Env::new();
     let id = env.raise();
-    install(&[turn("P2", 2, REPLY, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
     let first = env.answer(
         &id,
         "person:owner",
@@ -446,7 +543,7 @@ fn a_closed_question_is_refused() {
     );
     assert_eq!(first.code, 0, "{}", first.all());
     let again = "actually, keep it";
-    install(&[turn("P3", 3, again, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P3", 3, again, typed_labels())]);
     let out = env.answer(
         &id,
         "person:owner",
@@ -475,7 +572,7 @@ fn a_withdrawn_question_is_refused() {
         "--reason",
         "no longer needed",
     ]);
-    install(&[turn("P2", 2, REPLY, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
     let out = env.answer(
         &id,
         "person:owner",
@@ -490,7 +587,7 @@ fn a_withdrawn_question_is_refused() {
 fn a_question_passed_to_someone_else_is_refused() {
     let env = Env::new();
     let id = env.raise_to("session:answerer");
-    install(&[turn("P2", 2, REPLY, typed_labels())]);
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
     let out = env.answer(
         &id,
         "person:owner",
@@ -515,7 +612,7 @@ fn a_question_passed_to_someone_else_is_refused() {
             "--by",
             "session",
         ]);
-        install(&[turn("P2", 2, REPLY, typed_labels())]);
+        install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
         let out = env.answer(
             &id,
             "person:owner",
@@ -525,4 +622,288 @@ fn a_question_passed_to_someone_else_is_refused() {
         );
         refused(&env, &out, 0, "doesn't wait on person:owner");
     }
+}
+
+#[test]
+fn a_question_the_message_did_not_name_is_refused() {
+    let env = Env::new();
+    let named = env.raise();
+    let unnamed = env.raise();
+    install(
+        &[env.header(&named)],
+        &[turn("P2", 2, REPLY, typed_labels())],
+    );
+    let out = env.answer(
+        &unnamed,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+    );
+    refused(&env, &out, 0, "'named' check");
+    // The message named the other one, which the reply answers.
+    let out = env.answer(
+        &named,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(env.open_to_owner(), 1, "the unnamed question stays open");
+}
+
+#[test]
+fn another_sessions_question_the_message_did_not_name_is_refused() {
+    let env = Env::new();
+    env.init("elsewhere");
+    let ours = env.raise();
+    let theirs = env.raise_in("elsewhere", "person:owner");
+    install(
+        &[env.header(&ours)],
+        &[turn("P2", 2, REPLY, typed_labels())],
+    );
+    let out = env.answer_with(
+        "elsewhere",
+        &theirs,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+        &[],
+        None,
+    );
+    refused(&env, &out, 0, "'named' check");
+    // Named in the message, the same reply answers it.
+    install(
+        &[env.header(&ours), env.header_in("elsewhere", &theirs)],
+        &[turn("P3", 3, REPLY, typed_labels())],
+    );
+    let out = env.answer_with(
+        "elsewhere",
+        &theirs,
+        "person:owner",
+        "P3",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+        &[],
+        None,
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+}
+
+#[test]
+fn one_reply_answers_each_question_the_message_named() {
+    let env = Env::new();
+    let one = env.raise();
+    let two = env.raise();
+    install(
+        &[env.header(&one), env.header(&two)],
+        &[turn("P2", 2, "defer both", typed_labels())],
+    );
+    for id in [&one, &two] {
+        let out = env.answer(
+            id,
+            "person:owner",
+            "P2",
+            &digest("defer both"),
+            &["--option", "Defer it"],
+        );
+        assert_eq!(out.code, 0, "{}", out.all());
+        assert_eq!(out.json()["decision"]["prompt"]["call"], "P2");
+    }
+    assert_eq!(env.open_to_owner(), 0);
+}
+
+#[test]
+fn an_unattended_run_refuses_a_typed_reply() {
+    for (env_mode, flag) in [
+        (Some("unattended"), None),
+        (None, Some("unattended")),
+        (Some("unattended"), Some("attended")),
+    ] {
+        let env = Env::new();
+        let id = env.raise();
+        install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
+        let mut extra = vec!["--option", "Defer it"];
+        if let Some(f) = flag {
+            extra.extend(["--run-mode", f]);
+        }
+        let vars: Vec<(&str, &str)> = env_mode.map(|m| ("KOTO_RUN_MODE", m)).into_iter().collect();
+        let out = env.answer_with(
+            RAISER,
+            &id,
+            "person:owner",
+            "P2",
+            &digest(REPLY),
+            &extra,
+            &vars,
+            None,
+        );
+        refused(&env, &out, 0, "run mode reads unattended");
+    }
+}
+
+#[test]
+fn a_secret_shaped_reply_is_refused() {
+    let env = Env::new();
+    let id = env.raise();
+    let typed = format!("defer it, and use ghp_{} for the push", "x".repeat(30));
+    install(&[env.header(&id)], &[turn("P2", 2, &typed, typed_labels())]);
+    let out = env.answer(
+        &id,
+        "person:owner",
+        "P2",
+        &digest(&typed),
+        &["--option", "Defer it"],
+    );
+    refused(&env, &out, 0, "'secret' check");
+    assert!(!out.all().contains("ghp_"), "the refusal echoed the secret");
+}
+
+#[test]
+fn the_words_come_from_standard_input_or_a_file() {
+    let typed = "defer part 3, but keep the issue open";
+    {
+        let env = Env::new();
+        let id = env.raise();
+        install(&[env.header(&id)], &[turn("P2", 2, typed, typed_labels())]);
+        let out = env.answer_with(
+            RAISER,
+            &id,
+            "person:owner",
+            "P2",
+            &digest(typed),
+            &["--words-file", "-"],
+            &[],
+            Some(typed),
+        );
+        assert_eq!(out.code, 0, "{}", out.all());
+        assert_eq!(out.json()["decision"]["subject"]["text"], typed);
+    }
+    {
+        let env = Env::new();
+        let id = env.raise();
+        install(&[env.header(&id)], &[turn("P2", 2, typed, typed_labels())]);
+        let file = env.root.join("words.txt");
+        std::fs::write(&file, format!("{typed}\n")).unwrap();
+        let out = env.answer(
+            &id,
+            "person:owner",
+            "P2",
+            &digest(typed),
+            &["--words-file", file.to_str().unwrap()],
+        );
+        assert_eq!(out.code, 0, "{}", out.all());
+        assert_eq!(out.json()["decision"]["subject"]["text"], typed);
+    }
+}
+
+#[test]
+fn a_turn_an_earlier_answer_cites_is_refused() {
+    // The first answer's note is lost, so on this host it reads as a
+    // remote session's answer and no longer closes the question. The same
+    // turn still can't answer it a second time.
+    let env = Env::new();
+    let id = env.raise();
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
+    let first = env.answer(
+        &id,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+    );
+    assert_eq!(first.code, 0, "{}", first.all());
+    std::fs::remove_file(
+        env.root
+            .join("sessions")
+            .join(ANSWERER)
+            .join("koto-verified-here"),
+    )
+    .unwrap();
+    assert_eq!(
+        env.open_to_owner(),
+        1,
+        "the unverified answer doesn't close it"
+    );
+    let out = env.answer(
+        &id,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Keep it"],
+    );
+    assert_eq!(out.code, 2, "{}", out.all());
+    assert_eq!(env.entries(), 1, "a refusal wrote an entry");
+    assert_eq!(env.notes(), 0, "a refusal wrote a verified-here note");
+    let message = out.json()["error"].as_str().unwrap().to_string();
+    assert!(message.contains("'turn-reused' check"), "{message}");
+}
+
+#[test]
+fn an_older_reader_that_drops_the_typed_evidence_reads_it_unverified() {
+    // With no signing key the answer reads verified here only by this
+    // host's note, sealed over the answer as stored. An older koto parses
+    // the answer without `typed`; the answer it then seals isn't the one
+    // noted, so it reads the answer as a remote session's: it fails closed.
+    use koto_session_reader::decisions::body::DecisionBody;
+    use koto_session_reader::decisions::prompt::note_line;
+    let env = Env::new();
+    let id = env.raise();
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
+    let out = env.answer(
+        &id,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(out.json()["decision"]["unsigned"], "no_key");
+    let stored = out.json()["decision"].clone();
+    let host_hex = std::fs::read_to_string(env.root.join("home").join("host-id")).unwrap();
+    let host: [u8; 32] = hex_bytes(host_hex.trim()).try_into().unwrap();
+    let note = std::fs::read_to_string(
+        env.root
+            .join("sessions")
+            .join(ANSWERER)
+            .join("koto-verified-here"),
+    )
+    .unwrap();
+    let current: DecisionBody = serde_json::from_value(stored.clone()).unwrap();
+    assert!(note
+        .lines()
+        .any(|l| l == note_line(&host, ANSWERER, &current)));
+    let mut older = stored;
+    older["prompt"].as_object_mut().unwrap().remove("typed");
+    let older: DecisionBody = serde_json::from_value(older).unwrap();
+    assert!(!note
+        .lines()
+        .any(|l| l == note_line(&host, ANSWERER, &older)));
+}
+
+#[test]
+fn a_typed_answer_reads_as_typed_turn_evidence() {
+    let env = Env::new();
+    let id = env.raise();
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
+    let out = env.answer(
+        &id,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+    let answer = out.json()["id"].as_str().unwrap().to_string();
+    let shown = env.ok(&["decisions", "show", ANSWERER, &answer]).json();
+    assert_eq!(shown["evidence"], "typed-turn");
+}
+
+fn hex_bytes(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
 }

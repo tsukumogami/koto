@@ -505,11 +505,21 @@ pub fn take_use(
     pointer: &Pointer,
     cited: impl Fn() -> bool,
 ) -> std::io::Result<Option<UseMarker>> {
+    take_marker(koto_home, &pointer.display(), cited)
+}
+
+/// Take the marker for `key` host-wide, as [`take_use`] does for a call
+/// position: `Ok(None)` when another answer on this host holds it.
+pub fn take_marker(
+    koto_home: &Path,
+    key: &str,
+    cited: impl Fn() -> bool,
+) -> std::io::Result<Option<UseMarker>> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::OpenOptionsExt;
     let dir = koto_home.join(PROMPT_USES_DIR);
     crate::koto_home::ensure_private_root(&dir)?;
-    let name = hex::encode(Sha256::digest(pointer.display().as_bytes()));
+    let name = hex::encode(Sha256::digest(key.as_bytes()));
     let path = dir.join(&name);
     for _ in 0..16 {
         let tmp = dir.join(format!(

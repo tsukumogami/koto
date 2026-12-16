@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 
 const SID: &str = "harness-1";
+const IDENTITY: &str = "0f3c00000000000a/000000000001";
+const OTHER: &str = "77aa00000000000b/000000000001";
 const AT: &str = "2026-12-03T12:00:00.000Z";
 
 fn at() -> SystemTime {
@@ -56,6 +58,28 @@ fn tool_result(pid: &str) -> Value {
     })
 }
 
+/// An assistant entry in the session's own conversation saying `text`.
+fn said(text: &str) -> Value {
+    json!({
+        "type": "assistant",
+        "isSidechain": false,
+        "sessionId": SID,
+        "timestamp": AT,
+        "message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "..."},
+            {"type": "text", "text": text},
+        ]},
+    })
+}
+
+/// The message putting the question to the person, by its header.
+fn asks() -> Value {
+    said(&format!(
+        "One question waits on you, {}: defer part 3?",
+        crate::decisions::prompt::tag(IDENTITY)
+    ))
+}
+
 /// A record holding `rows` under a fresh projects root.
 fn root_with(rows: &[Value]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -78,6 +102,7 @@ fn check(rows: &[Value], turn: &str, text_digest: &str) -> Result<Found, Check> 
         None,
         &pointer,
         text_digest,
+        IDENTITY,
         asked(),
         now(),
     )
@@ -86,7 +111,7 @@ fn check(rows: &[Value], turn: &str, text_digest: &str) -> Result<Found, Check> 
 const REPLY: &str = "yes, defer part 3 and keep the issue open naming it";
 
 fn brief_then(rows: Vec<Value>) -> Vec<Value> {
-    let mut all = vec![typed("P1", 1, "the dispatch brief")];
+    let mut all = vec![typed("P1", 1, "the dispatch brief"), asks()];
     all.extend(rows);
     all
 }
@@ -191,6 +216,7 @@ fn a_turn_too_old_or_from_before_the_question_is_refused() {
             None,
             &pointer,
             &digest(REPLY),
+            IDENTITY,
             asked(),
             late
         ),
@@ -204,6 +230,7 @@ fn a_turn_too_old_or_from_before_the_question_is_refused() {
             None,
             &pointer,
             &digest(REPLY),
+            IDENTITY,
             asked(),
             ahead
         ),
@@ -217,6 +244,7 @@ fn a_turn_too_old_or_from_before_the_question_is_refused() {
             None,
             &pointer,
             &digest(REPLY),
+            IDENTITY,
             after,
             now()
         ),
@@ -236,6 +264,7 @@ fn another_harness_session_is_refused() {
             recorded,
             &pointer,
             &digest(REPLY),
+            IDENTITY,
             asked(),
             now(),
         )
@@ -275,10 +304,11 @@ fn pointers_parse() {
 }
 
 #[test]
-fn a_reader_without_the_typed_field_reads_the_prompt_unchanged() {
+fn a_reader_without_the_typed_field_parses_the_prompt() {
     // A koto from before typed answers parses the prompt object with no
-    // `typed` field: the extra field is ignored, so it reads the answer as
-    // a verified person answer, as it reads a prompt pick.
+    // `typed` field and drops it. It parses, but what it then reads is not
+    // verified: the seal and the signature both cover the field
+    // (tests/decisions_typed_answer_test.rs and attest/tests.rs).
     #[derive(serde::Deserialize)]
     #[allow(dead_code)]
     struct OlderPrompt {
@@ -301,4 +331,133 @@ fn a_reader_without_the_typed_field_reads_the_prompt_unchanged() {
     assert_eq!(older.mark.value, super::super::prompt::VERIFIED);
     let back: super::super::prompt::Prompt = serde_json::from_value(v).unwrap();
     assert_eq!(back, stored);
+}
+
+fn named_by(message: Value, identity: &str) -> Result<Found, Check> {
+    let rows = vec![
+        typed("P1", 1, "the dispatch brief"),
+        message,
+        typed("P2", 2, REPLY),
+    ];
+    let root = root_with(&rows);
+    let pointer = Pointer::parse(&format!("{SID}/P2")).unwrap();
+    verify(
+        Some(root.path()),
+        Some(SID),
+        None,
+        &pointer,
+        &digest(REPLY),
+        identity,
+        asked(),
+        now(),
+    )
+}
+
+#[test]
+fn the_message_replied_to_must_name_the_question() {
+    let header = crate::decisions::prompt::tag(IDENTITY);
+    // By its header, at the end of a sentence, or by its identity.
+    assert!(named_by(said(&format!("Waiting on {header}.")), IDENTITY).is_ok());
+    assert!(named_by(said(&format!("({IDENTITY}) defer it?")), IDENTITY).is_ok());
+    // A message naming nothing, or another question only.
+    assert_eq!(
+        named_by(said("Defer part 3?"), IDENTITY),
+        Err(Check::Unnamed)
+    );
+    let other = crate::decisions::prompt::tag(OTHER);
+    assert_eq!(
+        named_by(said(&format!("Waiting on {other}.")), IDENTITY),
+        Err(Check::Unnamed)
+    );
+    // The header running into more id characters isn't the header.
+    assert_eq!(
+        named_by(said(&format!("{header}0 defer?")), IDENTITY),
+        Err(Check::Unnamed)
+    );
+    assert_eq!(
+        named_by(said(&format!("x{IDENTITY}9")), IDENTITY),
+        Err(Check::Unnamed)
+    );
+}
+
+#[test]
+fn one_message_naming_two_questions_lets_one_reply_answer_both() {
+    let both = said(&format!(
+        "Two questions wait on you: {} and {}.",
+        crate::decisions::prompt::tag(IDENTITY),
+        crate::decisions::prompt::tag(OTHER)
+    ));
+    assert!(named_by(both.clone(), IDENTITY).is_ok());
+    assert!(named_by(both, OTHER).is_ok());
+}
+
+#[test]
+fn only_the_message_right_before_the_turn_counts() {
+    // The question named in an earlier message, then a tool round and a
+    // later message that names nothing: the reply answers the later one.
+    let rows = vec![
+        typed("P1", 1, "the dispatch brief"),
+        asks(),
+        tool_result("P1"),
+        said("Done with the tests."),
+        typed("P2", 2, REPLY),
+    ];
+    let root = root_with(&rows);
+    let pointer = Pointer::parse(&format!("{SID}/P2")).unwrap();
+    assert_eq!(
+        verify(
+            Some(root.path()),
+            Some(SID),
+            None,
+            &pointer,
+            &digest(REPLY),
+            IDENTITY,
+            asked(),
+            now()
+        ),
+        Err(Check::Unnamed)
+    );
+    // A subagent's message naming it doesn't count either.
+    let mut side = asks();
+    side["isSidechain"] = json!(true);
+    let rows = vec![
+        typed("P1", 1, "the dispatch brief"),
+        side,
+        typed("P2", 2, REPLY),
+    ];
+    let root = root_with(&rows);
+    assert_eq!(
+        verify(
+            Some(root.path()),
+            Some(SID),
+            None,
+            &pointer,
+            &digest(REPLY),
+            IDENTITY,
+            asked(),
+            now()
+        ),
+        Err(Check::Unnamed)
+    );
+    // A harness row between the message and the reply doesn't move it.
+    let meta = entry("P1", 1, "caveat", json!({"isMeta": true}));
+    assert!(check(
+        &[
+            typed("P1", 1, "the dispatch brief"),
+            asks(),
+            meta,
+            typed("P2", 2, REPLY)
+        ],
+        "P2",
+        &digest(REPLY)
+    )
+    .is_ok());
+}
+
+#[test]
+fn secret_shapes_are_found() {
+    assert!(holds_secret(&format!("use ghp_{}", "a".repeat(24))));
+    assert!(holds_secret("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    assert!(holds_secret("AKIAABCDEFGHIJKLMNOP"));
+    assert!(!holds_secret(REPLY));
 }

@@ -1440,8 +1440,18 @@ pub struct AnswerArgs {
     pub option: Option<String>,
     /// With --typed, the person's own words: the turn's whole typed text,
     /// compared with whitespace normalized
-    #[arg(long, value_name = "TEXT", requires = "typed")]
+    #[arg(long, value_name = "TEXT", requires = "typed", conflicts_with_all = ["option", "words_file"])]
     pub words: Option<String>,
+    /// With --typed, the person's own words read from a file, or from
+    /// standard input when the path is -, so they never appear in the
+    /// command line
+    #[arg(
+        long = "words-file",
+        value_name = "PATH",
+        requires = "typed",
+        conflicts_with = "option"
+    )]
+    pub words_file: Option<std::path::PathBuf>,
     /// The agent within the answering session that answered
     #[arg(long)]
     pub agent: Option<String>,
@@ -1554,13 +1564,14 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                     ),
                 );
             }
-            if args.option.is_none() == args.words.is_none() {
+            if args.option.is_none() && args.words.is_none() && args.words_file.is_none() {
                 refuse(
                     COMMAND,
                     &DecisionError::invalid(
                         "typed",
                         "--typed needs one of --option <label> (the option the person's reply \
-                         picks) or --words <text> (the person's own words, as typed)",
+                         picks), --words-file <path> or --words <text> (the person's own \
+                         words, as typed; - reads them from standard input)",
                     ),
                 );
             }
@@ -1661,6 +1672,29 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         );
     }
     let run_mode = decider::run_mode(&flags, &observed).unwrap_or_else(|e| refuse(COMMAND, &e));
+    // A prompt another program delivers into an unattended run (a retask, a
+    // resume) carries the typed label too: with no person there, no turn
+    // counts as their typed reply.
+    if typed.is_some()
+        && (run_mode.value == "unattended" || observed.run_mode.as_deref() == Some("unattended"))
+    {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "typed",
+                "koto's run mode reads unattended, so no person is there to have typed a reply; \
+                 a typed reply is recorded only in an attended session",
+            ),
+        );
+    }
+    let words = match (&args.words, &args.words_file) {
+        (Some(w), _) => Some(w.clone()),
+        (None, Some(path)) => Some(
+            read_words(path)
+                .unwrap_or_else(|m| refuse(COMMAND, &DecisionError::invalid("words", m))),
+        ),
+        (None, None) => None,
+    };
 
     // The question, read from the asker's own copy with no lock and no
     // pull: nothing in the asker's session is touched.
@@ -1741,12 +1775,14 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         backend, &index, &question, &answerer, &outcome, person, &basis, &evidence,
     );
     if typed.is_some() {
-        check_typed_open(
+        if let Err(e) = check_typed_open(
             backend,
             &index,
             &question,
             args.by.as_deref().unwrap_or_default(),
-        );
+        ) {
+            refuse(COMMAND, &e);
+        }
     }
     // A person's answer to a question that already has a verified person
     // answer in effect replaces it, and says so in its `basis`: a person
@@ -1848,19 +1884,23 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         let root = prompt::projects_root();
         let recorded =
             crate::telemetry::sidecar::read(&backend.session_dir(&answerer)).and_then(|s| s.driver);
+        let identity = crate::decisions::questions::identity(&question);
         let found = typed::verify(
             root.as_deref(),
             observed.harness.as_deref(),
             recorded.as_deref(),
             t,
             args.digest.as_deref().unwrap_or_default(),
+            &identity,
             crate::engine::wake::parse_rfc3339_millis(&question.time),
             std::time::SystemTime::now(),
         )
         .unwrap_or_else(|c| fail(c));
-        let text = match (&args.option, &args.words) {
+        if typed::holds_secret(&found.text) {
+            fail(typed::Check::Secret);
+        }
+        let text = match (&args.option, &words) {
             (Some(o), _) => {
-                let identity = crate::decisions::questions::identity(&question);
                 let expected = question_content(backend, &question)
                     .and_then(|b| prompt::Expected::from_content(&b, &identity, &question.time))
                     .unwrap_or_else(|_| fail(typed::Check::Content));
@@ -1875,7 +1915,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                 }
                 found.text.trim().to_string()
             }
-            (None, None) => unreachable!("--typed was checked for --option or --words"),
+            (None, None) => unreachable!("--typed was checked for --option or words"),
         };
         if text.trim().is_empty()
             || text.len() > body::MAX_REASON_BYTES
@@ -1946,6 +1986,49 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             ),
         }
     });
+    // One typed answer per question at a time on this host, whatever
+    // session it is recorded in: the question is checked open again under
+    // this marker and the answering session's lock, so of two typed replies
+    // racing on one question the second finds it closed. The marker is freed
+    // once the write is done.
+    let typed_marker = typed.as_ref().map(|t| {
+        let key = format!(
+            "typed-question {}",
+            crate::decisions::questions::identity(&question)
+        );
+        let taken = koto_home
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("the koto root can't be resolved"))
+            .and_then(|home| prompt::take_marker(home, &key, || false));
+        match taken {
+            Ok(Some(m)) => m,
+            Ok(None) => refuse(
+                COMMAND,
+                &DecisionError {
+                    code: codes::PROMPT_UNVERIFIED,
+                    field: Some("typed".to_string()),
+                    message: format!(
+                        "another typed answer to decision {id} in '{name}' is being recorded on \
+                         this host now, so {} isn't recorded; read the question again",
+                        t.display()
+                    ),
+                    lock_held: None,
+                },
+            ),
+            Err(e) => refuse(
+                COMMAND,
+                &DecisionError {
+                    code: codes::PROMPT_UNVERIFIED,
+                    field: Some("typed".to_string()),
+                    message: format!(
+                        "koto couldn't hold decision {id} in '{name}' for one typed answer on \
+                         this host, so it can't rule out a second racing it: {e}"
+                    ),
+                    lock_held: None,
+                },
+            ),
+        }
+    });
     // This host checked the prompt: note it outside the synced files,
     // sealed to this host and this answer, so only this host's copy of the
     // session reads the mark verified. The note goes in before the answer is
@@ -1996,13 +2079,20 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             }
         }
         if let Some(t) = &typed {
-            let cited = answer_index(backend, name, &question.session.id, &answerer, &[])
+            let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
+            let cited = index
                 .answers_of(&question.session.id, id)
                 .iter()
                 .any(|a| a.prompt.as_ref().is_some_and(|p| t.cites(p)));
             if cited {
                 return Err(typed::Check::Reused.error(&t.display()));
             }
+            check_typed_open(
+                backend,
+                &index,
+                &question,
+                args.by.as_deref().unwrap_or_default(),
+            )?;
         }
         let time = crate::engine::types::now_iso8601();
         let (attestation, unsigned) = match (&signing, &verified) {
@@ -2031,6 +2121,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                     at: time.clone(),
                     sequence,
                     signature: String::new(),
+                    typed: attest::AttestedTurn::of(p),
                 }
                 .sign(key);
                 (serde_json::to_value(signed).ok(), None)
@@ -2081,6 +2172,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     if let Some(m) = marker.take() {
         m.keep();
     }
+    drop(typed_marker);
     if let Some(e) = note_error {
         eprintln!(
             "warning: the answer is recorded, but this host couldn't note that it checked \
@@ -2342,43 +2434,63 @@ fn check_closing(
 /// Refuse a person's typed answer unless the question is open now and
 /// waits on the person `by` names: a typed reply answers the question put
 /// to that person, never one already closed or passed to someone else.
-fn check_typed_open(backend: &Backend, index: &Index, question: &DecisionBody, by: &str) {
+fn check_typed_open(
+    backend: &Backend,
+    index: &Index,
+    question: &DecisionBody,
+    by: &str,
+) -> Result<(), DecisionError> {
     use crate::decisions::body::Recipient;
     use crate::decisions::questions;
-    const COMMAND: &str = "decisions answer";
     let (name, id) = (&question.session.name, &question.id);
     let runs = questions::Runs::new(backend);
     let resolution = questions::resolve(index, &runs, question);
     if let Some(c) = resolution.in_effect {
-        refuse(
-            COMMAND,
-            &DecisionError::invalid(
-                "id",
-                format!(
-                    "decision {id} in '{name}' is already closed ({}): entry in effect {}:{}, so \
+        return Err(DecisionError::invalid(
+            "id",
+            format!(
+                "decision {id} in '{name}' is already closed ({}): entry in effect {}:{}, so \
                      a typed reply can't answer it",
-                    c.outcome, c.session.name, c.id
-                ),
+                c.outcome, c.session.name, c.id
             ),
-        );
+        ));
     }
     let waits_on_by = matches!(
         resolution.current(),
         Some(Recipient::Person(h)) if by.strip_prefix("person:") == Some(h.as_str())
     );
     if !waits_on_by {
-        refuse(
-            COMMAND,
-            &DecisionError::invalid(
-                "typed",
-                format!(
-                    "decision {id} in '{name}' doesn't wait on {by} now ({}), so a reply {by} \
-                     typed can't answer it",
-                    questions::history_labels(index, &runs, question).join(" -> ")
-                ),
+        return Err(DecisionError::invalid(
+            "typed",
+            format!(
+                "decision {id} in '{name}' doesn't wait on {by} now ({}), so a reply {by} typed \
+                 can't answer it",
+                questions::history_labels(index, &runs, question).join(" -> ")
             ),
-        );
+        ));
     }
+    Ok(())
+}
+
+/// The person's words from `path`, or from standard input when it is `-`:
+/// at most [`body::MAX_REASON_BYTES`] bytes of UTF-8.
+fn read_words(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let limit = body::MAX_REASON_BYTES as u64 + 1;
+    let mut bytes = Vec::new();
+    let read = if path == std::path::Path::new("-") {
+        std::io::stdin().take(limit).read_to_end(&mut bytes)
+    } else {
+        std::fs::File::open(path).and_then(|f| f.take(limit).read_to_end(&mut bytes))
+    };
+    read.map_err(|e| format!("--words-file couldn't be read: {e}"))?;
+    if bytes.len() as u64 >= limit {
+        return Err(format!(
+            "--words-file holds more than {} bytes",
+            body::MAX_REASON_BYTES
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| "--words-file isn't UTF-8 text".to_string())
 }
 
 /// The flags `readdress` takes beyond the question's session and id.
