@@ -25,6 +25,14 @@
 //! sequence is written as 8 bytes, big-endian. Field names aren't written:
 //! the order fixes them. The same fields always give the same bytes, on any
 //! machine, and no two different sets of fields give the same bytes.
+//!
+//! An answer whose evidence is a turn the person typed signs more: the
+//! domain string is [`SIGNED_DOMAIN_TYPED`] instead, and after `sequence`
+//! come the attestation's `typed` part's `evidence`, `turn` and `digest`,
+//! written the same way. Stripping the answer's `typed` evidence or
+//! rewriting its text then breaks the signature or the binding, and an
+//! older koto, which knows only the first domain, reads the answer
+//! unverified.
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +45,12 @@ use super::body::DecisionBody;
 /// What the signed bytes start with: names the format, so a signature over
 /// anything else koto might sign later never reads as one of these.
 pub const SIGNED_DOMAIN: &str = "koto-answer-attestation-v1";
+
+/// What the signed bytes of an answer citing a typed turn start with.
+pub const SIGNED_DOMAIN_TYPED: &str = "koto-answer-attestation-v2";
+
+/// The evidence kind an attestation's `typed` part names.
+pub const TYPED_EVIDENCE: &str = "typed-turn";
 
 /// The directory under the koto root holding the key and the trust list.
 pub const OWNER_DIR: &str = "owner";
@@ -76,6 +90,9 @@ pub mod reasons {
     pub const UNTRUSTED: &str = "untrusted_key";
     /// The signer was removed from this machine's trust list.
     pub const REMOVED: &str = "removed_signer";
+    /// The answer's typed-turn evidence doesn't match what the attestation
+    /// signed, or one carries it and the other doesn't.
+    pub const EVIDENCE: &str = "evidence";
 }
 
 /// The attestation an answer carries.
@@ -99,6 +116,33 @@ pub struct Attestation {
     /// The Ed25519 signature over [`Attestation::signed_bytes`], as 128 hex
     /// digits.
     pub signature: String,
+    /// Present when the answer's evidence is a turn the person typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<AttestedTurn>,
+}
+
+/// The typed-turn evidence an attestation signs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestedTurn {
+    /// [`TYPED_EVIDENCE`].
+    pub evidence: String,
+    /// The turn's id: the answer's `prompt.call`.
+    pub turn: String,
+    /// The SHA-256 of the turn's typed text: the answer's
+    /// `prompt.typed.digest`.
+    pub digest: String,
+}
+
+impl AttestedTurn {
+    /// The part signed for an answer citing `prompt`, when it cites a typed
+    /// turn.
+    pub fn of(prompt: &super::prompt::Prompt) -> Option<Self> {
+        prompt.typed.as_ref().map(|t| AttestedTurn {
+            evidence: TYPED_EVIDENCE.to_string(),
+            turn: prompt.call.clone(),
+            digest: t.digest.clone(),
+        })
+    }
 }
 
 fn push(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -110,7 +154,11 @@ impl Attestation {
     /// The bytes the signature covers (see the module docs).
     pub fn signed_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        push(&mut out, SIGNED_DOMAIN.as_bytes());
+        let domain = match self.typed {
+            Some(_) => SIGNED_DOMAIN_TYPED,
+            None => SIGNED_DOMAIN,
+        };
+        push(&mut out, domain.as_bytes());
         for field in [
             &self.machine,
             &self.harness_session,
@@ -122,6 +170,11 @@ impl Attestation {
             push(&mut out, field.as_bytes());
         }
         out.extend_from_slice(&self.sequence.to_be_bytes());
+        if let Some(t) = &self.typed {
+            for field in [&t.evidence, &t.turn, &t.digest] {
+                push(&mut out, field.as_bytes());
+            }
+        }
         out
     }
 
@@ -496,6 +549,17 @@ pub fn check(
     let text = answer.subject.get("text").and_then(Value::as_str);
     if text != Some(att.option.as_str()) {
         return Verdict::unverified(reasons::OPTION);
+    }
+    // The typed-turn evidence the answer stores must be what was signed,
+    // and its text must still hash to the signed digest.
+    let stored = answer.prompt.as_ref().and_then(AttestedTurn::of);
+    let text_holds = answer
+        .prompt
+        .as_ref()
+        .and_then(|p| p.typed.as_ref())
+        .is_none_or(|t| super::typed::digest(&t.text) == t.digest);
+    if stored != att.typed || !text_holds {
+        return Verdict::unverified(reasons::EVIDENCE);
     }
     let packet = question
         .filter(|q| q.session.id == target.id && q.id == target.decision)

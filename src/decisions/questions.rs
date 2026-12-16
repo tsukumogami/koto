@@ -726,6 +726,9 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
             "run_mode": answer.authority.run_mode,
             "time": answer.time,
         });
+        if let Some(p) = &answer.prompt {
+            answer_json["evidence"] = json!(p.evidence());
+        }
         if answer.prompt.is_some() {
             // The same reading `show` and `list` give: verified only where
             // this host's note in a holder's directory lists the answer, or

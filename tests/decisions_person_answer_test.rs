@@ -4,8 +4,9 @@
 //! Every test runs the real binary with `HOME`, `KOTO_HOME` and
 //! `KOTO_SESSIONS_BASE` in its own temporary directory, installs a fixture
 //! from `tests/fixtures/prompt/` as the record of a harness session under
-//! the account home's `.claude/projects/` (koto never reads `$HOME` for
-//! it; see `support/prompt_fixture.rs`), and runs the answer with
+//! the stand-in account home's `.claude/projects/` (a temporary directory
+//! the debug build reads through `KOTO_TEST_ACCOUNT_HOME`; koto never reads
+//! `$HOME` for it; see `support/prompt_fixture.rs`), and runs the answer with
 //! `CLAUDE_CODE_SESSION_ID` naming that harness session. No live prompt is
 //! involved. Each refusal asserts the exit code, that the answering
 //! session holds no new entry, the check named, and that the fixture's

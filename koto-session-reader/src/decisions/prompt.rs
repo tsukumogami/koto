@@ -22,9 +22,37 @@ pub struct Prompt {
     /// Set by koto after every check passed: `verified`, labelled
     /// `observed`. No caller input sets it.
     pub mark: Sourced,
+    /// Present when the evidence is a turn the person typed rather than a
+    /// question-prompt call: `call` is then the turn's id and `position`
+    /// is one. A reader that doesn't know the field reads the answer as a
+    /// verified person answer, as it reads a prompt pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<TypedTurn>,
+}
+
+/// The typed turn a person's answer cites, as the answer stores it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedTurn {
+    /// The `timestamp` of the record entry that started the turn.
+    pub at: String,
+    /// The SHA-256 of the turn's typed text, as `sha256:<hex>`.
+    pub digest: String,
+    /// The turn's typed text, as the record holds it.
+    pub text: String,
 }
 
 impl Prompt {
+    /// The kind of evidence behind the answer, as readers print it:
+    /// `typed-turn` for a reply the person typed in the session, `prompt`
+    /// for a pick at a question prompt.
+    pub fn evidence(&self) -> &'static str {
+        if self.typed.is_some() {
+            "typed-turn"
+        } else {
+            "prompt"
+        }
+    }
+
     /// The call position as a pointer prints it.
     pub fn display(&self) -> String {
         format!("{}/{}/{}", self.harness, self.call, self.position)

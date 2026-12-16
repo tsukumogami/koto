@@ -20,6 +20,7 @@ fn claims(sequence: u64) -> Attestation {
         at: "2026-12-04T10:00:00.000Z".into(),
         sequence,
         signature: String::new(),
+        typed: None,
     }
 }
 
@@ -362,4 +363,116 @@ fn answers_order_by_their_signed_sequence_and_not_by_time() {
     bare.attestation = None;
     assert_eq!(sequence_of(&bare), 0);
     assert!(rank(&bare) < rank(&newer));
+}
+
+const REPLY: &str = "yes, take the left one";
+
+/// A person's answer citing typed turn `T2` whose text is [`REPLY`],
+/// signed by `key`, and the question.
+fn typed_answer(key: &SigningKey) -> (DecisionBody, DecisionBody) {
+    let prompt = crate::decisions::prompt::Prompt {
+        harness: "h-1".into(),
+        call: "T2".into(),
+        position: 1,
+        mark: Sourced::observed(crate::decisions::prompt::VERIFIED),
+        typed: Some(crate::decisions::prompt::TypedTurn {
+            at: "2026-12-04T09:59:00.000Z".into(),
+            digest: crate::decisions::typed::digest(REPLY),
+            text: REPLY.into(),
+        }),
+    };
+    let mut att = claims(1);
+    att.typed = AttestedTurn::of(&prompt);
+    let att = att.sign(key);
+    let (mut answer, question) = answer_with(&att);
+    answer.prompt = Some(prompt);
+    (answer, question)
+}
+
+#[test]
+fn a_typed_answer_signs_its_evidence_under_its_own_domain() {
+    let a = key(1);
+    let keys = keys_trusting(None, &[("machine-a", &a)]);
+    let (answer, question) = typed_answer(&a);
+    assert!(check(&answer, Some(&question), Some(DIGEST), &keys).verified());
+    let att: Attestation = serde_json::from_value(answer.attestation.clone().unwrap()).unwrap();
+    let t = att.typed.clone().unwrap();
+    assert_eq!(t.evidence, TYPED_EVIDENCE);
+    assert_eq!(t.turn, "T2");
+    assert_eq!(t.digest, crate::decisions::typed::digest(REPLY));
+    let bytes = att.signed_bytes();
+    assert_eq!(
+        &bytes[8..8 + SIGNED_DOMAIN_TYPED.len()],
+        SIGNED_DOMAIN_TYPED.as_bytes()
+    );
+    // Each signed part of the evidence is covered.
+    for change in [
+        |t: &mut AttestedTurn| t.evidence = "prompt".into(),
+        |t: &mut AttestedTurn| t.turn = "T3".into(),
+        |t: &mut AttestedTurn| t.digest = format!("sha256:{}", "0".repeat(64)),
+    ] {
+        let mut moved = att.clone();
+        change(moved.typed.as_mut().unwrap());
+        assert!(!moved.signed_by(&a.verifying_key()));
+    }
+    // A reader that knows only the first domain drops the typed part and
+    // recomputes bytes the signature doesn't cover: it reads unverified.
+    let mut older = att.clone();
+    older.typed = None;
+    assert!(!older.signed_by(&a.verifying_key()));
+}
+
+#[test]
+fn stripping_or_rewriting_the_typed_evidence_reads_unverified() {
+    let a = key(1);
+    let keys = keys_trusting(None, &[("machine-a", &a)]);
+    let (answer, question) = typed_answer(&a);
+    // The answer's typed evidence stripped, the attestation left.
+    let mut stripped = answer.clone();
+    stripped.prompt.as_mut().unwrap().typed = None;
+    assert_eq!(
+        check(&stripped, Some(&question), Some(DIGEST), &keys),
+        Verdict::unverified(reasons::EVIDENCE)
+    );
+    // Both stripped: the signature no longer checks.
+    let mut both = stripped.clone();
+    both.attestation
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("typed");
+    assert_eq!(
+        check(&both, Some(&question), Some(DIGEST), &keys),
+        Verdict::unverified(reasons::SIGNATURE)
+    );
+    // The stored text rewritten.
+    let mut rewritten = answer.clone();
+    rewritten
+        .prompt
+        .as_mut()
+        .unwrap()
+        .typed
+        .as_mut()
+        .unwrap()
+        .text = "no, the right one".into();
+    assert_eq!(
+        check(&rewritten, Some(&question), Some(DIGEST), &keys),
+        Verdict::unverified(reasons::EVIDENCE)
+    );
+    // The stored turn moved.
+    let mut moved = answer.clone();
+    moved.prompt.as_mut().unwrap().call = "T9".into();
+    assert_eq!(
+        check(&moved, Some(&question), Some(DIGEST), &keys),
+        Verdict::unverified(reasons::EVIDENCE)
+    );
+    // A prompt pick's attestation copied onto a typed answer.
+    let plain = claims(1).sign(&a);
+    let mut copied = answer.clone();
+    copied.attestation = Some(serde_json::to_value(&plain).unwrap());
+    assert_eq!(
+        check(&copied, Some(&question), Some(DIGEST), &keys),
+        Verdict::unverified(reasons::EVIDENCE)
+    );
 }

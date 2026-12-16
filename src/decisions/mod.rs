@@ -48,6 +48,7 @@ pub mod read;
 pub mod route;
 pub mod standing;
 pub mod store;
+pub mod typed;
 
 pub use koto_session_reader::decisions::{
     is_decision_area_key, is_decision_id, is_write_once_key, AIMED_AREA, DECISIONS_AREA,

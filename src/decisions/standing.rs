@@ -651,6 +651,9 @@ impl Index {
                 out["prompt_header"] = json!(super::prompt::tag(&super::questions::identity(body)));
             }
         }
+        if let Some(p) = &body.prompt {
+            out["evidence"] = json!(p.evidence());
+        }
         if body.prompt.is_some() {
             // The stored mark reads verified only in the session directory
             // of the host that checked the prompt; a copy that arrived by

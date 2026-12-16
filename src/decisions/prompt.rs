@@ -34,7 +34,7 @@ use serde_json::Value;
 use super::body::DecisionBody;
 use super::decider::Sourced;
 
-pub use koto_session_reader::decisions::prompt::{note_line, seal, Prompt, VERIFIED};
+pub use koto_session_reader::decisions::prompt::{note_line, seal, Prompt, TypedTurn, VERIFIED};
 
 /// The harness's question-prompt tool.
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
@@ -130,6 +130,7 @@ impl Pointer {
             call: self.call.clone(),
             position: self.position,
             mark: Sourced::observed(VERIFIED),
+            typed: None,
         }
     }
 }
@@ -315,7 +316,7 @@ pub const MAX_RECORD_BYTES: u64 = 1 << 30;
 
 /// Open `path` for reading without following a final symlink, and only
 /// when it is a regular file.
-fn open_plain(path: &Path) -> Option<std::fs::File> {
+pub(crate) fn open_plain(path: &Path) -> Option<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -504,11 +505,21 @@ pub fn take_use(
     pointer: &Pointer,
     cited: impl Fn() -> bool,
 ) -> std::io::Result<Option<UseMarker>> {
+    take_marker(koto_home, &pointer.display(), cited)
+}
+
+/// Take the marker for `key` host-wide, as [`take_use`] does for a call
+/// position: `Ok(None)` when another answer on this host holds it.
+pub fn take_marker(
+    koto_home: &Path,
+    key: &str,
+    cited: impl Fn() -> bool,
+) -> std::io::Result<Option<UseMarker>> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::OpenOptionsExt;
     let dir = koto_home.join(PROMPT_USES_DIR);
     crate::koto_home::ensure_private_root(&dir)?;
-    let name = hex::encode(Sha256::digest(pointer.display().as_bytes()));
+    let name = hex::encode(Sha256::digest(key.as_bytes()));
     let path = dir.join(&name);
     for _ in 0..16 {
         let tmp = dir.join(format!(
@@ -570,8 +581,26 @@ pub fn take_use(
 /// The effective user's home directory from the account database, never
 /// from `$HOME`. `None` when there is no entry or it names no absolute
 /// directory.
-#[cfg(unix)]
+///
+/// A debug build reads `KOTO_TEST_ACCOUNT_HOME` first. It exists so the
+/// test suites (koto's and shirabe's) put the harness records they make in a
+/// temporary directory instead of the real `~/.claude/projects`, which other
+/// tools read. It counts only when it names an existing absolute directory,
+/// and is ignored otherwise; nothing falls back to `$HOME`. Release builds
+/// compile it out, so an installed koto trusts only the account database.
+/// No other code reads the variable.
 pub fn account_home() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("KOTO_TEST_ACCOUNT_HOME").map(PathBuf::from) {
+        if dir.is_absolute() && std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Some(dir);
+        }
+    }
+    account_database_home()
+}
+
+#[cfg(unix)]
+fn account_database_home() -> Option<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: geteuid has no preconditions and can't fail.
@@ -608,7 +637,7 @@ pub fn account_home() -> Option<PathBuf> {
 
 /// Without an account database there is no home koto trusts.
 #[cfg(not(unix))]
-pub fn account_home() -> Option<PathBuf> {
+fn account_database_home() -> Option<PathBuf> {
     None
 }
 
@@ -768,7 +797,7 @@ fn main_line(line: &Value) -> Result<(), Check> {
 /// a symlink, in a project directory that isn't one either, whose real
 /// path lies under `root`'s. None, or more than one, fails the `record`
 /// check.
-fn find_record(root: &Path, harness: &str) -> Result<PathBuf, Check> {
+pub(crate) fn find_record(root: &Path, harness: &str) -> Result<PathBuf, Check> {
     let real_root = std::fs::canonicalize(root).map_err(|_| Check::Record)?;
     let name = format!("{harness}.jsonl");
     let mut found = Vec::new();
