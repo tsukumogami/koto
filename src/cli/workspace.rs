@@ -515,7 +515,7 @@ fn judge_subtree(
 /// The members of `removing` kept because they hold the answer in effect
 /// for, or a pass-up resting under, a question whose raiser isn't removed
 /// with them (`crate::decisions::questions::kept_for_raisers`), or because
-/// they are an end of a supersede hop an open question's carry stands on
+/// an open question's carry stands on a supersede hop they play a part in
 /// (`crate::decisions::questions::kept_for_hops`), with the detail each is
 /// kept with. Only a member holding an aimed answer or pass-up, and only a
 /// store where some session holds a carry, is read.
@@ -543,13 +543,13 @@ pub(crate) fn question_holders_kept(
         .map(str::to_string)
         .collect();
     for (name, holds) in questions::kept_for_hops(&backend, removing, &carriers) {
-        let text = questions::kept_for_hops_text(&holds);
+        let reasons = questions::kept_for_hops_reasons(&holds);
         kept.entry(name)
             .and_modify(|t| {
                 t.push_str("; ");
-                t.push_str(text.trim_start_matches("kept: "));
+                t.push_str(&reasons);
             })
-            .or_insert(text);
+            .or_insert_with(|| format!("kept: {reasons}"));
     }
     kept
 }

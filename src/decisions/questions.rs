@@ -1237,10 +1237,11 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
     format!("kept: {}", each.join("; "))
 }
 
-/// Which part a session plays in a carry's standing across a supersede
-/// hop.
+/// The part a session plays in a carry's standing across a supersede hop:
+/// one of the hop's ends, or the destination's chain the tree test reads
+/// up to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HopEnd {
+pub enum HopRole {
     /// The fenced session, whose supersede marker confirms the hop.
     Predecessor,
     /// The superseding session, whose continues link names the
@@ -1252,21 +1253,23 @@ pub enum HopEnd {
 }
 
 /// A session kept because an open question's carry stands on a supersede
-/// hop it is one end of.
+/// hop and the session plays a part in that standing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HopHold {
     /// The question's identity.
     pub identity: String,
     /// The session directory that raised the question.
     pub raiser: String,
-    pub end: HopEnd,
-    /// The hop's other end; for [`HopEnd::Destination`], the carry's
-    /// destination.
+    /// The part the kept session plays.
+    pub role: HopRole,
+    /// For an end, the hop's other end; for [`HopRole::Destination`], the
+    /// carry's destination.
     pub other: String,
 }
 
 /// The members of `removing` a by-rule removal keeps because an open
-/// question's counted carry stands on a supersede hop they are an end of.
+/// question's counted carry stands on a supersede hop they play a part in
+/// ([`HopRole`]).
 ///
 /// A carry counts only while its destination is in the raiser's tree, and
 /// its writer on the raiser's chain ([`lifecycle_rule`]). Since a
@@ -1278,7 +1281,7 @@ pub struct HopHold {
 /// and its raiser isn't removed with them, both ends of every hop the
 /// carry's standing reads are kept, and so is the destination's own
 /// dispatcher chain, which nothing else keeps when it sits below the
-/// predecessor. Only what [`route::named_hops`] finds for the destination
+/// predecessor. Only what [`route::named_standing`] finds for the destination
 /// (nothing when the direct chains meet) and, for a writer that isn't on
 /// the raiser's chain itself, the hops from the writer to the sessions it
 /// superseded, count.
@@ -1315,20 +1318,20 @@ pub fn kept_for_hops(
                 continue;
             }
             let mut hops: Vec<(String, String)> = Vec::new();
-            let mut held: Vec<(HopEnd, String, String)> = Vec::new();
+            let mut held: Vec<(HopRole, String, String)> = Vec::new();
             if let Some(Recipient::Session(to) | Recipient::Anchor(to)) =
                 subject_str(b, "to").map(Recipient::parse)
             {
                 if let Ok(Some(start)) = reads.locate(raiser, &[]) {
                     if let Ok((position, _)) = route::position_of(&reads, &start) {
                         let standing =
-                            route::named_hops(&reads, &position, &to).unwrap_or_default();
+                            route::named_standing(&reads, &position, &to).unwrap_or_default();
                         hops.extend(standing.hops.into_iter().map(|(s, p)| (s.name, p.name)));
                         held.extend(
                             standing
                                 .chain
                                 .into_iter()
-                                .map(|p| (HopEnd::Destination, p.name, to.clone())),
+                                .map(|p| (HopRole::Destination, p.name, to.clone())),
                         );
                     }
                 }
@@ -1339,22 +1342,25 @@ pub fn kept_for_hops(
                 .raiser_tree(raiser)
                 .is_some_and(|t| t.position == writer || t.above.iter().any(|a| a == writer));
             if !direct {
+                // `stands_for` lists the writer, then each session it
+                // continues, nearest first: each pair is (successor,
+                // predecessor).
                 for w in stands.windows(2) {
                     hops.push((w[0].clone(), w[1].clone()));
                 }
             }
             for (succ, pred) in hops {
-                held.push((HopEnd::Predecessor, pred.clone(), succ.clone()));
-                held.push((HopEnd::Successor, succ, pred));
+                held.push((HopRole::Predecessor, pred.clone(), succ.clone()));
+                held.push((HopRole::Successor, succ, pred));
             }
-            for (end, name, other) in held {
+            for (role, name, other) in held {
                 if !removing.contains(&name) {
                     continue;
                 }
                 let hold = HopHold {
                     identity: identity(q),
                     raiser: raiser.to_string(),
-                    end,
+                    role,
                     other,
                 };
                 let holds = kept.entry(name).or_default();
@@ -1367,23 +1373,24 @@ pub fn kept_for_hops(
     kept
 }
 
-/// The detail a by-rule removal prints for a member [`kept_for_hops`]
-/// keeps.
-pub fn kept_for_hops_text(holds: &[HopHold]) -> String {
+/// Why [`kept_for_hops`] keeps a member, one reason per hold joined by
+/// "; ", with no "kept: " prefix so a caller can add it to another
+/// holder's detail.
+pub fn kept_for_hops_reasons(holds: &[HopHold]) -> String {
     use crate::session::hierarchy::sanitize;
     let each: Vec<String> = holds
         .iter()
         .map(|h| {
-            let what = match h.end {
-                HopEnd::Predecessor => format!(
+            let what = match h.role {
+                HopRole::Predecessor => format!(
                     "the predecessor end of the supersede hop ({} superseding it)",
                     sanitize(&h.other)
                 ),
-                HopEnd::Successor => format!(
+                HopRole::Successor => format!(
                     "the successor end of the supersede hop (it superseding {})",
                     sanitize(&h.other)
                 ),
-                HopEnd::Destination => format!(
+                HopRole::Destination => format!(
                     "on the dispatcher chain of {}, the destination",
                     sanitize(&h.other)
                 ),
@@ -1396,7 +1403,7 @@ pub fn kept_for_hops_text(holds: &[HopHold]) -> String {
             )
         })
         .collect();
-    format!("kept: {}", each.join("; "))
+    each.join("; ")
 }
 
 /// The open questions each of `sessions` raised, as [`open_by_session`]

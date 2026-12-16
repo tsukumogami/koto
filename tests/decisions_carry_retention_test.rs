@@ -7,8 +7,9 @@
 //! supersede marker and S's continues link. Prune used to remove either
 //! end once nothing else kept it, and the question then went back to an
 //! earlier addressee. Now, while the question is open and its raiser
-//! stays, prune keeps both ends of every hop the carry stands on, and
-//! only those.
+//! stays, prune keeps both ends of every hop the carry stands on, and the
+//! destination with its own dispatcher chain, which nothing else keeps
+//! when it sits below the hop's predecessor.
 //!
 //! Every test runs the real binary with `HOME`, `KOTO_HOME`,
 //! `KOTO_SESSIONS_BASE` and `KOTO_TEST_ACCOUNT_HOME` pointed into its own

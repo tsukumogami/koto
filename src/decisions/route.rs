@@ -379,7 +379,7 @@ pub struct HopStanding {
 /// nothing (the default) when the direct chains already meet, or when
 /// `name` isn't found or is outside the tree; otherwise the hops the
 /// acceptance reads and `name`'s chain.
-pub fn named_hops<R: TreeReads>(
+pub fn named_standing<R: TreeReads>(
     reads: &R,
     position: &Place,
     name: &str,
