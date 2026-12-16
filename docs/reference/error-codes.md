@@ -12,7 +12,9 @@ Three surfaces use a structured envelope instead, where `error` is an object car
 
 ## Session configuration errors
 
-These come from every command that opens the session store, before it reads or writes anything and before any request reaches a bucket. Each prints one JSON object on stdout carrying a `code` and `applied` (always `false`: nothing changed).
+These come from the commands that open the session store to act on a session (`koto init`, `koto next`, `koto status`, the `koto context` commands and the other session commands that report errors through the common path), before they read or write anything and before any request reaches a bucket. Each prints one JSON object on stdout carrying a `code` and `applied` (always `false`: nothing changed). This is a top-level object, not `koto next`'s `{"error":{"code":...}}` envelope.
+
+A few listing and diagnostic commands catch the same refusal and report it in their own shape: `koto session index audit` exits 2 with its usual `{"command","error"}` object, `koto session list --steps` and `koto session workflows --harness-session` exit 3 with the message on stderr, `koto session needed` prints its undecided answer and exits 2, and the `koto request` commands warn on stderr and go on. None of them sends a request to a bucket. Match the message text, not the `code`, if you need to recognize the condition there.
 
 | Code | Exit | Meaning | Extra fields | Next step |
 |------|:----:|---------|--------------|-----------|

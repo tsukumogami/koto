@@ -510,7 +510,7 @@ Context keys are compared one at a time when they're read. When this host's copy
 |-----|----------|-------------|---------|---------------|
 | `session.backend` | `KOTO_SESSION_BACKEND` | Storage backend | `local` | Yes |
 | `session.cloud.endpoint` | `KOTO_SESSION_CLOUD_ENDPOINT` | S3-compatible endpoint URL | (none) | Yes |
-| `session.cloud.bucket` | `KOTO_SESSION_CLOUD_BUCKET` | Bucket name | (none: required with the cloud backend; every command refuses with `cloud_bucket_unset`, exit 3, before any request when it's unset) | Yes |
+| `session.cloud.bucket` | `KOTO_SESSION_CLOUD_BUCKET` | Bucket name | (none: required with the cloud backend; commands that act on a session refuse with `cloud_bucket_unset`, exit 3, before any request when it's unset) | Yes |
 | `session.cloud.region` | `KOTO_SESSION_CLOUD_REGION` | Region | (none) | Yes |
 | `session.cloud.path_style` | `KOTO_SESSION_CLOUD_PATH_STYLE` | Address the bucket in the path (`true`) rather than as a subdomain; needed for an IP-address endpoint | `false` | Yes |
 | `session.cloud.marker_retain_days` | (none) | No longer decides anything: `koto session prune --migrated-from` accepts it but ignores it, and reports it as `ignored` | `30` | No (user only, as before; it decides nothing now) |
