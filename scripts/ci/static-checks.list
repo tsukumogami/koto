@@ -81,6 +81,11 @@ run-tests-test | pr,push | * | - | bash scripts/run-tests_test.sh
 # fixtures. Needs yq and jq, which the runner image has.
 release-required-checks | pr,push | * | - | bash scripts/check-release-required-checks_test.sh
 
+# The `validate` job's result rule, scripts/ci/check-needs.sh: every needed
+# job must succeed, apart from a draft's skipped Cloud Integration Tests,
+# which it names as exempt. The test runs the rule over its case matrix.
+check-needs-test | pr,push | * | - | bash scripts/ci/check-needs_test.sh
+
 # Tool downloads in CI go through .github/actions/ci-download/ and its
 # retry-download.sh: the static check refuses a setup-tsuku use or a
 # `tsuku install` outside them, and the tests cover the check, the helper and
