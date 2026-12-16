@@ -55,15 +55,11 @@ covers four more (koto#560, #536, #563, #588).
 
 A body-level read of all open koto issues finds about forty more in the
 lineage and takeover cluster, roughly twice the count title matching
-suggested. Reading the code shows why they cluster. koto has no single
-lineage model. Successor links are context keys in the successor; the
-back-pointer is a bare local file on one backend and a standalone bucket
-object on the other, written in opposite orders; the supersede fence is an
-event in the predecessor's own log that the cloud backend checks only
-locally; the import fence is a bucket object written without a conditional
-put; and at least five chain walkers read these with different stop rules.
-The open bugs fall into four groups: fences that don't reach every copy,
-pointers that only one side writes, multi-part moves that don't see each
+suggested. They cluster because each lineage verb keeps its own record and
+each reader interprets those records its own way, so the same run can look
+different depending on which command, host or backend asks. The open bugs
+fall into four groups: fences that don't reach every copy of a session,
+links that only one side writes, multi-part moves that don't see each
 other's half-finished state, and moves that leave a session's children
 behind.
 
@@ -72,7 +68,10 @@ add` truncates a key before writing it (koto#375), so an interrupted write
 leaves a partial key that `koto context get` serves with exit 0, on both
 backends. And any process can write into another session's context, recorded
 only as `writer: "agent"` (koto#411). Both were reproduced on main in a
-scratch home.
+scratch home. They belong here, along with the decision store, because the
+integrity work defines what a session's own store is, and these are the
+remaining ways something other than the session's holder, or a crash, can
+change what that store holds.
 
 Sequencing matters for three reasons. The integrity work edits the same files
 most of these fixes need, so some must wait for it and some can land first
@@ -101,15 +100,9 @@ instead of writing.
   local-backend process and sees a `store_mismatch` refusal naming both
   stores.
 
-**Left open:** Owned and executed by PLAN-koto-cloud-write-integrity and its
-coordination PR (koto#958). This roadmap tracks it and doesn't re-plan it.
-Three findings from this roadmap's research belong to its owner before the
-implementation PR opens. The PLAN's notes on koto#473 point at a remote
-ownership check that main already has, while the local directory removal is
-the part that skips the same-host import guard. The supersede and replace
-fence appends don't go through the append path the design puts the store
-guard on. And the lock-file filter in koto#371 should also cover the new
-version lock.
+**Left open:** Everything. PLAN-koto-cloud-write-integrity and its
+coordination PR (koto#958) own and execute this milestone; this roadmap
+tracks it and doesn't re-plan it.
 
 **Dependencies:** None
 **Status:** Not started
@@ -204,10 +197,11 @@ stranded.
   runs a supersede with carry, and sees it complete from the local copy or
   refuse with the predecessor still writable.
 
-**Left open:** Whether the shared "move in progress" state is a check each
-move ports from the restart path or a field in the succession record of
-Milestone 13; the takeover journal's idempotency; how a crash between fence
-and wake ring is retried.
+**Left open:** How each move checks for another move in progress (the
+restart path already has such a check to port); the takeover journal's
+idempotency; how a crash between fence and wake ring is retried. Milestone
+13 may later carry the in-progress state in its record, but this milestone
+ships the check without waiting for it.
 
 **Dependencies:** Milestone 1
 **Status:** Not started
@@ -224,7 +218,8 @@ how to upgrade, instead of silently misreading newer records.
   raises the floor above that binary's own version and runs a writing
   command, and sees a refusal naming both versions and the upgrade step.
 - The same reviewer runs a read-only command under the raised floor and sees
-  the behaviour the design chose for reads.
+  it either succeed with a warning naming the floor or refuse naming both
+  versions, never return records it can't interpret as if they were valid.
 
 **Left open:** Where the floor lives, whether it's a version or a format
 number, how it's raised mid-run, and how it fits the request-count budget the
@@ -271,6 +266,9 @@ drives anymore is not kept forever because it reads as running.
   session skipped with a reason.
 - A reviewer runs cleanup on a session that retention keeps and sees a
   refusal before anything is removed, not a warning after.
+- A reviewer starts a session, kills its driver mid-run so nothing drives it
+  again, waits past retention, runs prune, and sees the session removed or
+  reported as abandoned rather than kept as running.
 
 **Left open:** The order of checks inside prune and cleanup; the caller
 changes the before-remove and reap hooks need before a new refusal ships.
@@ -338,8 +336,10 @@ the session and decision stores exit with one consistent code.
   session from a local-backend process and sees `store_mismatch`.
 - A reviewer makes the disposable store refuse a decision write and sees exit
   3 naming the unpublished record.
-- A reviewer holds the person-limit lock and runs a second writer, and sees
-  it exit 3 within its stated bound.
+- A reviewer holds a decision-store lock from one process and runs a second
+  writer that needs it, and sees the second writer give up with exit 3 and a
+  message naming the lock wait, the same code a session-store lock wait
+  gives.
 
 **Left open:** Whether the integrity release already routes decision
 publishing through its guard, which shrinks this milestone; covers koto#953,
@@ -375,8 +375,8 @@ koto#583, #513, #808, #592 and #596.
 
 **Outcome:** Two hosts sharing a bucket can't give a session two
 predecessors or two successors, a supersede fence stops writes from every
-host's copy rather than only the one it was written on, and a run's forward
-pointers exist for records from before the change.
+host's copy rather than only the one it was written on, and chain reads over
+runs created before the change show the same forward hops as new ones.
 
 **Evidence:**
 - A reviewer, with two scratch homes on one disposable store, records a
@@ -411,8 +411,10 @@ replaying from the beginning.
   parent record it.
 - The same reviewer supersedes a parent with a live child and sees the child
   report its new parent.
-- A reviewer starts a successor at its predecessor's state and sees it begin
-  at that state with the predecessor's log readable.
+- A reviewer, with a predecessor stopped partway through its workflow,
+  creates a successor from it, runs `koto next` on the successor, and sees
+  the directive for the predecessor's current state rather than the
+  workflow's first state, while the predecessor's history still reads back.
 
 **Left open:** Whether children move with the parent or are re-linked; how a
 child's completion reaches a parent across a version boundary (koto#409);
@@ -427,46 +429,78 @@ koto#676, #677 and #961.
 
 Milestone 1 is first because the integrity work is already in flight and
 sets the contracts everything else follows: every new writing verb is
-classified, required pushes are owed and reported, a failed push exits 3, and
-a successful tick has a pinned request budget. Its PR edits the session
-backends, the append path, the context and dispatch code, and prune, so most
-milestones that touch those files wait for it. That wait is a hard blocker
-only where the behaviour overlaps (pushes, owed records, removal order).
-Where it's only shared files, a fix can land first if the integrity PR's
-owner agrees to rebase over it.
+classified, required pushes are owed and reported, a failed push exits 3,
+and a successful tick has a pinned request budget. Its PR edits the session
+backends, the append path, the context and dispatch code, and prune. The
+edges to it differ in kind:
 
-Four milestones need nothing and can start now, alongside Milestone 1.
-Milestone 2 comes early because almost every Evidence clause after it needs a
-bucket, and nobody may point a reproduction at a shared one. Milestone 3 is
-the most urgent fix: it's reproduced, silent, hits both backends and every
-`context add`, and its write half lives in code the integrity work doesn't
-change. Milestone 4 is documentation and design and conflicts with nothing.
-And the move-exclusion fix for koto#818 in Milestone 5, which ports a guard
-the restart path already has, and the takeover fixes for koto#372 touch files
-the integrity work leaves alone, so that part of Milestone 5 can start before
-Milestone 1 lands. The carry fallback can't, so the milestone as a whole
-depends on it.
+- Hard, because the behaviour builds on integrity's: Milestone 7 (pulls are
+  rewritten by it), Milestone 8 (removal order and the import guard),
+  Milestone 11 (the store guard and exit codes it extends), and the carry
+  fallback in Milestone 5 (owed keys).
+- Hard, because the change must follow integrity's contract or fit its
+  request budget: Milestone 6 (the floor adds a bucket read) and Milestone 9
+  (the refusal runs before owed pushes settle, and any override follows
+  integrity's escape pattern).
+- Shared files only: Milestone 10 (prefix choice touches the same backend
+  code). It could land first if the integrity PR's owner agrees to rebase,
+  but nothing gains from that.
+
+Four pieces of work need nothing and can start now, alongside Milestone 1.
+Milestone 3 is the most urgent fix: it's reproduced, silent, hits both
+backends and every `context add`, and its write half lives in code the
+integrity work doesn't change. Milestone 4 is documentation and design and
+conflicts with nothing. Milestone 12 rewrites readers, not writers, so it can
+start too, rebasing over Milestone 1 where the two meet. And the slice of
+Milestone 5 that fixes koto#818, by porting a guard the restart path already
+has, and koto#372 can start before Milestone 1 lands; only the carry
+fallback waits, which is why the milestone as a whole lists it.
+
+Milestone 2 has no dependents on paper, and that's deliberate: no
+milestone's implementation waits for it. It's a soft dependency for
+verification. Almost every later Evidence clause needs a bucket, and nobody
+may point a check at a shared one, so it should land before the first
+verdict on Milestones 5 through 14 is due. If it ends up as a documented
+recipe rather than a feature, it may fold into the cloud setup guide instead
+of standing as a milestone.
+
+Milestone 4 comes before Milestone 12 because the readers can only agree
+once the rules they encode are written down: whether a replace fence is a
+chain hop, what an import of a superseded source means. Milestone 5 is
+softly after Milestone 4 for the same reason. The koto#818 slice doesn't
+need the contract, but the refusal wording and mid-tick fence questions it
+touches are answered there.
 
 Milestone 6, the version floor, is the first new design after Milestone 1. A
 floor protects only from the first release that reads it, so the sooner it
-ships the sooner later records are protected. It doesn't block Milestone
-12, which reads today's records, but it does block Milestone 13 and Milestone
-14, which add records and events an older build would misread.
+ships the sooner later records are protected. The edges from Milestone 13
+and Milestone 14 to it mean more than a merge: those milestones can add
+records and events while older builds still write, but readers can rely on
+the new records only after the floor-aware release is the one every writer
+runs.
 
-Milestones 7 through 11 follow Milestone 1 and are independent of each other,
-so they can run in parallel. Milestone 7 also follows Milestone 3 because it
-reuses the same atomic-write approach for pulled files. Milestone 10 is
-deliberately not behind the lineage record: a child's prefix depends on how
-prefixes are chosen, not on succession.
+Milestones 7 through 11 can run in parallel with each other and with
+Milestones 6 and 12 once Milestone 1 lands. Milestone 7 also follows
+Milestone 3 because it reuses the same atomic-write approach for pulled
+files. Milestone 10 and Milestone 14 both concern children but are separate
+questions: how a session's prefix is chosen is a design question that holds
+for any session, while what it means to move a family is a requirements
+question that needs a PRD.
 
 Milestone 12 makes today's readers agree before Milestone 13 changes what
 they read. Doing it first shrinks Milestone 13 to a change of source rather
 than five rewrites, and it surfaces semantic disagreements (one walker
-follows a replace fence, another stops at it) while they are still cheap to
-settle. Milestone 13 then needs Milestone 5's move-in-progress rule and
+follows a replace fence, another stops at it) while they're still cheap to
+settle. Milestone 13 then needs Milestone 5's move-in-progress check and
 Milestone 6's floor. Milestone 14 comes last because moving a family needs
 consistent reads (Milestone 12), a settled child prefix (Milestone 10), and
-new events that need the floor (Milestone 6).
+new events that need the floor (Milestone 6). Milestone 14 also changes the
+supersede and import paths Milestone 5 touches; the order between them is
+free, but whichever lands second rebases.
+
+The critical path runs Milestone 1, Milestone 6, Milestone 13, Milestone 14,
+with Milestone 4 and Milestone 12 feeding the last two. Slippage there delays
+the end of the roadmap; slippage elsewhere mostly doesn't.
 
 Live cross-host takeover stays out. Three accepted documents decide it's a
 non-goal and route the case to an import of a stopped source; reopening it
@@ -476,21 +510,29 @@ The boundary with the delegated-session authority work is that this roadmap
 owns how sessions are linked and read across moves, and that work owns
 anchors and sub-anchors. That work has to decide how an anchor open with a
 deferred push fits the owed model before koto#752 and koto#755 land, and its
-caller-resolution issue (koto#754) informs Milestone 9's policy. koto#889's
-slow decision listing overlaps Milestone 11 only in that both touch the
-decision store. The test-isolation issues where a script or hand-run command
-inherits cloud settings (koto#562, #697, #835) belong to the flaky and
-false-green tests effort. The name-index and request-cost clusters the
-integrity PRD deferred (koto#637, #640, #641, #642, #678, #512, #551) are
+caller-resolution issue (koto#754) informs Milestone 9's policy; both are
+soft. koto#889's slow decision listing overlaps Milestone 11 only in that
+both touch the decision store. The test-isolation issues where a script or
+hand-run command inherits cloud settings (koto#562, #697, #835) belong to the
+flaky and false-green tests effort. The name-index and request-cost clusters
+the integrity PRD deferred (koto#637, #640, #641, #642, #678, #512, #551) are
 reads and cost, not integrity, and aren't picked up here. Small follow-ups to
 the chain read and import (koto#343, #501, #585, #745, #842, #891, #892,
 #914) are filed and worked one at a time.
 
-Several gaps this roadmap's research found have no issue yet. Each needs one
-before its milestone is planned: the pull path's non-atomic writes
-(Milestone 7), the unconditional import marker write (Milestone 5), prune not
-skipping a session mid-tick (Milestone 8), and what an import of an
-already-superseded or replaced source does (Milestone 4).
+Three findings from this roadmap's research are for the owner of Milestone 1
+rather than for any milestone here. The PLAN's notes on koto#473 point at a
+remote ownership check that main already has, while the local directory
+removal is the part that skips the same-host import guard. The supersede and
+replace fence appends don't go through the append path the integrity design
+puts its store guard on. And the lock-file filter in koto#371 should also
+cover the new version lock.
+
+Several gaps found during research have no issue yet. Each needs one before
+its milestone is planned: the pull path's non-atomic writes (Milestone 7),
+the unconditional import marker write (Milestone 5), prune not skipping a
+session mid-tick (Milestone 8), and what an import of an already-superseded
+or replaced source does (Milestone 4).
 
 ## Progress
 
