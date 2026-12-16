@@ -103,6 +103,9 @@ pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
     for name in host_session::HOST_SESSION_ENV {
         cmd.env_remove(name);
     }
+    // The harness marks a background session with it, and a typed answer
+    // is refused under that mark; a test sets it when it means to.
+    cmd.env_remove("CLAUDE_CODE_SESSION_ATTENDED");
     cmd.env(TEST_ACCOUNT_HOME, test_account_home());
     cmd
 }
