@@ -618,6 +618,7 @@ fn a_failed_entry_put_leaves_the_push_owed() {
     };
     let (mut entry_failed, mut state_failed) = (parse(&out), parse(&today));
     for (object, o) in [(&entry_failed, &out), (&state_failed, &today)] {
+        assert_eq!(o.code, Some(3), "{}", o.describe());
         assert_eq!(object["code"], "push_owed", "{}", o.describe());
         assert_eq!(object["applied"], true, "{}", o.describe());
         assert_eq!(object["session"], WF, "{}", o.describe());

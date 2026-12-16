@@ -145,6 +145,17 @@ fn init_kept_locally(dir: &Path, template: &Path) {
         "init: {json} ({stderr})"
     );
     assert_eq!(json["applied"], false, "init: {json} ({stderr})");
+    // The same refusal, for its exit status: 3, as every cloud write
+    // failure exits.
+    let refused = koto_cmd(dir)
+        .args(["init", "sess", "--template", template])
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused.status.code(),
+        Some(3),
+        "init's lookup refusal exits 3"
+    );
 
     let (ok, json, stderr) = run_koto(dir, &["--offline", "init", "sess", "--template", template]);
     assert!(ok, "offline init failed: {json} ({stderr})");

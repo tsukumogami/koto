@@ -4,8 +4,10 @@
 //! asserted at exit 3.
 //!
 //! The codes are collected from the test sources, not from a list kept here,
-//! so a later test that asserts a new code fails this check until the
-//! reference gains a row for it. Reading the sources rather than running koto
+//! so a later test in the unit files (`SOURCES`) that asserts a new code fails
+//! this check until the reference gains a row for it, and a test in any file
+//! under `tests/` that asserts one of the six integrity codes is held to the
+//! same row and exit status. Reading the sources rather than running koto
 //! keeps this check fast and free of a bucket: the tests it reads already run
 //! the binary against the fake bucket, and what this adds is the link between
 //! what they assert and what the reference promises.
@@ -23,7 +25,11 @@ use std::path::Path;
 
 /// The integration tests of the units that introduced the codes: the
 /// configuration fix, the store check, the owed record, the failing command,
-/// the version record and the confirmed removal.
+/// the version record and the confirmed removal. Every code these assert is
+/// checked. Every other file under `tests/` is scanned too, for the six
+/// integrity codes only: a test anywhere that asserts one of them is held to
+/// the same reference row and exit status, and codes outside this work stay
+/// with the files that own them.
 const SOURCES: &[&str] = &[
     "tests/config_cloud_fixes_test.rs",
     "tests/store_mismatch_test.rs",
@@ -32,6 +38,9 @@ const SOURCES: &[&str] = &[
     "tests/version_record_test.rs",
     "tests/cloud_removal_test.rs",
 ];
+
+/// This file: its self-test holds example codes that aren't real.
+const THIS_FILE: &str = "tests/error_code_reference_test.rs";
 
 /// The six codes a cloud write can now fail with. Each must be found in the
 /// sources above, so the scan can't pass by finding nothing.
@@ -288,7 +297,7 @@ fn call_args(text: &[u8], open: usize) -> Vec<(usize, usize)> {
 /// that goes with it.
 struct Asserted {
     code: String,
-    file: &'static str,
+    file: String,
     line: usize,
     exit_asserted: bool,
 }
@@ -305,7 +314,7 @@ fn expected_exit(code: &str) -> u8 {
     }
 }
 
-fn collect(file: &'static str, src: &str) -> Vec<Asserted> {
+fn collect(file: &str, src: &str) -> Vec<Asserted> {
     let m = mask(src);
     let fns = functions(&m);
     let t = &m.text;
@@ -337,7 +346,7 @@ fn collect(file: &'static str, src: &str) -> Vec<Asserted> {
         let exit_asserted = enclosing(&fns, start).is_some_and(|f| asserts_exit(&m, f, exit));
         out.push(Asserted {
             code,
-            file,
+            file: file.to_string(),
             line: line_of(t, start),
             exit_asserted,
         });
@@ -378,7 +387,7 @@ fn collect(file: &'static str, src: &str) -> Vec<Asserted> {
                 || enclosing(&fns, n).is_some_and(|f| asserts_exit(&m, f, exit));
             out.push(Asserted {
                 code,
-                file,
+                file: file.to_string(),
                 line: line_of(t, n),
                 exit_asserted,
             });
@@ -446,8 +455,37 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
+/// Every `.rs` file directly under `tests/`, as repo-relative paths, sorted.
+fn test_files() -> Vec<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".rs"))
+        .map(|n| format!("tests/{n}"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Every code the unit files in `SOURCES` assert, and every integrity code
+/// any other test file asserts.
 fn asserted() -> Vec<Asserted> {
-    SOURCES.iter().flat_map(|f| collect(f, &read(f))).collect()
+    let files = test_files();
+    for f in SOURCES {
+        assert!(files.iter().any(|x| x == f), "{f} is listed but missing");
+    }
+    files
+        .iter()
+        .filter(|f| f.as_str() != THIS_FILE)
+        .flat_map(|f| {
+            let unit = SOURCES.contains(&f.as_str());
+            collect(f, &read(f))
+                .into_iter()
+                .filter(move |a| unit || INTEGRITY_CODES.contains(&a.code.as_str()))
+        })
+        .collect()
 }
 
 #[test]
@@ -486,7 +524,7 @@ fn the_six_integrity_codes_are_asserted_and_distinct() {
         .collect();
     assert!(
         unfound.is_empty(),
-        "no test in {SOURCES:?} asserts {unfound:?}; the scan found {found:?}"
+        "no test under tests/ asserts {unfound:?}; the scan found {found:?}"
     );
 }
 
