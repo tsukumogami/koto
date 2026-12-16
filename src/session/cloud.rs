@@ -4744,8 +4744,11 @@ impl CloudBackend {
         self.read_remote_version(id)
     }
 
-    /// The remote SessionVersion: `Ok(None)` when the bucket has none (or
-    /// one that doesn't parse), `Err` when the bucket couldn't be asked.
+    /// The remote SessionVersion: `Ok(None)` when the bucket has none,
+    /// `Err` when the bucket couldn't be asked or holds one that doesn't
+    /// parse ([`VersionUnparseable`]). Either leaves the record unknown,
+    /// never absent: a push that read a record it can't parse as none would
+    /// write over whatever version the bucket is at.
     ///
     /// Listed before it is fetched, so a session that has never pushed one
     /// costs a listing rather than a 404 and rust-s3's one-second retry.
@@ -4753,9 +4756,13 @@ impl CloudBackend {
         &self,
         id: &str,
     ) -> anyhow::Result<Option<crate::session::version::SessionVersion>> {
-        Ok(self
-            .get_object_if_present(&self.version_key(id))?
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+        let key = self.version_key(id);
+        let Some(bytes) = self.get_object_if_present(&key)? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| anyhow::Error::new(VersionUnparseable { key }))
     }
 
     /// Take `id`'s version lock ([`crate::session::version::VersionLock`]),
@@ -5809,11 +5816,21 @@ impl CloudBackend {
             None => SessionVersion::new(get_or_create_machine_id()?),
         };
         // A bucket record that can't be read stops the resolve: a version
-        // chosen without it could land below the bucket's.
-        let remote = self
-            .fetch_remote_version(id)
-            .with_context(|| format!("reading the bucket's version record of '{}'", id))?
-            .unwrap_or_else(|| SessionVersion::new("unknown".to_string()));
+        // chosen without it could land below the bucket's. One the bucket
+        // holds but that doesn't parse says no version at all, and choosing
+        // a side is how it gets replaced, so the resolve goes on from this
+        // host's version, saying so.
+        let remote = match self.fetch_remote_version(id) {
+            Ok(remote) => remote,
+            Err(e) if e.downcast_ref::<VersionUnparseable>().is_some() => {
+                eprintln!("warning: cloud sync: {e}; resolving from this host's version");
+                None
+            }
+            Err(e) => {
+                return Err(e.context(format!("reading the bucket's version record of '{}'", id)))
+            }
+        }
+        .unwrap_or_else(|| SessionVersion::new("unknown".to_string()));
 
         let machine_id = get_or_create_machine_id()?;
         let new_version = resolved_version(&local, &remote, &machine_id);
@@ -10895,6 +10912,26 @@ pub(crate) fn push_refusal_of(
     }
     None
 }
+
+/// The bucket holds a session's `version.json` that doesn't parse: its
+/// version is unknown, so nothing that would write over it is sent.
+#[derive(Debug)]
+pub(crate) struct VersionUnparseable {
+    /// The record's key.
+    key: String,
+}
+
+impl std::fmt::Display for VersionUnparseable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the bucket's version record {} doesn't parse, so its version is unknown",
+            self.key
+        )
+    }
+}
+
+impl std::error::Error for VersionUnparseable {}
 
 /// Why a push left objects owed: what the bucket's answer to the failed
 /// request was.
