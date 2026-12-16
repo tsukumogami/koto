@@ -19,6 +19,14 @@
 //! whose header can't be read may be anchored anywhere, so the answer is
 //! undecided unless another session already needs the path.
 //!
+//! The caller can say the path's owner has ended (`--owner-ended`, which a
+//! workspace manager passes once it has read every session mapped to the
+//! path as gone). Then a running session that is readable and whose lineage
+//! was fully read, here and in the bucket, no longer needs the path: nobody
+//! will drive it from there again. Every case above that can't be judged
+//! keeps the path exactly as it does without the flag. The session itself
+//! is left as it is.
+//!
 //! An imported copy is a later member too: a local copy whose
 //! `koto/imported-from` names the session, which the hierarchy [`Graph`]
 //! counts as having taken the session over. Under the cloud backend, a
@@ -110,15 +118,17 @@ enum Why {
 }
 
 impl Why {
-    fn text(&self) -> String {
+    /// What the line says about session `name`.
+    fn text(&self, name: &str) -> String {
         match self {
-            Why::Running => "is running".to_string(),
+            Why::Running => format!("has an unfinished run; release it with koto cancel {name}"),
             Why::Unreadable => "is unreadable".to_string(),
-            Why::RelationUnreadable(holder) => {
-                format!("is running, and its continues relation from {holder} is unreadable")
-            }
+            Why::RelationUnreadable(holder) => format!(
+                "has an unfinished run, and its continues relation from {holder} is unreadable"
+            ),
             Why::BucketUnchecked => {
-                "is running, and its successors in the bucket can't be checked".to_string()
+                "has an unfinished run, and its successors in the bucket can't be checked"
+                    .to_string()
             }
         }
     }
@@ -128,8 +138,10 @@ impl Why {
 type Anchor = Result<Option<PathBuf>, String>;
 
 /// Judge `path` against the local sessions directory `base`, and, under the
-/// cloud backend, `bucket`.
-pub fn needed(base: &Path, path: &Path, bucket: &Bucket<'_>) -> Answer {
+/// cloud backend, `bucket`. With `owner_ended`, a running session that is
+/// readable and whose lineage was fully read doesn't need the path; every
+/// case that can't be judged answers as it does without it.
+pub fn needed(base: &Path, path: &Path, bucket: &Bucket<'_>, owner_ended: bool) -> Answer {
     let target = match fs::canonicalize(path) {
         Ok(p) => p,
         Err(e) => {
@@ -199,6 +211,9 @@ pub fn needed(base: &Path, path: &Path, bucket: &Bucket<'_>) -> Answer {
                     (bucket::Found::Unchecked, Why::Running) => {
                         needing.push((name.clone(), Why::BucketUnchecked))
                     }
+                    // Readable, its lineage fully read, and nobody left to
+                    // drive it from here.
+                    (bucket::Found::Kept, Why::Running) if owner_ended => {}
                     (_, why) => needing.push((name.clone(), why)),
                 }
             }
@@ -211,7 +226,7 @@ pub fn needed(base: &Path, path: &Path, bucket: &Bucket<'_>) -> Answer {
         return Answer::Needed(format!(
             "needed{}: session {first} {}",
             count_note(needing.len()),
-            why.text()
+            why.text(first)
         ));
     }
     if let Some(first) = undecided.first() {
@@ -374,7 +389,12 @@ mod tests {
     #[test]
     fn a_missing_path_is_undecided() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let answer = needed(tmp.path(), &tmp.path().join("no-such-dir"), &Bucket::None);
+        let answer = needed(
+            tmp.path(),
+            &tmp.path().join("no-such-dir"),
+            &Bucket::None,
+            false,
+        );
         assert_eq!(answer.exit_code(), 2);
     }
 
@@ -383,7 +403,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let sessions = tmp.path().join("sessions");
         assert_eq!(
-            needed(&sessions, tmp.path(), &Bucket::None),
+            needed(&sessions, tmp.path(), &Bucket::None, false),
             Answer::NotNeeded
         );
     }

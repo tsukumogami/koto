@@ -1067,17 +1067,33 @@ pub fn handle_unpin(backend: &Backend, name: &str, reason: Option<&str>) -> Resu
 /// which is only listed and read. A reader that can't be made keeps every
 /// running session it would have been asked about. A configuration that
 /// can't be loaded or checked exits 2, like any other undecided answer.
+/// `owner_ended` is `--owner-ended`, passed through to the judgment.
 ///
 /// [`CloudBackend::bucket_reader`]: crate::session::cloud::CloudBackend::bucket_reader
-pub fn handle_needed(path: &str) -> Result<()> {
+pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
     use crate::session::cloud::CloudBackend;
     use crate::session::needed::{needed, Answer, Bucket};
 
     let answer = match needed_store() {
-        Ok((base, None)) => needed(&base, std::path::Path::new(path), &Bucket::None),
+        Ok((base, None)) => needed(
+            &base,
+            std::path::Path::new(path),
+            &Bucket::None,
+            owner_ended,
+        ),
         Ok((base, Some(cloud))) => match CloudBackend::bucket_reader(base.clone(), &cloud) {
-            Ok(reader) => needed(&base, std::path::Path::new(path), &Bucket::Reads(&reader)),
-            Err(_) => needed(&base, std::path::Path::new(path), &Bucket::Unavailable),
+            Ok(reader) => needed(
+                &base,
+                std::path::Path::new(path),
+                &Bucket::Reads(&reader),
+                owner_ended,
+            ),
+            Err(_) => needed(
+                &base,
+                std::path::Path::new(path),
+                &Bucket::Unavailable,
+                owner_ended,
+            ),
         },
         Err(e) => Answer::Undecided(format!(
             "can't decide: the sessions directory can't be found: {e:#}"
