@@ -2978,16 +2978,42 @@ fn run_command(app: App) -> Result<()> {
     // A raise (`decisions record --kind escalate`) or a pass-up
     // (`decisions readdress`) refuses on an owed children pointer rather
     // than repairing it, so the ensure step doesn't run for either.
-    let raise_or_pass_up = match &app.command {
+    //
+    // Nor does it run for the reads that record nothing. The ensure step's
+    // workspace migration writes one pointer per anchor and leaves its
+    // marker only once every anchor has been tried; a caller that stops a
+    // read at its time cap (shirabe's 25 seconds) killed it before the
+    // marker landed, so every later read in that workspace paid for the
+    // whole migration again. The workspace's next write command runs it.
+    let skip = match &app.command {
         Command::Decisions {
             subcommand: DecisionsSubcommand::Record { decision, .. },
         } => decision.kind.as_deref() == Some("escalate"),
         Command::Decisions {
             subcommand: DecisionsSubcommand::Readdress { .. },
         } => true,
+        Command::Decisions {
+            subcommand:
+                DecisionsSubcommand::List { .. }
+                | DecisionsSubcommand::Show { .. }
+                | DecisionsSubcommand::Chain { .. }
+                | DecisionsSubcommand::Open { .. }
+                | DecisionsSubcommand::Precedent { .. }
+                | DecisionsSubcommand::History { .. }
+                | DecisionsSubcommand::Attempts { .. }
+                | DecisionsSubcommand::Content {
+                    action: decisions::ContentAction::Read { .. },
+                },
+        } => true,
+        Command::Session {
+            subcommand:
+                SessionCommand::Chain { .. }
+                | SessionCommand::Identity { .. }
+                | SessionCommand::Origin { .. },
+        } => true,
         _ => false,
     };
-    if raise_or_pass_up {
+    if skip {
         crate::session::fleet::skip_ensure();
     }
     match app.command {
