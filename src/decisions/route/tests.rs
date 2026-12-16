@@ -245,6 +245,64 @@ fn standing_passes_down_the_tree_below_a_superseding_session() {
 }
 
 #[test]
+fn named_standing_lists_what_an_acceptance_across_a_hop_rests_on() {
+    let mut f = Fake::default();
+    // Director d with lane l, replaced by d2 with lane l2 and its worker
+    // w2; then d2 replaced again by d3.
+    f.workflow("d", None, None);
+    f.workflow("l", None, Some("d"));
+    f.workflow("d2", None, None);
+    f.workflow("l2", None, Some("d2"));
+    f.workflow("l3", None, Some("d2"));
+    f.workflow("w2", None, Some("l2"));
+    f.superseded.insert(p("d2"), vec![p("d")]);
+    // w2 reaches l only through d2 -> d.
+    assert_eq!(
+        named_standing(&f, &p("w2"), "l"),
+        Ok(HopStanding {
+            hops: vec![(p("d2"), p("d"))],
+            visited: ["w2", "l2", "d2", "d", "l"].map(p).into_iter().collect(),
+        })
+    );
+    // Direct chains that meet rest on no hop, even with one above them.
+    let none = Ok(HopStanding::default());
+    assert_eq!(named_standing(&f, &p("w2"), "l3"), none);
+    assert_eq!(named_standing(&f, &p("w2"), "d2"), none);
+    // Outside the tree, or unknown: nothing to keep.
+    f.workflow("other", None, None);
+    assert_eq!(named_standing(&f, &p("w2"), "other"), none);
+    assert_eq!(named_standing(&f, &p("w2"), "nowhere"), none);
+    // A chain of supersedes: every hop on the way.
+    f.workflow("d3", None, None);
+    f.workflow("l4", None, Some("d3"));
+    f.superseded.insert(p("d3"), vec![p("d2"), p("d")]);
+    let hops = named_standing(&f, &p("l4"), "l").unwrap().hops;
+    assert!(hops.contains(&(p("d3"), p("d2"))), "{hops:?}");
+    assert!(hops.contains(&(p("d2"), p("d"))), "{hops:?}");
+}
+
+/// A worker replaced by a session with no dispatcher of its own: the climb
+/// from the successor's side passes through the worker's lane on its way to
+/// the director it shares with the destination, so the lane is among what
+/// the acceptance rests on though it is no end of the hop.
+#[test]
+fn named_standing_visits_the_chain_between_a_hop_and_the_meeting_point() {
+    let mut f = Fake::default();
+    f.workflow("d", None, None);
+    f.workflow("l", None, Some("d"));
+    f.workflow("w", None, Some("l"));
+    f.workflow("l1", None, Some("d"));
+    f.workflow("s", None, None);
+    f.workflow("r", None, Some("s"));
+    f.superseded.insert(p("s"), vec![p("w")]);
+    let standing = named_standing(&f, &p("r"), "l1").unwrap();
+    assert_eq!(standing.hops, vec![(p("s"), p("w"))]);
+    for name in ["r", "s", "w", "l", "d", "l1"] {
+        assert!(standing.visited.contains(&p(name)), "{name}: {standing:?}");
+    }
+}
+
+#[test]
 fn an_unreadable_predecessor_gives_no_standing_and_refuses_nothing() {
     let mut f = Fake::default();
     f.workflow("top", None, None);

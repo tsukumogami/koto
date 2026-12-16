@@ -514,24 +514,89 @@ fn judge_subtree(
 
 /// The members of `removing` kept because they hold the answer in effect
 /// for, or a pass-up resting under, a question whose raiser isn't removed
-/// with them (`crate::decisions::questions::kept_for_raisers`), with the
-/// detail each is kept with. Only a member holding an aimed answer or
-/// pass-up is read.
+/// with them (`crate::decisions::questions::kept_for_raisers`), or because
+/// an open question's carry stands on a supersede hop they play a part in
+/// (`crate::decisions::questions::kept_for_hops`), with the detail each is
+/// kept with. A one-off judgment; a run that judges many removals builds one
+/// [`QuestionHolders`] and asks it each time.
 pub(crate) fn question_holders_kept(
     graph: &Graph,
     removing: &std::collections::BTreeSet<String>,
 ) -> std::collections::BTreeMap<String, String> {
-    use crate::decisions::questions;
-    questions::kept_for_raisers(
-        &crate::session::Backend::Local(crate::session::local::LocalBackend::with_base_dir(
-            graph.base().to_path_buf(),
-        )),
-        removing,
-        |name| graph.facts(name).is_some_and(|f| !f.aimed.is_empty()),
-    )
-    .into_iter()
-    .map(|(name, holds)| (name, questions::kept_for_raisers_text(&holds)))
-    .collect()
+    QuestionHolders::new(graph).kept(removing)
+}
+
+/// What keeps a question's holders for one prune run over `graph`. The
+/// sessions a carry stands on through a supersede hop are read once, on
+/// first use, and only when some session holds a carry; each removal then
+/// picks its members from them. Carry files outlive their questions, so a
+/// store that once had a carry pays for that read once per run, not once
+/// per hierarchy. Answers and pass-ups are read per removal, and only for a
+/// member holding an aimed answer or pass-up.
+pub(crate) struct QuestionHolders<'g> {
+    graph: &'g Graph,
+    backend: crate::session::Backend,
+    /// The sessions the scan saw holding a `carried` decision.
+    carriers: Vec<String>,
+    hops: std::cell::OnceCell<Vec<(String, crate::decisions::questions::HopHold)>>,
+}
+
+impl<'g> QuestionHolders<'g> {
+    pub(crate) fn new(graph: &'g Graph) -> Self {
+        QuestionHolders {
+            graph,
+            backend: crate::session::Backend::Local(
+                crate::session::local::LocalBackend::with_base_dir(graph.base().to_path_buf()),
+            ),
+            carriers: graph
+                .names()
+                .filter(|n| graph.facts(n).is_some_and(|f| f.holds_carry))
+                .map(str::to_string)
+                .collect(),
+            hops: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The sessions a carry stands on through a hop, read on first use.
+    fn hops(&self) -> &[(String, crate::decisions::questions::HopHold)] {
+        self.hops
+            .get_or_init(|| crate::decisions::questions::hop_holds(&self.backend, &self.carriers))
+    }
+
+    /// The members of `removing` kept, with the detail each is kept with.
+    pub(crate) fn kept(
+        &self,
+        removing: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeMap<String, String> {
+        use crate::decisions::questions;
+        let graph = self.graph;
+        let mut kept: std::collections::BTreeMap<String, String> =
+            questions::kept_for_raisers(&self.backend, removing, |name| {
+                graph.facts(name).is_some_and(|f| !f.aimed.is_empty())
+            })
+            .into_iter()
+            .map(|(name, holds)| (name, questions::kept_for_raisers_text(&holds)))
+            .collect();
+        if removing.is_empty() || self.carriers.is_empty() {
+            return kept;
+        }
+        for (name, holds) in questions::kept_for_hops(self.hops(), removing) {
+            let reasons = questions::kept_for_hops_reasons(&holds);
+            kept.entry(name)
+                .and_modify(|t| {
+                    t.push_str("; ");
+                    t.push_str(&reasons);
+                })
+                .or_insert_with(|| format!("kept: {reasons}"));
+        }
+        kept
+    }
+
+    /// Whether the store was read for hop holds; for tests.
+    #[cfg(test)]
+    pub(crate) fn read_hops(&self) -> bool {
+        self.hops.get().is_some()
+    }
 }
 
 /// Move each member `plan` would remove that holds what an open question,

@@ -339,6 +339,8 @@ struct Engine<'g> {
     graph: &'g Graph,
     settings: RetentionSettings,
     now: SystemTime,
+    /// What keeps a question's holders, read once for the run.
+    holders: super::workspace::QuestionHolders<'g>,
 }
 
 impl Engine<'_> {
@@ -649,7 +651,7 @@ fn judge(inv: &Inventory, engine: &Engine<'_>, filters: &Filters, backend: &Back
     // resting under an open one, goes only with the question's raiser: one
     // whose raiser stays (kept, or left out by a filter) is kept with it, or
     // the question would read open again or go back to an earlier addressee.
-    keep_question_holders(engine.graph, &mut remove, &mut kept);
+    keep_question_holders(&engine.holders, &mut remove, &mut kept);
     // A close session goes only with its anchor: one whose anchor stays in
     // the store (kept, or left out by a filter) is kept with it, or the
     // anchor would read open again.
@@ -717,13 +719,17 @@ fn judge(inv: &Inventory, engine: &Engine<'_>, filters: &Filters, backend: &Back
 /// while the question's raiser isn't removed with it
 /// (`workspace::question_holders_kept`) to `kept`, under rule h with a
 /// detail naming the question and its raiser.
-fn keep_question_holders(graph: &Graph, remove: &mut Vec<RemoveEntry>, kept: &mut Vec<KeptEntry>) {
+fn keep_question_holders(
+    holders: &super::workspace::QuestionHolders<'_>,
+    remove: &mut Vec<RemoveEntry>,
+    kept: &mut Vec<KeptEntry>,
+) {
     let removing: BTreeSet<String> = remove
         .iter()
         .filter(|e| e.kind == KIND_SESSION)
         .map(|e| e.name.clone())
         .collect();
-    let held = super::workspace::question_holders_kept(graph, &removing);
+    let held = holders.kept(&removing);
     if held.is_empty() {
         return;
     }
@@ -935,6 +941,7 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
         graph: &graph,
         settings,
         now: SystemTime::now(),
+        holders: super::workspace::QuestionHolders::new(&graph),
     };
     let inv = Inventory::read(&graph);
     let mut verdict = judge(&inv, &engine, &filters, backend);
@@ -1268,7 +1275,7 @@ fn apply_component(
             .filter(|n| !judgment.pin_of(n).is_pinned() && !judgment.relation_of(n).keeps())
             .collect()
     };
-    let held = super::workspace::question_holders_kept(engine.graph, &going);
+    let held = engine.holders.kept(&going);
     let mut removed = BTreeSet::new();
     let mut cache = TemplateCache::new();
     for (entry, lock) in &locked {
@@ -1678,6 +1685,7 @@ mod tests {
                 Duration::from_secs(7200),
             ),
             now: SystemTime::now(),
+            holders: crate::cli::workspace::QuestionHolders::new(graph),
         }
     }
 
@@ -1785,6 +1793,26 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// With no session holding a carry, neither the plan nor the apply reads
+    /// the decisions a carry across a supersede hop would need.
+    #[test]
+    fn a_store_with_no_carries_never_reads_hop_holds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::new(tmp.path());
+        for name in ["one", "two", "three"] {
+            store.finished(name, &format!("id-{name}"));
+        }
+        let backend = local(&store.base);
+        let graph = Graph::scan(&store.base).unwrap();
+        let engine = engine(&graph);
+        let inv = Inventory::read(&graph);
+        let verdict = judge(&inv, &engine, &no_filters(), &backend);
+        assert_eq!(verdict.remove.len(), 3);
+        let outcome = applied(&backend, &inv, &engine, &verdict);
+        assert_eq!(outcome.removed.len(), 3);
+        assert!(!engine.holders.read_hops());
     }
 
     #[test]

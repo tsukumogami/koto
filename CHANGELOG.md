@@ -837,6 +837,25 @@ to `0.9.x`).
 
 ### Fixed
 
+- **Prune no longer undoes a carry that stands on a supersede hop
+  ([koto#982](https://github.com/tsukumogami/koto/issues/982)).** A carry to
+  a session in the raiser's tree only through `koto init <new> --continues
+  <old> --supersede` counts while that hop confirms, which needs both the
+  fenced `<old>`'s supersede marker and `<new>`'s continues link.
+  `koto session prune` and `koto workspace prune` could remove either end
+  once nothing else kept it: `<new>` when it was the carry's destination and
+  only its own retention kept it, or `<old>` when the raiser sat under `<new>`
+  and the destination under `<old>`. The question then went back to an
+  earlier addressee. Now, while the question is open and its raiser stays,
+  both prunes keep both ends of every hop the carry stands on, the
+  destination, and every session the tree test climbs through between the
+  raiser or the destination and the session where those climbs meet, each
+  on its own under rule h with a detail naming the hop or the destination
+  and the question. A carry whose raiser and destination share a dispatcher
+  chain keeps nothing extra, and once the question closes both ends go under
+  the usual rules. A store where no session holds a carry reads nothing more
+  than before, and one that does reads its carries once per prune.
+
 - **A question carries to the run that superseded a root lane
   ([koto#978](https://github.com/tsukumogami/koto/issues/978)).** After
   `koto init <new> --continues <old> --supersede` replaced a session with no

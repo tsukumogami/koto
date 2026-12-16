@@ -1237,6 +1237,186 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
     format!("kept: {}", each.join("; "))
 }
 
+/// The part a session plays in a carry's standing across a supersede hop:
+/// one of the hop's ends, or a session the tree test climbs through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopRole {
+    /// The fenced session, whose supersede marker confirms the hop.
+    Predecessor,
+    /// The superseding session, whose continues link names the
+    /// predecessor.
+    Successor,
+    /// The carry's destination, or a session either climb of the tree test
+    /// passes through between the raiser or the destination and the
+    /// session where they meet.
+    Climbed,
+}
+
+/// A session kept because an open question's carry stands on a supersede
+/// hop and the session plays a part in that standing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopHold {
+    /// The question's identity.
+    pub identity: String,
+    /// The session directory that raised the question.
+    pub raiser: String,
+    /// The part the kept session plays.
+    pub role: HopRole,
+    /// For an end, the hop's other end; for [`HopRole::Climbed`], the
+    /// carry's destination.
+    pub other: String,
+}
+
+/// Every session an open question's counted carry stands on through a
+/// supersede hop, with the part it plays ([`HopRole`]). Read once per
+/// prune; [`kept_for_hops`] picks what a removal keeps from it.
+///
+/// A carry counts only while its destination is in the raiser's tree, and
+/// its writer on the raiser's chain ([`lifecycle_rule`]). Since a
+/// superseding session stands for the session it superseded, either can
+/// hold only through a confirmed hop, and confirming one needs both ends:
+/// the predecessor's supersede marker and the successor's continues link.
+/// The tree test also climbs dispatcher chains from the raiser and the
+/// destination up to where they meet, so the destination and every session
+/// on those climbs count too: removing one cuts a chain the test reads.
+/// Removing any of them would make the carry stop counting, and the
+/// question would go back to an earlier addressee. Only what
+/// [`route::named_standing`] finds for the destination (nothing when the
+/// direct chains meet) and, for a writer that isn't on the raiser's chain
+/// itself, the hops from the writer to the sessions it superseded, count.
+///
+/// `carriers` are the sessions that hold a `carried` decision; when there
+/// are none, nothing is read. Read from the local store only.
+pub fn hop_holds(backend: &Backend, carriers: &[String]) -> Vec<(String, HopHold)> {
+    use super::route::{self, TreeReads};
+    let mut out: Vec<(String, HopHold)> = Vec::new();
+    if carriers.is_empty() {
+        return out;
+    }
+    let index = Index::scan(backend, false);
+    let runs = Runs::new(backend);
+    let reads = route::StoreReads::new(backend);
+    for carrier in carriers {
+        for b in decisions_in(&index, carrier) {
+            if b.kind != "carried" {
+                continue;
+            }
+            let Some(t) = &b.target else { continue };
+            let Some(q) = aimed_question(&index, t) else {
+                continue;
+            };
+            let raiser = q.session.name.as_str();
+            if !is_open(&index, &runs, q) {
+                continue;
+            }
+            if !resolve(&index, &runs, q).applied.iter().any(|r| same(r, b)) {
+                continue;
+            }
+            let mut hops: Vec<(String, String)> = Vec::new();
+            let mut held: Vec<(HopRole, String, String)> = Vec::new();
+            if let Some(Recipient::Session(to) | Recipient::Anchor(to)) =
+                subject_str(b, "to").map(Recipient::parse)
+            {
+                if let Ok(Some(start)) = reads.locate(raiser, &[]) {
+                    if let Ok((position, _)) = route::position_of(&reads, &start) {
+                        let standing =
+                            route::named_standing(&reads, &position, &to).unwrap_or_default();
+                        hops.extend(standing.hops.into_iter().map(|(s, p)| (s.name, p.name)));
+                        held.extend(
+                            standing
+                                .visited
+                                .into_iter()
+                                .map(|p| (HopRole::Climbed, p.name, to.clone())),
+                        );
+                    }
+                }
+            }
+            let writer = writer_of(b);
+            let stands = runs.stands_for(writer);
+            let direct = runs
+                .raiser_tree(raiser)
+                .is_some_and(|t| t.position == writer || t.above.iter().any(|a| a == writer));
+            if !direct {
+                // `stands_for` lists the writer, then each session it
+                // continues, nearest first: each pair is (successor,
+                // predecessor).
+                for w in stands.windows(2) {
+                    hops.push((w[0].clone(), w[1].clone()));
+                }
+            }
+            // An end of a hop is named for the hop, ahead of its place on a
+            // climb.
+            let mut ends: Vec<(HopRole, String, String)> = Vec::new();
+            for (succ, pred) in hops {
+                ends.push((HopRole::Predecessor, pred.clone(), succ.clone()));
+                ends.push((HopRole::Successor, succ, pred));
+            }
+            held.retain(|(_, name, _)| !ends.iter().any(|(_, n, _)| n == name));
+            ends.extend(held);
+            for (role, name, other) in ends {
+                let hold = HopHold {
+                    identity: identity(q),
+                    raiser: raiser.to_string(),
+                    role,
+                    other,
+                };
+                if !out.iter().any(|(n, h)| *n == name && *h == hold) {
+                    out.push((name, hold));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The members of `removing` a by-rule removal keeps for [`hop_holds`]'s
+/// `holds`: each hold whose question's raiser isn't removed with them.
+pub fn kept_for_hops(
+    holds: &[(String, HopHold)],
+    removing: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<HopHold>> {
+    let mut kept: BTreeMap<String, Vec<HopHold>> = BTreeMap::new();
+    for (name, hold) in holds {
+        if removing.contains(name) && !removing.contains(&hold.raiser) {
+            kept.entry(name.clone()).or_default().push(hold.clone());
+        }
+    }
+    kept
+}
+
+/// Why [`kept_for_hops`] keeps a member, one reason per hold joined by
+/// "; ", with no "kept: " prefix so a caller can add it to another
+/// holder's detail.
+pub fn kept_for_hops_reasons(holds: &[HopHold]) -> String {
+    use crate::session::hierarchy::sanitize;
+    let each: Vec<String> = holds
+        .iter()
+        .map(|h| {
+            let what = match h.role {
+                HopRole::Predecessor => format!(
+                    "the predecessor end of the supersede hop ({} superseding it)",
+                    sanitize(&h.other)
+                ),
+                HopRole::Successor => format!(
+                    "the successor end of the supersede hop (it superseding {})",
+                    sanitize(&h.other)
+                ),
+                HopRole::Climbed => format!(
+                    "on the dispatcher chains the tree test climbs to reach {}, the destination",
+                    sanitize(&h.other)
+                ),
+            };
+            format!(
+                "it is {what} of a carry that open question {}, raised by {}, stands on \
+                 (removing it would send the question back to an earlier addressee)",
+                sanitize(&h.identity),
+                sanitize(&h.raiser),
+            )
+        })
+        .collect();
+    each.join("; ")
+}
+
 /// The open questions each of `sessions` raised, as [`open_by_session`]
 /// reads them, but reading in full only what deciding them needs
 /// ([`Index::printing_local`], with its `holders_of` and `listed`), and

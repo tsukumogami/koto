@@ -256,12 +256,36 @@ pub fn chain_up<R: TreeReads>(reads: &R, place: &Place) -> Result<Vec<Place>, St
 /// [`MAX_CLIMB`] predecessors are followed, each climb bounded as
 /// [`chain_up`] bounds it.
 pub fn standing_up<R: TreeReads>(reads: &R, place: &Place) -> Result<BTreeSet<Place>, String> {
+    standing_up_with(reads, place, &mut Vec::new())
+}
+
+/// A confirmed supersede hop: the successor, then the session it
+/// superseded.
+pub type Hop = (Place, Place);
+
+/// [`standing_up`], adding to `hops` every supersede hop the climb read,
+/// whether or not it added a session.
+fn standing_up_with<R: TreeReads>(
+    reads: &R,
+    place: &Place,
+    hops: &mut Vec<Hop>,
+) -> Result<BTreeSet<Place>, String> {
     let direct = chain_up(reads, place)?;
     let mut out: BTreeSet<Place> = direct.iter().cloned().collect();
     let mut queue = direct;
     let mut followed = 0;
     while let Some(at) = queue.pop() {
-        for pred in reads.superseded(&at).unwrap_or_default() {
+        let preds = reads.superseded(&at).unwrap_or_default();
+        // `superseded` lists a chain of supersedes nearest first: `at`
+        // superseded preds[0], which superseded preds[1], and so on.
+        for (i, pred) in preds.iter().enumerate() {
+            let succ = if i == 0 { &at } else { &preds[i - 1] };
+            let hop = (succ.clone(), pred.clone());
+            if !hops.contains(&hop) {
+                hops.push(hop);
+            }
+        }
+        for pred in preds {
             if out.contains(&pred) {
                 continue;
             }
@@ -335,6 +359,52 @@ pub fn check_named<R: TreeReads>(
         Ok(place)
     } else {
         Err(RouteError::OutsideTree)
+    }
+}
+
+/// What [`check_named`]'s acceptance of `name` from `position` rests on
+/// when it holds only through a supersede hop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HopStanding {
+    /// Every hop either [`standing_up`] climb read. Removing either end of
+    /// one of them can turn the acceptance into [`RouteError::OutsideTree`].
+    pub hops: Vec<Hop>,
+    /// Every session either climb visited, `name` and `position` included.
+    /// Removing `name` makes the check [`RouteError::Unknown`], and removing
+    /// any other can cut a chain the climbs read between a hop and the
+    /// session where they meet.
+    pub visited: BTreeSet<Place>,
+}
+
+/// What [`check_named`]'s acceptance of `name` from `position` rests on:
+/// nothing (the default) when the direct chains already meet, or when
+/// `name` isn't found or is outside the tree; otherwise the hops the
+/// acceptance reads and every session its climbs visited.
+pub fn named_standing<R: TreeReads>(
+    reads: &R,
+    position: &Place,
+    name: &str,
+) -> Result<HopStanding, String> {
+    let near = chain_up(reads, position)?;
+    if near.iter().any(|p| p.name == name) {
+        return Ok(HopStanding::default());
+    }
+    let Some(place) = reads.locate(name, &near)? else {
+        return Ok(HopStanding::default());
+    };
+    let chain = chain_up(reads, &place)?;
+    if chain.iter().any(|p| near.contains(p)) {
+        return Ok(HopStanding::default());
+    }
+    let mut hops = Vec::new();
+    let up = standing_up_with(reads, position, &mut hops)?;
+    let theirs = standing_up_with(reads, &place, &mut hops)?;
+    if theirs.iter().any(|p| up.contains(p)) {
+        let mut visited = up;
+        visited.extend(theirs);
+        Ok(HopStanding { hops, visited })
+    } else {
+        Ok(HopStanding::default())
     }
 }
 
