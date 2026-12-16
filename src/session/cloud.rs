@@ -3071,7 +3071,7 @@ impl CloudBackend {
         {
             if e.downcast_ref::<FailedPush>().is_none() {
                 // The command reports the refusal, not a push owed.
-                crate::session::store_context::note_push_refused(id);
+                crate::session::store_context::note_push_refused(id, push_refusal_of(&e));
             }
             return e;
         }
@@ -5198,6 +5198,10 @@ impl CloudBackend {
             {
                 Err(e)
             }
+            // The session imported elsewhere: the write is in this host's
+            // log only and can never be pushed from here, so it must not
+            // read as synced either.
+            Err(e) if e.downcast_ref::<SessionMigrated>().is_some() => Err(e),
             Err(e) if PushFailure::of(&e).is_some() => {
                 // Each later write of this command would push the log again.
                 crate::session::store_context::give_up_pushes(id);
@@ -10830,6 +10834,37 @@ fn is_hard_sync_error(e: &anyhow::Error) -> bool {
         || e.downcast_ref::<crate::session::rebind_fence::SessionRebound>()
             .is_some()
         || e.to_string().starts_with("session conflict:")
+}
+
+/// The refusal in `e`'s chain of causes, as a command reports it: the
+/// session imported elsewhere, superseded or rebound. `None` for anything
+/// else.
+pub(crate) fn push_refusal_of(
+    e: &anyhow::Error,
+) -> Option<crate::session::store_context::PushRefusal> {
+    use crate::session::store_context::PushRefusal;
+    if let Some(migrated) = e.chain().find_map(|c| c.downcast_ref::<SessionMigrated>()) {
+        return Some(PushRefusal {
+            code: "session_migrated",
+            message: migrated.to_string(),
+        });
+    }
+    if let Some(superseded) = crate::engine::persistence::session_superseded(e) {
+        return Some(PushRefusal {
+            code: "session_superseded",
+            message: superseded.to_string(),
+        });
+    }
+    if let Some(rebound) = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<crate::session::rebind_fence::SessionRebound>())
+    {
+        return Some(PushRefusal {
+            code: "session_rebound",
+            message: rebound.to_string(),
+        });
+    }
+    None
 }
 
 /// Why a push left objects owed: what the bucket's answer to the failed

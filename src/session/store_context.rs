@@ -371,24 +371,41 @@ fn lock_given_up() -> std::sync::MutexGuard<'static, std::collections::HashSet<S
         .unwrap_or_else(|p| p.into_inner())
 }
 
+/// A push the bucket refused outright, as the command reports it: the
+/// refusal's code and its own fixed message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushRefusal {
+    /// `session_migrated`, `session_superseded` or `session_rebound`.
+    pub code: &'static str,
+    /// The refusal's message, which begins with its code.
+    pub message: String,
+}
+
 /// Record that the bucket refused a push of `session` outright: the
 /// session was imported elsewhere, rebound or superseded. What it holds
 /// can't be pushed from here at all, so the command reports that refusal
 /// with its own code rather than as a write that is owed
-/// ([`push_refused`]).
-pub fn note_push_refused(session: &str) {
-    lock_refused().insert(session.to_string());
+/// ([`push_refused`]), and never answers as if the write were confirmed.
+pub fn note_push_refused(session: &str, refusal: Option<PushRefusal>) {
+    lock_refused().insert(session.to_string(), refusal);
 }
 
 /// Whether a push of `session` was refused in this process
 /// ([`note_push_refused`]).
 pub fn push_refused(session: &str) -> bool {
-    lock_refused().contains(session)
+    lock_refused().contains_key(session)
 }
 
-fn lock_refused() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
-    static REFUSED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
+/// The refusal a push of `session` met in this process, when it was typed
+/// ([`note_push_refused`]).
+pub fn noted_refusal(session: &str) -> Option<PushRefusal> {
+    lock_refused().get(session).cloned().flatten()
+}
+
+type RefusedMap = std::collections::HashMap<String, Option<PushRefusal>>;
+
+fn lock_refused() -> std::sync::MutexGuard<'static, RefusedMap> {
+    static REFUSED: std::sync::OnceLock<std::sync::Mutex<RefusedMap>> = std::sync::OnceLock::new();
     REFUSED
         .get_or_init(Default::default)
         .lock()

@@ -203,6 +203,8 @@ These commands refuse with this code: `koto next`, `koto context add` and `remov
 {"error":{"code":"session_migrated","message":"session_migrated: session 'review' was migrated to 'review' in /srv/ws-b; continue it there","details":[]}}
 ```
 
+When the import lands while a write is in flight, the write reaches this host's copy but its push is refused: `koto next` prints this envelope in place of its answer and exits 2, and the other writing commands exit 2 with the message on stderr. The write never reaches the bucket; continue in the copy the message names.
+
 The other commands use the flat shape, with the code leading the message. This refusal is an exception to Shape 2's stderr rule: it goes to stdout like `koto next`'s.
 
 ```json

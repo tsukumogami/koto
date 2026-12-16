@@ -75,6 +75,10 @@ static EXCEPTION: Mutex<Option<Exception>> = Mutex::new(None);
 static EXCEPTION_FIELDS: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 /// Whether `--allow-store-mismatch` was given to `koto session prune`.
 static PRUNE_ALLOWS_MISMATCH: AtomicBool = AtomicBool::new(false);
+/// A refusal the check found in place of a confirmed push (the session
+/// imported elsewhere, superseded or rebound), with whether the command is
+/// `koto next`, for the answer to give way to ([`report_refusal`]).
+static REFUSAL: Mutex<Option<(store_context::PushRefusal, bool)>> = Mutex::new(None);
 
 /// A write let through without the bucket's confirmation, by one of the two
 /// flags a command line alone can give.
@@ -306,6 +310,10 @@ pub(super) fn emit(json: &str) {
     if let Some(object) = check() {
         finish_with(object);
     }
+    if let Some(code) = report_refusal() {
+        crate::read_deadline::settle();
+        crate::exit::exit(code);
+    }
     match lock(&EXCEPTION_FIELDS).take() {
         Some(fields) => println!("{}", with_fields(json, &fields)),
         None => println!("{json}"),
@@ -351,6 +359,35 @@ pub(super) fn finish_quiet() {
     if let Some(object) = check() {
         finish_with(object);
     }
+    if let Some(code) = report_refusal() {
+        crate::read_deadline::settle();
+        crate::exit::exit(code);
+    }
+}
+
+/// The refusal [`check`] found in place of a confirmed push, reported as the
+/// command reports it when it meets the refusal itself: `koto next` prints
+/// its error envelope on stdout, exit 2; any other command prints the
+/// refusal's message on stderr, exit 2 (`session_rebound`: 1). `Some(code)`
+/// when one was reported. A write the bucket refused outright is never
+/// answered as if it were confirmed.
+fn report_refusal() -> Option<i32> {
+    let (refusal, next) = lock(&REFUSAL).take()?;
+    if next {
+        let body = serde_json::json!({"error": {
+            "code": refusal.code,
+            "message": refusal.message,
+            "details": [],
+        }});
+        println!("{}", serde_json::to_string(&body).unwrap_or_default());
+        return Some(2);
+    }
+    eprintln!("{}", refusal.message);
+    Some(if refusal.code == "session_rebound" {
+        1
+    } else {
+        2
+    })
 }
 
 /// Skip the check for a command whose own refusal says the write it was
@@ -383,7 +420,9 @@ pub(super) fn before_print(error: &serde_json::Value) {
 /// to stderr, and the exit is 3. `Some(code)` when the command must exit
 /// with it.
 pub(super) fn after_run() -> Option<i32> {
-    let object = check()?;
+    let Some(object) = check() else {
+        return report_refusal();
+    };
     eprintln!("{}", serde_json::to_string(&object).unwrap_or_default());
     Some(EXIT_INFRASTRUCTURE)
 }
@@ -430,8 +469,12 @@ fn check() -> Option<serde_json::Value> {
         }
         contract.finished = true;
         // A push the bucket refused outright (imported elsewhere, rebound,
-        // superseded) is the command's own error to report, with its code.
+        // superseded) is the command's own error to report, with its code:
+        // on the error path its error says so, and an answer about to print
+        // as if the write were confirmed gives way to it.
         if crate::session::store_context::push_refused(&contract.session) {
+            *lock(&REFUSAL) = crate::session::store_context::noted_refusal(&contract.session)
+                .map(|r| (r, contract.flusher.is_some()));
             return None;
         }
         (
@@ -447,13 +490,14 @@ fn check() -> Option<serde_json::Value> {
             if is_refusal(&e) {
                 // A refusal, not a failed push: the session was imported
                 // elsewhere, rebound or superseded. What it holds can't be
-                // pushed here at all, so the command's own answer, which
-                // carries that refusal, stands; the flush's error is said
-                // on stderr as the exit hook said it.
+                // pushed here at all, and the tick's answer would read as
+                // confirmed, so the refusal is reported in its place, with
+                // its code ([`report_refusal`]).
                 eprintln!(
                     "warning: cloud sync: the writes this tick and its commands made are \
                      kept on this host and not pushed to '{session}': {e:#}"
                 );
+                *lock(&REFUSAL) = crate::session::cloud::push_refusal_of(&e).map(|r| (r, true));
                 return None;
             }
         }
