@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Accepted
+status: Planned
 problem: |
   Two shell fragments in koto's CI turn a missing check into a pass. The
   pull-request branch of scripts/ci/tsuku-distributed-install.sh calls
@@ -34,7 +34,7 @@ absorbed:
 
 ## Status
 
-Accepted
+Planned
 
 Absorbed [BRIEF-koto-recipe-required-check](docs/briefs/BRIEF-koto-recipe-required-check.md); carried in Absorbed Brief.
 
