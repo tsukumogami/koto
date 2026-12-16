@@ -245,6 +245,36 @@ fn standing_passes_down_the_tree_below_a_superseding_session() {
 }
 
 #[test]
+fn named_hops_lists_the_hops_an_acceptance_rests_on() {
+    let mut f = Fake::default();
+    // Director d with lane l, replaced by d2 with lane l2 and its worker
+    // w2; then d2 replaced again by d3.
+    f.workflow("d", None, None);
+    f.workflow("l", None, Some("d"));
+    f.workflow("d2", None, None);
+    f.workflow("l2", None, Some("d2"));
+    f.workflow("l3", None, Some("d2"));
+    f.workflow("w2", None, Some("l2"));
+    f.superseded.insert(p("d2"), vec![p("d")]);
+    // w2 reaches l only through d2 -> d.
+    assert_eq!(named_hops(&f, &p("w2"), "l"), Ok(vec![(p("d2"), p("d"))]));
+    // Direct chains that meet rest on no hop, even with one above them.
+    assert_eq!(named_hops(&f, &p("w2"), "l3"), Ok(Vec::new()));
+    assert_eq!(named_hops(&f, &p("w2"), "d2"), Ok(Vec::new()));
+    // Outside the tree, or unknown: nothing to keep.
+    f.workflow("other", None, None);
+    assert_eq!(named_hops(&f, &p("w2"), "other"), Ok(Vec::new()));
+    assert_eq!(named_hops(&f, &p("w2"), "nowhere"), Ok(Vec::new()));
+    // A chain of supersedes: every hop on the way.
+    f.workflow("d3", None, None);
+    f.workflow("l4", None, Some("d3"));
+    f.superseded.insert(p("d3"), vec![p("d2"), p("d")]);
+    let hops = named_hops(&f, &p("l4"), "l").unwrap();
+    assert!(hops.contains(&(p("d3"), p("d2"))), "{hops:?}");
+    assert!(hops.contains(&(p("d2"), p("d"))), "{hops:?}");
+}
+
+#[test]
 fn an_unreadable_predecessor_gives_no_standing_and_refuses_nothing() {
     let mut f = Fake::default();
     f.workflow("top", None, None);

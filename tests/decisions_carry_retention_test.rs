@@ -146,7 +146,13 @@ impl Env {
 
     /// The terminal tick, kept by `--no-cleanup` so only prune removes.
     fn finish(&self, name: &str) {
-        self.ok(&["next", name, "--no-cleanup", "--with-data", r#"{"go":"go"}"#]);
+        self.ok(&[
+            "next",
+            name,
+            "--no-cleanup",
+            "--with-data",
+            r#"{"go":"go"}"#,
+        ]);
     }
 
     fn pin(&self, name: &str) {

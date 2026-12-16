@@ -1237,6 +1237,155 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
     format!("kept: {}", each.join("; "))
 }
 
+/// Which end of a supersede hop a session is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopEnd {
+    /// The fenced session, whose supersede marker confirms the hop.
+    Predecessor,
+    /// The superseding session, whose continues link names the
+    /// predecessor.
+    Successor,
+}
+
+/// A session kept because an open question's carry stands on a supersede
+/// hop it is one end of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopHold {
+    /// The question's identity.
+    pub identity: String,
+    /// The session directory that raised the question.
+    pub raiser: String,
+    pub end: HopEnd,
+    /// The hop's other end.
+    pub other: String,
+}
+
+/// The members of `removing` a by-rule removal keeps because an open
+/// question's counted carry stands on a supersede hop they are an end of.
+///
+/// A carry counts only while its destination is in the raiser's tree, and
+/// its writer on the raiser's chain ([`lifecycle_rule`]). Since a
+/// superseding session stands for the session it superseded, either can
+/// hold only through a confirmed hop, and confirming one needs both ends:
+/// the predecessor's supersede marker and the successor's continues link.
+/// Removing either would make the carry stop counting, and the question
+/// would go back to an earlier addressee. So while the question is open,
+/// and its raiser isn't removed with them, both ends of every hop the
+/// carry's standing reads are kept. Only the hops [`route::named_hops`]
+/// finds for the destination (none when the direct chains meet) and, for a
+/// writer that isn't on the raiser's chain itself, the hops from the
+/// writer to the sessions it superseded, count.
+///
+/// `carriers` are the sessions that hold a `carried` decision; when there
+/// are none, nothing is read. Read from the local store only.
+pub fn kept_for_hops(
+    backend: &Backend,
+    removing: &BTreeSet<String>,
+    carriers: &[String],
+) -> BTreeMap<String, Vec<HopHold>> {
+    use super::route::{self, TreeReads};
+    let mut kept: BTreeMap<String, Vec<HopHold>> = BTreeMap::new();
+    if carriers.is_empty() || removing.is_empty() {
+        return kept;
+    }
+    let index = Index::scan(backend, false);
+    let runs = Runs::new(backend);
+    let reads = route::StoreReads::new(backend);
+    for carrier in carriers {
+        for b in decisions_in(&index, carrier) {
+            if b.kind != "carried" {
+                continue;
+            }
+            let Some(t) = &b.target else { continue };
+            let Some(q) = aimed_question(&index, t) else {
+                continue;
+            };
+            let raiser = q.session.name.as_str();
+            if removing.contains(raiser) || !is_open(&index, &runs, q) {
+                continue;
+            }
+            if !resolve(&index, &runs, q).applied.iter().any(|r| same(r, b)) {
+                continue;
+            }
+            let mut hops: Vec<(String, String)> = Vec::new();
+            if let Some(Recipient::Session(to) | Recipient::Anchor(to)) =
+                subject_str(b, "to").map(Recipient::parse)
+            {
+                if let Ok(Some(start)) = reads.locate(raiser, &[]) {
+                    if let Ok((position, _)) = route::position_of(&reads, &start) {
+                        hops.extend(
+                            route::named_hops(&reads, &position, &to)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(s, p)| (s.name, p.name)),
+                        );
+                    }
+                }
+            }
+            let writer = writer_of(b);
+            let stands = runs.stands_for(writer);
+            let direct = runs
+                .raiser_tree(raiser)
+                .is_some_and(|t| t.position == writer || t.above.iter().any(|a| a == writer));
+            if !direct {
+                for w in stands.windows(2) {
+                    hops.push((w[0].clone(), w[1].clone()));
+                }
+            }
+            for (succ, pred) in hops {
+                for (end, name, other) in [
+                    (HopEnd::Predecessor, &pred, &succ),
+                    (HopEnd::Successor, &succ, &pred),
+                ] {
+                    if !removing.contains(name) {
+                        continue;
+                    }
+                    let hold = HopHold {
+                        identity: identity(q),
+                        raiser: raiser.to_string(),
+                        end,
+                        other: other.clone(),
+                    };
+                    let held = kept.entry(name.clone()).or_default();
+                    if !held.contains(&hold) {
+                        held.push(hold);
+                    }
+                }
+            }
+        }
+    }
+    kept
+}
+
+/// The detail a by-rule removal prints for a member [`kept_for_hops`]
+/// keeps.
+pub fn kept_for_hops_text(holds: &[HopHold]) -> String {
+    use crate::session::hierarchy::sanitize;
+    let each: Vec<String> = holds
+        .iter()
+        .map(|h| {
+            let (role, hop) = match h.end {
+                HopEnd::Predecessor => (
+                    "predecessor",
+                    format!("{} superseding it", sanitize(&h.other)),
+                ),
+                HopEnd::Successor => (
+                    "successor",
+                    format!("it superseding {}", sanitize(&h.other)),
+                ),
+            };
+            format!(
+                "it is the {role} end of the supersede hop ({hop}) that open question {}, raised \
+                 by {}, is carried across (removing it would send the question back to an \
+                 earlier addressee)",
+                sanitize(&h.identity),
+                sanitize(&h.raiser),
+            )
+        })
+        .collect();
+    format!("kept: {}", each.join("; "))
+}
+
 /// The open questions each of `sessions` raised, as [`open_by_session`]
 /// reads them, but reading in full only what deciding them needs
 /// ([`Index::printing_local`], with its `holders_of` and `listed`), and

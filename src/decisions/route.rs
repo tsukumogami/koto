@@ -256,12 +256,34 @@ pub fn chain_up<R: TreeReads>(reads: &R, place: &Place) -> Result<Vec<Place>, St
 /// [`MAX_CLIMB`] predecessors are followed, each climb bounded as
 /// [`chain_up`] bounds it.
 pub fn standing_up<R: TreeReads>(reads: &R, place: &Place) -> Result<BTreeSet<Place>, String> {
+    standing_up_with(reads, place, &mut Vec::new())
+}
+
+/// A confirmed supersede hop: the successor, then the session it
+/// superseded.
+pub type Hop = (Place, Place);
+
+/// [`standing_up`], adding to `hops` every supersede hop the climb read,
+/// whether or not it added a session.
+fn standing_up_with<R: TreeReads>(
+    reads: &R,
+    place: &Place,
+    hops: &mut Vec<Hop>,
+) -> Result<BTreeSet<Place>, String> {
     let direct = chain_up(reads, place)?;
     let mut out: BTreeSet<Place> = direct.iter().cloned().collect();
     let mut queue = direct;
     let mut followed = 0;
     while let Some(at) = queue.pop() {
-        for pred in reads.superseded(&at).unwrap_or_default() {
+        let preds = reads.superseded(&at).unwrap_or_default();
+        for (i, pred) in preds.iter().enumerate() {
+            let succ = if i == 0 { &at } else { &preds[i - 1] };
+            let hop = (succ.clone(), pred.clone());
+            if !hops.contains(&hop) {
+                hops.push(hop);
+            }
+        }
+        for pred in preds {
             if out.contains(&pred) {
                 continue;
             }
@@ -335,6 +357,37 @@ pub fn check_named<R: TreeReads>(
         Ok(place)
     } else {
         Err(RouteError::OutsideTree)
+    }
+}
+
+/// The supersede hops [`check_named`]'s acceptance of `name` from
+/// `position` rests on: none when the direct chains already meet, or when
+/// `name` isn't found or is outside the tree; otherwise every hop either
+/// [`standing_up`] climb read. Removing either end of one of them can turn
+/// the acceptance into [`RouteError::OutsideTree`].
+pub fn named_hops<R: TreeReads>(
+    reads: &R,
+    position: &Place,
+    name: &str,
+) -> Result<Vec<Hop>, String> {
+    let near = chain_up(reads, position)?;
+    if near.iter().any(|p| p.name == name) {
+        return Ok(Vec::new());
+    }
+    let Some(place) = reads.locate(name, &near)? else {
+        return Ok(Vec::new());
+    };
+    let theirs = chain_up(reads, &place)?;
+    if theirs.iter().any(|p| near.contains(p)) {
+        return Ok(Vec::new());
+    }
+    let mut hops = Vec::new();
+    let up = standing_up_with(reads, position, &mut hops)?;
+    let theirs = standing_up_with(reads, &place, &mut hops)?;
+    if theirs.iter().any(|p| up.contains(p)) {
+        Ok(hops)
+    } else {
+        Ok(Vec::new())
     }
 }
 

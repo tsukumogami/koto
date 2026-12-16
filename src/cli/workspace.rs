@@ -514,24 +514,44 @@ fn judge_subtree(
 
 /// The members of `removing` kept because they hold the answer in effect
 /// for, or a pass-up resting under, a question whose raiser isn't removed
-/// with them (`crate::decisions::questions::kept_for_raisers`), with the
-/// detail each is kept with. Only a member holding an aimed answer or
-/// pass-up is read.
+/// with them (`crate::decisions::questions::kept_for_raisers`), or because
+/// they are an end of a supersede hop an open question's carry stands on
+/// (`crate::decisions::questions::kept_for_hops`), with the detail each is
+/// kept with. Only a member holding an aimed answer or pass-up, and only a
+/// store where some session holds a carry, is read.
 pub(crate) fn question_holders_kept(
     graph: &Graph,
     removing: &std::collections::BTreeSet<String>,
 ) -> std::collections::BTreeMap<String, String> {
     use crate::decisions::questions;
-    questions::kept_for_raisers(
-        &crate::session::Backend::Local(crate::session::local::LocalBackend::with_base_dir(
-            graph.base().to_path_buf(),
-        )),
-        removing,
-        |name| graph.facts(name).is_some_and(|f| !f.aimed.is_empty()),
-    )
-    .into_iter()
-    .map(|(name, holds)| (name, questions::kept_for_raisers_text(&holds)))
-    .collect()
+    let backend = crate::session::Backend::Local(
+        crate::session::local::LocalBackend::with_base_dir(graph.base().to_path_buf()),
+    );
+    let mut kept: std::collections::BTreeMap<String, String> =
+        questions::kept_for_raisers(&backend, removing, |name| {
+            graph.facts(name).is_some_and(|f| !f.aimed.is_empty())
+        })
+        .into_iter()
+        .map(|(name, holds)| (name, questions::kept_for_raisers_text(&holds)))
+        .collect();
+    // An end of a supersede hop an open question's carry stands on stays
+    // while the question's raiser does. Only a store where some session
+    // holds a carry is read for it.
+    let carriers: Vec<String> = graph
+        .names()
+        .filter(|n| graph.facts(n).is_some_and(|f| f.holds_carry))
+        .map(str::to_string)
+        .collect();
+    for (name, holds) in questions::kept_for_hops(&backend, removing, &carriers) {
+        let text = questions::kept_for_hops_text(&holds);
+        kept.entry(name)
+            .and_modify(|t| {
+                t.push_str("; ");
+                t.push_str(text.trim_start_matches("kept: "));
+            })
+            .or_insert(text);
+    }
+    kept
 }
 
 /// Move each member `plan` would remove that holds what an open question,
