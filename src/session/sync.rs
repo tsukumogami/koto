@@ -258,6 +258,29 @@ pub fn settle_manifest(
     withheld: &[String],
     force: bool,
 ) -> anyhow::Result<bool> {
+    use crate::session::owed::{self, OwedClass};
+    // Read before the manifest's bytes, so a write marked after them stays
+    // owed; the manifest is owed until a read-back confirms it, or nothing
+    // needed sending.
+    let seen = owed::pending(session_dir, OwedClass::ContextManifest);
+    let settled =
+        settle_manifest_untracked(bucket, session_dir, home, manifest_s3_key, withheld, force);
+    match &settled {
+        Ok(_) => owed::confirm(session_dir, OwedClass::ContextManifest, seen),
+        Err(_) => owed::mark_failed(session_dir, OwedClass::ContextManifest),
+    }
+    settled
+}
+
+/// [`settle_manifest`] without the owed record's bookkeeping.
+fn settle_manifest_untracked(
+    bucket: &Bucket,
+    session_dir: &std::path::Path,
+    home: &str,
+    manifest_s3_key: &str,
+    withheld: &[String],
+    force: bool,
+) -> anyhow::Result<bool> {
     use crate::session::sync_stamp::{note_synced, SyncedKeys};
     let Some(data) = bucket_manifest_of(session_dir, withheld)
         .map_err(|e| anyhow::anyhow!("cloud sync: failed to read manifest: {:#}", e))?
@@ -277,9 +300,14 @@ pub fn settle_manifest(
     forget_manifest(session_dir);
     for attempt in 1..=2 {
         bucket.put_object(manifest_s3_key, &data).map_err(|e| {
-            anyhow::anyhow!(
-                "cloud sync failed for manifest upload: {}",
-                crate::session::cloud::without_url_userinfo(&e.to_string())
+            // The message drops the URL's credentials; the error keeps what
+            // the bucket's answer was, for the push's typed failure.
+            crate::session::cloud::BucketRequestFailed::error(
+                &e,
+                format!(
+                    "cloud sync failed for manifest upload: {}",
+                    crate::session::cloud::without_url_userinfo(&e.to_string())
+                ),
             )
         })?;
         let read = read_back(bucket, manifest_s3_key);
