@@ -1237,7 +1237,8 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
     format!("kept: {}", each.join("; "))
 }
 
-/// Which end of a supersede hop a session is.
+/// Which part a session plays in a carry's standing across a supersede
+/// hop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HopEnd {
     /// The fenced session, whose supersede marker confirms the hop.
@@ -1245,6 +1246,9 @@ pub enum HopEnd {
     /// The superseding session, whose continues link names the
     /// predecessor.
     Successor,
+    /// The carry's destination, or a session on its dispatcher chain, which
+    /// the tree test reads up to the hop.
+    Destination,
 }
 
 /// A session kept because an open question's carry stands on a supersede
@@ -1256,7 +1260,8 @@ pub struct HopHold {
     /// The session directory that raised the question.
     pub raiser: String,
     pub end: HopEnd,
-    /// The hop's other end.
+    /// The hop's other end; for [`HopEnd::Destination`], the carry's
+    /// destination.
     pub other: String,
 }
 
@@ -1271,10 +1276,12 @@ pub struct HopHold {
 /// Removing either would make the carry stop counting, and the question
 /// would go back to an earlier addressee. So while the question is open,
 /// and its raiser isn't removed with them, both ends of every hop the
-/// carry's standing reads are kept. Only the hops [`route::named_hops`]
-/// finds for the destination (none when the direct chains meet) and, for a
-/// writer that isn't on the raiser's chain itself, the hops from the
-/// writer to the sessions it superseded, count.
+/// carry's standing reads are kept, and so is the destination's own
+/// dispatcher chain, which nothing else keeps when it sits below the
+/// predecessor. Only what [`route::named_hops`] finds for the destination
+/// (nothing when the direct chains meet) and, for a writer that isn't on
+/// the raiser's chain itself, the hops from the writer to the sessions it
+/// superseded, count.
 ///
 /// `carriers` are the sessions that hold a `carried` decision; when there
 /// are none, nothing is read. Read from the local store only.
@@ -1308,16 +1315,20 @@ pub fn kept_for_hops(
                 continue;
             }
             let mut hops: Vec<(String, String)> = Vec::new();
+            let mut held: Vec<(HopEnd, String, String)> = Vec::new();
             if let Some(Recipient::Session(to) | Recipient::Anchor(to)) =
                 subject_str(b, "to").map(Recipient::parse)
             {
                 if let Ok(Some(start)) = reads.locate(raiser, &[]) {
                     if let Ok((position, _)) = route::position_of(&reads, &start) {
-                        hops.extend(
-                            route::named_hops(&reads, &position, &to)
-                                .unwrap_or_default()
+                        let standing =
+                            route::named_hops(&reads, &position, &to).unwrap_or_default();
+                        hops.extend(standing.hops.into_iter().map(|(s, p)| (s.name, p.name)));
+                        held.extend(
+                            standing
+                                .chain
                                 .into_iter()
-                                .map(|(s, p)| (s.name, p.name)),
+                                .map(|p| (HopEnd::Destination, p.name, to.clone())),
                         );
                     }
                 }
@@ -1333,23 +1344,22 @@ pub fn kept_for_hops(
                 }
             }
             for (succ, pred) in hops {
-                for (end, name, other) in [
-                    (HopEnd::Predecessor, &pred, &succ),
-                    (HopEnd::Successor, &succ, &pred),
-                ] {
-                    if !removing.contains(name) {
-                        continue;
-                    }
-                    let hold = HopHold {
-                        identity: identity(q),
-                        raiser: raiser.to_string(),
-                        end,
-                        other: other.clone(),
-                    };
-                    let held = kept.entry(name.clone()).or_default();
-                    if !held.contains(&hold) {
-                        held.push(hold);
-                    }
+                held.push((HopEnd::Predecessor, pred.clone(), succ.clone()));
+                held.push((HopEnd::Successor, succ, pred));
+            }
+            for (end, name, other) in held {
+                if !removing.contains(&name) {
+                    continue;
+                }
+                let hold = HopHold {
+                    identity: identity(q),
+                    raiser: raiser.to_string(),
+                    end,
+                    other,
+                };
+                let holds = kept.entry(name).or_default();
+                if !holds.contains(&hold) {
+                    holds.push(hold);
                 }
             }
         }
@@ -1364,20 +1374,23 @@ pub fn kept_for_hops_text(holds: &[HopHold]) -> String {
     let each: Vec<String> = holds
         .iter()
         .map(|h| {
-            let (role, hop) = match h.end {
-                HopEnd::Predecessor => (
-                    "predecessor",
-                    format!("{} superseding it", sanitize(&h.other)),
+            let what = match h.end {
+                HopEnd::Predecessor => format!(
+                    "the predecessor end of the supersede hop ({} superseding it)",
+                    sanitize(&h.other)
                 ),
-                HopEnd::Successor => (
-                    "successor",
-                    format!("it superseding {}", sanitize(&h.other)),
+                HopEnd::Successor => format!(
+                    "the successor end of the supersede hop (it superseding {})",
+                    sanitize(&h.other)
+                ),
+                HopEnd::Destination => format!(
+                    "on the dispatcher chain of {}, the destination",
+                    sanitize(&h.other)
                 ),
             };
             format!(
-                "it is the {role} end of the supersede hop ({hop}) that open question {}, raised \
-                 by {}, is carried across (removing it would send the question back to an \
-                 earlier addressee)",
+                "it is {what} of a carry that open question {}, raised by {}, stands on \
+                 (removing it would send the question back to an earlier addressee)",
                 sanitize(&h.identity),
                 sanitize(&h.raiser),
             )

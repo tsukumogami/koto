@@ -276,6 +276,8 @@ fn standing_up_with<R: TreeReads>(
     let mut followed = 0;
     while let Some(at) = queue.pop() {
         let preds = reads.superseded(&at).unwrap_or_default();
+        // `superseded` lists a chain of supersedes nearest first: `at`
+        // superseded preds[0], which superseded preds[1], and so on.
         for (i, pred) in preds.iter().enumerate() {
             let succ = if i == 0 { &at } else { &preds[i - 1] };
             let hop = (succ.clone(), pred.clone());
@@ -360,34 +362,46 @@ pub fn check_named<R: TreeReads>(
     }
 }
 
-/// The supersede hops [`check_named`]'s acceptance of `name` from
-/// `position` rests on: none when the direct chains already meet, or when
-/// `name` isn't found or is outside the tree; otherwise every hop either
-/// [`standing_up`] climb read. Removing either end of one of them can turn
-/// the acceptance into [`RouteError::OutsideTree`].
+/// What [`check_named`]'s acceptance of `name` from `position` rests on
+/// when it holds only through a supersede hop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HopStanding {
+    /// Every hop either [`standing_up`] climb read. Removing either end of
+    /// one of them can turn the acceptance into [`RouteError::OutsideTree`].
+    pub hops: Vec<Hop>,
+    /// `name`'s own dispatcher chain, from `name` up: removing `name` makes
+    /// the check [`RouteError::Unknown`], and removing a session above it
+    /// cuts the chain the climb reads.
+    pub chain: Vec<Place>,
+}
+
+/// What [`check_named`]'s acceptance of `name` from `position` rests on:
+/// nothing (the default) when the direct chains already meet, or when
+/// `name` isn't found or is outside the tree; otherwise the hops the
+/// acceptance reads and `name`'s chain.
 pub fn named_hops<R: TreeReads>(
     reads: &R,
     position: &Place,
     name: &str,
-) -> Result<Vec<Hop>, String> {
+) -> Result<HopStanding, String> {
     let near = chain_up(reads, position)?;
     if near.iter().any(|p| p.name == name) {
-        return Ok(Vec::new());
+        return Ok(HopStanding::default());
     }
     let Some(place) = reads.locate(name, &near)? else {
-        return Ok(Vec::new());
+        return Ok(HopStanding::default());
     };
-    let theirs = chain_up(reads, &place)?;
-    if theirs.iter().any(|p| near.contains(p)) {
-        return Ok(Vec::new());
+    let chain = chain_up(reads, &place)?;
+    if chain.iter().any(|p| near.contains(p)) {
+        return Ok(HopStanding::default());
     }
     let mut hops = Vec::new();
     let up = standing_up_with(reads, position, &mut hops)?;
     let theirs = standing_up_with(reads, &place, &mut hops)?;
     if theirs.iter().any(|p| up.contains(p)) {
-        Ok(hops)
+        Ok(HopStanding { hops, chain })
     } else {
-        Ok(Vec::new())
+        Ok(HopStanding::default())
     }
 }
 

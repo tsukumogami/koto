@@ -326,6 +326,29 @@ fn prune_keeps_the_predecessor_end_of_a_hop_a_carry_stands_on() {
     );
 }
 
+/// The carry's destination counts only while it is there: with nothing
+/// pinned, prune keeps the old lane the question was carried to, below
+/// the hop's predecessor end, as well as both ends.
+#[test]
+fn prune_keeps_an_unpinned_destination_below_the_hop() {
+    let env = Env::new();
+    old_lane_carry_unpinned(&env);
+
+    let kept = env.prune();
+
+    still_waits_on(&env, "w2", "l");
+    for name in ["l", "d", "d2"] {
+        assert!(env.exists(name), "{name} was removed: {kept:?}");
+    }
+    let entry = kept_entry(&kept, "l").expect("l listed as kept");
+    assert_eq!(entry["rule"], "h", "{entry}");
+    let detail = entry["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("on the dispatcher chain of l, the destination"),
+        "{detail}"
+    );
+}
+
 /// Once the question closes, nothing keeps the hop's ends: the old
 /// director and the new one go under the usual rules, with the rest of
 /// what finished, and only the pinned lane stays.
@@ -373,6 +396,14 @@ fn a_carry_inside_the_new_run_keeps_the_old_director_out_of_it() {
 /// which only the `d2` -> `d` hop puts in its tree. `l` is pinned and
 /// everything finishes.
 fn old_lane_carry(env: &Env) -> Question {
+    let q = old_lane_carry_unpinned(env);
+    env.pin("l");
+    q
+}
+
+/// The same run with nothing pinned: the old lane `l` is the carry's
+/// destination and only the question can keep it.
+fn old_lane_carry_unpinned(env: &Env) -> Question {
     env.init("d", &[]);
     env.init("l", &["--dispatched-by", "d"]);
     env.finish("d");
@@ -381,7 +412,6 @@ fn old_lane_carry(env: &Env) -> Question {
     env.init("w2", &["--dispatched-by", "l2"]);
     let q = env.raise("w2", "q1", "session:l2");
     env.carry(&q, "w2", "l");
-    env.pin("l");
     for name in ["l", "d2", "l2", "w2"] {
         env.finish(name);
     }
