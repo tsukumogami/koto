@@ -86,7 +86,7 @@ A last tick run with `--offline` or `--allow-store-mismatch` sends no request, s
 
 `--offline` and `--allow-store-mismatch` go before the verb (`koto --offline next ...`) and are read from the command line only: a configuration file or an environment variable naming them has no effect. A verb that writes an existing session takes either, and so does `koto init`. Under either, the command sends no request to any bucket, writes this host's copy only, appends a `store_exception_recorded` event to the session's log, and adds `store` (`local_only`, `exception`, `recorded`, `resolved`) and `owed` to its answer, exiting 0. The next command without the flag pushes what is owed, or fails with `session_conflict` if another host wrote the bucket's copy in the meantime.
 
-`--allow-store-mismatch` lets a write through only on a session whose header records another store; `--offline` alone on such a session is still refused with `store_mismatch`. `koto session prune` takes `--allow-store-mismatch`: it judges a session of another store by the same retention rule as any other and removes this host's copy only, listing each one under `store_exceptions`.
+`--allow-store-mismatch` lets a write through only on a session whose header records another store; `--offline` alone on such a session is still refused with `store_mismatch`. `koto session prune` takes `--allow-store-mismatch`: it judges a session of another store by the same retention rule as any other and removes this host's copy only, listing each one under `store_exceptions`. It sends no request for such a session to either bucket: its pin, its relations and its removal are read and made from this host's copy.
 
 | Code | Exit | Meaning | Next step |
 |------|:----:|---------|-----------|

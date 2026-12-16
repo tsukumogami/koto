@@ -454,7 +454,12 @@ fn later_rule(
     if let Some(detail) = leg_keeps(&base.join(name)) {
         return plain('e', detail);
     }
-    if let Backend::Cloud(cloud) = backend {
+    // A session of another store `--allow-store-mismatch` lets through has
+    // no copy in this process's bucket to compare, and no request is sent
+    // for it: it is judged from this host's copy, as under the local
+    // backend.
+    let other_store = crate::session::store_context::offline_for(name);
+    if let (Backend::Cloud(cloud), false) = (backend, other_store) {
         match cloud.remote_copy_check(name) {
             RemoteCopy::Safe => {}
             RemoteCopy::NotSafe(detail) => return plain('g', detail),
@@ -928,6 +933,9 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
             EXIT_REMOVAL_FAILED,
         )
     });
+    // Under `--allow-store-mismatch`, a session of another store is judged
+    // from this host's copy alone, before anything asks a bucket about it.
+    send_nothing_for_other_stores(&graph);
     // Under the cloud backend, the pins the scan read are checked against
     // the bucket first: one released on another host no longer keeps.
     crate::session::pin::reconcile(backend, &mut graph);
@@ -1071,6 +1079,25 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
         crate::exit::exit(EXIT_REMOVAL_FAILED);
     }
     Ok(())
+}
+
+/// Under `koto session prune --allow-store-mismatch`, make this process send
+/// no request for any scanned session whose header records another store:
+/// the bucket this process would ask isn't that session's, so its pin, its
+/// relations and its removal are read and made from this host's copy only.
+/// Reads one local header per session; no request.
+fn send_nothing_for_other_stores(graph: &Graph) {
+    if !super::write_contract::prune_allows_mismatch() {
+        return;
+    }
+    let Some(resolved) = super::store_guard::resolved_store() else {
+        return;
+    };
+    for name in graph.names() {
+        if super::store_guard::mismatch_for(&resolved, name).is_some() {
+            crate::session::store_context::set_offline_session(name);
+        }
+    }
 }
 
 /// The candidates of `verdict.remove` whose header records a store other
@@ -1567,23 +1594,23 @@ fn remove_member(
         // for a later prune to retry. A bucket copy under the session's home
         // that is another session's leaves both copies, and the session is
         // skipped.
-        if let Backend::Cloud(cloud) = backend {
-            // A session of another store `--allow-store-mismatch` let
-            // through was judged by `judge_other_stores`, owed record and
-            // all, and sends no request.
-            if !crate::session::store_context::offline_for(name) {
-                // Before any request: a workspace whose copy was imported on
-                // this host leaves the imported session alone (its local
-                // guard refuses), and a copy still owing the bucket a
-                // required object is the only whole one, so neither side is
-                // deleted.
-                cloud.check_removable(name).map_err(|e| match e
-                    .downcast::<crate::session::RemovalUnconfirmed>()
-                {
+        // A session of another store `--allow-store-mismatch` let through
+        // was judged by `judge_other_stores`, owed record and all (its log
+        // now owes the exception's own record), and loses this host's copy
+        // only: its bucket isn't this process's, so no request is made for
+        // it, to either.
+        let other_store = crate::session::store_context::offline_for(name);
+        if let (Backend::Cloud(cloud), false) = (backend, other_store) {
+            // Before any request: a workspace whose copy was imported on
+            // this host leaves the imported session alone (its local guard
+            // refuses), and a copy still owing the bucket a required object
+            // is the only whole one, so neither side is deleted.
+            cloud.check_removable(name).map_err(|e| {
+                match e.downcast::<crate::session::RemovalUnconfirmed>() {
                     Ok(unconfirmed) => Refusal::Unconfirmed(unconfirmed),
                     Err(e) => Refusal::Skipped(format!("{e:#}")),
-                })?;
-            }
+                }
+            })?;
             cloud.delete_remote_session_checked(name).map_err(|e| {
                 match e.downcast::<crate::session::cloud::CopyNotOwn>() {
                     Ok(not_own) => Refusal::Skipped(not_own.to_string()),

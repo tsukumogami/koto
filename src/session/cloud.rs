@@ -74,17 +74,6 @@ fn offline(id: &str) -> bool {
     crate::session::store_context::offline_for(id)
 }
 
-/// Refuse a request in a process that sends none (`koto --offline`, or
-/// `--allow-store-mismatch` on a session of another store): the paths a
-/// write takes return before they get here, and this keeps one that
-/// doesn't from sending anything.
-fn refuse_if_offline() -> anyhow::Result<()> {
-    if crate::session::store_context::offline() {
-        anyhow::bail!("no request is sent to the bucket under --offline");
-    }
-    Ok(())
-}
-
 fn marker_nonce() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2393,7 +2382,7 @@ impl CloudBackend {
     fn put_state(&self, id: &str, data: &[u8]) -> anyhow::Result<()> {
         let key = self.state_key(id);
         self.refuse_if_read_only(&format!("S3 PUT of {}", key))?;
-        refuse_if_offline()?;
+        self.refuse_if_offline(&key)?;
         let indexed = self.ensure_indexed(id)?;
         // A copy the session's successor fenced refuses the push as
         // `session_superseded`, not as a conflict to resolve, and one a
@@ -3614,6 +3603,13 @@ impl CloudBackend {
                 remaining,
             })
         };
+        // No listing, read or delete for a session this process sends no
+        // request for: under `--offline` the bucket's delete can't be
+        // confirmed, and a session of another store isn't in this
+        // process's bucket at all.
+        if offline(id) {
+            return Err(unconfirmed(RemovalReason::Offline, Vec::new()));
+        }
         let target = self.delete_target(id);
         let prefix = &target.prefix;
         let results = match self.bucket.list(prefix.clone(), None) {
@@ -4666,6 +4662,27 @@ impl CloudBackend {
         }
     }
 
+    /// Refuse a request for `key` in a process that sends none for it:
+    /// `koto --offline` sends none at all, and `--allow-store-mismatch` on
+    /// a session of another store none under that session's prefix
+    /// ([`crate::session::store_context::offline_for`]). The paths a write
+    /// takes return before they get here, and this keeps one that doesn't
+    /// from sending anything.
+    fn refuse_if_offline(&self, key: &str) -> anyhow::Result<()> {
+        use crate::session::store_context;
+        if store_context::offline() {
+            anyhow::bail!("no request is sent to the bucket under --offline");
+        }
+        if let Some(session) = store_context::offline_sessions().into_iter().find(|s| {
+            key.starts_with(&self.session_prefix(s)) || key.starts_with(&self.own_session_prefix(s))
+        }) {
+            anyhow::bail!(
+                "no request is sent for session '{session}': its store isn't this process's"
+            );
+        }
+        Ok(())
+    }
+
     /// DELETE `key`. Every delete this backend makes itself goes through
     /// here, as its own PUTs go through [`CloudBackend::put_object`], so a
     /// read-only backend refuses them in one place. The key pushes and
@@ -4673,7 +4690,7 @@ impl CloudBackend {
     /// through a context add or remove, which refuse first.
     fn delete_object(&self, key: &str) -> anyhow::Result<()> {
         self.refuse_if_read_only(&format!("S3 DELETE of {}", key))?;
-        refuse_if_offline()?;
+        self.refuse_if_offline(key)?;
         self.bucket
             .delete_object(key)
             .map(|_| ())
@@ -4683,7 +4700,7 @@ impl CloudBackend {
     /// Wrapper around `bucket.put_object` that returns a Result.
     fn put_object(&self, key: &str, data: &[u8]) -> anyhow::Result<()> {
         self.refuse_if_read_only(&format!("S3 PUT of {}", key))?;
-        refuse_if_offline()?;
+        self.refuse_if_offline(key)?;
         self.bucket
             .put_object(key, data)
             .with_context(|| format!("S3 PUT failed for key: {}", key))?;
@@ -6529,15 +6546,14 @@ impl SessionBackend for CloudBackend {
         // the imported session that now holds the name.
         self.local_guard(id)?;
         if offline(id) {
-            // Nothing is removed while this host's copy owes the bucket a
-            // required object: it is the only whole copy.
-            self.check_removable(id)?;
             // `--offline`, or `--allow-store-mismatch` on a writing verb:
             // the bucket's delete can't be sent, so it can't be confirmed,
             // and the bucket would keep a copy no host could then finish or
             // remove by name. This host's copy stays for a removal from the
-            // session's own store.
+            // session's own store; one that owes the bucket a required
+            // object says so, since that is what a later removal waits on.
             if crate::session::store_context::offline() {
+                self.check_removable(id)?;
                 return Err(anyhow::Error::new(RemovalUnconfirmed {
                     session: id.to_string(),
                     reason: RemovalReason::Offline,
@@ -7026,6 +7042,11 @@ impl SessionBackend for CloudBackend {
         &self,
         id: &str,
     ) -> Option<crate::session::continues_bucket::BucketRemovalFacts> {
+        // No request for a session this process sends none for: a session
+        // of another store has nothing in this process's bucket to read.
+        if offline(id) {
+            return None;
+        }
         Some(self.removal_facts(id, true))
     }
 
@@ -11866,6 +11887,26 @@ mod tests {
             .owed
             .contains(&owed::OwedObject::class(OwedClass::StateLog)));
         assert!(dir.join(state_file_name("owing")).exists());
+    }
+
+    #[test]
+    fn a_session_of_another_store_gets_no_request_under_its_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let backend = test_cloud_backend(tmp.path());
+        write_state_file(tmp.path(), "elsewhere-store", "2026-01-01T00:00:00Z");
+        crate::session::store_context::set_offline_session("elsewhere-store");
+
+        // Refused from this process's own state: the unreachable endpoint
+        // would make any request take its connect timeout.
+        let started = std::time::Instant::now();
+        let key = format!("{}ctx/k", backend.session_prefix("elsewhere-store"));
+        assert!(backend.delete_object(&key).is_err());
+        assert!(backend.put_object(&key, b"x").is_err());
+        let e = backend
+            .delete_remote_session_checked("elsewhere-store")
+            .unwrap_err();
+        assert_eq!(unconfirmed(&e).reason, RemovalReason::Offline);
+        assert!(started.elapsed() < ms(400), "{:?}", started.elapsed());
     }
 
     // -- SessionBackend: init_state_file keeps the local init and notes what the bucket is owed --

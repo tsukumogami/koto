@@ -332,6 +332,12 @@ pub fn offline_for(session: &str) -> bool {
     offline() || lock_offline_sessions().contains(session)
 }
 
+/// The sessions this process sends no request for on their own
+/// ([`set_offline_session`]), beside the whole-process [`offline`].
+pub fn offline_sessions() -> Vec<String> {
+    lock_offline_sessions().iter().cloned().collect()
+}
+
 /// Let the store guard pass every session whose header records another
 /// store (`--allow-store-mismatch` on a writing verb).
 pub fn set_allow_store_mismatch() {
