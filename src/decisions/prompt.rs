@@ -34,7 +34,7 @@ use serde_json::Value;
 use super::body::DecisionBody;
 use super::decider::Sourced;
 
-pub use koto_session_reader::decisions::prompt::{note_line, seal, Prompt, VERIFIED};
+pub use koto_session_reader::decisions::prompt::{note_line, seal, Prompt, TypedTurn, VERIFIED};
 
 /// The harness's question-prompt tool.
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
@@ -130,6 +130,7 @@ impl Pointer {
             call: self.call.clone(),
             position: self.position,
             mark: Sourced::observed(VERIFIED),
+            typed: None,
         }
     }
 }
@@ -315,7 +316,7 @@ pub const MAX_RECORD_BYTES: u64 = 1 << 30;
 
 /// Open `path` for reading without following a final symlink, and only
 /// when it is a regular file.
-fn open_plain(path: &Path) -> Option<std::fs::File> {
+pub(crate) fn open_plain(path: &Path) -> Option<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -768,7 +769,7 @@ fn main_line(line: &Value) -> Result<(), Check> {
 /// a symlink, in a project directory that isn't one either, whose real
 /// path lies under `root`'s. None, or more than one, fails the `record`
 /// check.
-fn find_record(root: &Path, harness: &str) -> Result<PathBuf, Check> {
+pub(crate) fn find_record(root: &Path, harness: &str) -> Result<PathBuf, Check> {
     let real_root = std::fs::canonicalize(root).map_err(|_| Check::Record)?;
     let name = format!("{harness}.jsonl");
     let mut found = Vec::new();

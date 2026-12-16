@@ -17,7 +17,7 @@ use crate::decisions::read::{Entry, Filters};
 use crate::decisions::standing::{self, reasons, Index, QuestionIndex};
 use crate::decisions::store::Area;
 use crate::decisions::{
-    attest, chain, codes, packets, prompt, store, DecisionError, FORMAT_VERSION,
+    attest, chain, codes, packets, prompt, store, typed, DecisionError, FORMAT_VERSION,
 };
 use crate::session::{Backend, SessionBackend};
 
@@ -1411,14 +1411,37 @@ pub struct AnswerArgs {
     /// --basis or --evidence the question accepts)
     #[arg(long, default_value = "answered")]
     pub outcome: String,
-    /// Who answered: session, or person:<handle> with --prompt
+    /// Who answered: session, or person:<handle> with --prompt or --typed
     #[arg(long)]
     pub by: Option<String>,
     /// The question prompt a person answered, as <harness session id>/<call
     /// id>/<position>: the question-tool call in this harness session's
     /// record that showed the question at that 1-based position
-    #[arg(long, value_name = "HARNESS/CALL/POSITION")]
+    #[arg(long, value_name = "HARNESS/CALL/POSITION", conflicts_with = "typed")]
     pub prompt: Option<String>,
+    /// The turn a person typed their answer in, as <harness session
+    /// id>/<turn id>: the latest turn of this harness session's record,
+    /// typed by a person after the session's opening turn. Goes with
+    /// --by person:<handle>, --digest and one of --option or --words, and
+    /// only for a question open and waiting on that person
+    #[arg(long, value_name = "HARNESS/TURN", conflicts_with = "text")]
+    pub typed: Option<String>,
+    /// With --typed, the SHA-256 of the turn's typed text, as sha256:<hex>
+    #[arg(long, value_name = "sha256:HEX", requires = "typed")]
+    pub digest: Option<String>,
+    /// With --typed, the question's option the person's typed reply picks,
+    /// exactly as the option is labelled
+    #[arg(
+        long,
+        value_name = "LABEL",
+        requires = "typed",
+        conflicts_with = "words"
+    )]
+    pub option: Option<String>,
+    /// With --typed, the person's own words: the turn's whole typed text,
+    /// compared with whitespace normalized
+    #[arg(long, value_name = "TEXT", requires = "typed")]
+    pub words: Option<String>,
     /// The agent within the answering session that answered
     #[arg(long)]
     pub agent: Option<String>,
@@ -1502,14 +1525,59 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             &DecisionError::invalid("reason", "a withdrawal needs --reason saying why"),
         );
     }
+    let typed = match (&args.typed, person) {
+        (Some(_), false) => refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "typed",
+                "--typed is a person's typed-turn evidence and goes with --by person:<handle>; \
+                 a session's answer never carries it",
+            ),
+        ),
+        (Some(t), true) => {
+            let t = typed::Pointer::parse(t)
+                .unwrap_or_else(|m| refuse(COMMAND, &DecisionError::invalid("typed", m)));
+            let digest_ok = args.digest.as_deref().is_some_and(|d| {
+                d.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+            });
+            if !digest_ok {
+                refuse(
+                    COMMAND,
+                    &DecisionError::invalid(
+                        "digest",
+                        "--typed needs --digest sha256:<64 lowercase hex digits>, the SHA-256 of \
+                         the turn's typed text",
+                    ),
+                );
+            }
+            if args.option.is_none() == args.words.is_none() {
+                refuse(
+                    COMMAND,
+                    &DecisionError::invalid(
+                        "typed",
+                        "--typed needs one of --option <label> (the option the person's reply \
+                         picks) or --words <text> (the person's own words, as typed)",
+                    ),
+                );
+            }
+            Some(t)
+        }
+        (None, _) => None,
+    };
     let pointer = match (&args.prompt, person) {
+        (None, true) if typed.is_some() => None,
         (None, true) => refuse(
             COMMAND,
             &DecisionError::invalid(
                 "prompt",
                 "a person's answer needs the question-prompt evidence: pass --prompt <harness \
                  session id>/<call id>/<position>, naming the question-tool call that showed \
-                 the question",
+                 the question, or --typed <harness session id>/<turn id> for a reply the person \
+                 typed",
             ),
         ),
         (Some(_), false) => refuse(
@@ -1530,6 +1598,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // question is known; until then a placeholder passes the shape check.
     let given_text = match (&pointer, &args.text) {
         (Some(_), _) => Some("-".to_string()),
+        (None, _) if typed.is_some() => Some("-".to_string()),
         (None, Some(t)) => Some(t.clone()),
         (None, None) if outcome == "withdrawn" => None,
         (None, None) if outcome == "settled" => refuse(
@@ -1671,6 +1740,14 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     check_closing(
         backend, &index, &question, &answerer, &outcome, person, &basis, &evidence,
     );
+    if typed.is_some() {
+        check_typed_open(
+            backend,
+            &index,
+            &question,
+            args.by.as_deref().unwrap_or_default(),
+        );
+    }
     // A person's answer to a question that already has a verified person
     // answer in effect replaces it, and says so in its `basis`: a person
     // answer cited by another of the question's answers is never the one in
@@ -1755,6 +1832,69 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         }
         subject.insert("text".to_string(), serde_json::Value::String(text));
         pointer.verified()
+    });
+    // A person's typed reply: check the turn against the harness's record
+    // and take the words from it, or the option from the question.
+    let verified = verified.or_else(|| {
+        let t = typed.as_ref()?;
+        let fail = |c: typed::Check| -> ! { refuse(COMMAND, &c.error(&t.display())) };
+        let reused = answer_index(backend, name, &question.session.id, &answerer, &[])
+            .answers_of(&question.session.id, id)
+            .iter()
+            .any(|a| a.prompt.as_ref().is_some_and(|p| t.cites(p)));
+        if reused {
+            fail(typed::Check::Reused);
+        }
+        let root = prompt::projects_root();
+        let recorded =
+            crate::telemetry::sidecar::read(&backend.session_dir(&answerer)).and_then(|s| s.driver);
+        let found = typed::verify(
+            root.as_deref(),
+            observed.harness.as_deref(),
+            recorded.as_deref(),
+            t,
+            args.digest.as_deref().unwrap_or_default(),
+            crate::engine::wake::parse_rfc3339_millis(&question.time),
+            std::time::SystemTime::now(),
+        )
+        .unwrap_or_else(|c| fail(c));
+        let text = match (&args.option, &args.words) {
+            (Some(o), _) => {
+                let identity = crate::decisions::questions::identity(&question);
+                let expected = question_content(backend, &question)
+                    .and_then(|b| prompt::Expected::from_content(&b, &identity, &question.time))
+                    .unwrap_or_else(|_| fail(typed::Check::Content));
+                if !expected.labels.iter().any(|l| l == o) {
+                    fail(typed::Check::Option);
+                }
+                o.clone()
+            }
+            (None, Some(w)) => {
+                if typed::normalized(w) != typed::normalized(&found.text) {
+                    fail(typed::Check::Words);
+                }
+                found.text.trim().to_string()
+            }
+            (None, None) => unreachable!("--typed was checked for --option or --words"),
+        };
+        if text.trim().is_empty()
+            || text.len() > body::MAX_REASON_BYTES
+            || found.text.len() > body::MAX_REASON_BYTES
+        {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "typed",
+                    format!(
+                        "the typed reply or the answer taken from it is empty or larger than {} \
+                         bytes",
+                        body::MAX_REASON_BYTES
+                    ),
+                ),
+            );
+        }
+        subject.insert("text".to_string(), serde_json::Value::String(text));
+        Some(t.verified(&found))
     });
 
     standing::settle(backend, &answerer);
@@ -1850,9 +1990,18 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     let build = |aid: &str| {
         // Under the lock: a racing answer in this session that cites the
         // same call position was published first.
-        if let Some(p) = &verified {
+        if let Some(p) = verified.as_ref().filter(|p| p.typed.is_none()) {
             if cites_position(backend, &answerer, p) {
                 return Err(prompt::Check::CallPositionReused.error(&p.display()));
+            }
+        }
+        if let Some(t) = &typed {
+            let cited = answer_index(backend, name, &question.session.id, &answerer, &[])
+                .answers_of(&question.session.id, id)
+                .iter()
+                .any(|a| a.prompt.as_ref().is_some_and(|p| t.cites(p)));
+            if cited {
+                return Err(typed::Check::Reused.error(&t.display()));
             }
         }
         let time = crate::engine::types::now_iso8601();
@@ -2187,6 +2336,48 @@ fn check_closing(
         {
             refuse(COMMAND, &DecisionError::invalid("basis", m));
         }
+    }
+}
+
+/// Refuse a person's typed answer unless the question is open now and
+/// waits on the person `by` names: a typed reply answers the question put
+/// to that person, never one already closed or passed to someone else.
+fn check_typed_open(backend: &Backend, index: &Index, question: &DecisionBody, by: &str) {
+    use crate::decisions::body::Recipient;
+    use crate::decisions::questions;
+    const COMMAND: &str = "decisions answer";
+    let (name, id) = (&question.session.name, &question.id);
+    let runs = questions::Runs::new(backend);
+    let resolution = questions::resolve(index, &runs, question);
+    if let Some(c) = resolution.in_effect {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "id",
+                format!(
+                    "decision {id} in '{name}' is already closed ({}): entry in effect {}:{}, so \
+                     a typed reply can't answer it",
+                    c.outcome, c.session.name, c.id
+                ),
+            ),
+        );
+    }
+    let waits_on_by = matches!(
+        resolution.current(),
+        Some(Recipient::Person(h)) if by.strip_prefix("person:") == Some(h.as_str())
+    );
+    if !waits_on_by {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "typed",
+                format!(
+                    "decision {id} in '{name}' doesn't wait on {by} now ({}), so a reply {by} \
+                     typed can't answer it",
+                    questions::history_labels(index, &runs, question).join(" -> ")
+                ),
+            ),
+        );
     }
 }
 
