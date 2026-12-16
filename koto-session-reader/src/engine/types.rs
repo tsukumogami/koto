@@ -1378,6 +1378,36 @@ pub struct OriginUnrecorded {
     pub reason: String,
 }
 
+/// The event type koto appends to a session when a write was let through
+/// without the bucket confirming it: by `--offline`, or by
+/// `--allow-store-mismatch` on a session whose header records another store.
+pub const STORE_EXCEPTION_RECORDED: &str = "store_exception_recorded";
+
+/// A session store as a [`STORE_EXCEPTION_RECORDED`] event names it: the
+/// backend kind and, for the cloud backend, the bucket. Never an endpoint,
+/// a credential or a prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreExceptionStore {
+    /// `"local"` or `"cloud"`.
+    pub kind: String,
+    /// The bucket, for a cloud store that names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+}
+
+/// The payload of a [`STORE_EXCEPTION_RECORDED`] event: which exception the
+/// write ran under, the store the session's header records and the store the
+/// writing process resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreExceptionRecorded {
+    /// `offline` or `store_mismatch`.
+    pub kind: String,
+    /// The store the session's header records.
+    pub recorded: StoreExceptionStore,
+    /// The store the writing process resolved.
+    pub resolved: StoreExceptionStore,
+}
+
 /// The event type koto appends to an anchor when its dispatcher record
 /// changes after creation: on a recorded `continues`, a launcher's
 /// correction, or an owner's adoption.
@@ -2342,6 +2372,11 @@ pub enum EventPayload {
     /// A tick carried a `--tick-env` or `--tick-path` override for the
     /// commands it starts. Additive: an older build lands it in `Unknown`.
     CommandEnvOverride(CommandEnvOverride),
+    /// A write was let through under `--offline` or
+    /// `--allow-store-mismatch`, without the bucket confirming it. Additive:
+    /// an older build lands it in `Unknown`, and a payload this build can't
+    /// parse does the same.
+    StoreExceptionRecorded(StoreExceptionRecorded),
     /// A `koto next` response printed a non-terminal state's directive.
     /// Appended after the response prints, on every such response.
     InstructionsDelivered {
@@ -2772,6 +2807,7 @@ impl EventPayload {
             EventPayload::PublishLocationDropped(_) => PUBLISH_LOCATION_DROPPED,
             EventPayload::EnvironmentRerecorded(_) => ENVIRONMENT_RERECORDED,
             EventPayload::CommandEnvOverride(_) => COMMAND_ENV_OVERRIDE,
+            EventPayload::StoreExceptionRecorded(_) => STORE_EXCEPTION_RECORDED,
             EventPayload::InstructionsDelivered { .. } => "instructions_delivered",
             EventPayload::Unknown { .. } => "unknown",
         }
@@ -3430,6 +3466,15 @@ impl<'de> Deserialize<'de> for Event {
                     },
                 }
             }
+            STORE_EXCEPTION_RECORDED => {
+                match serde_json::from_value::<StoreExceptionRecorded>(payload_val.clone()) {
+                    Ok(x) => EventPayload::StoreExceptionRecorded(x),
+                    Err(_) => EventPayload::Unknown {
+                        type_name: event_type.clone(),
+                        raw_payload: payload_val.clone(),
+                    },
+                }
+            }
             ANCHOR_ACTIVITY => {
                 match serde_json::from_value::<AnchorActivity>(payload_val.clone()) {
                     Ok(a) => EventPayload::AnchorActivity(a),
@@ -4070,6 +4115,29 @@ fn days_since_epoch(year: u64, month: u64, day: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_exception_recorded_reads_as_a_known_event_and_round_trips() {
+        let line = r#"{"seq":7,"timestamp":"2026-12-15T00:00:00Z","type":"store_exception_recorded","payload":{"kind":"store_mismatch","recorded":{"kind":"cloud","bucket":"b"},"resolved":{"kind":"local"}}}"#;
+        let event: Event = serde_json::from_str(line).unwrap();
+        assert_eq!(event.event_type, STORE_EXCEPTION_RECORDED);
+        let EventPayload::StoreExceptionRecorded(x) = &event.payload else {
+            panic!("not a known event: {:?}", event.payload);
+        };
+        assert_eq!(x.kind, "store_mismatch");
+        assert_eq!(x.recorded.bucket.as_deref(), Some("b"));
+        assert_eq!(x.resolved.kind, "local");
+        assert_eq!(x.resolved.bucket, None);
+        assert_eq!(event.payload.type_name(), STORE_EXCEPTION_RECORDED);
+        let back: serde_json::Value = serde_json::to_value(&event).unwrap();
+        let orig: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(back["payload"], orig["payload"]);
+
+        // A payload this build can't parse lands in `Unknown`, not an error.
+        let bad = r#"{"seq":8,"timestamp":"2026-12-15T00:00:00Z","type":"store_exception_recorded","payload":{"kind":"offline"}}"#;
+        let event: Event = serde_json::from_str(bad).unwrap();
+        assert!(matches!(event.payload, EventPayload::Unknown { .. }));
+    }
 
     #[test]
     fn header_parsing_round_trip() {
