@@ -1238,8 +1238,7 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
 }
 
 /// The part a session plays in a carry's standing across a supersede hop:
-/// one of the hop's ends, or the destination's chain the tree test reads
-/// up to it.
+/// one of the hop's ends, or a session the tree test climbs through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HopRole {
     /// The fenced session, whose supersede marker confirms the hop.
@@ -1247,9 +1246,10 @@ pub enum HopRole {
     /// The superseding session, whose continues link names the
     /// predecessor.
     Successor,
-    /// The carry's destination, or a session on its dispatcher chain, which
-    /// the tree test reads up to the hop.
-    Destination,
+    /// The carry's destination, or a session either climb of the tree test
+    /// passes through between the raiser or the destination and the
+    /// session where they meet.
+    Climbed,
 }
 
 /// A session kept because an open question's carry stands on a supersede
@@ -1262,41 +1262,36 @@ pub struct HopHold {
     pub raiser: String,
     /// The part the kept session plays.
     pub role: HopRole,
-    /// For an end, the hop's other end; for [`HopRole::Destination`], the
+    /// For an end, the hop's other end; for [`HopRole::Climbed`], the
     /// carry's destination.
     pub other: String,
 }
 
-/// The members of `removing` a by-rule removal keeps because an open
-/// question's counted carry stands on a supersede hop they play a part in
-/// ([`HopRole`]).
+/// Every session an open question's counted carry stands on through a
+/// supersede hop, with the part it plays ([`HopRole`]). Read once per
+/// prune; [`kept_for_hops`] picks what a removal keeps from it.
 ///
 /// A carry counts only while its destination is in the raiser's tree, and
 /// its writer on the raiser's chain ([`lifecycle_rule`]). Since a
 /// superseding session stands for the session it superseded, either can
 /// hold only through a confirmed hop, and confirming one needs both ends:
 /// the predecessor's supersede marker and the successor's continues link.
-/// Removing either would make the carry stop counting, and the question
-/// would go back to an earlier addressee. So while the question is open,
-/// and its raiser isn't removed with them, both ends of every hop the
-/// carry's standing reads are kept, and so is the destination's own
-/// dispatcher chain, which nothing else keeps when it sits below the
-/// predecessor. Only what [`route::named_standing`] finds for the destination
-/// (nothing when the direct chains meet) and, for a writer that isn't on
-/// the raiser's chain itself, the hops from the writer to the sessions it
-/// superseded, count.
+/// The tree test also climbs dispatcher chains from the raiser and the
+/// destination up to where they meet, so the destination and every session
+/// on those climbs count too: removing one cuts a chain the test reads.
+/// Removing any of them would make the carry stop counting, and the
+/// question would go back to an earlier addressee. Only what
+/// [`route::named_standing`] finds for the destination (nothing when the
+/// direct chains meet) and, for a writer that isn't on the raiser's chain
+/// itself, the hops from the writer to the sessions it superseded, count.
 ///
 /// `carriers` are the sessions that hold a `carried` decision; when there
 /// are none, nothing is read. Read from the local store only.
-pub fn kept_for_hops(
-    backend: &Backend,
-    removing: &BTreeSet<String>,
-    carriers: &[String],
-) -> BTreeMap<String, Vec<HopHold>> {
+pub fn hop_holds(backend: &Backend, carriers: &[String]) -> Vec<(String, HopHold)> {
     use super::route::{self, TreeReads};
-    let mut kept: BTreeMap<String, Vec<HopHold>> = BTreeMap::new();
-    if carriers.is_empty() || removing.is_empty() {
-        return kept;
+    let mut out: Vec<(String, HopHold)> = Vec::new();
+    if carriers.is_empty() {
+        return out;
     }
     let index = Index::scan(backend, false);
     let runs = Runs::new(backend);
@@ -1311,7 +1306,7 @@ pub fn kept_for_hops(
                 continue;
             };
             let raiser = q.session.name.as_str();
-            if removing.contains(raiser) || !is_open(&index, &runs, q) {
+            if !is_open(&index, &runs, q) {
                 continue;
             }
             if !resolve(&index, &runs, q).applied.iter().any(|r| same(r, b)) {
@@ -1329,9 +1324,9 @@ pub fn kept_for_hops(
                         hops.extend(standing.hops.into_iter().map(|(s, p)| (s.name, p.name)));
                         held.extend(
                             standing
-                                .chain
+                                .visited
                                 .into_iter()
-                                .map(|p| (HopRole::Destination, p.name, to.clone())),
+                                .map(|p| (HopRole::Climbed, p.name, to.clone())),
                         );
                     }
                 }
@@ -1349,25 +1344,41 @@ pub fn kept_for_hops(
                     hops.push((w[0].clone(), w[1].clone()));
                 }
             }
+            // An end of a hop is named for the hop, ahead of its place on a
+            // climb.
+            let mut ends: Vec<(HopRole, String, String)> = Vec::new();
             for (succ, pred) in hops {
-                held.push((HopRole::Predecessor, pred.clone(), succ.clone()));
-                held.push((HopRole::Successor, succ, pred));
+                ends.push((HopRole::Predecessor, pred.clone(), succ.clone()));
+                ends.push((HopRole::Successor, succ, pred));
             }
-            for (role, name, other) in held {
-                if !removing.contains(&name) {
-                    continue;
-                }
+            held.retain(|(_, name, _)| !ends.iter().any(|(_, n, _)| n == name));
+            ends.extend(held);
+            for (role, name, other) in ends {
                 let hold = HopHold {
                     identity: identity(q),
                     raiser: raiser.to_string(),
                     role,
                     other,
                 };
-                let holds = kept.entry(name).or_default();
-                if !holds.contains(&hold) {
-                    holds.push(hold);
+                if !out.iter().any(|(n, h)| *n == name && *h == hold) {
+                    out.push((name, hold));
                 }
             }
+        }
+    }
+    out
+}
+
+/// The members of `removing` a by-rule removal keeps for [`hop_holds`]'s
+/// `holds`: each hold whose question's raiser isn't removed with them.
+pub fn kept_for_hops(
+    holds: &[(String, HopHold)],
+    removing: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<HopHold>> {
+    let mut kept: BTreeMap<String, Vec<HopHold>> = BTreeMap::new();
+    for (name, hold) in holds {
+        if removing.contains(name) && !removing.contains(&hold.raiser) {
+            kept.entry(name.clone()).or_default().push(hold.clone());
         }
     }
     kept
@@ -1390,8 +1401,8 @@ pub fn kept_for_hops_reasons(holds: &[HopHold]) -> String {
                     "the successor end of the supersede hop (it superseding {})",
                     sanitize(&h.other)
                 ),
-                HopRole::Destination => format!(
-                    "on the dispatcher chain of {}, the destination",
+                HopRole::Climbed => format!(
+                    "on the dispatcher chains the tree test climbs to reach {}, the destination",
                     sanitize(&h.other)
                 ),
             };

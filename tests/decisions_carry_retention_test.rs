@@ -345,7 +345,103 @@ fn prune_keeps_an_unpinned_destination_below_the_hop() {
     assert_eq!(entry["rule"], "h", "{entry}");
     let detail = entry["detail"].as_str().unwrap();
     assert!(
-        detail.contains("on the dispatcher chain of l, the destination"),
+        detail.contains("the tree test climbs to reach l, the destination"),
+        "{detail}"
+    );
+}
+
+/// A worker replaced by a session with no dispatcher of its own: the
+/// raiser under the successor reaches a sibling lane of the worker's lane
+/// through the worker's old chain. The lane between the hop and the
+/// director where the climbs meet is no end of the hop and no part of the
+/// destination's chain, but removing it cuts the climb.
+#[test]
+fn prune_keeps_the_lane_between_a_hop_and_where_the_climbs_meet() {
+    let env = Env::new();
+    env.init("d", &[]);
+    env.init("l", &["--dispatched-by", "d"]);
+    env.init("w", &["--dispatched-by", "l"]);
+    env.init("l1", &["--dispatched-by", "d"]);
+    env.finish("w");
+    env.supersede("s", "w");
+    env.init("r", &["--dispatched-by", "s"]);
+    let q = env.raise("r", "q1", "session:s");
+    env.carry(&q, "r", "l1");
+    for name in ["l1", "l", "d", "s", "r"] {
+        env.finish(name);
+    }
+
+    let kept = env.prune();
+
+    still_waits_on(&env, "r", "l1");
+    for name in ["l", "w", "d", "l1"] {
+        assert!(env.exists(name), "{name} was removed: {kept:?}");
+    }
+    let entry = kept_entry(&kept, "l").expect("l listed as kept");
+    assert_eq!(entry["rule"], "h", "{entry}");
+}
+
+/// The carry's destination sits two levels below the old director: the
+/// lane between them is on the destination's own chain and no end of the
+/// hop, and nothing pins either.
+#[test]
+fn prune_keeps_the_destination_chain_below_a_hop_end() {
+    let env = Env::new();
+    env.init("d", &[]);
+    env.init("l", &["--dispatched-by", "d"]);
+    env.init("x", &["--dispatched-by", "l"]);
+    env.finish("d");
+    env.supersede("d2", "d");
+    env.init("l2", &["--dispatched-by", "d2"]);
+    env.init("w2", &["--dispatched-by", "l2"]);
+    let q = env.raise("w2", "q1", "session:l2");
+    env.carry(&q, "w2", "x");
+    for name in ["x", "l", "d2", "l2", "w2"] {
+        env.finish(name);
+    }
+
+    let kept = env.prune();
+
+    still_waits_on(&env, "w2", "x");
+    for name in ["x", "l", "d"] {
+        assert!(env.exists(name), "{name} was removed: {kept:?}");
+    }
+    let entry = kept_entry(&kept, "l").expect("l listed as kept");
+    let detail = entry["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("the tree test climbs to reach x, the destination"),
+        "{detail}"
+    );
+}
+
+/// The carry is written by a session that counts on the raiser's chain only
+/// through its own supersede hop: the replaced lane's successor carries its
+/// worker's question to a sibling lane. The destination needs no hop, so
+/// only the writer's hop keeps the writer, whose store holds the carry.
+#[test]
+fn prune_keeps_a_writer_that_counts_through_its_own_hop() {
+    let env = Env::new();
+    env.init("d", &[]);
+    env.init("l", &["--dispatched-by", "d"]);
+    env.init("w", &["--dispatched-by", "l"]);
+    env.init("l3", &["--dispatched-by", "d"]);
+    let q = env.raise("w", "q1", "session:l");
+    env.finish("l");
+    env.supersede("l2", "l");
+    env.carry(&q, "l2", "l3");
+    for name in ["l3", "d", "l2", "w"] {
+        env.finish(name);
+    }
+
+    let kept = env.prune();
+
+    still_waits_on(&env, "w", "l3");
+    assert!(env.exists("l2"), "l2 was removed: {kept:?}");
+    let entry = kept_entry(&kept, "l2").expect("l2 listed as kept");
+    assert_eq!(entry["rule"], "h", "{entry}");
+    let detail = entry["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("successor end of the supersede hop (it superseding l)"),
         "{detail}"
     );
 }

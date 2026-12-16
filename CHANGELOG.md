@@ -847,12 +847,14 @@ to `0.9.x`).
   only its own retention kept it, or `<old>` when the raiser sat under `<new>`
   and the destination under `<old>`. The question then went back to an
   earlier addressee. Now, while the question is open and its raiser stays,
-  both prunes keep both ends of every hop the carry stands on, and the
-  destination with its own dispatcher chain, each on its own under rule h
-  with a detail naming the hop or the destination and the question. A carry
-  whose raiser and destination share a dispatcher chain keeps nothing extra,
-  and once the question closes both ends go under the usual rules. A store
-  where no session holds a carry reads nothing more than before.
+  both prunes keep both ends of every hop the carry stands on, the
+  destination, and every session the tree test climbs through between the
+  raiser or the destination and the session where those climbs meet, each
+  on its own under rule h with a detail naming the hop or the destination
+  and the question. A carry whose raiser and destination share a dispatcher
+  chain keeps nothing extra, and once the question closes both ends go under
+  the usual rules. A store where no session holds a carry reads nothing more
+  than before, and one that does reads its carries once per prune.
 
 - **A question carries to the run that superseded a root lane
   ([koto#978](https://github.com/tsukumogami/koto/issues/978)).** After

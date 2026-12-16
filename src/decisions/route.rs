@@ -369,16 +369,17 @@ pub struct HopStanding {
     /// Every hop either [`standing_up`] climb read. Removing either end of
     /// one of them can turn the acceptance into [`RouteError::OutsideTree`].
     pub hops: Vec<Hop>,
-    /// `name`'s own dispatcher chain, from `name` up: removing `name` makes
-    /// the check [`RouteError::Unknown`], and removing a session above it
-    /// cuts the chain the climb reads.
-    pub chain: Vec<Place>,
+    /// Every session either climb visited, `name` and `position` included.
+    /// Removing `name` makes the check [`RouteError::Unknown`], and removing
+    /// any other can cut a chain the climbs read between a hop and the
+    /// session where they meet.
+    pub visited: BTreeSet<Place>,
 }
 
 /// What [`check_named`]'s acceptance of `name` from `position` rests on:
 /// nothing (the default) when the direct chains already meet, or when
 /// `name` isn't found or is outside the tree; otherwise the hops the
-/// acceptance reads and `name`'s chain.
+/// acceptance reads and every session its climbs visited.
 pub fn named_standing<R: TreeReads>(
     reads: &R,
     position: &Place,
@@ -399,7 +400,9 @@ pub fn named_standing<R: TreeReads>(
     let up = standing_up_with(reads, position, &mut hops)?;
     let theirs = standing_up_with(reads, &place, &mut hops)?;
     if theirs.iter().any(|p| up.contains(p)) {
-        Ok(HopStanding { hops, chain })
+        let mut visited = up;
+        visited.extend(theirs);
+        Ok(HopStanding { hops, visited })
     } else {
         Ok(HopStanding::default())
     }
