@@ -773,6 +773,8 @@ Returns decisions for the current epoch only. Decisions recorded before the last
 
 **Deadline.** `koto decisions list`, `show`, `open` and `content read` finish within `--deadline-secs <n>` seconds, 120 by default. Under the cloud backend, a bucket too slow to answer within it makes the command exit 4 with only one JSON error on stdout, `code` `read_deadline`, whose `sessions_unanswered` and `sessions_asked` say how many session reads the bucket left unanswered. Retry later or pass a larger `--deadline-secs`; don't read exit 4 as an empty result.
 
+**Missing aimed index.** Under the cloud backend, `list` and `show` read the records aimed at a session through the bucket's index of them. On a bucket where that index was never marked complete they list every local session's aimed area instead, which gives the same answer but costs one listing per session, and they say so in one line on stderr naming `koto decisions backfill-aimed-index`. The answer on stdout is complete either way; the backfill is an operator's one-time step, safe to run again or beside other writers on koto 0.45.0 or later (an older koto still writing to the bucket would write records the index never names), and isn't part of a workflow run.
+
 ---
 
 ## koto decisions open
@@ -853,7 +855,7 @@ koto decisions settle-on-intent <raiser-session> <decision-id> --in <session> --
 
 Each records one entry, written by a session (`--by person:...` is refused; `--agent` and `--run-mode` work as for `record`), in the `--in` session's aimed area for the raiser. koto stamps `written_by` from the writer's own anchor; a `written_by` subject or flag is refused. `settle-on-intent` also stamps `at` and `relayed_by`. A raise takes `--subject key=<key>` and `--subject links_to=<identity>`; a `links_to` naming no question is refused naming it. Under the cloud backend the question may have been raised on any machine sharing the bucket, as long as it's in the raiser's tree: koto finds it by walking that tree, never by listing the bucket.
 
-- **carry** moves the question to `--to`, which must be in the raiser's fleet tree (`recipient_outside_tree` otherwise). It counts when written by the raiser, a session continuing it, or one on its dispatcher chain.
+- **carry** moves the question to `--to`, which must be in the raiser's fleet tree (`recipient_outside_tree` otherwise), and rings the new holder's wake file (an anchor's live session for `anchor:`), never the previous one. It counts when written by the raiser, a session continuing it, or one on its dispatcher chain.
 - **moot** closes the question as no longer needing an answer, under the same writer rule. `--superseded-by` names the question replacing it.
 - **settle-on-intent** closes the question on the owner's relayed words, and counts only when written by the root of the question's tree. A verified person answer given later replaces it.
 
@@ -903,7 +905,7 @@ With no name, `koto session dir` prints the koto root instead: `$KOTO_HOME` when
 ## koto session list
 
 ```
-koto session list [--state] [--execution-dir <dir>]
+koto session list [--state] [--execution-dir <dir> [--steps]]
 ```
 
 Lists all sessions as a JSON array, sorted alphabetically by `id`.
@@ -925,6 +927,7 @@ Note: this command uses `id` where `koto workflows` uses `name`. Both refer to t
 
 - `--state` adds `state`, `status` (`running`, `terminal`, `cancelled` or `unreadable`), `failure` and `finished_at` to each row.
 - `--execution-dir <dir>` keeps only sessions whose `execution_dir` is `<dir>` or lies under it (whole path components, so `/work/a` doesn't match `/work/ab`), implies `--state`, and prints `{"sessions": [...], "excluded_remote_only": N}`. Use it to find the sessions a piece of work left in a directory and which of them are finished.
+- `--steps` (only with `--execution-dir`, exit 2 otherwise) adds `steps` to each non-anchor row: `{"complete": bool, "entries": [{"state", "entered_at"}, ...]}`, every state the session entered, oldest first, loops and rewinds included, each with the timestamp of the event that moved it there; the last entry is the row's `state`. `complete: false` comes with a `reason` (`truncated_tail`, `malformed_event`, `sequence_gap`, or `unreadable` with no entries). Under `--steps` a refusal is one JSON object on stderr, exit 2 for usage or 3 when the store can't be opened.
 
 ---
 

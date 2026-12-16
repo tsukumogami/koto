@@ -4,6 +4,6 @@
 //! re-exports it for the CLI callers that already name it here.
 
 pub use crate::session::inventory::{
-    inspect, inspect_full, normalize_filter, under_dir, HeaderFields, Inspection, SessionStatus,
-    TemplateCache,
+    inspect, inspect_full, inspect_with_steps, normalize_filter, under_dir, HeaderFields,
+    Inspection, SessionStatus, TemplateCache,
 };

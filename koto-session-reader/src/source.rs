@@ -402,6 +402,7 @@ pub fn list_sessions(sessions_dir: &Path) -> anyhow::Result<Vec<SessionInfo>> {
                 template_hash: header.template_hash,
                 parent_workflow: header.parent_workflow,
                 template_source_status: None,
+                template_source_dir: None,
                 execution_dir: header.execution_dir,
                 session_id,
                 kind: header.kind,

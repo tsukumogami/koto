@@ -757,6 +757,8 @@ koto session list
 
 Each object contains the session id (same as the workflow name), creation timestamp, and template hash read from the state file header. Returns an empty array `[]` when no sessions exist. Directories without a valid state file are skipped.
 
+The listing reads the first line of every session's state file and checks every recorded template directory, so its time grows with the number of sessions in the store. With the files in the page cache that's a fraction of a second for a couple of thousand sessions; on a cold first call, when every state file has to come off the disk, it can wait tens of seconds. Finished sessions stay in the store until they are pruned: `koto session prune --older-than 30d` previews the finished sessions it would remove, and the same command with `--apply` removes them, which shortens every walk of the store, this one included.
+
 Each row also carries `template_source_status`, describing whether the directory the session's template was loaded from (at `koto init` time) still resolves on this machine: `{"path": "...", "exists": true|false, "machine_id": "..."}`, or `null` when the session recorded no `template_source_dir` (or, under a cloud backend, when the row is a remote-only placeholder that has not been synced locally yet). When `exists` is `false`, the object gains a `note` field explaining the staleness. The wording is backend-aware: a local session gets a direct note ("template source directory no longer exists"), while a cloud-backed session gets a softened note, since the directory may simply be missing because the session came from another host: `koto session import` keeps the template directory the source host recorded (see "Moving a session to another host" in `docs/guides/cloud-sync-setup.md`).
 
 Every row also carries `execution_dir`, the directory the session's ticks run in, and `session_id`, both from the session's header. Either is `null` when the header doesn't record it, and both are `null` on a remote-only placeholder row.
@@ -789,6 +791,24 @@ A row for a session koto keeps for its own bookkeeping also carries `kind`: `anc
 ```
 
 `excluded_remote_only` counts the cloud backend's remote-only placeholder rows the filter left out: they have no header on this machine, so their execution directory isn't known. A teardown that wants the sessions a piece of work left runs `koto session list --execution-dir <its directory>` and reads `status` to tell the finished ones from the running ones.
+- `--steps` -- With `--execution-dir` only (exit 2 otherwise). Adds `steps` to each row that isn't an anchor or an anchor close session: every state the session entered, oldest first, with the time it entered each one. It reads the same logs `--state` reads, from the same store, and writes nothing.
+
+```json
+"steps": {
+  "complete": true,
+  "entries": [
+    {"state": "plan", "entered_at": "2026-12-13T14:00:01.123Z"},
+    {"state": "implement", "entered_at": "2026-12-13T14:05:40.002Z"},
+    {"state": "plan", "entered_at": "2026-12-13T14:20:11.917Z"}
+  ]
+}
+```
+
+Each `transitioned`, `directed_transition` and `rewound` event in the log is one entry: the initial state through the transition `koto init` writes, and a state entered again by a loop or a rewind once more each time. `entered_at` is that event's timestamp as the log records it, the same form as `finished_at`; evidence, context writes and gate checks never add an entry or move a time. On a readable session the last entry is the row's `state`.
+
+`complete` is `false` when part of the log can't be read, with `reason` naming where the read stopped, and `entries` holds what was read before it, which may be nothing: `truncated_tail` for a final line cut short (the row is still read, as `--state` always has), `malformed_event` for a line before the last that isn't an event, and `sequence_gap` for an event out of sequence (both of which leave the row `unreadable`, as before). A session whose log can't be read at all is `unreadable` with `"steps": {"complete": false, "reason": "unreadable", "entries": []}`. `reason` is absent when `complete` is `true`.
+
+Under `--steps` a refusal prints nothing on stdout and one JSON object, `{"error": "...", "command": "session list"}`, on stderr: exit 2 for a usage error, 3 when the store can't be opened (a user or project config that doesn't parse, say). Without `--steps` the listing's errors are unchanged.
 
 #### session needed
 
@@ -1839,7 +1859,7 @@ The output says whether the directory's project config applied. With `--json` th
 |-----|--------|---------|:--------------:|
 | `session.backend` | `"local"`, `"cloud"` | `"local"` | yes |
 | `session.cloud.endpoint` | S3-compatible endpoint URL | -- | yes |
-| `session.cloud.bucket` | Bucket name | `"koto-sessions"` | yes |
+| `session.cloud.bucket` | Bucket name (required with the cloud backend; unset is refused as `cloud_bucket_unset`) | -- | yes |
 | `session.cloud.region` | AWS region | -- | yes |
 | `session.cloud.access_key` | Access key ID | -- | no |
 | `session.cloud.secret_key` | Secret access key | -- | no |
@@ -2160,7 +2180,7 @@ Passes a question up to a new recipient, recording a `readdress` decision with o
 koto decisions readdress <raiser-session> <decision-id> --in <session> [--to <recipient>] [--by session] [decider flags]
 ```
 
-With no `--to`, the question goes to the live owner of the `--in` session's place on the fleet tree, as a raise with no recipient does (see [routing on the fleet tree](#routing-on-the-fleet-tree)). `--to` is typed like an `escalate`'s recipient: `session:<name>`, `anchor:<name>` or `person:<handle>`. `--in` is the session recording the pass-up, and it has to be the raiser or the session or anchor the question waits on now, or a session that continues one of those through `--continues ... --supersede`; a superseded session is pointed at its successor. The entry's target is the question's identity, and it is written under `ctx/koto/aimed/<raiser's session id>/` in the `--in` session and nowhere else. Prints `{"v":1,"session":...,"id":...,"status":"in-effect","question":"<identity>","addressee":{...},"addressees":[...],"decision":{...}}` and exits 0. From then on `decisions open` shows the new `addressee`, `--person` follows it, and the raiser's `koto next` is unchanged: a pass-up reports nothing until an answer comes. A pass-up rings no wake. Like an answer, it is an edge between its holder and the raiser (see [session hierarchy](#session-hierarchy)), and while the current addressee rests on it, `koto session cleanup` of its holder needs `--force`.
+With no `--to`, the question goes to the live owner of the `--in` session's place on the fleet tree, as a raise with no recipient does (see [routing on the fleet tree](#routing-on-the-fleet-tree)). `--to` is typed like an `escalate`'s recipient: `session:<name>`, `anchor:<name>` or `person:<handle>`. `--in` is the session recording the pass-up, and it has to be the raiser or the session or anchor the question waits on now, or a session that continues one of those through `--continues ... --supersede`; a superseded session is pointed at its successor. The entry's target is the question's identity, and it is written under `ctx/koto/aimed/<raiser's session id>/` in the `--in` session and nowhere else. Prints `{"v":1,"session":...,"id":...,"status":"in-effect","question":"<identity>","addressee":{...},"addressees":[...],"decision":{...}}` and exits 0. From then on `decisions open` shows the new `addressee`, `--person` follows it, and the raiser's `koto next` is unchanged: a pass-up reports nothing until an answer comes. A pass-up to a session or anchor rings the new addressee's wake file after the entry is written, as an escalation does (see [Leg wakes and request watch](#leg-wakes-and-request-watch)); the previous addressee and a person are not rung. Like an answer, it is an edge between its holder and the raiser (see [session hierarchy](#session-hierarchy)), and while the current addressee rests on it, `koto session cleanup` of its holder needs `--force`.
 
 **Where a question may go.** When an anchor holds the `--in` session (or it is one), a named session or anchor is judged on the fleet tree instead: any session or anchor of the same tree is taken, and the entry records `route: "tree"` in its subject beside `dispatcher`, so a later read applies it whatever `dispatcher` says. Otherwise `--to` names a person, or the `--in` session's dispatcher, as `session:<name>` or `anchor:<name>`, as `koto session origin` reports it (for a successor with no dispatcher of its own, the dispatcher of the session it continues). A session with no dispatcher passes a question only to a person. The entry records the dispatcher's name in its subject as `dispatcher`, and the rule is judged from that recorded name, so changing the recorder's links later moves no question. A stored pass-up that breaks the rule, or one the history leaves out, lists with `counted` false and isn't in `addressees`.
 
@@ -2627,7 +2647,7 @@ A session parked on a `request-leg` gate learns that its leg changed when it nex
 
 **What rings.** Every write that can change what a `request-leg` gate reads rings a wake: a leg's result (a worker's promoted terminal result, `koto request resolve`, or the refusal `koto init --koto-leg` records), a leg abandonment (`koto request abandon`, or each leg of `koto request abandon-request`), and `koto request close`. Creating a request, binding or attaching a leg, and appending progress do not ring. The wake is written by the process that made the change, after the change is durable and before that command returns, so a worker's terminal `koto next` has rung its coordinator by the time it exits.
 
-Outside requests, one more write rings: a recorded answer to a question ([decisions answer](#decisions-answer)) rings the raiser's file, and the newest session continuing it when it was superseded, before the command returns. A refused answer, a pass-up ([decisions readdress](#decisions-readdress)) and `koto decisions record` ring nothing. The answer's wake carries no content either: the raiser's next tick finds the answer in the store and reports it in its `questions` array.
+Outside requests, one more write rings: a recorded answer to a question ([decisions answer](#decisions-answer)) rings the raiser's file, and the newest session continuing it when it was superseded, before the command returns. A question rings its addressee too: `koto decisions record --kind escalate` with a `session:` recipient (named, or the live owner koto routed it to), a pass-up ([decisions readdress](#decisions-readdress)) and a `koto decisions carry` to a session ring that session's file, and the newest session continuing it when it was superseded, once the entry is written. An `anchor:` recipient rings the anchor's live session: the anchor while it doesn't read closed, else its family's later anchor that doesn't; an anchor with no live session on this host rings nothing. The previous addressee and a `person:` recipient are never rung, and a ring that fails is one warning on stderr, never a failed record. A refused answer and every other `koto decisions record` ring nothing. The answer's wake carries no content either: the raiser's next tick finds the answer in the store and reports it in its `questions` array, and the addressee's next read of the store (`decisions open --at`) finds the question.
 
 **Whom it addresses.** The request's coordinator of record and its requester, once each, or once when they name the same session. A name that is not a valid session identifier is skipped with a warning. A wake is delivered whether or not the session exists yet, so a subscriber that starts before its session is created still sees it. A wake never fails the write that caused it: if the file can't be written, the write succeeds and a warning goes to stderr. The wake-candidates pass in `koto next` rings the same file when it records `RequesterWoken`.
 

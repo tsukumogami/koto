@@ -421,9 +421,15 @@ fn a_stalled_subtree_stops_at_its_deadline_and_is_named() {
     let id = p.b.raise(&p.child, "which-way", "person:owner");
     p.b.raise(&slow, "slow-q", "person:owner");
     let bp = workspace_prefix(&p.b.ws);
+    let ap = workspace_prefix(&p.a.ws);
     // Each read answers inside the request deadline; together they run
-    // past the subtree's.
-    let step = Duration::from_millis(2500);
+    // past the subtree's. A subtree's areas and its objects are each read
+    // at once, so the reads that follow one another are four: the pointer,
+    // the state file, the area listings and the objects.
+    // 2.6 s keeps each read well under the 3 s request deadline and the
+    // four together over the subtree's 10 s.
+    let step = Duration::from_millis(2600);
+    p.s3.stall("GET", &pointer_key(&ap, &p.top, &bp, &slow), step);
     p.s3.stall("GET", &format!("{bp}/{slow}/koto-{slow}.state.jsonl"), step);
     for area in ["decisions", "aimed", "packs"] {
         p.s3.stall("LIST", &format!("{bp}/{slow}/ctx/koto/{area}/"), step);

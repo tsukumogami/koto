@@ -226,8 +226,8 @@ pub enum Command {
         /// this session, or a session continuing it, is pinned, alive or
         /// within its own retention. PRED is checked before anything is
         /// written: a name that fails the session-name rule or is this
-        /// session's own, a name with no session, an anchor or close
-        /// record, and, in this release, the cloud backend exit 2.
+        /// session's own, a name with no session, and an anchor or close
+        /// record exit 2.
         #[arg(long = "continues", value_name = "PRED")]
         continues: Option<String>,
 
@@ -760,11 +760,19 @@ pub enum SessionCommand {
         #[arg(long)]
         state: bool,
 
+        /// With `--execution-dir`, add each session's `steps`: every state
+        /// it entered, oldest first, with the time it entered each one, and
+        /// whether its whole log could be read. Implies `--state`. Under
+        /// this flag a refusal prints one JSON object on stderr: exit 2 for
+        /// usage, 3 when the store can't be read.
+        #[arg(long, requires = "execution_dir")]
+        steps: bool,
+
         /// List only the pinned sessions, sorted by name, each with its pin
         /// (or `pin_unreadable`), whether it is running or finished, and
         /// where the pin was read; under the cloud backend, pins in the
         /// bucket too. Prints text unless `--json` is given.
-        #[arg(long, conflicts_with_all = ["execution_dir", "state"])]
+        #[arg(long, conflicts_with_all = ["execution_dir", "state", "steps"])]
         pinned: bool,
 
         /// With `--pinned`, print JSON instead of text.
@@ -939,9 +947,8 @@ pub enum SessionCommand {
     /// needs no anchor, authority, request leg or dispatcher, and grants no
     /// authority. A session continues at most one predecessor. Exits 2 and
     /// writes nothing for a name that fails the session-name rule or is
-    /// SESSION's own, a name with no session, an anchor or close record, a
-    /// SESSION already continuing another session, and, in this release,
-    /// the cloud backend.
+    /// SESSION's own, a name with no session, an anchor or close record, and
+    /// a SESSION already continuing another session.
     ///
     /// When SESSION is held by an anchor whose dispatcher differs from the
     /// current dispatcher of the anchor holding PRED, recording the
@@ -2211,6 +2218,9 @@ pub fn parse_app() -> App {
     if !help && session_chain::names_this_verb(std::env::args_os().skip(1)) {
         session_chain::refuse_usage(&err);
     }
+    if !help && session::names_list_steps(std::env::args_os().skip(1)) {
+        session::refuse_list_steps_usage(&err);
+    }
     err.exit()
 }
 
@@ -2219,6 +2229,13 @@ pub fn parse_app() -> App {
 /// (`session_superseded`), and 1 with the error's text for anything else.
 pub fn report_failure(e: &anyhow::Error) -> i32 {
     crate::read_deadline::settle();
+    if let Some(unset) = cloud_bucket_unset(e) {
+        println!(
+            "{}",
+            serde_json::to_string(&cloud_bucket_unset_json(unset)).unwrap_or_default()
+        );
+        return EXIT_INFRASTRUCTURE;
+    }
     match crate::engine::persistence::session_superseded(e) {
         Some(refused) => {
             eprintln!("{refused}");
@@ -2235,6 +2252,31 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
             }
         }
     }
+}
+
+/// The [`crate::config::session_env::CloudBucketUnset`] refusal in `err`'s
+/// chain of causes, if there is one.
+fn cloud_bucket_unset(
+    err: &anyhow::Error,
+) -> Option<&crate::config::session_env::CloudBucketUnset> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<crate::config::session_env::CloudBucketUnset>())
+}
+
+/// The one JSON object a command prints on stdout, exit 3, when the cloud
+/// backend is selected with no bucket: nothing was applied and no request
+/// was made.
+fn cloud_bucket_unset_json(
+    unset: &crate::config::session_env::CloudBucketUnset,
+) -> serde_json::Value {
+    use crate::config::session_env::CloudBucketUnset;
+    serde_json::json!({
+        "error": unset.to_string(),
+        "code": "cloud_bucket_unset",
+        "applied": false,
+        "setting": CloudBucketUnset::SETTING,
+        "variable": CloudBucketUnset::VARIABLE,
+    })
 }
 
 /// Whether `err` is a [`crate::session::SessionMigrated`] refusal, at its
@@ -3377,6 +3419,29 @@ pub fn run(app: App) -> Result<()> {
                 }
             }
         }
+        // `--steps` (which clap admits only with `--execution-dir`): the
+        // listing with each row's steps, and a failure to build the backend
+        // or read the store refused as one JSON object, exit 3, with
+        // nothing on stdout.
+        Command::Session {
+            subcommand:
+                SessionCommand::List {
+                    execution_dir: Some(dir),
+                    steps: true,
+                    state,
+                    ..
+                },
+        } => {
+            let listed = build_backend()
+                .and_then(|backend| session::list_rows(&backend, Some(&dir), state, true));
+            match listed {
+                Ok(rows) => {
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                    Ok(())
+                }
+                Err(e) => session::refuse_list_steps(&format!("{e:#}"), EXIT_INFRASTRUCTURE),
+            }
+        }
         Command::Session { subcommand } => {
             let backend = build_backend()?;
             match subcommand {
@@ -3415,7 +3480,7 @@ pub fn run(app: App) -> Result<()> {
                     execution_dir,
                     state,
                     ..
-                } => session::handle_list(&backend, execution_dir.as_deref(), state),
+                } => session::handle_list(&backend, execution_dir.as_deref(), state, false),
                 SessionCommand::Cleanup { name, force } => {
                     // A session holding what an open question depends on, or
                     // whose decisions can't be read to tell, is refused before
@@ -8160,9 +8225,11 @@ fn handle_next(
             .map(|_| ())
             .map_err(|e| {
                 let code = match e.code {
-                    crate::decisions::gate_pass::EVENT_APPEND_FAILED | "decision_write_failed" => {
-                        NextErrorCode::PersistenceError
-                    }
+                    // A held lock is a wait, not a wrong input: exit 3, so
+                    // the agent runs the tick again instead of changing it.
+                    crate::decisions::gate_pass::EVENT_APPEND_FAILED
+                    | "decision_write_failed"
+                    | crate::decisions::codes::STORE_LOCK_HELD => NextErrorCode::PersistenceError,
                     _ => NextErrorCode::InvalidDecision,
                 };
                 (code, e.message)

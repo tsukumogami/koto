@@ -15,6 +15,7 @@ pub use koto_session_reader::findings;
 pub mod gate;
 pub(crate) mod host_env;
 pub(crate) mod koto_home;
+pub(crate) mod lock_holder;
 pub(crate) mod names;
 pub mod pool;
 pub mod read_deadline;

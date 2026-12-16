@@ -148,6 +148,18 @@ to `0.9.x`).
 
 ### Added
 
+- **`koto session list --execution-dir <dir> --steps` lists the states each
+  session entered, with times
+  ([koto#943](https://github.com/tsukumogami/koto/issues/943)).** Each row
+  that isn't an anchor gains `steps`: `complete` and `entries`, one
+  `{"state", "entered_at"}` per state the session entered, oldest first,
+  the initial state and every loop or rewind included, each timed by the
+  event that moved the session there. A log that can't be read to its end
+  gives what was read, with `complete: false` and a `reason`. It reads the
+  logs `--state` already reads and writes nothing. Under `--steps` a
+  refusal is one JSON object on stderr, exit 2 for usage and 3 when the
+  store can't be opened; without it the listing is unchanged.
+
 - **`koto session chain` reads forward from a predecessor under the local
   backend ([koto#890](https://github.com/tsukumogami/koto/issues/890)).**
   A session started or linked with `--continues <P>` now leaves a pointer

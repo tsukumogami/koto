@@ -300,8 +300,10 @@ done
 static_names="check-artifacts run-suites-test workflow-reservations-test fmt clippy reader-write-guard decider-checks reader-version audit poll-forge-neutral inline-evidence run-tests-test release-required-checks tsuku-distributed-install"
 debug_names="stability-tests pin-compat-v0-23 bash-sh-reproduction"
 release_names="decider-compat-v0-12-2 failure-reporting-compat-v0-14-1 ci-wait-stale-keys-compat-v0-14-1 decider-checks-compat-v0-14-1 value-routing-compat-v0-14-1 check-lifecycle-compat-v0-14-1 pool-compat-v0-38-0 release-test-binaries session-list retention-cost attempts-cost precedent-cost pool-tick-cost"
+# ci-downloads runs on pull requests only, so it is in the pr pin alone.
+static_pr_names="${static_names% tsuku-distributed-install} ci-downloads tsuku-distributed-install"
 pins() {
-  echo "static-checks pr $static_names"
+  echo "static-checks pr $static_pr_names"
   echo "static-checks push $static_names"
   echo "debug-suites pr $debug_names"
   echo "debug-suites push $debug_names"

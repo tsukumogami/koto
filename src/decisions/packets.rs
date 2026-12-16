@@ -80,27 +80,21 @@ pub fn write(
             ),
         ));
     }
-    let local = match backend {
-        Backend::Local(l) => l,
-        Backend::Cloud(c) => c.local(),
-    };
     let key = key(id);
-    local
-        .with_manifest_lock(session, || {
-            if std::fs::symlink_metadata(path(backend, session, id)).is_ok() {
-                return Ok(Err(exists(session, id)));
-            }
-            Ok(
-                store::publish_both(backend, session, &key, bytes)?.map_err(|e| {
-                    if e.code == codes::DECISION_EXISTS {
-                        exists(session, id)
-                    } else {
-                        e
-                    }
-                }),
-            )
-        })
-        .map_err(|e| DecisionError::new("decision_write_failed", format!("{e:#}")))?
+    store::under_session_lock(backend, session, || {
+        if std::fs::symlink_metadata(path(backend, session, id)).is_ok() {
+            return Ok(Err(exists(session, id)));
+        }
+        Ok(
+            store::publish_both(backend, session, &key, bytes)?.map_err(|e| {
+                if e.code == codes::DECISION_EXISTS {
+                    exists(session, id)
+                } else {
+                    e
+                }
+            }),
+        )
+    })
 }
 
 fn exists(session: &str, id: &str) -> DecisionError {

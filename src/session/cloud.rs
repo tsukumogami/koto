@@ -198,6 +198,10 @@ pub(crate) const AIMED_INDEX_ROOT: &str = "koto-aimed/";
 /// pointer has no records, and sweeps as before.
 pub(crate) const AIMED_INDEX_COMPLETE: &str = "koto-aimed/_complete";
 
+/// How many listings and pointer writes [`CloudBackend::backfill_aimed_index`]
+/// keeps in flight.
+const BACKFILL_WORKERS: usize = 64;
+
 /// What [`CloudBackend::backfill_aimed_index`] found and wrote.
 #[derive(Debug, Default, serde::Serialize)]
 pub(crate) struct AimedBackfill {
@@ -3290,6 +3294,18 @@ impl CloudBackend {
             self.record_synced(id, Some(&remote_etag), response.bytes(), false);
             Ok(())
         };
+        // A host that never held the session has no directory for it yet,
+        // and the lock and the pulled log both live there (koto#647).
+        if let Some(dir) = state_path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| {
+                format!(
+                    "cloud sync: failed to create the directory for the pulled state of \
+                     session '{}' at {}",
+                    id,
+                    dir.display()
+                )
+            })?;
+        }
         match held {
             Some(held) => {
                 crate::engine::persistence::with_held_log_lock(held, &state_path, replace)
@@ -3548,13 +3564,20 @@ impl CloudBackend {
         areas: impl IntoIterator<Item = String>,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
         use crate::decisions::body::MAX_BODY_BYTES;
+        use crate::decisions::{fan_out, OBJECT_WORKERS};
         let ctx = format!("{}ctx/", self.session_prefix(id));
-        let mut out = Vec::new();
-        for area in areas {
-            let pages = self
-                .bucket
+        let areas: Vec<String> = areas.into_iter().collect();
+        // The areas are listed at once, and then their objects fetched at
+        // once (koto#954); the first area to fail, in the areas' order,
+        // fails the read.
+        let listings = fan_out(&areas, OBJECT_WORKERS, |area| {
+            self.bucket
                 .list(format!("{ctx}{area}/"), None)
-                .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))?;
+                .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))
+        });
+        let mut wanted = Vec::new();
+        for (area, pages) in areas.iter().zip(listings) {
+            let pages = pages?;
             let mut count = 0usize;
             for obj in pages.iter().flat_map(|p| p.contents.iter()) {
                 let Some(key) = obj.key.strip_prefix(&ctx) else {
@@ -3564,19 +3587,24 @@ impl CloudBackend {
                 if count > crate::decisions::MAX_AREA_ENTRIES {
                     anyhow::bail!("the bucket's {area}/ holds too many objects");
                 }
-                let bytes = if obj.size > MAX_BODY_BYTES as u64 {
-                    Err(format!("is larger than {MAX_BODY_BYTES} bytes"))
-                } else {
-                    match self.bucket.get_object(&obj.key) {
-                        Ok(r) if r.status_code() == 200 => Ok(r.bytes().to_vec()),
-                        Ok(r) => Err(format!("the bucket answered {}", r.status_code())),
-                        Err(e) => Err(without_url_userinfo(&e.to_string())),
-                    }
-                };
-                out.push((key.to_string(), bytes));
+                wanted.push((key.to_string(), obj.key.clone(), obj.size));
             }
         }
-        Ok(out)
+        let fetched = fan_out(&wanted, OBJECT_WORKERS, |(_, object, size)| {
+            if *size > MAX_BODY_BYTES as u64 {
+                return Err(format!("is larger than {MAX_BODY_BYTES} bytes"));
+            }
+            match self.bucket.get_object(object) {
+                Ok(r) if r.status_code() == 200 => Ok(r.bytes().to_vec()),
+                Ok(r) => Err(format!("the bucket answered {}", r.status_code())),
+                Err(e) => Err(without_url_userinfo(&e.to_string())),
+            }
+        });
+        Ok(wanted
+            .into_iter()
+            .zip(fetched)
+            .map(|((key, _, _), bytes)| (key, bytes))
+            .collect())
     }
 
     /// PUT decision `key` of session `id` as its own object, create-only:
@@ -3643,14 +3671,21 @@ impl CloudBackend {
     /// Whether a backfill finished the bucket's index of aimed records
     /// ([`AIMED_INDEX_COMPLETE`]), so a target with no pointer has no
     /// aimed record anywhere. `Err` when that can't be told.
+    ///
+    /// The marker is looked for with a listing of its key rather than a
+    /// GET: rust-s3 retries a failed request a second later, and a GET of
+    /// an absent object fails, so on a bucket with no marker every read
+    /// that asked waited a second for a second 404 (koto#954). A listing
+    /// answers 200 either way.
     pub(crate) fn aimed_index_complete(&self) -> anyhow::Result<bool> {
-        match self.bucket.get_object(AIMED_INDEX_COMPLETE) {
-            Ok(r) if r.status_code() == 200 => Ok(true),
-            Ok(r) if r.status_code() == 404 => Ok(false),
-            Err(e) if is_not_found(&e) => Ok(false),
-            Ok(r) => anyhow::bail!("GET {AIMED_INDEX_COMPLETE} answered {}", r.status_code()),
-            Err(e) => anyhow::bail!("{}", without_url_userinfo(&e.to_string())),
-        }
+        let pages = self
+            .bucket
+            .list(AIMED_INDEX_COMPLETE.to_string(), None)
+            .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))?;
+        Ok(pages
+            .iter()
+            .flat_map(|p| p.contents.iter())
+            .any(|o| o.key == AIMED_INDEX_COMPLETE))
     }
 
     /// The sessions the index names as holding a record aimed at
@@ -3698,9 +3733,21 @@ impl CloudBackend {
 
     /// Write the index pointer of every aimed record in the bucket, every
     /// workspace's, then [`AIMED_INDEX_COMPLETE`], so readers trust the
-    /// index from then on. Create-only throughout, so a second run writes
-    /// nothing new. Any failure stops before the marker.
+    /// index from then on. Create-only throughout, so a second run, or two
+    /// at once, writes nothing new. Any failure stops before the marker.
+    ///
+    /// It is safe while other sessions write: every koto since the index
+    /// began (0.45.0) puts a record's pointer before the record, so a
+    /// record this run's listing misses already has its pointer. A koto
+    /// older than that, still writing aimed records to the bucket after the
+    /// marker lands, would leave records the index never names.
+    ///
+    /// Each workspace's sessions are listed, then every session's aimed
+    /// area and the pointers to write [`BACKFILL_WORKERS`] at a time, so a
+    /// bucket of thousands of sessions takes seconds rather than one
+    /// request after another (koto#954).
     pub(crate) fn backfill_aimed_index(&self) -> anyhow::Result<AimedBackfill> {
+        use crate::decisions::fan_out;
         self.refuse_if_read_only("backfilling the index of aimed decisions")?;
         let list = |prefix: String, delimiter: Option<String>| {
             self.bucket.list(prefix.clone(), delimiter).map_err(|e| {
@@ -3720,31 +3767,39 @@ impl CloudBackend {
                 .collect())
         };
         let mut done = AimedBackfill::default();
-        for workspace in below("")?.into_iter().filter(|p| is_workspace_prefix(p)) {
-            done.workspaces += 1;
-            for session in below(&format!("{workspace}/"))? {
-                let aimed = format!("{workspace}/{session}/ctx/koto/aimed/");
-                for obj in list(aimed.clone(), None)?
+        let workspaces: Vec<String> = below("")?
+            .into_iter()
+            .filter(|p| is_workspace_prefix(p))
+            .collect();
+        done.workspaces = workspaces.len();
+        let mut sessions: Vec<(String, String)> = Vec::new();
+        let named = fan_out(&workspaces, BACKFILL_WORKERS, |w| below(&format!("{w}/")));
+        for (workspace, names) in workspaces.iter().zip(named) {
+            sessions.extend(names?.into_iter().map(|s| (workspace.clone(), s)));
+        }
+        let areas = fan_out(&sessions, BACKFILL_WORKERS, |(workspace, session)| {
+            let aimed = format!("{workspace}/{session}/ctx/koto/aimed/");
+            Ok::<_, anyhow::Error>(
+                list(aimed.clone(), None)?
                     .iter()
                     .flat_map(|p| p.contents.iter())
-                {
-                    let Some((target, record)) = obj
-                        .key
-                        .strip_prefix(&aimed)
-                        .and_then(|rest| rest.split_once('/'))
-                    else {
-                        continue;
-                    };
-                    if target.is_empty() || record.is_empty() || record.contains('/') {
-                        continue;
-                    }
-                    done.records += 1;
-                    let pointer =
-                        format!("{AIMED_INDEX_ROOT}{target}/{workspace}/{session}/{record}");
-                    if self.put_pointer(&pointer).map_err(anyhow::Error::msg)? {
-                        done.written += 1;
-                    }
-                }
+                    .filter_map(|obj| {
+                        let (target, record) = obj.key.strip_prefix(&aimed)?.split_once('/')?;
+                        (!target.is_empty() && !record.is_empty() && !record.contains('/')).then(
+                            || format!("{AIMED_INDEX_ROOT}{target}/{workspace}/{session}/{record}"),
+                        )
+                    })
+                    .collect::<Vec<String>>(),
+            )
+        });
+        let mut pointers = Vec::new();
+        for area in areas {
+            pointers.extend(area?);
+        }
+        done.records = pointers.len();
+        for put in fan_out(&pointers, BACKFILL_WORKERS, |p| self.put_pointer(p)) {
+            if put.map_err(anyhow::Error::msg)? {
+                done.written += 1;
             }
         }
         self.put_pointer(AIMED_INDEX_COMPLETE)
@@ -5776,6 +5831,7 @@ fn placeholder_session_info(id: String) -> SessionInfo {
         template_hash: String::new(),
         parent_workflow: None,
         template_source_status: None,
+        template_source_dir: None,
         execution_dir: None,
         session_id: None,
         kind: None,
@@ -8956,7 +9012,8 @@ pub(crate) fn without_url_userinfo(text: &str) -> String {
     out
 }
 
-/// Construct an S3 `Bucket` from cloud configuration.
+/// Construct an S3 `Bucket` from cloud configuration. A bucket that isn't
+/// set is [`crate::config::session_env::CloudBucketUnset`].
 fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
     let region = Region::Custom {
         region: config.region.clone().unwrap_or_default(),
@@ -8969,12 +9026,14 @@ fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
         None,
         None,
     )?;
-    let bucket = Bucket::new(
-        config.bucket.as_deref().unwrap_or("koto-sessions"),
-        region,
-        credentials,
-    )?
-    .with_request_timeout(REQUEST_TIMEOUT)?;
+    // No default bucket: a cloud backend with none set would otherwise
+    // write to one nobody chose.
+    let name = config
+        .bucket
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+        .ok_or(crate::config::session_env::CloudBucketUnset)?;
+    let bucket = Bucket::new(name, region, credentials)?.with_request_timeout(REQUEST_TIMEOUT)?;
     if config.path_style == Some(true) {
         return Ok(bucket.with_path_style());
     }

@@ -429,13 +429,25 @@ pub fn run_ids(backend: &Backend, raiser: &str, raiser_id: &str) -> Run {
 }
 
 /// The directory under the koto root that holds the limit's locks, one file
-/// per run. The files are never removed: each is empty, and one left by a
-/// run that has ended only costs a directory entry.
+/// per run. The files are never removed: each holds only the stamp of the
+/// last writer that took it, and one left by a run that has ended only
+/// costs a directory entry.
 pub const PERSON_LIMIT_LOCKS_DIR: &str = "person-limit";
 
 /// How long a writer waits for another writer of the same run to release
-/// the limit's lock before it refuses.
-pub const PERSON_LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// the limit's lock before it refuses. A record that escalates to a person
+/// holds this lock while it then waits on the session's manifest lock
+/// ([`super::store::LOCK_WAIT`]), so the two waits add up, and together they
+/// stay inside the ten seconds a caller such as `shirabe question attempt`
+/// gives a write (koto#938).
+pub const PERSON_LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The person-limit wait and the manifest-lock wait after it, end to end,
+/// leave at least a second of a caller's ten for the write itself.
+const _: () = assert!(
+    PERSON_LIMIT_LOCK_WAIT.as_secs() + super::store::LOCK_WAIT.as_secs() <= 9,
+    "the person-limit and manifest-lock waits must leave a second of a caller's ten"
+);
 
 /// The limit's lock on one run, held until dropped.
 pub struct LimitLock {
@@ -451,15 +463,25 @@ pub struct LimitLock {
 /// one of their questions share it. It is a file under the koto root,
 /// outside every session's synced files, and serializes writers on this
 /// host only. A lock still held when the wait ends is an error of kind
-/// `TimedOut` naming the file.
+/// `TimedOut` naming the file and, from the stamp its holder wrote when it
+/// took it, the holder's pid and how long it has held it (koto#954).
 pub fn lock_person_limit(home: &std::path::Path, root: &str) -> std::io::Result<LimitLock> {
+    lock_person_limit_within(home, root, PERSON_LIMIT_LOCK_WAIT)
+}
+
+/// [`lock_person_limit`], waiting at most `wait`.
+fn lock_person_limit_within(
+    home: &std::path::Path,
+    root: &str,
+    wait: std::time::Duration,
+) -> std::io::Result<LimitLock> {
     use sha2::{Digest, Sha256};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let dir = home.join(PERSON_LIMIT_LOCKS_DIR);
     crate::koto_home::ensure_private_root(&dir)?;
     let path = dir.join(hex::encode(Sha256::digest(root.as_bytes())));
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -467,11 +489,15 @@ pub fn lock_person_limit(home: &std::path::Path, root: &str) -> std::io::Result<
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
-    let deadline = std::time::Instant::now() + PERSON_LIMIT_LOCK_WAIT;
+    let deadline = std::time::Instant::now() + wait;
     loop {
         // SAFETY: flock on a descriptor borrowed from `file`, which
         // outlives the call; the lock is released when `file` closes.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // The stamp is a courtesy for a writer that has to wait: a
+            // write that fails leaves the lock held and serializing all
+            // the same.
+            let _ = crate::lock_holder::stamp(&mut file);
             return Ok(LimitLock { _file: file });
         }
         let err = std::io::Error::last_os_error();
@@ -481,12 +507,13 @@ pub fn lock_person_limit(home: &std::path::Path, root: &str) -> std::io::Result<
             _ => return Err(err),
         }
         if std::time::Instant::now() >= deadline {
+            let holder = crate::lock_holder::describe(&path);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
-                    "another koto command has held {} for more than {} seconds",
+                    "another koto command{holder} has held {} for more than {} seconds",
                     path.display(),
-                    PERSON_LIMIT_LOCK_WAIT.as_secs()
+                    wait.as_secs_f64()
                 ),
             ));
         }
@@ -1221,4 +1248,52 @@ pub fn open_by_session(backend: &Backend) -> BTreeMap<String, Vec<String>> {
             (!open.is_empty()).then(|| (s.clone(), open))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod limit_lock_tests {
+    use super::*;
+
+    /// A writer that can't take the lock names the file, the pid that
+    /// holds it and how long it has held it.
+    #[test]
+    fn a_held_limit_lock_names_its_holder() {
+        let home = tempfile::tempdir().unwrap();
+        let _held = lock_person_limit(home.path(), "run-root").unwrap();
+        let err = match lock_person_limit_within(
+            home.path(),
+            "run-root",
+            std::time::Duration::from_millis(100),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("a second take of a held lock succeeded"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("(pid {}, ", std::process::id()))
+                && message.contains("holding it for "),
+            "{message}"
+        );
+        assert!(message.contains(PERSON_LIMIT_LOCKS_DIR), "{message}");
+    }
+
+    /// Once the holder drops the lock, the next writer takes it and its
+    /// own stamp replaces the last one.
+    #[test]
+    fn a_released_limit_lock_is_taken_and_restamped() {
+        let home = tempfile::tempdir().unwrap();
+        drop(lock_person_limit(home.path(), "run-root").unwrap());
+        let _again = lock_person_limit(home.path(), "run-root").unwrap();
+        let dir = home.path().join(PERSON_LIMIT_LOCKS_DIR);
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let holder = crate::lock_holder::read(&file).expect("a stamp");
+        assert_eq!(holder.pid, std::process::id());
+        assert!(holder.held_secs < 60);
+    }
 }

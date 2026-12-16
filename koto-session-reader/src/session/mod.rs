@@ -29,9 +29,10 @@ pub struct SessionInfo {
     /// Whether the session's recorded `template_source_dir` (if any) still
     /// resolves on this machine, and on whose.
     ///
-    /// Populated from the state file header already read into memory while
-    /// building this `SessionInfo` -- backends never perform extra I/O just
-    /// to fill this field.
+    /// Backends leave it `None`: checking means a `stat` of a directory
+    /// for every session, which only `koto session list` shows, so that
+    /// command fills it from [`SessionInfo::template_source_dir`] and every
+    /// other walk of the store skips it (koto#938).
     ///
     /// `None` is ambiguous by design and conflates two distinct cases that
     /// this field does not (and is not required to) distinguish between:
@@ -47,6 +48,11 @@ pub struct SessionInfo {
     /// This ambiguity is a known, accepted limitation -- not a bug to fix
     /// here. See DESIGN-orphaned-session-detection.md for the rationale.
     pub template_source_status: Option<TemplateSourceStatus>,
+
+    /// The header's `template_source_dir`, kept for a caller that checks it
+    /// into [`SessionInfo::template_source_status`]. Not serialized.
+    #[serde(skip)]
+    pub template_source_dir: Option<PathBuf>,
 
     /// The directory the session's ticks run in, from the header
     /// (`execution_dir`). `None` when the header records none, and for the
