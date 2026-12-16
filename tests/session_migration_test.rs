@@ -467,6 +467,49 @@ fn cleanup_and_a_terminal_tick_leave_the_marker_in_place() {
         "{requests:#?}"
     );
     assert!(!a.session_dir("ended").exists());
+
+    // A terminal tick whose marker check can't get an answer: the check
+    // warns, the tick applies its write here and sends nothing, so it fails
+    // with `push_owed`, and since its push isn't confirmed it removes
+    // nothing: not the local session, and no object in the bucket, the
+    // marker included.
+    start_session(&a, "halted");
+    let halted = session_prefix(&a, "halted");
+    let marker = format!("{}migrated.json", halted);
+    for args in &ticks[..ticks.len() - 1] {
+        let args: Vec<&str> = args
+            .iter()
+            .map(|s| if *s == "ended" { "halted" } else { s })
+            .collect();
+        let run = a.koto(&args);
+        assert!(run.ok(), "{:?}: {}", args, run.describe());
+    }
+    s3.put(
+        &marker,
+        br#"{"schema":1,"target":{"session":"gone","session_id":"00000009-0000-4000-8000-000000000000","workspace":"/elsewhere","prefix":"fedcba9876543210"}}"#,
+    );
+    s3.fail("LIST", &halted, 500);
+    s3.fail("LIST", &marker, 500);
+    let before = s3.keys_under(&halted);
+    s3.clear_requests();
+    let run = a.koto(&["next", "halted", "--with-data", r#"{"verdict":"approve"}"#]);
+    assert_eq!(run.code, Some(3), "{}", run.describe());
+    assert!(run.stdout.contains("\"push_owed\""), "{}", run.describe());
+    assert!(
+        run.stderr
+            .contains("warning: cloud sync: migration check failed"),
+        "an unreadable marker must warn: {}",
+        run.describe()
+    );
+    let writes: Vec<String> = s3
+        .requests()
+        .iter()
+        .map(describe)
+        .filter(|r| r.starts_with("PUT ") || r.starts_with("DELETE "))
+        .collect();
+    assert!(writes.is_empty(), "the withheld tick wrote: {writes:#?}");
+    assert_eq!(s3.keys_under(&halted), before);
+    assert!(a.session_dir("halted").exists());
 }
 
 /// A tick's flush checks for a migration marker before it pushes, with a

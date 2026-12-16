@@ -470,3 +470,28 @@ fn a_writer_waiting_on_the_version_lock_past_its_bound_fails_as_locked() {
     assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
     drop(lock);
 }
+
+/// The number of requests a successful `koto next` with evidence made on
+/// v0.50.0 (`tests/store_mismatch_test.rs` pins the list itself). The
+/// version lock is local and the version and marker checks reuse what the
+/// tick already reads, so the count doesn't grow.
+const V0_50_TICK_REQUESTS: usize = 9;
+
+#[test]
+fn a_successful_tick_makes_no_more_requests_than_before() {
+    let f = Fixture::new();
+    f.init("s");
+    f.s3.clear_requests();
+    let out = f.next("s", STAY);
+    assert!(out.status.success(), "{}", describe(&out));
+    let made: Vec<String> =
+        f.s3.requests()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.key))
+            .collect();
+    assert!(
+        made.len() <= V0_50_TICK_REQUESTS,
+        "{} requests against v0.50.0's {V0_50_TICK_REQUESTS}: {made:#?}",
+        made.len()
+    );
+}
