@@ -1229,3 +1229,61 @@ fn a_context_remove_whose_manifest_fails_keeps_the_version_record_owed() {
     assert!(version_puts.is_empty(), "{version_puts:?}");
     assert_eq!(f.s3.object(&f.key("s", "version.json")), version_before);
 }
+
+/// A context removal stopped after the key left this host and before its
+/// manifest went up still owes the manifest: the mark is made before the
+/// local removal, as an add's is before its write.
+#[test]
+fn a_context_remove_stopped_before_its_manifest_push_leaves_the_manifest_owed() {
+    let f = Fixture::new();
+    f.init("s");
+    f.ok(&["context", "add", "s", "gone.md", "--from-file", "note.txt"]);
+    let object_key = f.key("s", "ctx/gone.md");
+    f.s3.hold("DELETE", &object_key, std::time::Duration::from_secs(30));
+    let mut cmd = koto_command::koto_std();
+    for k in CLEARED {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .current_dir(&f.host.ws)
+        .env("HOME", &f.host.home)
+        .env("XDG_CACHE_HOME", &f.host.cache)
+        .env("KOTO_SESSION_BACKEND", "cloud")
+        .env("KOTO_SESSION_CLOUD_ENDPOINT", f.s3.endpoint())
+        .env("KOTO_SESSION_CLOUD_BUCKET", BUCKET)
+        .env("KOTO_SESSION_CLOUD_REGION", "us-east-1")
+        .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
+        .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "push-owed-access-key")
+        .env("KOTO_SESSION_CLOUD_SECRET_KEY", "push-owed-secret-key")
+        .env("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")
+        .args(["context", "remove", "s", "gone.md"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !f
+        .s3
+        .requests()
+        .iter()
+        .any(|r| r.method == "DELETE" && r.key == object_key)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the removal never sent its DELETE"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let dir = Fixture::session_dir_on(&f.host, "s");
+    assert!(
+        !dir.join("ctx").join("gone.md").exists(),
+        "not removed here"
+    );
+    assert!(
+        f.owed("s").contains(&class(OwedClass::ContextManifest)),
+        "{:?}",
+        f.owed("s")
+    );
+}
