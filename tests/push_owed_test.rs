@@ -1287,3 +1287,23 @@ fn a_context_remove_stopped_before_its_manifest_push_leaves_the_manifest_owed() 
         f.owed("s")
     );
 }
+
+/// A version record in the bucket that doesn't parse is unknown, not
+/// absent: the write is kept here, owed, and the record isn't overwritten.
+#[test]
+fn an_unparseable_bucket_version_record_is_unknown_and_never_overwritten() {
+    let f = Fixture::new();
+    f.init("s");
+    let version_key = f.key("s", "version.json");
+    f.s3.put(&version_key, b"not a version record");
+    let out = f.koto(&["context", "add", "s", "notes.md", "--from-file", "note.txt"]);
+    let object = only_object(&out);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert_eq!(object["code"], "push_owed", "{object}");
+    assert_eq!(object["applied"], true, "{object}");
+    assert_eq!(object["reason"], "unreachable", "{object}");
+    assert_eq!(
+        f.s3.object(&version_key).as_deref(),
+        Some(&b"not a version record"[..])
+    );
+}
