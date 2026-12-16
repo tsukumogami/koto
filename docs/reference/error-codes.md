@@ -10,6 +10,20 @@ The `error` field is a human-readable message. The `command` field identifies wh
 
 Three surfaces use a structured envelope instead, where `error` is an object carrying a machine-readable `code`: `koto next`'s domain errors, the batch-scoped errors, and the whole `koto request` noun group. Those envelopes carry no `command` field — the code identifies the condition, so there's nothing to string-match.
 
+## Session configuration errors
+
+These come from the commands that open the session store to act on a session (`koto init`, `koto next`, `koto status`, the `koto context` commands and the other session commands that report errors through the common path), before they read or write anything and before any request reaches a bucket. Each prints one JSON object on stdout carrying a `code` and `applied` (always `false`: nothing changed). This is a top-level object, not `koto next`'s `{"error":{"code":...}}` envelope.
+
+A few listing and diagnostic commands catch the same refusal and report it in their own shape: `koto session index audit` exits 2 with its usual `{"command","error"}` object, `koto session list --steps` and `koto session workflows --harness-session` exit 3 with the message on stderr, `koto session needed` prints its undecided answer and exits 2, and the `koto request` commands warn on stderr and go on. None of them sends a request to a bucket. Match the message text, not the `code`, if you need to recognize the condition there.
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `cloud_bucket_unset` | 3 | The cloud backend is selected (`session.backend = "cloud"` or `KOTO_SESSION_BACKEND=cloud`) but no bucket is set. koto no longer falls back to a default bucket, so the command refuses whatever session it names, including one created under the local backend. | `setting` (`session.cloud.bucket`), `variable` (`KOTO_SESSION_CLOUD_BUCKET`) | Set the bucket with `koto config set session.cloud.bucket <name>` or `KOTO_SESSION_CLOUD_BUCKET`, or select the local backend. |
+
+```json
+{"error":"the cloud session backend is selected but no bucket is set; set session.cloud.bucket (or KOTO_SESSION_CLOUD_BUCKET) to the bucket koto should use, or select the local backend","code":"cloud_bucket_unset","applied":false,"setting":"session.cloud.bucket","variable":"KOTO_SESSION_CLOUD_BUCKET"}
+```
+
 ## Error conditions by command
 
 ### init
