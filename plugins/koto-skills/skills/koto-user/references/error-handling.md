@@ -11,7 +11,7 @@ This file covers exit codes, error shapes, and how to respond to each category o
 | 0 | Success | Parse and act on the JSON output |
 | 1 | Transient — retry when the condition resolves | Wait, then retry; or report to user if externally blocked |
 | 2 | Caller error — the agent must change behavior | Fix the request; do not retry without changing input |
-| 3 | Infrastructure error — corrupted or misconfigured, or the session bucket couldn't be read | Report to user; do not retry automatically. `session_lookup_failed` is the one to run again once the bucket answers, and so is a `koto context add` whose error says its upload to the bucket failed (the content is stored on this host only) |
+| 3 | Infrastructure error — corrupted or misconfigured, or the session bucket couldn't be read or didn't confirm a write | Report to user; do not retry automatically. `session_lookup_failed` is the one to run again once the bucket answers; `push_owed` is settled with `koto session flush <name>`, then `koto next <name>` with no evidence (see [push_owed and session_conflict](#push_owed-and-session_conflict)) |
 
 Some subcommands also return sysexits values (64, 65, 66, 75) — see the `NextErrorCode` table below. The `koto request` group never does: it uses 0, 1, 2, and 3 and nothing else, so a wrapper can treat any status above 3 from a request command as coming from somewhere other than koto.
 
@@ -106,6 +106,8 @@ All `koto next` error codes, their exit codes, and what to do:
 | `cloud_bucket_unset` | 3 | No | The cloud backend is selected but no bucket is set; the command refused before any request and changed nothing. This one is a top-level object (`{"code":"cloud_bucket_unset",...}`), not the `error` envelope (`applied: false`, `setting: session.cloud.bucket`) | Report to the user: set `session.cloud.bucket` or `KOTO_SESSION_CLOUD_BUCKET`, or select the local backend. Running it again without that changes nothing |
 | `store_mismatch` | 3 | No | The command would change a cloud session, but this process resolved another store: the local backend (cloud settings unset, a project file selecting `local`, or `KOTO_HOME`) or a cloud backend on another bucket. Refused before any write or request; a top-level object (`{"code":"store_mismatch",...}`) with `applied: false`, `session`, `recorded` and `resolved`. A session whose header records the local store, or no store, is never refused. Reads still work, and `koto status` adds `store: {"local_only": true, "recorded", "resolved"}` | Report to the user: the session needs the backend settings it was created with. Running it again without them changes nothing |
 | `session_rebound` | non-zero | No | A rebind fenced this write off; nothing was written, and the message names the anchor the session is bound to now. After a plain `koto session rebind`, under the cloud backend only: the write ran from the exact anchor the rebind retired, or the command's latest read came before the rebind. After a `koto session rebind --whole` move (its origin records `whole_epoch`), on either backend: the process first read the session before the move (a later re-read doesn't lift it), or it runs under a retired anchor and its directory is outside the current anchor or under a retired anchor deeper than the current one. A process whose working directory can't be read has no directory to compare, so only the read rule applies to it. Also a cloud push, or `koto session resolve --keep local`, over a bucket copy a rebind moved further. `koto next` exits 2 with this code in its usual error shape; other commands fail non-zero with it on stderr | Stop writing from the old anchor. If this process is the session's current owner, run the command again from the directory the message names; otherwise the session has a successor and this process is done with it |
+| `push_owed` | 3 | Yes, after `koto session flush` | Under the cloud backend, the bucket didn't confirm a write. A top-level object, not the `error` envelope. See [push_owed and session_conflict](#push_owed-and-session_conflict) | Don't resubmit the evidence when `applied` is true. Run `push_command`, then `koto next <name>` with no evidence |
+| `session_conflict` | 3 | No | Under the cloud backend, another host wrote the bucket's copy since this host read it; this host's write stays here. A top-level object | Escalate: `resolve_command` (`koto session resolve <name> --keep local` or `--keep remote`) decides which history stays |
 | `session conflict` | non-zero | No | Under the cloud backend, this host's state log and the bucket's copy each hold an event the other lacks, so a pull or a push refused instead of overwriting either. The message gives both sides' event counts, byte lengths and last seqs. A refused push leaves the write in this host's log | Escalate: someone decides which history to keep with `koto session resolve <name> --keep local` or `--keep remote`. Don't resolve it yourself unless you were told to |
 | `background_run_in_flight` | 2 | Yes, once the run ends | `koto session rebind`, `koto session import` or a relocation found a `background: true` run of the session still in flight on this machine; moving the session would leave it behind. Nothing moved | Keep ticking the session until the run's result is delivered, or `koto cancel` it if the run should stop, then move it. See the koto-user skill's "When a pool or a background run holds the tick" |
 | `nested_invocation` | 2 | No | The tick was started from inside a command koto is running. The message names the session whose tick is in flight | Don't tick koto from a template's command. Take the `koto next` call out and let the enclosing tick advance the session |
@@ -267,6 +269,30 @@ It happens when the bucket can't be reached at all or gives no answer in time (t
 Branch on the `code`, not the message. Don't read `session_lookup_failed` as "the session doesn't exist": a workflow that creates a session when a name is absent would make a duplicate of one another workspace holds. Run the command again once the bucket answers, and tell the user if it keeps failing. Creating a new session with `koto init` doesn't go through this lookup, so it still works on a host that can't reach the bucket.
 
 ---
+
+## push_owed and session_conflict
+
+Under the cloud backend every command that writes a session pushes the write before it prints its answer. When the bucket doesn't confirm a required object (the state log, the template, a context key, the context manifest or the version record), the command prints one top-level object on **stdout** in place of its answer and exits 3:
+
+```json
+{"error":"the write to session 'review' is kept on this host, but the bucket didn't confirm it; run push_command to push what is owed","code":"push_owed","reason":"unreachable","applied":true,"session":"review","state":"implement","owed":[{"object":"state_log"},{"object":"version_record"}],"push_command":"koto session flush review"}
+```
+
+`reason` is `unreachable` (no answer, a timeout, a TLS or name failure, a 5xx) or `credentials_rejected` (a 401 or 403). The cause goes to stderr; the object's text is fixed and carries no endpoint or credential. `owed` lists the objects not confirmed; a context key appears as `{"object": "context", "key": "<key>"}`.
+
+What to do:
+
+1. When `applied` is `true`, the write happened on this host. Don't send the same evidence again: koto doesn't deduplicate it, and a resubmission would be evaluated against `state`.
+2. Run `koto session flush <name>` once the bucket answers. Exit 0 means nothing required is owed; a non-zero exit prints the same object again.
+3. Run `koto next <name>` with no evidence to get the directive of `state`, and carry on.
+4. When `applied` is `false`, this command changed nothing: an earlier write is still owed and couldn't be pushed first. Flush, then run the command again.
+5. If the flush keeps failing, tell the user (`credentials_rejected` needs new credentials, not a retry).
+
+`code: "session_conflict"` means another host wrote the bucket's copy since this host read it. Same fields, with `resolve_command` in place of `push_command`. Don't flush or resubmit; escalate so a person runs `koto session resolve <name> --keep local` or `--keep remote`.
+
+The summary, the name-index entry and pin records are optional: failing to push them never fails a command. `koto status <name>` lists them, with anything else owed, under `owed`, and sends no write.
+
+Neither object ever names `--offline` or `--allow-store-mismatch`, and you shouldn't reach for them. They are a person's decision to write without the bucket; a response carrying `"store": {"local_only": true, "exception": ...}` came from one, and its write stays owed until a command without the flag pushes it. Either flag on a verb that doesn't take it exits 2 with `invalid_usage`.
 
 ## pointer_owed
 

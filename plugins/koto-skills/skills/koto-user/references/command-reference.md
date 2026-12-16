@@ -42,6 +42,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session resolve` | Runner — cloud backend only |
 | `koto session index audit/declare/revoke` | Operator — cloud backend only, backfilling and declaring the bucket's name index; not part of a workflow run |
 | `--workspace <id>` before `status` or `context get/exists/list` | Reader — cloud backend only, a session in another workspace, read in place |
+| `--offline`, `--allow-store-mismatch` before a writing verb | Operator only — a person's decision to write this host's copy without the bucket; never an agent's recovery step |
 | `koto status` | Runner — primary |
 | `koto request create/bind/get/wait/list` | Runner — coordinator |
 | `koto request attach` | Runner — whoever starts a root session on a requester's behalf |
@@ -1407,6 +1408,22 @@ The new session holds the source's events plus a `session_imported` event, every
 
 ---
 
+## Writing without the bucket: `--offline` and `--allow-store-mismatch`
+
+```
+koto --offline <writing verb> <name> ...
+koto --allow-store-mismatch <writing verb> <name> ...
+```
+
+Both go before the verb and are read from the command line only: a configuration file or environment variable naming them changes nothing. They are for a person who decided to work without the bucket. Don't add either one yourself after a `push_owed`, `session_conflict` or `store_mismatch`.
+
+- `--offline` sends no request to the bucket, the existence check of `koto init` included. The write goes to this host's copy and is listed as owed.
+- `--allow-store-mismatch` writes a session whose header records another store than this process resolved, which is otherwise refused with `store_mismatch`. No request goes to either store. `--offline` alone on such a session is still refused.
+
+Under either flag the command exits 0, appends a `store_exception_recorded` event (`kind` `offline` or `store_mismatch`, with the recorded and resolved stores) and adds `"store": {"local_only": true, "exception": ..., "recorded": ..., "resolved": ...}` and `owed` to its answer. The next command without the flag pushes what is owed, or fails with `session_conflict` when another host wrote the bucket's copy since. A verb that only reads, `koto session cleanup`, `koto session flush`, `koto session resolve`, `koto session rebind`, `koto workspace prune` and verbs that name no existing session refuse both with `invalid_usage`, exit 2, changing nothing. `koto session prune` takes `--allow-store-mismatch` only: it judges another store's sessions by the usual rules, keeps one that still owes writes (rule `o`), removes the rest from this host only, and lists them under `store_exceptions`.
+
+---
+
 ## Reading another workspace's session: `--workspace` (cloud backend only)
 
 ```
@@ -1501,7 +1518,7 @@ Closes a write window. Under the cloud backend, each `koto context add` or `remo
 
 Exit 0 means the bucket holds every write the window made. `flushed` says whether this command itself had writes to push; `false` means nothing was written or another koto command on this host pushed them first. Run it with or without the variable still set.
 
-While the window holds writes, the bucket holds the session's `batch-open.json` and `koto session import` refuses it (`import_source_unpushed`). A koto command on the session run without the variable, a read included, pushes the window's writes first, so a script killed before it closed its window loses nothing: the next koto command on the session on that host, such as `koto status <name>`, pushes them. A `koto next` on the session pushes what the window held along with its own writes, whether or not it carries the variable. The window takes every write koto makes to the session from a process carrying the variable, the log events of context writes and of commands such as `koto decisions record` included. A failed flush exits non-zero and leaves the writes waiting. An unreachable bucket clears when you run it again; a `session conflict` doesn't, and needs `koto session resolve <name> --keep local|remote` like any conflict. Under the local backend nothing is deferred, and the command prints `"flushed": false`.
+While the window holds writes, the bucket holds the session's `batch-open.json` and `koto session import` refuses it (`import_source_unpushed`). A koto command on the session run without the variable, a read included, pushes the window's writes first, so a script killed before it closed its window loses nothing: the next koto command on the session on that host, such as `koto status <name>`, pushes them. A `koto next` on the session pushes what the window held along with its own writes, whether or not it carries the variable. The window takes every write koto makes to the session from a process carrying the variable, the log events of context writes and of commands such as `koto decisions record` included. A failed flush exits 3 with `push_owed` (or `session_conflict`) and leaves the writes waiting. An unreachable bucket clears when you run it again; a conflict doesn't, and needs `koto session resolve <name> --keep local|remote` like any conflict. `koto session flush <name>` also pushes whatever a failed write left owed, window or not, and exit 0 means nothing required is owed any more; see `error-handling.md#push_owed-and-session_conflict`. Under the local backend nothing is deferred, and the command prints `"flushed": false`.
 
 ---
 

@@ -212,6 +212,8 @@ Both files follow the coupling convention: the SKILL.md references the template 
 
 **Template won't compile after 3 attempts** -- the directive tells you to escalate. Common causes: state name typos, overlapping evidence routing conditions, missing directive body sections. Run `koto template compile <path>` manually to see the full error.
 
+**A koto command exits 3 with `push_owed` or `session_conflict`** -- under the cloud backend the bucket didn't confirm a write. For `push_owed` with `"applied": true`, the write is on this host: don't resubmit the evidence; run `koto session flush <session-name>` once the bucket answers, then `koto next <session-name>` with no evidence. For `session_conflict`, ask the user to run `koto session resolve <session-name> --keep local` or `--keep remote`. A skill you generate should tell its agent the same in its execution loop, and shouldn't suggest `--offline` or `--allow-store-mismatch`, which are a person's decision to write without the bucket.
+
 **"session already exists"** -- a previous run didn't finish. Call `koto next <session-name>` to resume where you left off. If you don't know the session name, `koto workflows` lists active sessions.
 
 ## Optional: skill-creator for eval
