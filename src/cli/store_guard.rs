@@ -162,6 +162,86 @@ pub(super) fn classify(command: &Command) -> Guard {
     }
 }
 
+/// Which of the two exception flags (`--offline`, `--allow-store-mismatch`)
+/// a verb accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExceptionFlags {
+    /// Neither: the verb reads only, removes a session, settles what is owed
+    /// itself, or writes no session it names.
+    None,
+    /// Both: the verb writes an existing session, or creates one.
+    Both,
+    /// `--allow-store-mismatch` alone: `koto session prune`, which judges a
+    /// candidate on another store by its retention rule under it, and
+    /// whose removals can't be made without the bucket.
+    AllowMismatchOnly,
+}
+
+/// The exception flags `command` accepts. A writing verb that settles what
+/// is owed itself (`koto session flush`, `koto session resolve`), removes a
+/// session (`koto session cleanup`, `koto workspace prune`) or moves one
+/// (`koto session rebind`) accepts neither: each needs the bucket to do its
+/// work, so a flag that keeps it away would leave the work half done.
+///
+/// `koto session prune` accepts `--allow-store-mismatch` and refuses
+/// `--offline`: its removal of a session on another store touches this
+/// host's copy only, while one on its own store needs the bucket.
+pub(super) fn exception_flags(command: &Command) -> ExceptionFlags {
+    match command {
+        Command::Init { parent: None, .. } => ExceptionFlags::Both,
+        Command::Session {
+            subcommand: SessionCommand::Prune { .. },
+        } => ExceptionFlags::AllowMismatchOnly,
+        Command::Session {
+            subcommand:
+                SessionCommand::Cleanup { .. }
+                | SessionCommand::Flush { .. }
+                | SessionCommand::Resolve { .. }
+                | SessionCommand::Rebind { .. },
+        }
+        | Command::Workspace { .. }
+        | Command::RunAction { .. } => ExceptionFlags::None,
+        other => match classify(other) {
+            Guard::Writes(_) => ExceptionFlags::Both,
+            Guard::ReadOnly | Guard::Unguarded => ExceptionFlags::None,
+        },
+    }
+}
+
+/// The usage error for `--offline` / `--allow-store-mismatch` on `command`,
+/// `None` when it accepts the flags given.
+pub(super) fn exception_flags_usage(
+    command: &Command,
+    offline: bool,
+    allow_store_mismatch: bool,
+) -> Option<String> {
+    let accepts = exception_flags(command);
+    let refused: Vec<&str> = [
+        (offline, "--offline"),
+        (allow_store_mismatch, "--allow-store-mismatch"),
+    ]
+    .into_iter()
+    .filter(|(given, flag)| {
+        *given
+            && match accepts {
+                ExceptionFlags::Both => false,
+                ExceptionFlags::None => true,
+                ExceptionFlags::AllowMismatchOnly => *flag == "--offline",
+            }
+    })
+    .map(|(_, flag)| flag)
+    .collect();
+    if refused.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} applies only to a verb that writes an existing session, or to `koto init`; this \
+         verb reads only, removes or moves a session, or settles what is owed itself, so it \
+         refuses it and nothing was changed",
+        refused.join(" and ")
+    ))
+}
+
 /// The store this process resolves from its configuration, `None` when the
 /// configuration can't be loaded or is refused: the verb then meets that
 /// error itself, as it did before the guard.
@@ -191,6 +271,14 @@ pub(super) fn mismatch_for(resolved: &StoreRef, name: &str) -> Option<StoreMisma
     let line = store_context::local_header_line(&dir, name)?;
     let recorded = store_context::recorded_in_header_line(&line);
     store_context::compare(name, recorded.as_ref(), resolved).err()
+}
+
+/// The store session `name`'s header on this host records, `None` when it
+/// has no log here or records none. Reads one local file; no request.
+pub(super) fn recorded_store(resolved: &StoreRef, name: &str) -> Option<StoreRef> {
+    let dir = local_session_dir(resolved, name)?;
+    let line = store_context::local_header_line(&dir, name)?;
+    store_context::recorded_in_header_line(&line)
 }
 
 /// Print `refused` as the one JSON object on stdout and exit 3.
@@ -354,6 +442,77 @@ mod tests {
             }
         }
         for listed in READ_ONLY.iter().chain(UNGUARDED) {
+            if !all.iter().any(|w| w.join(" ") == *listed) {
+                problems.push(format!("{listed}: listed but not a verb"));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Verbs that write the session they name and still refuse both
+    /// exception flags: each needs the bucket to do its work.
+    const WRITES_WITHOUT_FLAGS: &[&str] = &[
+        "session cleanup",
+        "session flush",
+        "session resolve",
+        "session rebind",
+        "workspace prune",
+    ];
+
+    /// Every verb takes both flags exactly when it writes an existing
+    /// session it names and isn't listed in [`WRITES_WITHOUT_FLAGS`], or is
+    /// `init`; `session prune` takes `--allow-store-mismatch` alone; every
+    /// other verb takes neither, and a flag it refuses is a usage error.
+    #[test]
+    fn every_verb_takes_the_exception_flags_by_the_table() {
+        let mut root = App::command();
+        root.build();
+        let mut all = Vec::new();
+        verbs(&root, &[], &mut all);
+        let mut problems = Vec::new();
+        for words in &all {
+            let verb = words.join(" ");
+            if verb == "__run-action" {
+                continue;
+            }
+            let cmd = find(&root, words);
+            let mut argv = vec!["koto".to_string()];
+            argv.extend(words.iter().cloned());
+            if words.len() > 2 && words[0] == "review" && words[1] == "record" {
+                argv.insert(3, "s1".to_string());
+            }
+            argv.extend(required_args(cmd));
+            let app = parse_filling_in(cmd, argv);
+            let want = if verb == "session prune" {
+                ExceptionFlags::AllowMismatchOnly
+            } else if verb == "init"
+                || (matches!(classify(&app.command), Guard::Writes(_))
+                    && !WRITES_WITHOUT_FLAGS.contains(&verb.as_str()))
+            {
+                ExceptionFlags::Both
+            } else {
+                ExceptionFlags::None
+            };
+            let got = exception_flags(&app.command);
+            if got != want {
+                problems.push(format!("{verb}: takes {got:?}, the table says {want:?}"));
+            }
+            for (offline, allow) in [(true, false), (false, true), (true, true)] {
+                let refused = exception_flags_usage(&app.command, offline, allow).is_some();
+                let accepted = match want {
+                    ExceptionFlags::Both => true,
+                    ExceptionFlags::None => false,
+                    ExceptionFlags::AllowMismatchOnly => !offline,
+                };
+                if refused == accepted {
+                    problems.push(format!(
+                        "{verb}: --offline {offline}, --allow-store-mismatch {allow}: \
+                         refused {refused}"
+                    ));
+                }
+            }
+        }
+        for listed in WRITES_WITHOUT_FLAGS {
             if !all.iter().any(|w| w.join(" ") == *listed) {
                 problems.push(format!("{listed}: listed but not a verb"));
             }

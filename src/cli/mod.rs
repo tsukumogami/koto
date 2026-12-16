@@ -130,6 +130,23 @@ pub struct App {
     #[arg(long, value_name = "ID")]
     pub workspace: Option<String>,
 
+    /// Write this host's copy only and send no request to the bucket: the
+    /// write is kept here and listed as owed, and the next command without
+    /// the flag pushes it. Goes before the verb, and only a verb that writes
+    /// an existing session (or `koto init`) accepts it. Read from the command
+    /// line only, never from a configuration file or the environment.
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Write a session whose header records a store other than the one this
+    /// process resolved, on this host's copy only, with no request to either
+    /// store: the write is listed as owed and the exception recorded in the
+    /// session's log. Goes before the verb; `koto session prune` accepts it
+    /// too. Read from the command line only, never from a configuration
+    /// file or the environment.
+    #[arg(long)]
+    pub allow_store_mismatch: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -2344,7 +2361,13 @@ fn build_backend() -> Result<Backend> {
     );
 
     match config.session.backend.as_str() {
-        "local" => Ok(Backend::Local(build_local_backend()?)),
+        "local" => {
+            let backend = Backend::Local(build_local_backend()?);
+            // A write `--allow-store-mismatch` lets through to a cloud
+            // session's copy here answers for it (write_contract).
+            write_contract::begin_write(&backend)?;
+            Ok(backend)
+        }
         "cloud" => {
             let working_dir = std::env::current_dir()?;
             let cloud_backend =
@@ -2354,7 +2377,11 @@ fn build_backend() -> Result<Backend> {
             // once, then every owed children pointer, before the command
             // runs. Raise and pass-up skip it and refuse on an owed
             // pointer instead.
-            crate::session::fleet::ensure(&backend);
+            // Not under `--offline` or `--allow-store-mismatch`, which send
+            // no request.
+            if !crate::session::store_context::offline() {
+                crate::session::fleet::ensure(&backend);
+            }
             // Push what an earlier command left owed of the session this
             // one writes, before it writes (write_contract).
             write_contract::begin_write(&backend)?;
@@ -2895,12 +2922,36 @@ fn run_command(app: App) -> Result<()> {
     if let Some((command, secs)) = read_deadline_of(&app.command) {
         crate::read_deadline::arm(command, secs);
     }
+    // `--offline` and `--allow-store-mismatch` are refused, before anything
+    // is read or written, on a verb that doesn't take them.
+    if app.offline || app.allow_store_mismatch {
+        let refused = if app.workspace.is_some() {
+            Some(
+                "--offline and --allow-store-mismatch apply to a verb that writes a session, \
+                 and --workspace only reads; nothing was changed"
+                    .to_string(),
+            )
+        } else {
+            store_guard::exception_flags_usage(&app.command, app.offline, app.allow_store_mismatch)
+        };
+        if let Some(message) = refused {
+            exit_with_error_code(
+                serde_json::json!({"error": message, "code": "invalid_usage"}),
+                EXIT_CALLER_ERROR,
+            );
+        }
+    }
     if let Some(workspace) = app.workspace.as_deref() {
         return workspace_read::run(workspace, app.command);
     }
     // A verb that writes an existing session refuses, before it does
-    // anything else, when the session belongs to another store.
-    store_guard::refuse_if_store_mismatch(&app.command);
+    // anything else, when the session belongs to another store, unless
+    // `--allow-store-mismatch` lets it write this host's copy.
+    let excepted =
+        write_contract::take_exceptions(&app.command, app.offline, app.allow_store_mismatch);
+    if !excepted {
+        store_guard::refuse_if_store_mismatch(&app.command);
+    }
     mark_write_target(&app.command);
     // A raise (`decisions record --kind escalate`) or a pass-up
     // (`decisions readdress`) refuses on an owed children pointer rather

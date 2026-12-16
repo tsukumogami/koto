@@ -651,3 +651,355 @@ fn a_last_tick_whose_push_failed_keeps_the_session_and_deletes_nothing() {
             .collect();
     assert!(deletes.is_empty(), "{deletes:?}");
 }
+
+/// Every request since the last clear, as `METHOD key`.
+fn all_requests(s3: &FakeS3) -> Vec<String> {
+    s3.requests()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.key))
+        .collect()
+}
+
+/// The `store_exception_recorded` events in a log, by payload.
+fn exception_events(log: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(log)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e["type"] == "store_exception_recorded")
+        .map(|e| e["payload"].clone())
+        .collect()
+}
+
+#[test]
+fn an_offline_tick_writes_here_only_and_sends_nothing() {
+    let f = Fixture::new();
+    f.init("s");
+    f.s3.clear_requests();
+    let out = f.koto(&["--offline", "next", "s", "--with-data", GO]);
+    assert!(out.status.success(), "{}", describe(&out));
+    let object = only_object(&out);
+    assert_eq!(object["state"], "middle", "{object}");
+    assert_eq!(object["store"]["local_only"], true, "{object}");
+    assert_eq!(object["store"]["exception"], "offline", "{object}");
+    let owed: Vec<OwedObject> = serde_json::from_value(object["owed"].clone()).unwrap();
+    assert!(owed.contains(&class(OwedClass::StateLog)), "{object}");
+    assert_eq!(f.owed("s"), owed);
+    let events = exception_events(&f.local_log("s"));
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["kind"], "offline");
+    assert!(all_requests(&f.s3).is_empty(), "{:#?}", all_requests(&f.s3));
+}
+
+#[test]
+fn offline_init_creates_the_session_here_with_everything_owed() {
+    let f = Fixture::new();
+    f.prefix();
+    f.s3.fail_all(500);
+    f.s3.clear_requests();
+    let out = f.koto(&["--offline", "init", "s", "--template", "demo.md"]);
+    assert!(out.status.success(), "{}", describe(&out));
+    let object = only_object(&out);
+    assert_eq!(object["store"]["exception"], "offline", "{object}");
+    // No request at all, the existence check included.
+    assert!(all_requests(&f.s3).is_empty(), "{:#?}", all_requests(&f.s3));
+    let mut required: Vec<OwedObject> = f
+        .owed("s")
+        .into_iter()
+        .filter(|o| o.object.required())
+        .collect();
+    required.sort();
+    assert_eq!(
+        required,
+        vec![
+            class(OwedClass::StateLog),
+            class(OwedClass::Template),
+            class(OwedClass::VersionRecord),
+        ]
+    );
+    let events = exception_events(&f.local_log("s"));
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["kind"], "offline");
+
+    // The next command without the flag pushes all of it.
+    f.s3.clear_faults();
+    f.ok(&["next", "s", "--with-data", STAY]);
+    assert_eq!(f.bucket_log("s"), Some(f.local_log("s")));
+    assert!(f.s3.object(&f.key("s", "template.json")).is_some());
+    assert!(
+        !f.owed("s").iter().any(|o| o.object.required()),
+        "{:?}",
+        f.owed("s")
+    );
+}
+
+#[test]
+fn offline_ticks_go_up_with_the_next_normal_tick() {
+    let f = Fixture::new();
+    f.init("s");
+    f.s3.clear_requests();
+    for _ in 0..2 {
+        let out = f.koto(&["--offline", "next", "s", "--with-data", STAY]);
+        assert!(out.status.success(), "{}", describe(&out));
+    }
+    assert!(all_requests(&f.s3).is_empty(), "{:#?}", all_requests(&f.s3));
+    assert_eq!(exception_events(&f.local_log("s")).len(), 2);
+
+    let out = f.ok(&["next", "s", "--with-data", GO]);
+    assert_eq!(only_object(&out)["state"], "middle");
+    assert!(only_object(&out).get("store").is_none());
+    assert_eq!(f.bucket_log("s"), Some(f.local_log("s")));
+    assert!(
+        !f.owed("s").iter().any(|o| o.object.required()),
+        "{:?}",
+        f.owed("s")
+    );
+}
+
+#[test]
+fn an_offline_tick_behind_another_hosts_write_meets_a_conflict_that_resolve_settles() {
+    let f = Fixture::new();
+    f.init("s");
+    let out = f.koto(&["--offline", "next", "s", "--with-data", STAY]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let other = f.other_host("b");
+    let pulled = f.koto_on(
+        &other,
+        &["session", "resolve", "s", "--keep", "remote"],
+        &[],
+    );
+    assert!(pulled.status.success(), "{}", describe(&pulled));
+    let moved = f.koto_on(&other, &["next", "s", "--with-data", GO], &[]);
+    assert!(moved.status.success(), "{}", describe(&moved));
+
+    let out = f.next("s", GO);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let object = only_object(&out);
+    assert_eq!(object["code"], "session_conflict", "{object}");
+    assert_eq!(object["applied"], false, "{object}");
+
+    // Keeping this host's copy settles it: the bucket holds it, and
+    // nothing required is owed.
+    f.ok(&["session", "resolve", "s", "--keep", "local"]);
+    assert_eq!(f.bucket_log("s"), Some(f.local_log("s")));
+    assert!(
+        !f.owed("s").iter().any(|o| o.object.required()),
+        "{:?}",
+        f.owed("s")
+    );
+    f.ok(&["next", "s", "--with-data", GO]);
+}
+
+#[test]
+fn the_flags_in_configuration_or_environment_change_nothing() {
+    let f = Fixture::new();
+    f.init("s");
+    // A user configuration naming both, at the top and under `[session]`.
+    let config_dir = f.host.home.join(".koto");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("config.toml");
+    let before = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(
+        &config,
+        format!(
+            "offline = true\nallow_store_mismatch = true\n{before}\n[session]\noffline = true\n\
+             allow_store_mismatch = true\n"
+        ),
+    )
+    .unwrap();
+    f.s3.fail_writes(500);
+    let out = f.koto_on(
+        &f.host,
+        &["next", "s", "--with-data", GO],
+        &[
+            ("KOTO_OFFLINE", "1"),
+            ("KOTO_ALLOW_STORE_MISMATCH", "1"),
+            ("KOTO_SESSION_OFFLINE", "1"),
+            ("KOTO_SESSION_ALLOW_STORE_MISMATCH", "1"),
+        ],
+    );
+    // The loader ignores keys it doesn't know, so the command fails as it
+    // does with no flag.
+    let object = assert_push_owed(&out, true, &log_and_version());
+    assert!(object.get("store").is_none(), "{object}");
+    assert!(exception_events(&f.local_log("s")).is_empty());
+}
+
+/// `koto` on `f`'s host with every cloud setting removed: a process that
+/// resolves the local store.
+fn koto_local(f: &Fixture, args: &[&str]) -> std::process::Output {
+    let mut cmd = koto_command::koto();
+    for k in CLEARED {
+        cmd.env_remove(k);
+    }
+    cmd.current_dir(&f.host.ws)
+        .env("HOME", &f.host.home)
+        .env("XDG_CACHE_HOME", &f.host.cache)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn allow_store_mismatch_writes_this_hosts_copy_and_records_both_stores() {
+    const OTHER: &str = "koto-push-owed-other";
+    for second_bucket in [false, true] {
+        let f = Fixture::new();
+        f.init("s");
+        let other = FakeS3::start(OTHER);
+        let run = |args: &[&str]| {
+            if second_bucket {
+                f.koto_on(
+                    &f.host,
+                    args,
+                    &[
+                        ("KOTO_SESSION_CLOUD_ENDPOINT", &other.endpoint()),
+                        ("KOTO_SESSION_CLOUD_BUCKET", OTHER),
+                    ],
+                )
+            } else {
+                koto_local(&f, args)
+            }
+        };
+        let resolved = if second_bucket {
+            serde_json::json!({"kind": "cloud", "bucket": OTHER})
+        } else {
+            serde_json::json!({"kind": "local"})
+        };
+        let recorded = serde_json::json!({"kind": "cloud", "bucket": BUCKET});
+
+        // `--offline` alone doesn't let a mismatch through.
+        let before = f.local_log("s");
+        let refused = run(&["--offline", "next", "s", "--with-data", GO]);
+        assert_eq!(refused.status.code(), Some(3), "{}", describe(&refused));
+        assert_eq!(only_object(&refused)["code"], "store_mismatch");
+        assert_eq!(f.local_log("s"), before);
+
+        f.s3.clear_requests();
+        other.clear_requests();
+        let out = run(&["--allow-store-mismatch", "next", "s", "--with-data", GO]);
+        assert!(out.status.success(), "{}", describe(&out));
+        let object = only_object(&out);
+        assert_eq!(object["state"], "middle", "{object}");
+        assert_eq!(object["store"]["local_only"], true, "{object}");
+        assert_eq!(object["store"]["exception"], "store_mismatch", "{object}");
+        assert_eq!(object["store"]["recorded"], recorded, "{object}");
+        assert_eq!(object["store"]["resolved"], resolved, "{object}");
+        let owed: Vec<OwedObject> = serde_json::from_value(object["owed"].clone()).unwrap();
+        assert!(owed.contains(&class(OwedClass::StateLog)), "{object}");
+        let events = exception_events(&f.local_log("s"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["kind"], "store_mismatch");
+        assert_eq!(events[0]["recorded"], recorded);
+        assert_eq!(events[0]["resolved"], resolved);
+        assert!(all_requests(&f.s3).is_empty(), "{:#?}", all_requests(&f.s3));
+        assert!(
+            all_requests(&other).is_empty(),
+            "{:#?}",
+            all_requests(&other)
+        );
+
+        // The session's own store pushes it with its next write.
+        f.ok(&["next", "s", "--with-data", STAY]);
+        assert_eq!(f.bucket_log("s"), Some(f.local_log("s")));
+    }
+}
+
+#[test]
+fn a_mismatched_store_named_in_configuration_or_environment_is_still_refused() {
+    let f = Fixture::new();
+    f.init("s");
+    let config_dir = f.host.home.join(".koto");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("config.toml");
+    let before = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(
+        &config,
+        format!("allow_store_mismatch = true\n{before}\n[session]\nallow_store_mismatch = true\n"),
+    )
+    .unwrap();
+    let mut cmd = koto_command::koto();
+    for k in CLEARED {
+        cmd.env_remove(k);
+    }
+    let out = cmd
+        .current_dir(&f.host.ws)
+        .env("HOME", &f.host.home)
+        .env("XDG_CACHE_HOME", &f.host.cache)
+        .env("KOTO_ALLOW_STORE_MISMATCH", "1")
+        .env("KOTO_OFFLINE", "1")
+        .args(["next", "s", "--with-data", GO])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("store_mismatch"),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// Every file under `dir`, by relative path, with its bytes.
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                out.insert(rel, std::fs::read(&path).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// Either flag on a verb that doesn't take it is a usage error, exit 2, and
+/// changes nothing here or in the bucket. `koto session prune` takes
+/// `--allow-store-mismatch` (it judges a candidate on another store under
+/// it) and refuses `--offline`, since its removals need the bucket.
+#[test]
+fn the_flags_on_a_verb_that_doesnt_take_them_are_a_usage_error() {
+    let f = Fixture::new();
+    f.init("s");
+    // Something owed, so a flush or resolve that ran would change things.
+    f.s3.fail("PUT", &f.log_key("s"), 500);
+    assert_push_owed(&f.next("s", STAY), true, &log_and_version());
+    f.s3.clear_faults();
+    let dir = Fixture::session_dir_on(&f.host, "s");
+    let verbs: &[&[&str]] = &[
+        &["status", "s"],
+        &["context", "list", "s"],
+        &["session", "cleanup", "s"],
+        &["session", "flush", "s"],
+        &["session", "resolve", "s", "--keep", "local"],
+    ];
+    for flag in ["--offline", "--allow-store-mismatch"] {
+        for verb in verbs {
+            let before = snapshot(&dir);
+            let keys = f.s3.keys();
+            let mut args = vec![flag];
+            args.extend_from_slice(verb);
+            let out = f.koto(&args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", describe(&out));
+            let object = only_object(&out);
+            assert_eq!(object["code"], "invalid_usage", "{args:?}: {object}");
+            assert_eq!(snapshot(&dir), before, "{args:?} changed the local copy");
+            assert_eq!(f.s3.keys(), keys, "{args:?} changed the bucket");
+        }
+    }
+    // Prune: `--offline` refused, `--allow-store-mismatch` taken.
+    let before = snapshot(&dir);
+    let out = f.koto(&["--offline", "session", "prune", "--all"]);
+    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    assert_eq!(only_object(&out)["code"], "invalid_usage");
+    assert_eq!(snapshot(&dir), before);
+    let out = f.koto(&["--allow-store-mismatch", "session", "prune", "--all"]);
+    assert_ne!(out.status.code(), Some(2), "{}", describe(&out));
+}

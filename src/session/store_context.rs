@@ -273,8 +273,81 @@ static READ_ONLY_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// host and owed, with no request, so an outage costs a command at most
 /// one failed attempt per object. A failed push of an object no other
 /// write repeats (the template, the summary) stops nothing.
+///
+/// A session this process writes with no request ([`offline_for`]) is
+/// given up from the start.
 pub fn push_given_up(session: &str) -> bool {
-    ONE_PUSH_ATTEMPT.load(std::sync::atomic::Ordering::Relaxed) && lock_given_up().contains(session)
+    offline_for(session)
+        || (ONE_PUSH_ATTEMPT.load(std::sync::atomic::Ordering::Relaxed)
+            && lock_given_up().contains(session))
+}
+
+/// The two exceptions a writing command accepts on its command line
+/// (`koto --offline`, `koto --allow-store-mismatch`), and nowhere else.
+///
+/// Under either, the process writes this host's copy only and sends no
+/// request: the writes are kept here and owed, and the next command without
+/// the flag pushes them. `--allow-store-mismatch` also lets the store guard
+/// pass a session whose header records another store.
+static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ALLOW_MISMATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn lock_offline_sessions() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static SESSIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SESSIONS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+fn lock_allowed_sessions() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static SESSIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SESSIONS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Make this process send no request to the bucket for any session.
+pub fn set_offline() {
+    OFFLINE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process sends no request to the bucket at all
+/// ([`set_offline`]).
+pub fn offline() -> bool {
+    OFFLINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Make this process send no request for `session` alone: a session on
+/// another store that `koto session prune --allow-store-mismatch` acts on.
+pub fn set_offline_session(session: &str) {
+    lock_offline_sessions().insert(session.to_string());
+}
+
+/// Whether this process sends no request for `session`.
+pub fn offline_for(session: &str) -> bool {
+    offline() || lock_offline_sessions().contains(session)
+}
+
+/// Let the store guard pass every session whose header records another
+/// store (`--allow-store-mismatch` on a writing verb).
+pub fn set_allow_store_mismatch() {
+    ALLOW_MISMATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Let the store guard pass `session` alone, whatever store its header
+/// records (a prune candidate under `--allow-store-mismatch`).
+pub fn allow_store_mismatch_for(session: &str) {
+    lock_allowed_sessions().insert(session.to_string());
+}
+
+/// Whether the store guard lets a mismatch on `session` through.
+pub fn mismatch_allowed(session: &str) -> bool {
+    ALLOW_MISMATCH.load(std::sync::atomic::Ordering::Relaxed)
+        || lock_allowed_sessions().contains(session)
 }
 
 /// Record that a push every later write of `session` would repeat failed
@@ -385,6 +458,10 @@ pub fn check_header_line(session: &str, line: &str) -> Result<(), StoreMismatch>
     let Some(resolved) = resolved() else {
         return Ok(());
     };
+    // `--allow-store-mismatch`: the write goes on, on this host's copy only.
+    if mismatch_allowed(session) {
+        return Ok(());
+    }
     compare(session, recorded_in_header_line(line).as_ref(), resolved)
 }
 

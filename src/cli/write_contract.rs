@@ -35,10 +35,10 @@ use std::sync::Mutex;
 
 use crate::session::cloud::{FailedPush, PushFailure, PushReason};
 use crate::session::owed::{self, OwedObject};
-use crate::session::store_context::{noted_push_failure, NotedPush};
+use crate::session::store_context::{self, noted_push_failure, NotedPush, StoreRef};
 use crate::session::Backend;
 
-use super::EXIT_INFRASTRUCTURE;
+use super::{store_guard, Command, EXIT_INFRASTRUCTURE};
 
 /// The session a writing command answers for, and how far it got.
 struct Contract {
@@ -51,6 +51,10 @@ struct Contract {
     /// answer it lets through, or the object it prints instead, is the
     /// command's only output.
     finished: bool,
+    /// The length of this host's log when the contract was taken, `None`
+    /// when there was none: under an exception flag, a log that changed
+    /// since is a write the exception let through.
+    log_len: Option<u64>,
 }
 
 /// The session `run()` named as the one the command writes, before a
@@ -63,6 +67,26 @@ static CONTRACT: Mutex<Option<Contract>> = Mutex::new(None);
 static BEGUN: AtomicBool = AtomicBool::new(false);
 /// Whether the target is a session the command creates ([`set_new_target`]).
 static NEW_TARGET: AtomicBool = AtomicBool::new(false);
+/// The exception flag this command runs under, once [`take_exceptions`]
+/// granted one for its target.
+static EXCEPTION: Mutex<Option<Exception>> = Mutex::new(None);
+/// The fields a writing command's answer gains under an exception flag,
+/// once the check let the answer through ([`emit`]).
+static EXCEPTION_FIELDS: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+/// Whether `--allow-store-mismatch` was given to `koto session prune`.
+static PRUNE_ALLOWS_MISMATCH: AtomicBool = AtomicBool::new(false);
+
+/// A write let through without the bucket's confirmation, by one of the two
+/// flags a command line alone can give.
+#[derive(Debug, Clone)]
+struct Exception {
+    /// `offline` or `store_mismatch`.
+    kind: &'static str,
+    /// The store the session's header records.
+    recorded: StoreRef,
+    /// The store this process resolved.
+    resolved: StoreRef,
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -84,6 +108,122 @@ pub(super) fn set_new_target(session: &str) {
     NEW_TARGET.store(true, Ordering::SeqCst);
 }
 
+/// Grant the exception flags given on the command line for `command`, which
+/// accepts them (`store_guard::exception_flags_usage` checked that): returns
+/// true when `--allow-store-mismatch` let a write through to a session whose
+/// header records another store, so the store guard's refusal is skipped.
+///
+/// - `--offline`: the process sends no request; the write is kept on this
+///   host and owed.
+/// - `--allow-store-mismatch` on a session whose header records another
+///   store: the same, with the store guard letting it through. On a session
+///   of this process's own store it changes nothing. `--offline` alone on
+///   such a session is still refused with `store_mismatch`.
+/// - `koto session prune --allow-store-mismatch`: noted for the prune, which
+///   judges each candidate on another store itself.
+///
+/// Either flag is read from the command line only.
+pub(super) fn take_exceptions(command: &Command, offline: bool, allow_mismatch: bool) -> bool {
+    if !offline && !allow_mismatch {
+        return false;
+    }
+    if matches!(
+        store_guard::exception_flags(command),
+        store_guard::ExceptionFlags::AllowMismatchOnly
+    ) {
+        PRUNE_ALLOWS_MISMATCH.store(allow_mismatch, Ordering::SeqCst);
+        return false;
+    }
+    let Some(resolved) = store_guard::resolved_store() else {
+        return false;
+    };
+    let target = match command {
+        Command::Init { name, .. } => Some((name.clone(), true)),
+        other => match store_guard::classify(other) {
+            store_guard::Guard::Writes(name) => Some((name, false)),
+            _ => None,
+        },
+    };
+    let Some((session, new)) = target else {
+        return false;
+    };
+    if allow_mismatch && !new {
+        if let Some(mismatch) = store_guard::mismatch_for(&resolved, &session) {
+            store_context::set_allow_store_mismatch();
+            store_context::set_offline();
+            *lock(&EXCEPTION) = Some(Exception {
+                kind: "store_mismatch",
+                recorded: mismatch.recorded,
+                resolved: mismatch.resolved,
+            });
+            return true;
+        }
+    }
+    if offline {
+        store_context::set_offline();
+        let recorded = if new {
+            None
+        } else {
+            store_guard::recorded_store(&resolved, &session)
+        };
+        *lock(&EXCEPTION) = Some(Exception {
+            kind: "offline",
+            recorded: recorded.unwrap_or_else(|| resolved.clone()),
+            resolved,
+        });
+    }
+    false
+}
+
+/// Whether `koto session prune` was given `--allow-store-mismatch`.
+pub(super) fn prune_allows_mismatch() -> bool {
+    PRUNE_ALLOWS_MISMATCH.load(Ordering::SeqCst)
+}
+
+/// The `store_exception_recorded` event for a write `kind` let through on
+/// a session recorded on `recorded`, from a process on `resolved`.
+pub(super) fn exception_event(
+    kind: &str,
+    recorded: &StoreRef,
+    resolved: &StoreRef,
+) -> crate::engine::types::EventPayload {
+    use crate::engine::types::{EventPayload, StoreExceptionRecorded, StoreExceptionStore};
+    let store = |s: &StoreRef| StoreExceptionStore {
+        kind: s.kind.clone(),
+        bucket: s.bucket.clone(),
+    };
+    EventPayload::StoreExceptionRecorded(StoreExceptionRecorded {
+        kind: kind.to_string(),
+        recorded: store(recorded),
+        resolved: store(resolved),
+    })
+}
+
+/// Append the `store_exception_recorded` event to the log of `session` in
+/// `dir`, and mark the log owed: the event, like the write it records, is
+/// on this host only until a command without the flag pushes it.
+pub(super) fn record_exception(
+    dir: &std::path::Path,
+    session: &str,
+    kind: &str,
+    recorded: &StoreRef,
+    resolved: &StoreRef,
+) -> anyhow::Result<()> {
+    owed::mark(dir, crate::session::owed::OwedClass::StateLog)?;
+    crate::engine::persistence::append_event(
+        &dir.join(crate::session::state_file_name(session)),
+        &exception_event(kind, recorded, resolved),
+        &crate::engine::types::now_iso8601(),
+    )?;
+    Ok(())
+}
+
+fn log_len(dir: &std::path::Path, session: &str) -> Option<u64> {
+    std::fs::metadata(dir.join(crate::session::state_file_name(session)))
+        .ok()
+        .map(|m| m.len())
+}
+
 /// Take on the contract for the target session once the cloud backend is
 /// built, and push what an earlier command left owed of it before this one
 /// writes. Nothing owed reads this host's files only and sends no request.
@@ -98,7 +238,8 @@ pub(super) fn begin_write(backend: &Backend) -> anyhow::Result<()> {
     let Some(session) = lock(&TARGET).clone() else {
         return Ok(());
     };
-    if !matches!(backend, Backend::Cloud(_)) {
+    let excepted = lock(&EXCEPTION).is_some();
+    if !excepted && !matches!(backend, Backend::Cloud(_)) {
         return Ok(());
     }
     // A command a tick or a write window runs leaves its writes for that
@@ -122,8 +263,11 @@ pub(super) fn begin_write(backend: &Backend) -> anyhow::Result<()> {
         dir: dir.clone(),
         flusher: None,
         finished: false,
+        log_len: log_len(&dir, &session),
     });
-    if new_target || !owed::any_required(&owed::owed(&dir)) {
+    // Under an exception flag nothing is sent: what is owed stays owed for
+    // the next command without it.
+    if excepted || new_target || !owed::any_required(&owed::owed(&dir)) {
         return Ok(());
     }
     if let Err(e) = backend.settle_owed(&session) {
@@ -162,7 +306,37 @@ pub(super) fn emit(json: &str) {
     if let Some(object) = check() {
         finish_with(object);
     }
-    println!("{json}");
+    match lock(&EXCEPTION_FIELDS).take() {
+        Some(fields) => println!("{}", with_fields(json, &fields)),
+        None => println!("{json}"),
+    }
+}
+
+/// `json`, a serialized object, with the members of `fields` (an object)
+/// added at its end. The object's own members keep their order, which a
+/// serialized struct (`koto next`'s answer) relies on. Anything that isn't
+/// an object is returned as it is.
+fn with_fields(json: &str, fields: &serde_json::Value) -> String {
+    let trimmed = json.trim_end();
+    let (Some(body), Some(extra)) = (trimmed.strip_suffix('}'), fields.as_object()) else {
+        return json.to_string();
+    };
+    if !trimmed.starts_with('{') || extra.is_empty() {
+        return json.to_string();
+    }
+    let mut out = body.trim_end().to_string();
+    let mut first = out.ends_with('{');
+    for (key, value) in extra {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&serde_json::to_string(key).unwrap_or_default());
+        out.push(':');
+        out.push_str(&serde_json::to_string(value).unwrap_or_default());
+    }
+    out.push('}');
+    out
 }
 
 /// [`emit`] for a value.
@@ -244,6 +418,10 @@ pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
 /// the owed record, and give the object to print in place of the answer if
 /// a required class is still owed.
 fn check() -> Option<serde_json::Value> {
+    if let Some(exception) = lock(&EXCEPTION).clone() {
+        check_excepted(&exception);
+        return None;
+    }
     let (session, dir, flusher) = {
         let mut guard = lock(&CONTRACT);
         let contract = guard.as_mut()?;
@@ -286,6 +464,52 @@ fn check() -> Option<serde_json::Value> {
     }
     let base = dir.parent().map(PathBuf::from).unwrap_or_default();
     Some(push_object(&session, &base, true, None, &owed))
+}
+
+/// The check under an exception flag, which never fails the command: a
+/// write made since the contract was taken is recorded in the session's log
+/// (`store_exception_recorded`) and its log marked owed, and the answer
+/// gains a `store` object naming the exception and the `owed` list.
+fn check_excepted(exception: &Exception) {
+    let (session, dir, before) = {
+        let mut guard = lock(&CONTRACT);
+        let Some(contract) = guard.as_mut() else {
+            return;
+        };
+        if contract.finished {
+            return;
+        }
+        contract.finished = true;
+        (
+            contract.session.clone(),
+            contract.dir.clone(),
+            contract.log_len,
+        )
+    };
+    let now = log_len(&dir, &session);
+    if now.is_some() && now != before {
+        if let Err(e) = record_exception(
+            &dir,
+            &session,
+            exception.kind,
+            &exception.recorded,
+            &exception.resolved,
+        ) {
+            eprintln!("koto: recording the store exception in '{session}': {e:#}");
+        }
+    }
+    if now.is_none() {
+        return;
+    }
+    *lock(&EXCEPTION_FIELDS) = Some(serde_json::json!({
+        "store": {
+            "local_only": true,
+            "exception": exception.kind,
+            "recorded": exception.recorded.to_json(),
+            "resolved": exception.resolved.to_json(),
+        },
+        "owed": owed::owed(&dir),
+    }));
 }
 
 /// Exit 3 with the push object for `session`, `applied: false`: what
@@ -460,6 +684,21 @@ mod tests {
         assert_eq!(object["push_command"], "koto session flush wf");
         assert_eq!(object["owed"], serde_json::to_value(&owed).unwrap());
         assert!(object.get("resolve_command").is_none());
+    }
+
+    #[test]
+    fn exception_fields_go_at_the_end_and_keep_the_order_before_them() {
+        let fields = serde_json::json!({"store": {"local_only": true}, "owed": []});
+        assert_eq!(
+            with_fields(r#"{"z":1,"a":2}"#, &fields),
+            r#"{"z":1,"a":2,"owed":[],"store":{"local_only":true}}"#
+        );
+        assert_eq!(
+            with_fields("{}", &fields),
+            r#"{"owed":[],"store":{"local_only":true}}"#
+        );
+        // Not an object: left as it is.
+        assert_eq!(with_fields("[1]", &fields), "[1]");
     }
 
     #[test]

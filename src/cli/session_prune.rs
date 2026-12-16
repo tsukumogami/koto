@@ -940,14 +940,9 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
     let mut verdict = judge(&inv, &engine, &filters, backend);
     // A session this process would remove that belongs to another store is
     // refused before a plan is stored or anything removed: this process
-    // can't reach that store's copy.
-    if let Some(resolved) = super::store_guard::resolved_store() {
-        for entry in verdict.remove.iter().filter(|e| e.kind == KIND_SESSION) {
-            if let Some(refused) = super::store_guard::mismatch_for(&resolved, &entry.name) {
-                super::store_guard::exit_with_store_mismatch(&refused);
-            }
-        }
-    }
+    // can't reach that store's copy. Under `--allow-store-mismatch` it is
+    // judged like any other, and removed from this host only.
+    let store_exceptions = judge_other_stores(&base, &mut verdict);
     let stale: Vec<_> = verdict.stale.values().cloned().collect();
 
     let store = short_retention::Store::of(backend);
@@ -969,6 +964,7 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
                 "remove": verdict.remove,
                 "kept": verdict.kept,
                 "stale_anchors": stale,
+                "store_exceptions": store_exceptions,
             }))?
         );
         return Ok(());
@@ -1032,6 +1028,10 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
         verdict.remove.retain(|e| named.contains(&e.key()));
     }
 
+    // Each session of another store this run removes records the
+    // exception in its log before it goes, as any write the flag lets
+    // through does.
+    record_store_exceptions(&base, &verdict, &store_exceptions);
     // A log of the run says which store it acted on, before anything goes.
     eprintln!("koto session prune: removing from {}", store.describe());
     apply(backend, &inv, &engine, &verdict, &mut outcome);
@@ -1050,12 +1050,109 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
             "kept": verdict.kept,
             "failed": outcome.failed,
             "stale_anchors": stale,
+            "store_exceptions": store_exceptions,
         }))?
     );
     if !outcome.failed.is_empty() {
         crate::exit::exit(EXIT_REMOVAL_FAILED);
     }
     Ok(())
+}
+
+/// The candidates of `verdict.remove` whose header records a store other
+/// than the one this process resolved. Without `--allow-store-mismatch`
+/// the first is refused with `store_mismatch`, exit 3, before a plan is
+/// stored or anything removed. With it, each stays in the verdict, judged
+/// by the same retention rule as any other, and this process sends no
+/// request for it (the bucket it would reach isn't the session's): its
+/// removal is this host's copy only. One whose copy here still owes its
+/// own store a required object is kept instead (rule o), since removing it
+/// would lose that write. Returns `{session, recorded, resolved}` for each
+/// one let through.
+fn judge_other_stores(base: &std::path::Path, verdict: &mut Verdict) -> Vec<serde_json::Value> {
+    let Some(resolved) = super::store_guard::resolved_store() else {
+        return Vec::new();
+    };
+    let allowed = super::write_contract::prune_allows_mismatch();
+    let mut exceptions = Vec::new();
+    let mut moved = false;
+    let mut remove = Vec::with_capacity(verdict.remove.len());
+    for entry in std::mem::take(&mut verdict.remove) {
+        let mismatch = (entry.kind == KIND_SESSION)
+            .then(|| super::store_guard::mismatch_for(&resolved, &entry.name))
+            .flatten();
+        let Some(mismatch) = mismatch else {
+            remove.push(entry);
+            continue;
+        };
+        if !allowed {
+            super::store_guard::exit_with_store_mismatch(&mismatch);
+        }
+        let owed = crate::session::owed::owed(&base.join(&entry.name));
+        if crate::session::owed::any_required(&owed) {
+            moved = true;
+            verdict.kept.push(KeptEntry {
+                name: entry.name.clone(),
+                rule: 'o',
+                detail: format!(
+                    "this host's copy owes {} writes its bucket hasn't confirmed, and \
+                     removing it would lose them",
+                    mismatch.recorded
+                ),
+                hierarchy: None,
+                pin: Default::default(),
+                relation: Default::default(),
+            });
+            continue;
+        }
+        crate::session::store_context::allow_store_mismatch_for(&entry.name);
+        crate::session::store_context::set_offline_session(&entry.name);
+        exceptions.push(json!({
+            "session": entry.name,
+            "recorded": mismatch.recorded.to_json(),
+            "resolved": mismatch.resolved.to_json(),
+        }));
+        remove.push(entry);
+    }
+    verdict.remove = remove;
+    if moved {
+        verdict.token = plan_token(&verdict.remove);
+    }
+    exceptions
+}
+
+/// Append `store_exception_recorded` (`store_mismatch`) to the log of each
+/// session of another store `verdict` removes, before anything is removed.
+fn record_store_exceptions(
+    base: &std::path::Path,
+    verdict: &Verdict,
+    exceptions: &[serde_json::Value],
+) {
+    for exception in exceptions {
+        let Some(name) = exception["session"].as_str() else {
+            continue;
+        };
+        if !verdict.remove.iter().any(|e| e.name == name) {
+            continue;
+        }
+        let store = |v: &serde_json::Value| {
+            serde_json::from_value::<crate::session::store_context::StoreRef>(v.clone()).ok()
+        };
+        let (Some(recorded), Some(resolved)) =
+            (store(&exception["recorded"]), store(&exception["resolved"]))
+        else {
+            continue;
+        };
+        if let Err(e) = super::write_contract::record_exception(
+            &base.join(name),
+            name,
+            "store_mismatch",
+            &recorded,
+            &resolved,
+        ) {
+            eprintln!("koto session prune: recording the store exception in '{name}': {e:#}");
+        }
+    }
 }
 
 /// Under the cloud backend, run the removal guard's bucket check for each

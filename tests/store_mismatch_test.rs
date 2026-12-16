@@ -632,3 +632,96 @@ fn a_tick_against_a_failing_bucket_stays_within_twice_the_requests() {
             .collect::<Vec<_>>()
     );
 }
+
+/// `koto session prune --allow-store-mismatch` from a local process judges
+/// a finished cloud session by the retention rule like any other: one whose
+/// retention passed is removed from this host, the exception is listed in
+/// the output, and no request reaches the bucket. Without the flag the
+/// whole run is refused.
+#[test]
+fn prune_with_allow_store_mismatch_judges_another_stores_session_by_retention() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = Host::new();
+    let env = cloud_env(&s3);
+    let koto_dir = host.home.join(".koto");
+    std::fs::create_dir_all(&koto_dir).unwrap();
+    std::fs::write(koto_dir.join("config.toml"), "[retention]\nkeep = \"1s\"\n").unwrap();
+    for name in ["t", "u"] {
+        let init = host.koto(&["init", name, "--template", "demo.md"], &env);
+        assert!(init.status.success(), "init {name}: {}", describe(&init));
+    }
+    let done = host.koto(
+        &[
+            "next",
+            "t",
+            "--no-cleanup",
+            "--with-data",
+            r#"{"choice":"go"}"#,
+        ],
+        &env,
+    );
+    assert!(done.status.success(), "next t: {}", describe(&done));
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    // Without the flag: refused, nothing removed.
+    let before = snapshot(&host.sessions());
+    let out = host.koto(&["session", "prune", "--apply", "--all"], &[]);
+    assert_refused("prune", &out, "t", local());
+    assert_same("prune", &before, &snapshot(&host.sessions()));
+
+    // `--offline` is a usage error on prune.
+    let out = host.koto(&["--offline", "session", "prune", "--apply", "--all"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    assert_same("prune --offline", &before, &snapshot(&host.sessions()));
+
+    // The preview lists `t` for removal, keeps `u` (it runs), and names
+    // the exception.
+    s3.clear_requests();
+    let preview = host.koto(
+        &["--allow-store-mismatch", "session", "prune", "--all"],
+        &[],
+    );
+    assert!(preview.status.success(), "{}", describe(&preview));
+    let v: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let removes: Vec<&str> = v["remove"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert_eq!(removes, vec!["t"], "{v}");
+    assert!(
+        v["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["name"] == "u"),
+        "{v}"
+    );
+    assert_eq!(
+        v["store_exceptions"],
+        serde_json::json!([{
+            "session": "t",
+            "recorded": {"kind": "cloud", "bucket": BUCKET},
+            "resolved": {"kind": "local"},
+        }]),
+        "{v}"
+    );
+
+    let out = host.koto(
+        &[
+            "--allow-store-mismatch",
+            "session",
+            "prune",
+            "--apply",
+            "--all",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", describe(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["store_exceptions"][0]["session"], "t", "{v}");
+    assert!(!host.session_dir("t").exists(), "t is removed here");
+    assert!(host.session_dir("u").exists(), "u is kept");
+    assert!(s3.requests().is_empty(), "{:?}", s3.requests());
+}

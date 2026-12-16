@@ -66,6 +66,25 @@ pub(crate) const BATCH_MARKER: &str = "batch-open.json";
 /// Nanoseconds since the Unix epoch, which sets one writer's batch-open
 /// marker apart from another's ([`CloudBackend::clear_unopened_batch`]
 /// deletes only a marker whose bytes it wrote).
+/// Whether this process sends no request for session `id`: `koto
+/// --offline`, or `--allow-store-mismatch` on a session of another store
+/// ([`crate::session::store_context::offline_for`]). Its writes are kept on
+/// this host and owed, for the next command without the flag to push.
+fn offline(id: &str) -> bool {
+    crate::session::store_context::offline_for(id)
+}
+
+/// Refuse a request in a process that sends none (`koto --offline`, or
+/// `--allow-store-mismatch` on a session of another store): the paths a
+/// write takes return before they get here, and this keeps one that
+/// doesn't from sending anything.
+fn refuse_if_offline() -> anyhow::Result<()> {
+    if crate::session::store_context::offline() {
+        anyhow::bail!("no request is sent to the bucket under --offline");
+    }
+    Ok(())
+}
+
 fn marker_nonce() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -760,6 +779,11 @@ impl CloudBackend {
             return Ok(());
         }
         self.local_guard(id)?;
+        // `--offline` or `--allow-store-mismatch`: no request, and the
+        // settle a later command makes checks the bucket before it pushes.
+        if offline(id) {
+            return Ok(());
+        }
         // A marker under this prefix belongs to another workspace's session
         // of the same name, not to `id`'s local copy (koto#457).
         if self.home_prefix(id).is_err() {
@@ -991,6 +1015,18 @@ impl CloudBackend {
     /// the session's own when not.
     fn check_located_with(&self, id: &str, pull: bool) -> anyhow::Result<()> {
         self.local_guard(id)?;
+        // No request under `--offline` or `--allow-store-mismatch`: this
+        // host's copy is the one written, or there is none to write.
+        if offline(id) {
+            if !self.local.exists(id) {
+                anyhow::bail!(
+                    "session '{}' has no copy on this host, and the command runs with no \
+                     request to the bucket",
+                    id
+                );
+            }
+            return Ok(());
+        }
         let home = self.home_prefix(id).map_err(anyhow::Error::new)?;
         if self.probes.read_only {
             return Ok(());
@@ -2242,6 +2278,9 @@ impl CloudBackend {
         if self.stamp(id).is_some_and(|s| s.indexed) {
             return Ok(true);
         }
+        if offline(id) {
+            return Ok(false);
+        }
         self.write_entry(id, &self.home(id))
     }
 
@@ -2340,6 +2379,7 @@ impl CloudBackend {
     fn put_state(&self, id: &str, data: &[u8]) -> anyhow::Result<()> {
         let key = self.state_key(id);
         self.refuse_if_read_only(&format!("S3 PUT of {}", key))?;
+        refuse_if_offline()?;
         let indexed = self.ensure_indexed(id)?;
         // A copy the session's successor fenced refuses the push as
         // `session_superseded`, not as a conflict to resolve, and one a
@@ -2439,6 +2479,11 @@ impl CloudBackend {
         }
         let home = self.home(id);
         let dir = self.local.session_dir(id);
+        if offline(id) {
+            // Owed, with no request: the next push writes it.
+            mark_summary_owed(&dir);
+            return;
+        }
         let Some(summary) =
             SessionSummary::build(id, &home, data, &dir, state_etag.unwrap_or_default())
         else {
@@ -2972,6 +3017,11 @@ impl CloudBackend {
     /// [`CloudBackend::strict_push_state`] before its error is typed.
     fn strict_push_state_untyped(&self, id: &str) -> anyhow::Result<()> {
         self.local_guard(id)?;
+        // Kept here and owed, with no request (`--offline`).
+        if offline(id) {
+            owed::mark_failed(&self.local.session_dir(id), OwedClass::StateLog);
+            return Ok(());
+        }
         // An open batch is pushed whole, from any process: a state file
         // pushed on its own would name keys the bucket doesn't hold, and a
         // caller of `ensure_pushed` needs the bucket to have everything,
@@ -3090,6 +3140,11 @@ impl CloudBackend {
             template_path,
             &session_dir,
         );
+        if offline(id) {
+            // Kept here and owed, with no request.
+            owed::mark_failed(&session_dir, OwedClass::Template);
+            return Ok(());
+        }
         let seen = owed::pending(&session_dir, OwedClass::Template);
         let result = std::fs::read(&path)
             .with_context(|| format!("reading compiled template {}", path))
@@ -3190,6 +3245,10 @@ impl CloudBackend {
         id: &str,
         held: Option<&crate::engine::persistence::HeldLogLock>,
     ) -> anyhow::Result<()> {
+        // This host's copy is the one written, with no request.
+        if offline(id) {
+            return Ok(());
+        }
         let own_tick = self.ticks(id);
         // The tick pulls its own session once. From then on the writes it
         // and its commands make wait in its batch, and the local copy is
@@ -4517,6 +4576,10 @@ impl CloudBackend {
     /// [`PROBE_DEADLINE`] (koto#605). Any failure, no answer in time
     /// included, reads as absent.
     fn s3_session_exists(&self, id: &str) -> bool {
+        // `koto --offline init` asks nothing: the name is taken as free.
+        if offline(id) {
+            return false;
+        }
         let key = self.state_key(id);
         let bucket = self.probe_bucket();
         let run = LookupRun::new(self.probes.limits);
@@ -4530,6 +4593,7 @@ impl CloudBackend {
     /// through a context add or remove, which refuse first.
     fn delete_object(&self, key: &str) -> anyhow::Result<()> {
         self.refuse_if_read_only(&format!("S3 DELETE of {}", key))?;
+        refuse_if_offline()?;
         self.bucket
             .delete_object(key)
             .map(|_| ())
@@ -4539,6 +4603,7 @@ impl CloudBackend {
     /// Wrapper around `bucket.put_object` that returns a Result.
     fn put_object(&self, key: &str, data: &[u8]) -> anyhow::Result<()> {
         self.refuse_if_read_only(&format!("S3 PUT of {}", key))?;
+        refuse_if_offline()?;
         self.bucket
             .put_object(key, data)
             .with_context(|| format!("S3 PUT failed for key: {}", key))?;
@@ -5526,6 +5591,20 @@ impl CloudBackend {
         // Only the local guard, which a same-host import's other side trips.
         self.local_guard(id)?;
 
+        // What this host owed before the resolve: either side winning whole
+        // settles it, so each class is confirmed below unless a write marked
+        // it again since.
+        let dir = self.local.session_dir(id);
+        let settled = [
+            OwedClass::StateLog,
+            OwedClass::ContextManifest,
+            OwedClass::VersionRecord,
+        ];
+        let seen: Vec<_> = settled
+            .iter()
+            .map(|class| (*class, owed::pending(&dir, *class)))
+            .collect();
+
         let local_path = self.local_version_path(id);
         let local = self.load_or_create_local_version(id)?;
         let remote = self
@@ -5569,7 +5648,11 @@ impl CloudBackend {
         // its writes went up with the rest of the local copy, or the remote
         // replaced them. Only now, so a resolution that fails part way
         // leaves the batch, and its marker, for the next flush.
-        self.discard_batch(id)
+        self.discard_batch(id)?;
+        for (class, mark) in seen {
+            owed::confirm(&dir, class, mark);
+        }
+        Ok(())
     }
 
     /// Make the bucket hold `id` exactly as this host's local copy has it:
@@ -6230,6 +6313,12 @@ impl SessionBackend for CloudBackend {
         // A workspace whose copy was imported on this host must not delete
         // the imported session that now holds the name.
         self.local_guard(id)?;
+        // A session of another store that `koto session prune
+        // --allow-store-mismatch` removes: this host's copy only, with no
+        // request to a bucket that isn't the session's.
+        if offline(id) {
+            return self.local.cleanup(id);
+        }
         // Its own back-reference first, while its local copy still says
         // which one it is.
         self.drop_own_backref(id);
@@ -6648,6 +6737,11 @@ impl SessionBackend for CloudBackend {
     }
 
     fn bucket_pin(&self, id: &str, local_pin_id: Option<&str>) -> crate::session::pin::BucketPin {
+        // No request for a session this process sends none for: its local
+        // pin is the one read.
+        if offline(id) {
+            return crate::session::pin::BucketPin::NotApplicable;
+        }
         self.bucket_pin_of(id, local_pin_id)
     }
 
