@@ -1201,3 +1201,31 @@ fn a_tick_whose_push_finds_a_migration_marker_fails_with_the_refusal() {
         describe(&out)
     );
 }
+
+/// A context removal whose manifest the bucket doesn't confirm keeps the
+/// version record owed: the bucket's record must not say this host's
+/// version is synced while its manifest still names the removed key.
+#[test]
+fn a_context_remove_whose_manifest_fails_keeps_the_version_record_owed() {
+    let f = Fixture::new();
+    f.init("s");
+    f.ok(&["context", "add", "s", "gone.md", "--from-file", "note.txt"]);
+    let version_before = f.s3.object(&f.key("s", "version.json"));
+    f.s3.fail("PUT", &f.key("s", "ctx/manifest.json"), 500);
+    f.s3.clear_requests();
+    let out = f.koto(&["context", "remove", "s", "gone.md"]);
+    assert_push_owed(
+        &out,
+        true,
+        &[
+            class(OwedClass::ContextManifest),
+            class(OwedClass::VersionRecord),
+        ],
+    );
+    let version_puts: Vec<String> = all_requests(&f.s3)
+        .into_iter()
+        .filter(|r| r.starts_with("PUT ") && r.ends_with("/version.json"))
+        .collect();
+    assert!(version_puts.is_empty(), "{version_puts:?}");
+    assert_eq!(f.s3.object(&f.key("s", "version.json")), version_before);
+}
