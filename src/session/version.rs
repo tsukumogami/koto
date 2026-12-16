@@ -9,8 +9,11 @@
 //! the last known sync base to determine whether a push is safe, whether
 //! a pull is needed first, or whether both machines have diverged (conflict).
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -51,15 +54,162 @@ impl SessionVersion {
         Ok(Some(version))
     }
 
-    /// Write this version to a JSON file, creating parent directories if needed.
+    /// Write this version to a JSON file, creating parent directories if
+    /// needed. Written beside the file and renamed over it, so a reader
+    /// never sees half a record and a writer stopped part way leaves the
+    /// old one.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if cfg!(debug_assertions) && std::env::var_os(VERSION_SAVE_FAULT_ENV).is_some() {
+            anyhow::bail!(
+                "writing version file: {}: failed by {}",
+                path.display(),
+                VERSION_SAVE_FAULT_ENV
+            );
         }
+        fs::create_dir_all(parent)?;
         let data = serde_json::to_string_pretty(self)?;
-        fs::write(path, data)
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("writing version file: {}", path.display()))?;
+        std::io::Write::write_all(&mut tmp, data.as_bytes())
+            .with_context(|| format!("writing version file: {}", path.display()))?;
+        tmp.persist(path)
+            .map_err(|e| e.error)
             .with_context(|| format!("writing version file: {}", path.display()))?;
         Ok(())
+    }
+}
+
+/// How long a command waits for another koto process on this host to
+/// release a session's version lock before it fails as locked: the wait the
+/// state log's lock uses.
+pub const VERSION_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// The environment variable a debug build reads for a shorter
+/// [`VERSION_LOCK_WAIT`], in milliseconds, so a test of the refusal doesn't
+/// wait ten seconds.
+const VERSION_LOCK_WAIT_ENV: &str = "KOTO_TEST_VERSION_LOCK_WAIT_MS";
+
+/// The environment variable that makes a debug build's [`SessionVersion::save`]
+/// fail, so a test can reach a failed version save: the save replaces the
+/// file by rename, so a read-only record no longer makes it fail.
+const VERSION_SAVE_FAULT_ENV: &str = "KOTO_TEST_VERSION_SAVE_FAULT";
+
+fn version_lock_wait() -> Duration {
+    if cfg!(debug_assertions) {
+        if let Some(ms) = std::env::var(VERSION_LOCK_WAIT_ENV)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            return Duration::from_millis(ms);
+        }
+    }
+    VERSION_LOCK_WAIT
+}
+
+/// A session's version lock was held by another process past the bounded
+/// wait. Nothing was written or sent under it.
+#[derive(Debug)]
+pub struct VersionLocked {
+    path: PathBuf,
+    waited: Duration,
+}
+
+impl std::fmt::Display for VersionLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the session's version record is locked: another koto process holds {} \
+             (waited {} ms); nothing was written, run the command again",
+            self.path.display(),
+            self.waited.as_millis()
+        )
+    }
+}
+
+impl std::error::Error for VersionLocked {}
+
+/// The open lock files this process holds, by path, each with how many
+/// [`VersionLock`] guards share it. A `flock` taken twice through two file
+/// descriptors in one process waits on itself, so a nested taker shares the
+/// outer one's lock instead.
+fn held() -> &'static Mutex<HashMap<PathBuf, (fs::File, usize)>> {
+    static HELD: OnceLock<Mutex<HashMap<PathBuf, (fs::File, usize)>>> = OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// An exclusive hold on a session's version record (`version.lock` beside
+/// `version.json`): read the local record, read the bucket's, move the
+/// local one, push, and mark it synced, all under one hold, so two commands
+/// on this host never interleave those steps. It is the last lock any path
+/// takes: after the state log's append lock, the manifest lock and the
+/// batch lock. Released when the last guard for the path drops.
+#[must_use = "the version lock is released when the guard drops"]
+pub struct VersionLock {
+    path: PathBuf,
+}
+
+impl VersionLock {
+    /// Take the version lock in `session_dir`, waiting at most the bounded
+    /// wait for another process to release it ([`VersionLocked`] after).
+    /// A process already holding it gets another guard on the same hold.
+    pub fn acquire(session_dir: &Path) -> Result<Self> {
+        let path = session_dir.join("version.lock");
+        let mut held = held().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, count)) = held.get_mut(&path) {
+            *count += 1;
+            return Ok(VersionLock { path });
+        }
+        fs::create_dir_all(session_dir)
+            .with_context(|| format!("creating {}", session_dir.display()))?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("opening the version lock {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let started = Instant::now();
+            if let Err(e) = crate::engine::jsonl_append::lock_exclusive(
+                file.as_raw_fd(),
+                Some(version_lock_wait()),
+                started,
+            ) {
+                if crate::engine::jsonl_append::lock_timeout(&e).is_some() {
+                    return Err(VersionLocked {
+                        path,
+                        waited: started.elapsed(),
+                    }
+                    .into());
+                }
+                return Err(e.context(format!("locking {}", path.display())));
+            }
+        }
+        held.insert(path.clone(), (file, 1));
+        Ok(VersionLock { path })
+    }
+}
+
+impl Drop for VersionLock {
+    fn drop(&mut self) {
+        let mut held = held().lock().unwrap_or_else(|e| e.into_inner());
+        let last = match held.get_mut(&self.path) {
+            Some((_, count)) => {
+                *count -= 1;
+                *count == 0
+            }
+            None => false,
+        };
+        if last {
+            // Closing the file releases the flock.
+            held.remove(&self.path);
+        }
     }
 }
 
@@ -729,5 +879,34 @@ mod tests {
         let (name, warnings) = resolve_machine_name(None, Some(&toml::Value::Integer(5)), host);
         assert_eq!(name, "build-vm");
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn save_replaces_the_record_whole_and_leaves_no_temporary_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("version.json");
+        let mut v = SessionVersion::new("m".to_string());
+        v.save(&path).unwrap();
+        v.version = 7;
+        v.save(&path).unwrap();
+        assert_eq!(SessionVersion::load(&path).unwrap(), Some(v));
+        let names: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["version.json"]);
+    }
+
+    #[test]
+    fn the_version_lock_is_shared_within_a_process_and_released_by_the_last_guard() {
+        let tmp = TempDir::new().unwrap();
+        let outer = VersionLock::acquire(tmp.path()).unwrap();
+        // A nested taker shares the hold instead of waiting on itself.
+        let inner = VersionLock::acquire(tmp.path()).unwrap();
+        drop(inner);
+        let path = tmp.path().join("version.lock");
+        assert!(held().lock().unwrap().contains_key(&path));
+        drop(outer);
+        assert!(!held().lock().unwrap().contains_key(&path));
     }
 }

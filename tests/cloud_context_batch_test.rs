@@ -942,18 +942,14 @@ fn a_batch_a_live_write_is_opening_is_left_to_it() {
 /// (koto#381).
 #[test]
 fn a_failed_first_version_save_still_flushes_into_a_conflict() {
-    // SAFETY: a plain syscall with no arguments.
-    if unsafe { libc::geteuid() } == 0 {
-        eprintln!("skipped: root writes a read-only version file anyway");
-        return;
-    }
     let other = br#"{"version":9,"last_sync_base":9,"machine_id":"otherhost"}"#;
     let s3 = FakeS3::start(BUCKET);
     let a = Host::new(&s3);
     let version_path = a.session_dir().join("version.json");
+    // The version record is replaced by rename, so a read-only file no
+    // longer fails its save: the debug build's fault seam does.
     a.init(&format!(
-        "set -e\nchmod a-w {v}\nprintf one | koto context add {NAME} one.md\nchmod u+w {v}",
-        v = version_path.display()
+        "set -e\nprintf one | KOTO_TEST_VERSION_SAVE_FAULT=1 koto context add {NAME} one.md"
     ));
     assert!(a.add("base.md", b"base").ok());
     let before = std::fs::read(&version_path).unwrap();

@@ -288,7 +288,11 @@ What to do:
 4. When `applied` is `false`, this command changed nothing: an earlier write is still owed and couldn't be pushed first. Flush, then run the command again.
 5. If the flush keeps failing, tell the user (`credentials_rejected` needs new credentials, not a retry).
 
-`code: "session_conflict"` means another host wrote the bucket's copy since this host read it. Same fields, with `resolve_command` in place of `push_command`. Don't flush or resubmit; escalate so a person runs `koto session resolve <name> --keep local` or `--keep remote`.
+`code: "session_conflict"` means another host wrote the bucket's copy since this host read it. Same fields, with `resolve_command` in place of `push_command`. Don't flush or resubmit; escalate so a person runs `koto session resolve <name> --keep local` or `--keep remote`. A conflict found before the write landed comes with `applied: false`: nothing of the command happened.
+
+A `push_owed` can also come from a write whose check of the bucket couldn't be answered (its version record or migration marker unreadable): the write is on this host (`applied: true`) and nothing was sent. Handle it as above.
+
+A command that fails saying the session's version record is locked waited more than ten seconds for another koto process on this host to finish updating it, and wrote nothing. Run it again.
 
 The summary, the name-index entry and pin records are optional: failing to push them never fails a command. `koto status <name>` lists them, with anything else owed, under `owed`, and sends no write.
 

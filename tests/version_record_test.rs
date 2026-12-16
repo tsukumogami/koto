@@ -345,6 +345,9 @@ fn a_failed_context_object_leaves_the_version_unsynced() {
 fn an_unreadable_bucket_version_withholds_every_write() {
     let f = Fixture::new();
     f.init("s");
+    // The first tick puts the record the next one reads.
+    f.ok(&["next", "s", "--with-data", STAY]);
+    assert!(f.bucket_version("s").is_some(), "the bucket holds a record");
     let before = f.local_log("s");
     f.s3.fail("GET", &f.key("s", "version.json"), 500);
     f.s3.clear_requests();
@@ -365,9 +368,19 @@ fn an_unreadable_bucket_version_withholds_every_write() {
 fn a_bucket_version_that_answers_404_is_a_first_push() {
     let f = Fixture::new();
     f.init("s");
+    // Listed, so the record's GET is sent, and answers 404.
+    f.ok(&["next", "s", "--with-data", STAY]);
     f.s3.fail("GET", &f.key("s", "version.json"), 404);
+    f.s3.clear_requests();
     let out = f.next("s", STAY);
     assert!(out.status.success(), "{}", describe(&out));
+    assert!(
+        f.s3.requests()
+            .iter()
+            .any(|r| r.method == "GET" && r.key.ends_with("/version.json")),
+        "the record's GET was sent"
+    );
+    assert!(synced(&f.local_version("s")), "{}", f.local_version("s"));
 }
 
 #[test]
@@ -405,12 +418,24 @@ fn a_bucket_version_ahead_and_not_derived_refuses_before_the_write() {
 fn a_failing_migration_marker_listing_withholds_every_write() {
     let f = Fixture::new();
     f.init("s");
+    // The session's listing is where a write looks for the marker before it
+    // writes; the flush lists the marker's own key again later.
+    f.s3.fail("LIST", &f.key("s", ""), 500);
     f.s3.fail("LIST", &f.key("s", "migrated.json"), 500);
     f.s3.clear_requests();
     let out = f.next("s", STAY);
     assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
     assert_eq!(only_object(&out)["code"], "push_owed");
-    assert_eq!(f.write_requests(), Vec::<String>::new());
+    assert_eq!(
+        f.write_requests(),
+        Vec::<String>::new(),
+        "{:#?}; {}",
+        f.s3.requests()
+            .iter()
+            .map(|r| format!("{} {} {:?}", r.method, r.key, r.list_prefix))
+            .collect::<Vec<_>>(),
+        describe(&out)
+    );
 }
 
 #[test]

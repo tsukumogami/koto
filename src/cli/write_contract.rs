@@ -459,10 +459,15 @@ fn check() -> Option<serde_json::Value> {
         }
     }
     let owed = owed::owed(&dir);
+    let base = dir.parent().map(PathBuf::from).unwrap_or_default();
     if !owed::any_required(&owed) {
+        // A conflict noted with nothing owed was met before the write
+        // landed (the version check runs first), so nothing was applied.
+        if noted_push_failure(&session) == Some(NotedPush::Conflict) {
+            return Some(push_object(&session, &base, false, None, &owed));
+        }
         return None;
     }
-    let base = dir.parent().map(PathBuf::from).unwrap_or_default();
     Some(push_object(&session, &base, true, None, &owed))
 }
 

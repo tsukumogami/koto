@@ -814,8 +814,22 @@ impl CloudBackend {
                         Err(e) => (Err(e), true),
                     }
                 };
+                // A listing that failed confirms nothing: a write after a
+                // read that met the failure asks again.
+                let confirmed = confirmed && checked.is_ok();
                 let answer = match checked {
                     Ok(answer) => answer,
+                    // Before a write the answer is unknown, not "no
+                    // marker": the write is kept here and nothing is sent,
+                    // as for a version record that can't be read.
+                    Err(e) if write => {
+                        self.withhold_pushes(
+                            id,
+                            &e,
+                            "the migration check couldn't list the bucket",
+                        );
+                        None
+                    }
                     Err(e) => {
                         eprintln!(
                             "warning: cloud sync: migration check failed: {}",
@@ -3384,6 +3398,13 @@ impl CloudBackend {
                 response.status_code()
             );
         }
+        // The ETag of the bytes fetched, not the one the listing showed: a
+        // push from another process on this host between the two leaves the
+        // listing's ETag naming bytes the bucket no longer holds, and a
+        // stamp on it would make this host's next push fail its condition.
+        let remote_etag = response_etag(&response)
+            .filter(|e| !e.is_empty())
+            .unwrap_or(remote_etag);
         // A home found any other way than as this directory's own holds the
         // session's copy only when it carries the local header's
         // `session_id` ([`copy_is_own`]).
@@ -4637,9 +4658,14 @@ impl CloudBackend {
         Ok(v)
     }
 
-    /// Fetch the remote SessionVersion from S3. Returns None if not found.
-    fn fetch_remote_version(&self, id: &str) -> Option<crate::session::version::SessionVersion> {
-        self.read_remote_version(id).ok().flatten()
+    /// The bucket's version record of `id`: `Ok(None)` when the bucket has
+    /// none (a first push), `Err` when the bucket couldn't be asked, which
+    /// leaves it unknown, never absent.
+    fn fetch_remote_version(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::session::version::SessionVersion>> {
+        self.read_remote_version(id)
     }
 
     /// The remote SessionVersion: `Ok(None)` when the bucket has none (or
@@ -4656,8 +4682,16 @@ impl CloudBackend {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
     }
 
-    /// Upload the local version.json to S3: the version record is owed
-    /// until the bucket confirms it ([`crate::session::owed`]).
+    /// Take `id`'s version lock ([`crate::session::version::VersionLock`]),
+    /// the last lock of any path.
+    fn lock_version(&self, id: &str) -> anyhow::Result<crate::session::version::VersionLock> {
+        crate::session::version::VersionLock::acquire(&self.local.session_dir(id))
+    }
+
+    /// Upload the local version.json to S3 as it is: the version record is
+    /// owed until the bucket confirms it ([`crate::session::owed`]). For a
+    /// record already marked synced here; [`CloudBackend::confirm_version`]
+    /// marks one synced.
     fn push_version(&self, id: &str) -> anyhow::Result<()> {
         let dir = self.local.session_dir(id);
         let seen = owed::pending(&dir, OwedClass::VersionRecord);
@@ -4672,39 +4706,87 @@ impl CloudBackend {
         result
     }
 
-    /// Check versions before a sync push. Returns Ok(()) if safe to proceed,
-    /// or an error describing the conflict.
+    /// Mark `id`'s local version record synced, once the bucket confirmed
+    /// the objects it describes: PUT the record with its base at its
+    /// version first, then save that here. A failed PUT leaves the local
+    /// record as it was, unsynced, and the record owed. No local record
+    /// sends nothing.
+    fn confirm_version(&self, id: &str) -> anyhow::Result<()> {
+        use crate::session::version::SessionVersion;
+
+        let _lock = self.lock_version(id)?;
+        let dir = self.local.session_dir(id);
+        let path = self.local_version_path(id);
+        let Some(mut version) = SessionVersion::load(&path)? else {
+            return Ok(());
+        };
+        let seen = owed::pending(&dir, OwedClass::VersionRecord);
+        version.last_sync_base = version.version;
+        let data = serde_json::to_vec_pretty(&version)?;
+        if let Err(e) = self.put_object(&self.version_key(id), &data) {
+            owed::mark_failed(&dir, OwedClass::VersionRecord);
+            return Err(e);
+        }
+        version.save(&path)?;
+        owed::confirm(&dir, OwedClass::VersionRecord, seen);
+        Ok(())
+    }
+
+    /// Check versions before a write and count it: under the version lock,
+    /// read this host's record and the bucket's, refuse a conflict, and
+    /// increment the local version. The caller marks the record synced with
+    /// [`CloudBackend::finalize_version_after_push`] once the bucket
+    /// confirmed what the write pushed.
     ///
-    /// On success, increments the local version counter. The caller must call
-    /// `finalize_version_after_push` after a successful S3 upload to update
-    /// `last_sync_base`.
+    /// The bucket's record is unknown, not absent, when it can't be read:
+    /// the write is counted and kept here, and every push of `id` in this
+    /// command is given up ([`CloudBackend::withhold_pushes`]), so the
+    /// command sends no write and fails as push-owed. A bucket ahead of this
+    /// host's base is a conflict whether or not this host moved since: a
+    /// push would write over what it lacks. A host with no local record
+    /// takes the bucket's as its base.
     pub fn check_and_increment_version(&self, id: &str) -> anyhow::Result<()> {
-        use crate::session::version::{check_sync, conflict_message, SyncCheck};
+        use crate::session::version::{
+            check_sync, conflict_message, get_or_create_machine_id, SessionVersion, SyncCheck,
+        };
 
-        let mut local = self.load_or_create_local_version(id)?;
-        let remote = self.fetch_remote_version(id);
-
+        let _lock = self.lock_version(id)?;
+        let path = self.local_version_path(id);
+        let existing = SessionVersion::load(&path)?;
+        let given_up = crate::session::store_context::push_given_up(id);
+        let remote = if given_up {
+            None
+        } else {
+            match self.fetch_remote_version(id) {
+                Ok(remote) => remote,
+                Err(e) => {
+                    self.withhold_pushes(id, &e, "the bucket's version record couldn't be read");
+                    None
+                }
+            }
+        };
+        let mut local = match existing {
+            Some(local) => local,
+            None => {
+                let mut local = SessionVersion::new(get_or_create_machine_id()?);
+                if let Some(remote) = &remote {
+                    local.version = remote.version;
+                    local.last_sync_base = remote.version;
+                }
+                local
+            }
+        };
+        // The bucket holds this host's own record at this version: a PUT
+        // went through and the local save after it didn't.
+        if let Some(remote) = &remote {
+            if remote.version == local.version && remote.machine_id == local.machine_id {
+                local.last_sync_base = local.version;
+            }
+        }
         match check_sync(&local, remote.as_ref()) {
-            SyncCheck::Safe => {
-                local.version += 1;
-                local.save(&self.local_version_path(id))?;
-                Ok(())
-            }
-            SyncCheck::RemoteNewer => {
-                // TODO: pull remote state first, then apply local op.
-                // For now, treat as safe and proceed.
-                local.version += 1;
-                local.save(&self.local_version_path(id))?;
-                Ok(())
-            }
-            SyncCheck::Conflict {
-                local_version,
-                remote_version,
-                local_machine,
-                remote_machine,
-            } => {
-                // Noted for the command, so a write it applied before this
-                // one was refused reports the conflict, not an outage.
+            SyncCheck::Safe => {}
+            SyncCheck::RemoteNewer | SyncCheck::Conflict { .. } => {
+                let remote = remote.as_ref().expect("a remote record to be ahead of");
                 crate::session::store_context::note_push_failure(
                     id,
                     &PushFailure::Conflict {
@@ -4714,62 +4796,74 @@ impl CloudBackend {
                 anyhow::bail!(
                     "{}",
                     conflict_message(
-                        local_version,
-                        remote_version,
-                        &local_machine,
-                        &remote_machine
+                        local.version,
+                        remote.version,
+                        &local.machine_id,
+                        &remote.machine_id
                     )
                 );
             }
         }
+        if crate::session::store_context::push_given_up(id) {
+            // Nothing of this write is sent: the record that counts it is
+            // owed with it, for the settle that pushes the write.
+            owed::mark(&self.local.session_dir(id), OwedClass::VersionRecord)?;
+        }
+        local.version += 1;
+        local.save(&path)?;
+        Ok(())
     }
 
-    /// Update `last_sync_base` to match the current version after a
-    /// successful push. Also uploads the updated version.json to S3.
-    ///
-    /// A failed upload is still a warning; it also leaves the version
-    /// record owed and returns the typed failure, which callers discard
-    /// for now. A local version that can't be saved is a warning that
-    /// leaves the record owed with nothing sent.
+    /// Treat what `id`'s bucket holds as unknown for the rest of this
+    /// command: note the failure, typed from `e`, and give up every push of
+    /// `id`, so the writes that follow are kept here and owed and no write
+    /// request is sent.
+    fn withhold_pushes(&self, id: &str, e: &anyhow::Error, what: &str) {
+        eprintln!(
+            "warning: cloud sync: {what}, so this write is kept on this host and nothing is \
+             sent: {}",
+            without_url_userinfo(&format!("{e:#}"))
+        );
+        let failure = PushFailure::Owed {
+            reason: PushReason::in_chain(e).unwrap_or(PushReason::Unreachable),
+            owed: owed::owed(&self.local.session_dir(id)),
+        };
+        crate::session::store_context::note_push_failure(id, &failure);
+        crate::session::store_context::give_up_pushes(id);
+    }
+
+    /// Mark `id`'s version record synced after the bucket confirmed the
+    /// objects it describes ([`CloudBackend::confirm_version`]). Only for a
+    /// push that was confirmed: after a failed one the record stays
+    /// unsynced, for the next push to count. A failed PUT leaves the record
+    /// owed and returns the typed failure, noted for the command.
     pub fn finalize_version_after_push(&self, id: &str) -> Result<(), PushFailure> {
-        let path = self.local_version_path(id);
-        if let Ok(Some(mut v)) = crate::session::version::SessionVersion::load(&path) {
-            v.last_sync_base = v.version;
-            if let Err(e) = v.save(&path) {
-                eprintln!("warning: failed to update version after sync: {}", e);
-                owed::mark_failed(&self.local.session_dir(id), OwedClass::VersionRecord);
-                return Ok(());
-            }
-            if let Err(e) = self.push_version(id) {
-                eprintln!("warning: failed to push version to S3: {}", e);
-                let failure = PushFailure::Owed {
-                    // A version file that couldn't be read sent nothing,
-                    // and the bucket lacks the record all the same.
-                    reason: PushReason::in_chain(&e).unwrap_or(PushReason::Unreachable),
-                    owed: owed::owed(&self.local.session_dir(id)),
-                };
-                crate::session::store_context::note_push_failure(id, &failure);
-                return Err(failure);
-            }
+        if let Err(e) = self.confirm_version(id) {
+            eprintln!("warning: failed to push version to S3: {:#}", e);
+            let failure = PushFailure::Owed {
+                // A version file that couldn't be read sent nothing, and
+                // the bucket lacks the record all the same.
+                reason: PushReason::in_chain(&e).unwrap_or(PushReason::Unreachable),
+                owed: owed::owed(&self.local.session_dir(id)),
+            };
+            crate::session::store_context::note_push_failure(id, &failure);
+            return Err(failure);
         }
         Ok(())
     }
 
-    /// The version check before a write: a conflict refuses the write, and
-    /// anything else that stops the check (the bucket unreachable, say) is
-    /// a warning and the write goes on, as it always has.
+    /// The version check before a write: a conflict, a bucket ahead of this
+    /// host, or a version lock held past its wait refuses the write before
+    /// it lands. A bucket whose record can't be read keeps the write here
+    /// with nothing sent ([`CloudBackend::check_and_increment_version`]).
+    /// Anything else that stops the check (the local record unreadable,
+    /// say) is a warning and the write goes on.
     fn version_guard(&self, id: &str) -> anyhow::Result<()> {
-        if crate::session::store_context::push_given_up(id) {
-            // No request after a failed push: the local version moves as
-            // it does for a remote that isn't newer, and the settle that
-            // pushes the write later checks the bucket's version first.
-            let mut local = self.load_or_create_local_version(id)?;
-            local.version += 1;
-            local.save(&self.local_version_path(id))?;
-            return Ok(());
-        }
         if let Err(e) = self.check_and_increment_version(id) {
-            if is_hard_sync_error(&e) {
+            if is_hard_sync_error(&e)
+                || e.downcast_ref::<crate::session::version::VersionLocked>()
+                    .is_some()
+            {
                 return Err(e);
             }
             eprintln!("warning: cloud sync: version check failed: {}", e);
@@ -4867,9 +4961,16 @@ impl CloudBackend {
     ) -> anyhow::Result<()> {
         self.refuse_if_read_only(&format!("appending to the log of '{}'", id))?;
         self.check_fence(id)?;
+        // Opening the batch runs the version check, which refuses a
+        // conflict before anything of this write lands or is marked owed.
+        let batch = if self.defers(id) {
+            self.open_batch(id)?
+        } else {
+            None
+        };
         self.mark_log_owed(id)?;
         if self.defers(id) {
-            if let Some((journal, lock)) = self.open_batch(id)? {
+            if let Some((journal, lock)) = batch {
                 let commit = self.local.commit_event_held(id, held, payload, timestamp)?;
                 drop(lock);
                 self.local.after_commit(id, payload, &commit);
@@ -5084,7 +5185,15 @@ impl CloudBackend {
         if crate::session::store_context::push_given_up(id) {
             return Ok(None);
         }
+        // A migration answer a read met as unknown is asked again for the
+        // write; still unknown, the write is kept here with nothing sent.
+        self.confirm_borrowed_migration_check(id)?;
         self.version_guard(id)?;
+        // The bucket's version or migration marker couldn't be read: the
+        // write is kept here, with no batch and no request.
+        if crate::session::store_context::push_given_up(id) {
+            return Ok(None);
+        }
         let marker = serde_json::json!({
             "session": id,
             "opened_at": crate::engine::types::now_iso8601(),
@@ -5304,8 +5413,11 @@ impl CloudBackend {
         if still(OwedClass::VersionRecord) {
             // The version record is listed beside every other required
             // class; only one the record names on its own needs a PUT here.
+            // The classes before it are confirmed by now, so the record
+            // that describes them is marked synced as it goes up.
             if owed::pending(&dir, OwedClass::VersionRecord).is_some() {
-                self.push_version(id).map_err(|e| self.push_failed(id, e))?;
+                self.confirm_version(id)
+                    .map_err(|e| self.push_failed(id, e))?;
             }
         }
         let left = owed::owed(&dir);
@@ -5398,6 +5510,10 @@ impl CloudBackend {
             return Err(anyhow::Error::new(migrated));
         }
 
+        // Held from the version check to the version PUT, so no other
+        // command on this host moves the record in between. Taken last,
+        // after the batch lock.
+        let _version_lock = self.lock_version(id)?;
         let version_path = self.local_version_path(id);
         let mut local = self.load_or_create_local_version(id)?;
         // An open batch holds writes the bucket lacks, so this side moved
@@ -5488,9 +5604,8 @@ impl CloudBackend {
                 .inspect_err(|_| owed::mark_failed(&session_dir, OwedClass::StateLog))?;
             owed::confirm(&session_dir, OwedClass::StateLog, log_seen);
         }
-        local.last_sync_base = local.version;
-        local.save(&version_path)?;
-        self.push_version(id)?;
+        // Marked synced here only once the bucket took the record.
+        self.confirm_version(id)?;
         let _ = in_parallel(&gone, |key| {
             if let Err(e) = self.delete_object(&ctx_key(key)) {
                 eprintln!(
@@ -5607,8 +5722,11 @@ impl CloudBackend {
 
         let local_path = self.local_version_path(id);
         let local = self.load_or_create_local_version(id)?;
+        // A bucket record that can't be read stops the resolve: a version
+        // chosen without it could land below the bucket's.
         let remote = self
             .fetch_remote_version(id)
+            .with_context(|| format!("reading the bucket's version record of '{}'", id))?
             .unwrap_or_else(|| SessionVersion::new("unknown".to_string()));
 
         let machine_id = get_or_create_machine_id()?;
@@ -6864,6 +6982,16 @@ impl CloudBackend {
             }
             return Err(e);
         }
+        // The session starts here with a record at version 0, so a bucket
+        // record ahead of it later is one this host's copy doesn't derive
+        // from, a conflict, rather than one a host with no record adopts.
+        if fresh && !self.local_version_path(id).exists() {
+            if let Err(e) = crate::session::version::get_or_create_machine_id().and_then(|m| {
+                crate::session::version::SessionVersion::new(m).save(&self.local_version_path(id))
+            }) {
+                eprintln!("warning: cloud sync: writing the version record of '{id}': {e:#}");
+            }
+        }
         let mut failed = None;
         if let Err(e) = self.strict_push_state(id) {
             print_state_push_error(&e);
@@ -7017,6 +7145,13 @@ impl CloudBackend {
             }
         }
         self.settle_batch(session)?;
+        // The version lock is held from the check to the version PUT, so
+        // another command on this host can't move the record in between.
+        // The check runs before the write: a conflict refuses it with
+        // nothing written, and a bucket whose record can't be read keeps
+        // the write here with nothing sent.
+        let _version_lock = self.lock_version(session)?;
+        self.version_guard(session)?;
         // Owed before it is written (koto#646): until the bucket confirms
         // the object, no manifest koto uploads names the key, whether this
         // process uploads it or another one pushes between this write and
@@ -7041,9 +7176,12 @@ impl CloudBackend {
         }
         write()?;
 
-        // Check version before pushing. Conflicts are hard errors;
-        // S3 connectivity failures are non-fatal (version check is skipped).
-        self.version_guard(session)?;
+        // The bucket's version couldn't be read, or an earlier push of this
+        // command failed: the key stays here, owed, and nothing is sent.
+        if crate::session::store_context::push_given_up(session) {
+            self.forget_remote_manifest(session);
+            return Ok(KeyPush::Withheld);
+        }
 
         let home = self.home(session);
         let withheld = sync::withheld_keys(&self.local, &home, session);
@@ -7076,8 +7214,17 @@ impl CloudBackend {
             self.forget_remote_manifest(session);
         }
 
-        // Update last_sync_base after successful push.
-        let _ = self.finalize_version_after_push(session);
+        // The record is marked synced only once the bucket confirmed the
+        // key. After a failed upload it stays unsynced and owed with the
+        // key, for the push that sends the key to confirm. A failed PUT of
+        // the record itself is noted for the command, which reports it.
+        if let KeyPush::Failed(_) = pushed {
+            if let Err(e) = owed::mark(&self.local.session_dir(session), OwedClass::VersionRecord) {
+                eprintln!("warning: cloud sync: {:#}", e);
+            }
+        } else {
+            let _ = self.finalize_version_after_push(session);
+        }
 
         Ok(pushed)
     }
@@ -7642,9 +7789,19 @@ impl ContextStore for CloudBackend {
             }
         }
         self.settle_batch(session)?;
+        // Checked before the local removal, under the version lock held to
+        // the version PUT, as a context add's write is.
+        let _version_lock = self.lock_version(session)?;
+        self.version_guard(session)?;
         let held_locally = self.local.ctx_exists(session, key);
         self.local.remove(session, key)?;
         forget_owed();
+        if crate::session::store_context::push_given_up(session) {
+            // Kept here: the manifest that drops the key is owed, and a
+            // later push sends it.
+            owed::mark(&self.local.session_dir(session), OwedClass::ContextManifest)?;
+            return Ok(());
+        }
 
         // A key neither copy has leaves nothing to delete or to drop from
         // the manifest: the removal is a no-op, as it is locally, and costs
@@ -7661,9 +7818,6 @@ impl ContextStore for CloudBackend {
         {
             return Ok(());
         }
-
-        // Check version before pushing deletion.
-        self.version_guard(session)?;
 
         sync::delete_context_key(
             &self.local,
