@@ -1113,3 +1113,62 @@ fn the_failure_objects_carry_no_credentials() {
         assert_no_credentials(what, &out, "session_conflict");
     }
 }
+
+/// A last tick under either exception flag reaches a terminal koto would
+/// remove the session after. Nothing is sent, so the bucket's copy can't be
+/// deleted, and the tick's own transition is owed: this host's copy is the
+/// only whole one, so it is kept and the answer says the removal wasn't
+/// confirmed. The session's own store finishes it later.
+#[test]
+fn a_last_tick_under_an_exception_flag_keeps_the_session() {
+    const OTHER: &str = "koto-push-owed-other";
+    for flag in ["--offline", "--allow-store-mismatch"] {
+        let f = Fixture::new();
+        f.prefix();
+        f.init("s");
+        f.ok(&["next", "s", "--with-data", GO]);
+        let other = FakeS3::start(OTHER);
+        let other_endpoint = other.endpoint();
+        let extra: Vec<(&str, &str)> = if flag == "--allow-store-mismatch" {
+            vec![
+                ("KOTO_SESSION_CLOUD_ENDPOINT", other_endpoint.as_str()),
+                ("KOTO_SESSION_CLOUD_BUCKET", OTHER),
+            ]
+        } else {
+            Vec::new()
+        };
+        f.s3.clear_requests();
+        let out = f.koto_on(&f.host, &[flag, "next", "s", "--with-data", GO], &extra);
+        assert!(out.status.success(), "{flag}: {}", describe(&out));
+        let object = only_object(&out);
+        assert_eq!(object["state"], "done", "{flag}: {object}");
+        assert_eq!(
+            object["retention"],
+            serde_json::json!({"retained": true, "reason": "removal_unconfirmed"}),
+            "{flag}: {object}"
+        );
+        let dir = Fixture::session_dir_on(&f.host, "s");
+        assert!(dir.join("koto-s.state.jsonl").is_file(), "{flag}: removed");
+        assert!(
+            f.owed("s").contains(&class(OwedClass::StateLog)),
+            "{flag}: {:?}",
+            f.owed("s")
+        );
+        assert!(f.bucket_log("s").is_some(), "{flag}");
+        assert!(
+            all_requests(&f.s3).is_empty(),
+            "{flag}: {:#?}",
+            f.s3.requests()
+        );
+        assert!(
+            all_requests(&other).is_empty(),
+            "{flag}: {:#?}",
+            all_requests(&other)
+        );
+
+        // The session's own store pushes what is owed, then removes it.
+        let flushed = f.koto(&["session", "flush", "s"]);
+        assert!(flushed.status.success(), "{flag}: {}", describe(&flushed));
+        assert_eq!(f.bucket_log("s"), Some(f.local_log("s")), "{flag}");
+    }
+}
