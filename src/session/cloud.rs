@@ -8071,19 +8071,35 @@ impl ContextStore for CloudBackend {
         let _version_lock = self.lock_version(session)?;
         self.version_guard(session)?;
         let held_locally = self.local.ctx_exists(session, key);
+        // The manifest that drops the key is owed before the key leaves
+        // this host, as an add's is before its write: a process stopped
+        // between the removal and the manifest's upload leaves it listed,
+        // so a later push sends it rather than finding every key synced. A
+        // mark that can't be written refuses the removal.
+        let dir = self.local.session_dir(session);
+        let owed_before = owed::pending(&dir, OwedClass::ContextManifest);
+        if dir.is_dir() {
+            owed::mark(&dir, OwedClass::ContextManifest).with_context(|| {
+                format!(
+                    "recording the manifest of '{}' as owed to the bucket before removing '{}'",
+                    session, key
+                )
+            })?;
+        }
+        let marked = owed::pending(&dir, OwedClass::ContextManifest);
         self.local.remove(session, key)?;
         forget_owed();
         if crate::session::store_context::push_given_up(session) {
             // Kept here: the manifest that drops the key is owed, and a
             // later push sends it.
-            owed::mark(&self.local.session_dir(session), OwedClass::ContextManifest)?;
             return Ok(());
         }
 
         // A key neither copy has leaves nothing to delete or to drop from
         // the manifest: the removal is a no-op, as it is locally, and costs
         // the one manifest read that says so. A manifest that can't be read
-        // goes the long way round.
+        // goes the long way round. The mark this removal made is taken back;
+        // one an earlier command left stays.
         if !held_locally
             && sync::remote_key_exists(
                 &self.bucket,
@@ -8093,6 +8109,9 @@ impl ContextStore for CloudBackend {
                 &self.manifest_cache,
             ) == Some(false)
         {
+            if owed_before.is_none() {
+                owed::confirm(&dir, OwedClass::ContextManifest, marked);
+            }
             return Ok(());
         }
 
