@@ -1003,3 +1003,112 @@ fn the_flags_on_a_verb_that_doesnt_take_them_are_a_usage_error() {
     let out = f.koto(&["--allow-store-mismatch", "session", "prune", "--all"]);
     assert_ne!(out.status.code(), Some(2), "{}", describe(&out));
 }
+
+/// Asserts `out`'s stdout, one failure object with `code`, carries nothing
+/// credential-shaped (an access key id, a secret, a signed query's parts, a
+/// URL with user info) and names neither exception flag as a next step.
+fn assert_no_credentials(what: &str, out: &std::process::Output, code: &str) {
+    let object = only_object(out);
+    assert_eq!(object["code"], code, "{what}: {}", describe(out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let shapes = [
+        r"AKIA[0-9A-Z]{12,}",
+        r"(?i)secret",
+        r"(?i)access-key",
+        r"Signature=",
+        r"Credential=",
+        r"(?i)x-amz-",
+        r#"://[^/\s"]*@"#,
+        r"--offline",
+        r"--allow-store-mismatch",
+    ];
+    for shape in shapes {
+        let re = regex::Regex::new(shape).unwrap();
+        assert!(
+            !re.is_match(&text),
+            "{what}: stdout matches {shape:?}: {text}"
+        );
+    }
+}
+
+/// The `push_owed`, `session_conflict` and `store_mismatch` objects carry no
+/// credential-shaped string, whatever went wrong with the bucket: a 403, a
+/// reply that never comes, a TLS failure, a name that doesn't resolve, and
+/// an endpoint URL that carries credentials of its own. The cause goes to
+/// stderr; stdout is fixed text and the session's own fields.
+///
+/// A conflict needs a bucket that answers, so `session_conflict` is checked
+/// on the endpoints that do: the plain one and the one whose URL carries
+/// credentials.
+#[test]
+fn the_failure_objects_carry_no_credentials() {
+    const OTHER: &str = "koto-push-owed-other";
+    let f = Fixture::new();
+    let plain = f.s3.endpoint();
+    let port = plain.rsplit(':').next().unwrap().to_string();
+    let credentialed = format!(
+        "http://AKIAIOSFODNN7EXAMPLE:wJalrXUtnFEMIK7MDENGbPxRfiCYsecretKEY@127.0.0.1:{port}"
+    );
+    let tls = plain.replacen("http://", "https://", 1);
+    let unresolvable = "http://koto-push-owed.invalid:9000".to_string();
+
+    // Each mode: a name, the endpoint, and the fault the bucket shows.
+    type Fault = fn(&Fixture, &str);
+    let modes: Vec<(&str, String, Fault)> = vec![
+        ("a 403", plain.clone(), |f, _| f.s3.fail_writes(403)),
+        ("a timeout", plain.clone(), |f, name| {
+            f.s3.stall("PUT", &f.log_key(name), std::time::Duration::from_secs(120))
+        }),
+        ("a TLS failure", tls, |_, _| {}),
+        ("a name that doesn't resolve", unresolvable, |_, _| {}),
+        (
+            "an endpoint with credentials",
+            credentialed.clone(),
+            |f, _| f.s3.fail_writes(500),
+        ),
+    ];
+    for (i, (what, endpoint, fault)) in modes.into_iter().enumerate() {
+        let name = format!("c{i}");
+        f.init(&name);
+        fault(&f, &name);
+        let env = [("KOTO_SESSION_CLOUD_ENDPOINT", endpoint.as_str())];
+        let out = f.koto_on(&f.host, &["next", &name, "--with-data", GO], &env);
+        assert_no_credentials(what, &out, "push_owed");
+
+        // The same endpoint, with another bucket: refused before any
+        // request.
+        let out = f.koto_on(
+            &f.host,
+            &["next", &name, "--with-data", GO],
+            &[
+                ("KOTO_SESSION_CLOUD_ENDPOINT", endpoint.as_str()),
+                ("KOTO_SESSION_CLOUD_BUCKET", OTHER),
+            ],
+        );
+        assert_no_credentials(what, &out, "store_mismatch");
+        f.s3.clear_faults();
+    }
+
+    for (what, endpoint) in [
+        ("the plain endpoint", plain),
+        ("an endpoint with credentials", credentialed),
+    ] {
+        let name = format!("k{}", what.len());
+        f.init(&name);
+        let other = f.other_host(&format!("b{}", what.len()));
+        let pulled = f.koto_on(
+            &other,
+            &["session", "resolve", &name, "--keep", "remote"],
+            &[],
+        );
+        assert!(pulled.status.success(), "{}", describe(&pulled));
+        let moved = f.koto_on(&other, &["next", &name, "--with-data", STAY], &[]);
+        assert!(moved.status.success(), "{}", describe(&moved));
+        let out = f.koto_on(
+            &f.host,
+            &["next", &name, "--with-data", GO],
+            &[("KOTO_SESSION_CLOUD_ENDPOINT", endpoint.as_str())],
+        );
+        assert_no_credentials(what, &out, "session_conflict");
+    }
+}
