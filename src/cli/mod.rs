@@ -1264,9 +1264,20 @@ pub enum SessionCommand {
     /// resolved, the sessions directory can't be listed, or a session's
     /// header can't be read. Reads this host's sessions directory only,
     /// under either backend, and writes nothing.
+    ///
+    /// A running session's line reads `has an unfinished run; release it
+    /// with koto cancel <name>`.
     Needed {
         /// The directory to judge
         path: String,
+
+        /// Say the path's owner has ended: a running session that is
+        /// readable, and whose lineage was fully read, no longer keeps the
+        /// path. Everything that can't be read still keeps it, with the
+        /// same line. A workspace manager passes it once it has read every
+        /// session mapped to the path as gone.
+        #[arg(long)]
+        owner_ended: bool,
     },
 
     /// Audit, declare or revoke the cloud bucket's name index.
@@ -3353,8 +3364,8 @@ pub fn run(app: App) -> Result<()> {
             Ok(())
         }
         Command::Session {
-            subcommand: SessionCommand::Needed { path },
-        } => session::handle_needed(&path),
+            subcommand: SessionCommand::Needed { path, owner_ended },
+        } => session::handle_needed(&path, owner_ended),
         Command::Session {
             subcommand: SessionCommand::Index { action },
         } => session_index::handle(action),
