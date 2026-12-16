@@ -3016,6 +3016,10 @@ impl CloudBackend {
                 .is_some()
             || crate::engine::persistence::session_superseded(&e).is_some()
         {
+            if e.downcast_ref::<FailedPush>().is_none() {
+                // The command reports the refusal, not a push owed.
+                crate::session::store_context::note_push_refused(id);
+            }
             return e;
         }
         let owed = owed::owed(&self.local.session_dir(id));
@@ -4634,6 +4638,14 @@ impl CloudBackend {
                 local_machine,
                 remote_machine,
             } => {
+                // Noted for the command, so a write it applied before this
+                // one was refused reports the conflict, not an outage.
+                crate::session::store_context::note_push_failure(
+                    id,
+                    &PushFailure::Conflict {
+                        owed: owed::owed(&self.local.session_dir(id)),
+                    },
+                );
                 anyhow::bail!(
                     "{}",
                     conflict_message(
@@ -4682,6 +4694,15 @@ impl CloudBackend {
     /// anything else that stops the check (the bucket unreachable, say) is
     /// a warning and the write goes on, as it always has.
     fn version_guard(&self, id: &str) -> anyhow::Result<()> {
+        if crate::session::store_context::push_given_up(id) {
+            // No request after a failed push: the local version moves as
+            // it does for a remote that isn't newer, and the settle that
+            // pushes the write later checks the bucket's version first.
+            let mut local = self.load_or_create_local_version(id)?;
+            local.version += 1;
+            local.save(&self.local_version_path(id))?;
+            return Ok(());
+        }
         if let Err(e) = self.check_and_increment_version(id) {
             if is_hard_sync_error(&e) {
                 return Err(e);
@@ -4919,6 +4940,11 @@ impl CloudBackend {
     /// Callers pass the result through [`discard_owed`], which prints the
     /// owed one as the warning it has always been.
     fn push_state_after_write(&self, id: &str) -> anyhow::Result<()> {
+        if crate::session::store_context::push_given_up(id) {
+            // Kept here and owed, with no request: this command reports it.
+            owed::mark_failed(&self.local.session_dir(id), OwedClass::StateLog);
+            return Ok(());
+        }
         match self.strict_push_state(id) {
             Err(e) if e.to_string().starts_with("session conflict:") => Err(e),
             Err(e) if crate::engine::persistence::session_superseded(&e).is_some() => Err(e),
@@ -4930,7 +4956,11 @@ impl CloudBackend {
             {
                 Err(e)
             }
-            Err(e) if PushFailure::of(&e).is_some() => Err(e),
+            Err(e) if PushFailure::of(&e).is_some() => {
+                // Each later write of this command would push the log again.
+                crate::session::store_context::give_up_pushes(id);
+                Err(e)
+            }
             Err(e) if is_hard_sync_error(&e) => {
                 eprintln!("error: cloud sync: {:#}", e);
                 Ok(())
@@ -4984,6 +5014,11 @@ impl CloudBackend {
         if journal.is_open() {
             return Ok(Some((journal, lock)));
         }
+        // A push already failed in this command: no batch is opened, and
+        // the write is kept here and owed (`push_state_after_write`).
+        if crate::session::store_context::push_given_up(id) {
+            return Ok(None);
+        }
         self.version_guard(id)?;
         let marker = serde_json::json!({
             "session": id,
@@ -4994,6 +5029,10 @@ impl CloudBackend {
         .to_string();
         journal.begin(&lock, marker.as_bytes())?;
         if let Err(e) = self.put_object(&self.batch_marker_key(id), marker.as_bytes()) {
+            // Noted like any failed push, so the command reports it and
+            // tries no further push of `id`.
+            let e = self.push_failed(id, e);
+            crate::session::store_context::give_up_pushes(id);
             eprintln!(
                 "warning: cloud sync: couldn't mark a batch open, so this write is pushed at once: \
                  {:#}",

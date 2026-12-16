@@ -267,6 +267,65 @@ pub fn set_read_only_process() {
 
 static READ_ONLY_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether a push of `session`'s state log or batch marker already failed
+/// in this process ([`give_up_pushes`]) and that stops the pushes after it
+/// ([`set_one_push_attempt`]): the writes that follow are kept on this
+/// host and owed, with no request, so an outage costs a command at most
+/// one failed attempt per object. A failed push of an object no other
+/// write repeats (the template, the summary) stops nothing.
+pub fn push_given_up(session: &str) -> bool {
+    ONE_PUSH_ATTEMPT.load(std::sync::atomic::Ordering::Relaxed) && lock_given_up().contains(session)
+}
+
+/// Record that a push every later write of `session` would repeat failed
+/// ([`push_given_up`]).
+pub fn give_up_pushes(session: &str) {
+    lock_given_up().insert(session.to_string());
+}
+
+fn lock_given_up() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static GIVEN_UP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    GIVEN_UP
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Record that the bucket refused a push of `session` outright: the
+/// session was imported elsewhere, rebound or superseded. What it holds
+/// can't be pushed from here at all, so the command reports that refusal
+/// with its own code rather than as a write that is owed
+/// ([`push_refused`]).
+pub fn note_push_refused(session: &str) {
+    lock_refused().insert(session.to_string());
+}
+
+/// Whether a push of `session` was refused in this process
+/// ([`note_push_refused`]).
+pub fn push_refused(session: &str) -> bool {
+    lock_refused().contains(session)
+}
+
+fn lock_refused() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static REFUSED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    REFUSED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Make the first failed push of a session the last one this process
+/// tries ([`push_given_up`]). The CLI sets it for a writing command, which
+/// reports what is owed once it is done; code that retries in-process (and
+/// the unit tests of it) leaves it unset.
+pub fn set_one_push_attempt() {
+    ONE_PUSH_ATTEMPT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+static ONE_PUSH_ATTEMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether a write by a process on `resolved` to a session recorded on
 /// `recorded` is allowed, by the table in this module's header.
 pub fn allowed(recorded: &StoreRef, resolved: &StoreRef) -> bool {

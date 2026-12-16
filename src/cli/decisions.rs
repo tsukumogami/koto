@@ -696,16 +696,13 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         }
     }
 
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": name,
-            "id": written.id,
-            "status": if written.kind == "refused" { "refused" } else { "in-effect" },
-            "decision": written,
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": name,
+        "id": written.id,
+        "status": if written.kind == "refused" { "refused" } else { "in-effect" },
+        "decision": written,
+    }));
     Ok(())
 }
 
@@ -1381,16 +1378,13 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
         );
     }
 
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": recorded_in,
-            "id": written.id,
-            "status": "in-effect",
-            "decision": written,
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": recorded_in,
+        "id": written.id,
+        "status": "in-effect",
+        "decision": written,
+    }));
     Ok(())
 }
 
@@ -1945,17 +1939,14 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         ring_asker(backend, name);
     }
 
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": answerer,
-            "id": written.id,
-            "status": "in-effect",
-            "question": crate::decisions::questions::identity(&question),
-            "decision": written,
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": answerer,
+        "id": written.id,
+        "status": "in-effect",
+        "question": crate::decisions::questions::identity(&question),
+        "decision": written,
+    }));
     Ok(())
 }
 
@@ -2571,19 +2562,16 @@ pub fn handle_readdress(
 
     let mut addressees: Vec<serde_json::Value> = history.iter().map(Recipient::to_json).collect();
     addressees.push(to.to_json());
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": recorder,
-            "id": written.id,
-            "status": "in-effect",
-            "question": questions::identity(&question),
-            "addressee": to.to_json(),
-            "addressees": addressees,
-            "decision": written,
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": recorder,
+        "id": written.id,
+        "status": "in-effect",
+        "question": questions::identity(&question),
+        "addressee": to.to_json(),
+        "addressees": addressees,
+        "decision": written,
+    }));
     Ok(())
 }
 
@@ -2949,18 +2937,15 @@ pub fn handle_content_write(
     };
     packets::write(backend, name, id, &packet, &bytes).unwrap_or_else(|e| refuse(COMMAND, &e));
     let identity = crate::decisions::questions::identity(question);
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": name,
-            "id": id,
-            "question": identity,
-            "packet": packet,
-            "bytes": bytes.len(),
-            "prompt_header": prompt::tag(&identity),
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": name,
+        "id": id,
+        "question": identity,
+        "packet": packet,
+        "bytes": bytes.len(),
+        "prompt_header": prompt::tag(&identity),
+    }));
     Ok(())
 }
 

@@ -49,6 +49,7 @@ pub mod vars;
 mod verb_walk;
 pub mod workspace;
 pub mod workspace_read;
+mod write_contract;
 
 pub use init_child::{init_child_from_parent, TemplateCompileCache};
 pub use task_spawn_error::{SpawnErrorKind, TaskSpawnError};
@@ -1901,6 +1902,9 @@ pub(super) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
     // A read with a deadline refuses only while the deadline hasn't
     // passed; past it the read-deadline error is the only output.
     crate::read_deadline::settle();
+    // A write this command applied before it failed is still owed: the
+    // push object says so in place of the error, exit 3.
+    write_contract::before_print(&error);
     println!("{}", serde_json::to_string(&error).unwrap_or_default());
     crate::exit::exit(code);
 }
@@ -2246,6 +2250,11 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
         );
         return EXIT_INFRASTRUCTURE;
     }
+    // A write this command applied and the bucket didn't confirm: the push
+    // object, whatever error the command then met.
+    if let Some(code) = write_contract::on_failure(e) {
+        return code;
+    }
     match crate::engine::persistence::session_superseded(e) {
         Some(refused) => {
             eprintln!("{refused}");
@@ -2346,6 +2355,9 @@ fn build_backend() -> Result<Backend> {
             // runs. Raise and pass-up skip it and refuse on an owed
             // pointer instead.
             crate::session::fleet::ensure(&backend);
+            // Push what an earlier command left owed of the session this
+            // one writes, before it writes (write_contract).
+            write_contract::begin_write(&backend)?;
             Ok(backend)
         }
         other => {
@@ -2836,6 +2848,47 @@ fn read_deadline_of(command: &Command) -> Option<(&'static str, u64)> {
 }
 
 pub fn run(app: App) -> Result<()> {
+    run_command(app)?;
+    // A writing command that printed its answer without the output check
+    // and whose push the bucket didn't confirm exits 3 all the same.
+    if let Some(code) = write_contract::after_run() {
+        crate::exit::exit(code);
+    }
+    Ok(())
+}
+
+/// Name the session `command` writes for the output check
+/// (`write_contract`), and mark a process that only reads, so its reads
+/// push nothing another command left owed.
+fn mark_write_target(command: &Command) {
+    match command {
+        // These settle owed writes themselves (`flush`, `resolve`), remove
+        // the session (`cleanup`), or carry their own recovery (`rebind`,
+        // whose failed last push asks for the move to be run again, and a
+        // rerun pushes it): no settle first, and their own answer stands.
+        Command::Session {
+            subcommand:
+                SessionCommand::Flush { .. }
+                | SessionCommand::Resolve { .. }
+                | SessionCommand::Cleanup { .. }
+                | SessionCommand::Rebind { .. },
+        } => return,
+        // `init` creates the session it answers for; with a parent it
+        // writes that too, but the new session is the one it reports on.
+        Command::Init { name, .. } => {
+            write_contract::set_new_target(name);
+            return;
+        }
+        _ => {}
+    }
+    match store_guard::classify(command) {
+        store_guard::Guard::Writes(name) => write_contract::set_target(&name),
+        store_guard::Guard::ReadOnly => crate::session::store_context::set_read_only_process(),
+        store_guard::Guard::Unguarded => {}
+    }
+}
+
+fn run_command(app: App) -> Result<()> {
     // Armed before anything else the command does, so the bound covers
     // all of it: connecting and name resolution, the sync pull, the locate
     // lookup and every bucket read, with or without `--workspace`.
@@ -2848,6 +2901,7 @@ pub fn run(app: App) -> Result<()> {
     // A verb that writes an existing session refuses, before it does
     // anything else, when the session belongs to another store.
     store_guard::refuse_if_store_mismatch(&app.command);
+    mark_write_target(&app.command);
     // A raise (`decisions record --kind escalate`) or a pass-up
     // (`decisions readdress`) refuses on an owed children pointer rather
     // than repairing it, so the ensure step doesn't run for either.
@@ -3246,7 +3300,14 @@ pub fn run(app: App) -> Result<()> {
             // flush of the writes it and its commands deferred (koto#376,
             // koto#548). An exit hook, so a normal return, an error return
             // and every early exit below all run it.
+            write_contract::set_flusher(backend);
             crate::exit::register(move || {
+                // The output check pushed already, before the answer was
+                // printed; this is the last resort for an exit that never
+                // reached it.
+                if write_contract::finished() {
+                    return;
+                }
                 if let Err(e) = backend.flush_pending(&tick) {
                     eprintln!(
                         "warning: cloud sync: the writes this tick and its commands made are \
@@ -3592,7 +3653,29 @@ pub fn run(app: App) -> Result<()> {
                 }
                 SessionCommand::Flush { name } => {
                     refuse_if_unlocated(&backend, &name, "session flush");
-                    let flushed = backend.flush_window(&name)?;
+                    // Everything the session owes goes up: a write window's
+                    // batch, what earlier commands left owed, and the
+                    // optional classes. While anything at all is still owed
+                    // the flush fails, exit 3, naming it.
+                    let owed_before = backend.owed(&name);
+                    let was_open = backend.flush_window(&name);
+                    let settled = match &was_open {
+                        Ok(_) => backend.settle_owed(&name),
+                        Err(_) => Ok(()),
+                    };
+                    if was_open.is_ok() && settled.is_ok() {
+                        backend.settle_optional(&name);
+                    }
+                    let left = backend.owed(&name);
+                    let failed = was_open.as_ref().err().or(settled.as_ref().err());
+                    if !left.is_empty() {
+                        write_contract::exit_owed(&backend, &name, failed, &left);
+                    }
+                    // A refusal that left nothing owed (the session
+                    // imported elsewhere, say) is reported as it is.
+                    let was_open = was_open?;
+                    settled?;
+                    let flushed = was_open || !owed_before.is_empty();
                     println!(
                         "{}",
                         serde_json::to_string(&serde_json::json!({
@@ -3608,13 +3691,10 @@ pub fn run(app: App) -> Result<()> {
                 SessionCommand::Update { name, intent } => {
                     refuse_if_migrated(&backend, &name, "session update");
                     session::handle_update(&backend, &name, &intent)?;
-                    println!(
-                        "{}",
-                        serde_json::to_string(&serde_json::json!({
-                            "name": name,
-                            "updated": true
-                        }))?
-                    );
+                    write_contract::emit_value(&serde_json::json!({
+                        "name": name,
+                        "updated": true
+                    }));
                     Ok(())
                 }
                 SessionCommand::Link {
@@ -3815,6 +3895,9 @@ pub fn run(app: App) -> Result<()> {
                             context_write_exit_code(&e),
                         );
                     }
+                    // It prints nothing on success; a push the bucket
+                    // didn't confirm prints the push object, exit 3.
+                    write_contract::finish_quiet();
                     Ok(())
                 }
                 ContextCommand::Get {
@@ -3892,6 +3975,9 @@ pub fn run(app: App) -> Result<()> {
                             context_write_exit_code(&e),
                         );
                     }
+                    // It prints nothing on success; a push the bucket
+                    // didn't confirm prints the push object, exit 3.
+                    write_contract::finish_quiet();
                     Ok(())
                 }
                 ContextCommand::List { session, prefix } => {
@@ -4610,7 +4696,7 @@ fn handle_init(
         "state": initial_state
     });
     add_environment_report(&mut out, environment_report.as_ref());
-    println!("{}", serde_json::to_string(&out)?);
+    write_contract::emit_value(&out);
     Ok(())
 }
 
@@ -4949,7 +5035,7 @@ fn handle_init_inline(
         "state": initial_state
     });
     add_environment_report(&mut out, environment_report.as_ref());
-    println!("{}", serde_json::to_string(&out)?);
+    write_contract::emit_value(&out);
     Ok(())
 }
 
@@ -5066,7 +5152,7 @@ fn handle_rewind(
     }
     response["children_relocated"] = serde_json::json!(children_relocated);
 
-    println!("{}", serde_json::to_string(&response)?);
+    write_contract::emit_value(&response);
     Ok(())
 }
 
@@ -5869,6 +5955,12 @@ fn finish_terminal_tick(
     // The session's own lock, when the tick already holds it (a batching
     // state's tick lock), so the guarded removal decides under it.
     held: Option<&crate::session::SessionLock>,
+    // Prints the tick's answer through the output check. It runs after the
+    // bookkeeping (steps 2-5) and before the removal (step 6): the answer
+    // waits on the push of everything the tick wrote, and a push the bucket
+    // didn't confirm exits 3 inside it, so the session is never removed,
+    // nor its bucket copy deleted, while the bucket lacks its last writes.
+    print: &mut dyn FnMut(),
 ) {
     let pointer = crate::engine::leg_pointer::read_pointer_best_effort(&backend.session_dir(name));
     let result = &record.result;
@@ -5929,6 +6021,8 @@ fn finish_terminal_tick(
     // exists: what follows may remove it, and a record dropped after that
     // would have nowhere of its own to be counted.
     crate::telemetry::flush();
+
+    print();
 
     // Step 6.
     if !remove {
@@ -8519,20 +8613,19 @@ fn handle_next(
                     questions: crate::decisions::questions::report(backend, &name),
                     command_env_notice: command_env_notice.as_deref(),
                 };
-                println!("{}", serde_json::to_string(&out)?);
-                // The rules the printed directive carried, recorded after
-                // the print and before `instructions_delivered`, in the order
-                // the natural path uses. No gate ran on this path, so there
-                // are no check deliveries to put ahead of them.
+                let printed = serde_json::to_string(&out)?;
+                // The rules the directive carries, recorded before
+                // `instructions_delivered`, in the order the natural path
+                // uses. No gate ran on this path, so there are no check
+                // deliveries to put ahead of them. Recorded before the
+                // print, as the natural path explains.
                 append_rule_deliveries(
                     backend,
                     &name,
                     directive_deliveries(&compiled, &resp, &variables, &overlay),
                 );
-                // The delivery record is appended only after printing --
-                // see the natural-advancement path for the crash-
-                // direction rationale. Non-fatal on error: the response
-                // has already shipped.
+                // The delivery record is appended before the print -- see
+                // the natural-advancement path for why. Non-fatal on error.
                 // Every response that prints a directive is recorded, with
                 // whether it carried the details: details suppression counts
                 // only the records that did, and the run journal reads any
@@ -8551,6 +8644,9 @@ fn handle_next(
                     }
                 }
                 journal_response(journal_root, backend, &name, &resp);
+                // The answer goes out through the output check, once the
+                // tick's writes are pushed.
+                let mut print = || write_contract::emit(&printed);
                 // Deliver the result, then clean up unless the session is kept.
                 if let (
                     next_types::NextResponse::Terminal {
@@ -8570,7 +8666,10 @@ fn handle_next(
                         retention,
                         record,
                         _batch_lock.as_ref(),
+                        &mut print,
                     );
+                } else {
+                    print();
                 }
                 crate::exit::exit(0);
             }
@@ -10373,13 +10472,9 @@ fn handle_next(
                 crate::decisions::questions::report(backend, &name),
             );
 
-            println!(
-                "{}",
-                serde_json::to_string(&serde_json::Value::Object(envelope))?
-            );
-            // Each rule handed back is recorded only after the print, as
-            // the delivery below is: a crash in between loses the record,
-            // never the delivery. The record holds no text. A command
+            let printed = serde_json::to_string(&serde_json::Value::Object(envelope))?;
+            // Each rule handed back is recorded before the print, as the
+            // delivery below is. The record holds no text. A command
             // check's own reports, kept on this tick's `gate_evaluated`
             // events, follow the decider check's. This tick wrote those
             // events locally, so the local read sees them without a pull.
@@ -10387,8 +10482,8 @@ fn handle_next(
                 .read_events_local(&name)
                 .map(|(_, events)| check_output_deliveries(&events, pre_advance_seq))
                 .unwrap_or_default();
-            // The rules the printed directive carried come last: they were
-            // delivered by this print, after every check that ran this tick.
+            // The rules the directive carries come last: this print
+            // delivers them, after every check that ran this tick.
             let carried = directive_deliveries(&compiled, &resp, &variables, &overlay);
             append_rule_deliveries(
                 backend,
@@ -10398,13 +10493,16 @@ fn handle_next(
                     .chain(check_deliveries)
                     .chain(carried),
             );
-            // The delivery record is appended only after the response
-            // prints, so a crash between the two re-delivers on the
-            // next tick rather than silently suppressing
-            // (DESIGN-inline-phase-details.md, "Data flow, natural-
-            // advancement path", step 4). Non-fatal on error, matching
-            // the SchedulerRan/BatchFinalized append idiom above: the
-            // response has already shipped and cannot be un-printed.
+            // The delivery records are appended before the response
+            // prints, so they are in the log the output check pushes: the
+            // answer is printed only once the bucket confirmed what the
+            // tick wrote (DESIGN-koto-cloud-write-integrity, Decision 3).
+            // The cost is the crash direction: a crash between the append
+            // and the print now suppresses a delivery the agent never saw,
+            // where printing first re-delivered it on the next tick. A
+            // directive is never lost by it, since a repeat `koto next`
+            // prints the state's directive again. Non-fatal on error,
+            // matching the SchedulerRan/BatchFinalized append idiom above.
             // Every response that prints a directive is recorded, with
             // whether it carried the details (see the directed path).
             if resp.directive_parts().is_some() {
@@ -10421,6 +10519,9 @@ fn handle_next(
                 }
             }
             journal_response(journal_root, backend, &name, &resp);
+            // The answer goes out through the output check, once the
+            // tick's writes are pushed.
+            let mut print = || write_contract::emit(&printed);
             // Deliver the result, then clean up unless the session is kept.
             if let (
                 NextResponse::Terminal {
@@ -10440,7 +10541,10 @@ fn handle_next(
                     retention,
                     record,
                     _batch_lock.as_ref(),
+                    &mut print,
                 );
+            } else {
+                print();
             }
             crate::exit::exit(0);
         }
@@ -10820,13 +10924,10 @@ fn handle_decisions_record(backend: &Backend, name: String, with_data: String) -
     );
 
     // 7. Print confirmation
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "state": current_state,
-            "decisions_recorded": decision_count
-        }))?
-    );
+    write_contract::emit_value(&serde_json::json!({
+        "state": current_state,
+        "decisions_recorded": decision_count
+    }));
     Ok(())
 }
 
@@ -11053,6 +11154,12 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
     // another store than the one this process resolved.
     if let Some(store) = store_guard::status_store_field(&header) {
         response["store"] = store;
+    }
+    // What the bucket hasn't confirmed of the session, read from this
+    // host's files: `koto status` only reads, so it pushes none of it.
+    let owed = backend.owed(name);
+    if !owed.is_empty() {
+        response["owed"] = serde_json::json!(owed);
     }
 
     // A run another run replaced (its fence is marked `replaced`) names its
@@ -11740,7 +11847,7 @@ fn handle_cancel(
             out[k] = v;
         }
     }
-    println!("{}", serde_json::to_string(&out)?);
+    write_contract::emit_value(&out);
     Ok(())
 }
 
@@ -13795,6 +13902,7 @@ Done.
             None,
             &record,
             None,
+            &mut || {},
         );
         finished_record_hooks::set_before_removal(None);
 

@@ -1724,8 +1724,9 @@ fn a_stalled_state_head_lets_init_go_on_within_the_bound() {
 /// from one another directory's prefix holds (koto#638): `koto status`
 /// and `context exists` of a name with no copy on this host refuse with
 /// `session_lookup_failed`, exit 3, saying the bucket couldn't be reached,
-/// rather than answer it absent. Creating a new session there still works
-/// offline, as before, and reads of it answer from this host's copy.
+/// rather than answer it absent. Creating a new session there keeps it on
+/// this host and exits 3 with `push_owed`, as the bucket confirmed none of
+/// it, and reads of it answer from this host's copy.
 #[test]
 fn an_unreachable_bucket_refuses_a_name_with_no_local_copy_as_lookup_failed() {
     const NEVER: &str = "never_used";
@@ -1749,7 +1750,12 @@ fn an_unreachable_bucket_refuses_a_name_with_no_local_copy_as_lookup_failed() {
         assert!(message.contains("couldn't be reached"), "{message}");
     }
 
-    h.init(&dir, &[]);
+    std::fs::write(dir.join("flow.md"), TEMPLATE).unwrap();
+    let out = h.koto(&dir, &["init", WF, "--template", "flow.md"]);
+    assert_eq!(out.code, Some(3), "init: {}", out.describe());
+    let object = out.json();
+    assert_eq!(object["code"], "push_owed", "{object}");
+    assert_eq!(object["applied"], true, "{object}");
     let status = h.ok(&dir, &["status", WF]).json();
     assert_eq!(status["name"], WF, "{status}");
     assert_eq!(status["current_state"], "wait", "{status}");

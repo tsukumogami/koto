@@ -609,13 +609,12 @@ fn a_failed_entry_put_leaves_the_push_owed() {
         out.describe(),
         today.describe()
     );
-    assert_eq!(
-        out.stdout,
-        today.stdout,
-        "{} against {}",
-        out.describe(),
-        today.describe()
-    );
+    // Both fail the tick with `push_owed`; what each leaves owed differs
+    // by the objects that went up before the failed one.
+    let code =
+        |o: &Out| serde_json::from_str::<serde_json::Value>(&o.stdout).unwrap()["code"].clone();
+    assert_eq!(code(&out), "push_owed", "{}", out.describe());
+    assert_eq!(code(&today), "push_owed", "{}", today.describe());
     assert_eq!(puts_of(&s3, &state_key(&a)), 0, "{:#?}", puts(&s3));
     assert!(
         !h.stamp(WF)["state_sha256"]

@@ -443,8 +443,11 @@ fn a_flush_carrying_a_pin_record_does_not_wait_forever_on_the_manifest() {
         code.is_some(),
         "the flush waited on the manifest lock with no bound, holding the batch lock: {out}"
     );
-    assert_eq!(code, Some(0), "session flush: {out}");
-    assert!(out.contains("\"flushed\":true"), "{out}");
+    // The batch goes up; the pin's index entry, which waits for the busy
+    // manifest, is still owed, so the flush says so and exits 3.
+    assert_eq!(code, Some(3), "session flush: {out}");
+    assert!(out.contains("\"code\":\"push_owed\""), "{out}");
+    assert!(out.contains("{\"object\":\"pointers\"}"), "{out}");
     assert!(
         out.contains("stays indexed"),
         "the busy manifest isn't reported: {out}"

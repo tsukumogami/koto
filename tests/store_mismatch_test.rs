@@ -606,3 +606,29 @@ fn a_tick_on_a_matching_store_makes_the_same_requests() {
         .collect();
     assert_eq!(got, TICK_REQUESTS, "the tick's requests changed");
 }
+
+/// With every request failing, the same tick makes no more than twice the
+/// requests a successful one does: the push is tried once per object
+/// before the tick fails with `push_owed`, with no retry loop on top.
+#[test]
+fn a_tick_against_a_failing_bucket_stays_within_twice_the_requests() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = cloud_host(&s3);
+    s3.fail_all(500);
+    s3.clear_requests();
+    let next = host.koto(
+        &["next", "s", "--with-data", r#"{"choice":"stay"}"#],
+        &cloud_env(&s3),
+    );
+    assert_eq!(next.status.code(), Some(3), "{}", describe(&next));
+    let made = s3.requests().len();
+    assert!(
+        made <= 2 * TICK_REQUESTS.len(),
+        "{made} requests against a bound of {}: {:#?}",
+        2 * TICK_REQUESTS.len(),
+        s3.requests()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.key))
+            .collect::<Vec<_>>()
+    );
+}

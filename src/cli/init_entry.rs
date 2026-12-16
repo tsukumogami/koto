@@ -1027,7 +1027,7 @@ fn create(
     if let Some((target, written)) = leg {
         out["leg"] = leg_json(target, written);
     }
-    println!("{}", serde_json::to_string(&out)?);
+    super::write_contract::emit_value(&out);
     Ok(())
 }
 
@@ -1059,6 +1059,10 @@ fn adopt_into_cloud(
     caller: Option<SessionOrigin>,
 ) {
     let fail = |e: anyhow::Error| -> ! {
+        // The adoption is refused and the record stays local: this
+        // refusal, not a push object, is the answer. What the upload left
+        // owed is pushed first by the next command on the session.
+        super::write_contract::abandon();
         refuse(
             entry,
             Refusal::new(
@@ -1247,7 +1251,7 @@ fn attach(
     if let Some((target, written)) = leg {
         out["leg"] = leg_json(target, written);
     }
-    println!("{}", serde_json::to_string(&out)?);
+    super::write_contract::emit_value(&out);
     Ok(())
 }
 

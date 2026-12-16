@@ -263,6 +263,10 @@ pub fn settle_manifest(
     // owed; the manifest is owed until a read-back confirms it, or nothing
     // needed sending.
     let seen = owed::pending(session_dir, OwedClass::ContextManifest);
+    // An owed manifest is always sent: the keys recorded synced can't show
+    // a removal, so "every key is synced" doesn't mean the bucket's
+    // manifest is this host's.
+    let force = force || seen.is_some();
     let settled =
         settle_manifest_untracked(bucket, session_dir, home, manifest_s3_key, withheld, force);
     match &settled {
@@ -916,11 +920,21 @@ pub fn delete_context_key(
     // after the objects of any owed keys, which it leaves out while owed.
     let withheld = withheld_keys(local, prefix, session);
     push_owed_warning(local, bucket, prefix, session, &withheld);
-    if let Ok(Some(data)) = bucket_manifest_of(&local.session_dir(session), &withheld) {
-        let manifest_s3_key = format!("{}/{}/ctx/manifest.json", prefix, session);
-        if let Err(e) = bucket.put_object(&manifest_s3_key, &data) {
-            eprintln!("warning: cloud sync failed for manifest upload: {}", e);
-        }
+    // The manifest that no longer names the key is owed until the bucket
+    // confirms it, so a failed upload fails the command
+    // (DESIGN-koto-cloud-write-integrity, Decision 3) rather than leaving a
+    // bucket manifest that still names a removed key.
+    let dir = local.session_dir(session);
+    crate::session::owed::mark_failed(&dir, crate::session::owed::OwedClass::ContextManifest);
+    let manifest_s3_key = format!("{}/{}/ctx/manifest.json", prefix, session);
+    if let Err(e) = settle_manifest(bucket, &dir, prefix, &manifest_s3_key, &withheld, true) {
+        eprintln!("warning: {:#}", e);
+        let failure = crate::session::cloud::PushFailure::Owed {
+            reason: crate::session::cloud::PushReason::in_chain(&e)
+                .unwrap_or(crate::session::cloud::PushReason::Unreachable),
+            owed: crate::session::owed::owed(&dir),
+        };
+        crate::session::store_context::note_push_failure(session, &failure);
     }
 
     cache.invalidate();

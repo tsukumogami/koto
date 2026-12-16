@@ -102,7 +102,8 @@ fn write_template_in_subdir(dir: &Path, subdir: &str) -> PathBuf {
 
 /// Configure the process to use `Backend::Cloud` pointed at a
 /// non-routable endpoint (RFC 5737 TEST-NET-1), so every S3 call fails
-/// fast and non-fatally -- no live bucket required. Mirrors
+/// fast -- no live bucket required. A write's failed push makes it exit 3
+/// (`init_kept_locally`); reads answer from this host's copy. Mirrors
 /// `test_cloud_backend` in `src/session/cloud.rs` and
 /// `tests/batch_session_resolve_test.rs`, but driven entirely through
 /// `koto config set` since this test spawns the real binary.
@@ -128,6 +129,19 @@ fn setup_unroutable_cloud_config(dir: &Path) {
         let (ok, _, stderr) = run_koto(dir, &["config", "set", "--user", key, value]);
         assert!(ok, "config set --user {key} failed: {stderr}");
     }
+}
+
+/// `koto init sess` against the unroutable bucket: the session is kept on
+/// this host, and since the bucket confirmed none of it the command exits
+/// 3 with the `push_owed` object, `applied` true.
+fn init_kept_locally(dir: &Path, template: &Path) {
+    let (ok, json, stderr) = run_koto(
+        dir,
+        &["init", "sess", "--template", template.to_str().unwrap()],
+    );
+    assert!(!ok, "init exited 0 with nothing pushed");
+    assert_eq!(json["code"], "push_owed", "init: {json} ({stderr})");
+    assert_eq!(json["applied"], true, "init: {json} ({stderr})");
 }
 
 const DIRECT_NOTE: &str = "template source directory no longer exists";
@@ -190,11 +204,7 @@ fn status_surfaces_stale_key_with_softened_wording_for_cloud_backend() {
     let src = write_template_in_subdir(tmp.path(), "srctpl");
     let src_dir = src.parent().unwrap().to_path_buf();
 
-    let (ok, _, stderr) = run_koto(
-        tmp.path(),
-        &["init", "sess", "--template", src.to_str().unwrap()],
-    );
-    assert!(ok, "init failed: {stderr}");
+    init_kept_locally(tmp.path(), &src);
 
     std::fs::remove_dir_all(&src_dir).unwrap();
 
@@ -275,11 +285,7 @@ fn list_surfaces_softened_wording_for_cloud_backend() {
     let src = write_template_in_subdir(tmp.path(), "srctpl");
     let src_dir = src.parent().unwrap().to_path_buf();
 
-    let (ok, _, stderr) = run_koto(
-        tmp.path(),
-        &["init", "sess", "--template", src.to_str().unwrap()],
-    );
-    assert!(ok, "init failed: {stderr}");
+    init_kept_locally(tmp.path(), &src);
 
     std::fs::remove_dir_all(&src_dir).unwrap();
 
@@ -392,11 +398,7 @@ fn init_collision_softened_wording_for_cloud_backend() {
     let src = write_template_in_subdir(tmp.path(), "srctpl");
     let src_dir = src.parent().unwrap().to_path_buf();
 
-    let (ok, _, stderr) = run_koto(
-        tmp.path(),
-        &["init", "sess", "--template", src.to_str().unwrap()],
-    );
-    assert!(ok, "init failed: {stderr}");
+    init_kept_locally(tmp.path(), &src);
 
     std::fs::remove_dir_all(&src_dir).unwrap();
 

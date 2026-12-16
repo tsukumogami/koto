@@ -1,0 +1,480 @@
+//! The output check a writing command passes before it answers
+//! (DESIGN-koto-cloud-write-integrity, Decision 3).
+//!
+//! Under the cloud backend a write lands on this host first and is pushed
+//! after. The push used to be best effort: a failure printed a warning, the
+//! command printed its answer and exited 0, and a caller took a write the
+//! bucket never saw as done. Here a writing command's answer waits on the
+//! push instead:
+//!
+//! - **Settle first.** Before the command writes, whatever an earlier
+//!   command left owed of the session is pushed ([`begin_write`]). If that
+//!   still fails, nothing is applied and the command exits 3 with
+//!   `applied: false`.
+//! - **Push before print.** Where the command prints its answer ([`emit`],
+//!   and the hook [`before_print`] in the error path), the writes a tick
+//!   deferred are pushed, the owed record is read again, and if a required
+//!   class is still owed the answer is replaced by one `push_owed` or
+//!   `session_conflict` object, exit 3, `applied: true`.
+//!
+//! The push failures themselves don't travel back as errors: the writes that
+//! push sit deep in the storage layer, whose callers read an error as "the
+//! write failed" when here it was applied. They are noted per session
+//! instead ([`crate::session::store_context::note_push_failure`]), and the
+//! owed list is always read from the record ([`crate::session::owed::owed`]),
+//! so what the object lists is exactly what is still owed. Optional classes
+//! (the summary, the name index, pin records) never fail a command.
+//!
+//! A process whose writes another process pushes (a command a tick runs, or
+//! one inside a write window) has no contract: the tick or the window's
+//! flush answers for them.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use crate::session::cloud::{FailedPush, PushFailure, PushReason};
+use crate::session::owed::{self, OwedObject};
+use crate::session::store_context::{noted_push_failure, NotedPush};
+use crate::session::Backend;
+
+use super::EXIT_INFRASTRUCTURE;
+
+/// The session a writing command answers for, and how far it got.
+struct Contract {
+    session: String,
+    /// This host's directory of the session, where the owed record is.
+    dir: PathBuf,
+    /// The backend that pushes what a tick deferred, for `koto next`.
+    flusher: Option<&'static Backend>,
+    /// Whether the push-before-print check has run. It runs once: the
+    /// answer it lets through, or the object it prints instead, is the
+    /// command's only output.
+    finished: bool,
+}
+
+/// The session `run()` named as the one the command writes, before a
+/// backend is built.
+static TARGET: Mutex<Option<String>> = Mutex::new(None);
+/// The contract, once [`begin_write`] took one on.
+static CONTRACT: Mutex<Option<Contract>> = Mutex::new(None);
+/// Whether [`begin_write`] already ran: `build_backend` may be called more
+/// than once in a command, and only the first settles.
+static BEGUN: AtomicBool = AtomicBool::new(false);
+/// Whether the target is a session the command creates ([`set_new_target`]).
+static NEW_TARGET: AtomicBool = AtomicBool::new(false);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Name `session` as the one this command writes. `run()` calls it from the
+/// store guard's classification, before any backend is built.
+pub(super) fn set_target(session: &str) {
+    *lock(&TARGET) = Some(session.to_string());
+}
+
+/// Name `session` as one this command creates (`koto init`). The output
+/// check still applies, but nothing is settled first: a new name owes
+/// nothing, and a name that already exists makes `init` refuse with its own
+/// "already exists" answer before it writes, which a push object in its
+/// place would hide.
+pub(super) fn set_new_target(session: &str) {
+    set_target(session);
+    NEW_TARGET.store(true, Ordering::SeqCst);
+}
+
+/// Take on the contract for the target session once the cloud backend is
+/// built, and push what an earlier command left owed of it before this one
+/// writes. Nothing owed reads this host's files only and sends no request.
+///
+/// A settle the bucket still refuses exits 3 here, `applied: false`, before
+/// the command changes anything. A refusal that isn't a failed push (the
+/// session imported elsewhere, say) is returned for the command to report.
+pub(super) fn begin_write(backend: &Backend) -> anyhow::Result<()> {
+    if BEGUN.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let Some(session) = lock(&TARGET).clone() else {
+        return Ok(());
+    };
+    if !matches!(backend, Backend::Cloud(_)) {
+        return Ok(());
+    }
+    // A command a tick or a write window runs leaves its writes for that
+    // tick or window to push and answer for.
+    if backend.defers_to_another(&session) {
+        return Ok(());
+    }
+    let base = backend.local_base_dir().to_path_buf();
+    let dir = base.join(&session);
+    let new_target = NEW_TARGET.load(Ordering::SeqCst);
+    if new_target && dir.join(crate::session::state_file_name(&session)).exists() {
+        // `init` on a name this host already holds refuses before it
+        // writes; that refusal is the answer, not what the old copy owes.
+        return Ok(());
+    }
+    // This command answers for its push: its first failed push of the
+    // session is the last it tries.
+    crate::session::store_context::set_one_push_attempt();
+    *lock(&CONTRACT) = Some(Contract {
+        session: session.clone(),
+        dir: dir.clone(),
+        flusher: None,
+        finished: false,
+    });
+    if new_target || !owed::any_required(&owed::owed(&dir)) {
+        return Ok(());
+    }
+    if let Err(e) = backend.settle_owed(&session) {
+        if let Some(failure) = failure_in(&e) {
+            // The push's own error on stderr, as a failed push has always
+            // said it there; the object on stdout is fixed text.
+            eprintln!("koto: {e:#}");
+            let object = push_object(&session, &base, false, Some(failure), &owed::owed(&dir));
+            finish_with(object);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Give the contract the backend that pushes what a tick deferred
+/// (`koto next`, whose writes go into a batch pushed on the way out).
+pub(super) fn set_flusher(backend: &'static Backend) {
+    if let Some(contract) = lock(&CONTRACT).as_mut() {
+        contract.flusher = Some(backend);
+    }
+}
+
+/// Whether the push-before-print check already ran, so the tick's exit
+/// hook has nothing left to push.
+pub(super) fn finished() -> bool {
+    lock(&CONTRACT).as_ref().is_some_and(|c| c.finished)
+}
+
+/// Print a writing command's answer, `json`, once what it wrote is
+/// confirmed in the bucket; if a required class is still owed, print the
+/// `push_owed` or `session_conflict` object in its place and exit 3. With no
+/// contract (the local backend, a read, a deferred process) it prints
+/// `json` as it is.
+pub(super) fn emit(json: &str) {
+    if let Some(object) = check() {
+        finish_with(object);
+    }
+    println!("{json}");
+}
+
+/// [`emit`] for a value.
+pub(super) fn emit_value(value: &serde_json::Value) {
+    emit(&serde_json::to_string(value).unwrap_or_default());
+}
+
+/// The check for a writing command that prints nothing on success: exit 3
+/// with the push object if a required class is still owed, return
+/// otherwise.
+pub(super) fn finish_quiet() {
+    if let Some(object) = check() {
+        finish_with(object);
+    }
+}
+
+/// Skip the check for a command whose own refusal says the write it was
+/// making didn't happen; the next command on the session settles what is
+/// owed before it writes.
+pub(super) fn abandon() {
+    if let Some(contract) = lock(&CONTRACT).as_mut() {
+        contract.finished = true;
+    }
+}
+
+/// The check on the error path, before `exit_with_error_code` prints: a
+/// command that applied a write and then failed for another reason still
+/// owes what it wrote, and the push object, exit 3, says so in place of
+/// the error.
+pub(super) fn before_print(error: &serde_json::Value) {
+    if let Some(object) = check() {
+        // The command's own error goes to stderr, so the reason it gave
+        // isn't lost behind the push object.
+        match error.get("error").and_then(|m| m.as_str()) {
+            Some(message) => eprintln!("koto: {message}"),
+            None => eprintln!("koto: {error}"),
+        }
+        finish_with(object);
+    }
+}
+
+/// The check after a command returned, for one that printed its answer
+/// without [`emit`]: its stdout is already written, so the push object goes
+/// to stderr, and the exit is 3. `Some(code)` when the command must exit
+/// with it.
+pub(super) fn after_run() -> Option<i32> {
+    let object = check()?;
+    eprintln!("{}", serde_json::to_string(&object).unwrap_or_default());
+    Some(EXIT_INFRASTRUCTURE)
+}
+
+/// The check for a command that returned an error: the push object on
+/// stdout, in place of the error, when a required class is still owed.
+/// `Some(code)` when it printed.
+pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
+    if is_refusal(e) {
+        // The push was refused, not lost: the session was imported
+        // elsewhere, rebound or superseded. Flushing again here would only
+        // meet the same refusal, and the command's own error report names
+        // it with its code; a push object would hide that code behind
+        // `push_owed`.
+        abandon();
+        return None;
+    }
+    let mut object = check()?;
+    // The cause goes to stderr; stdout carries the push object alone.
+    eprintln!("koto: {e:#}");
+    // A conflict the command met carries more than the cell may have.
+    if let Some(PushFailure::Conflict { .. }) = failure_in(e) {
+        if object["code"] != "session_conflict" {
+            object = conflict_from(object);
+        }
+    }
+    println!("{}", serde_json::to_string(&object).unwrap_or_default());
+    Some(EXIT_INFRASTRUCTURE)
+}
+
+/// Run the push-before-print check once: push what the tick deferred, read
+/// the owed record, and give the object to print in place of the answer if
+/// a required class is still owed.
+fn check() -> Option<serde_json::Value> {
+    let (session, dir, flusher) = {
+        let mut guard = lock(&CONTRACT);
+        let contract = guard.as_mut()?;
+        if contract.finished {
+            return None;
+        }
+        contract.finished = true;
+        // A push the bucket refused outright (imported elsewhere, rebound,
+        // superseded) is the command's own error to report, with its code.
+        if crate::session::store_context::push_refused(&contract.session) {
+            return None;
+        }
+        (
+            contract.session.clone(),
+            contract.dir.clone(),
+            contract.flusher,
+        )
+    };
+    if let Some(backend) = flusher {
+        // A failure is noted where it is typed; what is still owed is read
+        // from the record below.
+        if let Err(e) = backend.flush_pending(&session) {
+            if is_refusal(&e) {
+                // A refusal, not a failed push: the session was imported
+                // elsewhere, rebound or superseded. What it holds can't be
+                // pushed here at all, so the command's own answer, which
+                // carries that refusal, stands; the flush's error is said
+                // on stderr as the exit hook said it.
+                eprintln!(
+                    "warning: cloud sync: the writes this tick and its commands made are \
+                     kept on this host and not pushed to '{session}': {e:#}"
+                );
+                return None;
+            }
+        }
+    }
+    let owed = owed::owed(&dir);
+    if !owed::any_required(&owed) {
+        return None;
+    }
+    let base = dir.parent().map(PathBuf::from).unwrap_or_default();
+    Some(push_object(&session, &base, true, None, &owed))
+}
+
+/// Exit 3 with the push object for `session`, `applied: false`: what
+/// `koto session flush` prints while `owed` lists anything, required or
+/// optional. `error` is the push's own failure, when it returned one.
+pub(super) fn exit_owed(
+    backend: &Backend,
+    session: &str,
+    error: Option<&anyhow::Error>,
+    owed: &[OwedObject],
+) -> ! {
+    if let Some(e) = error {
+        eprintln!("koto: {e:#}");
+    }
+    let failure = error.and_then(failure_in);
+    let object = push_object(session, backend.local_base_dir(), false, failure, owed);
+    finish_with(object);
+}
+
+/// Whether `e` refuses the push rather than failing it: the session was
+/// imported elsewhere, rebound or superseded. What it holds can't go to
+/// this copy at all, so there is nothing for a later flush to push.
+fn is_refusal(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause.is::<crate::session::SessionMigrated>()
+            || cause.is::<crate::session::rebind_fence::SessionRebound>()
+    }) || crate::engine::persistence::session_superseded(e).is_some()
+}
+
+/// Print `object` and exit 3, running the exit hooks.
+fn finish_with(object: serde_json::Value) -> ! {
+    crate::read_deadline::settle();
+    if let Some(contract) = lock(&CONTRACT).as_mut() {
+        contract.finished = true;
+    }
+    println!("{}", serde_json::to_string(&object).unwrap_or_default());
+    crate::exit::exit(EXIT_INFRASTRUCTURE);
+}
+
+/// The typed push failure in `e`'s chain of causes, if a push made one.
+fn failure_in(e: &anyhow::Error) -> Option<&PushFailure> {
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<FailedPush>())
+        .map(|f| &f.failure)
+}
+
+/// The object a writing command prints, exit 3, in place of its answer when
+/// the bucket didn't confirm what it wrote: `push_owed` (the bucket couldn't
+/// be reached or refused the credentials; `koto session flush` pushes it
+/// later) or `session_conflict` (another host wrote the bucket's copy;
+/// `koto session resolve` settles it). `applied` says whether the write
+/// landed on this host. The message is a fixed sentence: nothing the bucket
+/// or the endpoint said, which could carry credentials, is in it.
+fn push_object(
+    session: &str,
+    base: &std::path::Path,
+    applied: bool,
+    failure: Option<&PushFailure>,
+    owed: &[OwedObject],
+) -> serde_json::Value {
+    let conflict = match failure {
+        Some(PushFailure::Conflict { .. }) => true,
+        Some(PushFailure::Owed { .. }) => false,
+        None => noted_push_failure(session) == Some(NotedPush::Conflict),
+    };
+    let reason = match failure {
+        Some(PushFailure::Owed { reason, .. }) => *reason,
+        _ => match noted_push_failure(session) {
+            Some(NotedPush::Owed(reason)) => reason,
+            _ => PushReason::Unreachable,
+        },
+    };
+    let mut object = serde_json::json!({
+        "error": owed_message(session, applied),
+        "code": "push_owed",
+        "reason": reason,
+        "applied": applied,
+        "session": session,
+        "state": local_state(base, session),
+        "owed": owed,
+        "push_command": format!("koto session flush {session}"),
+    });
+    if conflict {
+        object = conflict_from(object);
+    }
+    object
+}
+
+/// `object` rewritten as `session_conflict`.
+fn conflict_from(mut object: serde_json::Value) -> serde_json::Value {
+    let session = object["session"].as_str().unwrap_or_default().to_string();
+    let applied = object["applied"].as_bool().unwrap_or(false);
+    if let Some(map) = object.as_object_mut() {
+        map.remove("reason");
+        map.remove("push_command");
+        map.insert("code".into(), "session_conflict".into());
+        map.insert("error".into(), conflict_message(&session, applied).into());
+        map.insert(
+            "resolve_command".into(),
+            format!("koto session resolve {session} --keep <local|remote>").into(),
+        );
+    }
+    object
+}
+
+fn owed_message(session: &str, applied: bool) -> String {
+    if applied {
+        format!(
+            "the write to session '{session}' is kept on this host, but the bucket didn't \
+             confirm it; run push_command to push what is owed"
+        )
+    } else {
+        format!(
+            "session '{session}' owes the bucket writes an earlier command made, and they \
+             still couldn't be pushed, so this command changed nothing; run push_command \
+             once the bucket is reachable"
+        )
+    }
+}
+
+fn conflict_message(session: &str, applied: bool) -> String {
+    if applied {
+        format!(
+            "the write to session '{session}' is kept on this host, but another host wrote \
+             the bucket's copy since this one last read it; run resolve_command to choose \
+             which copy stands"
+        )
+    } else {
+        format!(
+            "another host wrote the bucket's copy of session '{session}' since this one last \
+             read it, so this command changed nothing; run resolve_command to choose which \
+             copy stands"
+        )
+    }
+}
+
+/// The state this host's log of `session` is in, or null when it can't be
+/// read.
+fn local_state(base: &std::path::Path, session: &str) -> serde_json::Value {
+    let path = base
+        .join(session)
+        .join(crate::session::state_file_name(session));
+    match crate::engine::persistence::read_events(&path) {
+        Ok((_, events)) => {
+            serde_json::json!(crate::engine::persistence::derive_state_from_log(&events))
+        }
+        Err(_) => serde_json::Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::owed::OwedClass;
+
+    #[test]
+    fn a_push_owed_object_names_its_fields_and_no_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owed = vec![
+            OwedObject::class(OwedClass::StateLog),
+            OwedObject::class(OwedClass::VersionRecord),
+        ];
+        let failure = PushFailure::Owed {
+            reason: PushReason::CredentialsRejected,
+            owed: owed.clone(),
+        };
+        let object = push_object("wf", tmp.path(), true, Some(&failure), &owed);
+        assert_eq!(object["code"], "push_owed");
+        assert_eq!(object["reason"], "credentials_rejected");
+        assert_eq!(object["applied"], true);
+        assert_eq!(object["session"], "wf");
+        assert_eq!(object["push_command"], "koto session flush wf");
+        assert_eq!(object["owed"], serde_json::to_value(&owed).unwrap());
+        assert!(object.get("resolve_command").is_none());
+    }
+
+    #[test]
+    fn a_conflict_object_names_resolve_and_no_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owed = vec![OwedObject::class(OwedClass::StateLog)];
+        let failure = PushFailure::Conflict { owed: owed.clone() };
+        let object = push_object("wf", tmp.path(), false, Some(&failure), &owed);
+        assert_eq!(object["code"], "session_conflict");
+        assert_eq!(object["applied"], false);
+        assert!(object.get("reason").is_none());
+        assert!(object.get("push_command").is_none());
+        assert_eq!(
+            object["resolve_command"],
+            "koto session resolve wf --keep <local|remote>"
+        );
+    }
+}

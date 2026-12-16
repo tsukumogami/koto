@@ -375,20 +375,14 @@ fn cleanup_and_a_terminal_tick_leave_the_marker_in_place() {
         "cleanup must delete everything but the marker"
     );
 
-    // A terminal tick on a session whose marker check can't get an answer
-    // (the listing of the session's prefix, which the check reads, fails):
-    // the check fails open with a warning, the tick reaches the terminal
-    // state, and its cleanup, whose own listing of the session works,
-    // deletes the session's objects but not the marker. The cleanup lists
-    // the same prefix the check does, so only the checks' listings fail:
-    // each of the three ticks lists once for its check (a failed listing
-    // isn't asked again in that process), and rust-s3 retries a failed
-    // request once, so six requests fail and the cleanup's is answered.
-    // The flush of each tick's batch asks again, uncached, with a listing
-    // of the marker's own key (koto#548), so that listing fails too.
-    // The marker names a target the bucket doesn't hold: the removal reads
-    // a marker's target as a later session that could keep the source, and
-    // an absent one keeps nothing.
+    // A tick on a session whose marker check can't get an answer (the
+    // listing of the session's prefix, which the check reads, fails): the
+    // check fails open with a warning and the tick applies its write here.
+    // The flush of its batch asks again, uncached, with a listing of the
+    // marker's own key (koto#548), which fails too, so the push isn't
+    // confirmed: the tick fails with `push_owed`, and nothing in the
+    // bucket is deleted, the marker included. The marker names a target
+    // the bucket doesn't hold.
     start_session(&a, "ticked");
     let ticked = session_prefix(&a, "ticked");
     let marker = format!("{}migrated.json", ticked);
@@ -396,35 +390,33 @@ fn cleanup_and_a_terminal_tick_leave_the_marker_in_place() {
         &marker,
         br#"{"schema":1,"target":{"session":"gone","session_id":"00000009-0000-4000-8000-000000000000","workspace":"/elsewhere","prefix":"fedcba9876543210"}}"#,
     );
-    s3.fail_times("LIST", &ticked, 500, 6);
+    s3.fail_times("LIST", &ticked, 500, 2);
     s3.fail("LIST", &marker, 500);
-    for args in [
-        vec!["next", "ticked"],
-        vec!["next", "ticked", "--with-data", r#"{"choice":"go"}"#],
-        vec!["next", "ticked", "--with-data", r#"{"verdict":"approve"}"#],
-    ] {
-        let run = a.koto(&args);
-        assert!(run.ok(), "{:?}: {}", args, run.describe());
-        assert!(
-            run.stderr
-                .contains("warning: cloud sync: migration check failed"),
-            "an unreadable marker must warn: {}",
-            run.describe()
-        );
-    }
-    assert_eq!(
-        s3.keys_under(&ticked),
-        vec![marker.clone()],
-        "the terminal tick's cleanup must keep only the marker"
+    let before = s3.keys_under(&ticked);
+    let run = a.koto(&["next", "ticked"]);
+    assert_eq!(run.code, Some(3), "{}", run.describe());
+    assert!(run.stdout.contains("\"push_owed\""), "{}", run.describe());
+    assert!(
+        run.stderr
+            .contains("warning: cloud sync: migration check failed"),
+        "an unreadable marker must warn: {}",
+        run.describe()
     );
-    assert!(!a.session_dir("ticked").exists());
+    // The tick's batch-open marker joins them; nothing that was there goes.
+    let after = s3.keys_under(&ticked);
+    assert!(
+        before.iter().all(|k| after.contains(k)),
+        "a tick whose push failed deletes nothing: {before:?} against {after:?}"
+    );
+    assert!(after.contains(&marker));
+    assert!(a.session_dir("ticked").exists());
 }
 
 /// A tick's flush checks for a migration marker before it pushes, with a
 /// listing of the marker's key (koto#548). When that listing fails on a
 /// session that carries no marker, the answer is unknown, not migrated: the
-/// tick succeeds with a warning and keeps its writes in its batch, and the
-/// next koto command on the session pushes them.
+/// tick fails with `push_owed` and keeps its writes in its batch, and
+/// `koto session flush` pushes them.
 #[test]
 fn a_failed_marker_listing_in_a_ticks_flush_keeps_the_batch_and_is_never_migrated() {
     let s3 = FakeS3::start(BUCKET);
@@ -441,27 +433,22 @@ fn a_failed_marker_listing_in_a_ticks_flush_keeps_the_batch_and_is_never_migrate
     // One failed call: rust-s3 retries once.
     s3.fail_times("LIST", &marker, 500, 2);
     let run = a.koto(&["next", "live"]);
-    assert!(run.ok(), "next: {}", run.describe());
+    assert_eq!(run.code, Some(3), "next: {}", run.describe());
+    assert!(run.stdout.contains("\"push_owed\""), "{}", run.describe());
     assert!(
         !run.stdout.contains("session_migrated") && !run.stderr.contains("session_migrated"),
         "a failed listing read as a migration: {}",
         run.describe()
     );
-    assert!(
-        run.stderr
-            .contains("kept on this host and pushed by the next koto command"),
-        "the failed flush must warn: {}",
-        run.describe()
-    );
     assert_eq!(s3.object(&state), Some(before), "the flush pushed anyway");
     assert!(s3.keys_under(&session).contains(&batch_marker));
 
-    let run = a.koto(&["status", "live"]);
-    assert!(run.ok(), "status: {}", run.describe());
+    let run = a.koto(&["session", "flush", "live"]);
+    assert!(run.ok(), "flush: {}", run.describe());
     assert_eq!(
         s3.object(&state),
         Some(std::fs::read(&local_state).unwrap()),
-        "the next command must push the tick's writes"
+        "the flush must push the tick's writes"
     );
     assert!(!s3.keys_under(&session).contains(&batch_marker));
     assert!(!s3.keys_under(&session).contains(&marker));

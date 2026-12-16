@@ -5,8 +5,10 @@
 //! Each test fails one object's upload and reads what the session's copy
 //! says the bucket is owed, with `koto::session::owed::owed`, from this
 //! process: the record is a file in the session directory, so what a
-//! command left behind is what a later process reads. A push that fails
-//! changes no command's exit status; the record is the only new trace.
+//! command left behind is what a later process reads. A command whose
+//! push of a required object fails exits 3 with `push_owed`
+//! (`tests/push_owed_test.rs` covers that answer); these tests read the
+//! record it leaves.
 //!
 //! Every command starts from a disposable `HOME` and workspace with every
 //! `KOTO_SESSION_*` and `AWS_*` variable removed.
@@ -171,6 +173,27 @@ impl Fixture {
         self.ok(&["next", name, "--with-data", r#"{"choice":"stay"}"#]);
     }
 
+    /// `args` run on the writing host, whose push is expected to fail: the
+    /// command exits 3 with `push_owed`.
+    fn owed_exit(&self, args: &[&str]) {
+        let out = self.koto(args);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "koto {args:?}: {}",
+            describe(&out)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("\"push_owed\""),
+            "koto {args:?}: {}",
+            describe(&out)
+        );
+    }
+
+    fn tick_failing(&self, name: &str) {
+        self.owed_exit(&["next", name, "--with-data", r#"{"choice":"stay"}"#]);
+    }
+
     fn add_key(&self, name: &str, key: &str) {
         self.ok(&["context", "add", name, key, "--from-file", "note.txt"]);
     }
@@ -247,8 +270,7 @@ fn a_state_log_upload_that_fails_leaves_the_state_log_owed() {
     f.init("s");
     assert!(f.owed("s").is_empty(), "{:?}", f.owed("s"));
     f.s3.fail("PUT", &f.key("s", "koto-s.state.jsonl"), 500);
-    // The tick reports success, as it did before the record.
-    f.tick("s");
+    f.tick_failing("s");
     assert_owes(&f.owed("s"), &class(OwedClass::StateLog));
 }
 
@@ -256,7 +278,7 @@ fn a_state_log_upload_that_fails_leaves_the_state_log_owed() {
 fn a_template_upload_that_fails_leaves_exactly_the_template_and_version_record_owed() {
     let f = Fixture::new();
     f.s3.fail("PUT", &f.key("s", "template.json"), 500);
-    f.init("s");
+    f.owed_exit(&["init", "s", "--template", "demo.md"]);
     assert_eq!(
         f.owed("s"),
         [class(OwedClass::Template), class(OwedClass::VersionRecord)]
@@ -287,7 +309,7 @@ fn a_version_record_upload_that_fails_leaves_the_version_record_owed() {
     f.init("s");
     f.s3.fail("PUT", &f.key("s", "version.json"), 500);
     // A write that pushes at once: everything else went up.
-    f.add_key("s", "notes.md");
+    f.owed_exit(&["context", "add", "s", "notes.md", "--from-file", "note.txt"]);
     assert_eq!(f.owed("s"), [class(OwedClass::VersionRecord)]);
 }
 
@@ -296,7 +318,7 @@ fn a_tick_whose_version_record_fails_owes_it_with_the_open_batch() {
     let f = Fixture::new();
     f.init("s");
     f.s3.fail("PUT", &f.key("s", "version.json"), 500);
-    f.tick("s");
+    f.tick_failing("s");
     // The batch stays open until a flush gets all the way through, and an
     // open batch's log counts as owed: the next flush pushes it again.
     assert_eq!(
@@ -337,11 +359,11 @@ fn a_failed_push_uploads_no_record_either() {
     let f = Fixture::new();
     f.init("s");
     f.s3.fail("PUT", &f.key("s", "version.json"), 500);
-    f.tick("s");
+    f.tick_failing("s");
     assert!(!f.owed("s").is_empty());
     f.s3.clear_requests();
-    // The next tick pushes again; the record goes nowhere.
-    f.tick("s");
+    // The next tick pushes again, and fails again; the record goes nowhere.
+    f.owed_exit(&["next", "s", "--with-data", r#"{"choice":"stay"}"#]);
     assert!(f
         .s3
         .requests()
