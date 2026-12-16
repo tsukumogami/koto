@@ -30,7 +30,8 @@ concurrency:
 # that job's list under scripts/ci/; the header of scripts/ci/run-suites.sh
 # has the format. A check gets a job of its own only when it needs another
 # toolchain, a secret, or a condition on the whole job. A new job goes in the
-# `validate` job's `needs` and in its result check.
+# `validate` job's `needs`, in its result check, and in the job list of
+# scripts/ci/check-needs.sh.
 jobs:
   # The suite runs once, under coverage instrumentation, with nextest giving
   # each test its own process. The nextest `ci` profile in .config/nextest.toml
@@ -334,22 +335,32 @@ jobs:
     needs: [tests, static-checks, debug-suites, msrv, release-suites, cloud-integration]
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      # Five jobs must be exactly `success`: tests, static-checks,
-      # debug-suites, msrv and release-suites. None has a job-level `if`, so
-      # none is ever skipped for a reason, and a cancelled or timed-out run
-      # of one would otherwise pass. debug-suites holds the stability tests,
-      # and release-suites the session-list parity and hundred-read tests,
-      # which run nowhere else. cloud-integration alone fails the check only
-      # on `failure`: it is skipped on a draft pull request, and that must
-      # not turn the check red.
+      # The rule lives in scripts/ci/check-needs.sh, which static-checks
+      # tests (check-needs-test), so the checkout fetches only scripts/ci
+      # and keeps no credentials.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      # Every needed job must be exactly `success`; a failed, cancelled or
+      # skipped one fails the check and is named. The one exception is
+      # cloud-integration, skipped on a draft pull request: the script
+      # accepts that skip only when the draft flag is `true`, and says in
+      # the log and the step summary that Cloud Integration Tests is exempt.
+      # On a push the flag is `false`, so a skip there fails. Each result is
+      # written as a literal expression, which the reservation check in
+      # scripts/check-workflow-reservations.sh reads.
       - name: Check results
         run: |
-          if [ "${{ needs.tests.result }}" != "success" ] || \
-             [ "${{ needs.static-checks.result }}" != "success" ] || \
-             [ "${{ needs.debug-suites.result }}" != "success" ] || \
-             [ "${{ needs.msrv.result }}" != "success" ] || \
-             [ "${{ needs.release-suites.result }}" != "success" ] || \
-             [ "${{ needs.cloud-integration.result }}" = "failure" ]; then
-            exit 1
-          fi
+          bash scripts/ci/check-needs.sh \
+            --draft "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}" \
+            tests=${{ needs.tests.result }} \
+            static-checks=${{ needs.static-checks.result }} \
+            debug-suites=${{ needs.debug-suites.result }} \
+            msrv=${{ needs.msrv.result }} \
+            release-suites=${{ needs.release-suites.result }} \
+            cloud-integration=${{ needs.cloud-integration.result }}
