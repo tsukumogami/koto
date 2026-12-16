@@ -41,9 +41,12 @@ pub(crate) mod session_prune;
 pub(crate) mod session_reports;
 pub(crate) mod short_retention;
 mod sink_check;
+mod store_guard;
 pub mod task_spawn_error;
 pub mod validate_feed;
 pub mod vars;
+#[cfg(test)]
+mod verb_walk;
 pub mod workspace;
 pub mod workspace_read;
 
@@ -2236,6 +2239,13 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
         );
         return EXIT_INFRASTRUCTURE;
     }
+    if let Some(refused) = crate::session::store_context::store_mismatch(e) {
+        println!(
+            "{}",
+            serde_json::to_string(&refused.to_json()).unwrap_or_default()
+        );
+        return EXIT_INFRASTRUCTURE;
+    }
     match crate::engine::persistence::session_superseded(e) {
         Some(refused) => {
             eprintln!("{refused}");
@@ -2318,6 +2328,11 @@ fn build_backend() -> Result<Backend> {
     // session is opened or any request made (DESIGN-koto-cloud-session-config).
     crate::config::session_env::check(&config)?;
     warn_koto_home_backend_ignored(&config);
+    // The store guard compares this with each session's header before a
+    // write (crate::session::store_context).
+    crate::session::store_context::set_resolved(
+        crate::session::store_context::StoreRef::of_config(&config),
+    );
 
     match config.session.backend.as_str() {
         "local" => Ok(Backend::Local(build_local_backend()?)),
@@ -2830,6 +2845,9 @@ pub fn run(app: App) -> Result<()> {
     if let Some(workspace) = app.workspace.as_deref() {
         return workspace_read::run(workspace, app.command);
     }
+    // A verb that writes an existing session refuses, before it does
+    // anything else, when the session belongs to another store.
+    store_guard::refuse_if_store_mismatch(&app.command);
     // A raise (`decisions record --kind escalate`) or a pass-up
     // (`decisions readdress`) refuses on an owed children pointer rather
     // than repairing it, so the ensure step doesn't run for either.
@@ -11031,6 +11049,11 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
         "template_hash": machine_state.template_hash,
         "is_terminal": is_terminal,
     });
+    // The copy read is this host's alone when the session belongs to
+    // another store than the one this process resolved.
+    if let Some(store) = store_guard::status_store_field(&header) {
+        response["store"] = store;
+    }
 
     // A run another run replaced (its fence is marked `replaced`) names its
     // replacement. When it stands cancelled, which the close makes it unless

@@ -302,6 +302,27 @@ fn bucket_object(s3: &FakeS3, rest: &str) -> Option<Vec<u8>> {
         .and_then(|k| s3.object(&k))
 }
 
+/// `koto session pin` on the session from a process on the local backend,
+/// as a release before the store guard ran it. The guard now refuses that
+/// write (`store_mismatch`), so the session's header goes without its store
+/// for the one command and gets it back after; a host upgraded from such a
+/// release can still hold the record this leaves.
+fn pin_from_a_local_process(host: &Host) -> (Option<i32>, String) {
+    let log = host
+        .cloud_session_dir()
+        .join(format!("koto-{NAME}.state.jsonl"));
+    let original = std::fs::read_to_string(&log).unwrap();
+    let (header, rest) = original.split_once('\n').unwrap();
+    let mut stripped: serde_json::Value = serde_json::from_str(header).unwrap();
+    stripped.as_object_mut().unwrap().remove("origin");
+    std::fs::write(&log, format!("{stripped}\n{rest}")).unwrap();
+    let result = run(host.base(&["session", "pin", NAME, "--reason", "kept"]));
+    let after = std::fs::read_to_string(&log).unwrap();
+    let (_, appended) = after.split_once('\n').unwrap();
+    std::fs::write(&log, format!("{header}\n{appended}")).unwrap();
+    result
+}
+
 #[test]
 fn a_context_add_waiting_on_the_manifest_lock_holds_no_append_lock() {
     let host = Host::new();
@@ -394,9 +415,10 @@ fn a_flush_carrying_a_pin_record_does_not_wait_forever_on_the_manifest() {
         "the tick's write went up before the flush"
     );
 
-    // A pin set under the local backend, on the same store: an indexed
-    // record, which the next push carries to the bucket.
-    let (code, out) = run(host.base(&["session", "pin", NAME, "--reason", "kept"]));
+    // A pin set under the local backend, on the same store, as a release
+    // before the store guard let it be: an indexed record, which the next
+    // push carries to the bucket.
+    let (code, out) = pin_from_a_local_process(&host);
     assert_eq!(code, Some(0), "session pin: {out}");
     assert!(
         indexed(&session_dir, PIN_KEY),
@@ -546,9 +568,10 @@ fn a_pin_whose_carry_finds_the_manifest_busy_reports_the_existing_pin() {
     assert_eq!(code, Some(0), "init: {out}");
     let session_dir = host.cloud_session_dir();
 
-    // A pin set under the local backend, on the same store: an indexed
-    // record the bucket hasn't seen.
-    let (code, out) = run(host.base(&["session", "pin", NAME, "--reason", "kept"]));
+    // A pin set under the local backend, on the same store, as a release
+    // before the store guard let it be: an indexed record the bucket hasn't
+    // seen.
+    let (code, out) = pin_from_a_local_process(&host);
     assert_eq!(code, Some(0), "session pin: {out}");
     assert!(
         indexed(&session_dir, PIN_KEY),

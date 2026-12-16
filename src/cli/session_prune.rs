@@ -938,6 +938,16 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
     };
     let inv = Inventory::read(&graph);
     let mut verdict = judge(&inv, &engine, &filters, backend);
+    // A session this process would remove that belongs to another store is
+    // refused before a plan is stored or anything removed: this process
+    // can't reach that store's copy.
+    if let Some(resolved) = super::store_guard::resolved_store() {
+        for entry in verdict.remove.iter().filter(|e| e.kind == KIND_SESSION) {
+            if let Some(refused) = super::store_guard::mismatch_for(&resolved, &entry.name) {
+                super::store_guard::exit_with_store_mismatch(&refused);
+            }
+        }
+    }
     let stale: Vec<_> = verdict.stale.values().cloned().collect();
 
     let store = short_retention::Store::of(backend);

@@ -1,0 +1,613 @@
+//! The store guard (DESIGN-koto-cloud-write-integrity, Decision 1), driven
+//! through the binary against the in-process endpoint in
+//! `tests/support/fake_s3.rs`.
+//!
+//! A cloud session is created against the fake bucket; a process whose
+//! store differs (the cloud settings removed, a second bucket, a project file
+//! naming the local backend, `KOTO_HOME` forcing the local root) is refused
+//! with `store_mismatch`, exit 3, before it writes a byte or sends a request.
+//! Reads keep working and say the copy is this host's alone. Sessions whose
+//! header is `local`, and processes on the session's own store, behave as
+//! before.
+//!
+//! Every command starts from a disposable `HOME` and workspace with every
+//! `KOTO_SESSION_*` and `AWS_*` variable removed.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+#[path = "support/project_trust.rs"]
+mod project_trust;
+
+use fake_s3::FakeS3;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const BUCKET: &str = "koto-store-guard";
+const OTHER_BUCKET: &str = "koto-store-guard-other";
+
+const CLEARED: &[&str] = &[
+    "KOTO_SESSION_BACKEND",
+    "KOTO_SESSION_CLOUD_ENDPOINT",
+    "KOTO_SESSION_CLOUD_BUCKET",
+    "KOTO_SESSION_CLOUD_REGION",
+    "KOTO_SESSION_CLOUD_PATH_STYLE",
+    "KOTO_SESSION_CLOUD_ACCESS_KEY",
+    "KOTO_SESSION_CLOUD_SECRET_KEY",
+    "KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS",
+    "KOTO_SESSION_CLOUD_MARKER_RETAIN_DAYS",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_SECURITY_TOKEN",
+    "AWS_PROFILE",
+    "KOTO_SESSIONS_BASE",
+    "KOTO_HOME",
+    "KOTO_ANCHOR",
+    "KOTO_DECIDER",
+    "KOTO_DECIDER_API_KEY",
+    "KOTO_DECIDER_ENDPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "KOTO_WORKFLOWS_DIR",
+];
+
+const TEMPLATE: &str = r#"---
+name: guard-demo
+version: "1.0"
+initial_state: wait
+states:
+  wait:
+    accepts:
+      choice:
+        type: enum
+        required: true
+        values: [go, stay]
+    transitions:
+      - target: done
+        when:
+          choice: go
+      - target: wait
+        when:
+          choice: stay
+  done:
+    terminal: true
+---
+
+## wait
+
+Wait.
+
+## done
+
+Done.
+"#;
+
+const ACCESS_KEY: &str = "guard-access-key";
+const SECRET_KEY: &str = "guard-secret-key";
+
+struct Host {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    cache: PathBuf,
+    ws: PathBuf,
+}
+
+impl Host {
+    fn new() -> Self {
+        let root = tempfile::TempDir::new().unwrap();
+        let canon = |p: PathBuf| {
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::canonicalize(p).unwrap()
+        };
+        let home = canon(root.path().join("home"));
+        let cache = canon(root.path().join("cache"));
+        let ws = canon(root.path().join("ws"));
+        std::fs::write(ws.join("demo.md"), TEMPLATE).unwrap();
+        std::fs::write(ws.join("note.txt"), "note").unwrap();
+        Host {
+            _root: root,
+            home,
+            cache,
+            ws,
+        }
+    }
+
+    fn project_file(&self, body: &str) {
+        let dir = self.ws.join(".koto");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), body).unwrap();
+        project_trust::trust(&self.home.join(".koto"), &self.ws);
+    }
+
+    fn koto(&self, args: &[&str], env: &[(&str, String)]) -> std::process::Output {
+        let mut cmd = koto_command::koto();
+        for k in CLEARED {
+            cmd.env_remove(k);
+        }
+        cmd.current_dir(&self.ws)
+            .env("HOME", &self.home)
+            .env("XDG_CACHE_HOME", &self.cache);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.args(args).output().unwrap()
+    }
+
+    fn sessions(&self) -> PathBuf {
+        self.home.join(".koto").join("sessions")
+    }
+
+    fn session_dir(&self, name: &str) -> PathBuf {
+        self.sessions().join(name)
+    }
+}
+
+fn describe(o: &std::process::Output) -> String {
+    format!(
+        "exit {:?}; stdout: {}; stderr: {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout).trim(),
+        String::from_utf8_lossy(&o.stderr).trim()
+    )
+}
+
+/// The cloud settings of `s3`, as environment variables.
+fn cloud_env(s3: &FakeS3) -> Vec<(&'static str, String)> {
+    vec![
+        ("KOTO_SESSION_BACKEND", "cloud".to_string()),
+        ("KOTO_SESSION_CLOUD_ENDPOINT", s3.endpoint()),
+        ("KOTO_SESSION_CLOUD_BUCKET", s3.bucket().to_string()),
+        ("KOTO_SESSION_CLOUD_REGION", "us-east-1".to_string()),
+        ("KOTO_SESSION_CLOUD_PATH_STYLE", "true".to_string()),
+        ("KOTO_SESSION_CLOUD_ACCESS_KEY", ACCESS_KEY.to_string()),
+        ("KOTO_SESSION_CLOUD_SECRET_KEY", SECRET_KEY.to_string()),
+        ("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0".to_string()),
+    ]
+}
+
+/// Every file under `dir`, by relative path, with its bytes.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                out.insert(rel, std::fs::read(&path).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// Copies `from`'s recorded origin into `to`'s header.
+fn record_origin_of(host: &Host, from: &str, to: &str) {
+    let header = |name: &str| {
+        host.session_dir(name)
+            .join(format!("koto-{name}.state.jsonl"))
+    };
+    let source = std::fs::read_to_string(header(from)).unwrap();
+    let first: serde_json::Value = serde_json::from_str(source.lines().next().unwrap()).unwrap();
+    let target = std::fs::read_to_string(header(to)).unwrap();
+    let mut lines: Vec<String> = target.lines().map(str::to_string).collect();
+    let mut head: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+    head["origin"] = first["origin"].clone();
+    lines[0] = serde_json::to_string(&head).unwrap();
+    std::fs::write(header(to), lines.join("\n") + "\n").unwrap();
+}
+
+/// Asserts two snapshots hold the same files with the same bytes, naming
+/// the files that differ.
+fn assert_same(
+    what: &str,
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+) {
+    let changed: Vec<&PathBuf> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|k| before.get(*k) != after.get(*k))
+        .collect();
+    assert!(changed.is_empty(), "{what}: the store changed: {changed:?}");
+}
+
+/// A host with cloud session `s` created against `s3`, waiting at `wait`.
+fn cloud_host(s3: &FakeS3) -> Host {
+    let host = Host::new();
+    let env = cloud_env(s3);
+    let init = host.koto(&["init", "s", "--template", "demo.md"], &env);
+    assert!(init.status.success(), "init: {}", describe(&init));
+    host
+}
+
+/// Asserts `out` is the `store_mismatch` refusal for session `session`
+/// recorded on `BUCKET`, with `resolved` as the process's store.
+fn assert_refused(
+    what: &str,
+    out: &std::process::Output,
+    session: &str,
+    resolved: serde_json::Value,
+) {
+    assert_eq!(out.status.code(), Some(3), "{what}: {}", describe(out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "{what}: one JSON object: {}", describe(out));
+    let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(v["code"], "store_mismatch", "{what}: {v}");
+    assert_eq!(v["applied"], false, "{what}: {v}");
+    assert_eq!(v["session"], session, "{what}: {v}");
+    assert_eq!(
+        v["recorded"],
+        serde_json::json!({"kind": "cloud", "bucket": BUCKET}),
+        "{what}: {v}"
+    );
+    assert_eq!(v["resolved"], resolved, "{what}: {v}");
+    // No credential, no query string, no flag offered as a way through.
+    let text = lines[0];
+    for secret in [ACCESS_KEY, SECRET_KEY, "?", "--"] {
+        assert!(
+            !text.contains(secret),
+            "{what}: the refusal carries {secret:?}: {text}"
+        );
+    }
+}
+
+fn local() -> serde_json::Value {
+    serde_json::json!({"kind": "local"})
+}
+
+/// The tick that would move the session, from a process whose store isn't the
+/// session's, for each cause: refused before a byte is written or a request
+/// sent to either bucket.
+#[test]
+fn a_tick_from_another_store_is_refused_for_each_cause() {
+    let s3 = FakeS3::start(BUCKET);
+    let other = FakeS3::start(OTHER_BUCKET);
+
+    type Setup = fn(&Host, &FakeS3) -> Vec<(&'static str, String)>;
+    let causes: Vec<(&str, Setup, serde_json::Value)> = vec![
+        ("the cloud settings removed", |_, _| Vec::new(), local()),
+        (
+            "a second bucket",
+            |_, other| cloud_env(other),
+            serde_json::json!({"kind": "cloud", "bucket": OTHER_BUCKET}),
+        ),
+        (
+            "a project file naming the local backend",
+            |host, s3| {
+                host.project_file("[session]\nbackend = \"local\"\n");
+                // The user's environment still has every cloud setting but
+                // the backend, which the project file names.
+                cloud_env(s3)
+                    .into_iter()
+                    .filter(|(k, _)| *k != "KOTO_SESSION_BACKEND")
+                    .collect()
+            },
+            local(),
+        ),
+        (
+            "KOTO_HOME forcing a local root",
+            |host, s3| {
+                let mut env = cloud_env(s3);
+                env.push(("KOTO_HOME", host.home.join(".koto").display().to_string()));
+                env
+            },
+            local(),
+        ),
+    ];
+
+    for (cause, setup, resolved) in causes {
+        let host = cloud_host(&s3);
+        let env = setup(&host, &other);
+        let before = snapshot(&host.session_dir("s"));
+        s3.clear_requests();
+        other.clear_requests();
+        let next = host.koto(&["next", "s", "--with-data", r#"{"choice":"go"}"#], &env);
+        assert_refused(cause, &next, "s", resolved);
+        assert_same(cause, &before, &snapshot(&host.session_dir("s")));
+        assert!(
+            s3.requests().is_empty(),
+            "{cause}: the session's bucket was asked"
+        );
+        assert!(
+            other.requests().is_empty(),
+            "{cause}: the second bucket was asked"
+        );
+    }
+}
+
+/// Each writing verb, in the process with the cloud settings removed, is
+/// refused the same way and leaves the session and both buckets untouched.
+#[test]
+fn every_writing_verb_is_refused_from_a_local_process() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = cloud_host(&s3);
+    let env = cloud_env(&s3);
+    // An anchor, a finished session for prune to judge (its retention
+    // passed), and a context key.
+    let koto_dir = host.home.join(".koto");
+    std::fs::create_dir_all(&koto_dir).unwrap();
+    std::fs::write(koto_dir.join("config.toml"), "[retention]\nkeep = \"1s\"\n").unwrap();
+    let open = host.koto(
+        &[
+            "session",
+            "anchor",
+            "open",
+            "--harness-session",
+            "h1",
+            "--source",
+            "startup",
+        ],
+        &env,
+    );
+    assert!(open.status.success(), "anchor open: {}", describe(&open));
+    // An anchor records no store of its own, so the no-origin rule lets
+    // every anchor verb through; give this one the session's, as a header
+    // that records the cloud store would, to show the anchor verbs are guarded.
+    record_origin_of(&host, "s", "anchor-h1");
+    let init = host.koto(&["init", "t", "--template", "demo.md"], &env);
+    assert!(init.status.success(), "init t: {}", describe(&init));
+    let done = host.koto(
+        &[
+            "next",
+            "t",
+            "--no-cleanup",
+            "--with-data",
+            r#"{"choice":"go"}"#,
+        ],
+        &env,
+    );
+    assert!(done.status.success(), "next t: {}", describe(&done));
+    let add = host.koto(
+        &["context", "add", "s", "k", "--from-file", "note.txt"],
+        &env,
+    );
+    assert!(add.status.success(), "context add: {}", describe(&add));
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    let verbs: Vec<(&str, Vec<&str>, &str)> = vec![
+        (
+            "next",
+            vec!["next", "s", "--with-data", r#"{"choice":"go"}"#],
+            "s",
+        ),
+        (
+            "context add",
+            vec!["context", "add", "s", "k2", "--from-file", "note.txt"],
+            "s",
+        ),
+        ("context remove", vec!["context", "remove", "s", "k"], "s"),
+        ("rewind", vec!["rewind", "s"], "s"),
+        ("cancel", vec!["cancel", "s"], "s"),
+        (
+            "session update",
+            vec!["session", "update", "s", "--intent", "x"],
+            "s",
+        ),
+        ("session cleanup", vec!["session", "cleanup", "s"], "s"),
+        ("session prune", vec!["session", "prune", "--all"], "t"),
+        (
+            "request bind",
+            vec!["request", "bind", "r1", "leg", "--child", "s"],
+            "s",
+        ),
+        (
+            "session anchor observe",
+            vec![
+                "session",
+                "anchor",
+                "observe",
+                "--anchor",
+                "anchor-h1",
+                "--key",
+                "k1",
+            ],
+            "anchor-h1",
+        ),
+        (
+            "session pin",
+            vec!["session", "pin", "s", "--reason", "keep"],
+            "s",
+        ),
+        (
+            "session link",
+            vec!["session", "link", "s", "--dispatched-by", "t"],
+            "s",
+        ),
+    ];
+    for (verb, args, session) in verbs {
+        let before = snapshot(&host.sessions());
+        s3.clear_requests();
+        let out = host.koto(&args, &[]);
+        assert_refused(verb, &out, session, local());
+        assert_same(verb, &before, &snapshot(&host.sessions()));
+        assert!(s3.requests().is_empty(), "{verb}: the bucket was asked");
+    }
+}
+
+/// Reads keep working from the mismatched process and write nothing;
+/// `koto status` says the copy it read is this host's alone.
+#[test]
+fn reads_work_and_status_says_the_copy_is_local_only() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = cloud_host(&s3);
+    let env = cloud_env(&s3);
+    let add = host.koto(
+        &["context", "add", "s", "k", "--from-file", "note.txt"],
+        &env,
+    );
+    assert!(add.status.success(), "context add: {}", describe(&add));
+
+    // On the session's own store the object is absent.
+    let matching = host.koto(&["status", "s"], &env);
+    assert!(matching.status.success(), "{}", describe(&matching));
+    let v: serde_json::Value = serde_json::from_slice(&matching.stdout).unwrap();
+    assert!(v.get("store").is_none(), "matching store: {v}");
+
+    let before = snapshot(&host.session_dir("s"));
+    let status = host.koto(&["status", "s"], &[]);
+    assert!(status.status.success(), "{}", describe(&status));
+    let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(
+        v["store"],
+        serde_json::json!({
+            "local_only": true,
+            "recorded": {"kind": "cloud", "bucket": BUCKET},
+            "resolved": {"kind": "local"},
+        }),
+        "{v}"
+    );
+    let get = host.koto(&["context", "get", "s", "k"], &[]);
+    assert!(get.status.success(), "{}", describe(&get));
+    assert_eq!(String::from_utf8_lossy(&get.stdout), "note");
+    let list = host.koto(&["context", "list", "s"], &[]);
+    assert!(list.status.success(), "{}", describe(&list));
+    let keys: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(keys, serde_json::json!(["k"]));
+    assert_same("the reads", &before, &snapshot(&host.session_dir("s")));
+}
+
+/// A session whose header is `local` is never refused: under a process with
+/// the cloud settings complete and under one with them absent, init, a tick,
+/// a context write, status and cleanup succeed, and status carries no
+/// `store` object.
+#[test]
+fn a_local_header_is_never_refused() {
+    let s3 = FakeS3::start(BUCKET);
+    for (what, env) in [
+        ("cloud settings", cloud_env(&s3)),
+        ("no settings", Vec::new()),
+    ] {
+        let host = Host::new();
+        let init = host.koto(&["init", "l", "--template", "demo.md"], &[]);
+        assert!(init.status.success(), "{what}: init: {}", describe(&init));
+        let header =
+            std::fs::read_to_string(host.session_dir("l").join("koto-l.state.jsonl")).unwrap();
+        assert!(header.lines().next().unwrap().contains(r#""kind":"local""#));
+
+        let second = host.koto(&["init", "l2", "--template", "demo.md"], &env);
+        assert!(
+            second.status.success(),
+            "{what}: init l2: {}",
+            describe(&second)
+        );
+        let next = host.koto(&["next", "l", "--with-data", r#"{"choice":"stay"}"#], &env);
+        assert!(next.status.success(), "{what}: next: {}", describe(&next));
+        let add = host.koto(
+            &["context", "add", "l", "k", "--from-file", "note.txt"],
+            &env,
+        );
+        assert!(
+            add.status.success(),
+            "{what}: context add: {}",
+            describe(&add)
+        );
+        let status = host.koto(&["status", "l"], &env);
+        assert!(
+            status.status.success(),
+            "{what}: status: {}",
+            describe(&status)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert!(v.get("store").is_none(), "{what}: {v}");
+        let cleanup = host.koto(&["session", "cleanup", "l"], &env);
+        assert!(
+            cleanup.status.success(),
+            "{what}: cleanup: {}",
+            describe(&cleanup)
+        );
+    }
+}
+
+/// A header with no store recorded (written before koto recorded one) is
+/// never refused.
+#[test]
+fn a_header_with_no_origin_is_never_refused() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = Host::new();
+    let init = host.koto(&["init", "o", "--template", "demo.md"], &[]);
+    assert!(init.status.success(), "init: {}", describe(&init));
+    let path = host.session_dir("o").join("koto-o.state.jsonl");
+    let content = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let mut header: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+    header.as_object_mut().unwrap().remove("origin");
+    lines[0] = serde_json::to_string(&header).unwrap();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+    let next = host.koto(
+        &["next", "o", "--with-data", r#"{"choice":"stay"}"#],
+        &cloud_env(&s3),
+    );
+    assert_ne!(next.status.code(), Some(3), "{}", describe(&next));
+    assert!(
+        !String::from_utf8_lossy(&next.stdout).contains("store_mismatch"),
+        "{}",
+        describe(&next)
+    );
+}
+
+/// `koto init` attaching to a cloud session from a local process keeps its
+/// own `origin_mismatch` refusal rather than the store guard's.
+#[test]
+fn init_attach_keeps_its_origin_mismatch_refusal() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = cloud_host(&s3);
+    let out = host.koto(
+        &["init", "s", "--template", "demo.md", "--attach-live"],
+        &[],
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("origin_mismatch"), "{}", describe(&out));
+    assert!(!text.contains("store_mismatch"), "{}", describe(&out));
+}
+
+/// The requests a successful `koto next` with evidence makes on a matching
+/// store, by method and key (the key's per-workspace prefix replaced by
+/// `<p>`), as on the release before the guard: the guard reads only the
+/// local header, so it adds none. Later changes may lower the count, never
+/// raise it.
+const TICK_REQUESTS: &[&str] = &[
+    "GET ",
+    "GET ",
+    "PUT <p>/s/batch-open.json",
+    "GET ",
+    "GET ",
+    "PUT <p>/s/koto-s.state.jsonl",
+    "PUT <p>/s/summary.json",
+    "PUT <p>/s/version.json",
+    "DELETE <p>/s/batch-open.json",
+];
+
+#[test]
+fn a_tick_on_a_matching_store_makes_the_same_requests() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = cloud_host(&s3);
+    s3.clear_requests();
+    let next = host.koto(
+        &["next", "s", "--with-data", r#"{"choice":"stay"}"#],
+        &cloud_env(&s3),
+    );
+    assert!(next.status.success(), "{}", describe(&next));
+    let got: Vec<String> = s3
+        .requests()
+        .iter()
+        .map(|r| {
+            let key = match r.key.split_once('/') {
+                Some((_, rest)) if !r.key.starts_with("koto-") => format!("<p>/{rest}"),
+                _ => r.key.clone(),
+            };
+            format!("{} {key}", r.method)
+        })
+        .collect();
+    assert_eq!(got, TICK_REQUESTS, "the tick's requests changed");
+}

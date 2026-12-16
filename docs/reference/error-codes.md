@@ -24,6 +24,20 @@ A few listing and diagnostic commands catch the same refusal and report it in th
 {"error":"the cloud session backend is selected but no bucket is set; set session.cloud.bucket (or KOTO_SESSION_CLOUD_BUCKET) to the bucket koto should use, or select the local backend","code":"cloud_bucket_unset","applied":false,"setting":"session.cloud.bucket","variable":"KOTO_SESSION_CLOUD_BUCKET"}
 ```
 
+### store_mismatch
+
+A command that would change an existing session (`koto next`, `koto rewind`, `koto cancel`, the `koto context` writes, `koto request` binds and attaches, and the `koto session` verbs that write: update, cleanup, prune, pin, link, the anchor verbs and the rest) compares the store this process resolved with the one the session's header records. When they differ it prints one JSON object on stdout and exits 3, before it writes a byte or sends a request to any bucket.
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `store_mismatch` | 3 | The session was created under the cloud backend, and this process resolved the local backend (the cloud settings are unset, a project file selects `local`, or `KOTO_HOME` forces the local root) or a cloud backend on another bucket. Writing would change only this host's copy, which the session's own store would then never see. A session whose header records the local store, or records no store, is never refused; a header that records the cloud backend with no bucket matches any cloud process. | `session`, `recorded` (`kind`, `bucket`), `resolved` (`kind`, and `bucket` for a cloud process) | Run the command with the settings the session was created with (`KOTO_SESSION_*` or `session.backend` and `session.cloud.*`). |
+
+```json
+{"error":"store_mismatch: session 'coord' belongs to the cloud store on bucket team-sessions, but this process resolved the local store; nothing was written. Run the command with the session's backend settings (the KOTO_SESSION_* variables or the session.backend configuration it was created with)","code":"store_mismatch","applied":false,"session":"coord","recorded":{"kind":"cloud","bucket":"team-sessions"},"resolved":{"kind":"local"}}
+```
+
+Reads still work from such a process. `koto status` then adds a `store` object, `{"local_only": true, "recorded": {...}, "resolved": {...}}`, saying the copy it read is this host's alone and may be behind the session's store; the object is absent when the stores match and for a session whose header records the local store. `koto context get` and `koto context list` print what they always print, and none of the three changes the session's directory.
+
 ## Error conditions by command
 
 ### init

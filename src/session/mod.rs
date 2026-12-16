@@ -29,6 +29,7 @@ pub mod remote_feed;
 pub mod reports;
 pub use koto_session_reader::session::row;
 pub mod state_log;
+pub mod store_context;
 pub mod summary;
 pub mod sync;
 pub mod sync_stamp;
@@ -1217,6 +1218,15 @@ fn refuse_move_in_flight(backend: &Backend, from: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuse a write to session `id` from this process when its header, as
+/// this host holds it, records another session store
+/// ([`store_context::check_session_dir`]). Called by the mutating methods
+/// below that don't append; every append is checked in the append path.
+fn refuse_store_mismatch(backend: &Backend, id: &str) -> anyhow::Result<()> {
+    store_context::check_session_dir(&backend.session_dir(id), id)?;
+    Ok(())
+}
+
 impl SessionBackend for Backend {
     fn create(&self, id: &str) -> anyhow::Result<PathBuf> {
         match self {
@@ -1240,6 +1250,7 @@ impl SessionBackend for Backend {
     }
 
     fn cleanup(&self, id: &str) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, id)?;
         match self {
             Backend::Local(b) => {
                 // The pointer it left beside its predecessor goes first; the
@@ -1310,6 +1321,7 @@ impl SessionBackend for Backend {
         event: &EventPayload,
         timestamp: &str,
     ) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, id)?;
         match self {
             Backend::Local(b) => b.add_context_locked(id, store_write, event, timestamp),
             Backend::Cloud(b) => b.add_context_locked(id, store_write, event, timestamp),
@@ -1342,6 +1354,7 @@ impl SessionBackend for Backend {
         id: &str,
         f: &dyn Fn(StateFileHeader) -> StateFileHeader,
     ) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, id)?;
         match self {
             Backend::Local(b) => b.rewrite_header(id, f),
             Backend::Cloud(b) => b.rewrite_header(id, f),
@@ -1368,6 +1381,7 @@ impl SessionBackend for Backend {
     }
 
     fn relocate(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, from)?;
         refuse_move_in_flight(self, from)?;
         match self {
             Backend::Local(b) => {
@@ -1387,6 +1401,7 @@ impl SessionBackend for Backend {
     }
 
     fn relocate_checked(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, from)?;
         refuse_move_in_flight(self, from)?;
         match self {
             Backend::Local(b) => {
@@ -1478,6 +1493,7 @@ impl SessionBackend for Backend {
 
 impl ContextStore for Backend {
     fn add(&self, session: &str, key: &str, content: &[u8]) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, session)?;
         match self {
             Backend::Local(b) => b.add(session, key, content),
             Backend::Cloud(b) => b.add(session, key, content),
@@ -1491,6 +1507,7 @@ impl ContextStore for Backend {
         content: &[u8],
         writer: &str,
     ) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, session)?;
         match self {
             Backend::Local(b) => b.add_with_writer(session, key, content, writer),
             Backend::Cloud(b) => b.add_with_writer(session, key, content, writer),
@@ -1504,6 +1521,7 @@ impl ContextStore for Backend {
         content: &[u8],
         writer: &str,
     ) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, session)?;
         match self {
             Backend::Local(b) => b.add_confirmed(session, key, content, writer),
             Backend::Cloud(b) => b.add_confirmed(session, key, content, writer),
@@ -1532,6 +1550,7 @@ impl ContextStore for Backend {
     }
 
     fn remove(&self, session: &str, key: &str) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, session)?;
         match self {
             Backend::Local(b) => b.remove(session, key),
             Backend::Cloud(b) => b.remove(session, key),

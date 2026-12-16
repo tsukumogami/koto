@@ -1,0 +1,407 @@
+//! The session store this process resolved, and the store guard that
+//! compares it with the store a session's header records
+//! (DESIGN-koto-cloud-write-integrity, Decision 1).
+//!
+//! The local backend and the cloud backend's local copy share one sessions
+//! directory, so a process that resolved the local backend (a hook whose
+//! environment lacks the `KOTO_SESSION_*` settings, a `KOTO_HOME` that forces
+//! the local backend) finds a cloud session there and could change it without
+//! anything reaching the bucket. The guard refuses that write before anything
+//! is written or sent.
+//!
+//! `build_backend()` records the resolved store once per process with
+//! [`set_resolved`]. The storage layer asks [`check_header_line`] before every
+//! append (`append_under_lock`) and [`check_session_dir`] before the backend's
+//! mutating methods that don't append; the CLI asks the same question at
+//! dispatch, so the refusal comes before a verb does anything else. A process
+//! that never recorded a store (library use, a unit test that calls the
+//! append path directly) is not checked.
+//!
+//! | Header says                  | Process resolved   | Result          |
+//! |------------------------------|--------------------|-----------------|
+//! | `local`, or no origin        | anything           | allowed         |
+//! | `cloud`, bucket B            | `cloud`, bucket B  | allowed         |
+//! | `cloud`, no bucket recorded  | `cloud`, any       | allowed         |
+//! | `cloud`, bucket B            | `local`            | `StoreMismatch` |
+//! | `cloud`, bucket B            | `cloud`, bucket C  | `StoreMismatch` |
+//!
+//! Only the backend kind and the bucket name are compared and reported: never
+//! an endpoint, a credential or a query string.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+/// A session store as the guard compares it: the backend kind and, for the
+/// cloud backend, the bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreRef {
+    /// `"local"` or `"cloud"`.
+    pub kind: String,
+    /// The bucket, for a cloud store that names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+}
+
+impl StoreRef {
+    /// The local store.
+    pub fn local() -> Self {
+        StoreRef {
+            kind: "local".to_string(),
+            bucket: None,
+        }
+    }
+
+    /// A cloud store on `bucket`.
+    pub fn cloud(bucket: Option<String>) -> Self {
+        StoreRef {
+            kind: "cloud".to_string(),
+            bucket,
+        }
+    }
+
+    /// The store a loaded configuration resolves: its backend and, for the
+    /// cloud backend, its bucket.
+    pub fn of_config(config: &crate::config::KotoConfig) -> Self {
+        if config.session.backend == "cloud" {
+            StoreRef::cloud(
+                config
+                    .session
+                    .cloud
+                    .bucket
+                    .clone()
+                    .filter(|b| !b.trim().is_empty()),
+            )
+        } else {
+            StoreRef::local()
+        }
+    }
+
+    /// The store a header's origin records.
+    pub fn of_identity(identity: &crate::engine::types::SessionStoreIdentity) -> Self {
+        StoreRef {
+            kind: identity.kind.clone(),
+            bucket: identity.bucket.clone(),
+        }
+    }
+
+    /// As the JSON object a refusal and `koto status` print.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+impl fmt::Display for StoreRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.bucket {
+            Some(bucket) => write!(f, "the {} store on bucket {bucket}", self.kind),
+            None => write!(f, "the {} store", self.kind),
+        }
+    }
+}
+
+/// A write refused because the session's header records a store other than
+/// the one this process resolved. Nothing was written or sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreMismatch {
+    /// The session written.
+    pub session: String,
+    /// The store the session's header records.
+    pub recorded: StoreRef,
+    /// The store this process resolved.
+    pub resolved: StoreRef,
+}
+
+impl StoreMismatch {
+    /// The `code` the refusal prints.
+    pub const CODE: &'static str = "store_mismatch";
+
+    /// The one JSON object the refusal prints on stdout, exit 3.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": self.to_string(),
+            "code": Self::CODE,
+            "applied": false,
+            "session": self.session,
+            "recorded": self.recorded.to_json(),
+            "resolved": self.resolved.to_json(),
+        })
+    }
+}
+
+impl fmt::Display for StoreMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "store_mismatch: session '{}' belongs to {}, but this process resolved {}; \
+             nothing was written. Run the command with the session's backend settings \
+             (the KOTO_SESSION_* variables or the session.backend configuration it was \
+             created with)",
+            self.session, self.recorded, self.resolved
+        )
+    }
+}
+
+impl std::error::Error for StoreMismatch {}
+
+/// The [`StoreMismatch`] `e` failed with, whatever context was added since.
+pub fn store_mismatch(e: &anyhow::Error) -> Option<&StoreMismatch> {
+    e.chain().find_map(|c| c.downcast_ref::<StoreMismatch>())
+}
+
+fn cell() -> &'static OnceLock<StoreRef> {
+    static RESOLVED: OnceLock<StoreRef> = OnceLock::new();
+    &RESOLVED
+}
+
+/// Record the store this process resolved. The first call wins: a process
+/// resolves its backend once.
+pub fn set_resolved(store: StoreRef) {
+    let _ = cell().set(store);
+}
+
+/// The store this process resolved, `None` when nothing recorded one.
+pub fn resolved() -> Option<&'static StoreRef> {
+    #[cfg(test)]
+    if let Some(store) = TEST_RESOLVED.with(|c| c.borrow().clone()) {
+        return Some(Box::leak(Box::new(store)));
+    }
+    cell().get()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RESOLVED: std::cell::RefCell<Option<StoreRef>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// For a unit test: make this thread's process store `store` until the guard
+/// it returns is dropped.
+#[cfg(test)]
+pub(crate) fn set_resolved_for_test(store: StoreRef) -> TestStoreGuard {
+    TEST_RESOLVED.with(|c| *c.borrow_mut() = Some(store));
+    TestStoreGuard
+}
+
+#[cfg(test)]
+pub(crate) struct TestStoreGuard;
+
+#[cfg(test)]
+impl Drop for TestStoreGuard {
+    fn drop(&mut self) {
+        TEST_RESOLVED.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// Whether a write by a process on `resolved` to a session recorded on
+/// `recorded` is allowed, by the table in this module's header.
+pub fn allowed(recorded: &StoreRef, resolved: &StoreRef) -> bool {
+    if recorded.kind != "cloud" {
+        return true;
+    }
+    if resolved.kind != "cloud" {
+        return false;
+    }
+    match &recorded.bucket {
+        None => true,
+        Some(bucket) => resolved.bucket.as_deref() == Some(bucket.as_str()),
+    }
+}
+
+/// Compare `recorded`, a session's header store, with `resolved`.
+pub fn compare(
+    session: &str,
+    recorded: Option<&StoreRef>,
+    resolved: &StoreRef,
+) -> Result<(), StoreMismatch> {
+    match recorded {
+        Some(recorded) if !allowed(recorded, resolved) => Err(StoreMismatch {
+            session: session.to_string(),
+            recorded: recorded.clone(),
+            resolved: resolved.clone(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The part of a header line the guard reads. Everything else is ignored, so
+/// a header of either kind (a workflow session, an anchor) parses.
+#[derive(Deserialize)]
+struct HeaderStore {
+    #[serde(default)]
+    origin: Option<OriginStore>,
+}
+
+#[derive(Deserialize)]
+struct OriginStore {
+    store: StoreRef,
+}
+
+/// The store a header line records, `None` when the line records no origin
+/// or isn't a header.
+pub fn recorded_in_header_line(line: &str) -> Option<StoreRef> {
+    serde_json::from_str::<HeaderStore>(line)
+        .ok()
+        .and_then(|h| h.origin)
+        .map(|o| o.store)
+}
+
+/// Refuse a write to `session`, whose log's first line is `line`, when this
+/// process recorded a store and the header's differs from it.
+pub fn check_header_line(session: &str, line: &str) -> Result<(), StoreMismatch> {
+    let Some(resolved) = resolved() else {
+        return Ok(());
+    };
+    compare(session, recorded_in_header_line(line).as_ref(), resolved)
+}
+
+/// The first line of the log in `session_dir`, read from this host's copy
+/// only; `None` when there is no log here.
+pub fn local_header_line(session_dir: &Path, session: &str) -> Option<String> {
+    use std::io::BufRead;
+    let path = session_dir.join(crate::session::state_file_name(session));
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    Some(line)
+}
+
+/// Refuse a write to `session`, kept on this host in `session_dir`, when
+/// this process recorded a store and the session's header records another.
+/// Reads this host's copy of the header only, and nothing when no store was
+/// recorded; a session with no log here passes.
+pub fn check_session_dir(session_dir: &Path, session: &str) -> Result<(), StoreMismatch> {
+    if resolved().is_none() {
+        return Ok(());
+    }
+    match local_header_line(session_dir, session) {
+        Some(line) => check_header_line(session, &line),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cloud(b: &str) -> StoreRef {
+        StoreRef::cloud(Some(b.to_string()))
+    }
+
+    #[test]
+    fn the_table_allows_and_refuses_as_documented() {
+        let local = StoreRef::local();
+        let unnamed = StoreRef::cloud(None);
+        // A local header is allowed whatever the process resolved.
+        assert!(allowed(&local, &local));
+        assert!(allowed(&local, &cloud("b")));
+        // A matching bucket, and a cloud header with no bucket recorded.
+        assert!(allowed(&cloud("b"), &cloud("b")));
+        assert!(allowed(&unnamed, &cloud("c")));
+        // A local process, or another bucket.
+        assert!(!allowed(&cloud("b"), &local));
+        assert!(!allowed(&cloud("b"), &cloud("c")));
+        assert!(!allowed(&unnamed, &local));
+    }
+
+    #[test]
+    fn a_header_with_no_origin_is_allowed() {
+        let _g = set_resolved_for_test(StoreRef::local());
+        assert!(check_header_line("s", r#"{"schema_version":1}"#).is_ok());
+    }
+
+    #[test]
+    fn a_cloud_header_under_a_local_process_is_refused_with_both_stores() {
+        let _g = set_resolved_for_test(StoreRef::local());
+        let line = r#"{"origin":{"anchor":"/w","store":{"kind":"cloud","base":"/h","bucket":"b","prefix":"p"}}}"#;
+        let refused = check_header_line("s", line).unwrap_err();
+        assert_eq!(refused.recorded, cloud("b"));
+        assert_eq!(refused.resolved, StoreRef::local());
+        let json = refused.to_json();
+        assert_eq!(json["code"], "store_mismatch");
+        assert_eq!(json["applied"], false);
+        assert_eq!(
+            json["recorded"],
+            serde_json::json!({"kind": "cloud", "bucket": "b"})
+        );
+        assert_eq!(json["resolved"], serde_json::json!({"kind": "local"}));
+    }
+
+    #[test]
+    fn no_recorded_store_means_no_check() {
+        let line =
+            r#"{"origin":{"anchor":"/w","store":{"kind":"cloud","base":"/h","bucket":"b"}}}"#;
+        assert!(check_header_line("s", line).is_ok());
+    }
+    /// A session directory under `base` named `name` whose header records
+    /// the cloud store on bucket `b`, with one event after it.
+    fn cloud_session(base: &Path, name: &str) -> std::path::PathBuf {
+        use crate::engine::types::{EventPayload, StateFileHeader};
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let header: StateFileHeader = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "workflow": name,
+            "template_hash": "deadbeef",
+            "created_at": "2026-01-01T00:00:00Z",
+            "origin": {"anchor": "/w", "store": {"kind": "cloud", "base": "/h", "bucket": "b"}},
+        }))
+        .unwrap();
+        let path = dir.join(crate::session::state_file_name(name));
+        crate::engine::persistence::append_header(&path, &header).unwrap();
+        crate::engine::persistence::append_event(
+            &path,
+            &EventPayload::Rewound {
+                from: "a".into(),
+                to: "b".into(),
+                rationale: None,
+            },
+            "2026-01-01T00:00:01Z",
+        )
+        .unwrap();
+        path
+    }
+
+    /// The append path refuses on its own, with no CLI in front of it: the
+    /// log is left as it was.
+    #[test]
+    fn the_append_path_refuses_a_mismatched_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = cloud_session(tmp.path(), "s");
+        let before = std::fs::read(&path).unwrap();
+        let _g = set_resolved_for_test(StoreRef::local());
+        let err = crate::engine::persistence::append_event(
+            &path,
+            &crate::engine::types::EventPayload::Rewound {
+                from: "b".into(),
+                to: "a".into(),
+                rationale: None,
+            },
+            "2026-01-01T00:00:02Z",
+        )
+        .unwrap_err();
+        let refused = store_mismatch(&err).expect("a store mismatch");
+        assert_eq!(refused.session, "s");
+        assert_eq!(refused.recorded, cloud("b"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// A backend mutator that doesn't append (cleanup) refuses the same
+    /// way, and the session's directory stays.
+    #[test]
+    fn a_backend_mutator_refuses_a_mismatched_store() {
+        use crate::session::{Backend, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = cloud_session(tmp.path(), "s");
+        let backend = Backend::Local(crate::session::local::LocalBackend::with_base_dir(
+            tmp.path().to_path_buf(),
+        ));
+        let _g = set_resolved_for_test(StoreRef::cloud(Some("c".to_string())));
+        let err = backend.cleanup("s").unwrap_err();
+        let refused = store_mismatch(&err).expect("a store mismatch");
+        assert_eq!(refused.resolved, cloud("c"));
+        assert!(path.exists());
+    }
+}
