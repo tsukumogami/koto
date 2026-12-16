@@ -1674,16 +1674,25 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     let run_mode = decider::run_mode(&flags, &observed).unwrap_or_else(|e| refuse(COMMAND, &e));
     // A prompt another program delivers into an unattended run (a retask, a
     // resume) carries the typed label too: with no person there, no turn
-    // counts as their typed reply.
+    // counts as their typed reply. The harness's own mark counts as well:
+    // `CLAUDE_CODE_SESSION_ATTENDED=0` is a background session, as shirabe
+    // reads it, even where koto's run mode is unset and reads unknown.
+    let harness_unattended = std::env::var("CLAUDE_CODE_SESSION_ATTENDED")
+        .ok()
+        .as_deref()
+        == Some("0");
     if typed.is_some()
-        && (run_mode.value == "unattended" || observed.run_mode.as_deref() == Some("unattended"))
+        && (run_mode.value == "unattended"
+            || observed.run_mode.as_deref() == Some("unattended")
+            || harness_unattended)
     {
         refuse(
             COMMAND,
             &DecisionError::invalid(
                 "typed",
-                "koto's run mode reads unattended, so no person is there to have typed a reply; \
-                 a typed reply is recorded only in an attended session",
+                "koto's run mode or the harness's CLAUDE_CODE_SESSION_ATTENDED reads unattended, \
+                 so no person is there to have typed a reply; a typed reply is recorded only in \
+                 an attended session",
             ),
         );
     }
@@ -1906,6 +1915,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                     .unwrap_or_else(|_| fail(typed::Check::Content));
                 if !expected.labels.iter().any(|l| l == o) {
                     fail(typed::Check::Option);
+                }
+                // The reply maps to an option only if the message it
+                // replied to put that option to the person.
+                if !typed::offers(&found.replied, o) {
+                    fail(typed::Check::Unoffered);
                 }
                 o.clone()
             }

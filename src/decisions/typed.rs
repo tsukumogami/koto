@@ -132,6 +132,8 @@ pub enum Check {
     Time,
     /// The message the person replied to doesn't name the question.
     Unnamed,
+    /// The message the person replied to doesn't put the option picked.
+    Unoffered,
     /// The turn's text doesn't hash to the digest given.
     Digest,
     /// The words given aren't the turn's whole typed text.
@@ -161,6 +163,7 @@ impl Check {
             Check::Window => "window",
             Check::Time => "time",
             Check::Unnamed => "named",
+            Check::Unoffered => "offered",
             Check::Digest => "digest",
             Check::Words => "words",
             Check::Option => "option",
@@ -198,6 +201,12 @@ impl Check {
                 "the session's message the person replied to doesn't name the question by its \
                  prompt header (#<11 hex digits>) or its identity, so the reply isn't shown to \
                  answer it"
+            }
+            Check::Unoffered => {
+                "the session's message the person replied to doesn't name the option picked, \
+                 so the reply isn't shown to choose it; ask the person again, naming the \
+                 question's #header and each option's label word for word, and record their \
+                 reply to that message"
             }
             Check::Digest => "the turn's typed text does not hash to the digest given",
             Check::Words => {
@@ -296,6 +305,24 @@ pub fn names(message: &str, identity: &str) -> bool {
     bounded(message, &header) || bounded(message, identity)
 }
 
+/// Whether `message` names the option `label`: holds it, compared without
+/// regard to case, as whole words (no letter or digit running on either
+/// side), so the message put that option to the person.
+pub fn offers(message: &str, label: &str) -> bool {
+    let (hay, needle) = (message.to_lowercase(), label.trim().to_lowercase());
+    !needle.is_empty()
+        && hay.match_indices(needle.as_str()).any(|(i, _)| {
+            !hay[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+                && !hay[i + needle.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric)
+        })
+}
+
 fn bounded(hay: &str, needle: &str) -> bool {
     let joins = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/');
     !needle.is_empty()
@@ -359,6 +386,8 @@ pub struct Found {
     pub at: String,
     /// The turn's typed text.
     pub text: String,
+    /// The session's message the person replied to.
+    pub replied: String,
 }
 
 /// Check `pointer` for a person's answer recorded by a command running in
@@ -448,6 +477,7 @@ pub fn verify(
     Ok(Found {
         at: at.to_string(),
         text,
+        replied: replied.clone(),
     })
 }
 

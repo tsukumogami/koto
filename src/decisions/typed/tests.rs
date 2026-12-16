@@ -321,6 +321,7 @@ fn a_reader_without_the_typed_field_parses_the_prompt() {
     let stored = pointer.verified(&Found {
         at: AT.to_string(),
         text: REPLY.to_string(),
+        replied: String::new(),
     });
     let v = serde_json::to_value(&stored).unwrap();
     assert_eq!(v["typed"]["text"], REPLY);
@@ -460,4 +461,15 @@ fn secret_shapes_are_found() {
     assert!(holds_secret("-----BEGIN OPENSSH PRIVATE KEY-----"));
     assert!(holds_secret("AKIAABCDEFGHIJKLMNOP"));
     assert!(!holds_secret(REPLY));
+}
+
+#[test]
+fn an_option_is_offered_only_as_whole_words_in_any_case() {
+    assert!(offers("Defer it or keep it?", "Defer it"));
+    assert!(offers("should we DEFER IT?", "defer it"));
+    assert!(offers("(Postgres)", "Postgres"));
+    assert!(!offers("Defer items or keep them?", "Defer it"));
+    assert!(!offers("Postgresql or SQLite?", "Postgres"));
+    assert!(!offers("Should part 3 wait?", "Defer it"));
+    assert!(!offers("anything", "  "));
 }

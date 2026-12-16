@@ -342,6 +342,14 @@ fn typed_labels() -> Value {
 /// The session's message putting the questions with `headers` to the
 /// owner.
 fn asking(headers: &[String]) -> Value {
+    said(&format!(
+        "Waiting on you: {}. Defer it or Keep it? I recommend Defer it.",
+        headers.join(", ")
+    ))
+}
+
+/// The session's message `text`, as the harness records it.
+fn said(text: &str) -> Value {
     json!({
         "type": "assistant",
         "isSidechain": false,
@@ -349,7 +357,7 @@ fn asking(headers: &[String]) -> Value {
         "timestamp": fx::now(),
         "message": {"role": "assistant", "content": [{
             "type": "text",
-            "text": format!("Waiting on you: {}. Which do you pick?", headers.join(", ")),
+            "text": text,
         }]},
     })
 }
@@ -740,8 +748,49 @@ fn an_unattended_run_refuses_a_typed_reply() {
             &vars,
             None,
         );
-        refused(&env, &out, 0, "run mode reads unattended");
+        refused(&env, &out, 0, "reads unattended");
     }
+}
+
+#[test]
+fn a_harness_session_marked_unattended_refuses_a_typed_reply() {
+    // A dispatched worker with no KOTO_RUN_MODE reads koto's run mode as
+    // unknown; the harness's own CLAUDE_CODE_SESSION_ATTENDED=0 still marks
+    // it as a background session, so no turn in it is the owner's reply.
+    let env = Env::new();
+    let id = env.raise();
+    install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);
+    let out = env.answer_with(
+        RAISER,
+        &id,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+        &[("CLAUDE_CODE_SESSION_ATTENDED", "0")],
+        None,
+    );
+    refused(
+        &env,
+        &out,
+        0,
+        "CLAUDE_CODE_SESSION_ATTENDED reads unattended",
+    );
+    assert_eq!(env.open_to_owner(), 1);
+
+    // Marked attended, the same reply is the owner's answer.
+    let out = env.answer_with(
+        RAISER,
+        &id,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+        &[("CLAUDE_CODE_SESSION_ATTENDED", "1")],
+        None,
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(env.open_to_owner(), 0);
 }
 
 #[test]
@@ -944,4 +993,71 @@ fn a_test_account_home_naming_no_usable_directory_is_ignored() {
         assert_eq!(env.entries(), 0, "{value:?}: a refusal wrote an entry");
     }
     assert_eq!(env.open_to_owner(), 1);
+}
+
+/// Write the record: the opening turn, the session's message `message`,
+/// then `later`.
+fn install_said(message: &str, later: &[Value]) {
+    let text = format!(
+        "{}\n{}\n{}\n",
+        turn("P1", 1, "the brief", typed_labels()),
+        said(message),
+        later
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    fx::install(&fx::harness(), &text);
+}
+
+#[test]
+fn an_option_the_message_did_not_put_is_refused() {
+    // The message names the question but not the option picked, or names
+    // it only inside a longer word.
+    for message in [
+        "Waiting on you: {h}. Should part 3 wait?",
+        "Waiting on you: {h}. Defer items or keep them?",
+    ] {
+        let env = Env::new();
+        let id = env.raise();
+        let header = env.header(&id);
+        install_said(
+            &message.replace("{h}", &header),
+            &[turn("P2", 2, REPLY, typed_labels())],
+        );
+        let out = env.answer(
+            &id,
+            "person:owner",
+            "P2",
+            &digest(REPLY),
+            &["--option", "Defer it"],
+        );
+        refused(&env, &out, 0, "'offered' check");
+        // It says to ask again, never to record the reply as the person's
+        // words, which carry no option check.
+        assert!(out.all().contains("ask the person again"), "{}", out.all());
+        assert!(!out.all().contains("--words"), "{}", out.all());
+        assert_eq!(env.open_to_owner(), 1, "{message}");
+    }
+}
+
+#[test]
+fn an_option_the_message_put_in_any_case_is_accepted() {
+    let env = Env::new();
+    let id = env.raise();
+    let header = env.header(&id);
+    install_said(
+        &format!("{header}: should we DEFER IT, or keep it?"),
+        &[turn("P2", 2, REPLY, typed_labels())],
+    );
+    let out = env.answer(
+        &id,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(env.open_to_owner(), 0);
 }

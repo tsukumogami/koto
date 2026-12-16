@@ -143,19 +143,22 @@ pub fn render_at(lines: &[Value], harness: &str, headers: &[&str], at: &str) -> 
 /// The root the koto under test reads records under. A debug build reads
 /// the stand-in account home, so that home's `.claude/projects`. A release
 /// build (the release suites) ignores the override and reads the account
-/// database's home, so its records go there, but only on a GitHub Actions
-/// runner, whose home is thrown away with the job; anywhere else the test
-/// stops rather than write into the real home.
+/// database's home, so its records go there, but only on a GitHub-hosted
+/// Actions runner, whose home is thrown away with the job; anywhere else the
+/// test stops rather than write into the real home.
 pub fn records_root() -> PathBuf {
     if cfg!(debug_assertions) {
         return crate::koto_command::test_account_home().join(".claude/projects");
     }
+    // A GitHub-hosted runner only: a self-hosted one may run under a
+    // developer's own user, whose home is real.
     let runner = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-        && std::env::var_os("RUNNER_TEMP").is_some();
+        && std::env::var_os("RUNNER_TEMP").is_some()
+        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
     assert!(
         runner,
         "a release build of koto reads harness records only under the real account home; \
-         run the record tests in a debug build, or on a GitHub Actions runner"
+         run the record tests in a debug build, or on a GitHub-hosted Actions runner"
     );
     koto::decisions::prompt::projects_root().expect("the account database names no home")
 }
