@@ -140,10 +140,24 @@ pub fn render_at(lines: &[Value], harness: &str, headers: &[&str], at: &str) -> 
     out
 }
 
-/// The root the koto under test reads records under: the stand-in account
-/// home's `.claude/projects`.
+/// The root the koto under test reads records under. A debug build reads
+/// the stand-in account home, so that home's `.claude/projects`. A release
+/// build (the release suites) ignores the override and reads the account
+/// database's home, so its records go there, but only on a GitHub Actions
+/// runner, whose home is thrown away with the job; anywhere else the test
+/// stops rather than write into the real home.
 pub fn records_root() -> PathBuf {
-    crate::koto_command::test_account_home().join(".claude/projects")
+    if cfg!(debug_assertions) {
+        return crate::koto_command::test_account_home().join(".claude/projects");
+    }
+    let runner = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var_os("RUNNER_TEMP").is_some();
+    assert!(
+        runner,
+        "a release build of koto reads harness records only under the real account home; \
+         run the record tests in a debug build, or on a GitHub Actions runner"
+    );
+    koto::decisions::prompt::projects_root().expect("the account database names no home")
 }
 
 thread_local! {

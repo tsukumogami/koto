@@ -113,8 +113,9 @@ pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
 pub const TEST_ACCOUNT_HOME: &str = "KOTO_TEST_ACCOUNT_HOME";
 
 /// This test process's stand-in account home: a temporary directory, made
-/// on first use, that every koto the tests run reads harness records under,
-/// so no test writes into the real `~/.claude/projects`.
+/// on first use, that every debug koto the tests run reads harness records
+/// under, so no test writes into the real `~/.claude/projects`. A release
+/// koto ignores it; see `prompt_fixture::records_root`.
 pub fn test_account_home() -> PathBuf {
     static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     HOME.get_or_init(|| {
