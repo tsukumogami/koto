@@ -63,6 +63,23 @@ A last tick whose push failed keeps the session on this host instead of removing
 
 A write checks the bucket's version record and migration marker before it lands. When either can't be read, the answer is unknown rather than "none": the write is kept on this host, nothing is sent to the bucket, and the command exits 3 with `push_owed`, `reason: unreachable` and `applied: true`. When the bucket's version is ahead of the one this host's copy was last synced at, the write is refused before it lands: `session_conflict` with `applied: false`. Commands on one host update a session's version record one at a time; a command that waits more than ten seconds for another koto process to finish with it fails, saying the session's version record is locked and nothing was written. Run it again.
 
+A command that moves objects in the bucket reports each object it couldn't move rather than reading the move as done. `koto session resolve <name> --keep remote` fetches every object of the bucket's copy before it writes anything here; when one fetch fails it exits 3 with `applied: false` and `objects` naming the keys it couldn't fetch, and this host's copy is left as it was. `koto session rebind` and `koto rewind` finish their move on this host; an object the bucket didn't take under the new name is owed there, and the command exits 3 with `push_owed`, `applied: true`, naming it in `owed`. Run `koto session flush <name>` once the bucket answers.
+
+### removal_unconfirmed and session_lookup_failed
+
+Under the cloud backend a session is removed from the bucket first and from this host second, and a session is created only once koto knows the name is free. When the bucket doesn't answer, these commands stop instead of guessing, and print one of these objects on stdout, exit 3.
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `removal_unconfirmed` | 3 | `koto session cleanup` or `koto session prune` couldn't confirm the session's removal from the bucket, so this host's copy is kept (`applied: false`). `reason` says why: `owed` (this host's copy still owes the bucket a required object, so it is the only whole copy and nothing was deleted), `delete_failed` (a delete failed; `remaining` lists the bucket's keys still there) or `listing_failed` (the bucket's copy couldn't be listed, so nothing was deleted). | `applied`, `session`, `reason`, `owed`, `remaining`; from `koto session prune`, `unconfirmed` (one entry per session kept, each with `name`, `reason`, `owed` and `remaining`) beside the usual report | With `reason: owed`, run `koto session flush <name>` first. Otherwise run the same removal again once the bucket answers. |
+| `session_lookup_failed` | 3 | `koto init` or `koto session start` couldn't finish checking whether the bucket already holds a session under the name: the check timed out (`reason: timed_out`), the bucket couldn't be reached (`unreachable`) or answered with an error (`listing_failed`). Nothing was created (`applied: false`), since the name may be in use. | `applied`, `session`, `reason`, `index` | Run the command again once the bucket answers. |
+
+```json
+{"error":"the bucket couldn't list the objects of session 'coord', so nothing was deleted and its copy here was kept; run the removal again once the bucket answers","command":"session cleanup","code":"removal_unconfirmed","applied":false,"session":"coord","reason":"listing_failed","owed":[],"remaining":[]}
+```
+
+A last tick (a `koto next` that reaches a terminal state koto would remove the session after) pushes its own writes first, then removes the session the same way. When that removal fails the tick still exits 0, since its own write is confirmed, and its answer says the session was kept: `"retention": {"retained": true, "reason": "removal_unconfirmed"}`. Run `koto session cleanup <name>` once the bucket answers.
+
 ### The two exception flags
 
 `--offline` and `--allow-store-mismatch` go before the verb (`koto --offline next ...`) and are read from the command line only: a configuration file or an environment variable naming them has no effect. A verb that writes an existing session takes either, and so does `koto init`. Under either, the command sends no request to any bucket, writes this host's copy only, appends a `store_exception_recorded` event to the session's log, and adds `store` (`local_only`, `exception`, `recorded`, `resolved`) and `owed` to its answer, exiting 0. The next command without the flag pushes what is owed, or fails with `session_conflict` if another host wrote the bucket's copy in the meantime.

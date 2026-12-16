@@ -358,6 +358,8 @@ Rule of thumb: first time, ad-hoc; second time you reach for the same shape, mak
 
 **"session already exists"** — a session with this name is already active. Resume it with `koto next <name>`, or cancel and re-init: `koto cancel <name> --cleanup` then re-pipe.
 
+**`koto init` exits 3 with `session_lookup_failed`** — under the cloud backend koto couldn't finish checking whether the bucket already holds a session under the name, so it created nothing (`"applied": false`). Re-pipe the same definition once the bucket answers; don't switch to another name to get past it.
+
 **A tick exits 3 with `push_owed`** — under the cloud backend the bucket didn't confirm the write. With `"applied": true` the evidence was applied on this host: don't send it again. Run `koto session flush <name>` once the bucket answers, then `koto next <name>` with no evidence to get the current directive. `"applied": false` means the tick changed nothing; flush, then repeat it. `session_conflict` (same exit) means another host wrote the session: stop and ask the user, who settles it with `koto session resolve <name> --keep local` or `--keep remote`. Don't add `--offline` or `--allow-store-mismatch` yourself; they're for a person who chose to work without the bucket.
 
 **The workflow runs but a state does nothing useful** — that's a decomposition problem, not a koto error. Re-read the [quality bar](#decomposition-quality-bar): a state with one unconditional transition and no gate or evidence is filler and should be folded into its neighbor.

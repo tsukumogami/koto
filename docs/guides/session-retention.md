@@ -452,6 +452,19 @@ first cloud push. When the bucket can't be checked, a removal keeps the session
 and reports `bucket_unchecked` with `unreachable` or `unparseable`;
 `koto session cleanup` and `koto cancel --cleanup` exit 3.
 
+Every removal deletes the bucket's copy before this host's. A copy that still
+owes the bucket a required object (a state log, template, context key or
+version record it couldn't push) is the only whole copy, so it isn't removed:
+`koto session cleanup` and `koto session prune` refuse it with
+`removal_unconfirmed`, `reason: owed`, exit 3, and nothing is deleted. Run
+`koto session flush <name>`, then the removal again. A delete or listing the
+bucket doesn't confirm keeps this host's copy the same way, with `reason`
+`delete_failed` or `listing_failed`. A last tick that fails to remove its
+session keeps it and reports `"retention": {"retained": true, "reason":
+"removal_unconfirmed"}`, exiting 0. The
+[error code reference](../reference/error-codes.md#removal_unconfirmed-and-session_lookup_failed)
+has the fields.
+
 `koto session import` carries a pin and its release record to the moved copy,
 an unreadable pin included. An anchor's recorded authority never travels. The
 migrated source's pin is inert, since the moved copy holds it: no removal keeps

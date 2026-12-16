@@ -105,6 +105,8 @@ This creates a session directory at `~/.koto/sessions/<name>/` and writes a stat
 
 Exits non-zero if a workflow with that name already exists or if the template is invalid.
 
+Under the cloud backend, a name with no copy on this host is checked in the bucket before anything is created. When that check can't finish (the bucket doesn't answer in time, can't be reached, or answers with an error), `koto init` creates nothing and exits 3 with `code: "session_lookup_failed"` and `applied: false`, since the name may be in use; run it again once the bucket answers. `koto session start` checks the same way. See the [error code reference](../reference/error-codes.md#removal_unconfirmed-and-session_lookup_failed).
+
 Every new session's header carries an **origin record**, `origin`: the session's execution anchor (the canonical directory its commands run in) and the identity of the session store that holds it (`kind`, `local` or `cloud`, and the canonical sessions directory `base`). Session names are machine-wide, so the record is what tells two same-named sessions from different worktrees or stores apart. `koto session rebind` moves the record's anchor along with the session. Sessions created before this field existed have none, and nothing backfills it. The machine that created the session is recorded on its `workflow_initialized` event, not in the header; see `machine.name` under [Config keys reference](#config-keys-reference) for where the name comes from.
 
 #### Command environment
@@ -1329,6 +1331,8 @@ Every refusal before the lock writes nothing. A close stopped part way finishes 
 #### session cleanup
 
 Removes a session directory and all its contents. Idempotent -- succeeds even if the session doesn't exist.
+
+Under the cloud backend it deletes the bucket's copy first and this host's copy last. A copy that still owes the bucket a required object (see `koto session flush`) is refused before any delete, since it's the only whole copy. When the bucket doesn't confirm the removal, the session stays on this host and the command exits 3 with `code: "removal_unconfirmed"`, `applied: false` and `reason` (`owed`, `delete_failed` or `listing_failed`); see the [error code reference](../reference/error-codes.md#removal_unconfirmed-and-session_lookup_failed). A session's last `koto next` removes it the same way, after pushing its own writes; when that removal fails, the tick still exits 0 and reports `"retention": {"retained": true, "reason": "removal_unconfirmed"}`.
 
 ```bash
 koto session cleanup <name> [--force]
