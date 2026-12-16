@@ -102,7 +102,7 @@ fn write_template_in_subdir(dir: &Path, subdir: &str) -> PathBuf {
 
 /// Configure the process to use `Backend::Cloud` pointed at a
 /// non-routable endpoint (RFC 5737 TEST-NET-1), so every S3 call fails
-/// fast -- no live bucket required. A write's failed push makes it exit 3
+/// fast -- no live bucket required. The session is created offline
 /// (`init_kept_locally`); reads answer from this host's copy. Mirrors
 /// `test_cloud_backend` in `src/session/cloud.rs` and
 /// `tests/batch_session_resolve_test.rs`, but driven entirely through
@@ -131,17 +131,24 @@ fn setup_unroutable_cloud_config(dir: &Path) {
     }
 }
 
-/// `koto init sess` against the unroutable bucket: the session is kept on
-/// this host, and since the bucket confirmed none of it the command exits
-/// 3 with the `push_owed` object, `applied` true.
+/// `koto init sess` against the unroutable bucket. A plain init can't
+/// check that the name is free there, so it refuses with
+/// `session_lookup_failed`, `applied` false, and creates nothing (koto#667).
+/// `koto --offline init` then keeps the session on this host only, with no
+/// request, exit 0, and what the bucket is owed listed in its answer.
 fn init_kept_locally(dir: &Path, template: &Path) {
-    let (ok, json, stderr) = run_koto(
-        dir,
-        &["init", "sess", "--template", template.to_str().unwrap()],
+    let template = template.to_str().unwrap();
+    let (ok, json, stderr) = run_koto(dir, &["init", "sess", "--template", template]);
+    assert!(!ok, "init exited 0 without knowing the name is free");
+    assert_eq!(
+        json["code"], "session_lookup_failed",
+        "init: {json} ({stderr})"
     );
-    assert!(!ok, "init exited 0 with nothing pushed");
-    assert_eq!(json["code"], "push_owed", "init: {json} ({stderr})");
-    assert_eq!(json["applied"], true, "init: {json} ({stderr})");
+    assert_eq!(json["applied"], false, "init: {json} ({stderr})");
+
+    let (ok, json, stderr) = run_koto(dir, &["--offline", "init", "sess", "--template", template]);
+    assert!(ok, "offline init failed: {json} ({stderr})");
+    assert_eq!(json["store"]["local_only"], true, "init: {json} ({stderr})");
 }
 
 const DIRECT_NOTE: &str = "template source directory no longer exists";

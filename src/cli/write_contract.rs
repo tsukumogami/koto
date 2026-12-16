@@ -36,7 +36,7 @@ use std::sync::Mutex;
 use crate::session::cloud::{FailedPush, PushFailure, PushReason};
 use crate::session::owed::{self, OwedObject};
 use crate::session::store_context::{self, noted_push_failure, NotedPush, StoreRef};
-use crate::session::Backend;
+use crate::session::{Backend, LookupFailed, RemovalUnconfirmed};
 
 use super::{store_guard, Command, EXIT_INFRASTRUCTURE};
 
@@ -534,6 +534,64 @@ pub(super) fn exit_owed(
     finish_with(object);
 }
 
+/// Exit 3 with the push object for `session`, `applied: true`, listing
+/// what its copy in `base` still owes: for a command whose own write landed
+/// on this host but left objects of another session it moved (a rewind's
+/// renamed children, a rebind's context) unconfirmed in the bucket. Those
+/// objects were marked owed where they failed, so `koto session flush`
+/// pushes them and the list names each one.
+pub(super) fn exit_push_owed_for(base: &std::path::Path, session: &str) -> ! {
+    let owed = owed::owed(&base.join(session));
+    let object = push_object(session, base, true, None, &owed);
+    finish_with(object);
+}
+
+/// The object `koto session cleanup` and `koto session prune` print, exit
+/// 3, when a removal couldn't be confirmed ([`RemovalUnconfirmed`]): this
+/// host's copy was kept. `reason` is `owed` (nothing was deleted; `koto
+/// session flush` first), `delete_failed` or `listing_failed` (run the
+/// removal again once the bucket answers). The message is the error's fixed
+/// text: nothing the bucket or the endpoint said is in it.
+pub(super) fn removal_unconfirmed_object(
+    e: &RemovalUnconfirmed,
+    command: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "error": e.to_string(),
+        "command": command,
+        "code": RemovalUnconfirmed::CODE,
+        "applied": false,
+        "session": e.session,
+        "reason": e.reason.as_str(),
+        "owed": e.owed,
+        "remaining": e.remaining,
+    })
+}
+
+/// Print [`removal_unconfirmed_object`] for `e` and exit 3.
+pub(super) fn exit_removal_unconfirmed(e: &RemovalUnconfirmed, command: &str) -> ! {
+    finish_with(removal_unconfirmed_object(e, command));
+}
+
+/// The object a command prints, exit 3, when it couldn't finish looking for
+/// a session ([`LookupFailed`]): `koto init` and `koto session start`
+/// create nothing on it, since the name may be in use. Its message is the
+/// lookup's own fixed text.
+pub(super) fn session_lookup_failed_object(
+    failed: &LookupFailed,
+    command: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "error": failed.to_string(),
+        "command": command,
+        "code": LookupFailed::CODE,
+        "applied": false,
+        "session": failed.session,
+        "reason": failed.reason.as_str(),
+        "index": failed.index.as_str(),
+    })
+}
+
 /// Whether `e` refuses the push rather than failing it: the session was
 /// imported elsewhere, rebound or superseded. What it holds can't go to
 /// this copy at all, so there is nothing for a later flush to push.
@@ -669,6 +727,59 @@ fn local_state(base: &std::path::Path, session: &str) -> serde_json::Value {
 mod tests {
     use super::*;
     use crate::session::owed::OwedClass;
+
+    /// No refusal object may send the caller past the check it refuses on.
+    fn names_no_bypass(object: &serde_json::Value) {
+        let text = object.to_string();
+        for flag in ["--offline", "--allow-store-mismatch", "http://", "https://"] {
+            assert!(!text.contains(flag), "{flag} in {text}");
+        }
+    }
+
+    #[test]
+    fn a_removal_unconfirmed_object_names_its_fields_and_no_bypass() {
+        use crate::session::{RemovalReason, RemovalUnconfirmed};
+        for (reason, text) in [
+            (RemovalReason::Owed, "owed"),
+            (RemovalReason::DeleteFailed, "delete_failed"),
+            (RemovalReason::ListingFailed, "listing_failed"),
+        ] {
+            let e = RemovalUnconfirmed {
+                session: "wf".to_string(),
+                reason,
+                owed: vec![OwedObject::class(OwedClass::StateLog)],
+                remaining: vec!["koto/wf/wf.state.jsonl".to_string()],
+            };
+            let object = removal_unconfirmed_object(&e, "session cleanup");
+            assert_eq!(object["code"], "removal_unconfirmed");
+            assert_eq!(object["command"], "session cleanup");
+            assert_eq!(object["applied"], false);
+            assert_eq!(object["session"], "wf");
+            assert_eq!(object["reason"], text);
+            assert_eq!(object["remaining"][0], "koto/wf/wf.state.jsonl");
+            assert!(object["owed"].is_array());
+            assert!(object["error"].as_str().unwrap().contains("'wf'"));
+            names_no_bypass(&object);
+        }
+    }
+
+    #[test]
+    fn a_session_lookup_failed_object_names_its_fields_and_no_bypass() {
+        use crate::session::{LookupFailed, LookupFailedReason, LookupIndex};
+        let failed = LookupFailed {
+            session: "wf".to_string(),
+            message: "koto couldn't tell whether the bucket holds session 'wf'".to_string(),
+            reason: LookupFailedReason::ListingFailed,
+            index: LookupIndex::Unknown,
+        };
+        let object = session_lookup_failed_object(&failed, "init");
+        assert_eq!(object["code"], "session_lookup_failed");
+        assert_eq!(object["applied"], false);
+        assert_eq!(object["session"], "wf");
+        assert_eq!(object["reason"], failed.reason.as_str());
+        assert_eq!(object["index"], failed.index.as_str());
+        names_no_bypass(&object);
+    }
 
     #[test]
     fn a_push_owed_object_names_its_fields_and_no_endpoint() {

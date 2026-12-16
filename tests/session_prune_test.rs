@@ -1074,7 +1074,21 @@ fn under_the_cloud_backend_apply_removes_the_remote_copy_first_and_keeps_the_mar
     assert!(v["failed"][0]["error"]
         .as_str()
         .unwrap()
-        .contains("remote copy"));
+        .contains("didn't confirm the delete"));
+    // The kept session makes the run a removal_unconfirmed refusal naming
+    // the object the bucket still holds.
+    assert_eq!(v["code"], "removal_unconfirmed", "{v}");
+    assert_eq!(v["applied"], false, "{v}");
+    assert_eq!(v["unconfirmed"][0]["name"], "stuck", "{v}");
+    assert_eq!(v["unconfirmed"][0]["reason"], "delete_failed", "{v}");
+    assert!(
+        v["unconfirmed"][0]["remaining"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == &Value::from(stuck_state.as_str())),
+        "{v}"
+    );
 
     assert_eq!(
         s3.keys_under(&format!("{prefix}/gone/")),

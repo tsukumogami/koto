@@ -1989,21 +1989,32 @@ fn refuse_if_migrated(backend: &Backend, session: &str, command: &str) {
 /// `unreachable` or `listing_failed`) and `index` (`declared`,
 /// `undeclared` or `unknown`), so a caller can tell a slow bucket it may
 /// ask again from one that refused, and see when declaring the bucket's
-/// name index would let the lookup finish (koto#675). Any other error
-/// returns.
+/// name index would let the lookup finish (koto#675), and `applied: false`:
+/// nothing was created or changed. Any other error returns.
 pub(super) fn refuse_if_lookup_failed(e: &anyhow::Error, command: &str) {
     if let Some(failed) = e.downcast_ref::<crate::session::LookupFailed>() {
         exit_with_error_code(
-            serde_json::json!({
-                "error": failed.to_string(),
-                "command": command,
-                "code": crate::session::LookupFailed::CODE,
-                "session": failed.session,
-                "reason": failed.reason.as_str(),
-                "index": failed.index.as_str(),
-            }),
+            write_contract::session_lookup_failed_object(failed, command),
             EXIT_INFRASTRUCTURE,
         );
+    }
+}
+
+/// Whether `name` exists, for `command`, which creates a session under it
+/// when it doesn't: a check that couldn't finish refuses with
+/// `session_lookup_failed`, exit 3, creating nothing, rather than reading
+/// as "absent" and putting a second session beside one the bucket may hold
+/// (koto#667).
+pub(super) fn exists_or_refuse(backend: &dyn SessionBackend, name: &str, command: &str) -> bool {
+    match backend.exists_checked(name) {
+        Ok(exists) => exists,
+        Err(e) => {
+            refuse_if_lookup_failed(&e, command);
+            exit_with_error_code(
+                serde_json::json!({"error": format!("{e:#}"), "command": command}),
+                EXIT_INFRASTRUCTURE,
+            );
+        }
     }
 }
 
@@ -3592,7 +3603,8 @@ fn run_command(app: App) -> Result<()> {
                     template.as_deref(),
                     inputs.as_deref(),
                     coordinator_of_record.as_deref(),
-                ),
+                )
+                .inspect_err(|e| refuse_if_lookup_failed(e, "session start")),
                 SessionCommand::Dir {
                     name: Some(name), ..
                 } => session::handle_dir(&backend, &name),
@@ -3628,7 +3640,19 @@ fn run_command(app: App) -> Result<()> {
                     // And judge the hierarchy while the session is still in it.
                     let live = session::live_members(&backend, backend.local_base_dir(), &name);
                     session::warn_unreadable(&name, &holds);
-                    session::handle_cleanup(&backend, &name)?;
+                    if let Err(e) = session::handle_cleanup(&backend, &name) {
+                        // Both copies, or the local one with part of the
+                        // bucket's, are still there: one object, exit 3.
+                        if let Some(unconfirmed) =
+                            e.downcast_ref::<crate::session::RemovalUnconfirmed>()
+                        {
+                            write_contract::exit_removal_unconfirmed(
+                                unconfirmed,
+                                "session cleanup",
+                            );
+                        }
+                        return Err(e);
+                    }
                     session::warn_live_members(&name, &live);
                     session::warn_orphaned(&name, &holds);
                     let mut out = serde_json::json!({
@@ -4798,7 +4822,7 @@ pub(crate) fn create_session(
     // pre-check error here keeps the error message identical in the
     // common path and avoids paying compile cost when we already know
     // the session exists.
-    if backend.exists(name) {
+    if exists_or_refuse(backend, name, "init") {
         let base = format!(
             "workflow '{}' already exists; run `koto session cleanup {}` to reuse the name, \
              or `koto cancel --cleanup {}` to stop a running workflow first",
@@ -5000,7 +5024,7 @@ fn handle_init_inline(
 
     // Best-effort collision pre-check (the atomic init_state_file inside
     // the seam is still authoritative for the racers case).
-    if backend.exists(name) {
+    if exists_or_refuse(backend, name, "init") {
         exit_with_error(serde_json::json!({
             "error": format!(
                 "workflow '{}' already exists; run `koto session cleanup {}` to reuse the name, \
@@ -5186,8 +5210,23 @@ fn handle_rewind(
 
     // Check if the `from` state has a materialize_children hook. If
     // so, we need to relocate existing children to an epoch branch.
-    let (superseded_branch, children_relocated) =
+    let (superseded_branch, children_relocated, not_moved) =
         rewind_relocate_children(backend, name, &from_state, &header, &events_after);
+
+    // A child renamed here whose objects didn't all move in the bucket: the
+    // rewind and the rename stand on this host, and the objects are owed
+    // under the new name. Once the rewind's own write is confirmed, the
+    // command exits 3 with `push_owed` naming them, so the caller runs
+    // `koto session flush` on the child instead of reading the move as done.
+    if let Some(child) = not_moved.first() {
+        write_contract::finish_quiet();
+        let base = backend
+            .session_dir(child)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        write_contract::exit_push_owed_for(&base, child);
+    }
 
     let children = query_children(backend, name);
 
@@ -5390,28 +5429,31 @@ fn clear_after_rewind(
 /// If the `from_state` has a `materialize_children` hook, relocate all
 /// children of `parent_name` to an epoch branch (`<parent>~<N>.<task>`).
 ///
-/// Returns `(Some(branch_prefix), count)` when children were relocated,
-/// or `(None, 0)` when the state has no hook or there are no children.
+/// Returns `(Some(branch_prefix), count, not_moved)` when children were
+/// relocated, or `(None, 0, [])` when the state has no hook or there are
+/// no children. `not_moved` names each relocated child (by its new name)
+/// some of whose bucket objects the rename couldn't move; they are owed
+/// under that name ([`crate::session::ObjectsNotMoved`]).
 fn rewind_relocate_children(
     backend: &dyn SessionBackend,
     parent_name: &str,
     from_state: &str,
     header: &crate::engine::types::StateFileHeader,
     events_after: &[Event],
-) -> (Option<String>, usize) {
+) -> (Option<String>, usize, Vec<String>) {
     // Load the compiled template to check for materialize_children.
     let machine_state =
         match derive_machine_state(header, events_after, &backend.session_dir(parent_name)) {
             Some(ms) => ms,
-            None => return (None, 0),
+            None => return (None, 0, Vec::new()),
         };
     let template_bytes = match std::fs::read(&machine_state.template_path) {
         Ok(b) => b,
-        Err(_) => return (None, 0),
+        Err(_) => return (None, 0, Vec::new()),
     };
     let compiled: CompiledTemplate = match serde_json::from_slice(&template_bytes) {
         Ok(t) => t,
-        Err(_) => return (None, 0),
+        Err(_) => return (None, 0, Vec::new()),
     };
 
     // Check if the from_state has a materialize_children hook.
@@ -5421,7 +5463,7 @@ fn rewind_relocate_children(
         .and_then(|s| s.materialize_children.as_ref())
         .is_some();
     if !has_hook {
-        return (None, 0);
+        return (None, 0, Vec::new());
     }
 
     // Compute epoch N: count ALL Rewound events in the full event list
@@ -5436,11 +5478,12 @@ fn rewind_relocate_children(
     // List children whose parent_workflow == parent_name.
     let sessions = match backend.list() {
         Ok(s) => s,
-        Err(_) => return (Some(branch_prefix), 0),
+        Err(_) => return (Some(branch_prefix), 0, Vec::new()),
     };
 
     let child_prefix = format!("{}.", parent_name);
     let mut relocated = 0usize;
+    let mut not_moved = Vec::new();
     for info in sessions {
         if info.parent_workflow.as_deref() != Some(parent_name) {
             continue;
@@ -5453,12 +5496,22 @@ fn rewind_relocate_children(
         }
         let suffix = &info.id[child_prefix.len()..];
         let new_name = format!("{}.{}", branch_prefix, suffix);
-        if backend.relocate(&info.id, &new_name).is_ok() {
-            relocated += 1;
+        match backend.relocate(&info.id, &new_name) {
+            Ok(()) => relocated += 1,
+            // Renamed on this host; some objects stayed behind in the
+            // bucket and are owed under the new name.
+            Err(e)
+                if e.downcast_ref::<crate::session::ObjectsNotMoved>()
+                    .is_some() =>
+            {
+                relocated += 1;
+                not_moved.push(new_name);
+            }
+            Err(_) => {}
         }
     }
 
-    (Some(branch_prefix), relocated)
+    (Some(branch_prefix), relocated, not_moved)
 }
 
 /// Take the parent's state-file lock for a tick on a batching state, or exit
@@ -6006,12 +6059,15 @@ fn finish_terminal_tick(
     // The session's own lock, when the tick already holds it (a batching
     // state's tick lock), so the guarded removal decides under it.
     held: Option<&crate::session::SessionLock>,
-    // Prints the tick's answer through the output check. It runs after the
-    // bookkeeping (steps 2-5) and before the removal (step 6): the answer
-    // waits on the push of everything the tick wrote, and a push the bucket
-    // didn't confirm exits 3 inside it, so the session is never removed,
-    // nor its bucket copy deleted, while the bucket lacks its last writes.
-    print: &mut dyn FnMut(),
+    // Prints the tick's answer through the output check, with the
+    // retention reason that replaces the planned one when the removal
+    // couldn't be confirmed. Before a removal (step 6) the output check
+    // runs on its own first: the push of everything the tick wrote, and a
+    // push the bucket didn't confirm exits 3 there, so the session is never
+    // removed, nor its bucket copy deleted, while the bucket lacks its last
+    // writes. The answer itself prints after the removal, so it can say
+    // whether the session was in fact removed.
+    print: &mut dyn FnMut(Option<next_types::RetentionReason>),
 ) {
     let pointer = crate::engine::leg_pointer::read_pointer_best_effort(&backend.session_dir(name));
     let result = &record.result;
@@ -6073,13 +6129,19 @@ fn finish_terminal_tick(
     // would have nowhere of its own to be counted.
     crate::telemetry::flush();
 
-    print();
-
     // Step 6.
-    if !remove {
+    if !remove || defer_for_parent || defer_for_promotion {
+        print(None);
         return;
     }
-    if !defer_for_parent && !defer_for_promotion {
+    {
+        // Everything the tick wrote is confirmed in the bucket before the
+        // removal starts, or the tick exits 3 here with nothing removed
+        // (DESIGN-koto-cloud-write-integrity, Decision 6): with nothing
+        // required owed after it, the bucket holds the whole record, which
+        // is what lets the removal delete the bucket's copy and then this
+        // host's.
+        write_contract::finish_quiet();
         // The finished record goes after the journal's terminal record above
         // and before anything is removed, so `koto status` can answer for the
         // session once it is gone. A record that can't be written warns and
@@ -6119,7 +6181,7 @@ fn finish_terminal_tick(
             None => crate::session::pin::remove_by_rule(backend, name),
         };
         match removal {
-            Ok(crate::session::pin::Removal::Removed) => {}
+            Ok(crate::session::pin::Removal::Removed) => print(None),
             Ok(crate::session::pin::Removal::Kept(guard)) => {
                 eprintln!(
                     "warning: session {name} was pinned since its terminal was reached, so it \
@@ -6127,6 +6189,7 @@ fn finish_terminal_tick(
                     guard.text().unwrap_or_default()
                 );
                 forget_finished_record(backend, name);
+                print(None);
             }
             Ok(crate::session::pin::Removal::KeptByRelation(related)) => {
                 eprintln!(
@@ -6134,14 +6197,36 @@ fn finish_terminal_tick(
                     crate::session::hierarchy::relation_text(&related).join("; ")
                 );
                 forget_finished_record(backend, name);
+                print(None);
             }
             Err(e) => {
-                eprintln!("warning: session cleanup failed: {}", e);
+                // The tick's own write is confirmed, so a removal that
+                // failed doesn't fail it: it exits 0 and reports the
+                // session kept, and a later `koto session cleanup` removes
+                // it. The cause goes to stderr; the answer carries the
+                // fixed reason only.
+                eprintln!("warning: session {name} is kept: its removal failed: {e:#}");
                 // The session stays, so its record must not answer for it later.
                 forget_finished_record(backend, name);
+                print(Some(next_types::RetentionReason::RemovalUnconfirmed));
             }
         }
     }
+}
+
+/// `printed`, a terminal `koto next` answer koto planned to remove the
+/// session after, with its `retention` saying the session was kept for
+/// `reason` instead: `{"retained": true, "reason": ...}`. The answer is
+/// patched in place rather than serialized again, so every other member
+/// keeps its bytes and order. A string member can't hold the pattern
+/// replaced, since its quotes would be escaped there.
+fn retained_instead(printed: &str, reason: next_types::RetentionReason) -> String {
+    const REMOVED: &str = r#""retention":{"retained":false"#;
+    let kept = format!(
+        r#""retention":{{"retained":true,"reason":{}"#,
+        serde_json::Value::from(reason.as_str())
+    );
+    printed.replacen(REMOVED, &kept, 1)
 }
 
 /// Whether `name`'s parent holds no `ChildCompleted` for the session's
@@ -8697,7 +8782,10 @@ fn handle_next(
                 journal_response(journal_root, backend, &name, &resp);
                 // The answer goes out through the output check, once the
                 // tick's writes are pushed.
-                let mut print = || write_contract::emit(&printed);
+                let mut print = |kept: Option<next_types::RetentionReason>| match kept {
+                    Some(reason) => write_contract::emit(&retained_instead(&printed, reason)),
+                    None => write_contract::emit(&printed),
+                };
                 // Deliver the result, then clean up unless the session is kept.
                 if let (
                     next_types::NextResponse::Terminal {
@@ -8720,7 +8808,7 @@ fn handle_next(
                         &mut print,
                     );
                 } else {
-                    print();
+                    print(None);
                 }
                 crate::exit::exit(0);
             }
@@ -10572,7 +10660,10 @@ fn handle_next(
             journal_response(journal_root, backend, &name, &resp);
             // The answer goes out through the output check, once the
             // tick's writes are pushed.
-            let mut print = || write_contract::emit(&printed);
+            let mut print = |kept: Option<next_types::RetentionReason>| match kept {
+                Some(reason) => write_contract::emit(&retained_instead(&printed, reason)),
+                None => write_contract::emit(&printed),
+            };
             // Deliver the result, then clean up unless the session is kept.
             if let (
                 NextResponse::Terminal {
@@ -10595,7 +10686,7 @@ fn handle_next(
                     &mut print,
                 );
             } else {
-                print();
+                print(None);
             }
             crate::exit::exit(0);
         }
@@ -11905,6 +11996,27 @@ fn handle_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removal_that_failed_reports_the_session_retained() {
+        let retention = next_types::Retention::default();
+        let printed = serde_json::json!({
+            "action": "done",
+            "retention": retention,
+            "state": "retention",
+        })
+        .to_string();
+        let kept = retained_instead(&printed, next_types::RetentionReason::RemovalUnconfirmed);
+        let value: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(
+            value["retention"],
+            serde_json::json!({"retained": true, "reason": "removal_unconfirmed"})
+        );
+        // Only the retention member changes: a string holding the key is
+        // left alone.
+        assert_eq!(value["state"], "retention");
+        assert_eq!(value["action"], "done");
+    }
 
     /// The tick reads its log before the wake pass, so it has to read it
     /// again whenever the pass may have appended: when it reports emissions,
@@ -13953,7 +14065,7 @@ Done.
             None,
             &record,
             None,
-            &mut || {},
+            &mut |_| {},
         );
         finished_record_hooks::set_before_removal(None);
 

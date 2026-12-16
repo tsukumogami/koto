@@ -40,8 +40,8 @@ use crate::session::sync_stamp::{
 };
 use crate::session::{
     state_file_name, Fallback, Home, HomeSource, LookupFailed, LookupFailedReason, LookupIndex,
-    SessionBackend, SessionError, SessionInfo, SessionLock, SessionMigrated, Unlocated,
-    UnlocatedReason,
+    ObjectsNotMoved, RemovalReason, RemovalUnconfirmed, SessionBackend, SessionError, SessionInfo,
+    SessionLock, SessionMigrated, Unlocated, UnlocatedReason,
 };
 
 /// File name of the marker `koto session import` leaves beside a source
@@ -3559,11 +3559,41 @@ impl CloudBackend {
         }
     }
 
-    /// Delete all objects under a session's S3 prefix except its migration
-    /// marker and the back-references its successors keep beside it, when
-    /// the copy there is the session's own ([`CloudBackend::check_copy_to_delete`]).
-    /// Non-fatal on failure: a copy that isn't its own, or a failed listing
-    /// or delete, warns.
+    /// Whether this host's copy of `id` may be removed, before any request:
+    /// the local guard passes (a workspace whose copy was imported on this
+    /// host refuses with that guard's own error), and nothing required is
+    /// owed. A required class still owed means the bucket doesn't hold the
+    /// whole record, so this copy is the only whole one and deleting either
+    /// side would lose writes: [`RemovalUnconfirmed`] with reason `owed`
+    /// and the owed list. After a flush that confirmed every required
+    /// class, an empty owed record is the proof the bucket holds this
+    /// host's version; no request is made to check it again.
+    pub fn check_removable(&self, id: &str) -> anyhow::Result<()> {
+        self.local_guard(id)?;
+        let owed = owed::owed(&self.local.session_dir(id));
+        if owed::any_required(&owed) {
+            return Err(anyhow::Error::new(RemovalUnconfirmed {
+                session: id.to_string(),
+                reason: RemovalReason::Owed,
+                owed,
+                remaining: Vec::new(),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Delete every object under the session's prefix except its migration
+    /// marker and its successors' back-references, and fail unless the
+    /// bucket confirmed each delete. Every delete is tried; a failure, or a
+    /// listing that couldn't be made, is [`RemovalUnconfirmed`] naming the
+    /// keys still there. Removals delete the bucket's copy first and this
+    /// host's only after this succeeds ([`SessionBackend::cleanup`],
+    /// `koto session prune`), so a failure leaves the local copy for a
+    /// later removal to retry. A copy that isn't the session's own refuses
+    /// with [`CopyNotOwn`] before anything is deleted, which prune reports
+    /// as skipped. A session holding a relation takes its own
+    /// back-reference out first, best-effort, while its local copy still
+    /// says which one it is.
     ///
     /// The marker stays because it is what makes every other host refuse
     /// the session once it has been imported elsewhere: a cleanup or a
@@ -3571,69 +3601,60 @@ impl CloudBackend {
     /// back-references stay because they are their holders', and outlive
     /// the session they name, so a session that later takes its name reads
     /// as a `mismatch` on every host; each goes when its holder does.
-    fn sync_delete_session(&self, id: &str, target: &DeleteTarget) {
+    ///
+    /// The prefix deleted under is the one this backend computes for the
+    /// session's home; the local header only says which session the copy
+    /// there must be ([`CloudBackend::check_copy_to_delete`]).
+    pub fn delete_remote_session_checked(&self, id: &str) -> anyhow::Result<()> {
+        let unconfirmed = |reason: RemovalReason, remaining: Vec<String>| {
+            anyhow::Error::new(RemovalUnconfirmed {
+                session: id.to_string(),
+                reason,
+                owed: Vec::new(),
+                remaining,
+            })
+        };
+        let target = self.delete_target(id);
         let prefix = &target.prefix;
         let results = match self.bucket.list(prefix.clone(), None) {
             Ok(results) => results,
             Err(e) => {
                 eprintln!(
-                    "warning: cloud sync: failed to list prefix {}: {}",
-                    prefix, e
+                    "koto: listing {} failed: {}",
+                    prefix,
+                    without_url_userinfo(&e.to_string())
                 );
-                return;
+                return Err(unconfirmed(RemovalReason::ListingFailed, Vec::new()));
             }
         };
         let deletable = deletable_keys(prefix, &results);
-        if let Err(e) = self.check_copy_to_delete(id, target, &deletable) {
-            eprintln!("warning: cloud sync: {:#}", e);
-            return;
-        }
-        for key in deletable {
-            if let Err(e) = self.delete_object(key) {
-                eprintln!("warning: cloud sync: failed to delete {}: {}", key, e);
+        if let Err(e) = self.check_copy_to_delete(id, &target, &deletable) {
+            if e.downcast_ref::<CopyNotOwn>().is_some() {
+                return Err(e);
             }
+            // The copy's header couldn't be read: nothing was deleted.
+            eprintln!("koto: {e:#}");
+            return Err(unconfirmed(
+                RemovalReason::DeleteFailed,
+                deletable.iter().map(|k| k.to_string()).collect(),
+            ));
         }
-    }
-
-    /// [`CloudBackend::sync_delete_session`] for a caller that must know
-    /// whether the remote copy is gone: every object under the session's
-    /// prefix except its migration marker and its successors'
-    /// back-references is deleted, and the first failure (the listing, or
-    /// any delete) is returned after the rest were tried. `koto session
-    /// prune` removes the local copy only after this succeeds, so a failure
-    /// leaves something a later prune can retry. A copy that isn't the
-    /// session's own refuses with [`CopyNotOwn`] before anything is
-    /// deleted, which prune reports as skipped. A session holding a
-    /// relation takes its own back-reference out first, best-effort, while
-    /// its local copy still says which one it is.
-    pub fn delete_remote_session_checked(&self, id: &str) -> anyhow::Result<()> {
-        let target = self.delete_target(id);
-        let prefix = &target.prefix;
-        let results = self.bucket.list(prefix.clone(), None).map_err(|e| {
-            anyhow::anyhow!(
-                "listing {} failed: {}",
-                prefix,
-                without_url_userinfo(&e.to_string())
-            )
-        })?;
-        let deletable = deletable_keys(prefix, &results);
-        self.check_copy_to_delete(id, &target, &deletable)?;
         self.drop_own_backref(id);
-        let mut first: Option<anyhow::Error> = None;
+        let mut remaining = Vec::new();
         for key in deletable {
             if let Err(e) = self.delete_object(key) {
-                first.get_or_insert_with(|| {
-                    anyhow::anyhow!(
-                        "deleting {} failed: {}",
-                        key,
-                        without_url_userinfo(&e.to_string())
-                    )
-                });
+                eprintln!(
+                    "koto: deleting {} failed: {}",
+                    key,
+                    without_url_userinfo(&e.to_string())
+                );
+                remaining.push(key.to_string());
             }
         }
-        match first {
-            Some(e) => Err(e),
-            None => Ok(()),
+        if remaining.is_empty() {
+            Ok(())
+        } else {
+            Err(unconfirmed(RemovalReason::DeleteFailed, remaining))
         }
     }
 
@@ -4593,18 +4614,56 @@ impl CloudBackend {
 
     /// Check if a session exists in S3 by looking for its state file.
     ///
-    /// The HEAD is one bounded ask ([`probe_ask`]) that ends within
-    /// [`PROBE_DEADLINE`] (koto#605). Any failure, no answer in time
-    /// included, reads as absent.
+    /// Any failure, no answer in time included, reads as absent. That is
+    /// only safe for a caller that doesn't create anything on "absent"; a
+    /// command that does asks [`CloudBackend::s3_head_state`] through
+    /// [`SessionBackend::exists_checked`] instead (koto#667).
     fn s3_session_exists(&self, id: &str) -> bool {
-        // `koto --offline init` asks nothing: the name is taken as free.
+        self.s3_head_state(id).unwrap_or(false)
+    }
+
+    /// HEAD `id`'s state object: `Ok(true)` when the bucket answers that it
+    /// holds it, `Ok(false)` when it answers 404, and [`LookupFailed`] for
+    /// anything else (no answer in time, a refused connection, a 5xx or a
+    /// 403), which leaves the question open. The HEAD is one bounded ask
+    /// ([`probe_ask`]) that ends within [`PROBE_DEADLINE`] (koto#605).
+    ///
+    /// `koto --offline init` asks nothing: the name is taken as free.
+    fn s3_head_state(&self, id: &str) -> Result<bool, LookupFailed> {
         if offline(id) {
-            return false;
+            return Ok(false);
         }
         let key = self.state_key(id);
         let bucket = self.probe_bucket();
         let run = LookupRun::new(self.probes.limits);
-        probe_ask(run, move || bucket.head_object(key).map(|_| ())).is_ok()
+        match probe_ask(run, move || bucket.head_object(key).map(|_| ())) {
+            Ok(()) => Ok(true),
+            Err(e) if is_not_found(&e) => Ok(false),
+            Err(e) => {
+                let reason = match &e {
+                    S3Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => {
+                        LookupFailedReason::TimedOut
+                    }
+                    S3Error::HttpFailWithBody(..) => LookupFailedReason::ListingFailed,
+                    _ => LookupFailedReason::Unreachable,
+                };
+                // The cause goes to stderr only: the refusal's message is
+                // fixed text, with nothing the endpoint said in it.
+                eprintln!(
+                    "koto: checking whether the bucket holds session '{id}' failed: {}",
+                    without_url_userinfo(&e.to_string())
+                );
+                Err(LookupFailed {
+                    session: id.to_string(),
+                    message: format!(
+                        "koto couldn't tell whether the bucket holds session '{id}', so \
+                         nothing was created; run the command again once the bucket answers"
+                    ),
+                    reason,
+                    index: LookupIndex::Unknown,
+                })
+            }
+        }
     }
 
     /// DELETE `key`. Every delete this backend makes itself goes through
@@ -5721,7 +5780,13 @@ impl CloudBackend {
             .collect();
 
         let local_path = self.local_version_path(id);
-        let local = self.load_or_create_local_version(id)?;
+        // Read, not created: a resolve that stops before either side won
+        // (a fetch that failed, say) leaves this host's files as they were.
+        // The version chosen below is saved once a side has.
+        let local = match SessionVersion::load(&local_path)? {
+            Some(local) => local,
+            None => SessionVersion::new(get_or_create_machine_id()?),
+        };
         // A bucket record that can't be read stops the resolve: a version
         // chosen without it could land below the bucket's.
         let remote = self
@@ -6197,31 +6262,75 @@ impl CloudBackend {
     }
 
     /// Download the entire remote session from S3 to local.
+    ///
+    /// Every object is fetched before anything is written here: a fetch
+    /// that fails, a listing that can't be made, or an answer other than
+    /// the object (or, for the state object, its absence) is collected,
+    /// and when any did the pull returns [`ObjectsNotMoved`] naming them
+    /// with this host's copy untouched. Skipping one silently would leave
+    /// a copy that reads as the bucket's while missing part of it, and the
+    /// resolve that follows would record it settled.
     fn force_pull_session(&self, id: &str) -> anyhow::Result<()> {
         let session_dir = self.local.session_dir(id);
-        std::fs::create_dir_all(&session_dir)?;
+        let mut failed: Vec<String> = Vec::new();
 
-        // Download state file.
         let state_key = self.state_key(id);
-        if let Ok(response) = self.bucket.get_object(&state_key) {
-            if response.status_code() == 200 {
-                let state_path = session_dir.join(state_file_name(id));
-                // Under the log's append lock, replaced by temp file and
-                // rename, as `sync_pull_state` replaces it (koto#239).
-                crate::engine::persistence::with_log_replace_lock(
-                    &state_path,
-                    crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
-                    || {
-                        refuse_cross_import_pull(id, &state_path, response.bytes())?;
-                        crate::engine::persistence::replace_log_bytes(&state_path, response.bytes())
-                    },
-                )?;
+        let state: Option<Vec<u8>> = match self.bucket.get_object(&state_key) {
+            Ok(response) if response.status_code() == 200 => Some(response.bytes().to_vec()),
+            Ok(response) if response.status_code() == 404 => None,
+            Err(e) if is_not_found(&e) => None,
+            Ok(_) | Err(_) => {
+                failed.push(state_key.clone());
+                None
             }
+        };
+
+        // Every context object, by listing the ctx/ prefix. Host-local keys
+        // aren't the bucket's to replace: this host keeps its own, and keeps
+        // them in the manifest it takes from the bucket.
+        let ctx_prefix = format!("{}/{}/ctx/", self.home(id), id);
+        let mut objects: Vec<(String, Vec<u8>)> = Vec::new();
+        match self.bucket.list(ctx_prefix.clone(), None) {
+            Ok(results) => {
+                for obj in results.iter().flat_map(|list| list.contents.iter()) {
+                    let Some(file_name) = obj.key.strip_prefix(&ctx_prefix) else {
+                        continue;
+                    };
+                    if file_name.is_empty() || is_host_local_key(file_name) {
+                        continue;
+                    }
+                    match self.bucket.get_object(&obj.key) {
+                        Ok(response) if response.status_code() == 200 => {
+                            objects.push((file_name.to_string(), response.bytes().to_vec()));
+                        }
+                        _ => failed.push(file_name.to_string()),
+                    }
+                }
+            }
+            Err(_) => failed.push(ctx_prefix.clone()),
+        }
+        if !failed.is_empty() {
+            return Err(anyhow::Error::new(ObjectsNotMoved {
+                session: id.to_string(),
+                objects: failed,
+            }));
         }
 
-        // Download all context files by listing the ctx/ prefix. Host-local
-        // keys aren't the bucket's to replace: this host keeps its own, and
-        // keeps them in the manifest it takes from the bucket.
+        std::fs::create_dir_all(&session_dir)?;
+        if let Some(bytes) = state {
+            let state_path = session_dir.join(state_file_name(id));
+            // Under the log's append lock, replaced by temp file and
+            // rename, as `sync_pull_state` replaces it (koto#239).
+            crate::engine::persistence::with_log_replace_lock(
+                &state_path,
+                crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
+                || {
+                    refuse_cross_import_pull(id, &state_path, &bytes)?;
+                    crate::engine::persistence::replace_log_bytes(&state_path, &bytes)
+                },
+            )?;
+        }
+
         let kept: Vec<(String, crate::session::context::KeyMeta)> = self
             .local
             .read_manifest(id)
@@ -6232,42 +6341,23 @@ impl CloudBackend {
                     .collect()
             })
             .unwrap_or_default();
-        let ctx_prefix = format!("{}/{}/ctx/", self.home(id), id);
-        if let Ok(results) = self.bucket.list(ctx_prefix.clone(), None) {
-            let ctx_dir = session_dir.join("ctx");
-            std::fs::create_dir_all(&ctx_dir)?;
-            for list in &results {
-                for obj in &list.contents {
-                    if let Some(file_name) = obj.key.strip_prefix(&ctx_prefix) {
-                        if file_name.is_empty() || is_host_local_key(file_name) {
-                            continue;
-                        }
-                        if let Ok(response) = self.bucket.get_object(&obj.key) {
-                            if response.status_code() == 200 {
-                                let local_path = ctx_dir.join(file_name);
-                                if let Some(parent) = local_path.parent() {
-                                    std::fs::create_dir_all(parent)?;
-                                }
-                                // Decisions and the supersede marker are
-                                // write-once: a pull never overwrites one.
-                                if crate::decisions::is_write_once_key(file_name) {
-                                    pull_decision_copy(
-                                        &session_dir,
-                                        &local_path,
-                                        response.bytes(),
-                                    )?;
-                                    continue;
-                                }
-                                let mut data = response.bytes().to_vec();
-                                if file_name == "manifest.json" {
-                                    data = with_host_local_keys(data, &kept);
-                                }
-                                std::fs::write(&local_path, data)?;
-                            }
-                        }
-                    }
-                }
+        let ctx_dir = session_dir.join("ctx");
+        std::fs::create_dir_all(&ctx_dir)?;
+        for (file_name, mut data) in objects {
+            let local_path = ctx_dir.join(&file_name);
+            if let Some(parent) = local_path.parent() {
+                std::fs::create_dir_all(parent)?;
             }
+            // Decisions and the supersede marker are write-once: a pull
+            // never overwrites one.
+            if crate::decisions::is_write_once_key(&file_name) {
+                pull_decision_copy(&session_dir, &local_path, &data)?;
+                continue;
+            }
+            if file_name == "manifest.json" {
+                data = with_host_local_keys(data, &kept);
+            }
+            std::fs::write(&local_path, data)?;
         }
 
         Ok(())
@@ -6426,6 +6516,13 @@ impl SessionBackend for CloudBackend {
         self.s3_session_exists(id)
     }
 
+    fn exists_checked(&self, id: &str) -> anyhow::Result<bool> {
+        if self.local.exists(id) {
+            return Ok(true);
+        }
+        self.s3_head_state(id).map_err(anyhow::Error::new)
+    }
+
     fn cleanup(&self, id: &str) -> anyhow::Result<()> {
         self.refuse_if_read_only(&format!("removing '{}'", id))?;
         // A workspace whose copy was imported on this host must not delete
@@ -6437,15 +6534,26 @@ impl SessionBackend for CloudBackend {
         if offline(id) {
             return self.local.cleanup(id);
         }
-        // Its own back-reference first, while its local copy still says
-        // which one it is.
-        self.drop_own_backref(id);
-        // Where its bucket copy is, and which session it must be, while the
-        // local copy still says.
-        let target = self.delete_target(id);
-        self.local.cleanup(id)?;
-        self.sync_delete_session(id, &target);
-        Ok(())
+        // Nothing required owed, then the bucket's delete, then the local
+        // copy (DESIGN-koto-cloud-write-integrity, Decision 6). The local
+        // copy goes last because it is what a retry starts from: removed
+        // first, a delete that then failed left the bucket holding a copy
+        // no host could finish or remove by name, and lost whatever the
+        // bucket hadn't confirmed. Each step returns its own refusal, with
+        // both copies kept or only bucket objects gone.
+        self.check_removable(id)?;
+        match self.delete_remote_session_checked(id) {
+            Ok(()) => {}
+            // The bucket's copy under this name is another session's: there
+            // is nothing of this one's there to delete, and the copy there
+            // is left alone. This host's copy is the one asked to go.
+            Err(e) if e.downcast_ref::<CopyNotOwn>().is_some() => {
+                eprintln!("warning: cloud sync: {e:#}");
+                self.drop_own_backref(id);
+            }
+            Err(e) => return Err(e),
+        }
+        self.local.cleanup(id)
     }
 
     fn list(&self) -> anyhow::Result<Vec<SessionInfo>> {
@@ -6675,9 +6783,14 @@ impl SessionBackend for CloudBackend {
         };
 
         // Propagate to S3: copy objects from old prefix to new, then
-        // delete the old objects. Mirrors the pattern in
-        // sync_delete_session. Failures are logged but don't fail the
-        // operation since local state is the source of truth.
+        // delete the old objects. The local rename stands whatever happens
+        // here, since this host's copy is the source of truth; an object
+        // that couldn't be read or written under the new name is collected,
+        // marked owed on the moved session, and returned, so the caller
+        // names it rather than reporting the move done. A delete of an old
+        // key that failed only warns: its copy under the new name is there,
+        // and nothing is lost.
+        let mut not_moved: Vec<(String, String)> = Vec::new();
         let mut backrefs_carried = 0usize;
         match self.bucket.list(old_prefix.clone(), None) {
             Ok(results) => {
@@ -6725,23 +6838,39 @@ impl SessionBackend for CloudBackend {
                                 if let Err(e) = self.put_object(&new_key, response.bytes()) {
                                     eprintln!(
                                         "warning: cloud sync: relocate copy failed for {}: {}",
-                                        obj.key, e
+                                        obj.key,
+                                        without_url_userinfo(&format!("{e:#}"))
                                     );
+                                    not_moved.push((new_key.clone(), suffix.to_string()));
                                     continue;
                                 }
                                 if let Err(e) = self.delete_object(&obj.key) {
                                     eprintln!(
                                         "warning: cloud sync: relocate delete failed for {}: {}",
-                                        obj.key, e
+                                        obj.key,
+                                        without_url_userinfo(&format!("{e:#}"))
                                     );
                                 }
                             }
-                            Ok(_) => {}
+                            // Listed a moment ago and gone now: nothing to
+                            // move.
+                            Ok(response) if response.status_code() == 404 => {}
+                            Err(e) if is_not_found(&e) => {}
+                            Ok(response) => {
+                                eprintln!(
+                                    "warning: cloud sync: relocate get of {} answered {}",
+                                    obj.key,
+                                    response.status_code()
+                                );
+                                not_moved.push((new_key.clone(), suffix.to_string()));
+                            }
                             Err(e) => {
                                 eprintln!(
                                     "warning: cloud sync: relocate get failed for {}: {}",
-                                    obj.key, e
+                                    obj.key,
+                                    without_url_userinfo(&e.to_string())
                                 );
+                                not_moved.push((new_key.clone(), suffix.to_string()));
                             }
                         }
                     }
@@ -6750,10 +6879,18 @@ impl SessionBackend for CloudBackend {
             Err(e) => {
                 eprintln!(
                     "warning: cloud sync: relocate list failed for prefix {}: {}",
-                    old_prefix, e
+                    old_prefix,
+                    without_url_userinfo(&e.to_string())
                 );
+                // What the old prefix held is unknown: everything this
+                // host holds of the session is owed under the new name.
+                not_moved.push((old_prefix.clone(), String::new()));
             }
         }
+
+        // Before the state push below, so the classes it doesn't send stay
+        // owed after it and the next flush sends them.
+        self.owe_not_moved(from, to, &not_moved);
 
         // Push the updated local state file to S3 under the new key.
         self.sync_push_state(to);
@@ -6774,7 +6911,13 @@ impl SessionBackend for CloudBackend {
             }
         }
 
-        Ok(())
+        if not_moved.is_empty() {
+            return Ok(());
+        }
+        Err(anyhow::Error::new(ObjectsNotMoved {
+            session: to.to_string(),
+            objects: not_moved.into_iter().map(|(key, _)| key).collect(),
+        }))
     }
 
     fn remote_prefix_free(&self, id: &str) -> anyhow::Result<bool> {
@@ -7293,17 +7436,20 @@ impl CloudBackend {
     /// uses ([`sync::newer_locally`]), or names with this host's hash over an
     /// object whose bytes aren't this host's, goes up, and the home's
     /// manifest names it; a key the home holds newer keeps its entry, for a
-    /// read to pull. A key that couldn't be brought is named on stderr, and the
-    /// rebind, already done, stands. Then every key the state log leaves added
-    /// that the new home's manifest lacks is named on stderr as an error
+    /// read to pull. A key that couldn't be brought is named on stderr,
+    /// marked owed, and returned: the rebind, already done, stands, and
+    /// its caller reports the keys as owed (`push_owed`) rather than the
+    /// move as complete. Then every key the state log leaves added that the
+    /// new home's manifest lacks is named on stderr as an error
     /// ([`CloudBackend::check_manifest_after_rebind`]).
-    pub fn carry_context_after_rebind(&self, id: &str, before: Option<&str>) {
+    pub fn carry_context_after_rebind(&self, id: &str, before: Option<&str>) -> Vec<String> {
         let home = self.home(id);
         if self.probes.read_only || before == Some(home.as_str()) {
-            return;
+            return Vec::new();
         }
-        self.carry_context_to(id, &home);
+        let missed = self.carry_context_to(id, &home);
         self.check_manifest_after_rebind(id, &home);
+        missed
     }
 
     /// Compare the context keys `id`'s state log leaves added with the keys
@@ -7364,14 +7510,104 @@ impl CloudBackend {
     }
 
     /// The carry [`CloudBackend::carry_context_after_rebind`] makes to the
-    /// new home `home`.
-    fn carry_context_to(&self, id: &str, home: &str) {
-        let missed = |keys: &[String], why: &str| {
-            for key in keys {
+    /// new home `home`. Returns the keys that didn't reach it, each named
+    /// on stderr with why and marked owed on this host's copy, so the next
+    /// push (`koto session flush`) sends them.
+    fn carry_context_to(&self, id: &str, home: &str) -> Vec<String> {
+        let mut missed: Vec<(String, String)> = Vec::new();
+        self.carry_context_attempt(id, home, &mut missed);
+        if missed.is_empty() {
+            return Vec::new();
+        }
+        let dir = self.local.session_dir(id);
+        let local = self.local.read_manifest(id).unwrap_or_default();
+        let mut keys = Vec::with_capacity(missed.len());
+        for (key, why) in missed {
+            eprintln!(
+                "warning: context key '{}' of session '{}' did not reach its new home {}: {}",
+                key, id, home, why
+            );
+            // Owed under its home from now on: a later push settles it, and
+            // until then every writing command and `koto status` name it.
+            let marked = match local.keys.get(&key) {
+                Some(meta) => sync_stamp::mark_owed(&dir, &key, &meta.hash),
+                None => Ok(()),
+            };
+            if let Err(e) = marked {
+                eprintln!("warning: recording '{key}' of '{id}' as owed failed: {e:#}");
+            }
+            keys.push(key);
+        }
+        if let Err(e) = owed::mark(&dir, OwedClass::ContextManifest) {
+            eprintln!("warning: recording the manifest of '{id}' as owed failed: {e:#}");
+        }
+        keys
+    }
+
+    /// Mark owed, on the copy `to` a rename of `from` left, each object
+    /// the rename couldn't move (`(new key, suffix under the session
+    /// prefix)`; an empty suffix stands for a listing that failed, after
+    /// which everything is owed). The next push of `to` (`koto session
+    /// flush`) sends each from this host's copy. The state object isn't
+    /// marked here: the rename pushes it under the new name itself, and a
+    /// failure there marks it.
+    fn owe_not_moved(&self, from: &str, to: &str, not_moved: &[(String, String)]) {
+        if not_moved.is_empty() {
+            return;
+        }
+        let dir = self.local.session_dir(to);
+        let ctx_dir = dir.join("ctx");
+        let owe_key = |key: &str| -> anyhow::Result<()> {
+            if is_host_local_key(key) {
+                return Ok(());
+            }
+            if let Ok(bytes) = std::fs::read(ctx_dir.join(key)) {
+                sync_stamp::mark_owed(&dir, key, &sync_stamp::sha256_hex(&bytes))?;
+            }
+            owed::mark(&dir, OwedClass::ContextManifest)
+        };
+        let old_state = state_file_name(from);
+        for (_, suffix) in not_moved {
+            let marked = if suffix.is_empty() {
+                let keys: Vec<String> = self
+                    .local
+                    .read_manifest(to)
+                    .map(|m| m.keys.into_keys().collect())
+                    .unwrap_or_default();
+                keys.iter()
+                    .try_for_each(|key| owe_key(key))
+                    .and_then(|()| owed::mark(&dir, OwedClass::Template))
+                    .and_then(|()| owed::mark(&dir, OwedClass::ContextManifest))
+                    .and_then(|()| owed::mark(&dir, OwedClass::VersionRecord))
+            } else if *suffix == old_state {
+                Ok(())
+            } else if suffix == "ctx/manifest.json" {
+                owed::mark(&dir, OwedClass::ContextManifest)
+            } else if let Some(key) = suffix.strip_prefix("ctx/") {
+                owe_key(key)
+            } else if suffix == TEMPLATE_OBJECT {
+                owed::mark(&dir, OwedClass::Template)
+            } else if suffix == "version.json" {
+                owed::mark(&dir, OwedClass::VersionRecord)
+            } else {
+                // A summary, a pointer or a pin record: optional, named in
+                // the returned list only.
+                Ok(())
+            };
+            if let Err(e) = marked {
                 eprintln!(
-                    "warning: context key '{}' of session '{}' did not reach its new home {}: {}",
-                    key, id, home, why
+                    "warning: cloud sync: recording what '{to}' owes the bucket failed: {e:#}"
                 );
+            }
+        }
+    }
+
+    /// [`CloudBackend::carry_context_to`]'s requests: each key that didn't
+    /// reach `home` goes into `failed` with why.
+    fn carry_context_attempt(&self, id: &str, home: &str, failed_out: &mut Vec<(String, String)>) {
+        let mut missed = |keys: &[String], why: &str| {
+            for key in keys {
+                failed_out.push((key.clone(), why.to_string()));
             }
         };
         let local = match self.local.read_manifest(id) {
@@ -11560,25 +11796,60 @@ mod tests {
         assert!(!backend.exists("ghost"));
     }
 
-    // -- SessionBackend: cleanup removes local then attempts S3 delete --
+    // -- SessionBackend: cleanup deletes the bucket's copy, then the local one --
+
+    fn unconfirmed(e: &anyhow::Error) -> &RemovalUnconfirmed {
+        e.downcast_ref::<RemovalUnconfirmed>()
+            .unwrap_or_else(|| panic!("not a removal_unconfirmed refusal: {e:#}"))
+    }
 
     #[test]
-    fn cleanup_removes_local_directory() {
+    fn cleanup_with_an_unreachable_bucket_keeps_the_local_copy() {
         let tmp = TempDir::new().unwrap();
         let backend = test_cloud_backend(tmp.path());
         write_state_file(tmp.path(), "doomed", "2026-01-01T00:00:00Z");
         assert!(tmp.path().join("doomed").exists());
 
-        // cleanup succeeds even though S3 delete fails.
-        backend.cleanup("doomed").unwrap();
-        assert!(!tmp.path().join("doomed").exists());
+        // The bucket's copy couldn't be listed, so nothing was deleted and
+        // the local copy, what a retry starts from, stays.
+        let e = backend.cleanup("doomed").unwrap_err();
+        assert_eq!(unconfirmed(&e).reason, RemovalReason::ListingFailed);
+        assert!(tmp
+            .path()
+            .join("doomed")
+            .join(state_file_name("doomed"))
+            .exists());
     }
 
     #[test]
-    fn cleanup_idempotent_on_missing() {
+    fn cleanup_of_a_missing_session_is_unconfirmed_while_the_bucket_cant_be_listed() {
         let tmp = TempDir::new().unwrap();
         let backend = test_cloud_backend(tmp.path());
-        assert!(backend.cleanup("ghost").is_ok());
+        // No local copy, but the bucket may still hold one under the name:
+        // a cleanup that can't list it can't say the session is gone.
+        let e = backend.cleanup("ghost").unwrap_err();
+        assert_eq!(unconfirmed(&e).reason, RemovalReason::ListingFailed);
+    }
+
+    #[test]
+    fn cleanup_with_a_required_class_owed_refuses_before_any_request() {
+        let tmp = TempDir::new().unwrap();
+        let backend = test_cloud_backend(tmp.path());
+        write_state_file(tmp.path(), "owing", "2026-01-01T00:00:00Z");
+        let dir = tmp.path().join("owing");
+        owed::mark(&dir, OwedClass::StateLog).unwrap();
+
+        // Refused from the owed record alone: the unreachable endpoint
+        // would make any request take its connect timeout.
+        let started = std::time::Instant::now();
+        let e = backend.cleanup("owing").unwrap_err();
+        assert!(started.elapsed() < ms(400), "{:?}", started.elapsed());
+        let refusal = unconfirmed(&e);
+        assert_eq!(refusal.reason, RemovalReason::Owed);
+        assert!(refusal
+            .owed
+            .contains(&owed::OwedObject::class(OwedClass::StateLog)));
+        assert!(dir.join(state_file_name("owing")).exists());
     }
 
     // -- SessionBackend: init_state_file keeps the local init and notes what the bucket is owed --
@@ -11988,11 +12259,13 @@ mod tests {
     }
 
     #[test]
-    fn sync_delete_session_on_s3_failure_owes_nothing() {
+    fn a_remote_delete_whose_listing_fails_owes_nothing() {
         let tmp = TempDir::new().unwrap();
         let backend = test_cloud_backend(tmp.path());
-        // The listing fails; a delete is no push, so nothing is owed or noted.
-        backend.sync_delete_session("wf", &backend.delete_target("wf"));
+        // The listing fails: the delete is unconfirmed, and since a delete
+        // is no push, nothing is owed or noted.
+        let e = backend.delete_remote_session_checked("wf").unwrap_err();
+        assert_eq!(unconfirmed(&e).reason, RemovalReason::ListingFailed);
         assert!(owed::owed(&tmp.path().join("wf")).is_empty());
         assert_eq!(
             crate::session::store_context::noted_push_failure("wf"),
@@ -13052,6 +13325,21 @@ mod tests {
         assert!(!backend.remote_state_exists("wf"));
         let took = started.elapsed();
         assert!(took < ms(2500), "took {took:?}");
+    }
+
+    #[test]
+    fn a_stalled_head_fails_the_checked_lookup_as_timed_out() {
+        let tmp = TempDir::new().unwrap();
+        let (backend, _) = never_answering_backend(tmp.path(), ms(300), ms(300));
+
+        // A command that creates on "absent" is told the check didn't
+        // finish, never that the name is free (koto#667).
+        let e = backend.exists_checked("wf").unwrap_err();
+        let failed = e.downcast_ref::<LookupFailed>().expect("a LookupFailed");
+        assert_eq!(failed.reason, LookupFailedReason::TimedOut);
+        assert_eq!(failed.index, LookupIndex::Unknown);
+        assert_eq!(failed.session, "wf");
+        assert!(!failed.message.contains("192.0.2"), "{}", failed.message);
     }
 
     #[test]

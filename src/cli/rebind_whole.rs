@@ -384,7 +384,14 @@ fn move_cloud(
 
     cloud.push_moved_version(name, version_before)?;
     crash_at("after-version");
-    cloud.carry_context_after_rebind(name, home_before.as_deref());
+    // The move stands; a context key that didn't reach the new home is
+    // owed there and named, exit 3, rather than the move reported whole.
+    if !cloud
+        .carry_context_after_rebind(name, home_before.as_deref())
+        .is_empty()
+    {
+        super::write_contract::exit_push_owed_for(cloud.local().base_dir(), name);
+    }
 
     report.from = if report.rebound {
         from

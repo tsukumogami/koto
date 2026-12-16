@@ -753,6 +753,12 @@ pub enum RetentionReason {
     /// `answered_questions`, the identities of the questions answered.
     /// Checked after a pin and an open question, and before the hierarchy.
     PersonAnswer,
+    /// The tick removed nothing it couldn't confirm: its own write was
+    /// confirmed in the bucket, but the removal after it failed (the
+    /// bucket's delete, or its listing, didn't succeed), so both copies,
+    /// or this host's with part of the bucket's, are kept. A later
+    /// `koto session cleanup` removes it.
+    RemovalUnconfirmed,
 }
 
 impl RetentionReason {
@@ -765,6 +771,7 @@ impl RetentionReason {
             RetentionReason::BucketUnchecked => "bucket_unchecked",
             RetentionReason::OpenQuestion => "open_question",
             RetentionReason::PersonAnswer => "person_answer",
+            RetentionReason::RemovalUnconfirmed => "removal_unconfirmed",
         }
     }
 }

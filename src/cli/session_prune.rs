@@ -1040,19 +1040,33 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
             remove_plan(&base, token);
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "mode": "apply",
-            "plan": verdict.token,
-            "removed": outcome.removed,
-            "skipped": outcome.skipped,
-            "kept": verdict.kept,
-            "failed": outcome.failed,
-            "stale_anchors": stale,
-            "store_exceptions": store_exceptions,
-        }))?
-    );
+    let mut report = json!({
+        "mode": "apply",
+        "plan": verdict.token,
+        "removed": outcome.removed,
+        "skipped": outcome.skipped,
+        "kept": verdict.kept,
+        "failed": outcome.failed,
+        "stale_anchors": stale,
+        "store_exceptions": store_exceptions,
+    });
+    // A removal the bucket didn't confirm makes the run's object a
+    // `removal_unconfirmed` refusal, exit 3, naming each session kept; the
+    // other removals of the run stand, and are listed as ever.
+    if !outcome.unconfirmed.is_empty() {
+        report["error"] = format!(
+            "{} session(s) were kept because the bucket didn't confirm their removal; run \
+             the prune again once the bucket answers, after `koto session flush` for any whose \
+             reason is owed",
+            outcome.unconfirmed.len()
+        )
+        .into();
+        report["command"] = "session prune".into();
+        report["code"] = crate::session::RemovalUnconfirmed::CODE.into();
+        report["applied"] = false.into();
+        report["unconfirmed"] = outcome.unconfirmed.clone().into();
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
     if !outcome.failed.is_empty() {
         crate::exit::exit(EXIT_REMOVAL_FAILED);
     }
@@ -1218,6 +1232,8 @@ struct Outcome {
     removed: Vec<RemoveEntry>,
     skipped: Vec<serde_json::Value>,
     failed: Vec<serde_json::Value>,
+    /// The removals the bucket didn't confirm, each also in `failed`.
+    unconfirmed: Vec<serde_json::Value>,
 }
 
 /// Remove the verdict's entries: sessions one hierarchy at a time, each
@@ -1308,6 +1324,17 @@ fn record_result(
         Err(Refusal::Failed(error)) => outcome
             .failed
             .push(json!({"name": entry.name, "error": error})),
+        Err(Refusal::Unconfirmed(e)) => {
+            outcome
+                .failed
+                .push(json!({"name": entry.name, "error": e.to_string()}));
+            outcome.unconfirmed.push(json!({
+                "name": entry.name,
+                "reason": e.reason.as_str(),
+                "owed": e.owed,
+                "remaining": e.remaining,
+            }));
+        }
     }
 }
 
@@ -1457,6 +1484,9 @@ enum Refusal {
     /// fields.
     Pinned(crate::session::pin::Guard),
     Failed(String),
+    /// The removal couldn't be confirmed: something required was owed, or
+    /// the bucket's delete or listing failed. The local copy is kept.
+    Unconfirmed(crate::session::RemovalUnconfirmed),
 }
 
 fn lock(backend: &Backend, name: &str) -> std::result::Result<SessionLock, Refusal> {
@@ -1538,10 +1568,29 @@ fn remove_member(
         // that is another session's leaves both copies, and the session is
         // skipped.
         if let Backend::Cloud(cloud) = backend {
+            // A session of another store `--allow-store-mismatch` let
+            // through was judged by `judge_other_stores`, owed record and
+            // all, and sends no request.
+            if !crate::session::store_context::offline_for(name) {
+                // Before any request: a workspace whose copy was imported on
+                // this host leaves the imported session alone (its local
+                // guard refuses), and a copy still owing the bucket a
+                // required object is the only whole one, so neither side is
+                // deleted.
+                cloud.check_removable(name).map_err(|e| match e
+                    .downcast::<crate::session::RemovalUnconfirmed>()
+                {
+                    Ok(unconfirmed) => Refusal::Unconfirmed(unconfirmed),
+                    Err(e) => Refusal::Skipped(format!("{e:#}")),
+                })?;
+            }
             cloud.delete_remote_session_checked(name).map_err(|e| {
-                match e.downcast_ref::<crate::session::cloud::CopyNotOwn>() {
-                    Some(not_own) => Refusal::Skipped(not_own.to_string()),
-                    None => Refusal::Failed(format!("the remote copy wasn't removed: {e:#}")),
+                match e.downcast::<crate::session::cloud::CopyNotOwn>() {
+                    Ok(not_own) => Refusal::Skipped(not_own.to_string()),
+                    Err(e) => match e.downcast::<crate::session::RemovalUnconfirmed>() {
+                        Ok(unconfirmed) => Refusal::Unconfirmed(unconfirmed),
+                        Err(e) => Refusal::Failed(format!("the remote copy wasn't removed: {e:#}")),
+                    },
                 }
             })?;
         }

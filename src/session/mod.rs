@@ -467,6 +467,112 @@ impl fmt::Display for LookupFailed {
 
 impl std::error::Error for LookupFailed {}
 
+/// A removal of a cloud session that couldn't be confirmed, so this host's
+/// copy was kept (DESIGN-koto-cloud-write-integrity, Decision 6). A copy is
+/// removed only after nothing required is owed, so the bucket holds the
+/// whole record, and the bucket then confirmed its delete; when either
+/// doesn't hold, both copies stay as they were or the bucket's is partly
+/// gone, and the local one is what a later removal starts from.
+///
+/// `koto session cleanup` and `koto session prune` print it as
+/// [`RemovalUnconfirmed::CODE`], exit 3, `applied: false`; the last tick
+/// reports the session retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalUnconfirmed {
+    /// The session whose removal was refused.
+    pub session: String,
+    /// What stopped it.
+    pub reason: RemovalReason,
+    /// What this host's copy owes the bucket, when that stopped it.
+    pub owed: Vec<owed::OwedObject>,
+    /// The bucket's keys whose delete failed, still there.
+    pub remaining: Vec<String>,
+}
+
+impl RemovalUnconfirmed {
+    /// The `code` field of the refusal.
+    pub const CODE: &'static str = "removal_unconfirmed";
+}
+
+/// Why a removal couldn't be confirmed ([`RemovalUnconfirmed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalReason {
+    /// This host's copy owes the bucket a required object: the bucket
+    /// doesn't hold the whole record, so the local copy is the only one.
+    /// No delete was sent.
+    Owed,
+    /// A delete in the bucket failed; the keys still there are listed.
+    DeleteFailed,
+    /// The bucket couldn't list the session's objects, so nothing was
+    /// deleted and what it holds is unknown.
+    ListingFailed,
+}
+
+impl RemovalReason {
+    /// The value of the refusal's `reason` field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemovalReason::Owed => "owed",
+            RemovalReason::DeleteFailed => "delete_failed",
+            RemovalReason::ListingFailed => "listing_failed",
+        }
+    }
+}
+
+impl fmt::Display for RemovalUnconfirmed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Fixed text: nothing the bucket or the endpoint said.
+        match self.reason {
+            RemovalReason::Owed => write!(
+                f,
+                "session '{}' owes the bucket writes it hasn't confirmed, so its copy here is \
+                 the only whole one and was kept; nothing was deleted. Run `koto session flush \
+                 {}`, then the removal again",
+                self.session, self.session
+            ),
+            RemovalReason::DeleteFailed => write!(
+                f,
+                "the bucket didn't confirm the delete of session '{}', so its copy here was \
+                 kept; run the removal again once the bucket answers",
+                self.session
+            ),
+            RemovalReason::ListingFailed => write!(
+                f,
+                "the bucket couldn't list the objects of session '{}', so nothing was deleted \
+                 and its copy here was kept; run the removal again once the bucket answers",
+                self.session
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RemovalUnconfirmed {}
+
+/// Objects of a session a resolve, a rebind's carry or a rename couldn't
+/// move, by their bucket key or context key. The command that met it names
+/// them instead of reporting the move done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectsNotMoved {
+    /// The session the objects belong to (under its new name for a rename).
+    pub session: String,
+    /// The keys that weren't moved.
+    pub objects: Vec<String>,
+}
+
+impl fmt::Display for ObjectsNotMoved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} object(s) of session '{}' couldn't be moved: {}",
+            self.objects.len(),
+            self.session,
+            self.objects.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ObjectsNotMoved {}
+
 /// A bounded prefix read of one context key's local content, from
 /// [`Backend::read_context_prefix`].
 #[derive(Debug, Clone)]
@@ -556,12 +662,24 @@ pub trait SessionBackend: Send + Sync {
     /// Check if a session exists (state file present, not just directory).
     fn exists(&self, id: &str) -> bool;
 
+    /// [`SessionBackend::exists`] for a command that creates a session
+    /// under `id` when it is absent (`koto init`, `koto session start`): a
+    /// check that couldn't finish is an error ([`LookupFailed`] under the
+    /// cloud backend), never "absent", since creating on it could put a
+    /// second session beside one the bucket holds. A backend with nothing
+    /// remote to ask answers as `exists` does.
+    fn exists_checked(&self, id: &str) -> anyhow::Result<bool> {
+        Ok(self.exists(id))
+    }
+
     /// # Stability: additive-only (Issue 19 / Decision 5)
     ///
     /// Not part of the Stage 1 frozen four; signature evolution is
     /// permitted in minor releases.
     ///
     /// Remove all session artifacts. Idempotent on missing directories.
+    /// Under the cloud backend the bucket's copy goes first, and this
+    /// host's only once the bucket confirmed it ([`RemovalUnconfirmed`]).
     fn cleanup(&self, id: &str) -> anyhow::Result<()>;
 
     /// # Stability: Stage 1 — Frozen (Issue 19 / Decision 5)
@@ -1284,6 +1402,13 @@ impl SessionBackend for Backend {
         match self {
             Backend::Local(b) => b.exists(id),
             Backend::Cloud(b) => b.exists(id),
+        }
+    }
+
+    fn exists_checked(&self, id: &str) -> anyhow::Result<bool> {
+        match self {
+            Backend::Local(b) => b.exists_checked(id),
+            Backend::Cloud(b) => b.exists_checked(id),
         }
     }
 

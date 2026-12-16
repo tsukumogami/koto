@@ -1688,10 +1688,11 @@ fn a_stalled_candidate_listing_refuses_a_read_from_another_directory_within_the_
 
 /// A HEAD of a session's state object that the bucket accepts but never
 /// answers is cut at the probe's deadline (koto#605): `koto init`'s check
-/// that the name is free reads it as absent within the bound, and the
-/// session is created.
+/// that the name is free ends within the bound, and since it couldn't tell
+/// the name is free, it refuses with `session_lookup_failed`, timed out,
+/// and creates nothing (koto#667).
 #[test]
-fn a_stalled_state_head_lets_init_go_on_within_the_bound() {
+fn a_stalled_state_head_refuses_init_within_the_bound() {
     let s3 = FakeS3::start(BUCKET);
     let h = Host::new(&s3, true);
     let dir = h.dir("ws");
@@ -1710,23 +1711,38 @@ fn a_stalled_state_head_lets_init_go_on_within_the_bound() {
          {PROBE_BOUND:?} bound: {}",
         out.describe()
     );
-    assert_eq!(out.code, Some(0), "{}", out.describe());
+    assert_eq!(out.code, Some(3), "{}", out.describe());
+    let object = out.json();
+    assert_eq!(object["code"], "session_lookup_failed", "{object}");
+    assert_eq!(object["reason"], "timed_out", "{object}");
+    assert_eq!(object["applied"], false, "{object}");
+    assert_eq!(object["session"], WF, "{object}");
     assert!(
         s3.requests()
             .iter()
             .any(|r| r.method == "HEAD" && r.key == key),
         "init never asked for {key:?}"
     );
-    assert!(state_path(&h).exists(), "no local copy: {}", out.describe());
+    assert!(
+        !state_path(&h).exists(),
+        "a copy was created: {}",
+        out.describe()
+    );
+    assert!(
+        !s3.requests().iter().any(|r| r.method == "PUT"),
+        "init wrote to the bucket: {}",
+        out.describe()
+    );
 }
 
 /// A host that can't reach the bucket at all can't tell a never-used name
 /// from one another directory's prefix holds (koto#638): `koto status`
 /// and `context exists` of a name with no copy on this host refuse with
 /// `session_lookup_failed`, exit 3, saying the bucket couldn't be reached,
-/// rather than answer it absent. Creating a new session there keeps it on
-/// this host and exits 3 with `push_owed`, as the bucket confirmed none of
-/// it, and reads of it answer from this host's copy.
+/// rather than answer it absent. Creating a new session there is refused
+/// the same way, exit 3 with `session_lookup_failed` and nothing created
+/// (koto#667), since the name may be in use; reads of the name still refuse
+/// as before.
 #[test]
 fn an_unreachable_bucket_refuses_a_name_with_no_local_copy_as_lookup_failed() {
     const NEVER: &str = "never_used";
@@ -1754,13 +1770,18 @@ fn an_unreachable_bucket_refuses_a_name_with_no_local_copy_as_lookup_failed() {
     let out = h.koto(&dir, &["init", WF, "--template", "flow.md"]);
     assert_eq!(out.code, Some(3), "init: {}", out.describe());
     let object = out.json();
-    assert_eq!(object["code"], "push_owed", "{object}");
-    assert_eq!(object["applied"], true, "{object}");
-    let status = h.ok(&dir, &["status", WF]).json();
-    assert_eq!(status["name"], WF, "{status}");
-    assert_eq!(status["current_state"], "wait", "{status}");
-    let out = h.koto(&dir, &["context", "exists", WF, "k.md"]);
-    assert_eq!(out.code, Some(1), "context exists: {}", out.describe());
+    assert_eq!(object["code"], "session_lookup_failed", "{object}");
+    assert_eq!(object["reason"], "unreachable", "{object}");
+    assert_eq!(object["applied"], false, "{object}");
+    assert_eq!(object["session"], WF, "{object}");
+    assert!(!object.to_string().contains("--offline"), "{object}");
+    assert!(
+        !state_path(&h).exists(),
+        "a copy was created: {}",
+        out.describe()
+    );
+    let out = h.koto(&dir, &["status", WF]);
+    assert_lookup_failed(&out, "status", WF);
 }
 
 /// One stalled listing can't hold a new name's lookup past its deadline

@@ -562,7 +562,10 @@ pub(crate) fn run(backend: &Backend, args: &InitArgs<'_>, entry: &EntryFlags) ->
         Err(e) => refuse(entry, Refusal::var(&e)),
     };
 
-    if !backend.exists(name) {
+    // A check that couldn't finish refuses with `session_lookup_failed`,
+    // exit 3, before anything is written: read as "absent", it would
+    // create a second session beside one the bucket may hold (koto#667).
+    if !super::exists_or_refuse(backend, name, "init") {
         return create(backend, args, entry, &mut cache, &compiled, &hash, None);
     }
 
@@ -966,8 +969,22 @@ fn create(
             Err(e) => {
                 // The leg went to someone else between the check and the
                 // bind. The session was made for this leg; don't leave it.
-                let _ = backend.cleanup(name);
-                refuse(entry, Refusal::leg(*e));
+                // A removal the bucket didn't confirm keeps it, and the
+                // refusal says so rather than letting it read as removed.
+                let mut r = Refusal::leg(*e);
+                if let Err(cleanup) = backend.cleanup(name) {
+                    eprintln!("koto: removing '{name}' after the refused bind failed: {cleanup:#}");
+                    let kept = format!(
+                        "{}; session '{name}' was created for this leg and couldn't be removed,                          so it was kept: run `koto session cleanup {name}` once the bucket                          answers",
+                        r.body
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                    );
+                    r.body.insert("error".into(), kept.into());
+                    r = r.with_field("kept", true);
+                }
+                refuse(entry, r);
             }
         });
 
