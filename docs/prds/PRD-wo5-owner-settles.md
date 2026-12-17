@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Accepted
+status: In Progress
 problem: |
   koto counts a settlement as the owner's only when an agent session shows
   harness evidence for it: a question-tool prompt or a typed turn, checked
@@ -29,7 +29,7 @@ absorbed:
 
 ## Status
 
-Accepted
+In Progress
 
 Absorbed [BRIEF-wo5-owner-settles](docs/briefs/BRIEF-wo5-owner-settles.md); carried in Absorbed Brief.
 
