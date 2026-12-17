@@ -59,12 +59,13 @@ cost and parity checks, and the skills that teach agents to use it.
 - [ ] Neither `wait set` nor `wait clear` counts as activity. A wait declared right after a clear, or right after a replace, still reads `armed` true until the session's next evidence.
 - [ ] A state-file line with type `wait_recorded` or `wait_ended`, parsed by a reader that lacks those variants (the unknown-type fallthrough the previous release uses), lands in `Unknown`, and every line after it in the log still parses.
 - [ ] `koto wait show` for a session name that doesn't exist exits 1 and prints `{"v":1,"error":{"code":"unknown_session",...}}` on stdout, with no `armed` field.
+- [ ] That error comes from one shared refusal type, `ReadRefusal` with `UnknownSession`, `NoAnchor` and `StoreUnreadable`, in `src/cli/read_error.rs`, whose emit function prints the error object under `--format v1` and exits 1, 1 and 3. When koto's main branch already has that module, the step uses it instead of defining its own.
 
 **Check**: In a scratch directory with `HOME`, `KOTO_HOME` and `KOTO_SESSIONS_BASE` pointed inside it, pipe a two-state definition into `koto init wf --from-stdin`. The first state, `work`, accepts `verdict` as an enum of `again` and `finish`, goes back to `work` on `again` and to a terminal `done` on `finish`. Run `koto wait show wf --format v1` and see `armed` false, reason `none-declared`. Run `koto wait set wf --items` with one `checks` item (a fixed commit sha, `checks: ["build"]`, signal `{"kind":"task","id":"b7"}`), then `koto wait show wf --format v1`, and see `armed: true`, `reason: "task"`, the item's `met` as `unknown`, and `wait.ended_reason: null`. Run `koto next wf --with-data '{"verdict":"again"}'`, run `koto wait show wf --format v1` again, and see `armed: false` with `wait.ended_reason: "activity"`. Then run `wait set`, `wait set` again and `wait clear`, reading `show` after each, and see `replaced` recorded for the first wait and `cleared` for the second. The new integration test file runs the same sequence, plus the none-declared, idempotent-clear, unknown-session and unknown-type cases, through `cargo test --test wait_cli_test`. The reader crate's `cargo test` covers the event round-trip and the `Unknown` fallthrough.
 
 **Dependencies**: None
 
-**Files**: `koto-session-reader/src/engine/types.rs`, `koto-session-reader/src/waits.rs`, `src/cli/wait.rs`, `src/cli/mod.rs`, `tests/wait_cli_test.rs`
+**Files**: `koto-session-reader/src/engine/types.rs`, `koto-session-reader/src/waits.rs`, `src/cli/wait.rs`, `src/cli/read_error.rs`, `src/cli/mod.rs`, `tests/wait_cli_test.rs`
 
 ### Step 2: a reader holding only the harness session id finds the wait, and tells errors from answers
 
