@@ -42,6 +42,18 @@ pub const LAUNCH_LEASE_SECS: u64 = 900;
 /// How far ahead of koto's clock a caller's time may be and still count.
 pub const CALLER_AHEAD_SECS: u64 = 60;
 
+/// How long a program's lease runs when its holder gives no period, in
+/// seconds.
+pub const PROGRAM_LEASE_SECS: u64 = 120;
+
+/// The shortest and longest period a program may lease for, in seconds.
+/// The top is the launch lease's period, so no single lease holds a
+/// session longer than a launch does.
+pub const LEASE_RANGE: std::ops::RangeInclusive<u64> = 15..=900;
+
+/// The most live leases one anchor keeps.
+pub const MAX_HOLDERS: usize = 16;
+
 // ---------------------------------------------------------------------
 // Values
 // ---------------------------------------------------------------------
@@ -265,6 +277,40 @@ impl ModeFile {
         }
     }
 
+    /// Take or renew `holder`'s program lease for `period` seconds from
+    /// `now` (PRD R5). Call after [`ModeFile::settle`], so every lease left
+    /// is live: a renewal replaces the holder's program lease, and a new
+    /// holder is refused when the anchor already keeps [`MAX_HOLDERS`].
+    /// Leases are keyed by (kind, holder), so a launch lease of the same
+    /// name is neither renewed nor counted as this holder's.
+    fn take_program_lease(
+        &mut self,
+        holder: &str,
+        period: u64,
+        now: SystemTime,
+    ) -> Result<(), ModeError> {
+        let is_own = |l: &Lease| l.kind == LeaseKind::Program && l.holder == holder;
+        if !self.leases.iter().any(is_own) && self.leases.len() >= MAX_HOLDERS {
+            return Err(invalid(format!(
+                "anchor already keeps {MAX_HOLDERS} live leases; holder '{holder}' would be one more"
+            )));
+        }
+        self.leases.retain(|l| !is_own(l));
+        self.leases.push(Lease {
+            holder: holder.to_string(),
+            kind: LeaseKind::Program,
+            expires_at: iso8601_at(now + Duration::from_secs(period)),
+        });
+        Ok(())
+    }
+
+    /// End `holder`'s program lease at once. A release isn't an ending the
+    /// read reports, so nothing goes into `ended`.
+    fn release_program_lease(&mut self, holder: &str) {
+        self.leases
+            .retain(|l| !(l.kind == LeaseKind::Program && l.holder == holder));
+    }
+
     /// Take the launch lease a launch `interactive` implies (PRD R4a):
     /// holder `label`, from the earlier of `at` and `now`, for
     /// [`LAUNCH_LEASE_SECS`]. One already expired at `now` is recorded as
@@ -434,6 +480,24 @@ pub fn parse_time(what: &str, value: &str) -> Result<SystemTime, ModeError> {
         local.checked_add(shift)
     };
     utc.filter(|t| *t >= SystemTime::UNIX_EPOCH).ok_or_else(bad)
+}
+
+/// Parse a lease's `--for`: a whole number of seconds in [`LEASE_RANGE`].
+pub fn parse_lease_period(value: &str) -> Result<u64, ModeError> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|p| LEASE_RANGE.contains(p))
+        .ok_or_else(|| bad_lease_period(value))
+}
+
+fn bad_lease_period(value: &str) -> ModeError {
+    invalid(format!(
+        "lease period '{}' must be a whole number of seconds from {} to {}",
+        preview(value),
+        LEASE_RANGE.start(),
+        LEASE_RANGE.end()
+    ))
 }
 
 /// Parse a read's `--window`: a whole number of seconds in
@@ -748,7 +812,7 @@ enum Reach {
 }
 
 /// Run `change` on `runner_id`'s anchor file under its lock, then answer
-/// as a read right after would. When the change ends launch leases, every
+/// as a read right after would. A change that fails writes nothing. When the change ends launch leases, every
 /// older anchor of the chain holding a live one is locked too, newest
 /// first and each family once (the family lock isn't reentrant), before
 /// anything is written, so a lock that can't be taken leaves every file as
@@ -761,7 +825,7 @@ fn write_locked<S, F>(
 ) -> Result<Read, ModeError>
 where
     S: ContextStore + SessionBackend + ?Sized,
-    F: FnOnce(&mut ModeFile, &Chain) -> Reach,
+    F: FnOnce(&mut ModeFile, &Chain) -> Result<Reach, ModeError>,
 {
     let target = anchor_chain::anchor_of(store, runner_id)?;
     let mut held = vec![(
@@ -772,7 +836,7 @@ where
     let before = read_mode_file(&store.session_dir(&target))?.unwrap_or_else(ModeFile::new);
     let mut file = before.clone();
     file.settle(now);
-    let reach = change(&mut file, &chain);
+    let reach = change(&mut file, &chain)?;
 
     let mut older = Vec::new();
     if reach == Reach::EndLaunchLeases {
@@ -912,7 +976,7 @@ pub fn set<S: ContextStore + SessionBackend + ?Sized>(
     anchor_chain::anchor_of(store, runner_id)?;
     let set_at = iso8601_at(now);
     write_locked(store, runner_id, now, |file, chain| {
-        apply_hand(file, chain, mode, by, label, set_at)
+        Ok(apply_hand(file, chain, mode, by, label, set_at))
     })
 }
 
@@ -954,7 +1018,96 @@ pub fn launch<S: ContextStore + SessionBackend + ?Sized>(
     anchor_chain::anchor_of(store, runner_id)?;
     write_locked(store, runner_id, now, |file, chain| {
         apply_launch(file, chain, launch, now);
-        Reach::Anchor
+        Ok(Reach::Anchor)
+    })
+}
+
+/// Take or renew `holder`'s program lease on `runner_id`'s anchor for
+/// `period` seconds from koto's clock (PRD R5). Refused inside an agent
+/// session.
+pub fn lease<S: ContextStore + SessionBackend + ?Sized>(
+    store: &S,
+    scope: &SessionScope,
+    runner_id: &str,
+    holder: &str,
+    period: u64,
+    now: SystemTime,
+) -> Result<Read, ModeError> {
+    check_label("holder", holder)?;
+    if !LEASE_RANGE.contains(&period) {
+        return Err(bad_lease_period(&period.to_string()));
+    }
+    refuse_inside(scope, "a lease")?;
+    write_locked(store, runner_id, now, |file, _| {
+        file.take_program_lease(holder, period, now)?;
+        Ok(Reach::Anchor)
+    })
+}
+
+/// Release `holder`'s program lease on `runner_id`'s anchor (PRD R5): it
+/// ends at once and isn't recorded as ended. Releasing a holder with no
+/// live lease changes nothing. Refused inside an agent session.
+pub fn release<S: ContextStore + SessionBackend + ?Sized>(
+    store: &S,
+    scope: &SessionScope,
+    runner_id: &str,
+    holder: &str,
+    now: SystemTime,
+) -> Result<Read, ModeError> {
+    check_label("holder", holder)?;
+    refuse_inside(scope, "a lease release")?;
+    write_locked(store, runner_id, now, |file, _| {
+        file.release_program_lease(holder);
+        Ok(Reach::Anchor)
+    })
+}
+
+/// A caller's report that a person was active in a session at `at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityReport {
+    pub at: SystemTime,
+    pub label: String,
+}
+
+/// Keep `report` on `file` when it is the latest the chain has heard
+/// (PRD R6): one no later than the nearest activity on the chain, or more
+/// than [`CALLER_AHEAD_SECS`] ahead of `now`, is ignored. The nearest is
+/// compared, not only the anchor's own, because the read takes the nearest:
+/// an older report stored on a newer anchor would hide a later one behind it.
+fn apply_activity(file: &mut ModeFile, chain: &Chain, report: &ActivityReport, now: SystemTime) {
+    if report.at > now + Duration::from_secs(CALLER_AHEAD_SECS) {
+        return;
+    }
+    let held = file.activity.as_ref().or_else(|| {
+        chain
+            .links
+            .iter()
+            .find_map(|l| l.file.as_ref()?.activity.as_ref())
+    });
+    if held.is_some_and(|a| time(&a.at).is_some_and(|t| report.at <= t)) {
+        return;
+    }
+    file.activity = Some(Activity {
+        at: iso8601_at(report.at),
+        label: report.label.clone(),
+    });
+}
+
+/// Report that a person was active in `runner_id`'s session (PRD R6). An
+/// older report than the one held, or one too far ahead of koto's clock, is
+/// ignored and still answers. Refused inside an agent session.
+pub fn report_activity<S: ContextStore + SessionBackend + ?Sized>(
+    store: &S,
+    scope: &SessionScope,
+    runner_id: &str,
+    report: &ActivityReport,
+    now: SystemTime,
+) -> Result<Read, ModeError> {
+    check_label("label", &report.label)?;
+    refuse_inside(scope, "an activity report")?;
+    write_locked(store, runner_id, now, |file, chain| {
+        apply_activity(file, chain, report, now);
+        Ok(Reach::Anchor)
     })
 }
 
@@ -966,6 +1119,50 @@ pub struct CallerRecord {
     pub by: Setter,
     pub at: SystemTime,
     pub label: String,
+}
+
+/// What a caller carries on a read (PRD R7): its own record of the
+/// session's mode, its latest report of a person's activity, or both.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CallerValues {
+    pub record: Option<CallerRecord>,
+    pub activity: Option<ActivityReport>,
+}
+
+impl From<&CallerRecord> for CallerValues {
+    fn from(record: &CallerRecord) -> Self {
+        CallerValues {
+            record: Some(record.clone()),
+            activity: None,
+        }
+    }
+}
+
+impl CallerValues {
+    fn check(&self) -> Result<(), ModeError> {
+        if let Some(caller) = &self.record {
+            check_label("label", &caller.label)?;
+            if caller.by == Setter::Agent && caller.mode == Mode::Interactive {
+                return Err(agent_interactive());
+            }
+        }
+        if let Some(report) = &self.activity {
+            check_label("label", &report.label)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the record as [`apply_caller`] and the activity as
+    /// [`apply_activity`] would.
+    fn apply(&self, file: &mut ModeFile, chain: &Chain, now: SystemTime) -> Reach {
+        if let Some(report) = &self.activity {
+            apply_activity(file, chain, report, now);
+        }
+        match &self.record {
+            Some(caller) => apply_caller(file, chain, caller, now),
+            None => Reach::Anchor,
+        }
+    }
 }
 
 /// Apply a caller's record to `file`: a `launch` one as [`launch`] would;
@@ -1010,33 +1207,32 @@ fn apply_caller(
     }
 }
 
-/// Read `runner_id`'s mode at `now` carrying a caller's own record (PRD
-/// R7): applied to the asked anchor under its lock before the answer.
-/// When koto holds no anchor for the id, nothing is written and the answer
-/// comes from the caller's values alone, with `anchored` false and
-/// `source` `caller`. Refused inside an agent session.
+/// Read `runner_id`'s mode at `now` carrying a caller's values (PRD R7):
+/// its record and its activity report, applied to the asked anchor under
+/// its lock before the answer. When koto holds no anchor for the id,
+/// nothing is written and the answer comes from the caller's values alone,
+/// with `anchored` false and `source` `caller`. Refused inside an agent
+/// session.
 pub fn get_with_caller<S: ContextStore + SessionBackend + ?Sized>(
     store: &S,
     scope: &SessionScope,
     runner_id: &str,
-    caller: &CallerRecord,
+    values: impl Into<CallerValues>,
     now: SystemTime,
     window: Option<u64>,
 ) -> Result<Read, ModeError> {
-    check_label("label", &caller.label)?;
-    if caller.by == Setter::Agent && caller.mode == Mode::Interactive {
-        return Err(agent_interactive());
-    }
+    let values = values.into();
+    values.check()?;
     refuse_inside(scope, "a caller's values on a read")?;
     match anchor_chain::anchor_of(store, runner_id) {
         Ok(_) => {}
         Err(ModeError::NoAnchor(_)) => {
-            return Ok(caller_only(runner_id, caller, now, window));
+            return Ok(caller_only(runner_id, &values, now, window));
         }
         Err(e) => return Err(e),
     }
     let read = write_locked(store, runner_id, now, |file, chain| {
-        apply_caller(file, chain, caller, now)
+        Ok(values.apply(file, chain, now))
     })?;
     match window {
         None => Ok(read),
@@ -1045,11 +1241,12 @@ pub fn get_with_caller<S: ContextStore + SessionBackend + ?Sized>(
 }
 
 /// The answer from a caller's values alone, for a runner id koto holds no
-/// anchor for: the record they imply and the launch lease a launch
-/// `interactive` would take, and no other lease. Writes nothing.
+/// anchor for: the record they imply, the launch lease a launch
+/// `interactive` would take and no other lease, and the activity they
+/// report. Writes nothing.
 fn caller_only(
     runner_id: &str,
-    caller: &CallerRecord,
+    values: &CallerValues,
     now: SystemTime,
     window: Option<u64>,
 ) -> Read {
@@ -1058,7 +1255,7 @@ fn caller_only(
         anchors_opened: 0,
     };
     let mut file = ModeFile::new();
-    apply_caller(&mut file, &empty, caller, now);
+    values.apply(&mut file, &empty, now);
     file.settle(now);
     let chain = Chain {
         links: vec![anchor_chain::Link {

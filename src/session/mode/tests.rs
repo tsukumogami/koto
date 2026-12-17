@@ -1001,3 +1001,356 @@ fn session_mode_parse_time_reads_rfc3339() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Program leases and reported activity
+// ---------------------------------------------------------------------
+
+fn take(b: &LocalBackend, id: &str, holder: &str, period: u64, now: SystemTime) -> Answer {
+    lease(b, &OUT, id, holder, period, now).unwrap().answer
+}
+
+fn report(at_time: SystemTime, label: &str) -> ActivityReport {
+    ActivityReport {
+        at: at_time,
+        label: label.into(),
+    }
+}
+
+#[test]
+fn session_mode_program_lease_reads_lease_for_its_period() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    let a = take(&b, "s1", "window:main", PROGRAM_LEASE_SECS, at(0));
+    assert_eq!((a.interactive, a.because), (true, Because::Lease));
+    assert_eq!(
+        a.leases,
+        vec![Lease {
+            holder: "window:main".into(),
+            kind: LeaseKind::Program,
+            expires_at: "2026-12-17T20:02:00.000Z".into(),
+        }]
+    );
+    assert_eq!(read(&b, "s1", at(119)).because, Because::Lease);
+
+    // Lapsed with nothing running: the read reports it and writes nothing.
+    let before = file_bytes(&b, "s1");
+    let a = read(&b, "s1", at(120));
+    assert_eq!(a.because, Because::NoRecord);
+    assert!(a.leases.is_empty());
+    assert_eq!(
+        a.ended,
+        Some(Ended {
+            holder: "window:main".into(),
+            kind: LeaseKind::Program,
+            how: EndHow::Expired,
+            ended_at: "2026-12-17T20:02:00.000Z".into(),
+        })
+    );
+    assert_eq!(file_bytes(&b, "s1"), before);
+    set(&b, &OUT, "s1", Mode::Auto, Setter::Person, "shell", at(130)).unwrap();
+    take(&b, "s1", "window:main", 15, at(140));
+    // A person's hand record outranks a live lease.
+    assert_eq!(read(&b, "s1", at(141)).because, Because::Hand);
+    seed(&b, "s2", None);
+    set(&b, &OUT, "s2", Mode::Auto, Setter::Agent, "done", at(0)).unwrap();
+    take(&b, "s2", "window:main", 15, at(0));
+    let a = read(&b, "s2", at(15));
+    assert_eq!(a.because, Because::Record);
+    assert_eq!(a.ended.unwrap().kind, LeaseKind::Program);
+}
+
+#[test]
+fn session_mode_lease_period_bounds() {
+    for ok in ["15", "120", "900"] {
+        assert!(parse_lease_period(ok).is_ok(), "{ok}");
+    }
+    for bad in ["14", "901", "1.5", "", "-20", "ten"] {
+        assert!(
+            matches!(parse_lease_period(bad), Err(ModeError::InvalidValue(_))),
+            "{bad}"
+        );
+    }
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    for period in [14, 901] {
+        assert!(matches!(
+            lease(&b, &OUT, "s1", "w", period, at(0)),
+            Err(ModeError::InvalidValue(_))
+        ));
+    }
+    assert!(matches!(
+        lease(&b, &OUT, "s1", "bad holder", 120, at(0)),
+        Err(ModeError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        lease(&b, &OUT, "nope", "w", 120, at(0)),
+        Err(ModeError::NoAnchor(_))
+    ));
+    assert!(file_bytes(&b, "s1").is_none());
+    let a = take(&b, "s1", "w", 900, at(0));
+    assert_eq!(a.leases[0].expires_at, "2026-12-17T20:15:00.000Z");
+}
+
+#[test]
+fn session_mode_lease_renewal_and_release() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    take(&b, "s1", "w", 60, at(0));
+    // Renewed while live: one lease, the new expiry.
+    let a = take(&b, "s1", "w", 60, at(30));
+    assert_eq!(a.leases.len(), 1);
+    assert_eq!(a.leases[0].expires_at, "2026-12-17T20:01:30.000Z");
+    // Renewed after it expired: one lease again.
+    let a = take(&b, "s1", "w", 60, at(500));
+    assert_eq!(a.leases.len(), 1);
+    assert_eq!(a.leases[0].expires_at, "2026-12-17T20:09:20.000Z");
+    let ended_before = a.ended.clone();
+
+    // A release ends it at once and isn't recorded as ended.
+    let a = release(&b, &OUT, "s1", "w", at(510)).unwrap().answer;
+    assert!(a.leases.is_empty());
+    assert_eq!(a.ended, ended_before);
+    assert_eq!(a.because, Because::NoRecord);
+    // Releasing a holder with no live lease changes nothing.
+    let before = file_bytes(&b, "s1");
+    let a = release(&b, &OUT, "s1", "w", at(520)).unwrap().answer;
+    assert!(a.leases.is_empty());
+    assert_eq!(file_bytes(&b, "s1"), before);
+    release(&b, &OUT, "s1", "never", at(520)).unwrap();
+    assert_eq!(file_bytes(&b, "s1"), before);
+}
+
+#[test]
+fn session_mode_program_and_launch_leases_of_one_name_are_separate() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    launch(
+        &b,
+        &OUT,
+        "s1",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+    let a = take(&b, "s1", "dispatch", 60, at(10));
+    let kinds: Vec<_> = a
+        .leases
+        .iter()
+        .map(|l| (l.kind, l.holder.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (LeaseKind::Program, "dispatch"),
+            (LeaseKind::Launch, "dispatch")
+        ]
+    );
+    let a = release(&b, &OUT, "s1", "dispatch", at(20)).unwrap().answer;
+    assert_eq!(a.leases.len(), 1);
+    assert_eq!(a.leases[0].kind, LeaseKind::Launch);
+    assert_eq!(a.leases[0].expires_at, "2026-12-17T20:15:00.000Z");
+    assert_eq!(a.because, Because::Lease);
+}
+
+#[test]
+fn session_mode_sixteen_live_holders_at_most() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    for i in 0..15 {
+        take(&b, "s1", &format!("w{i}"), 900, at(0));
+    }
+    // One that will lapse: it counts while live, not after.
+    take(&b, "s1", "short", 15, at(0));
+    let before = file_bytes(&b, "s1");
+    assert!(matches!(
+        lease(&b, &OUT, "s1", "extra", 120, at(10)),
+        Err(ModeError::InvalidValue(_))
+    ));
+    assert_eq!(file_bytes(&b, "s1"), before);
+    // A renewal by a holder already counted is still taken.
+    assert_eq!(take(&b, "s1", "w0", 900, at(10)).leases.len(), 16);
+    // Once one has expired, a new holder fits.
+    assert_eq!(take(&b, "s1", "extra", 120, at(20)).leases.len(), 16);
+    assert!(matches!(
+        lease(&b, &OUT, "s1", "more", 120, at(20)),
+        Err(ModeError::InvalidValue(_))
+    ));
+}
+
+#[test]
+fn session_mode_agent_auto_leaves_program_leases_and_activity() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    take(&b, "s1", "window:main", 120, at(0));
+    let a = set(&b, &OUT, "s1", Mode::Auto, Setter::Agent, "done", at(10))
+        .unwrap()
+        .answer;
+    assert_eq!((a.interactive, a.because), (true, Because::Lease));
+    assert_eq!(a.leases[0].kind, LeaseKind::Program);
+    assert!(a.ended.is_none());
+
+    seed(&b, "s2", None);
+    report_activity(&b, &OUT, "s2", &report(at(0), "tty"), at(0)).unwrap();
+    let a = set(&b, &OUT, "s2", Mode::Auto, Setter::Agent, "done", at(10))
+        .unwrap()
+        .answer;
+    assert_eq!((a.interactive, a.because), (true, Because::Activity));
+}
+
+#[test]
+fn session_mode_activity_keeps_the_latest_report() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    let act = |t, label, now| {
+        report_activity(&b, &OUT, "s1", &report(t, label), now)
+            .unwrap()
+            .answer
+    };
+    let a = act(at(100), "first", at(100));
+    assert_eq!((a.interactive, a.because), (true, Because::Activity));
+    assert_eq!(
+        a.activity,
+        Some(Activity {
+            at: "2026-12-17T20:01:40.000Z".into(),
+            label: "first".into(),
+        })
+    );
+    // Older, the same time, and more than 60 seconds ahead: ignored.
+    let before = file_bytes(&b, "s1");
+    for (t, label) in [(at(50), "older"), (at(100), "same"), (at(261), "ahead")] {
+        let a = act(t, label, at(200));
+        assert_eq!(a.activity.unwrap().label, "first", "{label}");
+    }
+    assert_eq!(file_bytes(&b, "s1"), before);
+    // Later and at most 60 seconds ahead: kept.
+    let a = act(at(260), "later", at(200));
+    assert_eq!(a.activity.unwrap().at, "2026-12-17T20:04:20.000Z");
+
+    // The window: 900 seconds, or the reader's.
+    set(&b, &OUT, "s1", Mode::Auto, Setter::Agent, "done", at(300)).unwrap();
+    assert_eq!(read(&b, "s1", at(1159)).because, Because::Activity);
+    assert_eq!(read(&b, "s1", at(1160)).because, Because::Record);
+    let a = get(&b, "s1", at(400), Some(100)).unwrap().answer;
+    assert_eq!(a.because, Because::Record);
+
+    // A person's hand record and a live lease outrank it.
+    take(&b, "s1", "w", 120, at(400));
+    assert_eq!(read(&b, "s1", at(401)).because, Because::Lease);
+    set(&b, &OUT, "s1", Mode::Auto, Setter::Person, "shell", at(402)).unwrap();
+    let a = read(&b, "s1", at(403));
+    assert_eq!((a.interactive, a.because), (false, Because::Hand));
+}
+
+#[test]
+fn session_mode_activity_is_compared_along_the_chain() {
+    let (_t, b) = store();
+    seed(&b, "a", None);
+    report_activity(&b, &OUT, "a", &report(at(100), "old-anchor"), at(100)).unwrap();
+    seed(&b, "b", Some("a"));
+    // Older than the chain's: ignored, so the nearer anchor doesn't hide it.
+    let a = report_activity(&b, &OUT, "b", &report(at(50), "stale"), at(110))
+        .unwrap()
+        .answer;
+    assert_eq!(a.activity.unwrap().label, "old-anchor");
+    let a = report_activity(&b, &OUT, "b", &report(at(120), "new"), at(120))
+        .unwrap()
+        .answer;
+    assert_eq!(a.activity.unwrap().label, "new");
+}
+
+#[test]
+fn session_mode_caller_activity_on_a_read() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    set(&b, &OUT, "s1", Mode::Auto, Setter::Agent, "done", at(0)).unwrap();
+    let alone = CallerValues {
+        record: None,
+        activity: Some(report(at(10), "watcher")),
+    };
+    let a = get_with_caller(&b, &OUT, "s1", alone.clone(), at(20), None)
+        .unwrap()
+        .answer;
+    assert_eq!((a.interactive, a.because), (true, Because::Activity));
+    // Recorded: a plain read sees it.
+    assert_eq!(read(&b, "s1", at(30)).activity.unwrap().label, "watcher");
+    // Applied as activity would: an older one is ignored.
+    let older = CallerValues {
+        record: None,
+        activity: Some(report(at(5), "older")),
+    };
+    let a = get_with_caller(&b, &OUT, "s1", older, at(40), None)
+        .unwrap()
+        .answer;
+    assert_eq!(a.activity.unwrap().label, "watcher");
+
+    // Beside a record.
+    seed(&b, "s2", None);
+    let both = CallerValues {
+        record: Some(caller(Mode::Auto, Origin::Hand, Setter::Agent, at(0))),
+        activity: Some(report(at(10), "watcher")),
+    };
+    let a = get_with_caller(&b, &OUT, "s2", both.clone(), at(20), None)
+        .unwrap()
+        .answer;
+    assert_eq!(a.because, Because::Activity);
+    assert_eq!(a.record.unwrap().set_by, Setter::Agent);
+
+    // No anchor: the caller-only answer carries the activity, nothing written.
+    let a = get_with_caller(&b, &OUT, "ghost", alone, at(20), None)
+        .unwrap()
+        .answer;
+    assert!(!a.anchored);
+    assert_eq!(a.because, Because::Activity);
+    let a = get_with_caller(&b, &OUT, "ghost", both, at(2000), None)
+        .unwrap()
+        .answer;
+    assert_eq!(a.because, Because::Record);
+    assert!(a.activity.is_some());
+    assert!(!base(&b).join(anchor::anchor_name("ghost")).exists());
+
+    let bad = CallerValues {
+        record: None,
+        activity: Some(report(at(10), "bad label")),
+    };
+    assert!(matches!(
+        get_with_caller(&b, &OUT, "s1", bad, at(20), None),
+        Err(ModeError::InvalidValue(_))
+    ));
+}
+
+#[test]
+fn session_mode_presence_writes_refused_inside_a_session() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    let values = CallerValues {
+        record: None,
+        activity: Some(report(at(0), "watcher")),
+    };
+    for scope in [
+        inside("s1"),
+        SessionScope::Inside { own: None },
+        SessionScope::Conflict,
+    ] {
+        assert!(
+            matches!(
+                lease(&b, &scope, "s1", "w", 120, at(0)),
+                Err(ModeError::OtherSession(_))
+            ),
+            "{scope:?}"
+        );
+        assert!(matches!(
+            release(&b, &scope, "s1", "w", at(0)),
+            Err(ModeError::OtherSession(_))
+        ));
+        assert!(matches!(
+            report_activity(&b, &scope, "s1", &report(at(0), "tty"), at(0)),
+            Err(ModeError::OtherSession(_))
+        ));
+        assert!(matches!(
+            get_with_caller(&b, &scope, "s1", values.clone(), at(0), None),
+            Err(ModeError::OtherSession(_))
+        ));
+    }
+    assert!(file_bytes(&b, "s1").is_none());
+}

@@ -90,7 +90,9 @@ pub(super) fn classify(command: &Command) -> Guard {
             SessionCommand::Mode { action } => match action {
                 session_mode::ModeCommand::Get { .. } => ReadOnly,
                 session_mode::ModeCommand::Set { .. }
-                | session_mode::ModeCommand::Launch { .. } => Unguarded,
+                | session_mode::ModeCommand::Launch { .. }
+                | session_mode::ModeCommand::Lease { .. }
+                | session_mode::ModeCommand::Activity { .. } => Unguarded,
             },
             SessionCommand::Index { .. } => Unguarded,
             SessionCommand::Rebind { name, .. } => w(name),
@@ -396,6 +398,8 @@ mod tests {
         "session recover",
         "session mode set",
         "session mode launch",
+        "session mode lease",
+        "session mode activity",
         "decisions backfill-aimed-index",
         "owner trust",
         "config get",

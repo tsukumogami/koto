@@ -424,3 +424,204 @@ fn session_mode_launch_and_caller_values_refused_inside_a_session() {
     let out = env.mode(&["get", ID_A], &inside);
     assert_eq!(out.code, 0);
 }
+
+#[test]
+fn session_mode_program_lease_from_a_shell() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let out = env.mode(&["lease", ID_A, "--holder", "window:main"], &[]);
+    assert_eq!(out.code, 0, "{}", out.json);
+    let a = env.get(ID_A);
+    assert_eq!(a["interactive"], true);
+    assert_eq!(a["because"], "lease");
+    let leases = a["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["holder"], "window:main");
+    assert_eq!(leases[0]["kind"], "program");
+    let expiry = millis_between(
+        a["read_at"].as_str().unwrap(),
+        leases[0]["expires_at"].as_str().unwrap(),
+    );
+    assert!((115_000..=120_000).contains(&expiry), "{expiry}");
+
+    // A renewal keeps one lease.
+    let out = env.mode(
+        &["lease", ID_A, "--holder", "window:main", "--for", "900"],
+        &[],
+    );
+    assert_eq!(out.code, 0, "{}", out.json);
+    assert_eq!(out.json["leases"].as_array().unwrap().len(), 1);
+    for ok in ["15", "900"] {
+        let out = env.mode(&["lease", ID_A, "--holder", "w", "--for", ok], &[]);
+        assert_eq!(out.code, 0, "--for {ok}");
+    }
+    for bad in ["14", "901", "1.5", "x"] {
+        let out = env.mode(&["lease", ID_A, "--holder", "w", "--for", bad], &[]);
+        assert_eq!((out.code, error_code(&out)), (2, "invalid_value"), "{bad}");
+    }
+
+    // Release: gone at once, nothing ended; again, still exit 0.
+    for _ in 0..2 {
+        let out = env.mode(
+            &["lease", ID_A, "--holder", "window:main", "--release"],
+            &[],
+        );
+        assert_eq!(out.code, 0, "{}", out.json);
+        assert_eq!(out.json["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(out.json["ended"], Value::Null);
+    }
+    let out = env.mode(
+        &["lease", ID_A, "--holder", "w", "--release", "--for", "30"],
+        &[],
+    );
+    assert_eq!((out.code, error_code(&out)), (2, "invalid_value"));
+    let out = env.mode(&["lease", ID_OTHER, "--holder", "w"], &[]);
+    assert_eq!((out.code, error_code(&out)), (2, "no_anchor"));
+}
+
+#[test]
+fn session_mode_program_lease_leaves_the_launch_lease_alone() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let now = rfc3339_from_now(0);
+    assert_eq!(
+        env.mode(&launch_args(ID_A, "interactive", &now), &[]).code,
+        0
+    );
+    let out = env.mode(&["lease", ID_A, "--holder", "dispatch"], &[]);
+    assert_eq!(out.json["leases"].as_array().unwrap().len(), 2);
+    let out = env.mode(&["lease", ID_A, "--holder", "dispatch", "--release"], &[]);
+    let leases = out.json["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["kind"], "launch");
+    assert_eq!(out.json["because"], "lease");
+}
+
+#[test]
+fn session_mode_activity_from_a_shell() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let out = env.mode(&set_args(ID_A, "auto", "agent", "done"), &[]);
+    assert_eq!(out.json["because"], "record");
+    let now = rfc3339_from_now(0);
+    let out = env.mode(&["activity", ID_A, "--at", &now, "--label", "tty"], &[]);
+    assert_eq!(out.code, 0, "{}", out.json);
+    assert_eq!(out.json["because"], "activity");
+    assert_eq!(out.json["activity"]["label"], "tty");
+
+    // Older, or more than 60 seconds ahead: ignored, exit 0.
+    for t in [rfc3339_from_now(-30), rfc3339_from_now(120)] {
+        let out = env.mode(&["activity", ID_A, "--at", &t, "--label", "other"], &[]);
+        assert_eq!(out.code, 0);
+        assert_eq!(out.json["activity"]["label"], "tty", "{t}");
+    }
+    // Outside the window the record decides; a wider window takes it in.
+    let old = rfc3339_from_now(-1000);
+    let env2 = Env::new();
+    env2.open(ID_B, "startup");
+    env2.mode(&set_args(ID_B, "auto", "agent", "done"), &[]);
+    let out = env2.mode(&["activity", ID_B, "--at", &old, "--label", "tty"], &[]);
+    assert_eq!(out.json["because"], "record");
+    let out = env2.mode(&["get", ID_B, "--window", "2000"], &[]);
+    assert_eq!(out.json["because"], "activity");
+
+    let out = env.mode(&["activity", ID_A, "--at", "now", "--label", "tty"], &[]);
+    assert_eq!((out.code, error_code(&out)), (2, "invalid_value"));
+}
+
+#[test]
+fn session_mode_caller_activity_on_get() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    env.mode(&set_args(ID_A, "auto", "agent", "done"), &[]);
+    let now = rfc3339_from_now(0);
+    let out = env.mode(
+        &[
+            "get",
+            ID_A,
+            "--caller-active-at",
+            &now,
+            "--caller-active-label",
+            "watcher",
+        ],
+        &[],
+    );
+    assert_eq!(out.code, 0, "{}", out.json);
+    assert_eq!(out.json["because"], "activity");
+    assert_eq!(env.get(ID_A)["activity"]["label"], "watcher");
+
+    // Beside the five record flags.
+    let out = env.mode(
+        &[
+            "get",
+            ID_B,
+            "--caller-mode",
+            "auto",
+            "--caller-origin",
+            "hand",
+            "--caller-by",
+            "agent",
+            "--caller-at",
+            &now,
+            "--caller-label",
+            "w",
+            "--caller-active-at",
+            &now,
+            "--caller-active-label",
+            "watcher",
+        ],
+        &[],
+    );
+    // ID_B has no anchor: answered from the caller's values alone.
+    assert_eq!(out.code, 0, "{}", out.json);
+    assert_eq!(out.json["anchored"], false);
+    assert_eq!(out.json["because"], "activity");
+    assert_eq!(out.json["record"]["set_by"], "agent");
+
+    // The two come together or not at all.
+    for args in [
+        vec!["get", ID_A, "--caller-active-at", now.as_str()],
+        vec!["get", ID_A, "--caller-active-label", "watcher"],
+    ] {
+        let out = env.mode(&args, &[]);
+        assert_eq!(
+            (out.code, error_code(&out)),
+            (2, "invalid_value"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn session_mode_presence_writes_refused_inside_a_session() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let now = rfc3339_from_now(0);
+    let inside = [("CLAUDE_CODE_SESSION_ID", ID_A)];
+    for args in [
+        vec!["lease", ID_A, "--holder", "w"],
+        vec!["lease", ID_A, "--holder", "w", "--release"],
+        vec!["activity", ID_A, "--at", now.as_str(), "--label", "tty"],
+        vec!["get", ID_A, "--caller-active-at", now.as_str()],
+        vec!["get", ID_A, "--caller-active-label", "tty"],
+        vec![
+            "get",
+            ID_A,
+            "--caller-active-at",
+            now.as_str(),
+            "--caller-active-label",
+            "tty",
+        ],
+    ] {
+        let out = env.mode(&args, &inside);
+        assert_eq!(
+            (out.code, error_code(&out)),
+            (2, "other_session"),
+            "{args:?}"
+        );
+    }
+    let a = env.get(ID_A);
+    assert_eq!(a["because"], "no-record");
+    assert_eq!(a["leases"], serde_json::json!([]));
+    assert_eq!(a["activity"], Value::Null);
+}
