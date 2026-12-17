@@ -101,19 +101,544 @@ The affected code:
 
 ## Considered Options
 
-Not written yet: a later /design phase replaces this line.
+### Decision 1: Where the wait lives and how its end is represented
+
+Resolved inline.
+
+A wait has three writers and many readers. Whatever holds it must keep the
+history a fleet watcher needs ("this wait ended, when, and why") and be
+readable by the reader crate. A context key that the session can write to
+must not let ordinary writes disagree with it.
+
+Key assumptions:
+
+- Every write a working session makes through koto appends at least one
+  activity-class event (defined below) to the session it writes to.
+- The `koto/` context namespace stays reserved for koto's own bookkeeping, so
+  writes under it are not the session working.
+
+#### Chosen: two additive events on the waiting session's log, with activity derived
+
+Recording a wait appends `wait_recorded` to the waiting session's own event
+log. Ends that koto or the engine knows about append `wait_ended` with a
+reason:
+
+- `replaced`: a new record
+- `cleared`: `koto wait clear`
+- `transition`: leaving a marked state, or a rewind
+- `session-ended`: the session's terminal tick
+- `activity`: the hook path, Decision 2
+
+An end caused by a koto write isn't written. The read derives it: the wait is
+over, reason `activity`, at the first activity-class event after its
+`wait_recorded`. The activity class is an allowlist in the reader crate. It
+holds the events a session writes when it works:
+
+- evidence submitted, transitions, and directive deliveries;
+- `context_added` for keys outside `koto/`;
+- the decision records the session writes as raiser or decider;
+- `anchor_activity`.
+
+Events that others write into a session's log are not activity: `ChildCompleted`,
+request-leg and audit events, read logs, and link keys under `koto/links/`. A
+new event type ends no wait until someone adds it to the list, so the
+allowlist fails closed.
+
+This reuses the log's existing properties: it is append-only and
+timestamped, the reader crate already parses it, and older koto degrades
+unknown variants to `Unknown`. That covers R26 through R29 with no schema
+version change. Deriving the koto-write end means no write path in koto
+changes, and the end can't disagree with the log.
+
+#### Alternatives Considered
+
+- **A context key `koto/wait/current`, last write wins.** It is cheap to read,
+  but it loses the ended record and its reason. It would also make the reader
+  crate treat a context key as state, the pattern typed needs avoided for
+  open and closed questions.
+- **An explicit `wait_ended{activity}` on every koto write path.** This gives
+  the same answer as the derivation, but it touches every verb, and a new verb
+  that forgets it fails silently.
+- **A separate store under the koto home.** That is a second source of truth,
+  which can disagree with the session after a crash and doesn't follow the
+  session backends.
+
+### Decision 2: Lookup by harness session id, and the hook's cheap check
+
+Resolved inline.
+
+niwa and bunki ask by harness session id. The PreToolUse hook runs on every
+Bash call and must cost almost nothing when no wait is in effect.
+
+Key assumptions:
+
+- `KOTO_ANCHOR` names the calling harness session's current anchor whenever
+  the plugin is installed, and the root anchor's name is derivable from it
+  (`anchor-<id>`, without a `-sN` successor suffix).
+- The hook payload carries the harness session id (`session_id`).
+
+#### Chosen: a pointer on the root anchor, plus a flag file the hook tests
+
+Recording a wait, when the caller has `KOTO_ANCHOR`, also writes the context
+key `koto/wait/pointer` on the root anchor of that harness session. The key
+holds the waiting koto session's name and the `wait_recorded` event's
+sequence number. `koto wait show --harness-session <id>` fetches that one key
+and reads the named session. It doesn't scan: a harness id with an anchor but
+no pointer reads `none-declared`, and an id with no anchor is an error.
+
+Recording also creates the flag file `<koto home>/waits/<harness id>`, which
+means "a wait this harness session recorded may be in effect". The hook does
+one `[ -e ]` test on it. When the file is absent, the hook does nothing more.
+When it is present and the Bash call doesn't run koto, the hook runs
+`koto wait touch --harness-session <id>`. That command follows the pointer,
+appends `wait_ended{activity}` if the wait is still in effect, and removes the
+flag. Every explicit end also removes the flag. The flag is a hint and never
+a record: a stale one costs a single koto call, and a missing one only means
+the hook path doesn't fire while the koto-write path still does.
+
+#### Alternatives Considered
+
+- **An index file under the koto home as the lookup.** Fast, but it is local
+  only and a second store. The pointer lives in the session store and follows
+  its backend.
+- **A scan for the latest `wait_recorded`.** That breaks R25 and R27 on a
+  large store.
+- **The hook calls koto on every Bash call.** That starts a process per tool
+  call and breaks R30.
+
+### Decision 3: Template marker syntax and engine integration
+
+Resolved inline.
+
+A template state that means "waiting" should record the wait with no agent
+step. Templates that don't use the marker must not change by a byte.
+
+Key assumptions:
+
+- The log identifies a state's entry (the event that entered it), which
+  `pending_clearing` already relies on.
+
+#### Chosen: a typed `wait:` list per state, recorded on entry and on every staying tick
+
+```yaml
+states:
+  await_children:
+    wait:
+      - kind: session
+        children: true
+  await_ci:
+    wait:
+      - kind: checks
+        ref: "{{PR_URL}}"
+        checks: ["build", "test"]
+        signal: { kind: watcher, name: ci-relay }
+```
+
+Each entry carries `kind`, the kind's target fields, and an optional `signal`.
+Target strings accept `{{VAR}}` substitution, and `context:<key>` reads a
+context key at record time. `session` items accept `children: true`, meaning
+the sessions this state dispatched.
+
+`SourceState` gains a typed `wait` field. Its `deny_unknown_fields` setting
+and a kind/target check in `compile()` give R17's compile error naming the
+state. `TemplateState` gains `wait: Vec<WaitItemSpec>` with
+`skip_serializing_if = "Vec::is_empty"`, so templates without the marker hash
+as before (R18).
+
+In the advance loop, after the state's entry work and next to the
+`clear_on_entry` step, a `pending_wait` check decides whether the current
+entry owes a record. Entering the state owes one. So does a tick that stays
+in the state, unless the latest `wait_recorded` since the entry has
+`source: declared`; the agent's own declaration survives (R15). Leaving the
+state, or rewinding out of it, writes `wait_ended{transition}`. A tick that
+errors writes nothing.
+
+#### Alternatives Considered
+
+- **A marker in the markdown body.** The body is directive text. Nothing
+  structural is parsed from it beyond headings, so a typo would pass compile.
+- **Deriving the wait from existing gates.** A `children-complete` gate would
+  imply a `session` wait, but this covers one case, can't express `checks` or
+  `next-instruction`, and changes every existing template, which breaks R18.
+- **Recording on entry only.** The first activity in the state would end the
+  wait, and nothing would put it back.
+
+### Decision 4: CLI surface and read shape
+
+Resolved inline.
+
+Agents need one command to set a wait and one to clear it. Readers need a
+versioned JSON read by session or by harness id. The hook needs an end it
+can call.
+
+Key assumptions:
+
+- `koto wait touch` is hidden from help and documented only for the hook.
+
+#### Chosen: a `koto wait` group with set, clear, show, and a hidden touch
+
+- `koto wait set <session> --items <json | @file>` records a wait and
+  replaces any wait in effect (R1, R2). Items are a JSON array of
+  `{kind, <target fields>, signal?}`, the same item shape the template marker
+  uses after substitution.
+- `koto wait clear <session>` ends the wait with `cleared`. With no wait in
+  effect it exits 0 and changes nothing (R3).
+- `koto wait show (<session> | --harness-session <id>) [--format v1]` is the
+  read (R24, R25).
+- `koto wait touch --harness-session <id>` is the hook's end (Decision 2).
+
+`show --format v1` returns:
+
+```json
+{
+  "v": 1,
+  "session": "work-x",
+  "armed": true,
+  "reason": "task",
+  "wait": {
+    "id": "w-000041",
+    "source": "declared",
+    "recorded_at": "2026-12-17T20:40:00Z",
+    "items": [
+      {"kind": "checks", "ref": "https://...", "checks": ["build"],
+       "met": "unknown", "signal": {"kind": "task", "id": "b7"}}
+    ],
+    "ended_at": null,
+    "ended_reason": null
+  },
+  "needs": [
+    {"identity": "a1b2/000000000007", "need_kind": "check",
+     "blocking": false, "dialog_tag": "[need a1b2/000000000007]"}
+  ]
+}
+```
+
+`armed` and `reason` sit at the top level so that they are in the same place
+whether a wait exists or not. `wait` is `null` only when nothing was ever
+recorded. After an end it stays, carrying `ended_at` and `ended_reason`, so a
+fleet reader sees that the wait is over and doesn't wake the session again.
+`set` refuses a target session whose dispatcher anchor isn't the caller's
+`KOTO_ANCHOR`, when that variable is set (R1).
+
+#### Alternatives Considered
+
+- **Flags per kind.** These read well for one kind and become unmanageable
+  for combinations and signals.
+- **Folding the verbs into `koto session`.** `session` covers the lifecycle of
+  sessions; a wait is its own record with three writers.
+- **Dropping the wait from the read once it ends.** That loses the ended
+  record a watcher needs.
+
+### Decision 5: Signalling `session` and `need` waits
+
+Resolved inline.
+
+R8 makes `session` and `need` items armed by koto. For a session named in an
+ad-hoc wait, nothing links back to its waiter today.
+
+Key assumptions:
+
+- The terminal tick has one place to hook: where
+  `append_child_completed_to_parent` runs in `src/cli/mod.rs`.
+- A ring never fails the command that sends it (existing behaviour).
+
+#### Chosen: reverse links on named sessions; ring at the terminal tick
+
+Recording a wait with `session` items writes `koto/links/waited-by/<waiter>`
+on each named session, following the `koto/links/held-by` precedent. A
+session's terminal tick reads its `waited-by` links and calls
+`wake_signal::ring` for each waiter whose current wait still names it. A
+failed check rings anyway, since a ring only means "look again".
+
+For `need` items, R4 restricts them to needs the declaring session raised,
+so the waiter is the raiser, and the existing `ring_asker` reaches it when the
+need is answered. A settle or a withdrawal is the raiser's own act and doesn't
+ring. It is a koto write by the waiting session, which ends the wait by R19
+anyway.
+
+#### Alternatives Considered
+
+- **Ringing on `ChildCompleted` only.** That covers a parent's children, not a
+  session named in an ad-hoc wait.
+- **Computing met on read with no ring.** The read gives a met state, but no
+  signal ever goes out, so `session` would not be armed.
+
+### Decision 6: Question dialogs and blocking needs
+
+Resolved inline.
+
+A watcher that decides whether a question dialog standing in a session may
+stand reads the blocking mark. Two things can go wrong. If opening the dialog
+ended the wait, the need would turn non-blocking at the moment the watcher
+reads it. And the watcher can't tell "this dialog asks the blocking need" from
+"an unrelated question while a blocking need exists".
+
+Key assumptions:
+
+- Readers that act on dialogs can read a dialog's text.
+- Agents follow the koto-user skill. An untagged dialog reads as unrelated,
+  which fails closed.
+
+#### Chosen: dialogs end no wait, and a tag binds a dialog to its need
+
+The hook is matched to Bash only and skips any Bash call whose first simple
+command runs koto, using the classifier it already has. So the harness's
+question dialog ends no wait, and neither does a call that blocks on the
+person through koto. The wait naming the need stands until the dialog closes
+and the session takes its next non-koto action. A test pins this, including a
+check that widening the matcher keeps the question tool exempt.
+
+Each open need in the read carries `dialog_tag`, the string
+`[need <identity>]`. The koto-user skill tells an agent that asks a need
+through a dialog to include that tag in the dialog's text. A reader matches a
+standing dialog's text against the tags of the session's blocking needs: a
+match is the blocking need, and no match is an unrelated question. koto core
+names neither the harness nor any watcher; the tag is a plain string on the
+need.
+
+#### Alternatives Considered
+
+- **The hook records a dialog-to-need binding when it sees the question
+  tool.** That needs a non-Bash matcher, adding a process to every such call,
+  and it builds koto's record from harness payload fields.
+- **The agent records the dialog's call id on the need.** The agent doesn't
+  know the call id before it makes the call.
+- **Matching on question text.** Agents rephrase.
 
 ## Decision Outcome
 
-Not written yet: a later /design phase replaces this line.
+The six decisions make one mechanism. A wait is two event types on the
+waiting session's own log, `wait_recorded` and `wait_ended`. Three writers
+produce them:
+
+- `koto wait set` and `koto wait clear`, run by the agent;
+- the advance loop, on entering or staying in a marked template state, and
+  on leaving it or reaching a terminal state;
+- `koto wait touch`, which the plugin's Bash hook runs when a flag file says
+  a wait may be in effect.
+
+An end caused by a koto write is never written. The read derives it from the
+first activity-class event after the record.
+
+The read is a pure function over three inputs: the waiting session's log, the
+states of the sessions and needs its items name, and the current time. It
+lives in the reader crate as `waits::read`, and `koto wait show` calls it, so
+a program that links the crate gets the same answer (R28). From the items it
+computes each met state, `armed` and its reason. From the session's raised
+needs it computes the blocking mark and the dialog tag. Lookup by harness id
+goes through one pointer key on the root anchor.
+
+Two signals are new and both are small. A session's terminal tick rings the
+sessions that a `waited-by` link says wait on it. And the Bash hook's flag
+test, which is all it adds on the common path.
+
+The pieces fit together in three places. The activity allowlist excludes
+`koto/` context keys: the pointer and the `waited-by` links are context writes
+that would otherwise end the waits they belong to. Cross-validation found
+that conflict between Decisions 1, 2 and 5, and it is resolved here. The
+hook's Bash-only scope is both R30's cost bound and Decision 6's guarantee
+that a question dialog ends nothing. And re-recording on staying ticks
+(Decision 3) is the counterpart of deriving activity (Decision 1): the tick
+that ends a wait as activity is the same tick that puts it back.
 
 ## Solution Architecture
 
-Not written yet: a later /design phase replaces this line.
+### Overview
+
+`koto wait` writes and reads a per-session wait record kept as events on the
+session's log. The engine writes the same events for template states that
+carry a `wait:` marker. The plugin's existing Bash hook ends a wait when the
+session runs a non-koto command after recording one. A pure read in the
+shared reader crate turns the log, plus the states of the named sessions and
+needs, into the JSON a person or a program reads.
+
+### Components
+
+- **Event types**, in `koto-session-reader/src/engine/types.rs`:
+  - `WaitRecorded { wait_id, source: Declared | State(name), items: Vec<WaitItem>, harness_session: Option<String> }`
+  - `WaitEnded { wait_id, reason: Replaced | Cleared | Transition | SessionEnded | Activity }`
+
+  Each needs a variant, a `pub const` name, a `type_name()` arm and a
+  `Deserialize` arm, all declared before `InstructionsDelivered`.
+- **Wait model and read**, a new `koto-session-reader/src/waits.rs`:
+  - `WaitItem { kind, target, signal }`, with `kind` one of seven variants;
+  - `current_wait(events)`;
+  - `is_activity(event)`, the allowlist;
+  - `read(log, lookups, now) -> WaitRead`.
+
+  `lookups` is a trait the caller implements to answer "is session X
+  terminal" and "is need N open", so the crate stays read-only.
+- **Item validation**, in `src/waits/validate.rs`, shared by `koto wait set`
+  and template compile. It checks kinds, target fields and signals. At `set`
+  time it also resolves targets (R6): that the named session exists, and that
+  the need is open and raised by this session.
+- **CLI**, in `src/cli/wait.rs`: the `set`, `clear`, `show` and hidden `touch`
+  verbs, registered in the clap tree in `src/cli/mod.rs`.
+- **Engine hook**, in `src/engine/wait_on_entry.rs`: `pending_wait(events, state)`
+  and `apply`, called from `src/engine/advance.rs` next to `clear_on_entry`.
+  It writes `wait_ended{transition}` on leaving a marked state (rewind
+  included) and `wait_ended{session-ended}` at terminal.
+- **Template**: a `wait` field on `SourceState` (`src/template/compile.rs`) and
+  on `TemplateState` (`koto-session-reader/src/template/types.rs`), with
+  `skip_serializing_if` empty. Lowering substitutes `{{VAR}}` and keeps
+  `context:` and `children` references for record time.
+- **Links and ring**: `koto/links/waited-by/<waiter>` keys, written by
+  `set`/`apply` for `session` items and read at the terminal tick next to
+  `append_child_completed_to_parent`, which then calls `wake_signal::ring`.
+- **Pointer and flag**: the `koto/wait/pointer` key on the root anchor, and
+  the `<koto home>/waits/<harness id>` flag file. Both are written by
+  record. The flag is removed by every explicit end and by `touch`.
+- **Plugin hook**: `plugins/koto-skills/hooks/pre-tool-use-agent.sh` gains one
+  branch. After its existing koto classifier decides the call isn't koto, it
+  does `[ -e "$KOTO_HOME/waits/$session_id" ]` and, when the flag is present,
+  runs `koto wait touch --harness-session "$session_id"` in the background
+  with a short timeout.
+- **Skills**: koto-user gets `wait set/clear/show`, declare-last, and
+  `dialog_tag`. koto-author gets the `wait:` marker. koto-adhoc gets
+  declaring a wait at a stop.
+
+### Key Interfaces
+
+```text
+koto wait set <session> --items '<json>'     exit 0 | 2 (refused: kind, target, other session)
+koto wait clear <session>                    exit 0 (idempotent)
+koto wait show <session> [--format v1]       exit 0 | 1 (unknown session)
+koto wait show --harness-session <id> [--format v1]   exit 0 | 1 (no anchor)
+koto wait touch --harness-session <id>       hidden; exit 0 always
+```
+
+Item JSON per kind:
+
+| kind | fields |
+|------|--------|
+| `checks` | `ref` (PR URL or commit), `checks` (array of names) |
+| `session` | `sessions` (array of names), or `children: true` in a template |
+| `need` | `needs` (array of identities) |
+| `event` | `event` (one line) |
+| `time` | `at` (RFC 3339) |
+| `task` | `task` (harness task id) |
+| `next-instruction` | none, and alone in the wait |
+
+`signal` is `{kind: task, id}`, `{kind: schedule}` or `{kind: watcher, name}`.
+
+The read's armed reasons are `none-declared`, `no-signal`, `all-met`, `koto`,
+`task`, `schedule`, `watcher` and `owner`, computed as PRD R9's table says.
+Its ended reasons are `replaced`, `cleared`, `transition`, `activity` and
+`session-ended`.
+
+### Data Flow
+
+The ad-hoc path:
+
+1. The agent opens a PR and starts a background watch.
+2. It runs `koto wait set work-x --items '[{"kind":"checks",...,"signal":{"kind":"task","id":"b7"}}]'`.
+   koto validates, appends `wait_recorded`, writes the pointer on
+   `anchor-<harness id>`, and creates the flag.
+3. The agent ends its turn. niwa reads `koto wait show --harness-session <id>`
+   and gets `armed: true, reason: task`.
+4. The task ends and the harness wakes the session. The agent runs `gh pr checks`.
+5. The hook sees a non-koto Bash call and finds the flag, so it runs `touch`.
+   `touch` appends `wait_ended{activity}` and removes the flag. The next read
+   shows the wait over.
+
+The template path:
+
+1. A coordinator's `koto next` enters `await_children`, which carries
+   `wait: [{kind: session, children: true}]`.
+2. The advance loop, after the state's entry work, resolves the children.
+   It appends `wait_recorded{source: State("await_children")}`, writes
+   `waited-by` links on each child, and writes the pointer and the flag.
+3. The agent ends its turn.
+4. A child reaches terminal. Its tick reads its `waited-by` link and rings the
+   coordinator.
+5. The coordinator wakes and ticks. The tick stays in the state, since the
+   gate isn't passed yet, and records the wait again. When the gate passes,
+   the transition appends `wait_ended{transition}`.
+
+The blocking need path:
+
+1. A worker raises need N and keeps working. The read lists N as
+   `blocking: false`.
+2. The worker runs out of work and runs `koto wait set worker --items '[{"kind":"need","needs":["<N>"]}]'`.
+   The read lists N as `blocking: true`, with `armed: true, reason: koto`.
+3. The worker asks the owner through a dialog whose text carries
+   `[need <N>]`. The dialog is no Bash call, so the wait stands.
+4. The owner answers. `ring_asker` rings the worker. The worker's next action
+   ends the wait.
 
 ## Implementation Approach
 
-Not written yet: a later /design phase replaces this line.
+### Phase 1: Events, model and read
+
+Add the two event variants, the `waits` module with `current_wait`,
+`is_activity` and `read`, and the `lookups` trait. This comes first because
+every writer and reader depends on it, and it is testable alone with
+fixture logs.
+
+Deliverables:
+- `koto-session-reader/src/engine/types.rs` (variants)
+- `koto-session-reader/src/waits.rs` and its unit tests
+- a reader-crate test that an older log with no wait events reads
+  `none-declared`
+
+### Phase 2: CLI verbs, validation, pointer and flag
+
+Add `koto wait set`, `clear`, `show` and `touch`, item validation, the pointer
+key and the flag file. This depends on Phase 1.
+
+Deliverables:
+- `src/cli/wait.rs`, `src/waits/validate.rs`, clap registration
+- integration tests in `tests/wait_cli_test.rs` covering R1 through R13 and
+  R24 through R26
+
+### Phase 3: Template marker and engine
+
+Add the `wait` field on the source and compiled types, the compile check,
+`wait_on_entry` in the advance loop, and the transition and terminal ends.
+This depends on Phases 1 and 2.
+
+Deliverables:
+- `src/template/compile.rs`, `koto-session-reader/src/template/types.rs`
+- `src/engine/wait_on_entry.rs`, `src/engine/advance.rs`
+- `tests/wait_template_test.rs`
+- a byte-identity test over every template in `plugins/` and the test fixtures
+
+### Phase 4: Session signal
+
+Add the `waited-by` links and the ring at the terminal tick. This depends on
+Phases 2 and 3.
+
+Deliverables:
+- the ring at the terminal tick in `src/cli/mod.rs`
+- `tests/wait_ring_test.rs`
+
+### Phase 5: Hook
+
+Add the flag check and the `touch` call in the Bash hook. Its tests cover a
+non-koto call ending the wait, a koto call not ending it, a call with no flag
+making no koto call, and a question-tool payload ending nothing.
+
+Deliverables:
+- `plugins/koto-skills/hooks/pre-tool-use-agent.sh` and its test script
+
+### Phase 6: Performance and compatibility checks
+
+Add a benchmark over a 10,000-event session (R27), a reader-crate equality
+test (R28), and a test that the previous release reads a log with wait events
+(R29). It depends on Phases 1 through 3.
+
+Deliverables:
+- `tests/wait_cost.rs`, `tests/wait_reader_parity_test.rs`,
+  `tests/wait_compat_test.rs`
+
+### Phase 7: Skills and docs
+
+Update the three koto skills and `docs/guides/cli-usage.md`, and run the
+evals.
+
+Deliverables:
+- `plugins/koto-skills/skills/{koto-user,koto-author,koto-adhoc}/`
+- `docs/guides/cli-usage.md`
 
 ## Security Considerations
 
@@ -121,4 +646,35 @@ Not written yet: a later /design phase replaces this line.
 
 ## Consequences
 
-Not written yet: a later /design phase replaces this line.
+### Positive
+
+- A reader gets each session's wait, armed state, and blocking needs from a
+  single local read, and a linked program can compute the same read without
+  running koto.
+- No existing write path changes. Only the advance loop and the terminal tick
+  gain steps, and both are inside the engine.
+- Templates without the marker don't change, and older koto reads the new
+  logs.
+- The hook's cost when no wait is in effect is one `[ -e ]` test.
+
+### Negative
+
+- The activity allowlist is a list someone has to maintain. A new verb that
+  writes an event outside it won't end waits until the event is added.
+- The hook path ends waits only for Bash calls. A session that goes back to
+  work with only Read or Edit calls keeps reading as waiting until its first
+  Bash call or koto write.
+- The flag file is local. On a cloud store with sessions on several
+  machines, the hook path fires only on the machine that recorded the wait.
+- `dialog_tag` works only if agents put the tag in the dialog. A dialog
+  without it reads as unrelated.
+
+### Mitigations
+
+- A test enumerates every `EventPayload` variant and fails if one is in
+  neither the activity list nor the explicit not-activity list, so each new
+  event forces a decision.
+- The koto-user skill tells agents to declare last and to tag their dialogs,
+  and an eval checks both.
+- An untagged dialog fails closed: it reads as unrelated and doesn't stand.
+  That is the safe side for a watcher.
