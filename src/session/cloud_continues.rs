@@ -335,6 +335,12 @@ impl CloudBackend {
         clock: &Clock,
         final_guard: bool,
     ) -> RelationVerdict {
+        // No request for a session this process sends none for: under
+        // `--offline` the removal itself refuses, and a session of another
+        // store has no back-reference in this process's bucket to walk.
+        if crate::session::store_context::offline_for(pred) {
+            return RelationVerdict::default();
+        }
         let judged: Option<BTreeSet<Pointer>> = final_guard
             .then(|| self.walk_state().memo.judged(&self.prefix, pred).cloned())
             .flatten();

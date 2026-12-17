@@ -652,8 +652,10 @@ pub fn migrated_marker(prefix: &str) -> Option<std::path::PathBuf> {
 
 /// Whether this process skips the ensure step: set for raise and pass-up,
 /// which refuse on an owed pointer instead of repairing it
-/// ([`owed_by`]), and for the `session anchor` verbs, which hooks run on a
-/// time budget the migration can exceed.
+/// ([`owed_by`]), and for the reads, which write no pointer and nothing to
+/// the session they read, and which a caller may stop at a time cap before
+/// the migration's marker is written, and for the `session anchor` verbs,
+/// which hooks run on a time budget the migration can exceed.
 static SKIP_ENSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Keep [`ensure`] from running in this process.
@@ -662,8 +664,8 @@ pub fn skip_ensure() {
 }
 
 /// The ensure step, run once per process at the start of every command
-/// under the cloud backend, except raise, pass-up and the `session anchor`
-/// verbs ([`skip_ensure`]):
+/// under the cloud backend, except raise, pass-up, the reads and the
+/// `session anchor` verbs ([`skip_ensure`]):
 /// the store migration when this workspace hasn't run it ([`migrate`]),
 /// then a repair of every owed pointer of an anchor in this workspace
 /// ([`write_pointer`] for each anchor with a mark whose key ends in this
@@ -855,7 +857,8 @@ impl Owed {
         format!(
             "the dispatched pointer {} for anchor '{}' is owed: its write to the bucket failed, \
              so the fleet tree can't reach this session's questions yet. The next koto command \
-             run in this session writes it; then run this one again",
+             run in this session writes it, unless it only reads (such as `koto decisions \
+             list`); then run this one again",
             self.key, self.anchor
         )
     }

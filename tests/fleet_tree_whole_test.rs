@@ -242,7 +242,7 @@ fn an_owed_pointer_refuses_a_raise_and_a_pass_up_while_the_bucket_answers() {
     // Nothing was written: the first raise that goes ahead takes the
     // first id.
     p.s3.clear_faults();
-    p.b.run(&["decisions", "list", &p.child]);
+    p.b.run(&["status", &p.child]);
     let id = p.b.raise(&p.child, "which-way", "person:owner");
     assert!(id.ends_with("/000000000001"), "{id}");
 }
@@ -268,7 +268,7 @@ fn an_owed_pointer_does_not_refuse_a_raise_when_the_bucket_is_unreachable() {
 fn the_next_command_writes_the_owed_pointer_and_clears_its_mark() {
     let (p, key) = owed_pair();
     p.s3.clear_faults();
-    let out = p.b.run(&["decisions", "list", &p.child]);
+    let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(
         p.s3.object(&key).is_some(),
@@ -294,7 +294,7 @@ fn the_migration_writes_pointers_for_anchors_made_before_them_once() {
     let _ = std::fs::remove_file(migrated_marker(&p.b));
     let id = p.b.raise(&p.child, "which-way", "person:owner");
 
-    let out = p.b.run(&["decisions", "list", &p.child]);
+    let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(
         p.s3.object(&key).is_some(),
@@ -312,7 +312,7 @@ fn the_migration_writes_pointers_for_anchors_made_before_them_once() {
     // A second run writes nothing new and doesn't fail.
     p.s3.remove(&key);
     p.s3.clear_requests();
-    let out = p.b.run(&["decisions", "list", &p.child]);
+    let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(p.s3.object(&key).is_none(), "the migration ran twice");
 }
@@ -341,7 +341,7 @@ fn a_migration_cut_off_partway_resumes_with_only_the_missing_pointers() {
     let kept = p.s3.object(&first_key).expect("the first pointer");
     p.s3.clear_requests();
 
-    let out = p.b.run(&["decisions", "list", &p.child]);
+    let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     let pointer_puts: Vec<String> =
         p.s3.requests()
@@ -392,6 +392,28 @@ fn a_new_workspace_migration_asks_nothing_about_other_workspaces_anchors() {
     assert!(migrated_marker(&b2).exists());
 }
 
+/// Rewrite `session`'s header in `home`'s local store without
+/// `origin.store.prefix`, as a koto from before it recorded the prefix
+/// wrote it.
+fn drop_recorded_prefix(home: &Home, session: &str) {
+    let path = home
+        .home
+        .join(".koto/sessions")
+        .join(session)
+        .join(format!("koto-{session}.state.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(first).unwrap();
+    let store = header["origin"]["store"]
+        .as_object_mut()
+        .expect("a recorded store");
+    assert!(
+        store.remove("prefix").is_some(),
+        "no prefix recorded: {first}"
+    );
+    std::fs::write(&path, format!("{header}\n{rest}")).unwrap();
+}
+
 /// Every sync stamp of `session` in `home`'s local stores.
 fn stamps_of(home: &Home, session: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -414,18 +436,23 @@ fn stamps_of(home: &Home, session: &str) -> Vec<PathBuf> {
     found
 }
 
-/// An anchor whose open was cut off before its first push, recorded with
+/// An anchor written by a koto that didn't record its store prefix in
+/// the header, whose open was cut off before its first push, recorded with
 /// another workspace's directory, has no copy in the bucket and no sync
 /// stamp: its home falls back to the workspace running the command, so
 /// that workspace's migration still writes its pointer (koto#985 review).
+/// An anchor that records its store prefix is placed there by both
+/// `home` and the migration's local check, so it isn't this case.
 #[test]
 fn a_never_pushed_anchor_of_another_directory_is_still_migrated_here() {
     let p = pair();
     let b2 = second_workspace(&p.b, &p.s3);
     let ap = workspace_prefix(&p.a.ws);
     let bp = workspace_prefix(&p.b.ws);
-    // As the cut-off open left it: no copy under its directory's prefix,
-    // no pointer, no stamp.
+    // As the cut-off open of an older koto left it: no store prefix in
+    // the header, no copy under its directory's prefix, no pointer, no
+    // stamp.
+    drop_recorded_prefix(&p.b, &p.child);
     for key in p.s3.keys_under(&format!("{bp}/{}/", p.child)) {
         p.s3.remove(&key);
     }
@@ -538,7 +565,7 @@ fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
     p.s3.remove(&other_key);
     let _ = std::fs::remove_dir_all(p.b.home.join(".koto/fleet/migrated-v1"));
 
-    let out = p.b.run(&["decisions", "list", &p.child]);
+    let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(
         p.s3.object(&key).is_some(),
@@ -548,7 +575,7 @@ fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
     assert!(p.s3.object(&other_key).is_none());
     assert!(!migrated_marker(&b2).exists());
 
-    let out = b2.run(&["decisions", "list", &other]);
+    let out = b2.run(&["status", &other]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(
         p.s3.object(&other_key).is_some(),

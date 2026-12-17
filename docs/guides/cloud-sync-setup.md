@@ -121,9 +121,37 @@ There are no sync commands. These commands read or write the session's copy in t
 - `koto context add`, `koto context get`, `koto context list`, `koto context exists`, `koto context remove`
 - `koto session list`, `koto session rebind`, `koto session cleanup`, `koto session resolve`, `koto session import`, `koto session flush`
 
-That list isn't exhaustive: any command that reads a session's state through the cloud backend checks it against the bucket first. If the bucket is unreachable, a command keeps working on the local copy and prints a warning to stderr. Once the bucket has answered that its copy of the state file, the context manifest or a key changed, though, a failure to fetch that copy fails the command instead: a 404 for a key the manifest names, say. The local copy may be behind the bucket's then, so a read never answers from it silently. Run the command again once the bucket serves the object.
+That list isn't exhaustive: any command that reads a session's state through the cloud backend checks it against the bucket first. If the bucket is unreachable, a command that only reads keeps working on the local copy and prints a warning to stderr; a command that writes fails instead, as [When a push fails](#when-a-push-fails) describes. Once the bucket has answered that its copy of the state file, the context manifest or a key changed, though, a failure to fetch that copy fails the command instead: a 404 for a key the manifest names, say. The local copy may be behind the bucket's then, so a read never answers from it silently. Run the command again once the bucket serves the object.
 
-A context key's object always goes up before any manifest names it. `koto context add` asks the bucket up to twice to store the object and, when the last failure could still have stored it, reads it back. If the bucket doesn't confirm it, the command exits 3 with an error naming the key. The content stays on this host, recorded in `cloud-ctx-owed.json` beside the session (never uploaded), and every manifest koto uploads leaves the key out until a later push of the session uploads the object. `koto session resolve --keep local` does the same for each key it can't upload, and exits non-zero naming them.
+A context key's object always goes up before any manifest names it. `koto context add` asks the bucket up to twice to store the object and, when the last failure could still have stored it, reads it back. If the bucket doesn't confirm it, the command exits 3 with `push_owed`, listing the key, the context manifest and the version record as owed. The content stays on this host, recorded in `cloud-ctx-owed.json` beside the session (never uploaded), and every manifest koto uploads leaves the key out until a later push of the session uploads the object. `koto session resolve --keep local` does the same for each key it can't upload, and exits non-zero naming them.
+
+### When a push fails
+
+A command that writes a session pushes what it wrote before it prints its answer. When the bucket doesn't confirm a required object (the state log, the template, a context key, the context manifest or the version record), the command keeps the write on this host, prints one `push_owed` object on stdout in place of its answer, and exits 3:
+
+```json
+{"error":"the write to session 'review' is kept on this host, but the bucket didn't confirm it; run push_command to push what is owed","code":"push_owed","reason":"unreachable","applied":true,"session":"review","state":"implement","owed":[{"object":"state_log"},{"object":"version_record"}],"push_command":"koto session flush review"}
+```
+
+`applied: true` means the write happened here: don't send the same evidence again, since koto doesn't deduplicate it and would evaluate it against the state the failed command reached. To recover, run `koto session flush <name>` once the bucket answers, then `koto next <name>` with no evidence, which returns the directive of the state in `state`. You can skip the flush: the next command that writes the session pushes what is owed before its own write, and if that push still fails it changes nothing and prints the same object with `applied: false`.
+
+When another host wrote the bucket's copy since this host last read it, the object's code is `session_conflict` and it names `koto session resolve <name> --keep <local|remote>`; settle it as in [Handle conflicts](#6-handle-conflicts-rare). A bucket version ahead of the one this host last synced at is caught before the write lands, so that conflict comes with `applied: false`. A write whose check of the bucket's version record or migration marker couldn't be answered is kept on this host with nothing sent, and fails as `push_owed` with `applied: true`. The summary, the name-index entry and pin records are optional: a failure to push one never fails a command, `koto status` lists it under `owed`, and `koto session flush` pushes it. `koto status` reads only and sends no write while anything is owed. The [error code reference](../reference/error-codes.md#push_owed-and-session_conflict) has the fields.
+
+This host keeps its own record of what the bucket still owes, `cloud-owed.json` beside the session (never uploaded). An object is marked owed before its local write and cleared only when the bucket confirms it, so a process killed between the two leaves the object listed rather than lost. `koto status <name>` reads that record and lists it under `owed`; `koto session flush <name>` pushes everything in it and exits 3 with `push_owed` while anything, optional or required, is still listed, and exits 0 once nothing is. Every writing command pushes what the record lists before it applies its own write. A record that can't be parsed is read as owing every required object, so the next push sends the whole session.
+
+### When the process's store isn't the session's
+
+A session records in its header the store it was created on: the cloud backend and its bucket, or the local backend. A command that would change an existing session compares that with the store this process resolved, and when they differ it refuses before it writes a byte or sends a request, printing one object on stdout and exiting 3:
+
+```json
+{"error":"store_mismatch: session 'review' belongs to the cloud store on bucket team-sessions, but this process resolved the local store; nothing was written. ...","code":"store_mismatch","applied":false,"session":"review","recorded":{"kind":"cloud","bucket":"team-sessions"},"resolved":{"kind":"local"}}
+```
+
+The usual causes are a shell or a launched process that lost the `KOTO_SESSION_*` variables, a project `.koto/config.toml` that selects `local`, `KOTO_HOME` forcing the local root, or settings that point at another bucket. Without the check, such a process would advance this host's copy only, and the bucket's copy, the one every other host reads, would never see it. Run the command again with the settings the session was created with. Reads still work from such a process: `koto status` adds `"store": {"local_only": true, ...}` to say the copy it shows may be behind. A session whose header records the local store, or no store, is never refused. The [error code reference](../reference/error-codes.md#store_mismatch) has the fields.
+
+### Writing without the bucket
+
+`koto --offline <verb> ...` writes this host's copy only and sends no request, for when you know the bucket is out of reach; `koto --allow-store-mismatch <verb> ...` does the same for a session whose header records another store. Both are given on the command line only, never in a configuration file or the environment, and each records a `store_exception_recorded` event in the session's log. The next command without the flag pushes what was left owed. Neither is a step to take on a `push_owed` or `session_conflict`; they exist for a person who decided to work without the bucket.
 
 ### What a read costs
 
@@ -256,11 +284,11 @@ koto's own reads of other sessions, such as an agent session's anchor or another
 
 `koto session rebind` is a different thing. It's for a checkout that moved on the same host: stand in the new location and rebind the session's execution anchor there. Don't use it to carry a session to another machine.
 
-Under the cloud backend, rebind pushes the rewritten header to the bucket along with its `execution_anchor_rebound` event. If that push fails, the rebind still succeeds locally and prints a warning to stderr; the session's next successful push carries the new anchor.
+Under the cloud backend, rebind pushes the rewritten header to the bucket along with its `execution_anchor_rebound` event. If the bucket doesn't confirm that push, the rebind still finishes on this host, and exits 3 with `push_owed` listing what is owed; run `koto session flush <name>` once the bucket answers.
 
 Run the rebind from the new location (`koto session rebind <name>`), or from any directory with `--to <new location>`: the rewritten header goes up to the session's own copy, under the prefix it was created under, and nothing moves in the bucket. A session created by an older koto, which records no prefix, rebinds the same way from anywhere once its copy is located, as above, and the header goes up to that copy. When it can't be located, it rebinds only from the new location or from the directory it is bound to; from anywhere else it refuses with `session_unlocated`, naming that directory and the exact command to run. Running it from the new location works even when every directory the session records is gone, as for a session whose old checkout was deleted.
 
-A session that records no prefix takes its home from its execution anchor, so its rebind moves the home to the new location's prefix, which may hold an older copy of the session's context or none. The rebind brings the context there too: every key this host holds that the new home lacks, or holds an older copy of, is pushed, and the new home's manifest names it. A key it couldn't push is named in a warning on stderr; the rebind still succeeds, and the key goes up the next time it's read or written.
+A session that records no prefix takes its home from its execution anchor, so its rebind moves the home to the new location's prefix, which may hold an older copy of the session's context or none. The rebind brings the context there too: every key this host holds that the new home lacks, or holds an older copy of, is pushed, and the new home's manifest names it. A key it couldn't push is named on stderr and in the `owed` list of the `push_owed` object the rebind then exits 3 with; the rebind has finished on this host, and `koto session flush <name>` pushes the key once the bucket answers.
 
 A rebind also fences the anchor it leaves. It raises the session's `origin.anchor_epoch` and lists the old anchor in `origin.retired_anchors`, and from then on a write to the session (an event, a header rewrite, a context key) refuses with `session_rebound` when it runs from the old anchor, or when its command read the session before the rebind. A process still working from the old checkout gets that error instead of writing a second history of the session. A rebind back to a retired anchor takes it off the list. A session with no origin record has no fence. An older koto ignores both fields, and reads such a header as before.
 
@@ -307,7 +335,7 @@ A session that was imported elsewhere is still read: the four verbs answer from 
 Import a stopped session only: if the source keeps advancing after the import, the session forks into two copies that nothing reconciles. Before you import:
 
 1. Stop every process that advances the session on the source host: the agent, any loop ticking `koto next`, anything writing context.
-2. Make sure its last write reached the bucket. If any command on the source host printed a cloud sync warning, or you aren't sure, run this on the source host, from the source workspace:
+2. Make sure its last write reached the bucket. If any command on the source host exited 3 with `push_owed`, `koto status <name>` there lists anything under `owed`, or you aren't sure, run this on the source host, from the source workspace:
 
    ```bash
    koto session resolve review --keep local

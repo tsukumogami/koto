@@ -609,9 +609,45 @@ fn a_failed_entry_put_leaves_the_push_owed() {
         out.describe(),
         today.describe()
     );
+    // Both fail the tick with the same `push_owed` object but for `owed`,
+    // which differs by the one object that went up before the failed one:
+    // the entry goes before the state, so a failed state PUT leaves the
+    // name index confirmed, and a failed entry PUT leaves it owed.
+    let parse = |o: &Out| -> serde_json::Value {
+        serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", o.describe()))
+    };
+    let (mut entry_failed, mut state_failed) = (parse(&out), parse(&today));
+    for (object, o) in [(&entry_failed, &out), (&state_failed, &today)] {
+        assert_eq!(o.code, Some(3), "{}", o.describe());
+        assert_eq!(object["code"], "push_owed", "{}", o.describe());
+        assert_eq!(object["applied"], true, "{}", o.describe());
+        assert_eq!(object["session"], WF, "{}", o.describe());
+        assert_eq!(object["state"], "wait", "{}", o.describe());
+        assert_eq!(
+            object["push_command"],
+            format!("koto session flush {WF}"),
+            "{}",
+            o.describe()
+        );
+    }
+    let state_owed = serde_json::json!([
+        {"object": "state_log"},
+        {"object": "context", "key": "ticked.md"},
+        {"object": "context_manifest"},
+        {"object": "version_record"},
+    ]);
+    let mut entry_owed = state_owed.clone();
+    entry_owed
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"object": "name_index"}));
+    assert_eq!(entry_failed["owed"], entry_owed, "{}", out.describe());
+    assert_eq!(state_failed["owed"], state_owed, "{}", today.describe());
+    entry_failed.as_object_mut().unwrap().remove("owed");
+    state_failed.as_object_mut().unwrap().remove("owed");
     assert_eq!(
-        out.stdout,
-        today.stdout,
+        entry_failed,
+        state_failed,
         "{} against {}",
         out.describe(),
         today.describe()

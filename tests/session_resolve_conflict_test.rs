@@ -4,7 +4,8 @@
 //! The flush leaves the batch journal open in the session directory and the
 //! batch-open marker in the bucket, and this host's `version.json` ends up
 //! one ahead of the bucket's while the bucket's names this same machine.
-//! Every later command reports a session conflict, and the resolve it tells
+//! Every later writing command reports a session conflict (status, which
+//! sends no write, lists what is owed instead), and the resolve it tells
 //! the user to run has to clear it, from the session's own workspace and
 //! from another directory on the same host alike. A conflict with another
 //! machine's push stays a hard error for the ordinary commands.
@@ -356,12 +357,10 @@ fn resolve_and_continue_against(
         a.ws.clone()
     };
 
+    // Status sends no write, so it no longer meets the conflict: it answers
+    // and lists what the stuck batch still owes.
     let out = a.koto_in(&dir, &["status", NAME]);
-    assert!(
-        !out.ok() && out.says("session conflict"),
-        "status before the resolve: {}",
-        out.describe()
-    );
+    assert_owes_state_log(&out, "status before the resolve");
 
     let out = a.koto_in(&dir, args);
     assert!(out.ok(), "resolve: {}", out.describe());
@@ -444,8 +443,22 @@ fn resolve_keep_remote_clears_a_stuck_flush_from_another_directory() {
     resolve_and_continue(true, &["session", "resolve", NAME, "--keep", "remote"]);
 }
 
-/// A conflict with another machine's push is refused by status and next
-/// run from `dir`, and leaves the journal and the bucket's marker in place.
+/// Status succeeds on a stuck session, sending no write, and lists the
+/// state log among the objects the bucket still owes.
+fn assert_owes_state_log(out: &Out, what: &str) {
+    assert!(out.ok(), "{what}: {}", out.describe());
+    let owed = out.json()["owed"].clone();
+    assert!(
+        owed.as_array()
+            .is_some_and(|o| o.iter().any(|e| e["object"] == "state_log")),
+        "{what}: the state log isn't listed as owed: {}",
+        out.describe()
+    );
+}
+
+/// A conflict with another machine's push is refused by next run from
+/// `dir` (status only lists what is owed), and leaves the journal and the
+/// bucket's marker in place.
 fn assert_other_machine_refused(dir_is_elsewhere: bool) {
     let s3 = FakeS3::start(BUCKET);
     let a = Host::new(&s3);
@@ -458,11 +471,7 @@ fn assert_other_machine_refused(dir_is_elsewhere: bool) {
     };
 
     let out = a.koto_in(&dir, &["status", NAME]);
-    assert!(
-        !out.ok() && out.says("session conflict"),
-        "status: {}",
-        out.describe()
-    );
+    assert_owes_state_log(&out, "status");
     let out = a.koto_in(&dir, &["next", NAME, "--no-cleanup"]);
     assert!(
         !out.ok() && out.says("session conflict"),
@@ -473,15 +482,15 @@ fn assert_other_machine_refused(dir_is_elsewhere: bool) {
     assert!(s3.object(&a.key("batch-open.json")).is_some());
 }
 
-/// A conflict with another machine's push is still refused by status and
-/// next, batch open or not: only the resolve may settle it.
+/// A conflict with another machine's push is still refused by next, batch
+/// open or not: only the resolve may settle it.
 #[test]
 fn a_conflict_with_another_machine_is_still_refused() {
     assert_other_machine_refused(false);
 }
 
-/// The same refusal holds when status and next run from another directory
-/// on the same host.
+/// The same refusal holds when next runs from another directory on the
+/// same host.
 #[test]
 fn a_conflict_with_another_machine_is_still_refused_from_another_directory() {
     assert_other_machine_refused(true);

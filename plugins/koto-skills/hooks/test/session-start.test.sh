@@ -1210,8 +1210,8 @@ KOTO
   check "a log past its size moves to .1" [ -f "$log.1" ]
   check "the new log starts small" [ "$(wc -c <"$log" | tr -d ' ')" -lt 4096 ]
 
-  # A start removes the logs no session has written for LOG_DAYS days, and
-  # keeps the rest.
+  # A start removes the logs untouched for more than LOG_DAYS whole days,
+  # and keeps the rest.
   local days old
   days="$(hook_const LOG_DAYS)"
   check "logs are kept fourteen days (${days:-none})" [ "$days" = 14 ]

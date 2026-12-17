@@ -102,7 +102,8 @@ fn write_template_in_subdir(dir: &Path, subdir: &str) -> PathBuf {
 
 /// Configure the process to use `Backend::Cloud` pointed at a
 /// non-routable endpoint (RFC 5737 TEST-NET-1), so every S3 call fails
-/// fast and non-fatally -- no live bucket required. Mirrors
+/// fast -- no live bucket required. The session is created offline
+/// (`init_kept_locally`); reads answer from this host's copy. Mirrors
 /// `test_cloud_backend` in `src/session/cloud.rs` and
 /// `tests/batch_session_resolve_test.rs`, but driven entirely through
 /// `koto config set` since this test spawns the real binary.
@@ -128,6 +129,37 @@ fn setup_unroutable_cloud_config(dir: &Path) {
         let (ok, _, stderr) = run_koto(dir, &["config", "set", "--user", key, value]);
         assert!(ok, "config set --user {key} failed: {stderr}");
     }
+}
+
+/// `koto init sess` against the unroutable bucket. A plain init can't
+/// check that the name is free there, so it refuses with
+/// `session_lookup_failed`, `applied` false, and creates nothing (koto#667).
+/// `koto --offline init` then keeps the session on this host only, with no
+/// request, exit 0, and what the bucket is owed listed in its answer.
+fn init_kept_locally(dir: &Path, template: &Path) {
+    let template = template.to_str().unwrap();
+    let (ok, json, stderr) = run_koto(dir, &["init", "sess", "--template", template]);
+    assert!(!ok, "init exited 0 without knowing the name is free");
+    assert_eq!(
+        json["code"], "session_lookup_failed",
+        "init: {json} ({stderr})"
+    );
+    assert_eq!(json["applied"], false, "init: {json} ({stderr})");
+    // The same refusal, for its exit status: 3, as every cloud write
+    // failure exits.
+    let refused = koto_cmd(dir)
+        .args(["init", "sess", "--template", template])
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused.status.code(),
+        Some(3),
+        "init's lookup refusal exits 3"
+    );
+
+    let (ok, json, stderr) = run_koto(dir, &["--offline", "init", "sess", "--template", template]);
+    assert!(ok, "offline init failed: {json} ({stderr})");
+    assert_eq!(json["store"]["local_only"], true, "init: {json} ({stderr})");
 }
 
 const DIRECT_NOTE: &str = "template source directory no longer exists";
@@ -190,11 +222,7 @@ fn status_surfaces_stale_key_with_softened_wording_for_cloud_backend() {
     let src = write_template_in_subdir(tmp.path(), "srctpl");
     let src_dir = src.parent().unwrap().to_path_buf();
 
-    let (ok, _, stderr) = run_koto(
-        tmp.path(),
-        &["init", "sess", "--template", src.to_str().unwrap()],
-    );
-    assert!(ok, "init failed: {stderr}");
+    init_kept_locally(tmp.path(), &src);
 
     std::fs::remove_dir_all(&src_dir).unwrap();
 
@@ -275,11 +303,7 @@ fn list_surfaces_softened_wording_for_cloud_backend() {
     let src = write_template_in_subdir(tmp.path(), "srctpl");
     let src_dir = src.parent().unwrap().to_path_buf();
 
-    let (ok, _, stderr) = run_koto(
-        tmp.path(),
-        &["init", "sess", "--template", src.to_str().unwrap()],
-    );
-    assert!(ok, "init failed: {stderr}");
+    init_kept_locally(tmp.path(), &src);
 
     std::fs::remove_dir_all(&src_dir).unwrap();
 
@@ -392,11 +416,7 @@ fn init_collision_softened_wording_for_cloud_backend() {
     let src = write_template_in_subdir(tmp.path(), "srctpl");
     let src_dir = src.parent().unwrap().to_path_buf();
 
-    let (ok, _, stderr) = run_koto(
-        tmp.path(),
-        &["init", "sess", "--template", src.to_str().unwrap()],
-    );
-    assert!(ok, "init failed: {stderr}");
+    init_kept_locally(tmp.path(), &src);
 
     std::fs::remove_dir_all(&src_dir).unwrap();
 

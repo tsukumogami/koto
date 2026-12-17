@@ -802,6 +802,20 @@ events:
         type: object
         required: false
 
+  store_exception_recorded:
+    tier: 2
+    fields:
+      kind:
+        type: string
+        required: true
+        enum: ["offline", "store_mismatch"]
+      recorded:
+        type: object
+        required: true
+      resolved:
+        type: object
+        required: true
+
   rule_delivered:
     tier: 2
     fields:
@@ -2799,6 +2813,35 @@ nothing, and `unit_count` is never present.
 
 The event never carries the rule's text: that lives in the compiled template
 and the printed response only.
+
+#### `store_exception_recorded`
+
+Records that a write was applied to this host's copy without the bucket
+confirming it, because the command ran with `--offline` or with
+`--allow-store-mismatch`. It is appended in the same command as the write it
+covers, and the write is owed to the bucket until a later command on the
+session's own store pushes it. A reader can tell from it which transitions
+the bucket never saw at the time they were made.
+
+```json
+{
+  "type": "store_exception_recorded",
+  "payload": {
+    "kind": "store_mismatch",
+    "recorded": {"kind": "cloud", "bucket": "team-sessions"},
+    "resolved": {"kind": "local"}
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `kind` | string | Yes | `offline` when the command ran with `--offline`, `store_mismatch` when it ran with `--allow-store-mismatch` on a session whose header records another store. |
+| `recorded` | object | Yes | The store the session's header records: `kind` (`local` or `cloud`) and, for a cloud store that names one, `bucket`. |
+| `resolved` | object | Yes | The store the writing process resolved, in the same shape. Under `offline` it is the same as `recorded`. |
+
+Neither store object carries an endpoint, a credential or a key prefix. A
+reader that doesn't know the type skips it, like any Tier 2 event.
 
 #### `finding_disputed`
 

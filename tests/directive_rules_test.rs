@@ -321,8 +321,12 @@ fn every_print_records_again_and_status_records_nothing() {
     assert_eq!(env.of_kind("rule_delivered").len(), 4);
 }
 
+/// The delivery records are appended before the print, so a cloud tick's
+/// push covers them before the answer goes out. A print that then fails
+/// leaves the delivery recorded: the accepted crash direction, since a
+/// repeat `koto next` prints the state's directive again.
 #[test]
-fn a_failed_print_appends_no_delivery() {
+fn a_failed_print_keeps_the_delivery_appended_before_it() {
     let env = Env::new("rule", &[]);
     env.koto(&["next", "wf"]);
     assert_eq!(env.directive_events().len(), 1);
@@ -343,14 +347,27 @@ fn a_failed_print_appends_no_delivery() {
         .unwrap();
     assert!(!status.success(), "the print should have failed");
 
-    // The tick ran its gate, but nothing it printed was recorded.
+    // The tick ran its gate and recorded its delivery before the print
+    // failed.
     let gate_runs = env
         .events()
         .iter()
         .filter(|e| e["type"] == "gate_evaluated")
         .count();
     assert_eq!(gate_runs, 2, "the failed tick still evaluated its gate");
-    assert_eq!(env.directive_events().len(), 1);
+    assert_eq!(env.directive_events().len(), 2);
+
+    // What keeps that direction safe: the caller that never saw the answer
+    // asks again, and the repeat tick prints the same state's directive and
+    // records that delivery too, so nothing the failed print withheld stays
+    // withheld.
+    let resp = env.koto(&["next", "wf"]);
+    assert_eq!(resp["state"], "work", "{resp}");
+    assert!(
+        resp["directive"].as_str().is_some_and(|d| !d.is_empty()),
+        "the repeat tick must print the directive: {resp}"
+    );
+    assert_eq!(env.directive_events().len(), 3);
 }
 
 #[test]

@@ -184,6 +184,11 @@ const EXIT_RETRYABLE: i32 = 1;
 /// words it.
 fn refuse_carry_incomplete(pred: &str, name: &str, incomplete: &CarryIncomplete) -> ! {
     let (message, exit, extra) = carry_incomplete(pred, name, incomplete);
+    // This refusal carries its own recovery: `retryable` says whether
+    // running the same `init` again finishes the carry, and a rerun pushes
+    // the batch a failed final push left open. A push object in its place
+    // would drop the counts and the class the caller retries on.
+    super::write_contract::abandon();
     refuse("carry_incomplete", message, exit, extra)
 }
 

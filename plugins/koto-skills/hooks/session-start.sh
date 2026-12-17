@@ -85,7 +85,8 @@
 # open printed (`-` for none) and the one the shells were given. Once a log
 # passes about 64 KiB it is moved whole to `<session id>.log.1`, replacing
 # the one there, so a session keeps at most about 128 KiB. A start removes
-# the logs no session has written for LOG_DAYS days. The log is written
+# the logs untouched for more than LOG_DAYS whole days (`find -mtime +N`:
+# 15 days or more at 14). The log is written
 # only into a directory that isn't a symlink, and nothing fails when it
 # can't be written.
 #

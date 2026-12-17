@@ -44,7 +44,7 @@ If your skill is a single linear task with no decision points, koto adds unneces
 
 ## Prerequisites
 
-- koto >= 0.52.1 must be installed and on PATH (`koto version` to verify)
+- koto >= 0.53.1 must be installed and on PATH (`koto version` to verify)
 - This skill is installed via the koto-skills plugin
 
 If koto is not installed or the version is too old, install the latest release:
@@ -211,6 +211,17 @@ Both files follow the coupling convention: the SKILL.md references the template 
 **"template not found"** -- `${CLAUDE_SKILL_DIR}` may not be set. Verify with `echo $CLAUDE_SKILL_DIR` and check the template exists at `$CLAUDE_SKILL_DIR/koto-templates/koto-author.md`.
 
 **Template won't compile after 3 attempts** -- the directive tells you to escalate. Common causes: state name typos, overlapping evidence routing conditions, missing directive body sections. Run `koto template compile <path>` manually to see the full error.
+
+**A koto command exits 3 with a top-level `code`** -- under the cloud backend koto refuses rather than guess when the session's store doesn't line up or the bucket doesn't answer. It prints one JSON object on stdout; branch on its `code`:
+
+- `push_owed` -- the bucket didn't confirm a write. With `"applied": true` the write is on this host: don't resubmit the evidence. Run `koto session flush <session-name>` once the bucket answers, then `koto next <session-name>` with no evidence. With `"applied": false` the command changed nothing because an earlier write is still owed: flush, then repeat it.
+- `session_conflict` -- another host wrote the session. Ask the user to run `koto session resolve <session-name> --keep local` or `--keep remote`.
+- `store_mismatch` -- this process resolved another store than the session's; nothing was written. Tell the user the session needs the backend settings it was created with.
+- `cloud_bucket_unset` -- the cloud backend is selected with no bucket. Tell the user to set `session.cloud.bucket` or `KOTO_SESSION_CLOUD_BUCKET`, or select the local backend.
+- `session_lookup_failed` -- koto couldn't finish checking whether the bucket holds the name, so nothing was created. Run the same command again once the bucket answers; don't pick another name to get past it.
+- `removal_unconfirmed` -- a cleanup or prune couldn't confirm the removal in the bucket and kept this host's copy. With `"reason": "owed"` run `koto session flush <session-name>` first; otherwise run the removal again once the bucket answers.
+
+A skill you generate should tell its agent the same in its execution loop: the `koto session flush` then `koto next` sequence for `push_owed`, and escalation for the rest. It shouldn't suggest `--offline` or `--allow-store-mismatch`: those are a person's decision to write without the bucket, never an agent's way out of an exit 3.
 
 **"session already exists"** -- a previous run didn't finish. Call `koto next <session-name>` to resume where you left off. If you don't know the session name, `koto workflows` lists active sessions.
 

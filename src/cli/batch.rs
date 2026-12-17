@@ -636,10 +636,17 @@ pub(crate) const TEMPFILE_SWEEP_MIN_AGE: Duration = Duration::from_secs(60);
 ///    threshold are left alone so a concurrent `init_state_file`
 ///    cannot have its in-flight tempfile yanked out from under it.
 ///
-/// All repair actions are best-effort: individual I/O failures are
+/// The tempfile sweep is best-effort: individual I/O failures are
 /// silently ignored. A scheduler tick must not be halted by a
 /// tempfile sweep failure on an unrelated child directory, and the
 /// next tick will retry any lingering work.
+///
+/// A half-initialised child whose removal failed is kept, and returned
+/// as a spawn error saying so: under the cloud backend the bucket's copy
+/// goes before the local one, and a removal the bucket didn't confirm
+/// keeps both, which the tick reports rather than reading the child as
+/// removed. Since its copy is still on disk, classification sees it and
+/// nothing is spawned over it; the next tick tries the removal again.
 ///
 /// See DESIGN-batch-child-spawning.md Decision 12 Q7 for the full
 /// rationale and Issue #20 in PLAN-batch-child-spawning.md for the
@@ -648,7 +655,8 @@ fn repair_half_initialized_children(
     backend: &dyn SessionBackend,
     parent_name: &str,
     submitted_task_names: &[&str],
-) {
+) -> Vec<TaskSpawnError> {
+    let mut kept = Vec::new();
     // --- (1) Half-init detection ------------------------------------
     //
     // A child's state file is "half-initialised" when it has a header
@@ -665,7 +673,28 @@ fn repair_half_initialized_children(
             Ok((_, events)) if events.is_empty() => {
                 // Header-only file: delete and let the scheduler
                 // respawn it as a fresh Ready task later in the tick.
-                let _ = backend.cleanup(&child_name);
+                // A header this host still owes the bucket goes up
+                // first, since a removal refuses a copy with anything
+                // required owed.
+                let mut removed = backend.cleanup(&child_name);
+                if let (Err(e), Some(cloud)) = (&removed, backend.as_cloud()) {
+                    let owed = e
+                        .downcast_ref::<crate::session::RemovalUnconfirmed>()
+                        .is_some_and(|u| u.reason == crate::session::RemovalReason::Owed);
+                    if owed && cloud.settle_owed(&child_name).is_ok() {
+                        removed = backend.cleanup(&child_name);
+                    }
+                }
+                if let Err(e) = removed {
+                    kept.push(TaskSpawnError::new(
+                        &child_name,
+                        crate::cli::task_spawn_error::SpawnErrorKind::IoError,
+                        format!(
+                            "the half-initialised child was kept: its removal failed: {}",
+                            e
+                        ),
+                    ));
+                }
             }
             _ => {
                 // Either fully-initialised (events present) or
@@ -687,6 +716,7 @@ fn repair_half_initialized_children(
         let child_name = format!("{}.{}", parent_name, short_name);
         sweep_stale_tempfiles(&backend.session_dir(&child_name), now);
     }
+    kept
 }
 
 /// Remove `.koto-*.tmp` files inside `dir` whose modification time is
@@ -812,7 +842,8 @@ pub(crate) fn run_batch_scheduler(
     // directory. Runs BEFORE classification so the repaired state is
     // what classification observes. See Decision 12 Q7.
     let submitted_task_names: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
-    repair_half_initialized_children(backend, parent_name, &submitted_task_names);
+    let kept_half_init =
+        repair_half_initialized_children(backend, parent_name, &submitted_task_names);
 
     // Build the DAG once per tick. Validated upstream, so build_dag
     // is safe to call unconditionally here.
@@ -862,7 +893,7 @@ pub(crate) fn run_batch_scheduler(
     // children. Per-child accumulation: failures land in `errored`
     // but never halt the tick — subsequent tasks still spawn.
     let mut spawned_this_tick: Vec<String> = Vec::new();
-    let mut errored: Vec<TaskSpawnError> = Vec::new();
+    let mut errored: Vec<TaskSpawnError> = kept_half_init;
     let mut warnings: Vec<SchedulerWarning> = Vec::new();
     let mut cache = TemplateCompileCache::new();
     let mut reclassified_this_tick = false;
@@ -940,7 +971,8 @@ pub(crate) fn run_batch_scheduler(
                     &child_name,
                     crate::cli::task_spawn_error::SpawnErrorKind::IoError,
                     format!(
-                        "failed to delete stale child during reclassification: {}",
+                        "the stale child was kept: its removal during reclassification \
+                         failed: {}",
                         e
                     ),
                 ));

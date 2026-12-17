@@ -857,7 +857,7 @@ to `0.9.x`).
   is still taken by the workspace running the command, as before. An open
   that creates a dispatched anchor marks its children pointer owed before
   creating it, so an open cut off before the pointer write leaves it for
-  the next command. The start hook removes its logs after 14 days.
+  the next command. The start hook removes logs untouched for 15 days or more.
   `koto session anchor close` for a harness session with no anchor on this host
   now prints `closed=0` and exits 0 even when the store can't be opened (a reap
   with the cloud bucket but not its key pair), instead of exiting 1; with an
