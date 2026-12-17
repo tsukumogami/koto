@@ -84,6 +84,12 @@ reviewed on its own.
 
 **External**: koto pull request 997 (typed needs) merged. It uses the `program` field on the person decider from Issue 1.
 
+**Landed by Issue 1 (on the shared branch)**: `Decider::Person` in `koto-session-reader/src/decisions/decider.rs` carries `program: Option<String>` (serde default, skipped when unset), and the crate exports `PROGRAM_SURFACE` ("program"). `src/decisions/decider.rs` has `Observed::agent_signal()` with the named values `SIGNAL_HARNESS` and `SIGNAL_ANCHOR`. Nothing writes a program answer yet, so this step's fixtures are hand-built bodies (the `program_answer()` helper in `koto-session-reader/src/decisions/questions.rs` tests is one: answer with surface `program`, program `owner-app`, an option and no prompt). Its existing test `a_program_answer_is_no_verified_person_answer` passes only because the fixture has no prompt; this step's `counts_as_person` tests must key on the program surface and on the host note line, with and without it.
+
+**Check**: `cargo test -p koto-session-reader decisions::questions` and the new program-answer fixture test over every read site listed above report `person-program` with reading `program`; `git grep -n verified_person` lists only the predicate's own definition and its use inside `counts_as_person`; `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and the full suite (`scripts/run-tests.sh`) pass with no existing assertion edited.
+
+**Files**: `koto-session-reader/src/decisions/questions.rs`, `koto-session-reader/src/session_questions.rs`, `koto-session-reader/src/session_questions/standing.rs`, `src/decisions/precedent.rs`, `src/decisions/attempts.rs`, `src/decisions/questions.rs`, `src/decisions/attest.rs`, `src/decisions/history.rs`, `src/decisions/fleet.rs`, `src/decisions/standing.rs`, `src/cli/decisions.rs`, plus tests beside them.
+
 ### Issue 3: feat(cli): add the program route to koto decisions answer
 
 **Complexity**: critical
