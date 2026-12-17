@@ -249,8 +249,10 @@ own settle by option with an accepted basis) and does not name the
 environment variable or suggest unsetting it.
 
 When no signal is present the decider's `Entering` is written in its
-existing shape with the values `Observed::from_env` yields, which for a
-program are empty strings. Those fields have no serde default in the
+existing shape with all three values empty. The program branch builds it
+directly rather than through `resolve()`, which would fill `session` with
+the recording session's name: the caller has no session, and the raiser
+the answer is recorded in is already named by where it sits. Those fields have no serde default in the
 reader crate, so leaving them out would stop the previous release parsing
 the entry (R11); written empty, they say exactly "a caller without agent
 signals".
@@ -291,8 +293,9 @@ already owns the `typed-question` marker it takes for a typed answer
 the option check, the ring of the raiser and its
 newest successor (R5), and the refusal codes for a missing argument or
 unknown id (R1). `--program` conflicts with `--prompt`, `--typed`, `--in`,
-`--text` and `--outcome`; `--option`, which today requires `--typed`, now
-requires `--typed` or `--program`. An older koto rejects the unknown flag
+`--text` and `--outcome`, and `--in`, which is `required = true` today,
+becomes `required_unless_present = "program"`; `--option`, which today
+requires `--typed`, now requires `--typed` or `--program`. An older koto rejects the unknown flag
 as a usage error and writes nothing.
 
 One settlement per need (R6) also needs a rule across routes. Today a
@@ -477,11 +480,14 @@ already exists.
   settlement calls it: the questions report in `koto next`, history's
   `reading()`, the entry JSON `koto decisions show` and `koto decisions
   list` print, the precedent and attempts reviews (which today hard-code
-  `verified`), and the run read `koto decisions raised`.
+  `verified`), and the run read `koto decisions raised`. Several reads key
+  on a prompt being present or on another helper rather than on
+  `verified_person`, so a search for that name misses them; each is named
+  here and switched too: the reader crate's session feed (`session_questions.rs` `in_effect`, which derives a reading only when a prompt is present, and its own `session_questions/standing.rs` `verified_in`), which is what a desktop client reads; `src/decisions/attest.rs` `person_verified` and its callers in `history.rs`, `questions.rs` and `fleet.rs`; `fleet.rs` `unverified_answers`, which skips any answer without a prompt; and `src/decisions/standing.rs` `entry_json`, which reads `verified` only when a prompt is present.
 - **Settle by option** (`handle_answer`, settled branch). `--option` is
-  accepted with `--outcome settled`; the settle takes the `typed-question`
-  marker before the raiser's lock, checks the label, copies label and
-  meaning, and keeps the session decider.
+  accepted with `--outcome settled`; under the `typed-question` marker
+  Phase 3 already makes the settle take, it checks the label, copies label
+  and meaning, and keeps the session decider.
 - **Answers after a counted settlement** (`handle_answer`, person branch).
   The closed-need refusal Decision 3 adds for needs with options.
 
@@ -583,6 +589,8 @@ Deliverables:
 - reader crate `decisions/questions.rs`, `decisions/body.rs`
 - `src/decisions/history.rs`, `src/decisions/standing.rs`, the precedent
   and attempts reviews, the questions report
+- `src/decisions/attest.rs`, `src/decisions/fleet.rs`
+- reader crate `session_questions.rs`, `session_questions/standing.rs`
 
 ### Phase 3: The program route
 
