@@ -1055,6 +1055,7 @@ fn an_untyped_questions_item_keeps_every_field_it_carried_before() {
         "anomalies": [], "key": null, "kind": "open", "links": [],
         "need_kind": "ask", "question": "what about old?", "raised_by": "lead",
         "raiser_ended": false, "unverified_answers": [], "waiting_on": "person:owner",
+        "raised_by_now": "lead", "waiting_on_now": "person:owner",
     });
     recorded_item["need"] = json!("decision");
     recorded_item["recipient"] = owner.clone();

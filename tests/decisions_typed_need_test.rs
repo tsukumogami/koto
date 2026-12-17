@@ -772,6 +772,8 @@ fn an_old_style_question_reads_as_an_ask_with_every_earlier_field_unchanged() {
         "machine",
         "age_seconds",
         "waiting_on",
+        "raised_by_now",
+        "waiting_on_now",
         "kind",
         "raiser_ended",
         "key",
