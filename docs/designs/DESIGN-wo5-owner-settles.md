@@ -564,7 +564,47 @@ Deliverables:
 
 ## Security Considerations
 
-Not written yet: a later /design phase replaces this line.
+**Input from the caller.** The route takes a handle, a label and a
+program's name. The label must equal an offered option byte for byte, so
+nothing new reaches storage through it. The name is stored and printed to
+owners and agents, so the name check refuses control characters (C0 and
+C1), bidirectional overrides and zero-width characters, and caps it at 128
+bytes. koto never interprets the name, uses it as a path or looks anything
+up by it.
+
+**Trust boundary.** Any process running as the user who owns the store can
+call the route, the same trust koto extends to every decision write. What
+is new is that such a caller, outside an agent session, closes a need
+waiting on a person with no harness evidence: that is the feature, and the
+owner ruled for simplicity over strength. An agent that clears both
+signal variables passes the check, and its settlement reads as the owner's
+through a program. This is the residual risk; the CLI guide states it, and
+the refusal message doesn't name the variables. A process with direct file
+access could forge a host-note line or an entry, but it can already forge
+an unsigned prompt answer and its note the same way, so the route opens no
+new path.
+
+**No stronger reading by accident.** A program-route entry always reports
+settled-by `person-program` and reading `program`, never `verified` or
+`attested`. `--program` conflicts with `--prompt` and `--typed`, and the
+shared `--surface` flag doesn't accept `program`, so no call can write a
+program answer that claims harness evidence. A name like "terminal" is
+shown only as the program's name.
+
+**Other machines.** A machine sharing a cloud bucket could write a program
+entry into a synced raiser, but another machine never counts it: counting
+needs this host's own note line. A remote entry, forged or real, reads
+only as an uncounted `person-program` entry and never closes a need here.
+
+**Data exposure.** The record adds the program's name and empty observed
+signal fields; no credential, token or environment value is stored, and a
+refusal names the signal's kind, not its value. Under the cloud backend
+the entry syncs like any decision. The name may reveal which tool the
+owner uses, which is low sensitivity.
+
+**Not applicable.** The design adds no dependency, downloads nothing and
+runs no external code, and koto reads no file or variable of any calling
+program.
 
 ## Consequences
 
