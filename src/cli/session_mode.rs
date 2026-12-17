@@ -100,7 +100,8 @@ pub enum ModeCommand {
     /// nothing; releasing a holder with no live lease exits 0. A program
     /// lease never touches a launch lease of the same name. An anchor keeps
     /// at most 16 live leases; a seventeenth holder exits 2 with
-    /// `invalid_value`.
+    /// `invalid_value`. `--for` with `--release` is `invalid_value` too,
+    /// since a release has no period.
     ///
     /// Refused inside an agent session with `other_session`.
     ///
@@ -252,7 +253,10 @@ pub fn handle(backend: &Backend, action: ModeCommand) -> Result<()> {
             period,
             release,
         } => (|| {
+            // Where it runs is judged before the values are, as for a
+            // read carrying caller values.
             let scope = crate::host_env::session_scope();
+            mode::refuse_inside(&scope, "a lease")?;
             if release {
                 if period.is_some() {
                     return Err(ModeError::InvalidValue(
@@ -272,11 +276,12 @@ pub fn handle(backend: &Backend, action: ModeCommand) -> Result<()> {
             at,
             label,
         } => (|| {
+            let scope = crate::host_env::session_scope();
+            mode::refuse_inside(&scope, "an activity report")?;
             let report = mode::ActivityReport {
                 at: mode::parse_time("--at", &at)?,
                 label,
             };
-            let scope = crate::host_env::session_scope();
             mode::report_activity(backend, &scope, &runner_id, &report, now)
         })(),
         ModeCommand::Get {

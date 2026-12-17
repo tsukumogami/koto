@@ -280,9 +280,11 @@ impl ModeFile {
     /// Take or renew `holder`'s program lease for `period` seconds from
     /// `now` (PRD R5). Call after [`ModeFile::settle`], so every lease left
     /// is live: a renewal replaces the holder's program lease, and a new
-    /// holder is refused when the anchor already keeps [`MAX_HOLDERS`].
-    /// Leases are keyed by (kind, holder), so a launch lease of the same
-    /// name is neither renewed nor counted as this holder's.
+    /// holder is refused when the anchor already keeps [`MAX_HOLDERS`]
+    /// live leases of either kind (the cap bounds the file, and a launch
+    /// lease is a holder like any other). Leases are keyed by (kind,
+    /// holder), so a launch lease of the same name is neither renewed nor
+    /// counted as this holder's.
     fn take_program_lease(
         &mut self,
         holder: &str,
@@ -812,10 +814,11 @@ enum Reach {
 }
 
 /// Run `change` on `runner_id`'s anchor file under its lock, then answer
-/// as a read right after would. A change that fails writes nothing. When the change ends launch leases, every
-/// older anchor of the chain holding a live one is locked too, newest
-/// first and each family once (the family lock isn't reentrant), before
-/// anything is written, so a lock that can't be taken leaves every file as
+/// as a read right after would. A change that fails writes nothing. When
+/// the change ends launch leases, every older anchor of the chain holding
+/// a live one is locked too, newest first and each family once (the
+/// family lock isn't reentrant), before anything is written, so a lock
+/// that can't be taken leaves every file as
 /// it was. A file the change leaves as it was isn't rewritten.
 fn write_locked<S, F>(
     store: &S,
@@ -1129,6 +1132,8 @@ pub struct CallerValues {
     pub activity: Option<ActivityReport>,
 }
 
+/// A record alone, so a caller with no activity to report passes its
+/// record as it did before activity existed.
 impl From<&CallerRecord> for CallerValues {
     fn from(record: &CallerRecord) -> Self {
         CallerValues {

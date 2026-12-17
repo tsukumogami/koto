@@ -625,3 +625,37 @@ fn session_mode_presence_writes_refused_inside_a_session() {
     assert_eq!(a["leases"], serde_json::json!([]));
     assert_eq!(a["activity"], Value::Null);
 }
+
+#[test]
+fn session_mode_presence_refusal_inside_comes_before_the_values() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let inside = [("CLAUDE_CODE_SESSION_ID", ID_A)];
+    for args in [
+        vec!["lease", ID_A, "--holder", "w", "--for", "1.5"],
+        vec!["lease", ID_A, "--holder", "w", "--release", "--for", "30"],
+        vec!["activity", ID_A, "--at", "now", "--label", "tty"],
+        vec!["get", ID_A, "--caller-active-at", "now"],
+    ] {
+        let out = env.mode(&args, &inside);
+        assert_eq!(
+            (out.code, error_code(&out)),
+            (2, "other_session"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn session_mode_seventeenth_holder_from_a_shell() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    for i in 0..16 {
+        let holder = format!("w{i}");
+        let out = env.mode(&["lease", ID_A, "--holder", &holder], &[]);
+        assert_eq!(out.code, 0, "{holder}: {}", out.json);
+    }
+    let out = env.mode(&["lease", ID_A, "--holder", "w16"], &[]);
+    assert_eq!((out.code, error_code(&out)), (2, "invalid_value"));
+    assert_eq!(env.get(ID_A)["leases"].as_array().unwrap().len(), 16);
+}
