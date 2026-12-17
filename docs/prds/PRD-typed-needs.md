@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Draft
+status: Accepted
 problem: |
   A koto session that wants something from the owner can only raise a
   question, so an answer owed, an action, a check of an assumption and a
@@ -21,7 +21,7 @@ upstream: docs/briefs/BRIEF-typed-needs.md
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
