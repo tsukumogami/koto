@@ -15,13 +15,14 @@ goals: |
   gave. An agent's settlement of the same kind of need reads as the agent's,
   an agent calling the program's route is refused, and an agent's own settle
   stays cheap and measured.
-upstream: docs/briefs/BRIEF-wo5-owner-settles.md
 motivating_context: |
   Typed needs (koto pull request 997) give needs a kind, options and a
   meaning per option, and leave the settle route for a program acting for
   the owner, and the record of who settled, to a later feature. A desktop
   app that shows the owner what waits on them needs that route to act on a
   click without starting an agent.
+absorbed:
+  - docs/briefs/BRIEF-wo5-owner-settles.md
 ---
 
 # PRD: Owner settles a need through a program
@@ -29,6 +30,42 @@ motivating_context: |
 ## Status
 
 Accepted
+
+Absorbed [BRIEF-wo5-owner-settles](docs/briefs/BRIEF-wo5-owner-settles.md); carried in Absorbed Brief.
+
+## Absorbed Brief
+
+Every route by which koto records a person's settlement runs through an
+agent's turn: a question-tool prompt or a typed reply in that agent's own
+session, checked against the harness record and signed with the machine's
+key. A program acting for the owner, such as a desktop app showing what
+waits on them or a script they run from a shell, has no such turn. It can't
+record the owner's answer, and a session's answer reads as an agent's. So a
+raiser woken by a settlement, a coordinator checking what the owner decided,
+or the owner auditing a run can't tell "the owner chose this" from "an agent
+chose this", and nothing stops an agent passing its own choice off as the
+owner's by taking a program's route.
+
+The outcome this feature exists for: the owner settles a need from whatever
+program they use, with no agent turn in between, and every later reader
+sees the owner settled it through a program, with the option and its
+meaning. The raiser reads it the same way however it was started. An agent
+taking the program's route doesn't get its choice recorded as the owner's,
+and an agent settling a need it may settle does so at a measured, bounded
+cost.
+
+The journeys that frame it, carried as the User Stories below: the owner
+clicks `done` in a desktop app on a dispatched worker's action need and the
+worker wakes; a developer settles a hand-started session's check need with
+`wrong` from a shell script; a worker settles its own ask on a basis the
+rules accept and reads as itself; a worker trying the program's route is
+refused with nothing written; the owner audits a run and finds the agents'
+settlements. The boundary, carried as the Requirements, Out of Scope and
+Decisions below: the route, its record and its reads are in, with three
+questions left to the design; the calling programs, the owner's window,
+strong proof of who settled, typed needs' own rules and permission grants
+are out. How a decision's decider is recorded today is in
+`docs/designs/current/DESIGN-decider-fallback.md`.
 
 ## Problem Statement
 
@@ -71,8 +108,8 @@ so in one call whose cost is bounded and measured.
 
 ## User Stories
 
-The brief's five journeys at requirements altitude, plus two readers the brief
-implies:
+The five framing journeys at requirements altitude, plus two readers they
+imply:
 
 1. As the owner using a desktop app, when a worker niwa dispatched raises an
    action need ("run the migration on staging", options `done` and
@@ -365,7 +402,7 @@ re-checked against R2, R3, R7 and R9 before this feature's work starts.
 
 ## Decisions and Trade-offs
 
-**Refuse an agent rather than record it as an agent.** The brief allows
+**Refuse an agent rather than record it as an agent.** The framing allows
 either. Recording it would let an agent's call close a need waiting on the
 owner under the program's name, which is the act the feature exists to keep
 apart. Refusal costs nothing for a real program and writes nothing to
