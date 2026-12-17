@@ -1,6 +1,6 @@
 ---
 schema: brief/v1
-status: Draft
+status: Accepted
 problem: |
   A stopped agent session looks the same from outside whatever it waits for:
   CI, a dispatched session, the owner's answer, the owner's next instruction,
@@ -17,7 +17,7 @@ outcome: |
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
@@ -149,16 +149,3 @@ second time.
   provides the marker; the templates adopt it afterwards.
 - How the owner's window shows waits. bunki reads the record; its display is
   bunki's work.
-
-## Open Questions
-
-- Who checks a wait on a pull request or a CI run as met, and whether koto does
-  any checking at all or only records.
-- How koto marks a wait over, given that it sees no turn start.
-- Whether a background task the session started itself is a kind of wait. The
-  harness wakes the session when the task ends, and niwa's session watch
-  leaves such a session alone until this is settled.
-- Whether a wake sent only to keep a session reachable leaves the wait as it
-  stood.
-
-None of these questions block the brief; the PRD and design settle them.
