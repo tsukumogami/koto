@@ -1,0 +1,132 @@
+---
+schema: plan/v2
+status: Active
+execution_mode: single-pr
+split_mode_source: none
+tracking_level: none
+upstream: docs/designs/DESIGN-declared-waits.md
+milestone: "Declared waits"
+step_count: 9
+---
+
+# PLAN: Declared waits
+
+## Status
+
+Active
+
+## Scope Summary
+
+This plan builds the declared-waits design: a koto session records what it is
+waiting on as `wait_recorded` and `wait_ended` events on its own log, and
+anyone can read whether that wait is still in effect and whether something is
+armed to wake the session. The agent declares and ends waits with `koto wait
+set` and `koto wait clear`, readers use `koto wait show` by session name or by
+harness session id, template states can carry a `wait:` marker, a plugin hook
+ends a wait when the session goes back to work, and a waited-on session's end
+or an answered need wakes the waiter.
+
+Everything lands in one pull request. Nothing is filed as an issue.
+
+## Decomposition Strategy
+
+Walking skeleton. Step 1 runs the whole record-and-read path once: `koto wait
+set` appends `wait_recorded`, `koto wait show` reads it through the reader
+crate's pure read as armed by its task signal, and the session's next evidence
+submission ends it as activity without any write of its own. It runs on one
+session with one `checks` item. Every later step adds one behaviour on top of
+that record: lookup by harness session id, full item validation, blocking marks
+and dialog binding, the tool-call hook, the template marker, the rings, the
+cost and parity checks, and the skills that teach agents to use it.
+
+## Steps
+
+### Step 1: an agent declares a wait, reads it as armed, and its next evidence ends it
+
+**Goal**: An agent running a koto session can declare what it is waiting for with `koto wait set`, read it back with `koto wait show`, and end it with `koto wait clear`. The path crosses from the CLI into the session's event log, which gains two new events, `wait_recorded` and `wait_ended`, and into the reader crate's pure read, `waits::read`. It runs on one session created with `koto init --from-stdin` and one `checks` item whose signal is a `task`. When the session next submits evidence with `koto next ... --with-data`, the read shows the wait as over with reason `activity`. That end is derived from the evidence event, and koto writes nothing extra to record it. Other kinds, lookup by harness id, the pointer and flag file, the hook, the template marker and rings all come in later steps.
+
+**Acceptance Criteria**:
+
+- [ ] On a session that has never declared a wait, `koto wait show <session> --format v1` exits 0 and prints JSON with `v` equal to 1, `armed` false, `reason` `none-declared`, and `wait` null.
+- [ ] `koto wait set <session> --items '[{"kind":"checks","ref":"<commit sha>","checks":["build"],"signal":{"kind":"task","id":"b7"}}]'` exits 0. A following `koto wait show <session> --format v1` prints `armed` true, `reason` `task`, `wait.source` `declared`, a non-empty `wait.id`, a `wait.recorded_at` timestamp, `wait.ended_at` null and `wait.ended_reason` null. It also prints one entry in `wait.items` whose `kind` is `checks`, whose `ref` and `checks` match what was given, whose `met` is `unknown`, and whose `signal` is `{"kind":"task","id":"b7"}`.
+- [ ] `--items @<file>` naming a file that holds the same JSON array gives the same `show` output as passing the array inline.
+- [ ] After `wait set`, the session's state file holds exactly one new `wait_recorded` line and no `wait_ended` line. Its header's `schema_version` is the same as on a session created before the set.
+- [ ] Running `koto wait show` several times, and running `koto next <session>` with no `--with-data`, leaves `show` reporting `armed` true, reason `task`, with `wait.ended_reason` still null. Reads don't end a wait.
+- [ ] After `koto next <session> --with-data '<evidence>'` succeeds, `koto wait show <session> --format v1` prints `armed` false, `reason` `none-declared`, `wait.ended_reason` `activity`, and a `wait.ended_at` equal to the evidence event's timestamp. The `wait` object is still present with its `id`, `source` and `items` unchanged. The state file gains no `wait_ended` line from that `koto next`.
+- [ ] `koto wait clear <session>` on an armed wait exits 0. `show` then prints `armed` false, `reason` `none-declared` and `wait.ended_reason` `cleared`, and the state file holds one `wait_ended` line for that wait's id.
+- [ ] `koto wait clear <session>` with no wait in effect, whether none was ever declared or the last one has already ended, exits 0, prints the same `show` output as before, and adds no line to the state file.
+- [ ] A second `koto wait set` while a wait is in effect exits 0, and `show` reports the new wait with a different `wait.id`, `armed` true and `ended_reason` null. The state file holds a `wait_ended` line with reason `replaced` for the first wait's id, written before the second `wait_recorded`.
+- [ ] Neither `wait set` nor `wait clear` counts as activity. A wait declared right after a clear, or right after a replace, still reads `armed` true until the session's next evidence.
+- [ ] A state-file line with type `wait_recorded` or `wait_ended`, parsed by a reader that lacks those variants (the unknown-type fallthrough the previous release uses), lands in `Unknown`, and every line after it in the log still parses.
+- [ ] `koto wait show` for a session name that doesn't exist exits 1 and prints `{"v":1,"error":{"code":"unknown_session",...}}` on stdout, with no `armed` field.
+
+**Check**: In a scratch directory with `HOME`, `KOTO_HOME` and `KOTO_SESSIONS_BASE` pointed inside it, pipe a two-state definition into `koto init wf --from-stdin`. The first state, `work`, accepts `verdict` as an enum of `again` and `finish`, goes back to `work` on `again` and to a terminal `done` on `finish`. Run `koto wait show wf --format v1` and see `armed` false, reason `none-declared`. Run `koto wait set wf --items` with one `checks` item (a fixed commit sha, `checks: ["build"]`, signal `{"kind":"task","id":"b7"}`), then `koto wait show wf --format v1`, and see `armed: true`, `reason: "task"`, the item's `met` as `unknown`, and `wait.ended_reason: null`. Run `koto next wf --with-data '{"verdict":"again"}'`, run `koto wait show wf --format v1` again, and see `armed: false` with `wait.ended_reason: "activity"`. Then run `wait set`, `wait set` again and `wait clear`, reading `show` after each, and see `replaced` recorded for the first wait and `cleared` for the second. The new integration test file runs the same sequence, plus the none-declared, idempotent-clear, unknown-session and unknown-type cases, through `cargo test --test wait_cli_test`. The reader crate's `cargo test` covers the event round-trip and the `Unknown` fallthrough.
+
+**Dependencies**: None
+
+**Files**: `koto-session-reader/src/engine/types.rs`, `koto-session-reader/src/waits.rs`, `src/cli/wait.rs`, `src/cli/mod.rs`, `tests/wait_cli_test.rs`
+
+### Step 2: a reader holding only the harness session id finds the wait, and tells errors from answers
+
+**Goal**: niwa and bunki know only the harness session id. A wait recorded with `KOTO_ANCHOR` set can be found from that id through one pointer key on the root anchor, the hook gets a flag file it can test cheaply, and the hidden `koto wait touch` ends the wait and removes the flag. Every failure the read can hit comes back as an error object with its own code and exit, so a reader never mistakes a broken store for an empty answer.
+
+**Acceptance Criteria**:
+
+- [ ] With `KOTO_ANCHOR=anchor-h1`, after `koto wait set work-x --items '<checks item>'`, `koto wait show work-x --format v1` prints a `wait` whose record carries `harness_session: "h1"`, and `koto wait show --harness-session h1 --format v1` exits 0 and prints the same `session`, `wait.id`, `armed` and `reason` as the read by name.
+- [ ] With `KOTO_ANCHOR=anchor-h1-s2` (a successor anchor), the same `set` makes `koto context get anchor-h1 koto/wait/pointer` return a value naming `work-x` and the wait's sequence, and `koto context get anchor-h1-s2 koto/wait/pointer` finds no key; `show --harness-session h1` returns the wait.
+- [ ] After that `set`, `<koto home>/waits/h1` exists as a regular file with mode 0600, and `<koto home>/waits` has mode 0700.
+- [ ] When `<koto home>/waits/h1` is a planted symlink to another file before `set`, `set` does not write through it: the symlink's target is byte-for-byte unchanged afterward.
+- [ ] When the pointer on `anchor-h1` names a sequence whose record's `harness_session` is not `h1` (or names a sequence holding no wait record), `show --harness-session h1` exits 3 and stdout is exactly one JSON object `{"v":1,"error":{"code":"store_unreadable","message":...}}` with no `armed`, `reason` or `wait` field.
+- [ ] For a harness id whose anchor `anchor-h2` exists but holds no pointer, `show --harness-session h2` exits 0 with `armed: false`, `reason: "none-declared"` and `wait: null`.
+- [ ] For a harness id with no anchor, `show --harness-session nobody` exits 1 and prints the error object with `code: "no_anchor"` and a message naming `nobody`.
+- [ ] `show --harness-session 'bad/id'` (failing the id pattern) exits 1 with `code: "no_anchor"` and creates nothing under `<koto home>/waits`.
+- [ ] `koto wait show no-such-session` exits 1 and prints the error object with `code: "unknown_session"`.
+- [ ] With `KOTO_ANCHOR` set to `anchor-` followed by an id failing the pattern (for example 129 characters, or one holding `.`), `set` exits 0, `show work-x` reads the new wait, no `koto/wait/pointer` key is written on any anchor, and no file appears under `<koto home>/waits`.
+- [ ] With a wait in effect recorded under `h1`, `koto wait touch --harness-session h1` exits 0, prints nothing on stdout, removes `<koto home>/waits/h1`, and `show work-x` then reads `ended_reason: "activity"` with `ended_at` set and `armed: false`.
+- [ ] Run a second time with the wait already ended, `touch --harness-session h1` exits 0 and the log gains no second `wait_ended` event.
+- [ ] When the pointer on `anchor-h1` points at a wait whose `harness_session` is `h9`, `touch --harness-session h1` exits 0, the wait still reads in effect (`ended_at: null`), and `<koto home>/waits/h1` is gone.
+- [ ] When the session the pointer names can't be read (its log made unparseable), `touch --harness-session h1` exits 0 and `<koto home>/waits/h1` is gone.
+- [ ] `touch --harness-session 'bad/id'` exits 0 and changes no file under the koto home.
+- [ ] `koto wait clear work-x` exits 0 and `<koto home>/waits/h1` is gone afterward.
+- [ ] A second `set work-x` under `KOTO_ANCHOR=anchor-h1` that replaces the wait in effect leaves the old wait's `wait_ended` event reading `replaced`, `show --harness-session h1` returning the new `wait.id`, and `<koto home>/waits/h1` present for the new wait.
+
+**Check**: Run `cargo test --test wait_cli_test` and see the pointer, harness_session mismatch, no-anchor exit, malformed id, and touch-removes-flag cases pass by name. Then walk through it by hand with a scratch home: `export KOTO_HOME=$(mktemp -d)`, `koto session anchor open --harness-session demo-1 --source startup`, create `work-x` as in Step 1's check, `KOTO_ANCHOR=anchor-demo-1 koto wait set work-x --items @items.json` with Step 1's checks item and task signal, then compare `koto wait show work-x --format v1` with `koto wait show --harness-session demo-1 --format v1` and see the same `wait.id`, `armed` and `reason`. `stat -c '%a %n' "$KOTO_HOME/waits" "$KOTO_HOME/waits/demo-1"` shows `700` and `600`. `koto wait touch --harness-session demo-1; echo $?` prints `0`, the flag file is gone, and the read by name shows `ended_reason: "activity"`. `koto wait show --harness-session nobody; echo $?` prints the `no_anchor` error object and `1`.
+
+**Dependencies**: Step 1
+
+**Files**: `src/cli/wait.rs`, `tests/wait_cli_test.rs`
+
+### Step 3: every item kind is accepted or refused as the PRD says, and the read computes each armed reason
+
+`koto wait set` accepts the seven kinds and three signals, refuses bad kinds, unresolved targets, oversize or control-character input and credentials in `ref` with exit 2, and `koto wait show` reports every armed reason in PRD R9's table.
+
+### Step 4: the read marks each open need blocking or not, and binds a tagged dialog to its need
+
+`koto wait show` lists each open need with `blocking` and `dialog_tag`, and `--dialog-text` returns `dialog_need` only for the named session's own blocking need.
+
+### Step 5: any tool call that isn't exempt ends the wait through the plugin hook
+
+The every-tool hook ends a declared wait on an Edit, a Read or a non-koto shell call, leaves it standing on an inert koto call or the question tool, and starts no koto process when no flag exists.
+
+### Step 6: a template state marked with wait records the wait on entry and ends it on leaving
+
+A state carrying a `wait:` marker records its wait on entry and on staying ticks, keeps a declared wait on a tick that only looks, and ends with `transition` on leaving or `session-ended` at a terminal state, while unmarked templates compile byte-identical.
+
+### Step 7: a waited-on session's end, or an answered need, wakes the waiter
+
+A named session's terminal tick rings a waiter whose current wait still names it, `children: true` waits are rung by each child, and an answered need rings the session waiting on it.
+
+### Step 8: the read stays fast on a large session and gives the same answer through the reader crate
+
+A wait read over a 10,000-event session stays within the PRD's cost bound, and the reader crate's read returns the same answer as `koto wait show`.
+
+### Step 9: an agent guided by the koto skills declares its wait before it stops, and a template author marks waiting states
+
+With the koto-user, koto-author and koto-adhoc skills loaded, an agent ending its turn on a PR, a child or a need runs `koto wait set` last, an author writes a `wait:` marker, and the skill evals and the CLI guide show it.
+
+## Implementation Sequence
+
+The steps run in order. Steps 4 and 5 need only the earlier read and lookup
+work, so either can go beside step 6 once step 3 is done. The plan's owner
+details step 3 after step 2's work reaches its terminal, and each later step
+the same way, in a commit that touches only this plan.
