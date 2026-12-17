@@ -1,0 +1,184 @@
+---
+schema: plan/v1
+status: Active
+execution_mode: single-pr
+split_mode_source: none
+tracking_level: none
+upstream: docs/designs/DESIGN-wo5-owner-settles.md
+milestone: "Owner settles a need through a program"
+issue_count: 6
+---
+
+# PLAN: Owner settles a need through a program
+
+## Status
+
+Active
+
+## Scope Summary
+
+A program acting for the owner settles an open typed need with `koto
+decisions answer <raiser> <id> --by person:<handle> --program <name>
+--option <label>`. koto refuses the call from an agent session, records the
+settlement in the raiser and counts it on this host, and every read reports
+who settled: `person`, `person-program` or `session`. The raiser's own
+settle gains `--option`, with its cost asserted in the release suite. All
+six issues land in koto; none needs a change in another repository. Issue 1
+can start now; the rest wait on koto pull request 997 (typed needs).
+
+## Decomposition Strategy
+
+**Horizontal.** The design changes existing code along stable layers (the
+decider shape, the reader's counting predicate, the CLI write path, the
+cost tests, the docs and skills), and its own phases already order them, so
+issues follow those layers rather than a stubbed end-to-end slice. The
+first end-to-end behaviour arrives with Issue 3. The work lands in one pull
+request; the cost cases are split from the settle change so each can be
+reviewed on its own.
+
+## Issue Outlines
+
+### Issue 1: feat(decisions): add the shared agent-caller test and the program field on the person decider
+
+**Complexity**: testable
+
+**Goal**: Add `Observed::agent_signal()` as koto's one definition of "this call comes from an agent session", rebuild the `decider_missing` check on it, and add the optional `program` field and the `program` surface value to the person decider.
+
+**Acceptance Criteria**:
+
+- [ ] `Observed::agent_signal() -> Option<&'static str>` exists and returns `Some("harness")` when `harness` is set, `Some("anchor")` when only `anchor` is set, and `None` when neither is set. When both are set it returns `"harness"` (harness is checked first).
+- [ ] Unit tests cover the PRD's R8 cases through `Observed::from_env` or a hand-built `Observed`: a valid harness identifier gives `harness`; a store-held anchor with no harness identifier gives `anchor`; a harness identifier that is empty, or is `abc def`, gives no signal; an anchor variable naming an anchor the store doesn't hold gives no signal.
+- [ ] `KOTO_AGENT_ID` and `KOTO_RUN_MODE` alone, with neither signal, give `None`; a test shows this.
+- [ ] The `decider_missing` check in `resolve()` calls `agent_signal()` rather than testing `harness` and `anchor` itself, and every existing `resolve()` test passes unchanged: with `--by` absent and no signal it still refuses `decider_missing`, and with either signal it still resolves the session decider.
+- [ ] `Decider::Person` gains `program: Option<String>`, serialized with `skip_serializing_if = "Option::is_none"` and `#[serde(default)]`. A person decider with no program serializes byte-for-byte as it does today, which an existing fixture or test asserts.
+- [ ] A person decider with `surface: "program"` and `program: "<name>"` round-trips through serialize and parse with both values intact.
+- [ ] A fixture entry carrying the new field and `surface: "program"` is parsed by the previous release's reader shape (a decider type without the field, no `deny_unknown_fields`), and the test checks it parses without error and yields no `Person` verified answer.
+- [ ] The shared `--surface` flag still refuses `program`: `koto decisions record --by person:<handle> --surface program` exits 2 and writes nothing, so only the later program route can write that surface.
+- [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass, and the `doc_names` test passes.
+- [ ] Must deliver: `Observed::agent_signal()` with the `harness` and `anchor` return values (required by <<ISSUE:3>>).
+- [ ] Must deliver: `Decider::Person.program` and the `program` surface value in the reader crate, with the old-reader fixture (required by <<ISSUE:2>>, which counts and reports on them, and <<ISSUE:3>>, which writes them).
+
+**Dependencies**: None. This does not need koto PR 997.
+
+### Issue 2: refactor(decisions): split counting a person's answer from reporting who settled
+
+**Complexity**: testable
+
+**Goal**: Split "does a person's answer count" from "who does a read say settled" by adding `counts_as_person` and `settled_by` in the reader crate and switching every counting and reporting site to them, with no new write path.
+
+**Acceptance Criteria**:
+
+- [ ] `counts_as_person(index, backend, answer)` exists in the reader crate's `decisions/questions.rs` and replaces every call to `verified_person` at the counting sites: `judge_closing`, `person_answer_held`, `settle_basis`, `verified_held`, `person_in_effect`, `person_winner`, `gone_question_answer`, and the callers in `src/decisions/precedent.rs`, `src/decisions/attempts.rs` and `src/decisions/questions.rs`. `grep verified_person` finds no caller outside the predicate itself.
+- [ ] `counts_as_person` returns true for a verified prompt answer exactly as `verified_person` did, and for an `answered` answer with surface `program`, an option and no prompt only when this host's `koto-verified-here` note has a matching line. It returns false for the same entry with no note line, with a prompt present, with outcome other than `answered`, or with a session decider.
+- [ ] `settled_by(entry)` returns `person` with reading `verified` or `attested` for a prompt or typed answer, `person-program` with reading `program` and the program's name for a program answer, and `session` for a session's answer or settle. A program answer never yields `person` or a verified or attested reading, whatever its program name (for example `terminal`).
+- [ ] The questions report in `koto next`, history's `reading()`, the entry JSON of `koto decisions show` and `koto decisions list`, the precedent and attempts reviews, and `koto decisions raised` all take settled-by and reading from `settled_by`; the hard-coded `verified` readings in them are gone.
+- [ ] `koto decisions list --decider person` includes `person-program` entries, each carrying its `settled_by`; `--decider session` includes neither person value. Tested on a hand-built fixture.
+- [ ] For a hand-built program-answer fixture with a note line, a need waiting on a person reads closed in `judge_closing`, counts toward the limit of twenty, is accepted as a settle basis, and keeps its raiser through cleanup. With the note line removed, the need reads open and the entry reads `person-program`, not counted.
+- [ ] The existing test suite passes with no edits to existing assertions (`cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`), showing prompt and typed answers behave as before.
+- [ ] Must deliver: `counts_as_person` and `settled_by` public in the reader crate, usable from `src/cli/decisions.rs` (required by <<ISSUE:3>>).
+
+**Dependencies**: Blocked by <<ISSUE:1>> (the `program` field on the person decider). Also requires koto PR 997 (typed needs) merged.
+
+### Issue 3: feat(cli): add the program route to koto decisions answer
+
+**Complexity**: critical
+
+**Goal**: Add `--program <name>` to `koto decisions answer` so a caller with no agent signal settles an open need by option, recorded as the owner's act through a program and refused for any agent caller.
+
+**Acceptance Criteria**:
+
+- [ ] A stand-in program with neither agent signal settles an open ask raised by a session with a workflow in one command; `koto decisions show` reports closed, settled-by `person-program`, handle, program name, option, the need's meaning and a time no earlier than the command's start.
+- [ ] The same stand-in settles an action need raised by a session with no workflow; `koto decisions raised <session>` reports state `settled`, the option, meaning `done`, settled-by `person-program` and the program name.
+- [ ] A need raised by a niwa-dispatched worker (its `NIWA_` variables, a dispatcher anchor variable, unattended run mode) and one raised by a hand-started session are each settled by the same command; the two records differ only in session name and id, need id and identity, and times. The record is identical with every `NIWA_` variable set and unset.
+- [ ] A missing label, an unknown raiser and an unknown need id each exit 2 with the store byte-identical before and after.
+- [ ] Exit 2 with the store unchanged for each of: an unoffered label; the offered label in different case; the offered label with a trailing space; a need with no options; a closed need; a withdrawn need; a need waiting on a session; a need waiting on another person; a handle differing only in case. The error names the field at fault.
+- [ ] Passing a meaning to the route is a usage error (exit 2). `--program` conflicts with `--prompt`, `--typed`, `--in`, `--text` and `--outcome`; `--option` accepts `--typed` or `--program`.
+- [ ] One need of each kind (ask, action, check, review) and each `need` value (decision, credential, reserved-step) is settled through the route.
+- [ ] Names of 129 bytes, empty, holding a newline, U+202E, U+200B, U+2028, a tag character, or all whitespace are refused on field `program` with the store unchanged; a 128-byte name is accepted and read back byte for byte.
+- [ ] With a valid harness identifier the route exits 2 with `field` `harness`; with an anchor the store holds and no harness identifier, `field` `anchor`; both messages name the person-answer route and the raiser's own settle, and neither names an environment variable. Nothing is written and the need stays open. Harness identifier empty or `abc def`, or an anchor the store lacks, settles.
+- [ ] After the settle of an ask, the raiser's terminal tick isn't held, the owner gate doesn't list it, a raiser at the limit of twenty can raise one more, and a raiser's settle citing it as basis is accepted.
+- [ ] The raiser and its newest successor past a supersede fence are rung; the answer is written into the successor in that case. A raiser with no wake reads the settlement in `koto decisions raised`; a cleanup run afterwards doesn't remove the raiser.
+- [ ] Two simultaneous program settles of one need, and one program settle against the raiser's settle, each leave exactly one recorded settlement and one closed-need refusal, over 20 repetitions of each pair. A second program settle, and a raiser's settle after a program settle, are refused as closed on field `id` with the store unchanged.
+- [ ] For a need with options, a later prompt or typed answer after a counted settlement is refused as closed; a plain question keeps the replacement rule.
+- [ ] The three sites that assumed an `answered` answer never sits in the asker's session (the handler's top refusal, `holds_of`, `gone_question_answer`) each have a test.
+- [ ] On a fresh home with no `koto owner trust` and no configuration file, the route settles a need and `koto decisions raised` reports it, under the local backend and the cloud backend's test double. The previous release lists the session without an unreadable entry and reads the need open.
+- [ ] Must deliver: the `typed-question` marker taken on the raiser's settle, in the route's order, with the settle's behaviour otherwise unchanged (required by <<ISSUE:4>>).
+- [ ] Must deliver: the route's success output and a store holding a counted program answer, reusable as fixtures for the timing cases (required by <<ISSUE:5>>), and the final flag, refusal fields and success shape (required by <<ISSUE:6>>).
+- [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo test --test doc_names` pass.
+
+**Dependencies**: Blocked by <<ISSUE:1>>, <<ISSUE:2>>. Also needs koto pull request 997 (typed needs) merged.
+
+### Issue 4: feat(cli): let the raiser settle a need by option
+
+**Complexity**: testable
+
+**Goal**: Let a raising session settle its own decision need by option with `--option <label>`, recording the option and the need's meaning under the session decider, so an agent's settle reads `session` and shares the program route's check and one-settlement guard.
+
+**Acceptance Criteria**:
+
+- [ ] `koto decisions answer <raiser> <id> --in <raiser> --outcome settled --basis <session>:<id> --option <label>` settles a decision need with an accepted basis; `koto decisions show` reports settled-by `session`, the option, the meaning the need gives for it, and the cited basis.
+- [ ] The settle is refused with exit 2 and the store byte-identical before and after for: a label the need doesn't offer; the offered label with different case; the offered label with a trailing space; free text on a need that has options; a need waiting on a credential; a need waiting on a reserved step; a basis citing an answer by a person other than the one the need waits on; a basis the existing rule rejects; and a closed need.
+- [ ] The settle takes the same `typed-question <identity>` marker as the program route, before the raiser's lock and in the same order, and re-checks under it that the need has no settlement.
+- [ ] Two settles of one need started at once (the raiser's settle against the raiser's settle, and the raiser's settle against a program-route settle) each end with exactly one recorded settlement and the other refused as a closed need; the test repeats each pair 20 times.
+- [ ] A counted program-route settlement of another need with the same label is accepted as the basis of a raiser's settle by option.
+- [ ] Existing behavior is unchanged for a settle with no `--option` (free text, basis rule, output shape); the existing decisions tests still pass.
+- [ ] `koto decisions raised <raiser>` reports state `settled`, the option and the meaning for a need settled this way, from the same fields it reads for a program-route settlement.
+- [ ] `--option` on the settle has the same output shape as before plus the option and meaning; one invocation prints one JSON object.
+- [ ] Must deliver: the settle by option as a single invocation printing one JSON object, so its time and output size can be asserted (required by <<ISSUE:5>>).
+- [ ] Must deliver: the settle's behavior, flags and refusals final, so the CLI guide and skills describe what ships (required by <<ISSUE:6>>).
+- [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo test --test doc_names` pass.
+
+**Dependencies**: Blocked by <<ISSUE:3>> (the option check, the meaning copy, the `typed-question` marker handling and the closed-need refusal it adds).
+
+### Issue 5: test(decisions): bound the cost of an agent's settle and the program route
+
+**Complexity**: testable
+
+**Goal**: Add release-build cases to `tests/questions_cost.rs` that bound the time and output size of an agent's settle by option and of a program-route settle.
+
+**Acceptance Criteria**:
+
+- [ ] A case builds a 100-session store in two trees with 200 open needs and runs the raiser's settle (`--outcome settled --basis <session>:<id> --option <label>`) three times in a row, each within 2 seconds in a release build.
+- [ ] A case runs one settle by option on the existing 1,000-session store within 5 seconds in a release build.
+- [ ] The same two cases time a program-route settle (`koto decisions answer` with `--program`) against the same 2 second and 5 second bounds.
+- [ ] Every timed run asserts standard output is at most 4096 bytes and is one JSON object.
+- [ ] Each run also checks the result: the need reads as settled in `koto decisions raised`, with the option label and meaning the run passed, and the open count drops by one. A settle that fails fast with an error does not pass.
+- [ ] Time bounds are asserted only when `RELEASE` is true; a debug build runs the same cases on the reduced store and checks results and the 4 KiB size only.
+- [ ] The cases run under the local backend, with the cleared-environment list the file already uses.
+- [ ] `scripts/ci/release-suites.list` still runs `questions_cost` in the `retention-cost` entry, last, with `--release`; the comment above the entry mentions the settle and program-route cases.
+- [ ] `cargo test --release --test questions_cost` and `cargo test --test questions_cost` pass, and `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean.
+- [ ] The file's header comment lists the new cases and their bounds.
+
+**Dependencies**: Blocked by <<ISSUE:3>> (the program route), <<ISSUE:4>> (settle by option).
+
+### Issue 6: docs(decisions): document the program route and update the koto skills
+
+**Complexity**: simple
+
+**Goal**: Document the program route and the raiser's settle by option in the CLI guide, state the route's limits, and bring the koto-user, koto-adhoc and koto-author skills in line with the new flag, settled-by values and agent refusal.
+
+**Acceptance Criteria**:
+
+- [ ] `docs/guides/cli-usage.md` under `decisions answer` documents the route `koto decisions answer <raiser> <id> --by person:<handle> --program <name> --option <label>`, the flags it conflicts with (`--prompt`, `--typed`, `--in`, `--text`, `--outcome`), the name rule (1 to 128 bytes, no control, bidirectional or zero-width characters), and the refusal fields (`harness`, `anchor`, `program`, `option`, `by`, `id`).
+- [ ] The same guide section states the three R15 limits in plain sentences: a `person-program` settlement records that a caller without agent signals settled the need for the person; it carries no harness evidence; it does not stop an agent that removes the agent signals from its own environment. A check that greps the section for each of the three statements finds all three.
+- [ ] The guide states the residual risk as the design words it: the boundary is "a caller that carries neither signal", which includes a harness that sets no session id, a sandbox that strips it, and an install without koto-skills.
+- [ ] The guide documents the reach limit (counts on the recording host only; another machine reads it as an uncounted `person-program` entry and the need as open), that a counted settlement makes a later prompt or typed answer to a need with options refuse as closed, and the raiser's settle by option with `--option`.
+- [ ] The guide's reads documentation lists the settled-by values `person`, `person-program` and `session`, the reading `program`, and that `koto decisions list --decider person` includes `person-program` entries and `--decider session` does not.
+- [ ] `plugins/koto-skills/skills/koto-user/`, `koto-adhoc/` and `koto-author/` each get a recorded assessment of the two maintenance questions (broken contracts, new surface). koto-user and koto-adhoc gain the `--program` flag, the settled-by values and the agent refusal (an agent is refused on field `harness` or `anchor` and uses a prompt or typed answer, or its own settle by option with an accepted basis); koto-author is updated where it describes person answers.
+- [ ] Each skill's `evals/evals.json` gains at least one eval covering the new surface (an agent must not call the program route; a program route call reads as `person-program`), and `scripts/run-evals.sh koto-user`, `koto-adhoc` and `koto-author` each exit 0 with every eval graded.
+- [ ] `cargo test --test doc_names` passes with no new entry in `tests/doc_names.allow`.
+- [ ] The PR description carries the eval results table in the format CLAUDE.md gives.
+
+**Dependencies**: Blocked by <<ISSUE:3>>, <<ISSUE:4>>
+
+## Implementation Sequence
+
+**Critical path:** Issue 1, then Issue 2, then Issue 3, then Issue 4, then
+Issues 5 and 6. Each layer builds on the one before, and all six land in
+one pull request, so the path orders commits rather than merges.
+
+**Parallelization:** Issue 1 needs nothing from koto pull request 997 and
+can start at once. Issue 2 starts when 997 has merged. Once Issue 4 is
+done, Issues 5 and 6 can be worked in parallel.
+
+**Recommended order:** 1, 2, 3, 4, then 5 and 6.
