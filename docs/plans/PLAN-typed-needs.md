@@ -131,7 +131,22 @@ suites.
 
 ### Step 5: the release suite fails when the scoped read or the needs read passes its time bound
 
-`tests/needs_cost.rs` (2 s) and the `--person --at` case in `tests/questions_cost.rs` (5 s) run in the release suites, with a fake-bucket test showing a stalled child in `unread`.
+**Goal**: The cost the design states for the needs reads is enforced in release builds. A new `tests/needs_cost.rs` builds, through the binary, a store of two unrelated 50-session trees holding 200 open needs each (all four kinds plus untyped questions, waiting on `person:owner`, some answered by option, some withdrawn) and times three consecutive runs of `koto decisions open --person owner --at <root>` against 2 seconds, checking each run lists the intended count. It also times `koto decisions raised <session>` (step 4's read) on a session of that store holding needs in every state, against the same 2-second bound, checking the count and states. `tests/questions_cost.rs` adds the `--person --at` form against its existing 5-second bound at 1,000 sessions. Debug builds run the same code on a smaller store and check counts only, as the sibling cost tests do. Under the cloud backend against `support/fake_s3.rs`, a child whose bucket read stalls is named in the scoped read's `unread` while the reachable needs still list, and the read returns within the existing deadlines.
+
+**Acceptance Criteria**:
+- [ ] `tests/needs_cost.rs` times the scoped read three times in a row on the two-tree store and fails when any run passes 2 s in a release build; each run lists exactly the intended items and only the reading tree's needs.
+- [ ] The same test times `koto decisions raised` on a session of the store against 2 s and checks its count and each need's `state`.
+- [ ] `tests/questions_cost.rs` times `decisions open --person owner --at <top coordinator>` on its 1,000-session store against 5 s and checks the count.
+- [ ] The two-tree store holds one run past twenty open needs (planted, since the write path refuses the twenty-first), and every timed scoped read lists it in `limits` with its count while still listing every item.
+- [ ] Debug builds run both on a smaller store and assert counts only.
+- [ ] A fake-bucket test shows a stalled child named in `unread` while the reachable needs still list.
+- [ ] `scripts/ci/release-suites.list` builds `needs_cost` in `release-test-binaries` and runs it in the release suite beside `questions_cost`.
+
+**Check**: Run `cargo test --release --test needs_cost -- --nocapture` and `cargo test --release --test questions_cost -- --nocapture` and see each timed read print a time under its bound and the tests pass; run the fake-bucket test and see the stalled child in `unread` with the reachable needs listed; run `cargo test` and see the debug runs pass.
+
+**Dependencies**: Step 4
+
+**Files**: `tests/needs_cost.rs`, `tests/questions_cost.rs`, `scripts/ci/release-suites.list`, the fake-bucket test file (`tests/fleet_tree_read_test.rs` or a new one beside it)
 
 ### Step 6: an ask reaches a person only with a tied attempt and its context, problem, question, recommendation and alternatives
 
