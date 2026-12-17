@@ -440,10 +440,16 @@ everywhere else in this design. It has two parts, and a raise must meet both.
   justifies it. The first option is the recommendation, and the rest are
   its alternatives. For a typed need these parts live in the need file
   (`context`, `problem`, and `reason` on each option, beside `label` and
-  `meaning`), and koto writes them into the packet it builds. For an untyped
-  ask they are read from the referenced packet. A missing or empty part
-  exits 2 with code `ask_incomplete`, naming the part (for example
-  `options[1].reason`), and writes nothing.
+  `meaning`), and koto writes them into the packet it builds. An untyped
+  ask must reference a packet through its `packet` subject, and its parts
+  are read from that packet. shirabe records the `escalate` first and
+  writes the packet with `decisions content write` right after, so the
+  check runs where the content arrives: at the raise when the packet is
+  already stored, and otherwise at the `content write` that stores it,
+  which refuses content missing a part for an ask addressed to a person. A
+  missing or empty part exits 2 with code `ask_incomplete`, naming the part
+  (for example `options[1].reason`, or `subject.packet` for an untyped ask
+  with no packet), and writes nothing.
 
 Two exemptions, each for a stated reason:
 
@@ -453,9 +459,10 @@ Two exemptions, each for a stated reason:
   recipient, each of which this rule checks. A coordinator answering a
   worker is itself running the decision procedure, and forcing a shaped
   packet on every hop would only tax agents with no gain for the person.
-- **Non-choices.** An `action` need, and an untyped `escalate` carrying
-  shirabe's `need` subject field (a credential, or a step only the owner
-  can take), are exempt from the tied attempt, because there is nothing to
+- **Non-choices.** An `action` need, and an untyped `escalate` whose
+  shirabe `need` subject field names something other than `decision` (a
+  credential, or a step only the owner can take; shirabe sets `decision`
+  on every question it raises), are exempt from the tied attempt, because there is nothing to
   decide. shirabe's procedure already raises these with no attempt. They
   still need the shaped parts, since the person still picks how it goes.
   `check` and `review` needs ask the person to confirm a judgment the
