@@ -96,6 +96,10 @@ only to keep it reachable, I want that wake to leave the session's wait as it
 stood, so that a check for unarmed stops doesn't see a stop that never
 happened.
 
+**A program reads by harness session.** As niwa or bunki, which know a session
+by its harness session id and not by a koto session name, I want to read its
+wait by that id, so that I don't have to know which koto session it drives.
+
 ## Requirements
 
 ### Functional
@@ -104,55 +108,75 @@ happened.
 
 - **R1. Declare.** A session records its wait with one koto command. A wait
   names one or more items. Each item has a kind from R4 and the target that kind
-  requires. The command can be run by any koto session, including the anchor of
-  a harness session that drives no workflow.
+  requires. Any koto session can declare, including the anchor of a harness
+  session that drives no workflow. A session declares only its own wait; a
+  declaration aimed at another session is refused.
 - **R2. One current wait.** A session has at most one wait in effect. Declaring
-  a new wait replaces the one in effect, and the replaced wait reads as over,
-  with the replacing declaration as the reason.
+  a new wait replaces the one in effect, which reads as over with reason
+  `replaced`.
 - **R3. Clear.** A session ends its own wait with one koto command, and the wait
-  reads as over with that reason.
+  reads as over with reason `cleared`. Clearing when no wait is in effect
+  succeeds and changes nothing.
 
 **Kinds and what ends them**
 
 - **R4. First-release kinds.** koto accepts exactly these item kinds, and
   refuses any other at declaration with an error naming the accepted set:
 
-  | Kind | Target | What ends it |
-  |------|--------|--------------|
-  | `checks` | a pull request or commit, plus the names of the checks | the checks finishing |
-  | `session` | one or more koto sessions | each named session reaching a terminal state |
-  | `need` | one or more typed needs, by identity | each need being settled or withdrawn |
-  | `event` | a one-line description of an outside event | the event happening |
-  | `time` | a timestamp | the time passing |
-  | `task` | a background task the session started, by the harness's task id | the task ending |
-  | `next-instruction` | none | the owner's next message to the session |
+  | Kind | Target | Met when |
+  |------|--------|----------|
+  | `checks` | a pull request or commit, plus the names of the checks | the checks finish |
+  | `session` | one or more koto sessions | each named session reaches a terminal state |
+  | `need` | one or more open typed needs the declaring session raised, by identity | each need is settled or withdrawn |
+  | `event` | a one-line description of an outside event | the event happens |
+  | `time` | a timestamp | the time passes |
+  | `task` | a background task the session started, by the harness's task id | the task ends |
+  | `next-instruction` | none | the owner sends the session a message |
 
+  A missing or malformed target is refused with an error naming the item.
   `next-instruction` can't be combined with another item.
-- **R5. Items koto can check.** For `session`, `need` and `time` items, the read
-  reports whether each item is met, from koto's own records and clock. For
-  `checks`, `event` and `task` items it reports `unknown`: koto doesn't query
-  CI providers or the harness.
-- **R6. Targets resolve.** A `session` item naming a session koto can't find,
-  and a `need` item naming a need koto can't resolve or that is already settled
-  or withdrawn, are refused at declaration.
+- **R5. Met state.** Each item reads `met` as `true`, `false` or `unknown`.
+  `session`, `need` and `time` items read `true` or `false` from koto's own
+  records and clock. `checks`, `event`, `task` and `next-instruction` items read
+  `unknown`: koto doesn't query CI providers or the harness. `unknown` counts as
+  unmet everywhere in this document.
+- **R6. Targets resolve.** A `session` item naming a session koto can't find is
+  refused. A `need` item naming a need koto can't resolve, one already settled or
+  withdrawn, or one another session raised, is refused. A `session` item already
+  terminal and a `time` item already past are accepted and read as met. koto
+  doesn't validate a `task` id.
 
 **Armed and unarmed**
 
-- **R7. Signals.** A declaration can name, per item, what will signal the
+- **R7. Named signals.** A declaration can name, per item, what will signal the
   session when that item is met: `task` (a background task the session started,
   which the harness wakes it on), `schedule` (a scheduled wake the session set),
-  or `watcher` (a named outside program). The declaration records the signal as
-  given; koto doesn't verify it.
-- **R8. Signals koto provides.** A `session` item is signalled by koto: when a
-  session named in a wait reaches a terminal state, koto rings the waiting
-  session's wake signal. A `need` item is signalled by koto through the ring
-  that settling a need already sends the raiser. A `task` item is signalled by
-  the harness. A `next-instruction` wait is signalled by the owner's message.
-  These items need no signal named.
-- **R9. Armed.** A wait in effect is armed when at least one of its unmet items
-  has a signal under R7 or R8. A session with no wait in effect, and a session
-  whose wait has no such item, read as unarmed. The read gives the reason in
-  closed words: `none-declared`, `no-signal`, or the signal that arms it.
+  or `watcher` with a name (an outside program). koto records the signal as
+  given and doesn't verify it.
+- **R8. Built-in signals.** Some items are signalled without a named signal:
+  - `session`: when a session named in a wait reaches a terminal state, koto
+    rings the waiting session's wake signal.
+  - `need`: settling or withdrawing the need rings the raiser, which R4 makes the
+    waiting session.
+  - `task`: the harness wakes the session when its task ends.
+  - `next-instruction`: the owner's message is the signal.
+- **R9. Armed.** A wait in effect is armed when at least one unmet item has a
+  signal under R7 or R8. The read gives `armed` as true or false and one reason
+  from this closed set:
+
+  | Reason | armed | When |
+  |--------|-------|------|
+  | `none-declared` | false | no wait is in effect |
+  | `no-signal` | false | no unmet item has a signal |
+  | `all-met` | false | every item reads `met: true` |
+  | `koto` | true | an unmet `session` or `need` item |
+  | `task` | true | an unmet `task` item, or an unmet item whose named signal is `task` |
+  | `schedule` | true | an unmet item whose named signal is `schedule` |
+  | `watcher` | true | an unmet item whose named signal is `watcher` |
+  | `owner` | true | a `next-instruction` wait |
+
+  When several reasons apply, the first in table order among the armed rows
+  wins.
 
 **Typed needs: blocking and non-blocking**
 
@@ -160,125 +184,198 @@ happened.
   wait in effect on the session that raised it names it in a `need` item, and
   non-blocking otherwise. No separate mark is stored.
 - **R11. Moving between the two.** Declaring a wait that names a need the
-  session raised earlier makes that need blocking from that point; a wait that
+  session raised earlier makes that need blocking from that point. A wait that
   stops naming it, or the wait's end, makes it non-blocking again.
 - **R12. Needs in the read.** The read of a session lists every open typed need
   it raised, each with its identity, its need kind, and its blocking mark.
 
 **Next instruction**
 
-- **R13. A value, not a question.** Declaring a `next-instruction` wait creates
-  no decision, raises no need, adds nothing to the owner's open list or to the
-  run's limit on questions to a person, and doesn't hold any gate.
+- **R13. A value, not a question.** Declaring a `next-instruction` wait writes
+  no decision and raises no need. It adds nothing to the owner's open list or to
+  the run's count of questions to a person, and no gate evaluation (the open
+  question hold, the owner gate, or any template gate) reads it.
 
 **Template marker**
 
 - **R14. State declares a wait.** A workflow template can mark a state with the
-  wait it represents, using the kinds in R4. Targets can come from the session's
-  variables, its context, or the children the state dispatched.
+  wait it represents: the items, their targets and their named signals, using
+  R4 and R7. Targets can come from the session's variables, its context, or the
+  children the state dispatched.
 - **R15. Recorded on entry, refreshed on ticks.** Entering a marked state
-  records that wait for the session, and every `koto next` that leaves the
-  session in that state records it again. Neither needs an agent step beyond the
-  tick.
-- **R16. Leaving ends it.** Leaving a marked state ends the wait it recorded,
-  with the transition as the reason.
-- **R17. Compile check.** A template whose marker names a kind outside R4, or
-  omits a target the kind requires, fails to compile with an error naming the
-  state.
+  records that wait for the session, with the state as its source. Every
+  `koto next` that leaves the session in that state records it again, replacing
+  what is in effect, unless the agent declared a wait of its own since the
+  session entered the state; that declaration stays. A tick that errors records
+  nothing.
+- **R16. Leaving ends it.** Leaving a marked state, by a transition or a rewind,
+  ends the wait it recorded with reason `transition`.
+- **R17. Compile check.** A template whose marker names a kind outside R4, a
+  signal outside R7, or omits a target the kind requires, fails to compile with
+  an error naming the state.
 - **R18. Unmarked templates unchanged.** A template that uses no marker compiles
   to the same output, and hashes the same, as before this feature.
 
 **Marking a wait over**
 
-- **R19. Back at work.** A wait in effect reads as over from the session's first
-  action after it was recorded. An action is a koto write by that session (a
-  tick, a context write, a decision, a new declaration) or a tool call by the
-  harness session the koto plugin's hooks observe. The over record carries the
-  time and the reason in closed words.
+- **R19. Back at work.** A wait in effect reads as over, with reason `activity`,
+  from the session's first action after it was recorded. An action is either:
+  - a koto write by that session other than one that records or clears a wait
+    (so a declaration, a clear, and a tick that records under R15 aren't
+    actions), or
+  - a tool call by the harness session, observed by the koto plugin's hooks,
+    that doesn't run koto. koto commands are judged by the first rule only.
+
+  Read-only koto commands, including the read in R22, are not actions.
 - **R20. Turns that act on nothing.** A turn in which the session makes no tool
   call and no koto write leaves the wait in effect, unchanged. A wake sent only
   to keep the session reachable is such a turn.
-- **R21. Background task.** A background task the session started is a wait
-  item (`task`) and a signal (R7). A session that stops while its own task runs
-  and declares a wait naming the task reads as armed.
+- **R21. Session ends.** When the waiting session reaches a terminal state, its
+  wait reads as over with reason `session-ended`.
+- **R22. Over reasons.** A wait ends with exactly one reason from this closed
+  set: `replaced` (R2), `cleared` (R3), `transition` (R16), `activity` (R19),
+  `session-ended` (R21). A wait whose items are all met stays in effect, armed
+  false with reason `all-met`, until one of these ends it. Nothing expires a
+  wait by time.
+- **R23. Background task.** A background task the session started is both an
+  item kind (`task`) and a signal (R7). A session that stops while its own task
+  runs and declares a wait naming the task reads as armed.
 
 **The read**
 
-- **R22. Read by session.** One koto command returns, for a named koto session,
-  whether a wait is in effect, its items with their met state, its signals,
-  whether it is armed and why, when and how it was recorded (declared, or the
-  template state that recorded it), when and why it ended if it did, and the
-  needs list from R12.
-- **R23. Read by harness session.** The same read accepts a harness session id
-  and returns the wait of the koto session that harness session last recorded a
-  wait on, following the anchor's successors.
-- **R24. Machine-readable.** The read has a JSON form with a version field.
+- **R24. Read by session.** One koto command returns, for a named koto session:
+  whether a wait is in effect; its items with their met state; their signals;
+  `armed` and its reason; when it was recorded and its source (`declared`, or
+  the template state that recorded it); when and why it ended, if it did; and
+  the needs list from R12. An unknown session name is an error naming it.
+- **R25. Read by harness session.** The same read accepts a harness session id.
+  It returns the wait of the koto session that harness session most recently
+  recorded a wait on, across every anchor koto opened for that harness session.
+  A harness session id that recorded no wait reads as no wait in effect, reason
+  `none-declared`. One koto has no anchor for is an error naming it.
+- **R26. Machine-readable.** The read has a JSON form with a version field.
   Fields are only added within a version.
 
 ### Non-functional
 
-- **R25. Local and fast.** The read touches only the local koto store, makes no
+- **R27. Local and fast.** The read touches only the local koto store, makes no
   network call, and returns in under 1 second for a session with 10,000 events.
-- **R26. Shared reader.** A program that links koto's shared reader crate can
-  compute the same read as the command, without running koto.
-- **R27. Additive storage.** Existing sessions read as having no wait in effect,
-  existing event logs stay readable by older koto, and no schema version
-  changes.
-- **R28. Cheap on every tool call.** The work R19 adds to a tool call costs no
-  more than one file read when the session has no wait in effect.
+- **R28. Shared reader.** A program that links koto's shared reader crate (the
+  read-only library koto already publishes for other tools) computes the same
+  read as the command, given the same current time.
+- **R29. Additive storage.** Sessions created before this feature read as no wait
+  in effect. The event log's schema version stays at its current value, and the
+  previous koto release reads a log holding wait records without error.
+- **R30. Cheap on every tool call.** When the session has no wait in effect, the
+  plugin hook adds at most one file-system call to each tool call.
+- **R31. Skills.** The koto-user, koto-author and koto-adhoc skills document
+  declaring, clearing and reading a wait, the template marker, and that a
+  declaration must be the session's last act before it stops.
 
 ## Acceptance Criteria
 
+Declaring, replacing, clearing
+
 - [ ] A session declares a wait with a `checks` item and a `task` signal; the
-      read shows the item, the signal, `armed: true` with reason `task`, and the
-      declaration as its source. (R1, R7, R9, R22)
+      read shows the item with `met: unknown`, the signal, `armed: true` with
+      reason `task`, and source `declared`. (R1, R5, R7, R9, R24)
+- [ ] An anchor with no workflow declares an `event` item with a `watcher`
+      signal named `ci-bot`; the read shows `armed: true`, reason `watcher`, and
+      the watcher's name. (R1, R4, R7)
+- [ ] A declaration aimed at another session is refused. (R1)
 - [ ] Declaring a second wait makes the first read as over with reason
-      `replaced`; clearing makes the second read as over with reason
-      `cleared`. (R2, R3)
+      `replaced`; clearing makes the second read as over with reason `cleared`;
+      clearing again exits 0 and changes nothing. (R2, R3, R22)
 - [ ] Declaring an item of kind `nap` is refused with an error listing the seven
-      accepted kinds; `next-instruction` combined with a `time` item is
-      refused. (R4)
+      accepted kinds; a `time` item with no timestamp is refused naming the
+      item; `next-instruction` combined with a `time` item is refused. (R4)
 - [ ] A `session` item naming a missing session is refused; a `need` item naming
-      a settled need is refused. (R6)
-- [ ] A wait on a `time` item reads `met: false` before its timestamp and
-      `met: true` after; a `checks` item reads `met: unknown`. (R5)
-- [ ] A session with no wait reads `armed: false`, reason `none-declared`. A
-      session whose only item is `checks` with no signal reads `armed: false`,
-      reason `no-signal`. (R9)
+      a settled need, and one naming another session's open need, are refused. A
+      `session` item naming an already terminal session is accepted and reads
+      `met: true`. (R6)
+
+Met state and armed
+
+- [ ] A `time` item reads `met: false` before its timestamp and `met: true`
+      after; a `need` item reads `met: false`, then `met: true` once the need is
+      answered; a `session` item reads `met: true` once the session finishes.
+      (R5)
+- [ ] A session with no wait reads `armed: false`, reason `none-declared`. A wait
+      whose only item is `checks` with no signal reads `armed: false`, reason
+      `no-signal`. A wait whose only item is a past `time` reads `armed: false`,
+      reason `all-met`, and stays in effect. (R9, R22)
+- [ ] A `time` item with a `schedule` signal reads armed with reason
+      `schedule`. A wait whose only item is a `task` reads armed with reason
+      `task`. (R7, R9, R23)
+- [ ] A wait on a `session` item reads armed with reason `koto`; when the named
+      session finishes, the waiting session's wake file gains a line. A wait on
+      a `need` item: answering the need adds a line to the waiting session's
+      wake file. (R8)
+
+Blocking needs and next instruction
+
+- [ ] A session raises need A and later need B, then declares a wait on B: the
+      read lists A and B with identity and need kind, B blocking and A
+      non-blocking. Declaring a wait on A and B makes A blocking too. Clearing
+      the wait makes both non-blocking. (R10, R11, R12)
+- [ ] A `next-instruction` wait reads as that value with `met: unknown`, armed
+      with reason `owner`. After it, the owner's `decisions open --person` list,
+      the run's person count, and the session's decisions are unchanged, and a
+      `koto next` on the session reports no gate held by it. (R13)
+
+Template marker
+
 - [ ] A throwaway template state marked as waiting on the session it dispatched:
       after `koto next` enters it, the read shows the wait with that state as its
-      source, and the agent ran no other command. When the dispatched session
-      finishes, the waiting session's wake signal is rung. (R8, R14, R15)
-- [ ] Ticking again in the marked state after a context write ended the wait
-      records it again; transitioning out ends it with reason `transition`.
-      (R15, R16, R19)
-- [ ] A template marker with an unknown kind fails to compile naming the state;
-      an existing template without markers compiles to a byte-identical output.
-      (R17, R18)
-- [ ] A session raises need A and later need B, then declares a wait on B: the
-      read lists B as blocking and A as non-blocking. Declaring a wait on A and B
-      makes A blocking too. Clearing the wait makes both non-blocking. (R10, R11,
-      R12)
-- [ ] A `next-instruction` wait reads as that value, armed with reason
-      `owner`; the owner's open list and the run's person limit are unchanged,
-      and no decision was written. (R13)
-- [ ] After a wait is declared, a koto context write by the session makes the
-      next read show the wait over with reason `activity`; in a separate run, a
-      tool call observed by the plugin hook does the same. (R19)
-- [ ] A turn that makes no tool call and no koto write, such as a keep-alive
-      wake, leaves the read unchanged. (R20)
-- [ ] A wait whose only item is a `task` reads armed with reason `task`. (R21)
+      source, and the agent ran no other command. (R14, R15)
+- [ ] A marked state whose `checks` target comes from a template variable
+      records the variable's value as the target. (R14)
+- [ ] In a marked state, a context write ends the wait with reason `activity`;
+      the next `koto next` that stays in the state records it again. An agent
+      declaration made in the state survives the next tick. Transitioning out
+      ends the wait with reason `transition`. (R15, R16, R19)
+- [ ] A marker with an unknown kind, one with an unknown signal, and one missing
+      a required target each fail to compile with an error naming the state.
+      (R17)
+- [ ] Every template under `plugins/` and the test fixtures compiles to
+      byte-identical output and the same hash as on the main branch before this
+      feature. (R18)
+
+Over
+
+- [ ] With the plugin hook installed, a session declares a wait through the CLI
+      in a Bash tool call; the next read shows it still in effect. A following
+      non-koto Bash tool call makes the next read show it over with reason
+      `activity`. (R19)
+- [ ] After a wait is declared, `koto context add` by the session makes the next
+      read show it over with reason `activity`; running the read itself, or
+      `koto status`, does not. (R19)
+- [ ] Two reads with no hook invocation and no koto write by the session between
+      them return the same wait, unchanged. (R20)
+- [ ] A waiting session that reaches a terminal state reads its wait as over
+      with reason `session-ended`. (R21)
+
+The read
+
+- [ ] The read of an unknown session name exits non-zero naming it. (R24)
 - [ ] The read by harness session id returns the same wait as the read by the
-      koto session name it resolves to, including after an anchor successor.
-      (R23)
-- [ ] The read's JSON carries a version field; a session created before this
-      feature reads as no wait in effect. (R24, R27)
-- [ ] The read of a session with 10,000 events returns in under 1 second on the
-      CI runner, with networking disabled. (R25)
-- [ ] A test linking only the shared reader crate computes a read equal to the
-      command's JSON. (R26)
-- [ ] With no wait in effect, the hook's added work on a tool call is at most
-      one file read, shown by a test that counts it. (R28)
+      koto session name it resolves to, including when the wait was recorded on
+      an earlier anchor of that harness session than the current one. A harness
+      session id with anchors and no wait reads `none-declared`; an id with no
+      anchor exits non-zero naming it. (R25)
+- [ ] The read's JSON carries a version field. (R26)
+- [ ] A benchmark test reads a session with 10,000 events, with networking
+      disabled, and its median over five runs is under 1 second. (R27)
+- [ ] A test linking only the shared reader crate, given the same current time,
+      computes a read equal to the command's JSON. (R28)
+- [ ] A session created by the previous koto release reads as no wait in effect;
+      the schema version in a log holding wait records equals the current one;
+      the previous koto release reads that log without error. (R29)
+- [ ] A test counts file-system calls the hook makes on a tool call with no wait
+      in effect, before and after this feature; the difference is at most one.
+      (R30)
+- [ ] The three koto skills cover declaring, clearing, reading, the marker, and
+      declaring last; their evals pass. (R31)
 
 ## Out of Scope
 
@@ -289,6 +386,8 @@ happened.
   into a turn for the harness session is a wake path built on this record.
 - **Checking CI or outside events for the session.** koto records `checks` and
   `event` items and their named signal; it doesn't poll a CI provider.
+- **Expiring stale waits.** A wait stays in effect until R22 ends it; nothing
+  times it out.
 - **Sessions cut off by a usage limit, a failed request or a dead process.**
   They didn't end their turn, so they declared nothing; niwa's session watch
   owns them.
@@ -310,11 +409,14 @@ happened.
 - R19's tool-call path needs the koto plugin's hooks in the harness session. A
   session without them ends its wait only by a koto write, so one that goes
   back to work without touching koto keeps reading as waiting.
-- A session that declares its wait and then makes another tool call before its
-  turn ends has ended that wait by R19, and reads as unarmed. Declaring must be
-  the last act of the turn; the koto skills say so.
+- A session that declares its wait and then makes another non-koto tool call
+  before its turn ends has ended that wait by R19, and reads as unarmed.
+  Declaring must be the last act of the turn (R31).
 - Armed means at least one unmet item has a signal. A session woken by one item
   while another is still unmet has to declare again before it stops.
+- `next-instruction` ends by R19 like any other wait: koto doesn't tell the
+  owner's message apart from another program's wake, only whether the session
+  then acted.
 
 ## Decisions and Trade-offs
 
@@ -328,7 +430,7 @@ raiser's wait too; R12 puts both in one read.
 
 **koto doesn't check pull request or CI waits as met.** The alternatives were
 koto polling the CI provider on reads, or a koto-side watcher. Either puts a
-network call and provider credentials into koto's read path, which R25 rules
+network call and provider credentials into koto's read path, which R27 rules
 out and which the readers' time budgets (niwa asks within seconds, bunki within
 three) can't absorb. The session, or the program it names as the signal,
 watches the checks; koto records what is watched and by whom.
