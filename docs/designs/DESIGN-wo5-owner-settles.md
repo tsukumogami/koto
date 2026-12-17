@@ -341,7 +341,7 @@ The cost bound needs no new mechanism. The settle is already one
 invocation printing one JSON object of a few hundred bytes. The release
 suite's `retention-cost` entry runs `tests/questions_cost.rs` alone on the
 release runner in a release build. Two cases join it: a 100-session store
-in ten hierarchies with 200 open needs, where three consecutive settles
+in two trees with 200 open needs, where three consecutive settles
 each finish within 2 seconds, and the existing 1,000-session store, where
 one settle finishes within 5 seconds; both check standard output is at
 most 4 KiB, and the same cases time the program route (R12, R13).
