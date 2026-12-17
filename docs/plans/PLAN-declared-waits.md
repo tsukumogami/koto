@@ -69,7 +69,7 @@ cost and parity checks, and the skills that teach agents to use it.
 
 ### Step 2: a reader holding only the harness session id finds the wait, and tells errors from answers
 
-**Goal**: niwa and bunki know only the harness session id. A wait recorded with `KOTO_ANCHOR` set can be found from that id through one pointer key on the root anchor, the hook gets a flag file it can test cheaply, and the hidden `koto wait touch` ends the wait and removes the flag. Every failure the read can hit comes back as an error object with its own code and exit, so a reader never mistakes a broken store for an empty answer.
+**Goal**: niwa and bunki know only the harness session id. A wait recorded with `KOTO_ANCHOR` set can be found from that id through one pointer key on the root anchor, the hook gets a flag file it can test cheaply, and the hidden `koto wait touch` ends the wait and removes the flag. Every failure the read can hit comes back as an error object with its own code and exit, so a reader never mistakes a broken store for an empty answer. Step 1 already put `harness_session` and `activity_hook` on the `wait_recorded` payload, but `wait set` always writes them as absent and `unseen`, and the read's `wait` object doesn't print `harness_session` yet: this step fills both from `KOTO_ANCHOR` and the hook stamp and adds `harness_session` to the read. The error codes come from the shared `ReadRefusal` in `src/cli/read_error.rs`, which main already ships (`UnknownSession`, `NoAnchor`, `StoreUnreadable`, exits 1, 1, 3); this step uses it and defines no refusal of its own. Whether the root anchor exists, is absent or can't be read comes from `chain::session_presence` in `src/decisions/chain.rs` (also on main), so `no_anchor` and `store_unreadable` are told apart by that one call.
 
 **Acceptance Criteria**:
 
@@ -81,7 +81,7 @@ cost and parity checks, and the skills that teach agents to use it.
 - [ ] For a harness id whose anchor `anchor-h2` exists but holds no pointer, `show --harness-session h2` exits 0 with `armed: false`, `reason: "none-declared"` and `wait: null`.
 - [ ] For a harness id with no anchor, `show --harness-session nobody` exits 1 and prints the error object with `code: "no_anchor"` and a message naming `nobody`.
 - [ ] `show --harness-session 'bad/id'` (failing the id pattern) exits 1 with `code: "no_anchor"` and creates nothing under `<koto home>/waits`.
-- [ ] `koto wait show no-such-session` exits 1 and prints the error object with `code: "unknown_session"`.
+- [ ] `koto wait show no-such-session` still exits 1 and prints the error object with `code: "unknown_session"`, as Step 1 shipped it.
 - [ ] With `KOTO_ANCHOR` set to `anchor-` followed by an id failing the pattern (for example 129 characters, or one holding `.`), `set` exits 0, `show work-x` reads the new wait, no `koto/wait/pointer` key is written on any anchor, and no file appears under `<koto home>/waits`.
 - [ ] With a wait in effect recorded under `h1`, `koto wait touch --harness-session h1` exits 0, prints nothing on stdout, removes `<koto home>/waits/h1`, and `show work-x` then reads `ended_reason: "activity"` with `ended_at` set and `armed: false`.
 - [ ] Run a second time with the wait already ended, `touch --harness-session h1` exits 0 and the log gains no second `wait_ended` event.
@@ -91,12 +91,13 @@ cost and parity checks, and the skills that teach agents to use it.
 - [ ] `koto wait clear work-x` exits 0 and `<koto home>/waits/h1` is gone afterward.
 - [ ] With `KOTO_ANCHOR=anchor-h1` and no file `<koto home>/waits/h1.hook`, `set work-x` records a wait that `show work-x --format v1` reads with `wait.activity_hook: "unseen"`. After `<koto home>/waits/h1.hook` is written (as the hook writes it), a second `set` reads `activity_hook: "seen"`. A stamp whose modification time is more than 60 seconds old reads `unseen`, and a `set` with no `KOTO_ANCHOR` reads `unseen` whatever stamps exist.
 - [ ] A second `set work-x` under `KOTO_ANCHOR=anchor-h1` that replaces the wait in effect leaves the old wait's `wait_ended` event reading `replaced`, `show --harness-session h1` returning the new `wait.id`, and `<koto home>/waits/h1` present for the new wait.
+- [ ] `koto wait show --harness-session` is classified read-only in `src/cli/store_guard.rs`, like `wait show <name>`, and `koto wait touch` takes the write guard.
 
-**Check**: Run `cargo test --test wait_cli_test` and see the pointer, harness_session mismatch, no-anchor exit, malformed id, and touch-removes-flag cases pass by name. Then walk through it by hand with a scratch home: `export KOTO_HOME=$(mktemp -d)`, `koto session anchor open --harness-session demo-1 --source startup`, create `work-x` as in Step 1's check, `KOTO_ANCHOR=anchor-demo-1 koto wait set work-x --items @items.json` with Step 1's checks item and task signal, then compare `koto wait show work-x --format v1` with `koto wait show --harness-session demo-1 --format v1` and see the same `wait.id`, `armed` and `reason`. `stat -c '%a %n' "$KOTO_HOME/waits" "$KOTO_HOME/waits/demo-1"` shows `700` and `600`. `koto wait touch --harness-session demo-1; echo $?` prints `0`, the flag file is gone, and the read by name shows `ended_reason: "activity"`. `koto wait show --harness-session nobody; echo $?` prints the `no_anchor` error object and `1`.
+**Check**: Run `cargo test --test wait_cli_test` and see the pointer, harness_session mismatch, no-anchor exit, malformed id, and touch-removes-flag cases pass by name, with Step 1's cases still passing. Then walk through it by hand with a scratch home: `export KOTO_HOME=$(mktemp -d)`, `koto session anchor open --harness-session demo-1 --source startup`, create `work-x` as in Step 1's check, `KOTO_ANCHOR=anchor-demo-1 koto wait set work-x --items @items.json` with Step 1's checks item and task signal, then compare `koto wait show work-x --format v1` with `koto wait show --harness-session demo-1 --format v1` and see the same `wait.id`, `armed` and `reason`. `stat -c '%a %n' "$KOTO_HOME/waits" "$KOTO_HOME/waits/demo-1"` shows `700` and `600`. `koto wait touch --harness-session demo-1; echo $?` prints `0`, the flag file is gone, and the read by name shows `ended_reason: "activity"`. `koto wait show --harness-session nobody; echo $?` prints the `no_anchor` error object and `1`.
 
 **Dependencies**: Step 1
 
-**Files**: `src/cli/wait.rs`, `tests/wait_cli_test.rs`
+**Files**: `src/cli/wait.rs`, `src/cli/store_guard.rs`, `koto-session-reader/src/waits.rs`, `tests/wait_cli_test.rs` (using `src/cli/read_error.rs` and `src/decisions/chain.rs` as they are on main)
 
 ### Step 3: every item kind is accepted or refused as the PRD says, and the read computes each armed reason
 
