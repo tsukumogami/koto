@@ -1,0 +1,106 @@
+---
+schema: plan/v2
+status: Active
+execution_mode: single-pr
+split_mode_source: none
+tracking_level: none
+upstream: docs/designs/DESIGN-typed-needs.md
+milestone: "Typed needs"
+step_count: 5
+---
+
+# PLAN: Typed needs
+
+## Status
+
+Active
+
+## Scope Summary
+
+Typed needs ride on escalate questions: a session raises an ask, action, check
+or review need with options and their meanings, settles by option with the
+meaning copied onto the answer, and keeps working. Only asks hold the
+open-question hold and the owner gate, the scoped read
+`koto decisions open --person owner --at <session>` carries the need fields and
+a `limits` list under a time bound the release suite enforces, and a new
+`koto decisions raised` lets any session read its own run's needs.
+
+## Decomposition Strategy
+
+Walking skeleton. Step 1 takes one ask need with `yes`/`no` options from the
+raise through `--need-file`, through the packet koto writes and the owner's
+scoped read, to an answer by option and the raiser's next `koto next`, where
+the copied meaning shows. Step 2 adds the counting rules that let non-ask needs
+leave the tick and the gate alone. The outlines then widen the scoped read and
+add `limits`, add the run read, and put the time bounds into the release
+suites.
+
+## Steps
+
+### Step 1: an owner sees a typed ask with its options and settles it by option, and the raiser reads the meaning
+
+**Goal**: Open the whole path one typed need travels, end to end, on a single input: one `ask` need addressed to `person:owner` whose options are `yes` (meaning `confirmed`) and `no` (meaning `declined`). The path runs from the raise (`koto decisions record <raiser> --kind escalate --subject question=... --subject text=... --subject recipient=person:owner --need-file need.json`) to the packet koto writes from the need, then to the owner's scoped read (`koto decisions open --person owner --at <session>`), then to the owner's answer by option (`koto decisions answer <raiser> <id> --in <answerer> --by person:owner` with `--typed ... --digest ... --option no` or `--prompt ...`), and ends at the raiser's next `koto next` `questions` element. Each link is only as wide as this one need requires. The refusals that guard this path ship with it, and a question stored before this change still reads as it did.
+
+**Acceptance Criteria**:
+
+- [ ] Starting from an empty store, `koto decisions record <raiser> --kind escalate --subject question="Ship the default?" --subject text="..." --subject recipient=person:owner --need-file need.json`, where `need.json` is `{"need_kind": "ask", "options": [{"label": "yes", "meaning": "confirmed"}, {"label": "no", "meaning": "declined"}]}`, exits 0 and returns the new decision's id. The raiser's next `koto next` advances exactly as it would have without the raise.
+- [ ] `--need-file -` reads the same need from standard input and records the same need as the file form.
+- [ ] After the raise, `koto decisions show` on the need prints `need_kind: ask` and both options with their meanings. The packet the subject points at holds the question and each option's label and meaning, so koto built the packet without the raiser calling `koto decisions content`.
+- [ ] `koto decisions open --person owner --at <session>` lists the need as one item with `need_kind: "ask"` and `options` equal to `[{"label": "yes", "meaning": "confirmed"}, {"label": "no", "meaning": "declined"}]`. Every field the item carried before this change keeps its name and value, the item's existing `kind` field still reads `open`, and the output keeps its top-level `{v, items, unread}` shape.
+- [ ] The owner answers through `--typed <harness>/<turn> --digest sha256:<hex> --option no` and the command exits 0. In a separate run, answering through `--prompt <harness>/<call>/<position>` with the prompt's choice `no` gives the same result. Either way, `koto decisions show` on the answer prints `option: no`, `meaning: declined`, and `text` equal to `no`.
+- [ ] After the answer, the raiser's next `koto next` returns a `questions` element for the need carrying its existing fields plus `need_kind: "ask"`, `option: "no"` and `meaning: "declined"`.
+- [ ] Answering with `--option maybe`, a label the need doesn't offer, exits 2. The message names the offered labels, and `koto decisions open --person owner --at <session>` still lists the need as open.
+- [ ] On the need with options, answers through `--typed ... --words "<text>"`, `--typed ... --words-file <path>` and `--by session --text "no"` each exit 2 with `invalid_decision` on field `option`, and none of them records an answer: the need stays open in the scoped read.
+- [ ] Answering a need id that doesn't exist still exits with the existing `decision_not_found` refusal.
+- [ ] `koto decisions record ... --kind escalate --subject need_kind=ask` and `... --subject options=...` without `--need-file` each exit 2 with a message pointing at `--need-file`. Neither writes anything; the store stays empty.
+- [ ] A typed raise that also passes `--subject packet=sha256:<hex>` exits 2 on field `subject.packet` and writes nothing.
+- [ ] A need file whose second option carries a meaning outside the kind's allowed set, for example `"meaning": "done"` on an `ask`, exits 2 with `invalid_decision` on field `subject.options[1].meaning` and writes nothing. A meaning outside `confirmed`, `declined`, `overturned` and `done` is refused the same way.
+- [ ] A question raised and stored the old way, with no `need_kind` and no `--need-file`, appears in `koto decisions open --person owner --at <session>` and in `koto decisions show` with every field it carried before unchanged, and reads as `need_kind: "ask"`. A plain-text answer to it (`--typed ... --words`, or `--text` from a session) still records and still reaches the raiser's `koto next` `questions` element as before, with no `option` or `meaning`.
+
+**Check**: Run `cargo test --test decisions_typed_need_test`. It must pass, and its walkthrough test must start from an empty store and raise the `yes`/`no` ask with `--need-file`. The test then reads `koto decisions open --person owner --at <session>` and sees `need_kind: "ask"` with the two options and their meanings, answers with `--typed ... --option no`, ticks the raiser with `koto next`, and asserts that the `questions` element carries `need_kind: "ask"`, `option: "no"` and `meaning: "declined"`. The same file's refusal tests must pass, each asserting its exit code, error field and an unchanged store. To check by hand, run the same command sequence against a fresh `KOTO_HOME` with the `need.json` above and look for the same fields in each command's output.
+
+**Dependencies**: None
+
+**Files**: `src/decisions/body.rs`, `koto-session-reader/src/decisions/body.rs`, `koto-session-reader/src/decisions/questions.rs`, `src/cli/decisions.rs`, `src/decisions/prompt.rs`, `src/decisions/fleet.rs`, `src/decisions/questions.rs`, `src/decisions/standing.rs`, `tests/decisions_typed_need_test.rs`
+
+### Step 2: action, check and review needs leave the terminal tick and owner gate alone and show in other_needs
+
+**Goal**: Only `ask` needs hold a raiser at its terminal tick and fail the owner gate. Open `action`, `check` and `review` needs still list in the reads and still keep their raiser from being cleaned up, and the gate verdict names them in a new `other_needs` list so a passing gate doesn't read as "nothing waits on the person". The limit of twenty open needs waiting on a person keeps counting every kind, and its refusal says "open needs". A stored need whose `need_kind` isn't one of the four (or that carries a kind on a non-person recipient) is treated as `ask` and flagged in `anomalies`, so a bad record fails closed into the hold and the gate.
+
+**Acceptance Criteria**:
+
+- [ ] A session whose only open needs are an `action`, a `check` and a `review` to the owner reaches its terminal tick with the same `retention` output as a session with no open needs (`{"retained": false}`), with no `open_question` reason and no `open_questions` list.
+- [ ] Adding one open `ask` to that session makes its terminal tick report `retention.reason: "open_question"` with `open_questions` listing exactly that ask's identity, and none of the action, check or review identities.
+- [ ] A session with an older untyped question (no `need_kind`) still gets `retention.reason: "open_question"` at its terminal tick, as it does today.
+- [ ] `koto decisions open --person owner --at <session> --gate` over a tree whose only open needs are action, check and review needs prints `pass: true` with an empty `open` list, and its `pass`, `open`, `closed` and `unknown` fields equal those of the same tree with no needs at all.
+- [ ] The same gate verdict carries an `other_needs` list with one entry per open action, check or review need, each giving the item's `identity` and `need_kind`; with no such needs, `other_needs` is an empty list.
+- [ ] Adding one open `ask` to that tree turns the gate verdict to `pass: false` with exactly that ask in `open`, while `other_needs` still names the three other needs unchanged.
+- [ ] An `action` need settled on the owner's intent does not appear in the gate's `closed` list, and an open one does not appear in `open`; only ask items enter either list.
+- [ ] Open action, check and review needs still appear in the `items` of `koto decisions open --person owner --at <session>` and `koto decisions open --at <session>`, and a session holding only an open action need is not pruned by cleanup while that need is open.
+- [ ] With twenty open needs to a person spread across all four kinds in one run, a twenty-first `koto decisions record --kind escalate` to a person exits 2 with `field` naming the recipient flag, writes nothing, and its `error` message says "open needs" rather than "open questions" and names the limit of twenty.
+- [ ] In the same full run, `koto decisions readdress <session> <id> --to <person>` that would make a twenty-first need waiting on a person exits 2 with the same "open needs" message and leaves the need addressed as before.
+- [ ] Settling any one of the twenty (an action by option, or an ask) lets the next raise and the next pass-up to a person succeed with exit 0.
+- [ ] A stored need whose `need_kind` is an unknown value reads with `need_kind: "ask"` and an entry in the item's `anomalies`, holds its raiser at the terminal tick with `open_question`, and fails the owner gate (it appears in `open`, not in `other_needs`); the same holds for a stored need carrying a `need_kind` on a non-person recipient.
+
+**Check**: Run `cargo test --test decisions_retention_test --test decisions_gate_pass_test --test decisions_question_test` and see new tests pass that (a) compare a raiser's terminal-tick `retention` JSON and the owner gate verdict's `pass`/`open`/`closed`/`unknown` with and without open action, check and review needs and find them identical, then add one ask and see `retention.reason: "open_question"` with only that ask in `open_questions` and the gate flip to `pass: false` with only that ask in `open` and the three others in `other_needs`; (b) fill a run with twenty open needs mixing all four kinds, see a twenty-first `decisions record --kind escalate` and a `decisions readdress --to <person>` each exit 2 with an "open needs" message and nothing written, then settle one and see both succeed; (c) hand-write a need with `need_kind: "bogus"` into the store and see it read as `ask` with an anomaly, hold the tick and fail the gate. Then run `cargo test` and see the existing retention, gate and limit tests still pass apart from the updated limit message wording.
+
+**Dependencies**: Step 1
+
+**Files**: `src/decisions/questions.rs`, `src/decisions/fleet.rs`, `src/cli/decisions.rs`, `tests/decisions_retention_test.rs`, `tests/decisions_gate_pass_test.rs`, `tests/decisions_question_test.rs`
+
+### Step 3: the scoped read lists need, recipient and options on every form and names runs past the limit
+
+Every form of `decisions open --person --at`, `decisions show` and history carry options, need and recipient, a top-level `limits` names runs past twenty, older questions read as ask unchanged, and the local scan is bounded if the Phase 0 baseline passes one second.
+
+### Step 4: a session with no workflow reads its own needs with koto decisions raised
+
+`koto decisions raised <session> --format v1` lists the run's needs as open, settled or withdrawn, with option, meaning and decider on settled ones.
+
+### Step 5: the release suite fails when the scoped read or the needs read passes its time bound
+
+`tests/needs_cost.rs` (2 s) and the `--person --at` case in `tests/questions_cost.rs` (5 s) run in the release suites, with a fake-bucket test showing a stalled child in `unread`.
+
+## Implementation Sequence
+
+The steps run in order. Step 4 depends only on step 1, so it can run beside
+steps 2 and 3; step 5 waits for step 3, which fixes the read the bounds time.
