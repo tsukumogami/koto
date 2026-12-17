@@ -208,7 +208,8 @@ for a person who may be on the way, not for evidence that anyone is there:
   `auto` (R2), which is how an agent switches its session to auto at any time
   and has that accepted and recorded as its own change;
 - a launch time so old that its lease has already expired when koto records
-  it records the lease as ended by expiry at once.
+  it records the lease as ended by expiry at once, with `ended_at` its expiry
+  time.
 
 The launch mode is never a hand-set mode, so it never holds a session
 interactive past its launch lease on its own.
@@ -220,7 +221,9 @@ at koto's clock time of the take or renewal plus the period. A take by a
 holder that already holds a lease is a renewal and replaces its expiry,
 whether or not the old one had expired. The holder ends its lease at once by
 releasing it; releasing a holder that holds no live lease changes nothing and
-exits 0. Leases are written to the asked runner id's anchor. An anchor keeps
+exits 0. Leases are written to the asked runner id's anchor. A program lease never
+touches a launch lease: a take, renewal or release under the launch label's
+name acts only on a program lease of that name. An anchor keeps
 at most 16 live holders: a take that would make a seventeenth exits 2 with
 `invalid_value`, and expired leases don't count. A lease taken, renewed or
 released inside an agent session exits 2 with `other_session`. Nothing needs
@@ -247,15 +250,16 @@ it can tell the two apart.
 record of the session's mode (mode, origin, setter, label and time) and its
 latest activity time with a label, validated as R2a says. koto applies them to
 the asked runner id's anchor before it answers: a `launch` record as R4 (and
-R4a) would, activity as R6 would, and a `hand` record replaces the chain's
-record when its time is strictly later than the chain's record's time and no
+R4a) would, activity as R6 would, and a `hand` record is recorded when the chain holds no record, and replaces
+the chain's record when its time is strictly later than the chain's record's time and no
 more than 60 seconds ahead of koto's clock, keeping the caller's time, so a
 mode the owner set by hand through another tool reaches koto on the next read.
 A caller's `hand` record of `auto` by `agent` ends a live launch lease as R2
 does. A read carrying caller values inside an agent session exits 2 with
 `other_session`. When koto holds no anchor for the runner id, it records
-nothing and answers from the caller's values alone, under R8 with no leases,
-with `anchored` false and `source` `caller`.
+nothing and answers from the caller's values alone, under R8, counting the
+launch lease R4a would take for a caller's launch `interactive` and no other
+lease, with `anchored` false and `source` `caller`.
 
 **R8. Interactive now.** A read answers, for one runner id, whether the
 session is interactive now, taking the first of these that holds:
@@ -286,7 +290,8 @@ null), `leases` (every live lease on the chain, each with `holder`, `kind`
 (`launch` or `program`) and `expires_at`, ordered by expiry, earliest first,
 then holder), `ended` (the lease on the chain that ended most recently other
 than by release, with `holder`, `kind`, `ended_at` and `how`, which is
-`expired` or `agent_auto`; or null), and `activity` (`at` and `label`, or
+`expired` or `agent_auto`; or null; only the most recent end is kept, since
+a reader needs it to tell the current state's cause), and `activity` (`at` and `label`, or
 null). A reader tells a session nobody came to (`because` `record`, `ended`
 with `how` `expired`, and no `activity` after the lease began) from one an
 agent switched (`how` `agent_auto`) and from one a person switched (`because`
@@ -342,7 +347,8 @@ watcher, not to koto, and are listed here so its work can pick them up:
    standing and keeps its unit.
 5. A basis of `no-record` reads interactive for dialogs but is not, on its own,
    a reason to keep a unit; a live lease keeps a unit, and a lapsed one is no
-   reason to keep it on its own.
+   reason to keep it on its own. Every other basis goes through the watcher's
+   existing keep rules for the mode answered.
 6. The watcher's facts for a session tell a lapse from a switch: while a
    launch lease holds they read interactive with the lease and the time it
    lapses; after it expires with no activity since, they read auto with the
@@ -482,6 +488,8 @@ Launch values and the launch lease:
 
 Caller values on a read:
 
+- [ ] A read carrying a caller's `hand` record on an anchored session with no
+  record records it with the caller's time.
 - [ ] A read carrying a caller's `hand` record later than the chain's record
   replaces it with the caller's time; one earlier or equal is ignored; one more
   than 60 seconds ahead of the clock is ignored; a caller's `launch`
@@ -494,6 +502,9 @@ Caller values on a read:
   `interactive`, `hand`, `person` prints `anchored` false, `source` `caller`,
   `interactive` true, `because` `hand`, and a following read with no caller
   values prints `because` `no-record`.
+- [ ] For a runner id with no anchor, a read carrying a caller's `launch`
+  `interactive` dated T reads `interactive` true, `because` `lease`, until T
+  plus 900 and `because` `record` after.
 - [ ] A read with no caller values leaves the store byte-for-byte as it was.
 
 Program leases:
@@ -518,8 +529,10 @@ Program leases:
   different holders racing at sixteen live holders, each leave a state some
   order of the calls would leave: never seventeen live holders, never a lost
   renewal.
-- [ ] A lease take, a release, and an activity report for a runner id with no
-  anchor each exit 2 with `no_anchor`.
+- [ ] A lease take, a release, an activity report and a launch value for a
+  runner id with no anchor each exit 2 with `no_anchor`.
+- [ ] With a launch lease held by `dispatch`, a program take, renewal and
+  release under holder `dispatch` leave the launch lease as it was.
 
 Activity:
 
@@ -551,6 +564,9 @@ Chain, host and failures:
   export of the session to a bucket holds none of them, and importing a bucket
   copy that carries a mode file for the same anchor leaves the host's mode,
   leases and activity as they were.
+- [ ] A read carrying caller values while another process holds the anchor's
+  lock for six seconds exits 3 with `store_unreadable` and prints no answer
+  object.
 - [ ] For a read, a run with an anchor made unreadable, and one with its record
   truncated mid-object, exits 3 with `store_unreadable` and prints no answer
   object; a write while another process holds the anchor's lock for six
@@ -563,7 +579,8 @@ Chain, host and failures:
   extra member and gives the same `interactive` and `because`.
 - [ ] A test walks `koto --help` and every subcommand's help, runs every
   command above including each refusal, and finds no occurrence of "niwa",
-  case-insensitively, in any of it. "niwa" is the one watcher tool this check
+  case-insensitively, in any of it, including the help for
+  `koto session anchor correct`. "niwa" is the one watcher tool this check
   knows; a new one joins its list.
 
 The watcher's criteria (pass only once the R14 changes land on the watcher's
@@ -590,7 +607,10 @@ side):
 - [ ] With no `mode` command configured, the watcher's decisions on the same
   sessions are the same as before this change.
 - [ ] Each pass asks the command once per watched session, and the view shows
-  the last answer with its basis, holder and the command as source.
+  the last answer with its basis, holder and the command as source; with two
+  program leases live, the holder shown is the one expiring last.
+- [ ] A `mode` command that prints an answer the watcher can't parse is
+  treated as can't tell, as a failing one is.
 - [ ] The dispatch lease: a session dispatched `interactive` shows interactive
   at once, before anyone types in it, with its facts reading the dispatch
   lease and the time it lapses, and its dialog is left standing; with the
