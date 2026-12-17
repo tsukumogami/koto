@@ -273,11 +273,13 @@ fn anchor_verbs_leave_the_workspace_migration_to_the_next_command() {
         migration_markers(&host)
     );
 
-    let origin = host.koto(&["session", "origin", "anchor-h-mig"], &full);
-    assert_eq!(origin.status.code(), Some(0), "{}", describe(&origin));
+    // A write the skip doesn't cover; whether it finds anything to remove
+    // doesn't matter here, the ensure step runs before it.
+    let cleanup = host.koto(&["session", "cleanup", "anchor-not-here"], &full);
     assert_eq!(
         migration_markers(&host).len(),
         1,
-        "the next ordinary command runs the migration once"
+        "the next ordinary command runs the migration once: {}",
+        describe(&cleanup)
     );
 }

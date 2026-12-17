@@ -289,7 +289,9 @@ fn the_migration_writes_pointers_for_anchors_made_before_them_once() {
     let key = child_pointer(&p);
     // As this home was before the pointers: no pointer, no marker.
     p.s3.remove(&key);
-    std::fs::remove_file(migrated_marker(&p.b)).unwrap();
+    // An anchor open leaves no marker (it skips the ensure step), so
+    // there may be none to remove.
+    let _ = std::fs::remove_file(migrated_marker(&p.b));
     let id = p.b.raise(&p.child, "which-way", "person:owner");
 
     let out = p.b.run(&["decisions", "list", &p.child]);
@@ -315,6 +317,81 @@ fn the_migration_writes_pointers_for_anchors_made_before_them_once() {
     assert!(p.s3.object(&key).is_none(), "the migration ran twice");
 }
 
+/// A migration cut off partway (by a caller's timeout, say) leaves no
+/// marker, and the next run writes only the pointers still missing: it
+/// lists the dispatcher's pointers once and puts no pointer that is there
+/// already (koto#985).
+#[test]
+fn a_migration_cut_off_partway_resumes_with_only_the_missing_pointers() {
+    let p = pair();
+    let ap = workspace_prefix(&p.a.ws);
+    let bp = workspace_prefix(&p.b.ws);
+    let second = p.b.child_of("second", &p.top, &p.a, &p.s3);
+    let third = p.b.child_of("third", &p.top, &p.a, &p.s3);
+    let first_key = child_pointer(&p);
+    let second_key = pointer_key(&ap, &p.top, &bp, &second);
+    let third_key = pointer_key(&ap, &p.top, &bp, &third);
+    // As a run cut off after writing the first pointer leaves the home:
+    // the first pointer there, the other two missing, and no marker.
+    p.s3.remove(&second_key);
+    p.s3.remove(&third_key);
+    // An anchor open leaves no marker (it skips the ensure step), so
+    // there may be none to remove.
+    let _ = std::fs::remove_file(migrated_marker(&p.b));
+    let kept = p.s3.object(&first_key).expect("the first pointer");
+    p.s3.clear_requests();
+
+    let out = p.b.run(&["decisions", "list", &p.child]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let pointer_puts: Vec<String> =
+        p.s3.requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.key.contains("/ctx/koto/dispatched/"))
+            .map(|r| r.key)
+            .collect();
+    let mut expected = vec![second_key.clone(), third_key.clone()];
+    expected.sort();
+    let mut got = pointer_puts.clone();
+    got.sort();
+    assert_eq!(got, expected, "the resumed run's pointer writes");
+    assert_eq!(
+        p.s3.object(&first_key),
+        Some(kept),
+        "the first pointer changed"
+    );
+    assert!(p.s3.object(&second_key).is_some());
+    assert!(p.s3.object(&third_key).is_some());
+    assert!(migrated_marker(&p.b).exists());
+}
+
+/// The first command in a new workspace doesn't ask the bucket about
+/// another workspace's anchors in the shared local store: their own files
+/// say they live elsewhere, so the migration settles them with no request
+/// (koto#985).
+#[test]
+fn a_new_workspace_migration_asks_nothing_about_other_workspaces_anchors() {
+    let p = pair();
+    let b2 = second_workspace(&p.b, &p.s3);
+    let _ = std::fs::remove_file(migrated_marker(&b2));
+    p.s3.clear_requests();
+
+    let out = b2.run(&["workflows"]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let about_child: Vec<String> =
+        p.s3.requests()
+            .into_iter()
+            .filter(|r| {
+                r.key.contains(&p.child)
+                    || r.list_prefix
+                        .as_deref()
+                        .is_some_and(|l| l.contains(&p.child))
+            })
+            .map(|r| format!("{} {} {:?}", r.method, r.key, r.list_prefix))
+            .collect();
+    assert!(about_child.is_empty(), "{about_child:?}");
+    assert!(migrated_marker(&b2).exists());
+}
+
 #[test]
 fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
     let p = pair();
@@ -331,7 +408,7 @@ fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
     // As this home was before the pointers, in both workspaces.
     p.s3.remove(&key);
     p.s3.remove(&other_key);
-    std::fs::remove_dir_all(p.b.home.join(".koto/fleet/migrated-v1")).unwrap();
+    let _ = std::fs::remove_dir_all(p.b.home.join(".koto/fleet/migrated-v1"));
 
     let out = p.b.run(&["decisions", "list", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);

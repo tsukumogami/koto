@@ -1508,6 +1508,48 @@ impl CloudBackend {
         self.home_of_header(id, header, identity, true)
     }
 
+    /// Whether this workspace's prefix could be the home of `id`, judged
+    /// from this host's files alone, with no request: false only when the
+    /// header records another prefix, or when every prefix
+    /// [`CloudBackend::home_prefix`] could settle on (the one the anchor's
+    /// directory hashes to, the one this host's sync stamp names) is
+    /// another workspace's. The store migration asks it before
+    /// `home_prefix`, so an anchor of another workspace that records no
+    /// prefix costs it no listing (koto#985).
+    pub(crate) fn may_be_home_here(&self, id: &str) -> bool {
+        let dir = self.local.session_dir(id);
+        let Some(line) = first_line(&dir.join(state_file_name(id))) else {
+            return true;
+        };
+        let header: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
+        let field = |pointer: &str| {
+            header
+                .as_ref()
+                .and_then(|h| h.pointer(pointer))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        if let Some(prefix) = field("/origin/store/prefix").filter(|p| is_workspace_prefix(p)) {
+            return prefix == self.prefix;
+        }
+        let anchor = field("/execution_dir").or_else(|| field("/origin/anchor"));
+        let anchored = anchor
+            .as_deref()
+            .and_then(|a| crate::session::local::prefix_for_workspace(Path::new(a)).ok());
+        let stamped = Stamp::load(&dir).and_then(|s| {
+            s.state_key
+                .split('/')
+                .next()
+                .filter(|p| is_workspace_prefix(p))
+                .map(str::to_string)
+        });
+        if anchored.is_none() && stamped.is_none() {
+            return true;
+        }
+        anchored.as_deref() == Some(self.prefix.as_str())
+            || stamped.as_deref() == Some(self.prefix.as_str())
+    }
+
     /// Take `prefix`, the prefix of the directory a whole rebind is moving
     /// `id` to, as the home of `id` for the rest of this process, once its
     /// header names that directory (koto#829).

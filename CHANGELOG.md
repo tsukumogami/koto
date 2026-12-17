@@ -847,7 +847,13 @@ to `0.9.x`).
   `session anchor` verbs no longer run the cloud backend's ensure step: its
   once-per-workspace pointer migration took over 20 seconds on a loaded host,
   and a dispatched session's open is usually its workspace's first command.
-  The migration now runs on the workspace's next ordinary command.
+  The migration now runs on the workspace's next ordinary command. It also
+  costs less and survives being cut off: it settles another workspace's
+  anchors from their own files instead of asking the bucket about each one
+  (on a host with 92 such anchors, a new workspace's first command went
+  from about 32 seconds to under one), and it lists each dispatcher's
+  pointers once and writes only those missing, so a run killed before it
+  left its marker resumes with the rest.
   `koto session anchor close` for a harness session with no anchor on this host
   now prints `closed=0` and exits 0 even when the store can't be opened (a reap
   with the cloud bucket but not its key pair), instead of exiting 1; with an
