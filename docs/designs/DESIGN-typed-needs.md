@@ -149,9 +149,10 @@ argument, `--need-file <path|->`, holding `{"need_kind": ..., "options":
 raised, koto writes the packet content itself, `{question, options: [{label,
 description?, meaning}]}`, and sets the subject's `packet` to its hash, so a
 person's answer goes through the existing prompt and typed routes and the
-attested content digest covers each option's meaning. A raise that also
-passes `--subject packet=...` naming content whose labels differ from
-`options` is refused. The subject is the record every read already resolves,
+attested content digest covers each option's meaning. A typed raise that also passes `--subject packet=...` is refused, so the
+packet a person answers from is always the one koto built from the need, and
+`--subject need_kind=...` or `--subject options=...` without `--need-file` is
+refused with a pointer to it. The subject is the record every read already resolves,
 so the fields reach `decisions open` in all three forms, `decisions show`,
 history and `koto next` without a second lookup. The subject field is named
 `need_kind` rather than `kind` because the fleet read's items already carry a
@@ -235,24 +236,36 @@ Key assumptions:
 
 - A run past twenty can only come from an older koto or a reopen; the write
   path keeps refusing the twenty-first.
-- The members of one run share a tree, since a successor keeps its
-  predecessor's dispatch links.
+- The index the fleet read builds under the local backend holds the whole
+  store, so the run count it takes is the write path's count. Under the
+  cloud backend it counts what the read could reach, and a cut part is named
+  in `unread`.
 
 #### Chosen: filter at the two consumers, and add a `limits` list
 
 A helper in the reader crate, `counts_as_question(body)`, is true for an
 `escalate` with no `need_kind` or with `need_kind: ask`. `raised_open` (and so
-`tick_hold`) and `Combined::gate_json` filter through it; the other kinds
+`tick_hold`) filters bodies through it. `Combined::gate_json` works on the
+read's JSON items, not bodies, so it filters on each item's `need_kind`
+field, which carries the same answer: only `ask` items enter its open and
+closed split, so a settled-on-intent action leaves `closed` as an open one
+leaves `open`. The verdict adds an `other_needs` list naming each open item of
+another kind (identity and `need_kind`); it never changes `pass`, and it keeps
+a passing gate from reading as "nothing waits on the person". The other kinds
 still list in the read's `items` but never fail the gate or hold the terminal
-tick. `is_open` keeps meaning "open", so cleanup holds (`holds_of`),
+tick. A stored need whose `need_kind` is unknown, or that carries a kind on a
+non-person recipient (a record no current koto writes), reads as `ask` with an
+entry in `anomalies`, so a bad record fails closed into the counts. `is_open` keeps meaning "open", so cleanup holds (`holds_of`),
 `decisions open --at` and the fleet read still see every need, and a pending
 action keeps its raiser from being pruned, so its settlement can be read back.
 `open_to_person`, behind `check_person_limit`, already counts every open
 question to a person in the run, so it counts every kind with no change; its
-refusal message says "open needs" instead of "open questions". The fleet read
-groups its listed items by run and adds a top-level `limits` list with one
-entry, `{session, open, limit: 20}`, for each run holding more than twenty
-open items waiting on a person, naming the run's newest session. The list is
+refusal message says "open needs" instead of "open questions". For every run with at least one item in the read, the fleet read
+takes the same count the write path takes, `open_to_person` over the index it
+already built (every open need of the run waiting on any person, whether or
+not this read lists it), and adds a top-level `limits` list with one entry,
+`{session, open, limit: 20}`, for each run whose count passes twenty, naming
+the run's newest session. The list is
 empty otherwise. The rule the read states is the existing one: it lists
 everything and refuses nothing; the limit binds raises and pass-ups only.
 
@@ -290,11 +303,12 @@ Each fleet item adds `need_kind` and `options` (each option's label, meaning
 and any description) and, matching what the `--at` form already shows, `need`
 and `recipient`. The `--person` and `--at` forms add `need_kind` and `options`
 to their elements the same way, so all three forms agree. The top level adds
-`limits` (Decision 3). The read keeps its full scan. The implementation
-measures first; if the release-build time on the acceptance store passes half
-the budget, it bounds the local scan to tree members and the holders of
-records aimed at them (the shape `Index::bounded` already has) before
-anything else lands. A new release-suite test, `tests/needs_cost.rs`, builds
+`limits` (Decision 3). The read keeps its full scan. Before the read changes, the
+implementation measures a baseline release-build time on the acceptance
+store; if it passes half the budget, the local scan is bounded to tree
+members and the holders of records aimed at them (the shape `Index::bounded`
+already has) as part of the read's changes. The enforced tests land after
+the read's fields. A new release-suite test, `tests/needs_cost.rs`, builds
 the two trees through the binary and times three consecutive runs against
 2 seconds; `tests/questions_cost.rs` adds the `--person --at` form against its
 5-second bound at 1,000 sessions. Debug builds check counts only, as those
@@ -332,10 +346,16 @@ Key assumptions:
 
 A new read beside `decisions open` reuses `report`'s run walk and `resolve`,
 with no citation filter and every state. Its output is `{v, session, needs:
-[...]}`, each element carrying `identity`, `session`, `id`, `question`,
-`need_kind`, `state` (`open`, `settled` or `withdrawn`) and, for a settled
-need with options, `option`, `meaning` and `settled_at`. A raiser's own
-`settled` close reads `settled` with no option or meaning. A session that
+[...]}`, each element carrying `identity`, `session`, `id`, `question` and
+`need_kind`, and a `state` taken from the closing entry `resolve()` puts in
+effect: `open` when none; `settled` for an `answered` entry (a person's or
+an addressee session's) or the raiser's own `settled` close; `withdrawn` for
+the raiser's `withdrawn`. A closed need adds `closed_at`, the time of that
+entry. An answer that chose an option adds `option` and `meaning`, with the
+answer's `decider` and the `reading` `koto next` already gives (verified on
+this host, or the remote reading), so a raiser can tell a verified person's
+settlement from one this host can't verify. A raiser's own `settled` close
+and a withdrawal carry no option or meaning. A session that
 raised nothing gets an empty `needs` and exit 0. Because the walk includes
 predecessors, the successor of a superseded session lists both sessions'
 needs. `koto next` keeps its `questions` report and citation rule and adds
@@ -396,7 +416,11 @@ new tree walk and no format version change.
   confirmed, declined, overturned; action: done, declined; check: confirmed,
   overturned; review: confirmed, declined, overturned); duplicate labels
   (byte comparison); more than 64 options; a label over 128 bytes; a body over
-  16 KiB. Each refusal exits 2 with `invalid_decision`, the offending `field`
+  16 KiB; a label or description holding a control character (C0 or
+C1), a bidirectional override or a zero-width character. The need file is
+read with a hard cap of 16 KiB plus one byte, only from `-` or a regular
+file, and a JSON object with a duplicate key is refused, so koto and the
+reader crate can't parse one need two ways. Each refusal exits 2 with `invalid_decision`, the offending `field`
   (for example `subject.options[1].meaning`) and a reason, and writes nothing.
   The answer subject gains optional `option` and `meaning`.
 - **Reader helpers** (`koto-session-reader/src/decisions/questions.rs`):
@@ -408,21 +432,29 @@ new tree walk and no format version change.
   `need_kind` and `options` into the subject. For a typed need koto stores the
   packet content from the question and options and sets `packet`; a supplied
   packet whose labels differ is refused on field `subject.packet`.
-  `check_person_limit` is unchanged apart from its message.
+  Under the cloud backend that packet syncs as content written by `decisions
+content` does today. `check_person_limit` is unchanged apart from its
+message. A pass-up (`decisions readdress`) keeps the need's kind and options;
+moving a typed need to a session or anchor is refused on field `to`, since
+needs are person-only.
 - **Answer path** (`handle_answer` in `src/cli/decisions.rs`): for a need with
   options, `--prompt` and `--typed --option` resolve the label against the
   need and write `option` and `meaning`; `--words`, `--words-file` and
   `--text` exit 2 on field `option`. Attestation unchanged.
 - **Counts** (`src/decisions/questions.rs`, `src/decisions/fleet.rs`):
-  `raised_open` filters by `counts_as_question`; `gate_json` drops items
-  whose `need_kind` isn't `ask` before splitting open and closed;
-  `open_to_person` unchanged.
+  `raised_open` filters bodies by `counts_as_question`; `gate_json` keeps
+  only items whose `need_kind` is `ask` for its open and closed split and
+  lists the rest in `other_needs`; `open_to_person` unchanged; `limits` is
+  computed with `open_to_person` per run.
 - **Read outputs**: `element()` (the `--person` and `--at` forms) and
   `fleet::item()` add `need_kind` and `options`; `item()` also adds `need` and
   `recipient`; `Combined::to_json` adds `limits`; `report()` adds
   `need_kind`, `option` and `meaning` to each `questions` element; `decisions
-  show` and history print `need_kind`, `options`, `option` and `meaning` when
-  present.
+  show` (`src/decisions/standing.rs`) and history
+  (`src/decisions/history.rs`) print `need_kind`, `options`, `option` and
+  `meaning` when present. The packet content carries each option's meaning
+  beside its label, so `decisions show` and any tool that renders the packet
+  for a person shows what each choice means.
 - **Run read** (`src/decisions/questions.rs`, new `raised()`; CLI `decisions
   raised`): the run walk from `report()` and `resolve()` for every question
   the run raised, in every state.
@@ -448,7 +480,7 @@ with `need.json`:
 Scoped read item (fields added to today's):
 
 ```json
-{"identity": "...", "kind": null, "need": "decision", "need_kind": "ask",
+{"identity": "...", "kind": "open", "need": "decision", "need_kind": "ask",
  "recipient": "person:owner",
  "options": [{"label": "yes", "meaning": "confirmed"}, {"label": "no", "meaning": "declined"}]}
 ```
@@ -484,6 +516,15 @@ when it runs no workflow.
 
 ## Implementation Approach
 
+### Phase 0: Baseline
+
+Time the current `decisions open --person --at` on the acceptance store
+(two 50-session trees, 200 questions each) in a release build, three runs.
+If it passes 1 second, the bounded scan joins Phase 4.
+
+Deliverables:
+- a recorded baseline in the first pull request's description
+
 ### Phase 1: Shared parse and subject shape
 
 Add `need_kind` and `options` to the escalate shape and `option` and
@@ -513,7 +554,9 @@ Deliverables:
 
 ### Phase 3: Counts
 
-Filter `raised_open` and `gate_json`; update the limit's message.
+Add `need_kind` to the items of all three read forms (the gate filters on
+it), filter `raised_open` and `gate_json`, add `other_needs` to the gate
+verdict, and update the limit's message.
 
 Deliverables:
 - `src/decisions/questions.rs`, `src/decisions/fleet.rs`
@@ -523,8 +566,9 @@ Deliverables:
 
 ### Phase 4: Read outputs
 
-Add the fields to `element()`, `item()`, `report()`, `decisions show` and
-history; add `limits`; update `docs/guides/cli-usage.md`.
+Add the remaining fields (`options`, and `need` and `recipient` on fleet
+items) to `element()`, `item()`, `report()`, `decisions show` and history;
+add `limits`; bound the local scan if Phase 0 called for it; update `docs/guides/cli-usage.md`.
 
 Deliverables:
 - `src/decisions/questions.rs`, `src/decisions/fleet.rs`,
@@ -545,8 +589,7 @@ Deliverables:
 
 ### Phase 6: Cost
 
-Measure first, then add the enforced tests; bound the local scan only if the
-measurement calls for it.
+Add the enforced tests against the read as Phase 4 left it.
 
 Deliverables:
 - `tests/needs_cost.rs`, `scripts/ci/release-suites.list`,
@@ -557,20 +600,25 @@ Deliverables:
 ## Security Considerations
 
 **Input from the raiser.** A raise now reads a JSON need file written by the
-raising session. The existing 16 KiB body limit and 64-entry list limit bound
-it before it is parsed, labels are capped at 128 bytes and checked for
-duplicates byte for byte, and kinds and meanings are closed sets checked per
-kind. Every refusal writes nothing. Nothing renders the read as text (no
-plain list ships), and the JSON output escapes control characters, so a label
-or description can't drive a terminal. Under the cloud backend, records read
+raising session. It is read only from stdin or a regular file, with a hard
+cap of 16 KiB plus one byte, so a device or a FIFO can't stall or exhaust the
+raise. A duplicate JSON key is refused, so koto and the reader crate can't
+resolve one need two ways. The 64-entry list limit applies, labels are capped
+at 128 bytes and checked for duplicates byte for byte, and kinds and meanings
+are closed sets checked per kind. Labels and descriptions holding a control
+character, a bidirectional override or a zero-width character are refused,
+because the packet built from them is what an agent shows a person in a
+prompt; that also keeps two look-alike labels from differing only by an
+invisible character. Every refusal writes nothing. The read's JSON output
+escapes what remains. Under the cloud backend, records read
 from the bucket go through the same parse, and a body this koto can't parse
 is named in `unread`, as today.
 
 **Binding the meaning.** A settlement's meaning can't be chosen by whoever
 records it. koto copies it from the need, readers report the meaning the need
 gives for the recorded label, and a stored meaning that disagrees is flagged
-in `anomalies`. koto writes the packet from the need's options and refuses a
-raise whose supplied packet offers different labels, so the content digest
+in `anomalies`. koto writes the packet from the need's options, meanings
+included, and refuses any packet a typed raise supplies, so the content digest
 the existing attestation signs covers each option's meaning: a verified
 person's answer can't be relabelled to another meaning, and a person can't be
 shown one set of options while another is recorded.
@@ -581,16 +629,37 @@ options, so an addressee session can't settle a person's need by free text.
 The settle route for a program acting for the owner, and proof of who
 settled, are a later feature; nothing here signs or trusts a new party.
 
+**Fail-closed reads.** Validation runs at write time, so a read can meet a
+record written another way. A stored need with an unknown kind, or with a
+kind on a non-person recipient, reads as `ask` with an anomaly: it counts
+toward the open-question hold and the owner gate rather than slipping out of
+them.
+
+**Trusting a settlement.** `decisions raised` and the `koto next` report
+carry each answer's `decider` and `reading` (verified on this host or not),
+so a raiser can tell a verified person's choice from an answer this host
+can't verify before acting on a meaning such as `done`. A free-text answer an
+older koto accepted reads as `settled` with no meaning, never as a meaning.
+
 **Scope of the read.** Tree scoping is unchanged: candidates must belong to
 walked members and match their session ids, so a need from another tree
 doesn't reach the owner's read. The limit of twenty still counts every kind,
 so typed needs can't be used to flood a person past it.
 
-**Residual risk.** A raising session could mark an ask as an `action`,
-`check` or `review` to keep the owner gate passing and its own terminal tick
-unheld. The gate is a check over what sessions record, not a control against
-a session that misreports; such a session could already decline to raise at
-all. The need still lists in the owner's read with its kind and options.
+`decisions raised` reads the run of the session it names, which the caller
+could already read in full from the same local store (`decisions list`); it
+grants no access the store's file permissions don't.
+
+**Residual risk.** A passing owner gate now means no ask is open, not that
+nothing waits on the person: actions, checks and reviews can still be open.
+The gate's `other_needs` list names them so a caller sees the difference. The
+raiser picks the kind unchecked, so a session could mark an ask as an
+`action` to keep the gate passing and its own terminal tick unheld. The gate
+is a check over what sessions record, not a control against a session that
+misreports, and such a session could already decline to raise at all; the
+need still lists in the owner's read with its kind and options. This is the
+trade the PRD makes in asking that non-question needs leave the gate where it
+was, and the coordinator or owner reading the gate should know it.
 Option descriptions are free text stored, and under the cloud backend
 synced, like question text today; the CLI guide tells raisers not to put
 secrets in them.
@@ -615,6 +684,8 @@ No new dependency, permission, download or executed artifact is involved.
   has to map.
 - The scoped read's cost still grows with the whole local store, not the
   tree.
+- A passing owner gate no longer means nothing waits on the person; it means
+  no ask does.
 - An older koto reading a typed need sees a plain question: it shows no kind
   or options, counts an action toward its open-question hold and gate, and
   accepts a free-text answer to it.
@@ -630,4 +701,5 @@ No new dependency, permission, download or executed artifact is involved.
   a person's chosen label, and a free-text answer written by an older koto
   reads as a settlement with no meaning, which `decisions raised` shows as
   such.
+- The gate verdict's `other_needs` list names the open needs of other kinds.
 - The local-only limit is the same as `koto next`'s report and is documented.
