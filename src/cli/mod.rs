@@ -4468,9 +4468,12 @@ fn run_command(app: App) -> Result<()> {
                         (Some(person), Some(at)) if gate => {
                             decisions::handle_owner_gate(&backend, &person, &at)
                         }
-                        (Some(person), Some(at)) => {
-                            decisions::handle_open_fleet(&backend, &person, &at)
-                        }
+                        (Some(person), Some(at)) => decisions::handle_open_fleet(
+                            &backend,
+                            &person,
+                            &at,
+                            format.as_deref() == Some("v1"),
+                        ),
                         (Some(person), None) => decisions::handle_open(&backend, &person),
                         (None, Some(at)) => decisions::handle_open_at(&backend, &at),
                         (None, None) => unreachable!("clap requires --person or --at"),

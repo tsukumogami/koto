@@ -1,33 +1,37 @@
-//! The refusal a versioned read prints when it can't answer.
+//! The refusal shape a v1 read prints when it can't answer.
 //!
-//! A read that can't answer never prints an answer-shaped document: a
-//! reader that took an empty answer for "nothing is waiting" or "no
-//! blocking need" would act on a broken store as though it were a quiet
-//! one. It exits non-zero and prints one object on stdout,
-//! `{"v": 1, "error": {"code": "<code>", "message": "..."}}`, with no field
-//! of the answer beside it. A reader treats any non-zero exit, any `error`
-//! object and any `v` it doesn't know as "can't tell".
+//! A reader of a `--format v1` answer needs to tell "nothing is recorded
+//! there" from "koto couldn't read the store". Each read that takes
+//! `--format v1` refuses through [`ReadRefusal`], which prints one JSON
+//! object on stdout and exits with the code its kind names:
 //!
-//! Shared by every read that prints the `v: 1` shape (`koto wait show`
-//! first), so the codes and exits mean the same thing everywhere.
+//! ```json
+//! {"v":1,"error":{"code":"unknown_session","message":"..."}}
+//! ```
+//!
+//! `unknown_session` and `no_anchor` exit 1: the store was read and holds
+//! no such session or anchor. `store_unreadable` exits 3: the store
+//! couldn't be read, so nothing is known about what it holds.
 
-use crate::exit::exit;
+use serde_json::json;
 
-/// Why a versioned read couldn't answer. The message is the caller's,
-/// given to [`to_json`](Self::to_json) or [`emit`](Self::emit).
+/// The version of the refusal object.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Why a v1 read refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadRefusal {
-    /// No session by the name given. Exit 1.
+    /// The store was read and holds no session by the name given.
     UnknownSession,
-    /// No anchor for the harness session id given. Exit 1.
+    /// The name is an anchor's and the store holds no anchor by it.
     NoAnchor,
-    /// The session's log or the store couldn't be read or parsed. Exit 3.
+    /// The store couldn't be read.
     StoreUnreadable,
 }
 
 impl ReadRefusal {
-    /// The `code` the error object carries.
-    pub fn code(&self) -> &'static str {
+    /// The code the refusal object carries.
+    pub fn code(self) -> &'static str {
         match self {
             ReadRefusal::UnknownSession => "unknown_session",
             ReadRefusal::NoAnchor => "no_anchor",
@@ -35,28 +39,30 @@ impl ReadRefusal {
         }
     }
 
-    /// The process exit status.
-    pub fn exit_code(&self) -> i32 {
+    /// The exit code the refusal ends the process with.
+    pub fn exit_code(self) -> i32 {
         match self {
             ReadRefusal::UnknownSession | ReadRefusal::NoAnchor => 1,
             ReadRefusal::StoreUnreadable => 3,
         }
     }
 
-    /// The error object in the read's `v: 1` shape.
-    pub fn to_json(&self, message: &str) -> serde_json::Value {
-        serde_json::json!({
-            "v": 1,
+    /// The refusal object, with `message` as its text.
+    pub fn to_json(self, message: &str) -> serde_json::Value {
+        json!({
+            "v": FORMAT_VERSION,
             "error": {"code": self.code(), "message": message},
         })
     }
 
-    /// Print the error object on stdout (the `--format v1` shape, the only
-    /// one a versioned read has) and exit with [`exit_code`](Self::exit_code).
-    pub fn emit(&self, message: &str) -> ! {
+    /// Print the refusal object on stdout and end the process.
+    pub fn emit(self, message: &str) -> ! {
         crate::read_deadline::settle();
-        println!("{}", self.to_json(message));
-        exit(self.exit_code());
+        println!(
+            "{}",
+            serde_json::to_string(&self.to_json(message)).unwrap_or_default()
+        );
+        crate::exit::exit(self.exit_code());
     }
 }
 
@@ -65,21 +71,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_refusal_has_its_code_and_exit() {
+    fn each_kind_has_its_code_and_exit() {
         let cases = [
             (ReadRefusal::UnknownSession, "unknown_session", 1),
             (ReadRefusal::NoAnchor, "no_anchor", 1),
             (ReadRefusal::StoreUnreadable, "store_unreadable", 3),
         ];
-        for (refusal, code, exit) in cases {
-            assert_eq!(refusal.code(), code);
-            assert_eq!(refusal.exit_code(), exit);
-            let v1 = refusal.to_json("why");
-            assert_eq!(
-                v1,
-                serde_json::json!({"v": 1, "error": {"code": code, "message": "why"}}),
-                "no answer field beside the error"
-            );
+        for (kind, code, exit) in cases {
+            assert_eq!(kind.code(), code);
+            assert_eq!(kind.exit_code(), exit);
         }
+    }
+
+    #[test]
+    fn the_object_has_exactly_v_and_error() {
+        let out = ReadRefusal::NoAnchor.to_json("no anchor named 'anchor-x'");
+        let top: Vec<&String> = out.as_object().unwrap().keys().collect();
+        assert_eq!(top, ["error", "v"]);
+        assert_eq!(out["v"], 1);
+        let error: Vec<&String> = out["error"].as_object().unwrap().keys().collect();
+        assert_eq!(error, ["code", "message"]);
+        assert_eq!(out["error"]["code"], "no_anchor");
+        assert_eq!(out["error"]["message"], "no anchor named 'anchor-x'");
     }
 }
