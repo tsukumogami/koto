@@ -73,7 +73,8 @@ answer.
 The tools built on top of koto stop guessing. The owner's window can show what
 each session waits for and mark the needs that hold work up; a check for
 unarmed stops has a record to check against; a wake path knows what to wait
-for. Each of those is its own piece of work. This one gives them the record.
+for. Each of those is its own piece of work, and each reads the record this
+feature writes.
 
 ## User Journeys
 
@@ -81,37 +82,41 @@ for. Each of those is its own piece of work. This one gives them the record.
 
 An agent session in the middle of a task opens a pull request and has nothing
 to do until CI finishes. Before it ends its turn it records a wait on the named
-CI checks. A reader looking at the session sees it waiting on those checks and
-sees the stop as armed. The same session, had it stopped without recording
-anything, would read as stopped with nothing declared: unarmed.
+CI checks. The owner, glancing over their sessions, sees this one waiting on
+those checks and sees the stop as armed, so they leave it alone. Had it stopped
+without recording anything, a program checking for stalled sessions would read
+it as stopped with nothing declared: unarmed.
 
 ### A workflow state declares the wait on entry
 
 A coordinator's workflow reaches the state where it waits for the sessions it
 dispatched. The template marks that state as waiting on those sessions. The
 moment the workflow enters it, the wait is on record, with no step in the
-agent's transcript that declared it, and a reader sees the coordinator waiting
-on its children by name.
+agent's transcript that declared it, and the workflow's author, reading the
+session, sees the coordinator waiting on its children by name.
 
 ### A need the session moved past becomes the one it stops on
 
 A worker raises a need asking the owner to confirm an assumption and carries on
-with the parts of its task that don't depend on the answer. A reader sees the
-need open and non-blocking. Later the worker runs out of independent work and
-stops on that need. The same read now shows it as blocking, and the stop as a
-wait on the owner's answer.
+with the parts of its task that don't depend on the answer. The owner, reading
+their open needs, sees it open and non-blocking, and knows it can wait. Later
+the worker runs out of independent work and stops on that need. The owner's
+next read shows it as blocking, and the stop as a wait on their answer, so it
+moves to the front.
 
 ### The topmost session finishes and waits for its next instruction
 
 The session at the top of a tree finishes what it was asked to do. It records a
-wait for the owner's next instruction. A reader sees that value, and the owner
-doesn't find a new question in their list asking them nothing in particular.
+wait for the owner's next instruction. The owner sees that value against the
+session, and doesn't find a new question in their list asking them nothing in
+particular.
 
 ### The session goes back to work
 
 A session stopped on CI is woken when the run finishes and starts working
-again. The next read no longer shows it as waiting, and the wait it had is
-marked over.
+again. A program watching the fleet reads it next and no longer sees it as
+waiting, and the wait it had is marked over, so the program doesn't wake it a
+second time.
 
 ## Scope Boundary
 
@@ -125,9 +130,8 @@ marked over.
   open need, including a need moving from one to the other.
 - Waiting for the owner's next instruction as a wait value, not a question.
 - A template marker that declares a state's wait, recorded on entry.
-- Whether a background task the session started itself counts as a wait, and
-  whether a wake sent only to keep a session reachable leaves the wait as it
-  stood. Both are questions the readers downstream need settled.
+- How the record treats a background task the session started itself, and a
+  wake sent only to keep a session reachable.
 
 **Out of scope**
 
@@ -151,5 +155,10 @@ marked over.
 - Who checks a wait on a pull request or a CI run as met, and whether koto does
   any checking at all or only records.
 - How koto marks a wait over, given that it sees no turn start.
+- Whether a background task the session started itself is a kind of wait. The
+  harness wakes the session when the task ends, and niwa's session watch
+  leaves such a session alone until this is settled.
+- Whether a wake sent only to keep a session reachable leaves the wait as it
+  stood.
 
 None of these questions block the brief; the PRD and design settle them.
