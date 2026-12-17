@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Proposed
+status: Accepted
 problem: |
   koto writes a person's answer only through `koto decisions answer`, which
   demands harness evidence (a question-tool prompt or a typed turn) and
@@ -39,7 +39,7 @@ decision_provenance: inline-resolved
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context and Problem Statement
 
