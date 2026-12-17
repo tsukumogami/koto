@@ -37,6 +37,71 @@ pub const OWED_RECORD_FILE: &str = "cloud-owed.json";
 /// under: several koto processes on one host can write one session at once.
 pub const OWED_RECORD_LOCK_FILE: &str = "cloud-owed.lock";
 
+/// File name of the lock every writing command holds on the session for as
+/// long as it runs ([`hold_writer`]): shared while it writes and pushes,
+/// exclusive while it settles what an earlier command left owed.
+pub const WRITERS_LOCK_FILE: &str = "cloud-writers.lock";
+
+/// The writers lock of a session, held until it is dropped.
+#[derive(Debug)]
+pub struct WriterHold {
+    #[cfg(unix)]
+    file: std::fs::File,
+}
+
+impl WriterHold {
+    /// Go on holding the lock shared, so other writers of the session run
+    /// beside this one and only a settle waits for it.
+    pub fn share(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // A failed conversion leaves the lock as it was: exclusive, which
+            // makes other writers wait for this command, and loses nothing.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_SH) };
+        }
+    }
+}
+
+/// Take the writers lock of the session in `dir` for a writing command,
+/// and say whether no other writing command of the session is running on
+/// this host. `Some((hold, true))`: the lock is held exclusive, so what the
+/// record lists owed was left by a command that has ended, and this one may
+/// settle it before calling [`WriterHold::share`]. `Some((hold, false))`:
+/// another writer is running and holds marks of its own that it is still
+/// pushing, so this command settles nothing; the lock is held shared. `None`
+/// when the lock can't be taken (no directory, say), which reads as alone,
+/// as every command did before the lock existed.
+pub fn hold_writer(dir: &Path) -> Option<(WriterHold, bool)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if !dir.is_dir() {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(WRITERS_LOCK_FILE))
+            .ok()?;
+        let fd = file.as_raw_fd();
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some((WriterHold { file }, true));
+        }
+        // Held by another writer, or by a settle, which this waits out.
+        if unsafe { libc::flock(fd, libc::LOCK_SH) } == 0 {
+            return Some((WriterHold { file }, false));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// A class of object a cloud session pushes. The first five are required:
 /// a session isn't in the bucket until each is confirmed. The rest are
 /// optional and may stay owed without failing a command.
