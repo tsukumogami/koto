@@ -101,7 +101,27 @@ cost and parity checks, and the skills that teach agents to use it.
 
 ### Step 3: every item kind is accepted or refused as the PRD says, and the read computes each armed reason
 
-`koto wait set` accepts the seven kinds and three signals, refuses bad kinds, unresolved targets, oversize or control-character input and credentials in `ref` with exit 2, and `koto wait show` reports every armed reason in PRD R9's table.
+**Goal**: `koto wait set` checks each item before anything is written, and the read computes `met` and the armed reason from koto's own records. Steps 1 and 2 accept any item whose `kind` and `signal` parse: `parse_items` in `src/cli/wait.rs` refuses only non-JSON, an empty list and an unknown kind (`invalid_items`, exit 2), and every item reads `met: "unknown"`. This step moves item checking into `src/waits/validate.rs`, shared later by template compile (step 6), and calls it from `set` in place of the inline checks, keeping the `invalid_items` code and exit 2. It fills in `met` in `koto-session-reader/src/waits.rs` for `session`, `need` and `time` items through the DESIGN's `lookups` trait ("is session X terminal", "is need N open"), which `src/cli/wait.rs` implements so the reader crate stays read-only, so the read's armed reason follows PRD R9's table. Step 2's pointer, flag, stamp and `touch` paths stay as they are. A refused `set` writes no record, no pointer and no flag.
+
+**Acceptance Criteria**:
+
+- [ ] Each of the seven kinds (`checks`, `session`, `need`, `event`, `time`, `task`, `next-instruction`) with a well-formed target is accepted by `set` (exit 0). An unknown kind exits 2 with `invalid_items` and a message naming the accepted set.
+- [ ] A missing or malformed target exits 2 with a message naming the item's index and field: `checks` without `ref` or with an empty `checks`, `session` without `sessions`, `need` without `needs`, `event` without `event`, `time` with an `at` that isn't RFC 3339, and `task` without `task` (the harness task id, per the DESIGN's item table; a `signal`'s task id is a separate field).
+- [ ] `next-instruction` combined with any other item exits 2.
+- [ ] Caps: more than 64 items, an `event` over 200 characters, or a `ref` over 2,000 characters exits 2. A control character in any string field (an ANSI escape included) exits 2. A `ref` URL carrying `user:pass@` exits 2, and the message doesn't echo the credential.
+- [ ] A `signal` other than `task` with `id`, `schedule`, or `watcher` with `name` exits 2. A task id and a watcher name are checked for control characters and length only.
+- [ ] A `session` item naming a session that doesn't exist exits 2. One naming a terminal session is accepted and reads `met: true`. A session name failing koto's session-name rule exits 2.
+- [ ] A `need` item naming a need that can't be resolved, one already settled or withdrawn, or one another session raised exits 2. An open need this session raised is accepted and reads `met: false` until it is settled.
+- [ ] A `time` item in the past is accepted and reads `met: true`. One in the future reads `met: false`.
+- [ ] `checks`, `event`, `task` and `next-instruction` items read `met: "unknown"`.
+- [ ] The read gives every reason in R9's table, each in its own test: `none-declared`, `no-signal`, `all-met`, `koto` (an unmet `session` or `need`), `task`, `schedule`, `watcher` and `owner`. When several apply, the first armed row in table order wins.
+- [ ] A refused `set` leaves the state file byte-identical, writes no `koto/wait/pointer` and creates no flag file, even with `KOTO_ANCHOR` set to a valid anchor.
+
+**Check**: `cargo test --test wait_cli_test` passes with a named case per kind accepted, per refusal (kind, target, combination, cap, control character, credential, signal, unresolved session, foreign or settled need), and per armed reason, while steps 1 and 2's cases still pass. `cargo test -p koto-session-reader waits` covers `met` for `session`, `need` and `time` items and the reason table. By hand, in a scratch home: `koto wait set wf --items '[{"kind":"teleport"}]'; echo $?` prints the `invalid_items` object and `2`. `koto wait set wf --items '[{"kind":"time","at":"2000-01-01T00:00:00Z"}]'` followed by `koto wait show wf --format v1` reads `met: true` and `reason: "all-met"`.
+
+**Dependencies**: Step 2
+
+**Files**: `src/waits/validate.rs`, `src/waits/mod.rs` (or the module's registration in `src/lib.rs`), `src/cli/wait.rs`, `koto-session-reader/src/waits.rs`, `tests/wait_cli_test.rs`
 
 ### Step 4: the read marks each open need blocking or not, and binds a tagged dialog to its need
 
