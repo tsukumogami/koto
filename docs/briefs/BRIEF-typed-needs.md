@@ -90,7 +90,8 @@ meant (for example, declined), and acts on that meaning.
 ### A large tree stays readable
 
 A coordinator with fifty dispatched sessions holding two hundred open needs
-between them reads them all from the top session, within a time the design
+between them checks, between handing out units of work, what its tree is
+waiting on. It reads them all from the top session, within a time the design
 commits to in advance. One of those sessions holds more than twenty open
 items, and the read says by what rule it was admitted or refused.
 
@@ -106,7 +107,8 @@ In scope:
 - Extending the existing tree-scoped read so it lists needs, with a stated
   cost bound for a large tree.
 - A raising session reading its settlements back, with or without a workflow.
-- Whether a plain terminal list of the read ships with this feature.
+- A decision, recorded in the design, on whether a plain terminal list of the
+  read ships with this feature.
 
 Out of scope:
 
@@ -121,15 +123,6 @@ Out of scope:
   another piece of work owns.
 - A new or replacement read: this feature extends the tree-scoped one koto
   already has.
-
-## Open Questions
-
-- The names of the need kinds and whether an existing question becomes one of
-  them.
-- The rule for sessions past twenty open items, and the time budget for the
-  two-hundred-need read.
-
-None of these block the brief; the PRD and design settle them.
 
 ## References
 
