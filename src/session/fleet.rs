@@ -618,6 +618,29 @@ pub mod owed {
         (mark.anchor == anchor).then_some(mark)
     }
 
+    /// How long after its write a mark whose anchor doesn't exist is left
+    /// alone. An open with a recorded dispatcher writes the anchor's mark
+    /// before it creates the anchor, and only local steps lie between the
+    /// two, so a mark this young with no anchor may be one an open is still
+    /// making; an older one is an orphan.
+    pub const CREATE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Whether `anchor`'s mark was written less than [`CREATE_GRACE`] ago.
+    /// A mark dated ahead of the clock counts as fresh, so it is kept until
+    /// the clock passes it.
+    pub fn is_fresh(anchor: &str) -> bool {
+        let Some(modified) = path(anchor)
+            .and_then(|p| std::fs::symlink_metadata(p).ok())
+            .and_then(|m| m.modified().ok())
+        else {
+            return false;
+        };
+        match std::time::SystemTime::now().duration_since(modified) {
+            Ok(age) => age < CREATE_GRACE,
+            Err(_) => true,
+        }
+    }
+
     /// Every anchor with a mark on this host, sorted. Costs one directory
     /// read, and nothing when the directory isn't there.
     pub fn anchors() -> Vec<String> {
@@ -670,8 +693,10 @@ pub fn skip_ensure() {
 /// then a repair of every owed pointer of an anchor in this workspace
 /// ([`write_pointer`] for each anchor with a mark whose key ends in this
 /// workspace's prefix; another workspace's marks wait for a command run
-/// there). A write that fails again stays owed and prints nothing; the
-/// next command tries again. With nothing owed and the migration done, it
+/// there). A mark whose anchor doesn't exist is cleared, unless it is
+/// younger than [`owed::CREATE_GRACE`]: an open may be between writing it
+/// and creating the anchor. A write that fails again stays owed and prints
+/// nothing; the next command tries again. With nothing owed and the migration done, it
 /// makes no request.
 pub fn ensure(backend: &Backend) {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -693,8 +718,13 @@ pub fn ensure(backend: &Backend) {
                 continue;
             }
             if !backend.exists(&anchor) {
-                // The anchor is gone from this host: nothing owes the
-                // pointer any more.
+                // An open writes the mark before it creates the anchor, so
+                // a fresh mark may belong to an anchor still being made:
+                // leave it to that open. Past the grace the anchor is gone
+                // from this host and nothing owes the pointer any more.
+                if owed::is_fresh(&anchor) {
+                    continue;
+                }
                 owed::clear(&anchor);
                 continue;
             }

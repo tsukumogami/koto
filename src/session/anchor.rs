@@ -1253,6 +1253,7 @@ fn create_anchor<S: ContextStore + SessionBackend>(
             // Best effort: a mark that can't be written leaves the open as
             // it was before marks were written here.
             let _ = crate::session::fleet::owed::mark(name, &key);
+            hold_after_owed_mark();
         }
     }
     create_marked_session(
@@ -1294,6 +1295,33 @@ fn create_anchor<S: ContextStore + SessionBackend>(
         write_marker(store, name, &key)?;
     }
     Ok(origin)
+}
+
+/// A debug-build seam naming a file the open creates once it has written
+/// a new anchor's owed-pointer mark, before it creates the anchor, and then
+/// waits on until the file is gone, so a test can run another command in
+/// that window. A release build never reads it.
+const OWED_MARK_HOLD_ENV: &str = "KOTO_TEST_ANCHOR_OWED_MARK_HOLD";
+
+/// The longest the open waits at [`OWED_MARK_HOLD_ENV`]'s file.
+const OWED_MARK_HOLD_CAP: Duration = Duration::from_secs(60);
+
+/// Wait at [`OWED_MARK_HOLD_ENV`]'s file, in a debug build with the
+/// variable set.
+fn hold_after_owed_mark() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(path) = std::env::var_os(OWED_MARK_HOLD_ENV).map(PathBuf::from) else {
+        return;
+    };
+    if std::fs::write(&path, b"").is_err() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    while path.exists() && started.elapsed() < OWED_MARK_HOLD_CAP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Write `name`'s dispatched-by link to `peer`, as the anchor writes it.
