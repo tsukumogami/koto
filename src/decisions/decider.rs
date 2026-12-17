@@ -216,6 +216,8 @@ pub fn resolve(
         surface,
         link: flags.link.clone(),
         entering,
+        // Only the program route names a program; a decider resolved from
+        // the shared flags never carries one.
         program: None,
     })
 }
