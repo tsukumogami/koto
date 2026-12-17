@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   koto keeps an anchor for every agent session but no mode, no record of a
   program's report that the owner is present, and no read that answers
@@ -8,14 +8,36 @@ problem: |
   where the three facts live, how a read finds them for one session in under
   two seconds on a store of 5,000, how writes stay whole under races, what
   commands carry them, and how a watcher reaches them without koto naming it.
+decision: |
+  One host-local JSON file per anchor, koto/anchor/mode, holds the mode record,
+  leases, the last ended lease, an agent's switch and the latest activity,
+  written read-modify-write under the anchor's lock and excluded from import.
+  A read walks the session's recorded predecessors (at most 256 anchors) and
+  applies the PRD's rule: a person's hand-set mode, then a live lease, then
+  recent activity, then any other record, else interactive for no record.
+  Five subcommands under koto session mode carry it. Writes that could extend
+  presence are refused inside an agent session, except a person's set after a
+  fresh, person-labelled latest input in the transcript. A workspace-owned
+  adapter maps the answer for a watcher, so koto names no watcher.
+rationale: |
+  A per-anchor file reuses the authority key's proven write path and lock,
+  keeps the read to the chain's own anchors with no index or cache to drift,
+  and keeps host-local presence out of sync. Events were rejected because
+  leases renew often and would grow the log; a store-wide index was rejected
+  because the bound is met without one. The person check reads transcript
+  labels through a positive allow-list so unknown shapes refuse. The
+  in-session boundary is advisory against a hostile same-user process, which
+  is accepted, as it is for the authority key.
 upstream: docs/prds/PRD-session-mode.md
+user_visible_surface: true
+decision_provenance: inline-resolved
 ---
 
 # DESIGN: session-mode
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
