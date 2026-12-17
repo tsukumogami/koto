@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   koto writes a person's answer only through `koto decisions answer`, which
   demands harness evidence (a question-tool prompt or a typed turn) and
@@ -8,14 +8,38 @@ problem: |
   answer checks that evidence. A program acting for the owner has none, so
   it can't close a need waiting on a person, and nothing in the record or
   the reads tells an owner's act through a program from an agent's.
+decision: |
+  A program settles with `koto decisions answer <raiser> <id> --by
+  person:<handle> --program <name> --option <label>`. koto refuses the call
+  if it carries an agent signal (a harness session id or a known anchor),
+  then writes an unsigned `answered` answer with surface `program` and the
+  program's name into the raiser's own session under the need's
+  typed-question marker, and adds a line to this host's verified-here note.
+  One counting predicate admits it wherever a verified person answer
+  counts, on the recording host only; a separate settled-by value makes
+  every read report it as `person-program` with reading `program`. An
+  agent's own settle by option keeps the session decider and reads as
+  `session`.
+rationale: |
+  Every requirement is met by mechanisms koto already has: the answer
+  handler's marker and the raiser's lock keep one settlement per need, the
+  person-answer hold keeps the raiser, the host note already means "this
+  machine checked this answer", and a new value in an existing field reads
+  on older koto as an uncounted answer, so the need stays open there.
+  Splitting counting from reporting lets the owner's act through a program
+  pass every gate without ever reading as verified evidence. The two
+  signals follow the owner's ruling for simplicity over strength; signing
+  and cross-machine reach were left out because they need keys or trust
+  entries the no-setup requirement rules out.
 upstream: docs/prds/PRD-wo5-owner-settles.md
+decision_provenance: inline-resolved
 ---
 
 # DESIGN: Owner settles a need through a program
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
