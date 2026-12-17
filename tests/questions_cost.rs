@@ -2,15 +2,16 @@
 //! dispatcher chains four deep, holding 200 open questions (some waiting on
 //! `person:owner`, some on a session, some passed up once or twice) beside
 //! questions already answered, `koto decisions open --person`, `koto
-//! decisions open --at <top coordinator>` and `koto next` on a session
-//! holding answered, uncited questions each finish within five seconds and
-//! return the count the generator intended. So do the terminal tick of a
-//! session holding an open question, which keeps it, and the refused
-//! `koto session cleanup` of it. The terminal tick of a lone session with
-//! no question still removes it.
+//! decisions open --at <top coordinator>`, the owner's scoped read `koto
+//! decisions open --person owner --at <top coordinator>` and `koto next` on
+//! a session holding answered, uncited questions each finish within five
+//! seconds and return the count the generator intended. So do the terminal
+//! tick of a session holding an open question, which keeps it, and the
+//! refused `koto session cleanup` of it. The terminal tick of a lone
+//! session with no question still removes it.
 //!
-//! The three reads then run again with the same store as the cloud
-//! backend's local copy, against the in-process endpoint in
+//! The three reads other than the scoped one then run again with the same
+//! store as the cloud backend's local copy, against the in-process endpoint in
 //! `support/fake_s3.rs`. The endpoint must record no request from the two
 //! open reads. `koto next` under the cloud backend syncs the session it
 //! ticks, question or not, so for it the test asserts that the requests
@@ -407,6 +408,24 @@ fn open_reads(label: &str, intended: &Intended, run: &dyn Fn(&[&str]) -> Out) {
     timed(&format!("{label} decisions open --at t0"), out.took);
 }
 
+/// The owner's scoped read, `koto decisions open --person owner --at t0`:
+/// the open questions in the tree under `t0` that wait on the owner or on a
+/// session of that tree, the same count as `--at t0`. It runs under the
+/// local backend only: under the cloud backend it walks the bucket's
+/// pointers, which the open reads above must not touch.
+fn scoped_read(intended: &Intended, run: &dyn Fn(&[&str]) -> Out) {
+    let out = run(&["decisions", "open", "--person", "owner", "--at", "t0"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let v = out.json();
+    assert_eq!(count(&v, "items"), intended.at_top0, "{v}");
+    assert!(v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["waiting_on"] == "person:owner"));
+    timed("local decisions open --person owner --at t0", out.took);
+}
+
 /// `koto next` on the session holding answered, uncited questions.
 fn next_read(label: &str, run: &dyn Fn(&[&str]) -> Out) {
     let out = run(&["next", ANSWERED_HOLDER, "--no-cleanup"]);
@@ -481,6 +500,7 @@ fn the_questions_reads_answer_within_their_bounds_on_a_large_store() {
     assert_eq!(all, intended.open);
 
     open_reads("local", &intended, &|args| store.run(args));
+    scoped_read(&intended, &|args| store.run(args));
     next_read("local", &|args| store.run(args));
 
     // The same reads with the store as the cloud backend's local copy. The

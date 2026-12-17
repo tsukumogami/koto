@@ -485,3 +485,94 @@ fn a_typed_need_on_another_home_lists_its_need_recipient_kind_and_options() {
     assert_eq!(plain["need_kind"], "ask", "{plain}");
     assert!(plain.get("options").is_none(), "{plain}");
 }
+
+#[test]
+fn a_stalled_child_is_named_unread_while_the_reachable_needs_still_list() {
+    let p = pair();
+    let slow = p.b.child_of("slow", &p.top, &p.a, &p.s3);
+    let options = serde_json::json!([
+        {"label": "approve", "meaning": "confirmed"},
+        {"label": "reject", "meaning": "declined"},
+    ]);
+    let file = p.b.home.join("need.json");
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&serde_json::json!({"need_kind": "review", "options": options}))
+            .unwrap(),
+    )
+    .unwrap();
+    let typed_raise = |session: &str, question: &str| {
+        let q = format!("question={question}");
+        let t = format!("text={question}?");
+        let out = p.b.run(&[
+            "decisions",
+            "record",
+            session,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--subject",
+            "recipient=person:owner",
+            "--need-file",
+            file.to_str().unwrap(),
+            "--by",
+            "session",
+        ]);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        let v = out.json();
+        format!(
+            "{}/{}",
+            v["decision"]["session"]["id"].as_str().unwrap(),
+            v["id"].as_str().unwrap()
+        )
+    };
+    let typed = typed_raise(&p.child, "review-draft");
+    let untyped = p.b.raise(&p.child, "which-way", "person:owner");
+    typed_raise(&slow, "slow-review");
+    p.b.raise(&slow, "slow-q", "person:owner");
+
+    // Every read of the slow child's state file answers after a minute: past
+    // the 3 s request deadline, so the walk gives up on it.
+    let bp = workspace_prefix(&p.b.ws);
+    p.s3.stall(
+        "GET",
+        &format!("{bp}/{slow}/koto-{slow}.state.jsonl"),
+        std::time::Duration::from_secs(60),
+    );
+    let started = std::time::Instant::now();
+    let read = p.a.fleet_read(&p.top);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(9), "took {took:?}");
+
+    let mut ids = identities(&read);
+    ids.sort();
+    let mut want = vec![typed.clone(), untyped.clone()];
+    want.sort();
+    assert_eq!(ids, want, "{read}");
+    let items = read["items"].as_array().unwrap();
+    let item = items
+        .iter()
+        .find(|i| i["identity"] == typed.as_str())
+        .unwrap();
+    assert_eq!(item["need_kind"], "review", "{item}");
+    assert_eq!(item["options"], options, "{item}");
+    let item = items
+        .iter()
+        .find(|i| i["identity"] == untyped.as_str())
+        .unwrap();
+    assert_eq!(item["need_kind"], "ask", "{item}");
+    assert_eq!(read["limits"], serde_json::json!([]), "{read}");
+
+    let part = format!("{bp}/{slow}");
+    let u = unread(&read)
+        .iter()
+        .find(|u| u["part"] == part.as_str())
+        .unwrap_or_else(|| panic!("{part} isn't named unread: {read}"));
+    assert_eq!(u["machine"], "machine-b", "{u}");
+    assert!(u["reason"].as_str().unwrap().contains("3 s"), "{u}");
+}
