@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   koto has no record of what a stopped session waits for. Adding one means a
   new kind of fact on a session's log that three paths write (an agent's
@@ -8,14 +8,35 @@ problem: |
   sees the session go back to work), that a pure read can turn into "armed or
   not, which needs block", and that programs outside koto can find by harness
   session id within a few seconds.
+decision: |
+  A wait is two additive events on the waiting session's own log,
+  `wait_recorded` and `wait_ended`, written by `koto wait set|clear`, by the
+  advance loop for template states that carry a `wait:` marker, and by a
+  hidden `koto wait touch` that the plugin's every-tool hook runs when a flag
+  file says a wait may be in effect. An end caused by a koto write is derived
+  at read time from an allowlist of activity events. A pure read in the
+  reader crate computes met states, armed and its reason, the blocking mark
+  and a dialog tag per need; lookup by harness id goes through one pointer
+  key on the root anchor, and a session's terminal tick rings the sessions a
+  `waited-by` link says wait on it.
+rationale: |
+  The event log is already append-only, timestamped, read by the reader
+  crate and tolerant of unknown events, so it gives history, parity and
+  backward compatibility with no new store. Deriving activity ends from the
+  log avoids touching every write path. A flag file keeps the hook's common
+  path to one file test, and the pointer keeps lookup off a scan. Only inert
+  koto calls and the question tool are exempt from ending a wait, which keeps
+  question dialogs from flipping a need to non-blocking without letting a
+  working session read as blocked.
 upstream: docs/prds/PRD-declared-waits.md
+decision_provenance: inline-resolved
 ---
 
 # DESIGN: Declared waits
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
