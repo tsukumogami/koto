@@ -2093,7 +2093,7 @@ koto dashboard --interval 200
 {"error":"koto decisions show didn't finish within its 2 s deadline: the bucket didn't answer for 1 of the 1 sessions it was asked about; pass a larger --deadline-secs to wait longer","code":"read_deadline","command":"decisions show","deadline_secs":2,"sessions_asked":1,"sessions_unanswered":1}
 ```
 
-`command` names the read, `deadline_secs` the deadline it had, and `sessions_asked` and `sessions_unanswered` the session reads the command set out to make and those not answered when it passed, including any still queued behind a slow one. The error goes to stdout, where koto's other refusals go, and the command prints nothing else. Exit 4 means this and nothing else. `decisions chain`, `history`, `precedent` and `attempts` read only this host's copies and take no deadline.
+`command` names the read, `deadline_secs` the deadline it had, and `sessions_asked` and `sessions_unanswered` the session reads the command set out to make and those not answered when it passed, including any still queued behind a slow one. The error goes to stdout, where koto's other refusals go, and the command prints nothing else. Exit 4 means this and nothing else. `decisions chain`, `history`, `raised`, `precedent` and `attempts` read only this host's copies and take no deadline.
 
 ### decisions chain
 
@@ -2295,6 +2295,34 @@ An attempt the question's escalate names was made before the question and lists 
 Refusals exit 2 and write nothing: `invalid_decision` on `identity` when the argument isn't `<session id>/<decision-id>`, `decision_not_found` naming the identity when no session holds it, and `invalid_decision` when the decision isn't an `escalate` or its recipient is untyped.
 
 Neither read takes a lock, pulls, sends a request to a bucket or writes anything, under the local backend or the cloud backend's local copy; `--workspace` is refused on both.
+
+### decisions raised
+
+Lists every need a session's run raised and what became of it, so a session with no workflow, or one that doesn't want to tick, reads its own needs without `koto next`.
+
+```bash
+koto decisions raised <session> [--format v1]
+```
+
+The run is the session and the sessions it continues through a confirmed supersede, the same walk the `questions` report on `koto next` makes, so a successor lists its predecessors' needs and a predecessor lists only its own. Prints `{v, session, needs}`; each element of `needs` carries:
+
+| Field | Meaning |
+|-------|---------|
+| `identity`, `session`, `id` | The need's identity, the session that raised it and its decision id |
+| `question` | The `question` subject the need was raised with |
+| `need_kind` | `ask`, `action`, `check` or `review`; `ask` for a question raised without a typed need |
+| `options` | The need's options with their meanings, only when it offers them |
+| `state` | `open`, `settled`, `withdrawn`, `moot` or `settled-on-intent` |
+| `closed_at` | The time of the closing entry, on a closed need |
+| `decider` | The answer's decider, on a need an answer settled |
+| `reading` | For a person's answer, the same reading the `koto next` report gives: `verified` on this host, or `a remote session's answer` |
+| `option`, `meaning` | The option the answer chose and the meaning the need gives it, only for an answer by option |
+
+`state` comes from the closing entry koto's one resolution puts in effect: `settled` for an `answered` entry (a person's, or the addressee session's) and for the raiser's own `settled` close, `withdrawn` for the raiser's withdrawal, and `moot` or `settled-on-intent` for a lifecycle entry. A raiser's own settle, a withdrawal and a free-text answer (including one an older koto accepted on a need with options) carry no `option` or `meaning`. The read takes the option and meaning from the same place the `koto next` report does, so the two never disagree about one answer. Unlike that report, it has no citation filter: an answer the run already cited still lists. A need no longer in effect, because it was reversed, isn't listed.
+
+The read uses the local store only. It takes no lock, pulls nothing, sends no request to a bucket and writes nothing, and it takes no `--deadline-secs`; `--workspace` is refused. Under the cloud backend, a need answered on another machine reads `open` here until that answer reaches this host's copy.
+
+A session that raised nothing prints `{"v":1,"session":"<session>","needs":[]}` and exits 0. Refusals exit 2 and write nothing: `invalid_decision` on `name` for a session or anchor the local store doesn't hold, and on `format` for any `--format` other than `v1`, as `decisions open` refuses it.
 
 ### decisions content
 

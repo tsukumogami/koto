@@ -748,24 +748,13 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
         });
         if let Some(p) = &answer.prompt {
             answer_json["evidence"] = json!(p.evidence());
-        }
-        if answer.prompt.is_some() {
-            // The same reading `show` and `list` give: verified only where
-            // this host's note in a holder's directory lists the answer, or
-            // where a trusted key signed its attestation.
-            let here = index
-                .holders(answer)
-                .iter()
-                .any(|h| super::attest::person_verified(&index, backend, h, answer));
             answer_json["attestation"] = super::attest::reading_json(
                 answer,
                 &super::attest::verdict_in(&index, backend, answer),
             );
-            answer_json["reading"] = json!(if here {
-                super::prompt::VERIFIED
-            } else {
-                super::prompt::REMOTE_READING
-            });
+        }
+        if let Some(reading) = reading_of(&index, backend, answer) {
+            answer_json["reading"] = json!(reading);
         }
         let mut element = json!({
             "identity": identity(q),
@@ -776,18 +765,119 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
             "answer": answer_json,
             "need_kind": need_kind_of(q),
         });
-        // The option the answer chose and the meaning the need gives it,
-        // read from the need for the recorded label, never from the
-        // answer's own copy.
-        if let Some(option) = subject_str(answer, "option") {
-            if let Some(meaning) = meaning_of(q, option) {
-                element["option"] = json!(option);
-                element["meaning"] = json!(meaning);
-            }
-        }
+        add_choice(&mut element, q, answer);
         out.push(element);
     }
     (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// The `reading` a read gives a person's answer on this host, the same
+/// one `show` and `list` give: verified only where this host's note in a
+/// holder's directory lists the answer, or where a trusted key signed its
+/// attestation, and the remote reading otherwise. `None` for an answer
+/// with no prompt, which no person gave.
+fn reading_of(index: &Index, backend: &Backend, answer: &DecisionBody) -> Option<&'static str> {
+    answer.prompt.as_ref()?;
+    let here = index
+        .holders(answer)
+        .iter()
+        .any(|h| super::attest::person_verified(index, backend, h, answer));
+    Some(if here {
+        super::prompt::VERIFIED
+    } else {
+        super::prompt::REMOTE_READING
+    })
+}
+
+/// Add the option `answer` chose and the meaning question `q`'s need gives
+/// it to a read's element. Both are read from the need for the label the
+/// answer recorded, never from the answer's own copy of the meaning, so an
+/// answer that chose no option, or a label the need doesn't offer, adds
+/// neither.
+fn add_choice(e: &mut Value, q: &DecisionBody, answer: &DecisionBody) {
+    if let Some(option) = subject_str(answer, "option") {
+        if let Some(meaning) = meaning_of(q, option) {
+            e["option"] = json!(option);
+            e["meaning"] = json!(meaning);
+        }
+    }
+}
+
+/// `koto decisions raised <session>`: every need raised in `session` or in
+/// an earlier member of its run (the sessions it continues through koto's
+/// confirmed succession), whatever became of it, as `{v, session, needs}`.
+///
+/// It walks the run and resolves each need the way [`report`] does, with
+/// no citation filter: a need whose answer the run has cited still lists.
+/// Each element carries the need's `identity`, `session`, `id`, `question`
+/// and need fields ([`add_need_fields`]), and a `state` from the closing
+/// entry [`answer_in_effect`] finds: `open` when none; `settled` for an
+/// `answered` entry or the raiser's own `settled` close; `withdrawn` for
+/// the raiser's `withdrawn`; and `moot` or `settled-on-intent` for a
+/// lifecycle entry in effect. A closed need adds `closed_at`, the closing
+/// entry's time. An `answered` entry adds its `decider` and, for a
+/// person's answer, the same `reading` [`report`] gives; one that chose an
+/// option adds `option` and `meaning` as [`report`] does. A need no longer
+/// in effect (reversed or superseded) isn't listed.
+///
+/// Like [`report`], it reads the local store only: no write, no lock, no
+/// network call.
+pub fn raised(backend: &Backend, session: &str) -> Value {
+    let mut run = vec![session.to_string()];
+    run.extend(chain::run_predecessors(backend, session));
+    let entries: Vec<Entry> = run
+        .iter()
+        .flat_map(|s| read::read_session_with(backend, s, false))
+        .collect();
+    let own: Vec<&DecisionBody> = entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Decision(b) if is_question(b) => Some(&**b),
+            _ => None,
+        })
+        .collect();
+    let mut needs = Vec::new();
+    if !own.is_empty() {
+        let index = Index::scan(backend, false);
+        let runs = Runs::new(backend);
+        for q in own {
+            if index.status(q) != "in-effect" {
+                continue;
+            }
+            let mut e = json!({
+                "identity": identity(q),
+                "session": q.session.name,
+                "id": q.id,
+                "question": subject_str(q, "question"),
+            });
+            add_need_fields(&mut e, q);
+            match answer_in_effect(&index, &runs, q) {
+                None => e["state"] = json!("open"),
+                Some(closing) => {
+                    e["state"] = json!(match closing.kind.as_str() {
+                        "moot" => "moot",
+                        "settled-on-intent" => "settled-on-intent",
+                        _ if closing.outcome == "withdrawn" => "withdrawn",
+                        _ => "settled",
+                    });
+                    e["closed_at"] = json!(closing.time);
+                    if closing.kind == "answer" && closing.outcome == "answered" {
+                        e["decider"] = json!(closing.decider);
+                        if let Some(reading) = reading_of(&index, backend, closing) {
+                            e["reading"] = json!(reading);
+                        }
+                        add_choice(&mut e, q, closing);
+                    }
+                }
+            }
+            needs.push(e);
+        }
+    }
+    json!({
+        "v": FORMAT_VERSION,
+        "session": session,
+        "needs": needs,
+    })
 }
 
 /// What a session holds that an open question depends on, or that keeps

@@ -21,6 +21,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto decisions record` | Runner — primary |
 | `koto decisions list` | Runner — primary |
 | `koto decisions open` | Coordinators — the questions waiting on a person or at a position, and with both, across the fleet tree below the position |
+| `koto decisions raised` | Runner — what became of every need its run raised, with or without a workflow, without `koto next` |
 | `koto decisions attempts` | Coordinators — whether a session tried a question before passing it up, and which provisional decisions still await review |
 | `koto session dir` | Runner — primary |
 | `koto session list` | Runner — primary |
@@ -865,6 +866,25 @@ Each records one entry, written by a session (`--by person:...` is refused; `--a
 A session that superseded another (`koto init <new> --continues <old> --supersede`, directly or through a chain of supersedes) takes over its place: it, and every session dispatched below it, is in every tree `<old>` was in, with or without a dispatched-by link of its own; it may write what `<old>` could from its place on the chain; and the successor of a root is the root. Only a confirmed supersede counts: a plain `--continues`, or a continues link the predecessor's fence doesn't name, gives no standing, and a predecessor that can't be read gives none either. So when a lane is replaced, carry its workers' questions to the new lane with `--to session:<new>`. Once carried, a question lists at `<new>` (`koto decisions open --at <new>`) with its original raiser and raise time, and no longer at the fenced `<old>`.
 
 Writer rules are checked when the question is read, not when the entry is written: an entry from a writer outside them is written, shown as an anomaly (`writer_not_allowed`) in the fleet read and in `koto decisions history`, and leaves the question open. Under the cloud backend the writer may be on another machine than the raiser; koto finds the raiser below the writer's chain and reads only that question's records and its holders, never the whole store. Success prints `{v, session, id, status, question, counts, decision}`, with `anomaly` when the entry won't count. Refusals write nothing, print one JSON line, and exit 2.
+
+---
+
+## koto decisions raised
+
+```
+koto decisions raised <session> [--format v1]
+```
+
+Lists every need raised in `<session>` or in a session it continues through a confirmed supersede, whatever became of it, so a session with no workflow (or one between ticks) can read its own needs without `koto next`. Prints `{v, session, needs}`. Each element carries `identity`, `session` (the raiser), `id`, `question`, `need_kind` (`ask` for a question raised without a typed need), `options` when the need offers them, and `state`:
+
+- `open` while nothing closes it;
+- `settled` for an answer in effect (a person's or the addressee session's) or the raiser's own `settled` close;
+- `withdrawn` for the raiser's withdrawal;
+- `moot` or `settled-on-intent` for a lifecycle entry in effect.
+
+A closed need adds `closed_at`, the closing entry's time. An answer adds its `decider` and, for a person's answer, the same `reading` the `koto next` report gives it (`verified` on this host, or `a remote session's answer`). An answer that chose an option adds `option` and `meaning`, read from the need as the report reads them. A raiser's own settle, a withdrawal and a free-text answer carry no option or meaning. Unlike the `questions` report on `koto next`, the read has no citation filter: an answer the run already cited still lists. A need no longer in effect (reversed) isn't listed.
+
+The read uses this host's local store only: it takes no lock, pulls nothing, calls no network and writes nothing, so under the cloud backend a need answered on another machine reads open until that answer reaches this host. It takes no `--deadline-secs`, and `--workspace` is refused. A session that raised nothing prints an empty `needs` and exits 0. An unknown session, and `--format` other than `v1`, exit 2 with `invalid_decision`.
 
 ---
 

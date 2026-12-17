@@ -3225,6 +3225,36 @@ pub fn handle_open_at(backend: &Backend, at: &str) -> Result<()> {
     Ok(())
 }
 
+/// `koto decisions raised <session>`: every need raised in the session's
+/// run and what became of it ([`crate::decisions::questions::raised`]).
+pub fn handle_raised(backend: &Backend, name: &str, format: Option<&str>) -> Result<()> {
+    const COMMAND: &str = "decisions raised";
+    if format.is_some_and(|f| f != "v1") {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid("format", "--format takes v1"),
+        );
+    }
+    if crate::discover::validate_workflow_name(name).is_err() {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid("name", "the session name isn't a valid session name"),
+        );
+    }
+    if !chain::session_present(backend, name) {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "name",
+                format!("no session named '{name}' in the local store"),
+            ),
+        );
+    }
+    let out = serde_json::to_string(&crate::decisions::questions::raised(backend, name))?;
+    println!("{out}");
+    Ok(())
+}
+
 /// The content stored for `question`: its `packet` subject's bytes from
 /// the raiser's `koto/packets/`, which must hash to that subject.
 fn question_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>, prompt::Check> {
