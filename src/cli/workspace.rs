@@ -1649,11 +1649,16 @@ pub(crate) fn awaits_leg_promotion(backend: &dyn SessionBackend, id: &str) -> bo
 /// `non_terminal_sessions`, which only warns before an operator-confirmed
 /// prune and so treats an unreadable session as nothing to warn about.
 pub(crate) fn is_terminal_session(backend: &dyn SessionBackend, id: &str) -> bool {
-    let Ok((header, events)) = backend.read_events(id) else {
-        return false;
-    };
+    terminal_session(backend, id).unwrap_or(false)
+}
+
+/// Whether `id` reads and classifies as terminal (completed or abandoned),
+/// or `None` when it can't be read or classified.
+pub(crate) fn terminal_session(backend: &dyn SessionBackend, id: &str) -> Option<bool> {
+    let (header, events) = backend.read_events(id).ok()?;
     derive_terminal_status(&header, &events, &backend.session_dir(id))
-        .is_ok_and(|status| status.is_terminal())
+        .ok()
+        .map(|status| status.is_terminal())
 }
 
 /// Filter the candidate set to sessions whose terminal status is

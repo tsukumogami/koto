@@ -185,8 +185,10 @@ pub fn current_wait(events: &[Event]) -> Option<CurrentWait<'_>> {
     })
 }
 
-/// Whether an item is met. Computed per kind in a later step; until then
-/// every item reads `unknown`, which counts as unmet.
+/// Whether an item is met (PRD R5). `session`, `need` and `time` items read
+/// `true` or `false` from koto's records and clock; every other kind, and
+/// any item koto can't settle from what it can read, reads `unknown`, which
+/// counts as unmet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Met {
     Yes,
@@ -312,8 +314,186 @@ pub fn armed_reason(items: &[ReadItem]) -> ArmedReason {
     }
 }
 
-/// Read `session`'s wait from its whole log.
-pub fn read(session: &str, events: &[Event]) -> WaitRead {
+/// What the read asks the caller about the sessions and needs a wait names.
+/// The caller implements it over its store, so this crate stays read-only
+/// and the read stays a pure function of the log, these answers and the
+/// time it is given.
+pub trait Lookups {
+    /// Whether session `name` has reached a terminal state; `None` when the
+    /// caller can't tell (no such session, a log it can't read).
+    fn session_terminal(&self, name: &str) -> Option<bool>;
+    /// Whether need `identity` is still open; `None` when the caller can't
+    /// resolve it.
+    fn need_open(&self, identity: &str) -> Option<bool>;
+}
+
+/// Lookups that can't tell anything: every `session` and `need` item reads
+/// `unknown`.
+pub struct NoLookups;
+
+impl Lookups for NoLookups {
+    fn session_terminal(&self, _name: &str) -> Option<bool> {
+        None
+    }
+    fn need_open(&self, _identity: &str) -> Option<bool> {
+        None
+    }
+}
+
+/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`)
+/// to milliseconds since the Unix epoch. `None` for anything else, a date
+/// that doesn't exist included.
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    let num = |from: usize, len: usize| -> Option<i64> {
+        let digits = b.get(from..from + len)?;
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(
+            digits
+                .iter()
+                .fold(0i64, |n, d| n * 10 + i64::from(d - b'0')),
+        )
+    };
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    if !(at(4, b'-')
+        && at(7, b'-')
+        && (at(10, b'T') || at(10, b't'))
+        && at(13, b':')
+        && at(16, b':'))
+    {
+        return None;
+    }
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let mut i = 19;
+    let mut millis = 0i64;
+    if at(i, b'.') {
+        i += 1;
+        let start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let frac = &s[start..i.min(start + 3)];
+        millis = frac.parse::<i64>().ok()? * 10i64.pow(3 - frac.len() as u32);
+    }
+    let offset_minutes = match b.get(i) {
+        Some(b'Z' | b'z') if i + 1 == b.len() => 0,
+        Some(sign @ (b'+' | b'-')) if i + 6 == b.len() && at(i + 3, b':') => {
+            let (h, m) = (num(i + 1, 2)?, num(i + 4, 2)?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            if *sign == b'+' {
+                h * 60 + m
+            } else {
+                -(h * 60 + m)
+            }
+        }
+        _ => return None,
+    };
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
+    Some(secs * 1_000 + millis)
+}
+
+/// `true` when every answer is `true`, `false` when any is `false`, and
+/// `unknown` when none is `false` but one can't be told or there are none.
+fn all_of(answers: impl Iterator<Item = Option<bool>>) -> Met {
+    let mut met = Met::Yes;
+    let mut any = false;
+    for answer in answers {
+        any = true;
+        match answer {
+            Some(true) => {}
+            Some(false) => return Met::No,
+            None => met = Met::Unknown,
+        }
+    }
+    if any {
+        met
+    } else {
+        Met::Unknown
+    }
+}
+
+/// The strings of the array field `field` of `item`'s target; a value that
+/// isn't a string reads as one that can't be told.
+fn names<'i>(item: &'i WaitItem, field: &str) -> Vec<Option<&'i str>> {
+    match item.target.get(field) {
+        Some(serde_json::Value::Array(values)) => values.iter().map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `item` is met, by R5: a `session` item when every session it
+/// names is terminal, a `need` item when every need it names is no longer
+/// open, a `time` item when its `at` has passed `now_ms`. Every other kind
+/// reads `unknown`.
+pub fn item_met(item: &WaitItem, lookups: &dyn Lookups, now_ms: i64) -> Met {
+    match item.kind {
+        WaitItemKind::Session => all_of(
+            names(item, "sessions")
+                .into_iter()
+                .map(|n| n.and_then(|n| lookups.session_terminal(n))),
+        ),
+        WaitItemKind::Need => all_of(
+            names(item, "needs")
+                .into_iter()
+                .map(|n| n.and_then(|n| lookups.need_open(n)).map(|open| !open)),
+        ),
+        WaitItemKind::Time => match item
+            .target
+            .get("at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_rfc3339)
+        {
+            Some(at) if at <= now_ms => Met::Yes,
+            Some(_) => Met::No,
+            None => Met::Unknown,
+        },
+        _ => Met::Unknown,
+    }
+}
+
+/// `now` as milliseconds since the Unix epoch; a time before it reads as
+/// the epoch.
+fn millis_since_epoch(now: std::time::SystemTime) -> i64 {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Read `session`'s wait from its whole log, asking `lookups` about the
+/// sessions and needs its items name and comparing `time` items to `now`.
+pub fn read(
+    session: &str,
+    events: &[Event],
+    lookups: &dyn Lookups,
+    now: std::time::SystemTime,
+) -> WaitRead {
     let Some(current) = current_wait(events) else {
         return WaitRead {
             v: READ_VERSION,
@@ -323,13 +503,14 @@ pub fn read(session: &str, events: &[Event]) -> WaitRead {
             wait: None,
         };
     };
+    let now_ms = millis_since_epoch(now);
     let items: Vec<ReadItem> = current
         .record
         .items
         .iter()
         .map(|item| ReadItem {
             item: item.clone(),
-            met: Met::Unknown,
+            met: item_met(item, lookups, now_ms),
         })
         .collect();
     let reason = if current.in_effect() {
@@ -424,7 +605,12 @@ mod tests {
 
     #[test]
     fn a_log_with_no_wait_reads_none_declared() {
-        let r = read("wf", &[event(1, evidence())]);
+        let r = read(
+            "wf",
+            &[event(1, evidence())],
+            &NoLookups,
+            std::time::SystemTime::now(),
+        );
         assert!(!r.armed);
         assert_eq!(r.reason, ArmedReason::NoneDeclared);
         assert!(r.wait.is_none());
@@ -440,7 +626,7 @@ mod tests {
             event(1, evidence()),
             event(2, recorded("w-1", vec![checks_item()])),
         ];
-        let r = read("wf", &events);
+        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now());
         assert!(r.armed);
         assert_eq!(r.reason, ArmedReason::Task);
         let json = serde_json::to_value(&r).unwrap();
@@ -469,7 +655,7 @@ mod tests {
             event(3, evidence()),
             event(4, ended("w-1", WaitEndReason::Cleared)),
         ];
-        let r = read("wf", &events);
+        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now());
         assert!(!r.armed);
         assert_eq!(r.reason, ArmedReason::NoneDeclared);
         let wait = r.wait.unwrap();
@@ -485,7 +671,9 @@ mod tests {
             event(2, ended("w-1", WaitEndReason::Cleared)),
             event(3, evidence()),
         ];
-        let wait = read("wf", &events).wait.unwrap();
+        let wait = read("wf", &events, &NoLookups, std::time::SystemTime::now())
+            .wait
+            .unwrap();
         assert_eq!(wait.ended_reason, Some(WaitEndReason::Cleared));
         assert_eq!(wait.ended_at.as_deref(), Some("2026-12-17T20:40:02Z"));
     }
@@ -498,7 +686,7 @@ mod tests {
             event(3, recorded("w-2", vec![checks_item()])),
             event(4, ended("w-1", WaitEndReason::Cleared)),
         ];
-        let r = read("wf", &events);
+        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now());
         assert!(r.armed);
         let wait = r.wait.unwrap();
         assert_eq!(wait.id, "w-2");
@@ -655,6 +843,229 @@ mod tests {
             EventPayload::EvidenceSubmitted { .. }
         ));
         // A log whose only wait lines can't be read reads as none declared.
-        assert_eq!(read("wf", &events).reason, ArmedReason::NoneDeclared);
+        assert_eq!(
+            read("wf", &events, &NoLookups, std::time::SystemTime::now()).reason,
+            ArmedReason::NoneDeclared
+        );
+    }
+    /// Lookups answering from fixed lists: sessions in `terminal` are
+    /// terminal, in `live` are not; needs in `open` are open, in `closed`
+    /// are not; anything else can't be told.
+    struct Fixed {
+        terminal: &'static [&'static str],
+        live: &'static [&'static str],
+        open: &'static [&'static str],
+        closed: &'static [&'static str],
+    }
+
+    impl Lookups for Fixed {
+        fn session_terminal(&self, name: &str) -> Option<bool> {
+            if self.terminal.contains(&name) {
+                Some(true)
+            } else if self.live.contains(&name) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        fn need_open(&self, identity: &str) -> Option<bool> {
+            if self.open.contains(&identity) {
+                Some(true)
+            } else if self.closed.contains(&identity) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+
+    const FIXED: Fixed = Fixed {
+        terminal: &["done-a", "done-b"],
+        live: &["live"],
+        open: &["s1/000000000001"],
+        closed: &["s1/000000000002"],
+    };
+
+    fn wait_item(v: serde_json::Value) -> WaitItem {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// 2026-12-17T20:40:00Z in milliseconds.
+    const NOW_MS: i64 = 1_797_540_000_000;
+
+    fn met(v: serde_json::Value) -> Met {
+        item_met(&wait_item(v), &FIXED, NOW_MS)
+    }
+
+    #[test]
+    fn waits_session_items_are_met_when_every_named_session_is_terminal() {
+        use serde_json::json;
+        let s = |names: serde_json::Value| met(json!({"kind": "session", "sessions": names}));
+        assert_eq!(s(json!(["done-a", "done-b"])), Met::Yes);
+        assert_eq!(s(json!(["done-a", "live"])), Met::No);
+        assert_eq!(s(json!(["done-a", "gone"])), Met::Unknown);
+        assert_eq!(s(json!(["gone", "live"])), Met::No);
+    }
+
+    #[test]
+    fn waits_need_items_are_met_when_every_named_need_is_closed() {
+        use serde_json::json;
+        let n = |ids: serde_json::Value| met(json!({"kind": "need", "needs": ids}));
+        assert_eq!(n(json!(["s1/000000000002"])), Met::Yes);
+        assert_eq!(n(json!(["s1/000000000001"])), Met::No);
+        assert_eq!(
+            n(json!(["s1/000000000002", "s9/000000000009"])),
+            Met::Unknown
+        );
+    }
+
+    #[test]
+    fn waits_time_items_are_met_once_their_time_passes() {
+        use serde_json::json;
+        let t = |at: &str| met(json!({"kind": "time", "at": at}));
+        assert_eq!(t("2000-01-01T00:00:00Z"), Met::Yes);
+        assert_eq!(t("2026-12-17T20:40:00Z"), Met::Yes);
+        assert_eq!(t("2026-12-17T20:40:00.001Z"), Met::No);
+        assert_eq!(t("2026-12-17T21:40:00+01:00"), Met::Yes);
+        assert_eq!(t("2999-01-01T00:00:00Z"), Met::No);
+        assert_eq!(t("tomorrow"), Met::Unknown);
+    }
+
+    #[test]
+    fn waits_other_kinds_read_unknown() {
+        use serde_json::json;
+        for v in [
+            json!({"kind": "checks", "ref": "abc", "checks": ["build"]}),
+            json!({"kind": "event", "event": "the release ships"}),
+            json!({"kind": "task", "task": "b7"}),
+            json!({"kind": "next-instruction"}),
+        ] {
+            assert_eq!(met(v.clone()), Met::Unknown, "{v}");
+        }
+    }
+
+    #[test]
+    fn waits_rfc3339_parses_the_forms_it_should_and_nothing_else() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:01.5Z"), Some(1_500));
+        assert_eq!(parse_rfc3339("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(parse_rfc3339("1969-12-31T23:59:59Z"), Some(-1_000));
+        assert_eq!(parse_rfc3339("2026-12-17T20:40:00Z"), Some(NOW_MS));
+        assert!(parse_rfc3339("2024-02-29T00:00:00Z").is_some());
+        for bad in [
+            "2023-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-17 20:40:00Z",
+            "2026-12-17T20:40:00",
+            "2026-12-17T24:00:00Z",
+            "2026-12-17T20:40:00.Z",
+            "2026-12-17T20:40:00+0100",
+            "2026-12-17T20:40:00Zjunk",
+            "tomorrow",
+            "",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    /// The read of a log holding one wait of `items`, at [`NOW_MS`].
+    fn read_items(items: serde_json::Value) -> WaitRead {
+        let items: Vec<WaitItem> = serde_json::from_value(items).unwrap();
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(NOW_MS as u64);
+        read("wf", &[event(1, recorded("w-1", items))], &FIXED, now)
+    }
+
+    fn reason_of(items: serde_json::Value) -> (bool, ArmedReason) {
+        let r = read_items(items);
+        (r.armed, r.reason)
+    }
+
+    #[test]
+    fn waits_reason_none_declared() {
+        let r = read("wf", &[], &FIXED, std::time::SystemTime::now());
+        assert_eq!((r.armed, r.reason), (false, ArmedReason::NoneDeclared));
+    }
+
+    #[test]
+    fn waits_reason_no_signal() {
+        let items = serde_json::json!([{"kind": "event", "event": "the release ships"}]);
+        assert_eq!(reason_of(items), (false, ArmedReason::NoSignal));
+    }
+
+    #[test]
+    fn waits_reason_all_met() {
+        let items = serde_json::json!([
+            {"kind": "time", "at": "2000-01-01T00:00:00Z", "signal": {"kind": "schedule"}},
+            {"kind": "session", "sessions": ["done-a"]},
+            {"kind": "need", "needs": ["s1/000000000002"]}
+        ]);
+        let r = read_items(items);
+        assert_eq!((r.armed, r.reason), (false, ArmedReason::AllMet));
+        let json = serde_json::to_value(&r).unwrap();
+        for item in json["wait"]["items"].as_array().unwrap() {
+            assert_eq!(item["met"], true, "{item}");
+        }
+    }
+
+    #[test]
+    fn waits_reason_koto_for_an_unmet_session_or_need() {
+        let session = serde_json::json!([{"kind": "session", "sessions": ["live"]}]);
+        assert_eq!(reason_of(session), (true, ArmedReason::Koto));
+        let need = serde_json::json!([{"kind": "need", "needs": ["s1/000000000001"]}]);
+        assert_eq!(reason_of(need), (true, ArmedReason::Koto));
+    }
+
+    #[test]
+    fn waits_reason_task() {
+        let items = serde_json::json!([{"kind": "task", "task": "b7"}]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Task));
+        let signalled = serde_json::json!([
+            {"kind": "event", "event": "e", "signal": {"kind": "task", "id": "b7"}}
+        ]);
+        assert_eq!(reason_of(signalled), (true, ArmedReason::Task));
+    }
+
+    #[test]
+    fn waits_reason_schedule() {
+        let items = serde_json::json!([
+            {"kind": "time", "at": "2999-01-01T00:00:00Z", "signal": {"kind": "schedule"}}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Schedule));
+    }
+
+    #[test]
+    fn waits_reason_watcher() {
+        let items = serde_json::json!([
+            {"kind": "event", "event": "e", "signal": {"kind": "watcher", "name": "w"}}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Watcher));
+    }
+
+    #[test]
+    fn waits_reason_owner() {
+        let items = serde_json::json!([{"kind": "next-instruction"}]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Owner));
+    }
+
+    #[test]
+    fn waits_a_met_item_arms_nothing_and_the_first_armed_row_wins() {
+        // The schedule's item is met, so only the watcher arms.
+        let items = serde_json::json!([
+            {"kind": "time", "at": "2000-01-01T00:00:00Z", "signal": {"kind": "schedule"}},
+            {"kind": "event", "event": "e", "signal": {"kind": "watcher", "name": "w"}}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Watcher));
+        // An unmet session outranks a task signal.
+        let items = serde_json::json!([
+            {"kind": "event", "event": "e", "signal": {"kind": "task", "id": "t"}},
+            {"kind": "session", "sessions": ["live"]}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Koto));
+        // A met session no longer arms koto.
+        let items = serde_json::json!([
+            {"kind": "session", "sessions": ["done-a"]},
+            {"kind": "event", "event": "e", "signal": {"kind": "task", "id": "t"}}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Task));
     }
 }

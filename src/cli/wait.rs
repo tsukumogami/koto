@@ -26,21 +26,35 @@
 //! context write outside `koto/`), and koto writes nothing to record that
 //! end.
 //!
+//! `set` checks its items before anything is written
+//! ([`crate::waits::validate`]): their shape first, then, once the session
+//! is known to exist, what they name. A refused `set` exits 2 with
+//! `invalid_items` and writes no record, no pointer and no flag.
+//!
+//! Every read computes `met` for `session`, `need` and `time` items through
+//! [`StoreLookups`], koto's answers to the read's questions about the
+//! sessions and needs a wait names.
+//!
 //! A read that can't answer prints a [`ReadRefusal`] instead of an answer.
 
 use clap::{Subcommand, ValueEnum};
 use sha2::{Digest, Sha256};
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use crate::decisions::chain::{session_presence, Presence};
+use crate::decisions::questions::{needs_standing, NeedStanding};
 use crate::engine::types::{now_iso8601, Event, EventPayload, WaitEnded, WaitRecorded};
 use crate::session::anchor;
 use crate::session::context::ContextStore;
 use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
 use crate::session::SessionBackend;
-use koto_session_reader::waits::{self, ActivityHook, WaitEndReason, WaitItem, WaitSource};
+use crate::waits::validate;
+use koto_session_reader::waits::{
+    self, ActivityHook, Lookups, WaitEndReason, WaitItem, WaitItemKind, WaitSource,
+};
 
 use super::read_error::ReadRefusal;
 use super::{
@@ -344,8 +358,78 @@ fn read_log(backend: &dyn SessionBackend, name: &str) -> Vec<Event> {
     }
 }
 
-fn print_read(name: &str, events: &[Event]) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string(&waits::read(name, events))?);
+/// koto's answers to the read's questions: a session's terminal state from
+/// its log and template, and a need's standing for the waiting session,
+/// read from the local store once for every need the current wait names.
+struct StoreLookups<'b> {
+    backend: &'b crate::session::Backend,
+    needs: BTreeMap<String, NeedStanding>,
+}
+
+impl<'b> StoreLookups<'b> {
+    fn new(backend: &'b crate::session::Backend, session: &str, events: &[Event]) -> Self {
+        let identities: Vec<String> = waits::current_wait(events)
+            .map(|c| {
+                c.record
+                    .items
+                    .iter()
+                    .filter(|it| it.kind == WaitItemKind::Need)
+                    .filter_map(|it| it.target.get("needs").and_then(|v| v.as_array()))
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let needs = if identities.is_empty() {
+            BTreeMap::new()
+        } else {
+            needs_standing(backend, session, &identities)
+        };
+        StoreLookups { backend, needs }
+    }
+}
+
+impl Lookups for StoreLookups<'_> {
+    fn session_terminal(&self, name: &str) -> Option<bool> {
+        if crate::discover::validate_workflow_name(name).is_err() || !self.backend.exists(name) {
+            return None;
+        }
+        super::workspace::terminal_session(self.backend, name)
+    }
+
+    fn need_open(&self, identity: &str) -> Option<bool> {
+        match self.needs.get(identity)? {
+            NeedStanding::Open => Some(true),
+            NeedStanding::Closed(_) => Some(false),
+            NeedStanding::Foreign(_) | NeedStanding::Unresolved => None,
+        }
+    }
+}
+
+/// `set`'s view of the store for [`validate::resolve`].
+struct StoreTargets<'b> {
+    backend: &'b crate::session::Backend,
+    session: &'b str,
+}
+
+impl validate::Targets for StoreTargets<'_> {
+    fn session_exists(&self, name: &str) -> bool {
+        self.backend.exists(name)
+    }
+
+    fn needs(&self, identities: &[String]) -> BTreeMap<String, NeedStanding> {
+        needs_standing(self.backend, self.session, identities)
+    }
+}
+
+fn print_read(
+    backend: &crate::session::Backend,
+    name: &str,
+    events: &[Event],
+) -> anyhow::Result<()> {
+    let lookups = StoreLookups::new(backend, name, events);
+    let read = waits::read(name, events, &lookups, SystemTime::now());
+    println!("{}", serde_json::to_string(&read)?);
     Ok(())
 }
 
@@ -362,22 +446,17 @@ fn append(backend: &dyn SessionBackend, name: &str, payload: &EventPayload) {
     }
 }
 
-/// Parse `--items`: a non-empty JSON array of items. Checking each kind's
-/// target fields is the item validation's job; this takes any item whose
-/// kind and signal are known.
+/// Parse `--items` and check its shape ([`validate::check_items`]).
 fn parse_items(raw: &str) -> Vec<WaitItem> {
     let text = match resolve_json_flag_source("--items", raw) {
         Ok(text) => text,
         Err(e) => refuse_items(e.message),
     };
-    let items: Vec<WaitItem> = match serde_json::from_str(&text) {
-        Ok(items) => items,
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
         Err(e) => refuse_items(format!("--items must be a JSON array of wait items: {e}")),
     };
-    if items.is_empty() {
-        refuse_items("--items must name at least one item".to_string());
-    }
-    items
+    validate::check_items(&value).unwrap_or_else(|e| refuse_items(format!("--items: {e}")))
 }
 
 /// A wait id unique within the session: the session's name, its log
@@ -403,6 +482,13 @@ fn handle_set(
 ) -> anyhow::Result<()> {
     let items = parse_items(raw_items);
     let events = read_log(backend, name);
+    let targets = StoreTargets {
+        backend,
+        session: name,
+    };
+    if let Err(e) = validate::resolve(&items, &targets) {
+        refuse_items(format!("--items: {e}"));
+    }
     // A wait in effect ends before the new one is recorded, so the log
     // never holds two waits in effect at once.
     if let Some(current) = waits::current_wait(&events).filter(|c| c.in_effect()) {
@@ -458,13 +544,13 @@ fn handle_set(
             None => {}
         }
     }
-    print_read(name, &events)
+    print_read(backend, name, &events)
 }
 
 fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result<()> {
     let events = read_log(backend, name);
     let Some(current) = waits::current_wait(&events).filter(|c| c.in_effect()) else {
-        return print_read(name, &events);
+        return print_read(backend, name, &events);
     };
     append(
         backend,
@@ -482,11 +568,11 @@ fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result
     {
         remove_flag(id);
     }
-    print_read(name, &read_log(backend, name))
+    print_read(backend, name, &read_log(backend, name))
 }
 
 fn handle_show(backend: &crate::session::Backend, name: &str) -> anyhow::Result<()> {
-    print_read(name, &read_log(backend, name))
+    print_read(backend, name, &read_log(backend, name))
 }
 
 /// `show --harness-session <id>`: the read of the session the pointer on
@@ -505,7 +591,8 @@ fn handle_show_harness(backend: &crate::session::Backend, id: &str) -> anyhow::R
         )),
         PointerRead::Unreadable(message) => ReadRefusal::StoreUnreadable.emit(&message),
         PointerRead::None => {
-            let mut read = serde_json::to_value(waits::read("", &[]))?;
+            let mut read =
+                serde_json::to_value(waits::read("", &[], &waits::NoLookups, SystemTime::now()))?;
             read["session"] = serde_json::Value::Null;
             println!("{}", serde_json::to_string(&read)?);
             return Ok(());
@@ -526,7 +613,7 @@ fn handle_show_harness(backend: &crate::session::Backend, id: &str) -> anyhow::R
             pointer.seq, pointer.session
         ));
     }
-    print_read(&pointer.session, &events)
+    print_read(backend, &pointer.session, &events)
 }
 
 /// `touch --harness-session <id>`: end the pointed wait as `activity` when

@@ -6,6 +6,10 @@
 //! Step 2: a wait recorded with `KOTO_ANCHOR` set carries the harness
 //! session's id, is found from that id through the pointer on the root
 //! anchor, and leaves a flag file the hook's `koto wait touch` ends it by.
+//!
+//! Step 3: `set` accepts each item kind with a well-formed target and
+//! refuses the rest before writing anything, and the read computes `met`
+//! for `session`, `need` and `time` items and gives every armed reason.
 
 #![cfg(unix)]
 
@@ -65,7 +69,15 @@ fn koto(dir: &Path) -> Command {
     cmd.env("HOME", dir);
     cmd.env("KOTO_HOME", dir.join("koto-home"));
     cmd.env("KOTO_SESSIONS_BASE", dir.join("sessions"));
-    cmd.env_remove("KOTO_ANCHOR");
+    for name in [
+        "KOTO_ANCHOR",
+        "CLAUDE_CODE_SESSION_ID",
+        "KOTO_AGENT_ID",
+        "KOTO_RUN_MODE",
+        "KOTO_AUTHORITY",
+    ] {
+        cmd.env_remove(name);
+    }
     cmd
 }
 
@@ -779,4 +791,637 @@ fn the_harness_walkthrough_reads_as_the_step_says() {
     assert!(!waits_dir(dir.path()).join("demo-1").exists());
     assert_eq!(show(dir.path())["wait"]["ended_reason"], "activity");
     assert_refusal(&show_harness(dir.path(), "nobody", 1), "no_anchor");
+}
+
+// Step 3: every item kind accepted or refused as the PRD says, and the read
+// computes `met` and the armed reason
+// -------------------------------------------------------------------------
+
+/// Create another session `name` from [`DEFINITION`] next to `wf`.
+fn init(dir: &Path, name: &str) {
+    koto(dir)
+        .args(["init", name, "--from-stdin"])
+        .write_stdin(DEFINITION)
+        .assert()
+        .success();
+}
+
+/// `wait set wf --items <items>`, requiring exit 0; the read it prints.
+fn set_items(dir: &Path, items: &Value) -> Value {
+    run(
+        dir,
+        &["wait", "set", "wf", "--items", &items.to_string()],
+        0,
+    )
+}
+
+/// `wait set wf --items <items>` refused with `invalid_items` and exit 2,
+/// its message holding each of `says`; the state file unchanged. The
+/// message.
+fn refused(dir: &Path, items: &Value, says: &[&str]) -> String {
+    let before = std::fs::read(state_file(dir)).unwrap();
+    let r = run(
+        dir,
+        &["wait", "set", "wf", "--items", &items.to_string()],
+        2,
+    );
+    assert_eq!(r["v"], 1, "{r}");
+    assert_eq!(r["error"]["code"], "invalid_items", "{r}");
+    let message = r["error"]["message"].as_str().unwrap().to_string();
+    for s in says {
+        assert!(message.contains(s), "{s:?} not in {message:?}");
+    }
+    assert_eq!(std::fs::read(state_file(dir)).unwrap(), before);
+    message
+}
+
+fn refused_in_new_session(items: Value, says: &[&str]) -> String {
+    let dir = session();
+    refused(dir.path(), &items, says)
+}
+
+/// Raise a need in `name`, waiting on session `other`; its identity.
+fn raise_need(dir: &Path, name: &str, other: &str) -> (String, String) {
+    let recipient = format!("recipient=session:{other}");
+    let out = koto(dir)
+        .args([
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=Which queue?",
+            "--subject",
+            "text=what about it?",
+            "--subject",
+            &recipient,
+            "--by",
+            "session",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "raise: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = v["id"].as_str().unwrap().to_string();
+    let sid = v["decision"]["session"]["id"].as_str().unwrap();
+    (format!("{sid}/{id}"), id)
+}
+
+/// The raiser `name` closes its need `id` with `outcome` (`withdrawn` or
+/// `settled`).
+fn close_need(dir: &Path, name: &str, id: &str, outcome: &str) {
+    let evidence = format!("event:{name}:1");
+    let mut args = vec![
+        "decisions",
+        "answer",
+        name,
+        id,
+        "--in",
+        name,
+        "--outcome",
+        outcome,
+        "--by",
+        "session",
+    ];
+    if outcome == "withdrawn" {
+        args.extend_from_slice(&["--reason", "no longer needed"]);
+    } else {
+        args.extend_from_slice(&["--text", "settled", "--evidence", &evidence]);
+    }
+    let out = koto(dir).args(&args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "close: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn first_item(r: &Value) -> &Value {
+    &r["wait"]["items"][0]
+}
+
+// Each kind accepted --------------------------------------------------------
+
+#[test]
+fn a_checks_item_is_accepted_and_reads_unknown() {
+    let dir = session();
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"checks","ref":"https://github.com/o/r/pull/1","checks":["build"]}]),
+    );
+    assert_eq!(first_item(&r)["met"], "unknown");
+    assert_eq!(r["reason"], "no-signal");
+}
+
+#[test]
+fn a_session_item_naming_a_live_session_is_accepted_and_arms_koto() {
+    let dir = session();
+    init(dir.path(), "other");
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"session","sessions":["other"]}]),
+    );
+    assert_eq!(first_item(&r)["met"], false);
+    assert_eq!(r["armed"], true);
+    assert_eq!(r["reason"], "koto");
+}
+
+#[test]
+fn a_session_item_naming_a_terminal_session_is_accepted_and_met() {
+    let dir = session();
+    init(dir.path(), "other");
+    run(
+        dir.path(),
+        &[
+            "next",
+            "other",
+            "--with-data",
+            r#"{"verdict":"finish"}"#,
+            "--no-cleanup",
+        ],
+        0,
+    );
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"session","sessions":["other"]}]),
+    );
+    assert_eq!(first_item(&r)["met"], true);
+    assert_eq!(r["armed"], false);
+    assert_eq!(r["reason"], "all-met");
+}
+
+#[test]
+fn a_need_item_naming_an_open_need_of_this_session_is_met_only_once_settled() {
+    let dir = session();
+    init(dir.path(), "other");
+    let (identity, id) = raise_need(dir.path(), "wf", "other");
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"need","needs":[identity]}]),
+    );
+    assert_eq!(first_item(&r)["met"], false);
+    assert_eq!(r["reason"], "koto");
+    assert_eq!(first_item(&show(dir.path()))["met"], false);
+    close_need(dir.path(), "wf", &id, "settled");
+    assert_eq!(first_item(&show(dir.path()))["met"], true);
+}
+
+#[test]
+fn a_need_item_reads_met_once_withdrawn() {
+    let dir = session();
+    init(dir.path(), "other");
+    let (identity, id) = raise_need(dir.path(), "wf", "other");
+    set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"need","needs":[identity]}]),
+    );
+    close_need(dir.path(), "wf", &id, "withdrawn");
+    assert_eq!(first_item(&show(dir.path()))["met"], true);
+}
+
+#[test]
+fn an_event_item_is_accepted_and_reads_unknown() {
+    let dir = session();
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"event","event":"the release ships"}]),
+    );
+    assert_eq!(first_item(&r)["met"], "unknown");
+}
+
+#[test]
+fn a_time_item_in_the_past_is_accepted_and_met() {
+    let dir = session();
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"time","at":"2000-01-01T00:00:00Z"}]),
+    );
+    assert_eq!(first_item(&r)["met"], true);
+    assert_eq!(r["reason"], "all-met");
+    let s = show(dir.path());
+    assert_eq!(first_item(&s)["met"], true);
+    assert_eq!(s["reason"], "all-met");
+}
+
+#[test]
+fn a_time_item_in_the_future_reads_unmet() {
+    let dir = session();
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"time","at":"2999-01-01T00:00:00+02:00"}]),
+    );
+    assert_eq!(first_item(&r)["met"], false);
+}
+
+#[test]
+fn a_task_item_is_accepted_and_reads_unknown() {
+    let dir = session();
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"task","task":"b7"}]),
+    );
+    assert_eq!(first_item(&r)["met"], "unknown");
+    assert_eq!(r["reason"], "task");
+}
+
+#[test]
+fn a_next_instruction_item_is_accepted_and_reads_unknown() {
+    let dir = session();
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"next-instruction"}]),
+    );
+    assert_eq!(first_item(&r)["met"], "unknown");
+    assert_eq!(r["reason"], "owner");
+}
+
+// Refusals --------------------------------------------------------------------
+
+#[test]
+fn an_unknown_kind_is_refused_naming_the_accepted_set() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"teleport"}]),
+        &[
+            "item 0",
+            "teleport",
+            "checks, session, need, event, time, task, next-instruction",
+        ],
+    );
+}
+
+#[test]
+fn a_checks_item_without_ref_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"checks","checks":["build"]}]),
+        &["item 0", "`ref`"],
+    );
+}
+
+#[test]
+fn a_checks_item_with_empty_checks_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"event","event":"e"},{"kind":"checks","ref":"abc","checks":[]}]),
+        &["item 1", "`checks`"],
+    );
+}
+
+#[test]
+fn a_session_item_without_sessions_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"session"}]),
+        &["item 0", "`sessions`"],
+    );
+}
+
+#[test]
+fn a_need_item_without_needs_is_refused() {
+    refused_in_new_session(serde_json::json!([{"kind":"need"}]), &["item 0", "`needs`"]);
+}
+
+#[test]
+fn an_event_item_without_event_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"event"}]),
+        &["item 0", "`event`"],
+    );
+}
+
+#[test]
+fn a_time_item_whose_at_is_not_rfc3339_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"time","at":"tomorrow"}]),
+        &["item 0", "`at`", "RFC 3339"],
+    );
+}
+
+#[test]
+fn a_task_item_without_task_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"task","signal":{"kind":"task","id":"b7"}}]),
+        &["item 0", "`task`"],
+    );
+}
+
+#[test]
+fn a_field_another_kind_takes_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"event","event":"e","ref":"abc"}]),
+        &["item 0", "`ref`"],
+    );
+}
+
+#[test]
+fn next_instruction_with_another_item_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"event","event":"e"},{"kind":"next-instruction"}]),
+        &["next-instruction"],
+    );
+}
+
+#[test]
+fn more_than_64_items_are_refused() {
+    let items: Vec<Value> = (0..65)
+        .map(|_| serde_json::json!({"kind":"event","event":"e"}))
+        .collect();
+    refused_in_new_session(Value::Array(items), &["64"]);
+}
+
+#[test]
+fn an_event_over_200_characters_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"event","event":"e".repeat(201)}]),
+        &["item 0", "`event`", "200"],
+    );
+}
+
+#[test]
+fn a_ref_over_2000_characters_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"checks","ref":"a".repeat(2001),"checks":["b"]}]),
+        &["item 0", "`ref`", "2000"],
+    );
+}
+
+#[test]
+fn a_control_character_in_any_string_is_refused() {
+    for (items, field) in [
+        (
+            serde_json::json!([{"kind":"event","event":"red \u{1b}[31m alert"}]),
+            "`event`",
+        ),
+        (
+            serde_json::json!([{"kind":"checks","ref":"abc","checks":["a\tb"]}]),
+            "`checks[0]`",
+        ),
+        (
+            serde_json::json!([{"kind":"task","task":"b7","signal":{"kind":"task","id":"x\u{7}"}}]),
+            "`signal.id`",
+        ),
+    ] {
+        let message = refused_in_new_session(items, &["item 0", field, "control character"]);
+        assert!(!message.contains('\u{1b}'), "{message:?}");
+    }
+}
+
+#[test]
+fn a_ref_carrying_credentials_is_refused_without_echoing_them() {
+    let message = refused_in_new_session(
+        serde_json::json!([{"kind":"checks","ref":"https://alice:hunter2@github.com/o/r/pull/1","checks":["build"]}]),
+        &["item 0", "`ref`", "credentials"],
+    );
+    assert!(!message.contains("hunter2"), "{message}");
+    assert!(!message.contains("alice"), "{message}");
+}
+
+#[test]
+fn an_unknown_signal_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"event","event":"e","signal":{"kind":"pager"}}]),
+        &["item 0", "signal"],
+    );
+}
+
+#[test]
+fn a_task_signal_without_id_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"event","event":"e","signal":{"kind":"task"}}]),
+        &["item 0", "`signal.id`"],
+    );
+}
+
+#[test]
+fn a_watcher_signal_without_name_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"event","event":"e","signal":{"kind":"watcher"}}]),
+        &["item 0", "`signal.name`"],
+    );
+}
+
+#[test]
+fn a_schedule_signal_with_extra_fields_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"event","event":"e","signal":{"kind":"schedule","at":"x"}}]),
+        &["item 0", "signal.at"],
+    );
+}
+
+#[test]
+fn a_session_that_does_not_exist_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"session","sessions":["nobody"]}]),
+        &["item 0", "`sessions[0]`", "nobody"],
+    );
+}
+
+#[test]
+fn a_session_name_failing_the_name_rule_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"session","sessions":["../etc"]}]),
+        &["item 0", "`sessions[0]`"],
+    );
+}
+
+#[test]
+fn a_need_that_cannot_be_resolved_is_refused() {
+    refused_in_new_session(
+        serde_json::json!([{"kind":"need","needs":["not-an-identity"]}]),
+        &["item 0", "`needs[0]`"],
+    );
+    let dir = session();
+    init(dir.path(), "other");
+    let (identity, _) = raise_need(dir.path(), "wf", "other");
+    let (sid, did) = identity.split_once('/').unwrap();
+    let unknown = format!("{sid}/{}", "9".repeat(did.len()));
+    refused(
+        dir.path(),
+        &serde_json::json!([{"kind":"need","needs":[unknown]}]),
+        &["item 0", "can't resolve"],
+    );
+}
+
+#[test]
+fn a_need_already_settled_is_refused() {
+    let dir = session();
+    init(dir.path(), "other");
+    let (identity, id) = raise_need(dir.path(), "wf", "other");
+    close_need(dir.path(), "wf", &id, "settled");
+    refused(
+        dir.path(),
+        &serde_json::json!([{"kind":"need","needs":[identity]}]),
+        &["item 0", "already settled"],
+    );
+}
+
+#[test]
+fn a_need_already_withdrawn_is_refused() {
+    let dir = session();
+    init(dir.path(), "other");
+    let (identity, id) = raise_need(dir.path(), "wf", "other");
+    close_need(dir.path(), "wf", &id, "withdrawn");
+    refused(
+        dir.path(),
+        &serde_json::json!([{"kind":"need","needs":[identity]}]),
+        &["item 0", "already withdrawn"],
+    );
+}
+
+#[test]
+fn a_need_another_session_raised_is_refused() {
+    let dir = session();
+    init(dir.path(), "other");
+    let (identity, _) = raise_need(dir.path(), "other", "wf");
+    refused(
+        dir.path(),
+        &serde_json::json!([{"kind":"need","needs":[identity]}]),
+        &["item 0", "'other' raised"],
+    );
+}
+
+#[test]
+fn a_refused_set_under_an_anchor_writes_no_record_pointer_or_flag() {
+    let dir = session();
+    open_anchor(dir.path(), "h1");
+    let before = std::fs::read(state_file(dir.path())).unwrap();
+    for bad in [
+        serde_json::json!([{"kind":"teleport"}]),
+        serde_json::json!([{"kind":"session","sessions":["nobody"]}]),
+    ] {
+        let out = koto(dir.path())
+            .env("KOTO_ANCHOR", "anchor-h1")
+            .args(["wait", "set", "wf", "--items", &bad.to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["error"]["code"], "invalid_items");
+    }
+    assert_eq!(std::fs::read(state_file(dir.path())).unwrap(), before);
+    assert!(!pointer(dir.path(), "anchor-h1").status.success());
+    assert!(!waits_dir(dir.path()).join("h1").exists());
+}
+
+// Armed reasons, one case each --------------------------------------------------
+
+fn reason_after(items: Value) -> (Value, Value) {
+    let dir = session();
+    init(dir.path(), "other");
+    set_items(dir.path(), &items);
+    let r = show(dir.path());
+    (r["armed"].clone(), r["reason"].clone())
+}
+
+#[test]
+fn reason_none_declared() {
+    let dir = session();
+    let r = show(dir.path());
+    assert_eq!(
+        (r["armed"].clone(), r["reason"].clone()),
+        (Value::Bool(false), "none-declared".into())
+    );
+}
+
+#[test]
+fn reason_no_signal() {
+    assert_eq!(
+        reason_after(serde_json::json!([{"kind":"event","event":"e"}])),
+        (Value::Bool(false), "no-signal".into())
+    );
+}
+
+#[test]
+fn reason_all_met() {
+    assert_eq!(
+        reason_after(serde_json::json!([
+            {"kind":"time","at":"2000-01-01T00:00:00Z","signal":{"kind":"schedule"}}
+        ])),
+        (Value::Bool(false), "all-met".into())
+    );
+}
+
+#[test]
+fn reason_koto() {
+    assert_eq!(
+        reason_after(serde_json::json!([
+            {"kind":"event","event":"e","signal":{"kind":"task","id":"t"}},
+            {"kind":"session","sessions":["other"]}
+        ])),
+        (Value::Bool(true), "koto".into())
+    );
+}
+
+#[test]
+fn reason_task() {
+    assert_eq!(
+        reason_after(serde_json::json!([
+            {"kind":"event","event":"e","signal":{"kind":"schedule"}},
+            {"kind":"task","task":"b7"}
+        ])),
+        (Value::Bool(true), "task".into())
+    );
+}
+
+#[test]
+fn reason_schedule() {
+    assert_eq!(
+        reason_after(serde_json::json!([
+            {"kind":"event","event":"e","signal":{"kind":"watcher","name":"w"}},
+            {"kind":"time","at":"2999-01-01T00:00:00Z","signal":{"kind":"schedule"}}
+        ])),
+        (Value::Bool(true), "schedule".into())
+    );
+}
+
+#[test]
+fn reason_watcher() {
+    assert_eq!(
+        reason_after(serde_json::json!([
+            {"kind":"event","event":"e","signal":{"kind":"watcher","name":"w"}}
+        ])),
+        (Value::Bool(true), "watcher".into())
+    );
+}
+
+#[test]
+fn reason_owner() {
+    assert_eq!(
+        reason_after(serde_json::json!([{"kind":"next-instruction"}])),
+        (Value::Bool(true), "owner".into())
+    );
+}
+
+/// The step's check by hand, as a test: a refused kind prints the
+/// `invalid_items` object and exits 2; a past `time` reads met and
+/// `all-met`.
+#[test]
+fn the_step_3_check_reads_as_the_step_says() {
+    let dir = session();
+    let r = run(
+        dir.path(),
+        &["wait", "set", "wf", "--items", r#"[{"kind":"teleport"}]"#],
+        2,
+    );
+    assert_eq!(r["error"]["code"], "invalid_items");
+    run(
+        dir.path(),
+        &[
+            "wait",
+            "set",
+            "wf",
+            "--items",
+            r#"[{"kind":"time","at":"2000-01-01T00:00:00Z"}]"#,
+        ],
+        0,
+    );
+    let s = show(dir.path());
+    assert_eq!(first_item(&s)["met"], true);
+    assert_eq!(s["reason"], "all-met");
 }
