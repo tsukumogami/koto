@@ -13,7 +13,7 @@ goals: |
   session's current wait and gets the items, whether the stop is armed, which
   open needs are blocking and which aren't, and whether the session is back at
   work, in one local read that needs no guessing.
-upstream: docs/briefs/BRIEF-declared-waits.md
+absorbed: docs/briefs/BRIEF-declared-waits.md
 ---
 
 # PRD: Declared waits
@@ -21,6 +21,38 @@ upstream: docs/briefs/BRIEF-declared-waits.md
 ## Status
 
 Accepted
+
+Absorbed [BRIEF](docs/briefs/BRIEF-declared-waits.md); carried in Absorbed Brief.
+
+## Absorbed Brief
+
+**Why this exists.** One person runs many agent sessions, and every stopped
+session reads as "idle" whatever it waits for: CI, a session it dispatched,
+the owner's answer, the owner's next instruction, or nothing at all. The tools
+that watch sessions can only guess, and a guess can't tell a stop that will end
+by itself from one that will sit until the owner looks. That second
+distinction matters most when nobody is watching: a stop with nothing set up
+to wake it is a fault that holds work up. Typed needs record what a session
+wants from a person, but an open need doesn't say whether a session is stopped
+on it, so a reader can't pick out the need holding work up from the ones a
+working session raised and moved past. The only moment the information exists
+is when the session stops.
+
+**The outcome.** For any stopped session, the owner and the programs acting for
+them read from koto what it waits for as checkable items, whether the stop is
+armed or unarmed, which open needs it is stopped on and which it moved past,
+and that it went back to work. A workflow-driven session gets this by entering
+a state whose template declares the wait, and waiting for the owner's next
+instruction is a value, not a question. The owner's window, a check for
+unarmed stops, and a wake path each read this record; each is its own piece of
+work.
+
+**Boundary.** In: the record, its kinds and which are armed, the blocking mark
+on typed needs, the next instruction as a value, a template marker, and how
+background tasks and keep-alive wakes are treated. Out: noticing or pushing
+unarmed stops, waking sessions, cut-off sessions, interactive mode, converting
+shirabe templates, and bunki's display. The User Stories and Out of Scope
+sections below carry the journeys and the out-list in full.
 
 ## Problem Statement
 
