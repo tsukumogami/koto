@@ -136,11 +136,11 @@ reviewed on its own.
 **Acceptance Criteria**:
 
 - [ ] `koto decisions answer <raiser> <id> --in <raiser> --outcome settled --basis <session>:<id> --option <label>` settles a decision need with an accepted basis; `koto decisions show` reports settled-by `session`, the option, the meaning the need gives for it, and the cited basis.
-- [ ] The settle is refused with exit 2 and the store byte-identical before and after for: a label the need doesn't offer; the offered label with different case; the offered label with a trailing space; free text on a need that has options; a need waiting on a credential; a need waiting on a reserved step; a basis citing an answer by a person other than the one the need waits on; a basis the existing rule rejects; and a closed need.
-- [ ] The settle by option runs under the `typed-question <identity>` marker and re-check Issue 3 added to the raiser's settle; it adds no second marker or lock path, and the race pairs below fail if the `--option` branch bypasses them.
-- [ ] Two settles of one need started at once (the raiser's settle against the raiser's settle, and the raiser's settle against a program-route settle) each end with exactly one recorded settlement and the other refused as a closed need; the test repeats each pair 20 times.
+- [ ] The settle is refused with exit 2 and the store byte-identical before and after for: a label the need doesn't offer; the offered label with different case; the offered label with a trailing space; free text on a need that has options (the free-text settle Issue 3's race test used is now refused); a need waiting on a credential; a need waiting on a reserved step; a basis citing an answer by a person other than the one the need waits on; a basis the existing rule rejects; and a closed need. The error names the field at fault.
+- [ ] The settle by option runs under the `typed-question <identity>` marker and re-check Issue 3 added to the raiser's settle (`wait_question_marker` in `src/cli/decisions.rs`, taken when the outcome is `settled`); it adds no second marker or lock path, and the race pairs below fail if the `--option` branch bypasses them.
+- [ ] Two settles of one need started at once (the raiser's settle against the raiser's settle, and the raiser's settle against a program-route settle) each end with exactly one recorded settlement and the other refused as a closed need on field `id`; the test repeats each pair 20 times. Issue 3's free-text raiser-versus-program race in `tests/decisions_program_answer_test.rs` moves to `--option`, the one existing assertion this step changes.
 - [ ] A counted program-route settlement of another need with the same label is accepted as the basis of a raiser's settle by option.
-- [ ] Existing behavior is unchanged for a settle with no `--option` (free text, basis rule, output shape); the existing decisions tests still pass.
+- [ ] Existing behavior is unchanged for a settle with no `--option` on a need without options (free text, basis rule, output shape); Issue 3's `the_raisers_settle_on_a_need_without_options_is_otherwise_unchanged` and the existing decisions tests still pass.
 - [ ] `koto decisions raised <raiser>` reports state `settled`, the option and the meaning for a need settled this way, from the same fields it reads for a program-route settlement.
 - [ ] `--option` on the settle has the same output shape as before plus the option and meaning; one invocation prints one JSON object.
 - [ ] Must deliver: the settle by option as a single invocation printing one JSON object, so its time and output size can be asserted (required by <<ISSUE:5>>).
@@ -152,6 +152,12 @@ reviewed on its own.
 **External**: koto pull request 997 (typed needs) merged, through Issue 3.
 
 It builds on Issue 3's option check, meaning copy, `typed-question` marker handling and closed-need refusal.
+
+**Landed by Issue 3 (on the shared branch)**: `--program` on `AnswerArgs` in `src/cli/decisions.rs`, with `--option` in the clap group shared by `--typed` and `--program` and documented as "With --typed or --program", so this step admits it with `--outcome settled` too (never with a session's `answered` or with `withdrawn`). `handle_program_answer` holds the byte-for-byte option check and the meaning copy: reuse them rather than add a third copy. The raiser's settle already waits on the need's `typed-question` marker through `wait_question_marker` and re-checks the need under its lock, and the `--option` branch runs inside that. A need waiting on a session is refused on field `by` before options are read, the order Issue 3 set. `tests/decisions_program_answer_test.rs` holds the program-answer fixtures and the race helpers (`spawn`, `finish`, `one_winner`) this step can reuse.
+
+**Check**: the integration tests for every criterion above pass under `scripts/run-tests.sh`, including both 20-repetition race pairs; `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --test doc_names` pass; no existing assertion is edited except the free-text raiser race named above. With this run's verification deferred to hosted CI, the pull request's CI is the build of record for the full suite.
+
+**Files**: `src/cli/decisions.rs` (the `--option` flag constraints and the settle's option branch), `src/decisions/questions.rs` and `koto-session-reader/src/decisions/questions.rs` if `raised` needs the session decider's option and meaning, `tests/decisions_program_answer_test.rs` (the moved race), and new tests under `tests/` (for example `tests/decisions_settle_option_test.rs`).
 
 ### Issue 5: test(decisions): bound the cost of an agent's settle and the program route
 
