@@ -71,21 +71,6 @@ fn find<'i>(index: &'i Index, sid: &str, id: &str) -> Option<&'i DecisionBody> {
     )
 }
 
-/// The reading of a stored person answer, as `show` gives it, or `None`
-/// for an entry without a prompt.
-fn reading(index: &Index, backend: &Backend, body: &DecisionBody) -> Option<&'static str> {
-    body.prompt.as_ref()?;
-    let here = index
-        .holders(body)
-        .iter()
-        .any(|h| super::attest::person_verified(index, backend, h, body));
-    Some(if here {
-        super::prompt::VERIFIED
-    } else {
-        super::prompt::REMOTE_READING
-    })
-}
-
 /// The attestation reading of a person's answer, as `show` gives it.
 fn attestation(index: &Index, backend: &Backend, body: &DecisionBody) -> Value {
     super::attest::reading_json(body, &super::attest::verdict_in(index, backend, body))
@@ -219,8 +204,8 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
             e["text"] = json!(questions::subject_str(b, "text"));
             add_choice(&mut e, b);
             e["governs"] = json!(judged.governs.unwrap_or(false));
-            if let Some(r) = reading(&index, backend, b) {
-                e["reading"] = json!(r);
+            super::attest::add_settled(&mut e, &index, backend, b);
+            if b.prompt.is_some() && !questions::is_program_answer(b) {
                 e["attestation"] = attestation(&index, backend, b);
             }
         } else if b.kind == "readdress" {
@@ -416,8 +401,8 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
                 "time": a.time,
             });
             add_choice(&mut out, a);
-            if let Some(r) = reading(&index, backend, a) {
-                out["reading"] = json!(r);
+            super::attest::add_settled(&mut out, &index, backend, a);
+            if a.prompt.is_some() && !questions::is_program_answer(a) {
                 out["attestation"] = attestation(&index, backend, a);
             }
             out

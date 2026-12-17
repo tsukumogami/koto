@@ -55,13 +55,13 @@ pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
 pub const PERSON_LIMIT: usize = 20;
 
 pub use koto_session_reader::decisions::questions::{
-    addressed_to, addressees, counts_as_question, destination_kept, destination_ok,
-    gone_question_answer, history_labels, identity, is_lifecycle, is_question, label, label_of,
-    lifecycle_rule, may_pass, meaning_of, need_kind_anomaly, need_kind_of, need_of, options_of,
-    person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of, resolve,
-    sequence_of, settle_basis, standing_kind, unsettleable, verified_held, verified_person,
-    waits_on_session, writer_of, Anomaly, Judged, NeedOption, QuestionHost, RaiserTree, Resolution,
-    Runs, ROUTED_ON_TREE,
+    addressed_to, addressees, counts_as_person, counts_as_person_in, counts_as_question,
+    destination_kept, destination_ok, gone_question_answer, history_labels, identity, is_lifecycle,
+    is_program_answer, is_question, label, label_of, lifecycle_rule, may_pass, meaning_of,
+    need_kind_anomaly, need_kind_of, need_of, options_of, person_handle, person_in_effect,
+    question_of, raised_by, reasons, recipient_of, resolve, sequence_of, settle_basis, settled,
+    settled_by, standing_kind, unsettleable, waits_on_session, writer_of, Anomaly, Judged,
+    NeedOption, QuestionHost, RaiserTree, Resolution, Runs, SettledBy, ROUTED_ON_TREE,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
@@ -280,7 +280,7 @@ pub fn judge_entry(index: &Index, backend: &Backend, body: &DecisionBody) -> Ent
             return lost;
         };
         let governs = same(w, body);
-        return if governs || verified_person(index, backend, body) {
+        return if governs || counts_as_person(index, backend, body) {
             EntryJudgment {
                 counted: true,
                 reason: Some(reasons::QUESTION_GONE),
@@ -750,16 +750,18 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
             "run_mode": answer.authority.run_mode,
             "time": answer.time,
         });
-        if let Some(p) = &answer.prompt {
+        if let Some(p) = answer
+            .prompt
+            .as_ref()
+            .filter(|_| !is_program_answer(answer))
+        {
             answer_json["evidence"] = json!(p.evidence());
             answer_json["attestation"] = super::attest::reading_json(
                 answer,
                 &super::attest::verdict_in(&index, backend, answer),
             );
         }
-        if let Some(reading) = reading_of(&index, backend, answer) {
-            answer_json["reading"] = json!(reading);
-        }
+        super::attest::add_settled(&mut answer_json, &index, backend, answer);
         let mut element = json!({
             "identity": identity(q),
             "session": q.session.name,
@@ -773,24 +775,6 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
         out.push(element);
     }
     (!out.is_empty()).then_some(Value::Array(out))
-}
-
-/// The `reading` a read gives a person's answer on this host, the same
-/// one `show` and `list` give: verified only where this host's note in a
-/// holder's directory lists the answer, or where a trusted key signed its
-/// attestation, and the remote reading otherwise. `None` for an answer
-/// with no prompt, which no person gave.
-fn reading_of(index: &Index, backend: &Backend, answer: &DecisionBody) -> Option<&'static str> {
-    answer.prompt.as_ref()?;
-    let here = index
-        .holders(answer)
-        .iter()
-        .any(|h| super::attest::person_verified(index, backend, h, answer));
-    Some(if here {
-        super::prompt::VERIFIED
-    } else {
-        super::prompt::REMOTE_READING
-    })
 }
 
 /// Add the option `answer` chose and the meaning question `q`'s need gives
@@ -867,9 +851,7 @@ pub fn raised(backend: &Backend, session: &str) -> Value {
                     e["closed_at"] = json!(closing.time);
                     if closing.kind == "answer" && closing.outcome == "answered" {
                         e["decider"] = json!(closing.decider);
-                        if let Some(reading) = reading_of(&index, backend, closing) {
-                            e["reading"] = json!(reading);
-                        }
+                        super::attest::add_settled(&mut e, &index, backend, closing);
                         add_choice(&mut e, q, closing);
                     }
                 }
@@ -981,19 +963,16 @@ pub fn way_out(holds: &[Hold]) -> &'static str {
 }
 
 /// Whether `b`, read from session directory `holder`, is a person's answer
-/// whose `reading` is `verified` here: an answer aimed at a question that
-/// carries a prompt (only a person's answer does), judged by
-/// its attestation when it carries one and otherwise by
-/// [`standing::verified_in`] for `holder`, the test `koto decisions show`
-/// prints `reading` from.
+/// that counts here: an answer aimed at a question that carries a prompt
+/// (only a person's answer does), judged by its attestation when it carries
+/// one and otherwise by [`standing::verified_in`] for `holder`, the test
+/// `koto decisions show` prints `reading` from; or a program answer this
+/// host's note in `holder` lists ([`counts_as_person_in`]).
 fn person_answer_held(backend: &dyn QuestionHost, holder: &str, b: &DecisionBody) -> bool {
     b.kind == "answer"
         && b.target.is_some()
-        && b.prompt.is_some()
-        && match &b.attestation {
-            Some(_) => backend.attestation_verified(b, None),
-            None => backend.verified_in(holder, b),
-        }
+        && (b.prompt.is_some() || is_program_answer(b))
+        && counts_as_person_in(None, backend, holder, b)
 }
 
 /// A person's answer a session holds whose reading is `verified` here.

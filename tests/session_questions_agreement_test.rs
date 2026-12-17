@@ -522,6 +522,7 @@ fn agree(env: &Env, q: &sq::Question) {
             let reading = e.reading.map(|r| match r {
                 Reading::Verified => "verified",
                 Reading::Remote => "a remote session's answer",
+                Reading::Program => "program",
             });
             assert_eq!(a["reading"], json!(reading));
             assert_eq!(env.show(&e.session.name, &e.id)["governs"], true);

@@ -652,6 +652,54 @@ pub fn person_verified(
     }
 }
 
+/// Who settled `answer` and the `reading` a read prints for it on this
+/// machine ([`super::questions::settled_by`]): a program answer reads
+/// `program`, counted or not; a person's prompt or typed answer reads
+/// verified only where [`person_verified`] holds for one of its holders,
+/// and the remote reading otherwise; a session's entry has no reading.
+pub fn settled_fields<'a>(
+    index: &(dyn super::standing::QuestionIndex + 'static),
+    backend: &crate::session::Backend,
+    answer: &'a DecisionBody,
+) -> (super::questions::SettledBy<'a>, Option<&'static str>) {
+    use super::questions::settled;
+    let by = super::questions::settled_by(answer);
+    let reading = match by.settled_by {
+        settled::PERSON_PROGRAM => by.reading,
+        settled::PERSON if answer.prompt.is_some() => {
+            let here = index
+                .holders(answer)
+                .iter()
+                .any(|h| person_verified(index, backend, h, answer));
+            Some(if here {
+                super::prompt::VERIFIED
+            } else {
+                super::prompt::REMOTE_READING
+            })
+        }
+        _ => None,
+    };
+    (by, reading)
+}
+
+/// Add `settled_by`, and `reading` and `program` where they apply, to a
+/// read's object for `answer` ([`settled_fields`]).
+pub fn add_settled(
+    out: &mut Value,
+    index: &(dyn super::standing::QuestionIndex + 'static),
+    backend: &crate::session::Backend,
+    answer: &DecisionBody,
+) {
+    let (by, reading) = settled_fields(index, backend, answer);
+    out["settled_by"] = json!(by.settled_by);
+    if let Some(r) = reading {
+        out["reading"] = json!(r);
+    }
+    if let Some(p) = by.program {
+        out["program"] = json!(p);
+    }
+}
+
 /// This machine's verdict on `answer`, reading the question content it
 /// holds on disk for the question the answer is aimed at. `question` is the
 /// question as the caller's read found it; without one, the question is
