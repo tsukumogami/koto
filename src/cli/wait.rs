@@ -86,11 +86,13 @@ fn refuse_items(message: String) -> ! {
 /// The session's whole log, or the refusal that says why it can't be read.
 fn read_log(backend: &dyn SessionBackend, name: &str) -> Vec<Event> {
     if !backend.exists(name) {
-        ReadRefusal::UnknownSession(name.to_string()).emit();
+        ReadRefusal::UnknownSession.emit(&format!("no session named '{name}'"));
     }
     match backend.read_events(name) {
         Ok((_, events)) => events,
-        Err(e) => ReadRefusal::StoreUnreadable(e.to_string()).emit(),
+        Err(e) => {
+            ReadRefusal::StoreUnreadable.emit(&format!("the session's log could not be read: {e}"))
+        }
     }
 }
 
