@@ -3716,8 +3716,15 @@ pub fn check_open_format(format: Option<&str>) {
 /// questions waiting on the person that were raised at or below the
 /// position in the fleet tree, with every part of it the read couldn't
 /// take ([`crate::decisions::fleet::open_fleet`]).
-pub fn handle_open_fleet(backend: &Backend, person: &str, at: &str) -> Result<()> {
+///
+/// With `--format v1` a position the read can't take refuses in the v1
+/// read-error shape ([`super::read_error::ReadRefusal`]): exit 1 when the
+/// store holds no such session or anchor, exit 3 when it couldn't be read.
+pub fn handle_open_fleet(backend: &Backend, person: &str, at: &str, v1: bool) -> Result<()> {
     check_person(person);
+    if v1 {
+        check_position_v1(backend, at);
+    }
     check_position(backend, at);
     let out =
         serde_json::to_string(&crate::decisions::fleet::open_fleet(backend, person, at).to_json())?;
@@ -3780,6 +3787,27 @@ fn check_position(backend: &Backend, at: &str) {
                 format!("no session or anchor named '{at}' in the local store"),
             ),
         );
+    }
+}
+
+/// Refuse a `decisions open --at` whose position the store doesn't hold,
+/// or can't be read for, in the v1 read-error shape. A name that isn't a
+/// session name is left to [`check_position`].
+fn check_position_v1(backend: &Backend, at: &str) {
+    use super::read_error::ReadRefusal;
+    if crate::discover::validate_workflow_name(at).is_err() {
+        return;
+    }
+    match chain::session_presence(backend, at) {
+        chain::Presence::Present => {}
+        chain::Presence::Absent if at.starts_with("anchor-") => {
+            ReadRefusal::NoAnchor.emit(&format!("no anchor named '{at}' in the local store"))
+        }
+        chain::Presence::Absent => {
+            ReadRefusal::UnknownSession.emit(&format!("no session named '{at}' in the local store"))
+        }
+        chain::Presence::Unreadable => ReadRefusal::StoreUnreadable
+            .emit(&format!("the local store couldn't be read to find '{at}'")),
     }
 }
 
