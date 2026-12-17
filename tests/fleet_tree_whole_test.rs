@@ -547,6 +547,139 @@ fn an_open_killed_before_its_pointer_write_leaves_the_pointer_owed() {
     assert!(!owed_mark(&p.b, name).exists());
 }
 
+/// Another command's ensure step, run after an open wrote its owed mark but
+/// before it created the anchor, leaves the fresh mark alone, so an open
+/// then killed before its pointer write still leaves the pointer owed and
+/// the next command writes it (koto#1000).
+#[test]
+fn an_ensure_between_the_mark_and_the_create_leaves_the_pointer_owed() {
+    let p = pair();
+    let ap = workspace_prefix(&p.a.ws);
+    let bp = workspace_prefix(&p.b.ws);
+    let name = "anchor-raced";
+    let key = pointer_key(&ap, &p.top, &bp, name);
+    let marker = migrated_marker(&p.b);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, b"1\n").unwrap();
+    let hold = p.b.home.join("owed-mark-hold");
+    let held = format!("{bp}/{name}/template.json");
+    p.s3.hold("PUT", &held, STALLED);
+    let hold_env = hold.to_str().unwrap();
+    let mut open =
+        p.b.command_env(
+            &[
+                ("KOTO_DISPATCHER_ANCHOR", &p.top),
+                ("KOTO_DISPATCHER_PREFIX", &ap),
+                ("KOTO_TEST_ANCHOR_OWED_MARK_HOLD", hold_env),
+            ],
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session=raced",
+                "--source=startup",
+            ],
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !hold.exists() {
+        assert!(Instant::now() < deadline, "the open never reached its mark");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(owed_mark(&p.b, name).exists(), "the open wrote no mark");
+
+    // Another command runs its ensure step while the anchor isn't there.
+    let out = p.b.run(&["workflows"]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        owed_mark(&p.b, name).exists(),
+        "the ensure step cleared a fresh mark whose anchor was being created"
+    );
+
+    // The open goes on to create the anchor and is killed before its
+    // pointer write.
+    std::fs::remove_file(&hold).unwrap();
+    while !p
+        .s3
+        .requests()
+        .iter()
+        .any(|r| r.method == "PUT" && r.key == held)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the open never reached the held write"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    open.kill().unwrap();
+    let _ = open.wait();
+    assert!(
+        p.s3.object(&key).is_none(),
+        "the killed open wrote its pointer"
+    );
+    assert!(
+        owed_mark(&p.b, name).exists(),
+        "the killed open left its pointer unowed"
+    );
+
+    let out = p.b.run(&["workflows"]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        p.s3.object(&key).is_some(),
+        "the next command wrote no pointer"
+    );
+    assert!(!owed_mark(&p.b, name).exists());
+}
+
+/// A mark whose anchor never appears is still taken as stale and cleared
+/// once it is older than the grace the ensure step gives an open between
+/// its mark and its create, and so is one dated further ahead of the clock
+/// than that grace.
+#[test]
+fn an_orphaned_mark_past_the_grace_is_cleared() {
+    let p = pair();
+    let ap = workspace_prefix(&p.a.ws);
+    let bp = workspace_prefix(&p.b.ws);
+    let marker = migrated_marker(&p.b);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, b"1\n").unwrap();
+    let write_mark = |name: &str| {
+        let path = owed_mark(&p.b, name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = serde_json::json!({
+            "v": 1, "anchor": name, "key": pointer_key(&ap, &p.top, &bp, name),
+        });
+        std::fs::write(&path, body.to_string()).unwrap();
+        path
+    };
+    let fresh = write_mark("anchor-fresh-orphan");
+    let old = write_mark("anchor-old-orphan");
+    let future = write_mark("anchor-future-orphan");
+    let set_mtime = |path: &PathBuf, at: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    let now = std::time::SystemTime::now();
+    set_mtime(&old, now - Duration::from_secs(10 * 60));
+    set_mtime(&future, now + Duration::from_secs(10 * 60));
+
+    let out = p.b.run(&["workflows"]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(!old.exists(), "a mark orphaned past the grace was kept");
+    assert!(
+        !future.exists(),
+        "a mark dated further ahead than the grace was kept"
+    );
+    assert!(fresh.exists(), "a mark inside the grace was cleared");
+}
+
 #[test]
 fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
     let p = pair();
