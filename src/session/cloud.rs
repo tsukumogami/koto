@@ -2434,8 +2434,19 @@ impl CloudBackend {
     /// copy is fetched: if `data` holds every event it has
     /// ([`state_log::compare`]), or the copy is another session's under the
     /// same name, the PUT is sent once more on that copy's ETag; otherwise
-    /// the push refuses with a `session conflict`.
-    fn put_state(&self, id: &str, data: &[u8]) -> anyhow::Result<()> {
+    /// the push refuses with a `session conflict`. A copy that already holds
+    /// every event of `data` and more needs nothing, and the push is done.
+    ///
+    /// `stamped` is the state ETag this host had recorded synced. A caller
+    /// that reads the local log reads the stamp first: read after the bytes, a stamp another process on this host
+    /// recorded in between would name a copy that already holds more than
+    /// `data`, and the conditional PUT would write the shorter log over it.
+    fn put_state_stamped(
+        &self,
+        id: &str,
+        data: &[u8],
+        stamped: Option<String>,
+    ) -> anyhow::Result<()> {
         let key = self.state_key(id);
         self.refuse_if_read_only(&format!("S3 PUT of {}", key))?;
         self.refuse_if_offline(&key)?;
@@ -2451,7 +2462,6 @@ impl CloudBackend {
                     state_log::conflict(id, &key, "the push was refused", data, remote)
                 })
         };
-        let stamped = self.stamp(id).and_then(|s| s.state_etag);
         let mut sent = self.put_state_if(&key, data, stamped.as_deref());
         if sent
             .as_ref()
@@ -2494,7 +2504,19 @@ impl CloudBackend {
                 if rebound_refusal(id, data, remote).is_some() {
                     return Err(refused(remote));
                 }
-                let replaces = match state_log::compare(data, remote) {
+                let order = state_log::compare(data, remote);
+                if order == state_log::LogOrder::RemoteExtends {
+                    // The bucket already holds every event of this push and
+                    // more: another process pushed a longer log first, most
+                    // often one on this host settling what a concurrent
+                    // write left owed. Nothing of this push is missing from
+                    // the bucket, so it is done, and writing it would drop
+                    // the events the bucket has beyond it. This host's
+                    // stamp still names its older copy, so the next push
+                    // reads the bucket again before it writes.
+                    return Ok(());
+                }
+                let replaces = match order {
                     state_log::LogOrder::Same
                     | state_log::LogOrder::LocalExtends
                     | state_log::LogOrder::HeaderOnly => true,
@@ -3101,14 +3123,16 @@ impl CloudBackend {
             return Ok(());
         }
         crash_before_push();
-        // Read before the bytes, so a write marked after them stays owed.
+        // Read before the bytes, so a write marked after them stays owed,
+        // and the stamp before them too (`put_state_stamped`).
         let dir = self.local.session_dir(id);
         let seen = owed::pending(&dir, OwedClass::StateLog);
+        let stamped = self.stamp(id).and_then(|s| s.state_etag);
         let data = std::fs::read(&state_path)
             .with_context(|| format!("reading local state file: {}", state_path.display()))?;
         self.carry_pin_records(id);
         self.settle_owed_manifest(id);
-        self.put_state(id, &data)
+        self.put_state_stamped(id, &data, stamped)
             .inspect(|()| owed::confirm(&dir, OwedClass::StateLog, seen))
             .inspect_err(|_| owed::mark_failed(&dir, OwedClass::StateLog))
     }
@@ -5741,9 +5765,10 @@ impl CloudBackend {
         self.carry_pin_records(id);
         let state_path = self.local.session_dir(id).join(state_file_name(id));
         if state_path.exists() {
+            let stamped = self.stamp(id).and_then(|s| s.state_etag);
             let data = std::fs::read(&state_path)
                 .with_context(|| format!("reading local state file: {}", state_path.display()))?;
-            self.put_state(id, &data)
+            self.put_state_stamped(id, &data, stamped)
                 .inspect_err(|_| owed::mark_failed(&session_dir, OwedClass::StateLog))?;
             owed::confirm(&session_dir, OwedClass::StateLog, log_seen);
         }
