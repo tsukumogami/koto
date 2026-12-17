@@ -3071,6 +3071,20 @@ pub fn handle_readdress(
             ),
         );
     }
+    // A typed need waits on a person: only a person settles it by option,
+    // so passing it to a session or an anchor would leave it unsettleable.
+    if question.subject.contains_key("need_kind") && !matches!(to, Recipient::Person(_)) {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "to",
+                format!(
+                    "decision {id} in '{name}' is a need with a kind and options, which waits \
+                     on a person: pass it to person:<handle>, not '{to_text}'"
+                ),
+            ),
+        );
+    }
     let dispatcher = questions::dispatcher_for(backend, &recorder);
     // A destination routed on the fleet tree is recorded as such, so a
     // later read applies it from what the entry says.

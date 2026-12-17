@@ -704,6 +704,32 @@ fn need_fields_given_as_subjects_point_at_need_file_and_write_nothing() {
 }
 
 #[test]
+fn a_typed_need_passed_to_a_session_is_refused_on_to_and_writes_nothing() {
+    let env = Env::new();
+    let id = env.raise_need();
+    let before = env.store_of(RAISER);
+    let to = format!("session:{CONTROL}");
+    let out = env.run(&[
+        "decisions",
+        "readdress",
+        RAISER,
+        &id,
+        "--in",
+        RAISER,
+        "--to",
+        &to,
+        "--by",
+        "session",
+    ]);
+    let j = refused(&out, "to");
+    assert!(
+        j["error"].as_str().unwrap().contains("waits on a person"),
+        "{j}"
+    );
+    assert_eq!(env.store_of(RAISER), before, "a refusal wrote something");
+}
+
+#[test]
 fn a_typed_raise_that_supplies_its_own_packet_is_refused() {
     let env = Env::new();
     let file = env.write_need(&need());
