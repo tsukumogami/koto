@@ -517,3 +517,23 @@ fn a_root_still_holding_a_live_run_is_not_taken_over() {
         assert!(!env.plain_read(at).contains_key(&q), "at {at}");
     }
 }
+
+#[test]
+fn a_side_run_at_a_terminal_state_no_longer_holds_the_anchor() {
+    // A coordinate manager's anchor often also holds an explore or release
+    // run that finished and was kept. The old anchor is still open when
+    // the successor starts.
+    let (env, _top, old_anchor, side_q, worker_q) = lane_with_side_run();
+    env.run(
+        &[("KOTO_ANCHOR", &old_anchor)],
+        &["next", "siderun", "--to", "done", "--no-cleanup"],
+    );
+    let status: Value = serde_json::from_str(env.run(&[], &["status", "siderun"]).trim()).unwrap();
+    assert_eq!(status["current_state"], "done", "{status}");
+    for at in ["lanerun2", "anchor-lane2"] {
+        let read = env.owner_read(at);
+        assert!(read.contains_key(&worker_q), "at {at}: {read:?}");
+        assert!(read.contains_key(&side_q), "at {at}: {read:?}");
+        assert_eq!(read[&worker_q]["waiting_on_now"], "session:lanerun2");
+    }
+}

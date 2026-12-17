@@ -22,7 +22,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::marker::{self, Successor, SupersedeMarker};
-use crate::engine::types::{EventPayload, SupersedeActor};
+use crate::engine::types::SupersedeActor;
 use crate::session::links::{
     LinkBody, LinkKind, LINKS_PREFIX, MAX_LINK_BODY_BYTES, MAX_SUPERSEDE_HOPS,
 };
@@ -545,9 +545,11 @@ pub fn predecessors(store: &dyn SessionBackend, sessions: &[String], session: &s
 ///   wasn't merely rotated in place;
 /// - every run it holds that was superseded names the same newest member
 ///   of its run, and that run isn't held by the anchor itself;
-/// - every other run it holds has ended (it was cancelled), unless the
-///   anchor reads closed ([`crate::session::anchor::close_check`]), in
-///   which case its agent session is gone whatever it left behind.
+/// - every other run it holds has ended: it was cancelled, or it stands
+///   in a state its template marks terminal (kept by retention, say, after
+///   an explore or release run finished), unless the anchor reads closed
+///   ([`crate::session::anchor::close_check`]), in which case its agent
+///   session is gone whatever it left behind.
 ///
 /// An anchor still holding a live run that wasn't handed over stays its
 /// own: that run's questions, and its workers', belong to no successor.
@@ -580,39 +582,31 @@ pub fn taken_over(
             }
         }
     }
-    let cancelled = |s: &str| {
-        local
-            .read_events_local(s)
-            .map(|(_, events)| {
-                events
-                    .iter()
-                    .any(|e| matches!(e.payload, EventPayload::WorkflowCancelled { .. }))
-            })
-            .unwrap_or(false)
+    // Whether a run that wasn't handed over has ended: cancelled, or
+    // standing in a state its template marks terminal, by the rules
+    // retention reads (`crate::session::inventory`). A run whose log or
+    // template can't be read counts as live, as retention keeps it.
+    let mut templates = crate::session::inventory::TemplateCache::new();
+    let mut ended = |s: &str| {
+        use crate::session::inventory::{inspect, SessionStatus};
+        matches!(
+            inspect(local.base_dir(), s, &mut templates).status,
+            SessionStatus::Terminal | SessionStatus::Cancelled
+        )
     };
     let mut out = BTreeMap::new();
     for (anchor, runs) in &holds {
         let mut newest: BTreeSet<&str> = BTreeSet::new();
         let mut left = false;
-        let mut live_unhanded = false;
-        for s in runs {
-            match handed.get(s) {
-                Some(successors) => {
-                    if let Some(n) = successors.last() {
-                        newest.insert(n.as_str());
-                    }
-                    if successors
-                        .first()
-                        .is_some_and(|d| !held(d).contains(anchor))
-                    {
-                        left = true;
-                    }
-                }
-                None => {
-                    if !cancelled(s) {
-                        live_unhanded = true;
-                    }
-                }
+        for successors in runs.iter().filter_map(|s| handed.get(s)) {
+            if let Some(n) = successors.last() {
+                newest.insert(n.as_str());
+            }
+            if successors
+                .first()
+                .is_some_and(|d| !held(d).contains(anchor))
+            {
+                left = true;
             }
         }
         let [only] = newest.into_iter().collect::<Vec<_>>()[..] else {
@@ -621,7 +615,13 @@ pub fn taken_over(
         if !left || runs.iter().any(|r| r == only) {
             continue;
         }
-        if live_unhanded && !crate::session::anchor::close_check(local, anchor).is_closed() {
+        // Only now is any log read: every run not handed over must have
+        // ended, unless the anchor reads closed.
+        let live = runs
+            .iter()
+            .filter(|s| !handed.contains_key(*s))
+            .any(|s| !ended(s));
+        if live && !crate::session::anchor::close_check(local, anchor).is_closed() {
             continue;
         }
         out.insert(anchor.clone(), only.to_string());

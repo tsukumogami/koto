@@ -853,9 +853,11 @@ to `0.9.x`).
   standing for the raiser and for the recipient, so a reader can show a
   question beside the successor. The old anchor is taken over only when
   its agent session was replaced: every run it holds that was superseded
-  went to the same successor and every other run it holds was cancelled, or
-  the anchor reads closed. An anchor still holding a live run that wasn't
-  handed over keeps it, and a plain `--continues` takes over nothing. Who may answer, pass up or carry a question is unchanged.
+  went to the same successor and every other run it holds ended (cancelled,
+  or at a state its template marks terminal), or the anchor reads closed.
+  An anchor still holding a live run that wasn't handed over keeps it, and
+  a plain `--continues` takes over nothing. Who may answer, pass up or
+  carry a question is unchanged.
 
 - **A dispatched session on a loaded host gets its anchor, and a failed start
   is recorded ([koto#985](https://github.com/tsukumogami/koto/issues/985)).**
