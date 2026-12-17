@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   koto's only record of what a session wants from a person is an `escalate`
   question whose options are packet labels with no meaning, and every open
@@ -8,14 +8,37 @@ problem: |
   gate and the per-run limit of twenty. The tree-scoped read (`decisions open
   --person --at`) returns items without a kind or options, and a session with
   no workflow has no read of what became of the questions it raised.
+decision: |
+  A need is an `escalate` question whose subject adds `need_kind` (ask,
+  action, check, review) and `options` (label, meaning, description), raised
+  with a `--need-file` and validated per kind; koto writes the packet from
+  the need so the existing attested answer routes carry the meanings. An
+  answer copies the chosen `option` and its `meaning`, and free text on a
+  need with options is refused. The open-question hold and the owner gate
+  count only asks, the limit of twenty counts every need, and the scoped read
+  `decisions open --person --at` adds `need_kind`, `options`, `need`,
+  `recipient` and a `limits` list, enforced at 2 and 5 seconds in release
+  tests. A new run-scoped read, `koto decisions raised`, gives any session
+  its needs back; no plain-text list ships.
+rationale: |
+  Riding on `escalate` keeps resolution, person answers and their
+  signatures, pass-ups, wakes, cleanup holds and the tree walk unchanged, so
+  the feature is fields and filters rather than a second path. Filtering at
+  the hold and the gate instead of in the shared open test keeps the limit
+  and cleanup counting every need. Copying the meaning from the need, bound
+  by the existing digest, removes label matching without a new attestation
+  domain, which leaves the next signature change to who-settled. The full
+  scan stays because its sibling reads already meet the same bound at ten
+  times the store; a measured baseline decides whether to bound it.
 upstream: docs/prds/PRD-typed-needs.md
+decision_provenance: inline-resolved
 ---
 
 # DESIGN: Typed needs
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
