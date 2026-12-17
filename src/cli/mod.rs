@@ -3011,6 +3011,13 @@ fn run_command(app: App) -> Result<()> {
                 | SessionCommand::Identity { .. }
                 | SessionCommand::Origin { .. },
         } => true,
+        Command::Context {
+            subcommand:
+                ContextCommand::Get { .. }
+                | ContextCommand::Exists { .. }
+                | ContextCommand::List { .. }
+                | ContextCommand::History { .. },
+        } => true,
         _ => false,
     };
     if skip {

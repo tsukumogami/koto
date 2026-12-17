@@ -34,6 +34,17 @@ fn reads_leave_the_workspace_migration_to_the_next_write() {
     a.held("work", &kids[0]);
     let identity = a.raise("work", "which-way", "person:owner");
     let id = identity.rsplit('/').next().unwrap().to_string();
+    let note = a.ws.join("note.md");
+    std::fs::write(&note, "a note").unwrap();
+    let out = a.run(&[
+        "context",
+        "add",
+        "work",
+        "note.md",
+        "--from-file",
+        note.to_str().unwrap(),
+    ]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
 
     // As a workspace is before its migration: no marker, and none of its
     // anchors' pointers in the bucket.
@@ -81,6 +92,10 @@ fn reads_leave_the_workspace_migration_to_the_next_write() {
         vec!["session", "chain", "work"],
         vec!["session", "identity", "work"],
         vec!["session", "origin", "work"],
+        vec!["context", "get", "work", "note.md"],
+        vec!["context", "exists", "work", "note.md"],
+        vec!["context", "list", "work"],
+        vec!["context", "history", "work", "note.md"],
     ];
     for args in &reads {
         s3.clear_requests();
