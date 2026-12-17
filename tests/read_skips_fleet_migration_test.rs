@@ -33,7 +33,7 @@ fn reads_leave_the_workspace_migration_to_the_next_other_command() {
         .map(|i| a.child_of(&format!("kid{i}"), &top, &a, &s3))
         .collect();
     a.held("work", &kids[0]);
-    let identity = a.raise("work", "which-way", "person:owner");
+    let identity = a.ask("work", "which-way", "person:owner");
     let id = identity.rsplit('/').next().unwrap().to_string();
     let note = a.ws.join("note.md");
     std::fs::write(&note, "a note").unwrap();
@@ -141,7 +141,7 @@ fn a_read_lists_a_question_below_it_on_its_own_host_without_the_pointer() {
     let top = a.anchor("top", &[]);
     let kid = a.child_of("kid", &top, &a, &s3);
     a.held("work", &kid);
-    let id = a.raise("work", "which-way", "person:owner");
+    let id = a.ask("work", "which-way", "person:owner");
     let pointers = pointers_of(&s3, &kid);
     assert_eq!(pointers.len(), 1, "{:?}", s3.keys());
     for key in &pointers {
@@ -170,7 +170,7 @@ fn a_read_lists_a_question_from_another_workspace_on_its_own_host_without_the_po
     let top = a.anchor("top", &[]);
     let kid = a2.child_of("kid", &top, &a, &s3);
     a2.held("work", &kid);
-    let id = a2.raise("work", "which-way", "person:owner");
+    let id = a2.ask("work", "which-way", "person:owner");
     let pointers = pointers_of(&s3, &kid);
     assert_eq!(pointers.len(), 1, "{:?}", s3.keys());
     for key in &pointers {
@@ -217,7 +217,7 @@ fn second_workspace(home: &Home, s3: &FakeS3) -> Home {
 fn another_host_lists_the_worker_once_its_workspace_runs_another_command() {
     let p = pair();
     p.b.held("wf", &p.child);
-    let id = p.b.raise("wf", "in-wf", "person:owner");
+    let id = p.b.ask("wf", "in-wf", "person:owner");
     let pointer = pointer_key(
         &workspace_prefix(&p.a.ws),
         &p.top,
