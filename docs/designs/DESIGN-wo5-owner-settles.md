@@ -398,8 +398,8 @@ answer this host's note lists. Everything that closes a need, holds the
 open-question gate, gates the owner, counts toward the limit of twenty,
 keeps the raiser through cleanup or serves as a settle basis uses that
 predicate. A separate settled-by value decides what every read reports:
-`person` with reading `verified` or `attested` for a prompt or typed
-answer, `person-program` with reading `program` and the program's name for
+`person` with reading `verified` for a prompt or typed answer this host
+confirms, or `remote` for one it can't, `person-program` with reading `program` and the program's name for
 a program answer, `session` for a session's answer or settle. An agent's
 own settle by option writes the same option and meaning fields under the
 session decider, so the run read shows `session` beside the option, and an
@@ -659,7 +659,7 @@ new path.
 
 **No stronger reading by accident.** A program-route entry always reports
 settled-by `person-program` and reading `program`, never `verified` or
-`attested`. `--program` conflicts with `--prompt` and `--typed`, and the
+`remote`. `--program` conflicts with `--prompt` and `--typed`, and the
 shared `--surface` flag doesn't accept `program`, so no call can write a
 program answer that claims harness evidence. A name like "terminal" is
 shown only as the program's name.
