@@ -420,3 +420,584 @@ fn session_mode_waits_for_the_lock_then_gives_up() {
 fn session_mode_file_is_left_out_of_an_import() {
     assert!(crate::session::import_links::dropped_on_import(MODE_KEY));
 }
+
+// ---------------------------------------------------------------------
+// Launch values, the launch lease and a caller's record
+// ---------------------------------------------------------------------
+
+fn launch_value(mode: Mode, at_time: SystemTime) -> Launch {
+    Launch {
+        mode,
+        by: Setter::Person,
+        at: at_time,
+        label: "dispatch".into(),
+    }
+}
+
+fn caller(mode: Mode, origin: Origin, by: Setter, at_time: SystemTime) -> CallerRecord {
+    CallerRecord {
+        mode,
+        origin,
+        by,
+        at: at_time,
+        label: "watcher".into(),
+    }
+}
+
+fn file_bytes(b: &LocalBackend, id: &str) -> Option<Vec<u8>> {
+    std::fs::read(mode_path(b, id)).ok()
+}
+
+#[test]
+fn session_mode_launch_interactive_reads_lease_until_it_lapses() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    let r = launch(
+        &b,
+        &OUT,
+        "s1",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+    let a = r.answer;
+    assert!(a.interactive);
+    assert_eq!(a.because, Because::Lease);
+    assert_eq!(
+        a.leases,
+        vec![Lease {
+            holder: "dispatch".into(),
+            kind: LeaseKind::Launch,
+            expires_at: "2026-12-17T20:15:00.000Z".into(),
+        }]
+    );
+    let record = a.record.unwrap();
+    assert_eq!(
+        (record.mode, record.origin),
+        (Mode::Interactive, Origin::Launch)
+    );
+
+    // Past the expiry, on an injected clock, the read answers record and
+    // writes nothing.
+    let before = file_bytes(&b, "s1");
+    let a = read(&b, "s1", at(900));
+    assert!(!a.interactive);
+    assert_eq!(a.because, Because::Record);
+    assert!(a.leases.is_empty());
+    assert_eq!(
+        a.ended,
+        Some(Ended {
+            holder: "dispatch".into(),
+            kind: LeaseKind::Launch,
+            how: EndHow::Expired,
+            ended_at: "2026-12-17T20:15:00.000Z".into(),
+        })
+    );
+    assert_eq!(file_bytes(&b, "s1"), before, "a read writes nothing");
+}
+
+#[test]
+fn session_mode_launch_lease_starts_no_later_than_kotos_clock() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    // A launch time ahead of koto's clock starts the lease at the clock.
+    let a = launch(
+        &b,
+        &OUT,
+        "s1",
+        &launch_value(Mode::Interactive, at(600)),
+        at(0),
+    )
+    .unwrap()
+    .answer;
+    assert_eq!(a.leases[0].expires_at, "2026-12-17T20:15:00.000Z");
+}
+
+#[test]
+fn session_mode_launch_already_lapsed_records_it_ended() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    let a = launch(
+        &b,
+        &OUT,
+        "s1",
+        &launch_value(Mode::Interactive, at(0)),
+        at(1200),
+    )
+    .unwrap()
+    .answer;
+    assert!(!a.interactive);
+    assert_eq!(a.because, Because::Record);
+    assert!(a.leases.is_empty());
+    let ended = a.ended.unwrap();
+    assert_eq!(
+        (ended.how, ended.kind),
+        (EndHow::Expired, LeaseKind::Launch)
+    );
+    assert_eq!(ended.ended_at, "2026-12-17T20:15:00.000Z");
+    let stored = read_mode_file(&b.session_dir(&anchor::anchor_name("s1")))
+        .unwrap()
+        .unwrap();
+    assert!(stored.leases.is_empty());
+    assert_eq!(stored.ended.unwrap().how, EndHow::Expired);
+}
+
+#[test]
+fn session_mode_launch_auto_takes_no_lease() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    let a = launch(&b, &OUT, "s1", &launch_value(Mode::Auto, at(0)), at(0))
+        .unwrap()
+        .answer;
+    assert_eq!(a.because, Because::Record);
+    assert!(a.leases.is_empty() && a.ended.is_none());
+}
+
+#[test]
+fn session_mode_a_second_launch_changes_nothing() {
+    let (_t, b) = store();
+    seed(&b, "a", None);
+    seed(&b, "b", Some("a"));
+    launch(
+        &b,
+        &OUT,
+        "a",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+    let before = file_bytes(&b, "a");
+    let again = launch(&b, &OUT, "a", &launch_value(Mode::Auto, at(5)), at(5)).unwrap();
+    assert_eq!(again.answer.record.unwrap().mode, Mode::Interactive);
+    assert_eq!(file_bytes(&b, "a"), before);
+
+    // A record on an older anchor of the chain counts as well.
+    launch(&b, &OUT, "b", &launch_value(Mode::Auto, at(6)), at(6)).unwrap();
+    assert_eq!(
+        file_bytes(&b, "b"),
+        None,
+        "nothing written on the newer anchor"
+    );
+    assert_eq!(read(&b, "b", at(7)).because, Because::Lease);
+
+    // A hand-set record blocks a launch value too.
+    seed(&b, "c", None);
+    set(&b, &OUT, "c", Mode::Auto, Setter::Person, "shell", at(0)).unwrap();
+    let before = file_bytes(&b, "c");
+    launch(
+        &b,
+        &OUT,
+        "c",
+        &launch_value(Mode::Interactive, at(1)),
+        at(1),
+    )
+    .unwrap();
+    assert_eq!(file_bytes(&b, "c"), before);
+}
+
+#[test]
+fn session_mode_agent_auto_ends_the_launch_lease() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    launch(
+        &b,
+        &OUT,
+        "s1",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+    let a = set(&b, &OUT, "s1", Mode::Auto, Setter::Agent, "done", at(60))
+        .unwrap()
+        .answer;
+    assert!(!a.interactive);
+    assert_eq!(a.because, Because::Record);
+    assert!(a.leases.is_empty());
+    assert_eq!(
+        a.ended,
+        Some(Ended {
+            holder: "dispatch".into(),
+            kind: LeaseKind::Launch,
+            how: EndHow::AgentAuto,
+            ended_at: "2026-12-17T20:01:00.000Z".into(),
+        })
+    );
+    // Long after, the agent's end is still the ended lease.
+    assert_eq!(
+        read(&b, "s1", at(5000)).ended.unwrap().how,
+        EndHow::AgentAuto
+    );
+}
+
+#[test]
+fn session_mode_agent_auto_ends_a_launch_lease_on_an_older_anchor() {
+    let (_t, b) = store();
+    seed(&b, "a", None);
+    seed(&b, "b", Some("a"));
+    launch(
+        &b,
+        &OUT,
+        "a",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+    assert_eq!(read(&b, "b", at(1)).because, Because::Lease);
+
+    let a = set(&b, &OUT, "b", Mode::Auto, Setter::Agent, "done", at(60))
+        .unwrap()
+        .answer;
+    assert_eq!(a.because, Because::Record);
+    assert!(a.leases.is_empty());
+    assert_eq!(a.ended.unwrap().how, EndHow::AgentAuto);
+    let older = read_mode_file(&b.session_dir(&anchor::anchor_name("a")))
+        .unwrap()
+        .unwrap();
+    assert!(
+        older.leases.is_empty(),
+        "the lease left the older anchor's file"
+    );
+    assert_eq!(older.ended.unwrap().how, EndHow::AgentAuto);
+    assert_eq!(
+        older.record.unwrap().origin,
+        Origin::Launch,
+        "its record stays"
+    );
+}
+
+#[test]
+fn session_mode_ending_an_older_lease_waits_for_that_anchors_lock() {
+    let (_t, b) = store();
+    seed(&b, "a", None);
+    seed(&b, "b", Some("a"));
+    launch(
+        &b,
+        &OUT,
+        "a",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+
+    let held = anchor::lock_anchor(&b, &anchor::anchor_name("a")).unwrap();
+    let hold = Duration::from_millis(400);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(hold);
+        drop(held);
+    });
+    let started = std::time::Instant::now();
+    set(&b, &OUT, "b", Mode::Auto, Setter::Agent, "done", at(60)).unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "the set went ahead without the older anchor's lock"
+    );
+    release.join().unwrap();
+    assert!(read(&b, "b", at(61)).leases.is_empty());
+}
+
+#[test]
+fn session_mode_ending_leases_in_one_family_takes_its_lock_once() {
+    let (_t, b) = store();
+    // `anchor-a` and its successor `anchor-a-s2` share one family lock.
+    seed(&b, "a", None);
+    launch(
+        &b,
+        &OUT,
+        "a",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+    let base_dir = base(&b);
+    let successor = anchor::successor_name(&anchor::anchor_name("a"), 2);
+    std::fs::create_dir_all(base_dir.join(&successor)).unwrap();
+    let header = serde_json::json!({
+        "schema_version": 1, "workflow": successor, "template_hash": "seed",
+        "created_at": "2026-01-01T00:00:00Z", "kind": "anchor",
+    });
+    let event = serde_json::json!({
+        "seq": 1, "timestamp": "2026-01-01T00:00:00.000Z", "type": "anchor_started",
+        "payload": {"source": "resume", "harness_session": "a", "opened": "successor",
+                    "predecessor": anchor::anchor_name("a"), "reason": "resume"},
+    });
+    std::fs::write(
+        base_dir
+            .join(&successor)
+            .join(crate::session::state_file_name(&successor)),
+        format!("{header}\n{event}\n"),
+    )
+    .unwrap();
+    let link = crate::session::links::link_key(
+        crate::session::links::LinkKind::DispatchedBy,
+        &anchor::anchor_name("a"),
+    );
+    let link_path = base_dir.join(&successor).join("ctx").join(link);
+    std::fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+    std::fs::write(link_path, b"{}").unwrap();
+    assert_eq!(anchor_chain::anchor_of(&b, "a").unwrap(), successor);
+    assert_eq!(read(&b, "a", at(1)).because, Because::Lease);
+    let started = std::time::Instant::now();
+    let a = set(&b, &OUT, "a", Mode::Auto, Setter::Agent, "done", at(60))
+        .unwrap()
+        .answer;
+    assert!(
+        started.elapsed() < LOCK_WAIT,
+        "the family lock was taken twice"
+    );
+    assert!(a.leases.is_empty());
+    assert_eq!(a.ended.unwrap().how, EndHow::AgentAuto);
+}
+
+#[test]
+fn session_mode_persons_hand_outlasts_the_launch_lease() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    launch(
+        &b,
+        &OUT,
+        "s1",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+    set(
+        &b,
+        &OUT,
+        "s1",
+        Mode::Interactive,
+        Setter::Person,
+        "desk",
+        at(1),
+    )
+    .unwrap();
+    let a = read(&b, "s1", at(2000));
+    assert!(a.interactive);
+    assert_eq!(a.because, Because::Hand);
+    // A person's auto during the lease reads auto: the lease never
+    // overrides a person's hand-set mode.
+    seed(&b, "s2", None);
+    launch(
+        &b,
+        &OUT,
+        "s2",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+    set(&b, &OUT, "s2", Mode::Auto, Setter::Person, "desk", at(1)).unwrap();
+    let a = read(&b, "s2", at(2));
+    assert!(!a.interactive);
+    assert_eq!(a.because, Because::Hand);
+    assert_eq!(a.leases.len(), 1);
+}
+
+#[test]
+fn session_mode_caller_launch_answers_as_launch_would() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    seed(&b, "s2", None);
+    let c = caller(Mode::Interactive, Origin::Launch, Setter::Person, at(0));
+    let via_get = get_with_caller(&b, &OUT, "s1", &c, at(0), None)
+        .unwrap()
+        .answer;
+    let mut via_launch = launch(
+        &b,
+        &OUT,
+        "s2",
+        &Launch {
+            label: "watcher".into(),
+            ..launch_value(Mode::Interactive, at(0))
+        },
+        at(0),
+    )
+    .unwrap()
+    .answer;
+    via_launch.runner_id = "s1".into();
+    assert_eq!(via_get, via_launch);
+    assert_eq!(via_get.because, Because::Lease);
+    // The value was recorded: a plain read still sees it.
+    assert_eq!(read(&b, "s1", at(1)).because, Because::Lease);
+}
+
+#[test]
+fn session_mode_caller_values_with_no_anchor_answer_alone() {
+    let (t, b) = store();
+    let c = caller(Mode::Interactive, Origin::Launch, Setter::Person, at(0));
+    let a = get_with_caller(&b, &OUT, "ghost", &c, at(60), None)
+        .unwrap()
+        .answer;
+    assert!(!a.anchored);
+    assert_eq!(a.source, "caller");
+    assert!(a.interactive);
+    assert_eq!(a.because, Because::Lease);
+    assert_eq!(a.leases.len(), 1);
+    assert_eq!(a.leases[0].kind, LeaseKind::Launch);
+    assert_eq!(a.leases[0].expires_at, "2026-12-17T20:15:00.000Z");
+    assert!(!base(&b).join(anchor::anchor_name("ghost")).exists());
+    let written: Vec<_> = walk_files(t.path());
+    assert!(written.is_empty(), "wrote {written:?}");
+
+    // Lapsed: answered from the caller's values, ended by expiry.
+    let a = get_with_caller(&b, &OUT, "ghost", &c, at(1000), None)
+        .unwrap()
+        .answer;
+    assert_eq!(a.because, Because::Record);
+    assert_eq!(a.ended.unwrap().how, EndHow::Expired);
+
+    // Without caller values the read still refuses an id with no anchor.
+    assert!(matches!(
+        get(&b, "ghost", at(0), None),
+        Err(ModeError::NoAnchor(_))
+    ));
+}
+
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk_files(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn session_mode_caller_hand_replaces_only_when_strictly_later_and_not_too_far_ahead() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    set(&b, &OUT, "s1", Mode::Auto, Setter::Person, "shell", at(100)).unwrap();
+    let interactive = |t| caller(Mode::Interactive, Origin::Hand, Setter::Person, t);
+
+    for (label, t) in [("same time", at(100)), ("earlier", at(50))] {
+        let a = get_with_caller(&b, &OUT, "s1", &interactive(t), at(200), None)
+            .unwrap()
+            .answer;
+        assert_eq!(a.record.unwrap().label, "shell", "{label}");
+    }
+    // More than 60 seconds ahead of koto's clock: ignored.
+    let a = get_with_caller(&b, &OUT, "s1", &interactive(at(261)), at(200), None)
+        .unwrap()
+        .answer;
+    assert_eq!(a.record.unwrap().label, "shell");
+    // Later and at most 60 seconds ahead: replaces, keeping its time.
+    let a = get_with_caller(&b, &OUT, "s1", &interactive(at(260)), at(200), None)
+        .unwrap()
+        .answer;
+    let record = a.record.unwrap();
+    assert_eq!(record.label, "watcher");
+    assert_eq!(record.set_at, "2026-12-17T20:04:20.000Z");
+    assert!(a.interactive);
+    assert_eq!(a.because, Because::Hand);
+
+    // With no record on the chain, a caller's hand record is recorded.
+    seed(&b, "s2", None);
+    let a = get_with_caller(&b, &OUT, "s2", &interactive(at(10)), at(20), None)
+        .unwrap()
+        .answer;
+    assert_eq!(a.because, Because::Hand);
+}
+
+#[test]
+fn session_mode_caller_agent_auto_ends_the_launch_lease() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    launch(
+        &b,
+        &OUT,
+        "s1",
+        &launch_value(Mode::Interactive, at(0)),
+        at(0),
+    )
+    .unwrap();
+    let c = caller(Mode::Auto, Origin::Hand, Setter::Agent, at(30));
+    let a = get_with_caller(&b, &OUT, "s1", &c, at(40), None)
+        .unwrap()
+        .answer;
+    assert_eq!(a.because, Because::Record);
+    assert_eq!(a.ended.unwrap().how, EndHow::AgentAuto);
+    let c = caller(Mode::Interactive, Origin::Hand, Setter::Agent, at(30));
+    assert!(matches!(
+        get_with_caller(&b, &OUT, "s1", &c, at(40), None),
+        Err(ModeError::InvalidValue(_))
+    ));
+}
+
+#[test]
+fn session_mode_launch_and_caller_values_refused_inside_a_session() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    let c = caller(Mode::Interactive, Origin::Launch, Setter::Person, at(0));
+    for scope in [
+        inside("s1"),
+        SessionScope::Inside { own: None },
+        SessionScope::Conflict,
+    ] {
+        let l = launch(
+            &b,
+            &scope,
+            "s1",
+            &launch_value(Mode::Interactive, at(0)),
+            at(0),
+        );
+        assert!(matches!(l, Err(ModeError::OtherSession(_))), "{scope:?}");
+        let g = get_with_caller(&b, &scope, "s1", &c, at(0), None);
+        assert!(matches!(g, Err(ModeError::OtherSession(_))), "{scope:?}");
+        let g = get_with_caller(&b, &scope, "ghost", &c, at(0), None);
+        assert!(matches!(g, Err(ModeError::OtherSession(_))), "{scope:?}");
+    }
+    assert!(file_bytes(&b, "s1").is_none());
+    let agent = Launch {
+        by: Setter::Agent,
+        ..launch_value(Mode::Interactive, at(0))
+    };
+    assert!(matches!(
+        launch(&b, &OUT, "s1", &agent, at(0)),
+        Err(ModeError::InvalidValue(_))
+    ));
+    assert!(matches!(
+        launch(&b, &OUT, "nope", &launch_value(Mode::Auto, at(0)), at(0)),
+        Err(ModeError::NoAnchor(_))
+    ));
+}
+
+#[test]
+fn session_mode_parse_time_reads_rfc3339() {
+    let t = |s: &str| parse_time("--at", s).map(iso8601_at);
+    assert_eq!(
+        t("2026-12-17T20:00:00Z").unwrap(),
+        "2026-12-17T20:00:00.000Z"
+    );
+    assert_eq!(
+        t("2026-12-17T20:00:00.123456Z").unwrap(),
+        "2026-12-17T20:00:00.123Z"
+    );
+    assert_eq!(
+        t("2026-12-17T22:30:00+02:30").unwrap(),
+        "2026-12-17T20:00:00.000Z"
+    );
+    assert_eq!(
+        t("2026-12-17T15:00:00.5-05:00").unwrap(),
+        "2026-12-17T20:00:00.500Z"
+    );
+    for bad in [
+        "",
+        "2026-12-17",
+        "2026-12-17 20:00:00Z",
+        "2026-12-17T20:00:00",
+        "2026-12-17T20:00:00.Z",
+        "2026-13-17T20:00:00Z",
+        "2026-12-17T20:00:00+24:00",
+        "1970-01-01T00:00:00+01:00",
+        "yesterday-at-noonZZZZ",
+    ] {
+        assert!(
+            matches!(t(bad), Err(ModeError::InvalidValue(_))),
+            "{bad} parsed"
+        );
+    }
+}

@@ -36,6 +36,12 @@ pub const WINDOW_RANGE: std::ops::RangeInclusive<u64> = 1..=86_400;
 /// The longest label or holder.
 pub const MAX_LABEL: usize = 64;
 
+/// How long a launch lease runs from its start, in seconds.
+pub const LAUNCH_LEASE_SECS: u64 = 900;
+
+/// How far ahead of koto's clock a caller's time may be and still count.
+pub const CALLER_AHEAD_SECS: u64 = 60;
+
 // ---------------------------------------------------------------------
 // Values
 // ---------------------------------------------------------------------
@@ -99,6 +105,19 @@ impl Mode {
             "interactive" => Ok(Mode::Interactive),
             other => Err(invalid(format!(
                 "mode '{}' must be auto or interactive",
+                preview(other)
+            ))),
+        }
+    }
+}
+
+impl Origin {
+    pub fn parse(value: &str) -> Result<Self, ModeError> {
+        match value {
+            "launch" => Ok(Origin::Launch),
+            "hand" => Ok(Origin::Hand),
+            other => Err(invalid(format!(
+                "origin '{}' must be launch or hand",
                 preview(other)
             ))),
         }
@@ -220,6 +239,51 @@ impl ModeFile {
             self.ended = latest_end(self.ended.take(), Some(expired_end(&lease)));
         }
     }
+
+    /// Whether the file holds a launch lease live at `now`.
+    fn has_live_launch(&self, now: SystemTime) -> bool {
+        self.leases
+            .iter()
+            .any(|l| l.kind == LeaseKind::Launch && time(&l.expires_at).is_some_and(|t| t > now))
+    }
+
+    /// End every launch lease the file holds as the agent's, at `now`.
+    /// Call after [`ModeFile::settle`], so only live ones are left to end.
+    fn end_launch_leases(&mut self, now: SystemTime) {
+        let (launch, kept): (Vec<Lease>, Vec<Lease>) = std::mem::take(&mut self.leases)
+            .into_iter()
+            .partition(|l| l.kind == LeaseKind::Launch);
+        self.leases = kept;
+        for lease in launch {
+            let end = Ended {
+                holder: lease.holder,
+                kind: LeaseKind::Launch,
+                how: EndHow::AgentAuto,
+                ended_at: iso8601_at(now),
+            };
+            self.ended = latest_end(Some(end), self.ended.take());
+        }
+    }
+
+    /// Take the launch lease a launch `interactive` implies (PRD R4a):
+    /// holder `label`, from the earlier of `at` and `now`, for
+    /// [`LAUNCH_LEASE_SECS`]. One already expired at `now` is recorded as
+    /// ended by expiry instead.
+    fn take_launch_lease(&mut self, label: &str, at: SystemTime, now: SystemTime) {
+        let start = at.min(now);
+        let lease = Lease {
+            holder: label.to_string(),
+            kind: LeaseKind::Launch,
+            expires_at: iso8601_at(start + Duration::from_secs(LAUNCH_LEASE_SECS)),
+        };
+        self.leases
+            .retain(|l| !(l.kind == LeaseKind::Launch && l.holder == lease.holder));
+        if time(&lease.expires_at).is_some_and(|t| t > now) {
+            self.leases.push(lease);
+        } else {
+            self.ended = latest_end(self.ended.take(), Some(expired_end(&lease)));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -303,6 +367,73 @@ pub fn check_label(what: &str, value: &str) -> Result<(), ModeError> {
             preview(value)
         )))
     }
+}
+
+/// Parse an RFC 3339 time: `YYYY-MM-DDTHH:MM:SS`, an optional fraction,
+/// and `Z` or a `+HH:MM`/`-HH:MM` offset. Fractions past milliseconds are
+/// dropped. A time before 1970 or one that isn't RFC 3339 is
+/// `invalid_value`.
+pub fn parse_time(what: &str, value: &str) -> Result<SystemTime, ModeError> {
+    let bad = || {
+        invalid(format!(
+            "{what} '{}' must be an RFC 3339 time such as 2026-12-17T20:00:00Z",
+            preview(value)
+        ))
+    };
+    let b = value.as_bytes();
+    if b.len() < 20 || b.len() > 64 || !value.is_ascii() {
+        return Err(bad());
+    }
+    let shape_ok = b[4] == b'-'
+        && b[7] == b'-'
+        && matches!(b[10], b'T' | b't')
+        && b[13] == b':'
+        && b[16] == b':'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            .iter()
+            .all(|&i| b[i].is_ascii_digit());
+    if !shape_ok {
+        return Err(bad());
+    }
+    let rest = &value[19..];
+    let (frac, zone) = match rest.strip_prefix('.') {
+        Some(r) => {
+            let digits = r.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return Err(bad());
+            }
+            (&r[..digits], &r[digits..])
+        }
+        None => ("0", rest),
+    };
+    let offset_secs: i64 = match zone {
+        "Z" | "z" => 0,
+        z if z.len() == 6
+            && matches!(z.as_bytes()[0], b'+' | b'-')
+            && z.as_bytes()[3] == b':'
+            && [1, 2, 4, 5]
+                .iter()
+                .all(|&i| z.as_bytes()[i].is_ascii_digit()) =>
+        {
+            let h: i64 = z[1..3].parse().map_err(|_| bad())?;
+            let m: i64 = z[4..6].parse().map_err(|_| bad())?;
+            if h > 23 || m > 59 {
+                return Err(bad());
+            }
+            let sign = if z.starts_with('-') { -1 } else { 1 };
+            sign * (h * 3600 + m * 60)
+        }
+        _ => return Err(bad()),
+    };
+    let millis = &frac[..frac.len().min(3)];
+    let local = time(&format!("{}T{}.{millis}Z", &value[..10], &value[11..19])).ok_or_else(bad)?;
+    let shift = Duration::from_secs(offset_secs.unsigned_abs());
+    let utc = if offset_secs >= 0 {
+        local.checked_sub(shift)
+    } else {
+        local.checked_add(shift)
+    };
+    utc.filter(|t| *t >= SystemTime::UNIX_EPOCH).ok_or_else(bad)
 }
 
 /// Parse a read's `--window`: a whole number of seconds in
@@ -587,8 +718,41 @@ fn store_file<S: ContextStore + SessionBackend + ?Sized>(
     })
 }
 
+/// Take `anchor`'s family lock, waiting at most [`LOCK_WAIT`].
+fn lock<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+) -> Result<anchor::FamilyLock, ModeError> {
+    anchor::lock_anchor_within(store, anchor, LOCK_WAIT)
+        .map_err(|e| {
+            ModeError::StoreUnreadable(format!(
+                "the lock of anchor '{anchor}' can't be taken: {e:#}"
+            ))
+        })?
+        .ok_or_else(|| {
+            ModeError::StoreUnreadable(format!(
+                "the lock of anchor '{anchor}' wasn't free within {} seconds",
+                LOCK_WAIT.as_secs()
+            ))
+        })
+}
+
+/// What a change asks of the chain beyond the asked anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// The asked anchor only.
+    Anchor,
+    /// Also end every live launch lease on the chain, as an agent's `auto`
+    /// does (PRD R2).
+    EndLaunchLeases,
+}
+
 /// Run `change` on `runner_id`'s anchor file under its lock, then answer
-/// as a read right after would.
+/// as a read right after would. When the change ends launch leases, every
+/// older anchor of the chain holding a live one is locked too, newest
+/// first and each family once (the family lock isn't reentrant), before
+/// anything is written, so a lock that can't be taken leaves every file as
+/// it was. A file the change leaves as it was isn't rewritten.
 fn write_locked<S, F>(
     store: &S,
     runner_id: &str,
@@ -597,34 +761,138 @@ fn write_locked<S, F>(
 ) -> Result<Read, ModeError>
 where
     S: ContextStore + SessionBackend + ?Sized,
-    F: FnOnce(&mut ModeFile, &Chain),
+    F: FnOnce(&mut ModeFile, &Chain) -> Reach,
 {
     let target = anchor_chain::anchor_of(store, runner_id)?;
-    let _lock = anchor::lock_anchor_within(store, &target, LOCK_WAIT)
-        .map_err(|e| {
-            ModeError::StoreUnreadable(format!(
-                "the lock of anchor '{target}' can't be taken: {e:#}"
-            ))
-        })?
-        .ok_or_else(|| {
-            ModeError::StoreUnreadable(format!(
-                "the lock of anchor '{target}' wasn't free within {} seconds",
-                LOCK_WAIT.as_secs()
-            ))
-        })?;
+    let mut held = vec![(
+        anchor::family_base(&target).to_string(),
+        lock(store, &target)?,
+    )];
     let chain = anchor_chain::walk(store, runner_id)?;
-    let mut file = read_mode_file(&store.session_dir(&target))?.unwrap_or_else(ModeFile::new);
+    let before = read_mode_file(&store.session_dir(&target))?.unwrap_or_else(ModeFile::new);
+    let mut file = before.clone();
     file.settle(now);
-    change(&mut file, &chain);
-    store_file(store, &target, &file)?;
-    get(store, runner_id, now, None)
+    let reach = change(&mut file, &chain);
+
+    let mut older = Vec::new();
+    if reach == Reach::EndLaunchLeases {
+        file.end_launch_leases(now);
+        for link in chain.links.iter().filter(|l| l.anchor != target) {
+            if !link.file.as_ref().is_some_and(|f| f.has_live_launch(now)) {
+                continue;
+            }
+            let family = anchor::family_base(&link.anchor);
+            if !held.iter().any(|(f, _)| f == family) {
+                held.push((family.to_string(), lock(store, &link.anchor)?));
+            }
+            // Read again under the lock: the walk's copy was read without it.
+            let Some(prior) = read_mode_file(&store.session_dir(&link.anchor))? else {
+                continue;
+            };
+            let mut ended = prior.clone();
+            ended.settle(now);
+            ended.end_launch_leases(now);
+            if ended != prior {
+                older.push((link.anchor.clone(), ended));
+            }
+        }
+    }
+    if file != before {
+        store_file(store, &target, &file)?;
+    }
+    for (anchor, file) in &older {
+        store_file(store, anchor, file)?;
+    }
+    let read = get(store, runner_id, now, None);
+    drop(held);
+    read
+}
+
+/// The nearest record on `chain`.
+fn nearest_record(chain: &Chain) -> Option<&Record> {
+    chain
+        .links
+        .iter()
+        .find_map(|l| l.file.as_ref()?.record.as_ref())
+}
+
+/// Write a hand-set mode into `file`, `chain` being the asked id's chain:
+/// a person's replaces the record and clears an agent's switch; an agent's
+/// `auto` over a person's `hand` record, the nearest on the chain, keeps
+/// that record and writes its switch beside it; any other replaces the
+/// record. An agent's `auto` ends the chain's launch leases either way.
+fn apply_hand(
+    file: &mut ModeFile,
+    chain: &Chain,
+    mode: Mode,
+    by: Setter,
+    label: &str,
+    set_at: String,
+) -> Reach {
+    match by {
+        Setter::Agent if nearest_record(chain).is_some_and(Record::is_persons_hand) => {
+            file.agent_switch = Some(AgentSwitch {
+                label: label.to_string(),
+                set_at,
+            });
+        }
+        _ => {
+            file.record = Some(Record {
+                mode,
+                origin: Origin::Hand,
+                set_by: by,
+                label: label.to_string(),
+                set_at,
+            });
+            if by == Setter::Person {
+                file.agent_switch = None;
+            }
+        }
+    }
+    if by == Setter::Agent {
+        Reach::EndLaunchLeases
+    } else {
+        Reach::Anchor
+    }
+}
+
+/// Record a launch value into `file` (PRD R4, R4a): only when no anchor of
+/// `chain` holds a record, with koto's clock as the set time, and with the
+/// launch lease a launch `interactive` implies.
+fn apply_launch(file: &mut ModeFile, chain: &Chain, launch: &Launch, now: SystemTime) {
+    if file.record.is_some() || nearest_record(chain).is_some() {
+        return;
+    }
+    file.record = Some(Record {
+        mode: launch.mode,
+        origin: Origin::Launch,
+        set_by: launch.by,
+        label: launch.label.clone(),
+        set_at: iso8601_at(now),
+    });
+    if launch.mode == Mode::Interactive {
+        file.take_launch_lease(&launch.label, launch.at, now);
+    }
+}
+
+/// Refuse a write that may come only from outside an agent session: a
+/// launch value or a caller's values on a read (PRD R5a).
+pub fn refuse_inside(scope: &SessionScope, what: &str) -> Result<(), ModeError> {
+    match scope {
+        SessionScope::Outside => Ok(()),
+        SessionScope::Conflict | SessionScope::Inside { .. } => Err(ModeError::OtherSession(
+            format!("{what} can't come from inside an agent session; run it from outside any agent session"),
+        )),
+    }
 }
 
 /// Set `runner_id`'s mode by hand (PRD R2). A person's set replaces the
 /// anchor's record and clears an agent's switch there. An agent may set
 /// only `auto`: over a person's `hand` record, the nearest on the chain, it
 /// keeps that record and writes its switch beside it on the asked anchor;
-/// otherwise it replaces the anchor's record with its own.
+/// otherwise it replaces the anchor's record with its own. An agent's
+/// `auto` also ends every live launch lease on the chain, with `how`
+/// `agent_auto`.
 pub fn set<S: ContextStore + SessionBackend + ?Sized>(
     store: &S,
     scope: &SessionScope,
@@ -636,9 +904,7 @@ pub fn set<S: ContextStore + SessionBackend + ?Sized>(
 ) -> Result<Read, ModeError> {
     check_label("label", label)?;
     if by == Setter::Agent && mode == Mode::Interactive {
-        return Err(invalid(
-            "an agent may set only auto; a session is set interactive by a person".to_string(),
-        ));
+        return Err(agent_interactive());
     }
     // The scope first, so a process inside an agent session learns nothing
     // about ids off its own chain, not even whether they exist.
@@ -646,31 +912,169 @@ pub fn set<S: ContextStore + SessionBackend + ?Sized>(
     anchor_chain::anchor_of(store, runner_id)?;
     let set_at = iso8601_at(now);
     write_locked(store, runner_id, now, |file, chain| {
-        let nearest = chain
-            .links
-            .iter()
-            .find_map(|l| l.file.as_ref()?.record.as_ref());
-        match by {
-            Setter::Agent if nearest.is_some_and(Record::is_persons_hand) => {
-                file.agent_switch = Some(AgentSwitch {
-                    label: label.to_string(),
-                    set_at,
-                });
-            }
-            _ => {
-                file.record = Some(Record {
-                    mode,
-                    origin: Origin::Hand,
-                    set_by: by,
-                    label: label.to_string(),
-                    set_at,
-                });
-                if by == Setter::Person {
-                    file.agent_switch = None;
-                }
-            }
-        }
+        apply_hand(file, chain, mode, by, label, set_at)
     })
+}
+
+fn agent_interactive() -> ModeError {
+    invalid("an agent may set only auto; a session is set interactive by a person".to_string())
+}
+
+/// The mode a session was launched with, as its launcher gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub mode: Mode,
+    pub by: Setter,
+    pub at: SystemTime,
+    pub label: String,
+}
+
+impl Launch {
+    fn check(&self) -> Result<(), ModeError> {
+        check_label("label", &self.label)?;
+        if self.by == Setter::Agent && self.mode == Mode::Interactive {
+            return Err(agent_interactive());
+        }
+        Ok(())
+    }
+}
+
+/// Record the mode `runner_id` was launched with (PRD R4, R4a). Ignored,
+/// exiting 0, when the chain already holds a record. Refused inside an
+/// agent session.
+pub fn launch<S: ContextStore + SessionBackend + ?Sized>(
+    store: &S,
+    scope: &SessionScope,
+    runner_id: &str,
+    launch: &Launch,
+    now: SystemTime,
+) -> Result<Read, ModeError> {
+    launch.check()?;
+    refuse_inside(scope, "a launch value")?;
+    anchor_chain::anchor_of(store, runner_id)?;
+    write_locked(store, runner_id, now, |file, chain| {
+        apply_launch(file, chain, launch, now);
+        Reach::Anchor
+    })
+}
+
+/// A caller's own record of a session's mode, carried on a read (PRD R7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerRecord {
+    pub mode: Mode,
+    pub origin: Origin,
+    pub by: Setter,
+    pub at: SystemTime,
+    pub label: String,
+}
+
+/// Apply a caller's record to `file`: a `launch` one as [`launch`] would;
+/// a `hand` one only when no more than [`CALLER_AHEAD_SECS`] ahead of
+/// `now` and strictly later than the chain's nearest record (or when the
+/// chain holds none), keeping the caller's time.
+fn apply_caller(
+    file: &mut ModeFile,
+    chain: &Chain,
+    caller: &CallerRecord,
+    now: SystemTime,
+) -> Reach {
+    match caller.origin {
+        Origin::Launch => {
+            let launch = Launch {
+                mode: caller.mode,
+                by: caller.by,
+                at: caller.at,
+                label: caller.label.clone(),
+            };
+            apply_launch(file, chain, &launch, now);
+            Reach::Anchor
+        }
+        Origin::Hand => {
+            if caller.at > now + Duration::from_secs(CALLER_AHEAD_SECS) {
+                return Reach::Anchor;
+            }
+            let later = nearest_record(chain)
+                .is_none_or(|r| time(&r.set_at).is_some_and(|t| caller.at > t));
+            // An agent's switch already kept beside a person's record is
+            // the same report again, not a later one.
+            let repeat = file
+                .agent_switch
+                .as_ref()
+                .is_some_and(|s| time(&s.set_at).is_some_and(|t| caller.at <= t));
+            if !later || (caller.by == Setter::Agent && repeat) {
+                return Reach::Anchor;
+            }
+            let set_at = iso8601_at(caller.at);
+            apply_hand(file, chain, caller.mode, caller.by, &caller.label, set_at)
+        }
+    }
+}
+
+/// Read `runner_id`'s mode at `now` carrying a caller's own record (PRD
+/// R7): applied to the asked anchor under its lock before the answer.
+/// When koto holds no anchor for the id, nothing is written and the answer
+/// comes from the caller's values alone, with `anchored` false and
+/// `source` `caller`. Refused inside an agent session.
+pub fn get_with_caller<S: ContextStore + SessionBackend + ?Sized>(
+    store: &S,
+    scope: &SessionScope,
+    runner_id: &str,
+    caller: &CallerRecord,
+    now: SystemTime,
+    window: Option<u64>,
+) -> Result<Read, ModeError> {
+    check_label("label", &caller.label)?;
+    if caller.by == Setter::Agent && caller.mode == Mode::Interactive {
+        return Err(agent_interactive());
+    }
+    refuse_inside(scope, "a caller's values on a read")?;
+    match anchor_chain::anchor_of(store, runner_id) {
+        Ok(_) => {}
+        Err(ModeError::NoAnchor(_)) => {
+            return Ok(caller_only(runner_id, caller, now, window));
+        }
+        Err(e) => return Err(e),
+    }
+    let read = write_locked(store, runner_id, now, |file, chain| {
+        apply_caller(file, chain, caller, now)
+    })?;
+    match window {
+        None => Ok(read),
+        Some(_) => get(store, runner_id, now, window),
+    }
+}
+
+/// The answer from a caller's values alone, for a runner id koto holds no
+/// anchor for: the record they imply and the launch lease a launch
+/// `interactive` would take, and no other lease. Writes nothing.
+fn caller_only(
+    runner_id: &str,
+    caller: &CallerRecord,
+    now: SystemTime,
+    window: Option<u64>,
+) -> Read {
+    let empty = Chain {
+        links: Vec::new(),
+        anchors_opened: 0,
+    };
+    let mut file = ModeFile::new();
+    apply_caller(&mut file, &empty, caller, now);
+    file.settle(now);
+    let chain = Chain {
+        links: vec![anchor_chain::Link {
+            anchor: String::new(),
+            file: Some(file),
+        }],
+        anchors_opened: 0,
+    };
+    let window = Duration::from_secs(window.unwrap_or(DEFAULT_WINDOW_SECS));
+    let mut answer = answer(runner_id, &chain, now, window);
+    answer.anchored = false;
+    answer.source = "caller".to_string();
+    Read {
+        answer,
+        anchors_opened: 0,
+    }
 }
 
 #[cfg(test)]

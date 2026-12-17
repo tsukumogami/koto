@@ -217,3 +217,210 @@ fn session_mode_unreadable_file_exits_3() {
     assert_eq!((out.code, error_code(&out)), (3, "store_unreadable"));
     assert!(out.json.get("because").is_none());
 }
+
+/// koto's clock now, shifted by `secs`, as RFC 3339.
+fn rfc3339_from_now(secs: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let t = (now + secs) as u64;
+    let (days, rem) = (t / 86_400, t % 86_400);
+    // Civil date from days since the epoch (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem / 60) % 60,
+        rem % 60
+    )
+}
+
+fn launch_args<'a>(id: &'a str, mode: &'a str, at: &'a str) -> Vec<&'a str> {
+    vec![
+        "launch", id, "--mode", mode, "--by", "person", "--at", at, "--label", "dispatch",
+    ]
+}
+
+fn millis_between(a: &str, b: &str) -> i64 {
+    // Both are `YYYY-MM-DDTHH:MM:SS.mmmZ` on the same or the next day.
+    let secs = |s: &str| -> i64 {
+        let h: i64 = s[11..13].parse().unwrap();
+        let m: i64 = s[14..16].parse().unwrap();
+        let sec: i64 = s[17..19].parse().unwrap();
+        let ms: i64 = s[20..23].parse().unwrap();
+        ((h * 60 + m) * 60 + sec) * 1000 + ms
+    };
+    (secs(b) - secs(a)).rem_euclid(86_400_000)
+}
+
+#[test]
+fn session_mode_launch_interactive_reads_lease_then_lapses() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let now = rfc3339_from_now(0);
+    let out = env.mode(&launch_args(ID_A, "interactive", &now), &[]);
+    assert_eq!(out.code, 0, "{}", out.json);
+
+    let a = env.get(ID_A);
+    assert_eq!(a["interactive"], true);
+    assert_eq!(a["because"], "lease");
+    let leases = a["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["holder"], "dispatch");
+    assert_eq!(leases[0]["kind"], "launch");
+    let expires = leases[0]["expires_at"].as_str().unwrap();
+    let start = format!("{}.000Z", now.trim_end_matches('Z'));
+    assert_eq!(
+        millis_between(&start, expires),
+        900_000,
+        "{start} {expires}"
+    );
+    assert_eq!(a["record"]["origin"], "launch");
+
+    // A launch twenty minutes ago has already lapsed.
+    env.open(ID_B, "startup");
+    let old = rfc3339_from_now(-1200);
+    let out = env.mode(&launch_args(ID_B, "interactive", &old), &[]);
+    assert_eq!(out.code, 0, "{}", out.json);
+    let b = env.get(ID_B);
+    assert_eq!(b["interactive"], false);
+    assert_eq!(b["because"], "record");
+    assert_eq!(b["leases"], serde_json::json!([]));
+    assert_eq!(b["ended"]["holder"], "dispatch");
+    assert_eq!(b["ended"]["kind"], "launch");
+    assert_eq!(b["ended"]["how"], "expired");
+    let start = format!("{}.000Z", old.trim_end_matches('Z'));
+    let ended_at = b["ended"]["ended_at"].as_str().unwrap();
+    assert_eq!(millis_between(&start, ended_at), 900_000);
+
+    // A second launch changes nothing.
+    let out = env.mode(&launch_args(ID_A, "auto", &now), &[]);
+    assert_eq!(out.code, 0);
+    assert_eq!(env.get(ID_A)["record"], a["record"]);
+    assert_eq!(env.get(ID_A)["leases"], a["leases"]);
+
+    // The agent's own auto ends the launch lease.
+    let out = env.mode(&set_args(ID_A, "auto", "agent", "done"), &[]);
+    assert_eq!(out.code, 0);
+    assert_eq!(out.json["because"], "record");
+    assert_eq!(out.json["ended"]["how"], "agent_auto");
+}
+
+#[test]
+fn session_mode_caller_values_on_get() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let now = rfc3339_from_now(0);
+    let caller = |id: &'static str| -> Vec<String> {
+        [
+            "get",
+            id,
+            "--caller-mode",
+            "interactive",
+            "--caller-origin",
+            "launch",
+            "--caller-by",
+            "person",
+            "--caller-at",
+            &now,
+            "--caller-label",
+            "dispatch",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    };
+    let args = caller(ID_A);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = env.mode(&args, &[]);
+    assert_eq!(out.code, 0, "{}", out.json);
+    assert_eq!(out.json["because"], "lease");
+    assert_eq!(out.json["anchored"], true);
+    assert_eq!(env.get(ID_A)["record"]["origin"], "launch");
+
+    // No anchor: answered from the caller's values alone, nothing written.
+    let args = caller(ID_OTHER);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = env.mode(&args, &[]);
+    assert_eq!(out.code, 0, "{}", out.json);
+    assert_eq!(out.json["anchored"], false);
+    assert_eq!(out.json["source"], "caller");
+    assert_eq!(out.json["because"], "lease");
+    assert_eq!(out.json["leases"][0]["kind"], "launch");
+    assert!(!env
+        .home
+        .join(".koto/sessions")
+        .join(format!("anchor-{ID_OTHER}"))
+        .exists());
+    let out = env.mode(&["get", ID_OTHER], &[]);
+    assert_eq!((out.code, error_code(&out)), (2, "no_anchor"));
+
+    // The caller flags come together or not at all.
+    let out = env.mode(&["get", ID_A, "--caller-mode", "auto"], &[]);
+    assert_eq!((out.code, error_code(&out)), (2, "invalid_value"));
+    let out = env.mode(
+        &[
+            "get",
+            ID_A,
+            "--caller-mode",
+            "auto",
+            "--caller-origin",
+            "hand",
+            "--caller-by",
+            "person",
+            "--caller-at",
+            "yesterday",
+            "--caller-label",
+            "x",
+        ],
+        &[],
+    );
+    assert_eq!((out.code, error_code(&out)), (2, "invalid_value"));
+}
+
+#[test]
+fn session_mode_launch_and_caller_values_refused_inside_a_session() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let now = rfc3339_from_now(0);
+    let inside = [("CLAUDE_CODE_SESSION_ID", ID_A)];
+    let out = env.mode(&launch_args(ID_A, "interactive", &now), &inside);
+    assert_eq!((out.code, error_code(&out)), (2, "other_session"));
+    for args in [
+        vec!["get", ID_A, "--caller-mode", "auto"],
+        vec![
+            "get",
+            ID_A,
+            "--caller-mode",
+            "interactive",
+            "--caller-origin",
+            "launch",
+            "--caller-by",
+            "person",
+            "--caller-at",
+            now.as_str(),
+            "--caller-label",
+            "dispatch",
+        ],
+    ] {
+        let out = env.mode(&args, &inside);
+        assert_eq!(
+            (out.code, error_code(&out)),
+            (2, "other_session"),
+            "{args:?}"
+        );
+    }
+    assert_eq!(env.get(ID_A)["because"], "no-record");
+    // A plain read inside a session is still answered.
+    let out = env.mode(&["get", ID_A], &inside);
+    assert_eq!(out.code, 0);
+}

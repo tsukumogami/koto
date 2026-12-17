@@ -89,7 +89,8 @@ pub(super) fn classify(command: &Command) -> Guard {
             // records, never a write the store makes.
             SessionCommand::Mode { action } => match action {
                 session_mode::ModeCommand::Get { .. } => ReadOnly,
-                session_mode::ModeCommand::Set { .. } => Unguarded,
+                session_mode::ModeCommand::Set { .. }
+                | session_mode::ModeCommand::Launch { .. } => Unguarded,
             },
             SessionCommand::Index { .. } => Unguarded,
             SessionCommand::Rebind { name, .. } => w(name),
@@ -394,6 +395,7 @@ mod tests {
         "session import",
         "session recover",
         "session mode set",
+        "session mode launch",
         "decisions backfill-aimed-index",
         "owner trust",
         "config get",
