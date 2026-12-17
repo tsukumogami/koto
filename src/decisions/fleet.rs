@@ -939,6 +939,9 @@ pub struct Combined {
     /// [`questions::PERSON_LIMIT`], counted as the write path counts them
     /// ([`questions::open_to_person`]). The read still lists every item.
     pub limits: Vec<Value>,
+    /// The sessions and anchors the read covered: the position, and for an
+    /// anchor every member of its family ([`open_family`]).
+    pub covered: Vec<String>,
 }
 
 /// The first koto version that stamps `written_by` and writes the
@@ -953,6 +956,7 @@ impl Combined {
             "items": self.items,
             "unread": unread,
             "limits": self.limits,
+            "covered": self.covered,
         })
     }
 
@@ -1328,7 +1332,91 @@ pub fn open_fleet_with(
         beyond,
         beyond_unread,
         limits,
+        covered: vec![position.to_string()],
     }
+}
+
+/// The most successors of one anchor family the family read takes.
+pub const MAX_FAMILY: u32 = 64;
+
+/// The members of `position`'s family in the local store, first anchor
+/// first: for an anchor, its family's first anchor and each successor
+/// (`<base>-s2`, `<base>-s3`, ...) that is an anchor here, up to the first
+/// number with none and at most [`MAX_FAMILY`] of them; for any other
+/// session, `position` alone. `position` itself is always a member.
+pub fn family_members(backend: &Backend, position: &str) -> Vec<String> {
+    use crate::session::anchor;
+    if !anchor::is_anchor(backend, position) {
+        return vec![position.to_string()];
+    }
+    let base = anchor::family_base(position).to_string();
+    let mut members = Vec::new();
+    if base == position || anchor::is_anchor(backend, &base) {
+        members.push(base.clone());
+    }
+    for n in 2..2 + MAX_FAMILY {
+        let next = anchor::successor_name(&base, n);
+        if !anchor::is_anchor(backend, &next) {
+            break;
+        }
+        members.push(next);
+    }
+    if !members.iter().any(|m| m == position) {
+        members.push(position.to_string());
+    }
+    members
+}
+
+/// [`open_fleet`] over `position`'s whole family ([`family_members`]): the
+/// read at each member, merged. A question reached from two members is
+/// listed once, where it was first read; an unread part and a limit named
+/// twice are named once. `covered` lists every member read.
+pub fn open_family(backend: &Backend, person: &str, position: &str) -> Combined {
+    let members = family_members(backend, position);
+    let mut merged: Option<Combined> = None;
+    for member in &members {
+        let read = open_fleet(backend, person, member);
+        merged = Some(match merged {
+            None => read,
+            Some(mut all) => {
+                let seen: BTreeSet<String> = all
+                    .items
+                    .iter()
+                    .filter_map(|i| i["identity"].as_str().map(str::to_string))
+                    .collect();
+                all.items.extend(
+                    read.items
+                        .into_iter()
+                        .filter(|i| !i["identity"].as_str().is_some_and(|id| seen.contains(id))),
+                );
+                for u in read.unread {
+                    if !all.unread.contains(&u) {
+                        all.unread.push(u);
+                    }
+                }
+                for u in read.beyond_unread {
+                    if !all.beyond_unread.contains(&u) {
+                        all.beyond_unread.push(u);
+                    }
+                }
+                for id in read.unstamped {
+                    if !all.unstamped.contains(&id) {
+                        all.unstamped.push(id);
+                    }
+                }
+                all.beyond.extend(read.beyond);
+                for l in read.limits {
+                    if !all.limits.iter().any(|x| x["session"] == l["session"]) {
+                        all.limits.push(l);
+                    }
+                }
+                all
+            }
+        });
+    }
+    let mut out = merged.unwrap_or_else(|| open_fleet(backend, person, position));
+    out.covered = members;
+    out
 }
 
 /// The `limits` entries of the combined read: for each run that raised a
