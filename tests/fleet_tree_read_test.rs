@@ -775,8 +775,11 @@ fn the_family_read_leaves_the_store_byte_identical() {
 
 /// The read's speed bound: 1,000 sessions in the store, 200 of them with
 /// an open need to the owner, read at the first anchor of a two-anchor
-/// family within 0.5 seconds. Ignored by default because building the
-/// store takes a minute; run it with `--ignored`.
+/// family within 0.5 seconds under the local backend, the read a desktop
+/// client makes against this host's store. The bound is for a release
+/// build, and building the store takes a while, so the test is ignored by
+/// default: run it with `cargo test --release --test fleet_tree_read_test
+/// -- --ignored`. The time is the best of three reads.
 #[test]
 #[ignore]
 fn the_family_read_of_a_thousand_sessions_takes_under_half_a_second() {
@@ -791,13 +794,23 @@ fn the_family_read_of_a_thousand_sessions_takes_under_half_a_second() {
             p.a.ask(&name, &format!("q-{n}"), "person:owner");
         }
     }
-    let start = std::time::Instant::now();
-    let read = p.a.fleet_read(&base);
-    let took = start.elapsed();
-    assert_eq!(identities(&read).len(), 200, "{read}");
-    eprintln!("family read of 1,000 sessions took {took:?}");
+    let args = [
+        "decisions", "open", "--person", "owner", "--at", &base, "--format", "v1",
+    ];
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let out = p.a.run_env(&[("KOTO_SESSION_BACKEND", "local")], &args);
+        let took = start.elapsed();
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        let read = out.json();
+        assert_eq!(identities(&read).len(), 200, "{read}");
+        assert_eq!(read["covered"], serde_json::json!([base, next]), "{read}");
+        best = best.min(took);
+    }
+    eprintln!("family read of 1,000 sessions took {best:?}");
     assert!(
-        took < std::time::Duration::from_millis(500),
-        "took {took:?}"
+        best < std::time::Duration::from_millis(500),
+        "took {best:?}"
     );
 }

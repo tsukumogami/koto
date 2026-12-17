@@ -1053,6 +1053,19 @@ pub fn open_fleet_with(
     position: &str,
     deadlines: Deadlines,
 ) -> Combined {
+    open_positions_with(backend, person, &[position.to_string()], deadlines)
+}
+
+/// [`open_fleet_with`] over several positions at once: one tree holding
+/// each position and everything below it, and one read of the store, so a
+/// question reached from two positions is listed once and the store is
+/// read once whatever the count. `covered` lists `positions`.
+fn open_positions_with(
+    backend: &Backend,
+    person: &str,
+    positions: &[String],
+    deadlines: Deadlines,
+) -> Combined {
     let this_machine = shown(&crate::session::version::machine_name());
     let clock = Clock::start(deadlines);
     // The aimed records this koto can't read, wherever they were found;
@@ -1069,57 +1082,94 @@ pub fn open_fleet_with(
         };
         chain::taken_over(local, &local_list)
     };
-    let mut position_entries: Option<Vec<Entry>> = None;
+    // The store's parent links, read once for every position.
+    let children = crate::session::origin::Children::read(local_store(backend), &local_list);
+    let mut position_entries: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     let (tree, remote) = match backend {
         Backend::Cloud(cloud) => {
-            let root = position_node(backend, position, &cloud.home(position), &this_machine);
             let opts = Walk {
                 deadlines,
                 areas: AREAS.iter().map(|a| a.to_string()).collect(),
             };
-            // The position's own bucket objects are read while the walk
-            // runs: neither needs the other, and against a distant bucket
-            // each costs round trips the other would wait on (koto#954).
-            let (mut tree, position_read) = std::thread::scope(|scope| {
-                let read = scope.spawn(|| {
-                    local_names
-                        .contains(position)
-                        .then(|| read::read_session_with(backend, position, true))
-                });
-                let tree = walk_from(cloud, root, &opts, clock);
-                (
-                    tree,
-                    read.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
-                )
+            // Each position's tree is walked, and its own bucket objects
+            // read, while the others are: none needs another, and against a
+            // distant bucket each costs round trips the others would wait
+            // on (koto#954).
+            let names = &local_names;
+            let this = &this_machine;
+            let opts = &opts;
+            let (trees, reads) = std::thread::scope(|scope| {
+                let reads: Vec<_> = positions
+                    .iter()
+                    .map(|p| {
+                        scope.spawn(move || {
+                            names
+                                .contains(p)
+                                .then(|| (p.clone(), read::read_session_with(backend, p, true)))
+                        })
+                    })
+                    .collect();
+                let walks: Vec<_> = positions
+                    .iter()
+                    .map(|p| {
+                        scope.spawn(move || {
+                            let root = position_node(backend, p, &cloud.home(p), this);
+                            walk_from(cloud, root, opts, clock)
+                        })
+                    })
+                    .collect();
+                let join = |h: std::thread::ScopedJoinHandle<'_, _>| {
+                    h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+                };
+                let trees: Vec<Tree> = walks.into_iter().map(join).collect();
+                let reads: Vec<Option<(String, Vec<Entry>)>> = reads
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                    .collect();
+                (trees, reads)
             });
-            position_entries = position_read;
+            position_entries.extend(reads.into_iter().flatten());
             let mut remote: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-            let unread = std::mem::take(&mut tree.unread);
-            for node in &tree.nodes[1..] {
-                if let Some(objects) = tree.objects.remove(&node.key()) {
-                    odd.extend(odd_aimed(&objects, &node.machine, &node.name));
-                    let id = node.session_id.as_deref().unwrap_or_default();
-                    remote.insert(
-                        node.name.clone(),
-                        entries_from(backend, &node.name, objects, id),
-                    );
+            let mut unread: Vec<Unread> = Vec::new();
+            let mut nodes: Vec<Node> = Vec::new();
+            let mut walked: BTreeSet<String> = BTreeSet::new();
+            for mut tree in trees {
+                for u in std::mem::take(&mut tree.unread) {
+                    if !unread.contains(&u) {
+                        unread.push(u);
+                    }
+                }
+                for node in &tree.nodes[1..] {
+                    if remote.contains_key(&node.name) {
+                        continue;
+                    }
+                    if let Some(objects) = tree.objects.remove(&node.key()) {
+                        odd.extend(odd_aimed(&objects, &node.machine, &node.name));
+                        let id = node.session_id.as_deref().unwrap_or_default();
+                        remote.insert(
+                            node.name.clone(),
+                            entries_from(backend, &node.name, objects, id),
+                        );
+                    }
+                }
+                for node in tree.nodes {
+                    if walked.insert(node.name.clone()) {
+                        nodes.push(node);
+                    }
                 }
             }
-            // The sessions below the position in this host's store (the
+            // The sessions below each position in this host's store (the
             // runs its anchors hold, the sessions initialized with a
             // dispatcher) are members on this machine, as they are under
             // the local backend.
-            let mut nodes = tree.nodes;
-            let walked: BTreeSet<String> = nodes.iter().map(|n| n.name.clone()).collect();
-            nodes.extend(
-                local_below(backend, &local_list, &taken, position)
-                    .into_iter()
-                    .filter(|name| !walked.contains(name))
-                    .map(|name| {
+            for p in positions {
+                for name in local_below_in(backend, &children, &taken, p) {
+                    if walked.insert(name.clone()) {
                         let prefix = cloud.home(&name);
-                        position_node(backend, &name, &prefix, &this_machine)
-                    }),
-            );
+                        nodes.push(position_node(backend, &name, &prefix, &this_machine));
+                    }
+                }
+            }
             (
                 Tree {
                     nodes,
@@ -1130,12 +1180,16 @@ pub fn open_fleet_with(
             )
         }
         Backend::Local(_) => {
-            let mut nodes = vec![position_node(backend, position, "", &this_machine)];
-            nodes.extend(
-                local_below(backend, &local_list, &taken, position)
-                    .into_iter()
-                    .map(|name| position_node(backend, &name, "", &this_machine)),
-            );
+            let mut nodes = Vec::new();
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            for p in positions {
+                let below = local_below_in(backend, &children, &taken, p);
+                for name in std::iter::once(p.clone()).chain(below) {
+                    if seen.insert(name.clone()) {
+                        nodes.push(position_node(backend, &name, "", &this_machine));
+                    }
+                }
+            }
             (
                 Tree {
                     nodes,
@@ -1148,20 +1202,59 @@ pub fn open_fleet_with(
 
     // This host's store, local copies only, with the walk's reads over
     // it: an answer recorded here is found wherever it was given.
+    // Each session's files are read on their own, so the reads are spread
+    // over the host's cores: a store of a thousand sessions is otherwise
+    // read one file after another.
     let mut cutoffs = BTreeMap::new();
     let mut sessions: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-    for s in local_names {
-        if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
-            cutoffs.insert(s.clone(), m.decisions_through);
-        }
-        // The position is read with its bucket objects too, alongside the
-        // walk above.
-        let ahead = if s == position {
-            position_entries.take()
-        } else {
-            None
+    let pending: Vec<String> = local_names.into_iter().collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, LOCAL_READERS);
+    let chunk = pending.len().div_ceil(workers).max(1);
+    let read_one = |s: &String| {
+        let cutoff = match marker::read(&backend.session_dir(s).join("ctx")) {
+            Ok(Some(m)) => Some(m.decisions_through),
+            _ => None,
         };
-        let entries = ahead.unwrap_or_else(|| read::read_session_with(backend, &s, false));
+        (cutoff, read::read_session_with(backend, s, false))
+    };
+    let read_all: Vec<Vec<(Option<_>, Vec<Entry>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = pending
+            .chunks(chunk)
+            .map(|part| {
+                let read_one = &read_one;
+                let position_entries = &position_entries;
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|s| {
+                            if position_entries.contains_key(s) {
+                                // Each position is read with its bucket
+                                // objects too, alongside the walk above.
+                                let cutoff = marker::read(&backend.session_dir(s).join("ctx"))
+                                    .ok()
+                                    .flatten()
+                                    .map(|m| m.decisions_through);
+                                (cutoff, Vec::new())
+                            } else {
+                                read_one(s)
+                            }
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    });
+    for (s, (cutoff, entries)) in pending.into_iter().zip(read_all.into_iter().flatten()) {
+        if let Some(c) = cutoff {
+            cutoffs.insert(s.clone(), c);
+        }
+        let entries = position_entries.remove(&s).unwrap_or(entries);
         sessions.insert(s, entries);
     }
     sessions.extend(remote);
@@ -1332,12 +1425,15 @@ pub fn open_fleet_with(
         beyond,
         beyond_unread,
         limits,
-        covered: vec![position.to_string()],
+        covered: positions.to_vec(),
     }
 }
 
 /// The most successors of one anchor family the family read takes.
 pub const MAX_FAMILY: u32 = 64;
+
+/// The most threads the read of this host's store uses at once.
+const LOCAL_READERS: usize = 8;
 
 /// The members of `position`'s family in the local store, first anchor
 /// first: for an anchor, its family's first anchor and each successor
@@ -1367,56 +1463,16 @@ pub fn family_members(backend: &Backend, position: &str) -> Vec<String> {
     members
 }
 
-/// [`open_fleet`] over `position`'s whole family ([`family_members`]): the
-/// read at each member, merged. A question reached from two members is
-/// listed once, where it was first read; an unread part and a limit named
-/// twice are named once. `covered` lists every member read.
+/// [`open_fleet`] over `position`'s whole family ([`family_members`]), in
+/// one read: a question reached from two members is listed once, and
+/// `covered` lists every member read.
 pub fn open_family(backend: &Backend, person: &str, position: &str) -> Combined {
-    let members = family_members(backend, position);
-    let mut merged: Option<Combined> = None;
-    for member in &members {
-        let read = open_fleet(backend, person, member);
-        merged = Some(match merged {
-            None => read,
-            Some(mut all) => {
-                let seen: BTreeSet<String> = all
-                    .items
-                    .iter()
-                    .filter_map(|i| i["identity"].as_str().map(str::to_string))
-                    .collect();
-                all.items.extend(
-                    read.items
-                        .into_iter()
-                        .filter(|i| !i["identity"].as_str().is_some_and(|id| seen.contains(id))),
-                );
-                for u in read.unread {
-                    if !all.unread.contains(&u) {
-                        all.unread.push(u);
-                    }
-                }
-                for u in read.beyond_unread {
-                    if !all.beyond_unread.contains(&u) {
-                        all.beyond_unread.push(u);
-                    }
-                }
-                for id in read.unstamped {
-                    if !all.unstamped.contains(&id) {
-                        all.unstamped.push(id);
-                    }
-                }
-                all.beyond.extend(read.beyond);
-                for l in read.limits {
-                    if !all.limits.iter().any(|x| x["session"] == l["session"]) {
-                        all.limits.push(l);
-                    }
-                }
-                all
-            }
-        });
-    }
-    let mut out = merged.unwrap_or_else(|| open_fleet(backend, person, position));
-    out.covered = members;
-    out
+    open_positions_with(
+        backend,
+        person,
+        &family_members(backend, position),
+        DEADLINES,
+    )
 }
 
 /// The `limits` entries of the combined read: for each run that raised a
@@ -1666,17 +1722,35 @@ pub fn question_in_tree(
 /// predecessor its run continues, and the anchor that predecessor sat
 /// under) are members too, with everything below them, so a lane's
 /// successor reads what its predecessor held (koto#1006).
+#[cfg(test)]
 fn local_below(
     backend: &Backend,
     sessions: &[String],
     taken: &BTreeMap<String, String>,
     position: &str,
 ) -> BTreeSet<String> {
-    let local = match backend {
+    let children = crate::session::origin::Children::read(local_store(backend), sessions);
+    local_below_in(backend, &children, taken, position)
+}
+
+/// The local store under `backend`.
+fn local_store(backend: &Backend) -> &crate::session::local::LocalBackend {
+    match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
-    };
-    let chain::Lane { mut at, below } = chain::lane(local, sessions, taken, position);
+    }
+}
+
+/// The sessions below `position` in this host's store, from `children`,
+/// the store's parent links read once for every position of a read.
+fn local_below_in(
+    backend: &Backend,
+    children: &crate::session::origin::Children,
+    taken: &BTreeMap<String, String>,
+    position: &str,
+) -> BTreeSet<String> {
+    let local = local_store(backend);
+    let chain::Lane { mut at, below } = chain::lane_in(local, children, taken, position);
     at.remove(position);
     at.extend(below);
     at
