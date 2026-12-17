@@ -242,7 +242,7 @@ fn an_owed_pointer_refuses_a_raise_and_a_pass_up_while_the_bucket_answers() {
     // Nothing was written: the first raise that goes ahead takes the
     // first id.
     p.s3.clear_faults();
-    p.b.run(&["decisions", "list", &p.child]);
+    p.b.run(&["status", &p.child]);
     let id = p.b.raise(&p.child, "which-way", "person:owner");
     assert!(id.ends_with("/000000000001"), "{id}");
 }
@@ -268,7 +268,7 @@ fn an_owed_pointer_does_not_refuse_a_raise_when_the_bucket_is_unreachable() {
 fn the_next_command_writes_the_owed_pointer_and_clears_its_mark() {
     let (p, key) = owed_pair();
     p.s3.clear_faults();
-    let out = p.b.run(&["decisions", "list", &p.child]);
+    let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(
         p.s3.object(&key).is_some(),
@@ -292,7 +292,7 @@ fn the_migration_writes_pointers_for_anchors_made_before_them_once() {
     std::fs::remove_file(migrated_marker(&p.b)).unwrap();
     let id = p.b.raise(&p.child, "which-way", "person:owner");
 
-    let out = p.b.run(&["decisions", "list", &p.child]);
+    let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(
         p.s3.object(&key).is_some(),
@@ -310,7 +310,7 @@ fn the_migration_writes_pointers_for_anchors_made_before_them_once() {
     // A second run writes nothing new and doesn't fail.
     p.s3.remove(&key);
     p.s3.clear_requests();
-    let out = p.b.run(&["decisions", "list", &p.child]);
+    let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(p.s3.object(&key).is_none(), "the migration ran twice");
 }
@@ -333,7 +333,7 @@ fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
     p.s3.remove(&other_key);
     std::fs::remove_dir_all(p.b.home.join(".koto/fleet/migrated-v1")).unwrap();
 
-    let out = p.b.run(&["decisions", "list", &p.child]);
+    let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(
         p.s3.object(&key).is_some(),
@@ -343,7 +343,7 @@ fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
     assert!(p.s3.object(&other_key).is_none());
     assert!(!migrated_marker(&b2).exists());
 
-    let out = b2.run(&["decisions", "list", &other]);
+    let out = b2.run(&["status", &other]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(
         p.s3.object(&other_key).is_some(),
