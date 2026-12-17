@@ -654,9 +654,9 @@ fn a_failed_entry_put_leaves_the_push_owed() {
     );
     assert_eq!(puts_of(&s3, &state_key(&a)), 0, "{:#?}", puts(&s3));
     assert!(
-        !h.stamp(WF)["state_sha256"]
+        h.stamp(WF)["state_sha256"]
             .as_str()
-            .is_some_and(|s| s == sha256_hex(&h.local_state(WF))),
+            .is_none_or(|s| s != sha256_hex(&h.local_state(WF))),
         "the stamp names the unpushed bytes"
     );
     assert_ne!(h.stamp(WF)["indexed"], true);
