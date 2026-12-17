@@ -1,6 +1,6 @@
 ---
 schema: brief/v1
-status: Draft
+status: Accepted
 problem: |
   koto counts a settlement as a person's only when an agent session vouches
   for it with a prompt or a typed turn in its own harness record. A program
@@ -21,7 +21,7 @@ motivating_context: |
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
