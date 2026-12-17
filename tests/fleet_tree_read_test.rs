@@ -378,7 +378,7 @@ fn the_single_forms_keep_their_shapes_and_neither_refuses() {
 }
 
 #[test]
-fn an_unknown_position_refuses_with_the_existing_message() {
+fn without_v1_an_unknown_position_refuses_with_the_existing_message() {
     let p = pair();
     let out = p.a.run(&[
         "decisions",
@@ -387,10 +387,8 @@ fn an_unknown_position_refuses_with_the_existing_message() {
         "owner",
         "--at",
         "anchor-nowhere",
-        "--format",
-        "v1",
     ]);
-    assert_ne!(out.code, Some(0));
+    assert_eq!(out.code, Some(2), "{}\n{}", out.stdout, out.stderr);
     assert!(
         out.stdout
             .contains("no session or anchor named 'anchor-nowhere' in the local store"),
@@ -398,6 +396,75 @@ fn an_unknown_position_refuses_with_the_existing_message() {
         out.stdout,
         out.stderr
     );
+}
+
+/// The v1 refusal: one object with `v` and `error`, exit `code`.
+fn assert_v1_refusal(out: &Out, code: &str, exit: i32) {
+    assert_eq!(out.code, Some(exit), "{}\n{}", out.stdout, out.stderr);
+    let body: Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(body["v"], 1, "{body}");
+    assert_eq!(body["error"]["code"], code, "{body}");
+    assert!(body["error"]["message"].is_string(), "{body}");
+    assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+}
+
+fn open_v1(home: &Home, at: &str) -> Out {
+    home.run(&[
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        at,
+        "--format",
+        "v1",
+    ])
+}
+
+#[test]
+fn with_v1_a_missing_anchor_refuses_as_no_anchor() {
+    let p = pair();
+    assert_v1_refusal(&open_v1(&p.a, "anchor-nowhere"), "no_anchor", 1);
+}
+
+#[test]
+fn with_v1_an_unknown_session_refuses_as_unknown_session() {
+    let p = pair();
+    assert_v1_refusal(&open_v1(&p.a, "nowhere"), "unknown_session", 1);
+}
+
+/// The directory under `root` named `name`, found by walking it.
+fn find_dir(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if !entry.file_type().ok()?.is_dir() {
+            continue;
+        }
+        if entry.file_name() == name {
+            return Some(path);
+        }
+        if let Some(found) = find_dir(&path, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn with_v1_a_store_that_cant_be_read_refuses_as_store_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = pair();
+    let session = find_dir(&p.a.home, &p.top).expect("the top session's directory");
+    let sessions = session.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A user who reads past permissions (root) can't see the store fail.
+    let still_readable = std::fs::read_dir(&sessions).is_ok();
+    let out = open_v1(&p.a, &p.top);
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if still_readable {
+        return;
+    }
+    assert_v1_refusal(&out, "store_unreadable", 3);
 }
 
 #[test]
