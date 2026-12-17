@@ -424,3 +424,64 @@ fn with_the_bucket_unreachable_the_read_names_what_it_didnt_read() {
         }
     }
 }
+
+#[test]
+fn a_typed_need_on_another_home_lists_its_need_recipient_kind_and_options() {
+    let p = pair();
+    let options = serde_json::json!([
+        {"label": "done", "meaning": "done"},
+        {"label": "skip", "meaning": "declined"},
+    ]);
+    let file = p.b.home.join("need.json");
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&serde_json::json!({"need_kind": "action", "options": options}))
+            .unwrap(),
+    )
+    .unwrap();
+    let out = p.b.run(&[
+        "decisions",
+        "record",
+        &p.child,
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        "question=rotate-key",
+        "--subject",
+        "text=rotate the key?",
+        "--subject",
+        "recipient=person:owner",
+        "--need-file",
+        file.to_str().unwrap(),
+        "--by",
+        "session",
+    ]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let untyped = p.b.raise(&p.child, "which-way", "person:owner");
+
+    let read = p.a.fleet_read(&p.top);
+    assert!(unread(&read).is_empty(), "{read}");
+    assert_eq!(read["limits"], serde_json::json!([]), "{read}");
+    let items = read["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{read}");
+    let owner = serde_json::json!({"typed": true, "kind": "person", "handle": "owner"});
+    let typed = items
+        .iter()
+        .find(|i| i["identity"] != untyped.as_str())
+        .unwrap();
+    assert_eq!(typed["need"], "decision", "{typed}");
+    assert_eq!(typed["recipient"], owner, "{typed}");
+    assert_eq!(typed["need_kind"], "action", "{typed}");
+    assert_eq!(typed["options"], options, "{typed}");
+    assert_eq!(typed["machine"], "machine-b");
+    let plain = items
+        .iter()
+        .find(|i| i["identity"] == untyped.as_str())
+        .unwrap();
+    assert_eq!(plain["need"], "decision", "{plain}");
+    assert_eq!(plain["recipient"], owner, "{plain}");
+    assert_eq!(plain["need_kind"], "ask", "{plain}");
+    assert!(plain.get("options").is_none(), "{plain}");
+}

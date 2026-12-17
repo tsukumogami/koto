@@ -22,6 +22,7 @@ mod prompt_fixture;
 #[path = "support/question_env.rs"]
 mod question_env;
 
+use prompt_fixture as fx;
 use question_env::{shift, Env, Out, Q};
 use serde_json::{json, Value};
 
@@ -501,4 +502,154 @@ fn the_attempts_tied_to_the_question_are_listed_and_each_pass_up_names_them() {
     );
     let doc2 = history(&env, &q2);
     assert_eq!(order(&doc2), vec![row("raise", "worker", &q2.id)], "{doc2}");
+}
+
+// ---------------------------------------------------------------------
+// A typed need's history and show
+// ---------------------------------------------------------------------
+
+const NEED_QUESTION: &str = "Ship the default?";
+
+fn need_options() -> Value {
+    json!([
+        {"label": "yes", "meaning": "confirmed"},
+        {"label": "no", "meaning": "declined"},
+    ])
+}
+
+/// Raise the `yes`/`no` ask need in `name` to `person:owner` through
+/// `--need-file`; the question with the prompt header koto gave the
+/// content it built.
+fn raise_need(env: &Env, name: &str) -> Q {
+    let file = env.root.join(format!("need-{name}.json"));
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&json!({"need_kind": "ask", "options": need_options()})).unwrap(),
+    )
+    .unwrap();
+    let q = format!("question={NEED_QUESTION}");
+    let out = env
+        .ok(&[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            "text=the default ships unless the owner says otherwise",
+            "--subject",
+            "recipient=person:owner",
+            "--need-file",
+            file.to_str().unwrap(),
+            "--by",
+            "session",
+        ])
+        .json();
+    let id = out["id"].as_str().unwrap().to_string();
+    let header = env.show(name, &id)["prompt_header"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    Q {
+        session: name.to_string(),
+        id,
+        session_id: out["decision"]["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        header,
+    }
+}
+
+/// `person:owner` answers need `q` in `in_session` by picking `no` in the
+/// question prompt; the answer's id.
+fn pick_no(env: &Env, q: &Q, in_session: &str) -> String {
+    let mut lines = fx::lines("accepted");
+    {
+        let qs = fx::questions_mut(&mut lines);
+        qs[0]["question"] = json!(NEED_QUESTION);
+        qs[0]["options"] = json!([
+            {"label": "yes", "description": "confirmed"},
+            {"label": "no", "description": "declined"},
+        ]);
+    }
+    lines[1]["toolUseResult"]["answers"] = json!({ NEED_QUESTION: "no" });
+    let harness = fx::harness();
+    fx::install(&harness, &fx::render(&lines, &harness, &[&q.header]));
+    let pointer = format!("{harness}/{}/1", fx::CALL);
+    let out = env.run_env(
+        &[("CLAUDE_CODE_SESSION_ID", harness.as_str())],
+        &[
+            "decisions",
+            "answer",
+            &q.session,
+            &q.id,
+            "--in",
+            in_session,
+            "--by",
+            "person:owner",
+            "--prompt",
+            &pointer,
+        ],
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+    out.json()["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_typed_needs_history_carries_its_kind_options_and_the_chosen_option() {
+    let env = Env::new();
+    env.ladder();
+    let q = raise_need(&env, "worker");
+    let answer = pick_no(&env, &q, "director");
+
+    let doc = history(&env, &q);
+    assert_eq!(doc["question"]["need_kind"], "ask", "{doc}");
+    assert_eq!(doc["question"]["options"], need_options(), "{doc}");
+    let raise = entry(&doc, "worker", &q.id);
+    assert_eq!(raise["entry"], "raise");
+    assert_eq!(raise["need_kind"], "ask");
+    assert_eq!(raise["options"], need_options());
+    let answered = entry(&doc, "director", &answer);
+    assert_eq!(answered["entry"], "answer");
+    assert_eq!(answered["option"], "no", "{answered}");
+    assert_eq!(answered["meaning"], "declined", "{answered}");
+    assert_eq!(doc["answer"]["id"], answer.as_str());
+    assert_eq!(doc["answer"]["option"], "no", "{doc}");
+    assert_eq!(doc["answer"]["meaning"], "declined", "{doc}");
+
+    // `show` prints the same on the need and on its answer.
+    let shown = env.show("worker", &q.id);
+    assert_eq!(shown["need_kind"], "ask");
+    assert_eq!(shown["options"], need_options());
+    let shown = env.show("director", &answer);
+    assert_eq!(shown["option"], "no");
+    assert_eq!(shown["meaning"], "declined");
+}
+
+#[test]
+fn an_older_questions_history_reads_as_an_ask_with_no_option_or_meaning() {
+    let env = Env::new();
+    let l = ladder(&env);
+    let doc = history(&env, &l.q);
+    assert_eq!(doc["question"]["need_kind"], "ask", "{doc}");
+    assert!(doc["question"].get("options").is_none(), "{doc}");
+    let raise = entry(&doc, "worker", &l.q.id);
+    assert_eq!(raise["need_kind"], "ask");
+    assert!(raise.get("options").is_none(), "{raise}");
+    let answered = entry(&doc, "director", &l.answer);
+    assert!(
+        answered.get("option").is_none() && answered.get("meaning").is_none(),
+        "{answered}"
+    );
+    assert!(
+        doc["answer"].get("option").is_none() && doc["answer"].get("meaning").is_none(),
+        "{doc}"
+    );
+    let shown = env.show("director", &l.answer);
+    assert!(shown.get("option").is_none() && shown.get("meaning").is_none());
 }

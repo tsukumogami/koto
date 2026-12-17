@@ -933,6 +933,11 @@ pub struct Combined {
     /// The parts the read couldn't take that only a question waiting
     /// outside the tree needed. The listing names them; the gate doesn't.
     pub beyond_unread: Vec<Unread>,
+    /// One `{session, open, limit}` entry for each run with an item in the
+    /// read whose open needs waiting on a person pass
+    /// [`questions::PERSON_LIMIT`], counted as the write path counts them
+    /// ([`questions::open_to_person`]). The read still lists every item.
+    pub limits: Vec<Value>,
 }
 
 /// The first koto version that stamps `written_by` and writes the
@@ -946,6 +951,7 @@ impl Combined {
             "v": FORMAT_VERSION,
             "items": self.items,
             "unread": unread,
+            "limits": self.limits,
         })
     }
 
@@ -1300,13 +1306,47 @@ pub fn open_fleet_with(
             v
         })
         .collect();
+    let limits = limits(backend, &index, &runs, &open);
     Combined {
         items,
         unread,
         unstamped,
         beyond,
         beyond_unread,
+        limits,
     }
+}
+
+/// The `limits` entries of the combined read: for each run that raised a
+/// listed item, the count of its open needs waiting on any person, the
+/// count the write path takes before a raise or a pass-up
+/// ([`questions::open_to_person`] over the run's session ids), and an entry
+/// naming the run's newest session when that count passes
+/// [`questions::PERSON_LIMIT`]. Each run once, in the order its first item
+/// is listed.
+fn limits(backend: &Backend, index: &Index, runs: &Runs, open: &[Candidate]) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for c in open {
+        let raiser = &c.body.session;
+        let run = questions::run_ids(backend, &raiser.name, &raiser.id);
+        if !seen.insert(run.root.clone()) {
+            continue;
+        }
+        let ids: BTreeSet<String> = run.ids.into_iter().collect();
+        let count = questions::open_to_person(index, runs, &ids, None);
+        if count > questions::PERSON_LIMIT {
+            let newest = super::chain::run_successors(backend, &raiser.name)
+                .pop()
+                .unwrap_or_else(|| raiser.name.clone());
+            out.push(json!({
+                "session": newest,
+                "open": count,
+                "limit": questions::PERSON_LIMIT,
+            }));
+        }
+    }
+    out
 }
 
 /// The person answers to `question` that don't read as the person's on
@@ -1765,9 +1805,13 @@ fn item(
         "key": subject_str(b, "key"),
         "links": Value::Array(Vec::new()),
         "anomalies": c.anomalies,
+        "need": crate::decisions::questions::need_of(b),
+        "recipient": crate::decisions::questions::recipient_of(b).map(|r| r.to_json()),
     });
     // The need's kind and options, added beside the item's own `kind`,
-    // which keeps meaning the question's lifecycle state.
+    // which keeps meaning the question's lifecycle state. `need` and
+    // `recipient` are the `--at` form's: what the question asks for and
+    // the recipient it was raised with.
     crate::decisions::questions::add_need_fields(&mut item, b);
     item
 }

@@ -455,7 +455,12 @@ fn walkthrough_an_owner_settles_a_typed_ask_by_option_and_the_raiser_reads_the_m
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys, BTreeSet::from(["v", "items", "unread"]), "{read}");
+    assert_eq!(
+        keys,
+        BTreeSet::from(["v", "items", "unread", "limits"]),
+        "{read}"
+    );
+    assert_eq!(read["limits"], json!([]), "{read}");
     let items = read["items"].as_array().unwrap();
     assert_eq!(items.len(), 1, "{read}");
     assert_eq!(items[0]["identity"], identity.as_str());
@@ -710,7 +715,11 @@ fn an_old_style_question_reads_as_an_ask_with_every_earlier_field_unchanged() {
     .map(|s| s.to_string())
     .collect();
     let added: BTreeSet<String> = keys.difference(&before).cloned().collect();
-    assert_eq!(added, BTreeSet::from(["need_kind".to_string()]), "{item}");
+    let expected: BTreeSet<String> = ["need_kind", "need", "recipient"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(added, expected, "{item}");
     assert!(before.is_subset(&keys), "{item}");
     assert_eq!(item["need_kind"], "ask");
     assert_eq!(item["kind"], "open");
