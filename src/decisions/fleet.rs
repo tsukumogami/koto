@@ -963,7 +963,7 @@ impl Combined {
     /// Each such item still open is named in `other_needs` (its identity
     /// and need kind), so a passing gate doesn't read as nothing waiting on
     /// the person. A stored kind this version can't read reads as `ask`,
-    /// and so counts here.
+    /// and so counts here, as does an item that carries no `need_kind`.
     pub fn gate_json(&self) -> Value {
         let in_tree: Vec<&Value> = self
             .items
@@ -974,8 +974,12 @@ impl Combined {
                     .is_some_and(|id| self.beyond.contains(id))
             })
             .collect();
-        let (counted, others): (Vec<&Value>, Vec<&Value>) =
-            in_tree.into_iter().partition(|i| i["need_kind"] == "ask");
+        // Only the three other kinds leave the counts: an item with any
+        // other `need_kind`, or none, counts as an ask, so the split fails
+        // closed.
+        let (others, counted): (Vec<&Value>, Vec<&Value>) = in_tree
+            .into_iter()
+            .partition(|i| matches!(i["need_kind"].as_str(), Some("action" | "check" | "review")));
         let open: Vec<&Value> = counted
             .iter()
             .copied()
