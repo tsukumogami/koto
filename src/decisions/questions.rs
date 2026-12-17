@@ -900,8 +900,8 @@ impl Held {
             Held::Answer => "the answer in effect: the question reads open again",
             Held::PassUp => "a pass-up: the question waits on the addressee it had before it",
             Held::PersonAnswer => {
-                "a person's answer this host verified against its prompt: no other copy of it \
-                 reads verified here"
+                "a person's answer that counts on this host only (verified against its prompt, \
+                 or entered through a program and noted here): no other copy of it counts here"
             }
         }
     }
