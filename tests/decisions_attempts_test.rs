@@ -91,6 +91,8 @@ struct D {
     id: String,
     identity: String,
     header: Option<String>,
+    /// Whether it's an attempt to decide that hasn't decided.
+    undecided: bool,
 }
 
 impl D {
@@ -172,6 +174,7 @@ impl Env {
             identity: format!("{sid}/{id}"),
             id,
             header: None,
+            undecided: false,
         }
     }
 
@@ -181,12 +184,22 @@ impl Env {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = self.run(&args);
         assert_eq!(out.code, 0, "{}", out.all());
-        self.decision(session, &out)
+        let mut d = self.decision(session, &out);
+        d.undecided = subjects.contains(&"result=undecided");
+        d
     }
 
     /// Raise a question in `session` to `recipient`, citing `basis`, with
-    /// content stored for the accepted fixture's first question.
+    /// content stored for the accepted fixture's first question. A
+    /// question to a person that cites no undecided attempt records one in
+    /// `session` first and cites it too, as an ask reaching a person must.
     fn question(&self, session: &str, recipient: &str, extra: &[&str], basis: &[&D]) -> D {
+        let attempt;
+        let mut basis = basis.to_vec();
+        if recipient.starts_with("person:") && !basis.iter().any(|d| d.undecided) {
+            attempt = self.judgment(session, &["what=cache-store", "result=undecided"], &[]);
+            basis.push(&attempt);
+        }
         let (question, labels) = fx::shown(&fx::lines("accepted"), 1);
         let content = fx::content(&question, &labels);
         let packet = format!("packet={}", fx::packet(&content));

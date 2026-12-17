@@ -564,7 +564,9 @@ fn the_sessions_below_the_position_are_read_without_asking_the_bucket() {
     }
     let before = endpoint.requests().len();
 
-    let below = local_below(&Backend::Cloud(cloud), "coord");
+    let backend = Backend::Cloud(cloud);
+    let sessions = read::local_sessions(&backend);
+    let below = local_below(&backend, &sessions, &BTreeMap::new(), "coord");
 
     assert_eq!(
         below.into_iter().collect::<Vec<_>>(),

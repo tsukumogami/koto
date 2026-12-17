@@ -544,6 +544,27 @@ mod remote {
         let (question, labels) = fx::shown(&lines, 1);
         let content = fx::content(&question, &labels);
         let packet = format!("packet={}", fx::packet(&content));
+        // An ask reaching a person cites the raiser's undecided attempt.
+        let tried = host.ok(
+            ws,
+            None,
+            &[
+                "decisions",
+                "record",
+                "raiser",
+                "--kind",
+                "judgment",
+                "--outcome",
+                "settled",
+                "--subject",
+                "what=could not decide which way",
+                "--subject",
+                "result=undecided",
+                "--by",
+                "session",
+            ],
+        );
+        let basis = format!("raiser:{}", tried["id"].as_str().unwrap());
         let q = host.ok(
             ws,
             None,
@@ -565,6 +586,8 @@ mod remote {
                 "label=cache",
                 "--subject",
                 &packet,
+                "--basis",
+                &basis,
                 "--by",
                 "session",
             ],

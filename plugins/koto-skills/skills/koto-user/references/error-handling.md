@@ -350,6 +350,19 @@ A raise (`koto decisions record --kind escalate`) with no `recipient`, or a pass
 
 ---
 
+## Asking a person: attempt_required, ask_incomplete
+
+A raise to `person:<handle>`, or a pass-up with `--to person:<handle>`, is refused before anything is written when the question skipped the attempt or arrived half-formed (command-reference.md, "Asking a person").
+
+| Code | Exit | Cause | What to do |
+|------|------|-------|------------|
+| `attempt_required` | 2 | Field `basis`: no `--basis` names an undecided attempt of your own run, recorded before the raise and not reversed (on a pass-up, your own attempt tied to the question) | Record your attempt (`koto decisions record <s> --kind judgment --outcome settled --subject what=<q> --subject result=undecided`), then raise again citing it with `--basis <s>:<id>` |
+| `ask_incomplete` | 2 | The field names the part missing, empty or longer than one paragraph: `context`, `problem`, `question`, `options` (fewer than two), `options[<i>].reason`, or `subject.packet` (an untyped ask with no packet) | Add the part to the need file or the content and run the same command again; `koto decisions content write` refuses the same way and stores nothing |
+
+A `session:` or `anchor:` recipient is never refused by either check.
+
+---
+
 ## store_lock_held
 
 A decision write (`koto decisions record`, and the other decision commands that write into a session) takes the session's manifest lock, `ctx/manifest.lock` in the session directory, which every decision and context write in that session also takes. When another koto command holds it, the writer waits. After one second it prints a line on stderr naming the lock and its holder, and after six seconds in all it refuses. Flat shape, exit 3, nothing written:

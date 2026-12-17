@@ -31,6 +31,7 @@
 //! - [`standing`]: who may reverse what, where a reversal is recorded,
 //!   racing reversals and each decision's status.
 
+pub mod ask;
 pub mod attempts;
 pub mod attest;
 pub mod body;
@@ -154,6 +155,15 @@ pub mod codes {
     /// its stamp, the holder's pid, command and how long it has held it.
     /// Nothing was written.
     pub const STORE_LOCK_HELD: &str = "store_lock_held";
+    /// An ask, check or review raised or passed to a person cites no
+    /// undecided attempt of the writer's own run tied to it
+    /// ([`super::attempts::raise_attempt`], [`super::attempts::readdress_attempt`]).
+    /// Nothing was written.
+    pub const ATTEMPT_REQUIRED: &str = "attempt_required";
+    /// The content a person would answer from misses a part, or holds one
+    /// that is empty or more than one paragraph ([`super::ask::check_shape`]).
+    /// The field names the part. Nothing was written.
+    pub const ASK_INCOMPLETE: &str = "ask_incomplete";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names

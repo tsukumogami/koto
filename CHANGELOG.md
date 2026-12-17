@@ -837,6 +837,28 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A lane's successor lists the lane's questions
+  ([koto#1006](https://github.com/tsukumogami/koto/issues/1006)).** After a
+  lane manager handed its run to a successor opened by a new agent session
+  (`koto init <new> --continues <old> --supersede` under a new anchor),
+  `koto decisions open --person owner --at <new>` listed nothing, and the
+  workers dispatched under the old anchor dropped out of every read at the
+  successor. A position now covers the runs it, or a run below it,
+  supersedes, and the anchor such a predecessor sat under when the
+  successor sits under a different one. Both reads at the successor and at
+  its anchor list the old run's questions, the old anchor's workers'
+  questions and those addressed to the old run or anchor, each once. A read
+  higher up lists them where it always did. Each item of the combined read
+  adds `raised_by_now` and `waiting_on_now`, naming the session now
+  standing for the raiser and for the recipient, so a reader can show a
+  question beside the successor. The old anchor is taken over only when
+  its agent session was replaced: every run it holds that was superseded
+  went to the same successor and every other run it holds ended (cancelled,
+  or at a state its template marks terminal), or the anchor reads closed.
+  An anchor still holding a live run that wasn't handed over keeps it, and
+  a plain `--continues` takes over nothing. Who may answer, pass up or
+  carry a question is unchanged.
+
 - **A dispatched session on a loaded host gets its anchor, and a failed start
   is recorded ([koto#985](https://github.com/tsukumogami/koto/issues/985)).**
   The koto-skills start hook gave each koto call five seconds, and an anchor

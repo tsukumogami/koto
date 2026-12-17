@@ -196,6 +196,83 @@ impl Home {
         )
     }
 
+    /// Record an undecided attempt in `session`, citing the question `on`
+    /// (`<session>:<id>`) when one is named; the attempt as `<session>:<id>`.
+    pub fn attempt(&self, session: &str, what: &str, on: Option<&str>) -> String {
+        let what = format!("what=could not decide {what}");
+        let mut args = vec![
+            "decisions",
+            "record",
+            session,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            what.as_str(),
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        if let Some(on) = on {
+            args.extend(["--basis", on]);
+        }
+        let a = self.ok(&args);
+        format!("{session}:{}", a["id"].as_str().unwrap())
+    }
+
+    /// [`Home::raise_run`], recording an undecided attempt first and citing
+    /// it, with a shaped packet, when `recipient` is a person.
+    pub fn ask_run(&self, session: &str, question: &str, recipient: Option<&str>) -> Out {
+        let Some(to) = recipient.filter(|r| r.starts_with("person:")) else {
+            return self.raise_run(session, question, recipient);
+        };
+        let basis = self.attempt(session, question, None);
+        let q = format!("question={question}");
+        let text = format!("text={question}?");
+        let to = format!("recipient={to}");
+        let packet = packet_subject(question);
+        self.run(&[
+            "decisions",
+            "record",
+            session,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &text,
+            "--subject",
+            &to,
+            "--subject",
+            &packet,
+            "--basis",
+            &basis,
+            "--by",
+            "session",
+        ])
+    }
+
+    /// [`Home::raise_to`] through [`Home::ask_run`].
+    pub fn ask_to(&self, session: &str, question: &str, recipient: Option<&str>) -> String {
+        let out = self.ask_run(session, question, recipient);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        let q = out.json();
+        format!(
+            "{}/{}",
+            q["decision"]["session"]["id"].as_str().unwrap(),
+            q["id"].as_str().unwrap()
+        )
+    }
+
+    /// [`Home::raise`] through [`Home::ask_run`].
+    pub fn ask(&self, session: &str, question: &str, recipient: &str) -> String {
+        self.ask_to(session, question, Some(recipient))
+    }
+
     pub fn fleet_read(&self, at: &str) -> Value {
         self.ok(&[
             "decisions",
@@ -339,4 +416,33 @@ impl Home {
         ]);
         assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     }
+}
+
+/// `packet=<hash>` of shaped content for `question`, two options each with
+/// a reason.
+pub fn packet_subject(question: &str) -> String {
+    let labels = ["yes".to_string(), "no".to_string()];
+    let content = content(&format!("{question}?"), &labels);
+    format!("packet={}", packet(&content))
+}
+
+/// Content a person can answer from, shaped as koto requires of an ask to a
+/// person: context, problem, the question and two reasoned options.
+fn content(question: &str, labels: &[String]) -> Vec<u8> {
+    let options: Vec<Value> = labels
+        .iter()
+        .map(|l| serde_json::json!({"label": l, "description": "d", "reason": "r"}))
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "context": "c",
+        "problem": "p",
+        "question": question,
+        "options": options,
+    }))
+    .unwrap()
+}
+
+fn packet(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }

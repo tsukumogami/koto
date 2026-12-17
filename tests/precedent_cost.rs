@@ -245,7 +245,9 @@ fn reads(store: &Store, backend: &str, command: &dyn Fn(&[&str]) -> std::process
         (
             "history".to_string(),
             vec!["decisions", "history", &identity],
-            3,
+            // The raise, its two pass-ups and the attempt `c0-top` cites
+            // passing it up to the person.
+            4,
         ),
     ];
     // A first run of a freshly built binary can pay for the OS checking it,

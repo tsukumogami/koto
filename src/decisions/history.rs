@@ -217,6 +217,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         }
         if b.kind == "answer" {
             e["text"] = json!(questions::subject_str(b, "text"));
+            add_choice(&mut e, b);
             e["governs"] = json!(judged.governs.unwrap_or(false));
             if let Some(r) = reading(&index, backend, b) {
                 e["reading"] = json!(r);
@@ -356,7 +357,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
     }
 
     let mut entries = before_raise;
-    entries.push(json!({
+    let mut raise = json!({
         "entry": "raise",
         "session": q.session.name,
         "session_id": q.session.id,
@@ -366,7 +367,9 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         "decider": q.decider,
         "written_by": questions::writer_of(q),
         "recipient": questions::recipient_of(q).map(|r| r.to_json()),
-    }));
+    });
+    questions::add_need_fields(&mut raise, q);
+    entries.push(raise);
     entries.extend(causal(items));
     entries.extend(unreadable(&index, backend, &q.session.id));
 
@@ -412,6 +415,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
                 "run_mode": a.authority.run_mode,
                 "time": a.time,
             });
+            add_choice(&mut out, a);
             if let Some(r) = reading(&index, backend, a) {
                 out["reading"] = json!(r);
                 out["attestation"] = attestation(&index, backend, a);
@@ -423,23 +427,25 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         packet.is_some() && matches!(packets::read(backend, &q.session.name, &q.id), Ok(Some(_)));
     let status = index.status(q);
     let open = status == "in-effect" && resolution.in_effect.is_none();
+    let mut question = json!({
+        "id": q.id,
+        "question": questions::subject_str(q, "question"),
+        "text": questions::subject_str(q, "text"),
+        "label": questions::label_of(q),
+        "need": questions::need_of(q),
+        "state": questions::subject_str(q, "state"),
+        "packet": packet,
+        "content_stored": content_stored,
+        "recipient": questions::recipient_of(q).map(|r| r.to_json()),
+        "key": questions::subject_str(q, "key"),
+        "links_to": questions::subject_str(q, "links_to"),
+        "time": q.time,
+    });
+    questions::add_need_fields(&mut question, q);
     Ok(json!({
         "v": FORMAT_VERSION,
         "identity": identity,
-        "question": {
-            "id": q.id,
-            "question": questions::subject_str(q, "question"),
-            "text": questions::subject_str(q, "text"),
-            "label": questions::label_of(q),
-            "need": questions::need_of(q),
-            "state": questions::subject_str(q, "state"),
-            "packet": packet,
-            "content_stored": content_stored,
-            "recipient": questions::recipient_of(q).map(|r| r.to_json()),
-            "key": questions::subject_str(q, "key"),
-            "links_to": questions::subject_str(q, "links_to"),
-            "time": q.time,
-        },
+        "question": question,
         "raiser": {"name": q.session.name, "id": q.session.id},
         "run_mode": q.authority.run_mode,
         "successor": chain::run_successors(backend, &q.session.name).into_iter().next(),
@@ -453,6 +459,17 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         "anomalies": anomalies,
         "entries": entries,
     }))
+}
+
+/// Add an answer's `option` and `meaning`, as recorded on it, to its
+/// entry, only when the answer carries them: an answer recorded without an
+/// option prints as it did before typed needs.
+fn add_choice(e: &mut Value, answer: &DecisionBody) {
+    for field in ["option", "meaning"] {
+        if let Some(v) = questions::subject_str(answer, field) {
+            e[field] = json!(v);
+        }
+    }
 }
 
 /// `items` sorted by key, each held back until every entry it must follow

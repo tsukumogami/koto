@@ -2,6 +2,10 @@
 //! (PRD R69 to R71): a question's content is written once, at most 16 KiB,
 //! hashing to the escalate's `packet` subject, and read back byte for byte
 //! by the question's identity.
+//!
+//! The questions here are raised to a session, not a person: what is
+//! stored is arbitrary bytes, and content a person answers from must also
+//! meet the person boundary's shape (covered in `decisions_ask_shape_test`).
 
 #![cfg(unix)]
 
@@ -121,8 +125,8 @@ impl Env {
         out
     }
 
-    /// Raise a question in `raiser` whose `packet` is `packet`; returns
-    /// its id and identity.
+    /// Raise a question in `raiser` to session `reader` whose `packet` is
+    /// `packet`; returns its id and identity.
     fn raise(&self, packet: &str) -> (String, String) {
         let p = format!("packet={packet}");
         let out = self
@@ -139,7 +143,7 @@ impl Env {
                 "--subject",
                 "text=which way?",
                 "--subject",
-                "recipient=person:owner",
+                "recipient=session:reader",
                 "--subject",
                 &p,
                 "--by",
@@ -276,7 +280,7 @@ fn the_escalates_packet_is_the_hash_and_a_mismatch_is_refused() {
         "--subject",
         "text=t",
         "--subject",
-        "recipient=person:owner",
+        "recipient=session:reader",
         "--subject",
         "packet=sha256:ABC",
         "--by",
@@ -297,7 +301,7 @@ fn the_escalates_packet_is_the_hash_and_a_mismatch_is_refused() {
         "--subject",
         "text=t",
         "--subject",
-        "recipient=person:owner",
+        "recipient=session:reader",
         "--by",
         "session",
     ]);

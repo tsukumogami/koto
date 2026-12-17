@@ -325,12 +325,53 @@ fn a_named_recipient_in_the_tree_is_taken_on_either_home() {
 #[test]
 fn person_owner_is_taken_whatever_the_tree() {
     let p = pair();
-    let id = p.b.raise_to(&p.child, "which-way", Some("person:owner"));
+    let id = p.b.ask_to(&p.child, "which-way", Some("person:owner"));
     assert_eq!(stored_recipient(&p.b, &p.child, &id), "person:owner");
     // A pass-up to the person.
     let worker = child(&p.b, "worker", &p.child, &p.b, &p.s3);
-    let id = p.b.raise_to(&worker, "again", None);
-    let out = readdress(&p.b, &worker, &id, &p.child, Some("person:owner"));
+    // The question carries its packet, and the dispatcher passing it up
+    // cites its own undecided attempt at it.
+    let packet = fleet_home::packet_subject("again");
+    let raised = p.b.run(&[
+        "decisions",
+        "record",
+        &worker,
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        "question=again",
+        "--subject",
+        "text=again?",
+        "--subject",
+        &packet,
+        "--by",
+        "session",
+    ]);
+    assert_eq!(raised.code, Some(0), "{}\n{}", raised.stdout, raised.stderr);
+    let raised = raised.json();
+    let id = format!(
+        "{}/{}",
+        raised["decision"]["session"]["id"].as_str().unwrap(),
+        raised["id"].as_str().unwrap()
+    );
+    let on = format!("{worker}:{}", id_of(&id));
+    let basis = p.b.attempt(&p.child, "again", Some(&on));
+    let out = p.b.run(&[
+        "decisions",
+        "readdress",
+        &worker,
+        id_of(&id),
+        "--in",
+        &p.child,
+        "--by",
+        "session",
+        "--to",
+        "person:owner",
+        "--basis",
+        &basis,
+    ]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert_eq!(
         addressees(&p.b, &id),
@@ -419,9 +460,9 @@ fn a_pass_up_judged_against_its_stored_dispatcher_still_applies() {
 fn the_limit_of_twenty_to_the_owner_still_holds() {
     let p = pair();
     for i in 0..20 {
-        p.b.raise_to(&p.child, &format!("q{i}"), Some("person:owner"));
+        p.b.ask_to(&p.child, &format!("q{i}"), Some("person:owner"));
     }
-    let out = p.b.raise_run(&p.child, "one-more", Some("person:owner"));
+    let out = p.b.ask_run(&p.child, "one-more", Some("person:owner"));
     assert_eq!(out.code, Some(2), "{}\n{}", out.stdout, out.stderr);
     assert!(
         format!("{}{}", out.stdout, out.stderr).contains("twenty"),
@@ -481,7 +522,7 @@ fn a_close_is_published_beside_the_anchor() {
     let b = Home::new(&s3, "machine-b");
     let top = root(&a, "top");
     let worker = child(&b, "worker", &top, &a, &s3);
-    let id = b.raise_to(&worker, "which-way", Some("person:owner"));
+    let id = b.ask_to(&worker, "which-way", Some("person:owner"));
     b.close("worker", "k");
     let key = format!("{}/{worker}/ctx/koto/closed", prefix_of(&s3, &b, &worker));
     let body: Value = serde_json::from_slice(

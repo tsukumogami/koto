@@ -45,7 +45,7 @@ use super::chain;
 use super::read::{self, Entry};
 use super::standing::{self, Index, QuestionIndex};
 use super::FORMAT_VERSION;
-use crate::session::{origin, Backend};
+use crate::session::Backend;
 
 /// Set in a test to have `report` say on stderr when it scans the store.
 pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
@@ -55,12 +55,13 @@ pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
 pub const PERSON_LIMIT: usize = 20;
 
 pub use koto_session_reader::decisions::questions::{
-    addressed_to, addressees, destination_kept, destination_ok, gone_question_answer,
-    history_labels, identity, is_lifecycle, is_question, label, label_of, lifecycle_rule, may_pass,
-    need_of, person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of,
-    resolve, sequence_of, settle_basis, standing_kind, unsettleable, verified_held,
-    verified_person, waits_on_session, writer_of, Anomaly, Judged, QuestionHost, RaiserTree,
-    Resolution, Runs, ROUTED_ON_TREE,
+    addressed_to, addressees, counts_as_question, destination_kept, destination_ok,
+    gone_question_answer, history_labels, identity, is_lifecycle, is_question, label, label_of,
+    lifecycle_rule, may_pass, meaning_of, need_kind_anomaly, need_kind_of, need_of, options_of,
+    person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of, resolve,
+    sequence_of, settle_basis, standing_kind, unsettleable, verified_held, verified_person,
+    waits_on_session, writer_of, Anomaly, Judged, NeedOption, QuestionHost, RaiserTree, Resolution,
+    Runs, ROUTED_ON_TREE,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
@@ -547,7 +548,26 @@ fn element(b: &DecisionBody, history: &[Recipient]) -> Value {
     if let Some(state) = subject_str(b, "state") {
         e["state"] = json!(state);
     }
+    add_need_fields(&mut e, b);
     e
+}
+
+/// Add a question's need kind (`ask` for one raised without it) and, when
+/// it offers them, its options to a read's element for it. A stored kind
+/// that reads as `ask` instead of what it says ([`need_kind_anomaly`]) adds
+/// an entry to the element's `anomalies`, created when the element has
+/// none, so the read says why the need counts as a question.
+pub(crate) fn add_need_fields(e: &mut Value, b: &DecisionBody) {
+    e["need_kind"] = json!(need_kind_of(b));
+    if let Some(options) = options_of(b) {
+        e["options"] = Value::Array(options.iter().map(NeedOption::to_json).collect());
+    }
+    if let Some(anomaly) = need_kind_anomaly(b) {
+        match e.get_mut("anomalies").and_then(Value::as_array_mut) {
+            Some(list) => list.push(anomaly),
+            None => e["anomalies"] = Value::Array(vec![anomaly]),
+        }
+    }
 }
 
 /// `koto decisions open --person <handle>`: every open question in the
@@ -575,13 +595,16 @@ pub fn open(backend: &Backend, person: &str) -> Value {
 /// a session below it, each listed once with how the position stands to
 /// it in `relation`.
 ///
-/// The position is the named session or anchor together with the earlier
-/// members of its run (the sessions it continues through koto's confirmed
-/// succession), so a coordinator's successor holds what was addressed to,
-/// raised in or raised below its predecessor. "Below" is the downward walk
-/// of [`origin::below`] over every session in the local store: a session
-/// is directly below the dispatcher `koto session origin` names for it and
-/// below the anchor holding it, matched by name.
+/// The position is the named session or anchor together with what it took
+/// over ([`chain::lane`]): the earlier members of its run, or of a run
+/// below it (the sessions it continues through koto's confirmed
+/// succession), and the anchor such a predecessor sat under when the
+/// successor was opened under another. A coordinator's successor so holds
+/// what was addressed to, raised in or raised below its predecessor's run
+/// or anchor. "Below" is the downward walk of
+/// [`crate::session::origin::below`] over every session in the local
+/// store: a session is directly below the dispatcher `koto session origin`
+/// names for it and below the anchor holding it, matched by name.
 ///
 /// `relation` is `both` when the question was raised at the position and
 /// waits on it, `raised` or `addressee` when only one holds, and `below`
@@ -593,14 +616,15 @@ pub fn open(backend: &Backend, person: &str) -> Value {
 /// and is listed there, as `addressee`.
 pub fn open_at(backend: &Backend, position: &str) -> Value {
     let index = Index::scan(backend, false);
-    let mut at: BTreeSet<String> = BTreeSet::new();
-    at.insert(position.to_string());
-    at.extend(chain::run_predecessors(backend, position));
     let local = match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
     };
-    let below = origin::below(local, &read::local_sessions(backend), &at);
+    // The position, the runs and anchors it took over, and what sits below
+    // them (koto#1006).
+    let sessions = read::local_sessions(backend);
+    let taken = chain::taken_over(local, &sessions);
+    let chain::Lane { at, below } = chain::lane(local, &sessions, &taken, position);
     let runs = Runs::new(backend);
     let questions: Vec<Value> = open_questions(&index, &runs)
         .iter()
@@ -728,35 +752,136 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
         });
         if let Some(p) = &answer.prompt {
             answer_json["evidence"] = json!(p.evidence());
-        }
-        if answer.prompt.is_some() {
-            // The same reading `show` and `list` give: verified only where
-            // this host's note in a holder's directory lists the answer, or
-            // where a trusted key signed its attestation.
-            let here = index
-                .holders(answer)
-                .iter()
-                .any(|h| super::attest::person_verified(&index, backend, h, answer));
             answer_json["attestation"] = super::attest::reading_json(
                 answer,
                 &super::attest::verdict_in(&index, backend, answer),
             );
-            answer_json["reading"] = json!(if here {
-                super::prompt::VERIFIED
-            } else {
-                super::prompt::REMOTE_READING
-            });
         }
-        out.push(json!({
+        if let Some(reading) = reading_of(&index, backend, answer) {
+            answer_json["reading"] = json!(reading);
+        }
+        let mut element = json!({
             "identity": identity(q),
             "session": q.session.name,
             "id": q.id,
             "question": subject_str(q, "question"),
             "state": "answered",
             "answer": answer_json,
-        }));
+            "need_kind": need_kind_of(q),
+        });
+        add_choice(&mut element, q, answer);
+        out.push(element);
     }
     (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// The `reading` a read gives a person's answer on this host, the same
+/// one `show` and `list` give: verified only where this host's note in a
+/// holder's directory lists the answer, or where a trusted key signed its
+/// attestation, and the remote reading otherwise. `None` for an answer
+/// with no prompt, which no person gave.
+fn reading_of(index: &Index, backend: &Backend, answer: &DecisionBody) -> Option<&'static str> {
+    answer.prompt.as_ref()?;
+    let here = index
+        .holders(answer)
+        .iter()
+        .any(|h| super::attest::person_verified(index, backend, h, answer));
+    Some(if here {
+        super::prompt::VERIFIED
+    } else {
+        super::prompt::REMOTE_READING
+    })
+}
+
+/// Add the option `answer` chose and the meaning question `q`'s need gives
+/// it to a read's element. Both are read from the need for the label the
+/// answer recorded, never from the answer's own copy of the meaning, so an
+/// answer that chose no option, or a label the need doesn't offer, adds
+/// neither.
+fn add_choice(e: &mut Value, q: &DecisionBody, answer: &DecisionBody) {
+    if let Some(option) = subject_str(answer, "option") {
+        if let Some(meaning) = meaning_of(q, option) {
+            e["option"] = json!(option);
+            e["meaning"] = json!(meaning);
+        }
+    }
+}
+
+/// `koto decisions raised <session>`: every need raised in `session` or in
+/// an earlier member of its run (the sessions it continues through koto's
+/// confirmed succession), whatever became of it, as `{v, session, needs}`.
+///
+/// It walks the run and resolves each need the way [`report`] does, with
+/// no citation filter: a need whose answer the run has cited still lists.
+/// Each element carries the need's `identity`, `session`, `id`, `question`
+/// and need fields ([`add_need_fields`]), and a `state` from the closing
+/// entry [`answer_in_effect`] finds: `open` when none; `settled` for an
+/// `answered` entry or the raiser's own `settled` close; `withdrawn` for
+/// the raiser's `withdrawn`; and `moot` or `settled-on-intent` for a
+/// lifecycle entry in effect. A closed need adds `closed_at`, the closing
+/// entry's time. An `answered` entry adds its `decider` and, for a
+/// person's answer, the same `reading` [`report`] gives; one that chose an
+/// option adds `option` and `meaning` as [`report`] does. A need no longer
+/// in effect (reversed or superseded) isn't listed.
+///
+/// Like [`report`], it reads the local store only: no write, no lock, no
+/// network call.
+pub fn raised(backend: &Backend, session: &str) -> Value {
+    let mut run = vec![session.to_string()];
+    run.extend(chain::run_predecessors(backend, session));
+    let entries: Vec<Entry> = run
+        .iter()
+        .flat_map(|s| read::read_session_with(backend, s, false))
+        .collect();
+    let own: Vec<&DecisionBody> = entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Decision(b) if is_question(b) => Some(&**b),
+            _ => None,
+        })
+        .collect();
+    let mut needs = Vec::new();
+    if !own.is_empty() {
+        let index = Index::scan(backend, false);
+        let runs = Runs::new(backend);
+        for q in own {
+            if index.status(q) != "in-effect" {
+                continue;
+            }
+            let mut e = json!({
+                "identity": identity(q),
+                "session": q.session.name,
+                "id": q.id,
+                "question": subject_str(q, "question"),
+            });
+            add_need_fields(&mut e, q);
+            match answer_in_effect(&index, &runs, q) {
+                None => e["state"] = json!("open"),
+                Some(closing) => {
+                    e["state"] = json!(match closing.kind.as_str() {
+                        "moot" => "moot",
+                        "settled-on-intent" => "settled-on-intent",
+                        _ if closing.outcome == "withdrawn" => "withdrawn",
+                        _ => "settled",
+                    });
+                    e["closed_at"] = json!(closing.time);
+                    if closing.kind == "answer" && closing.outcome == "answered" {
+                        e["decider"] = json!(closing.decider);
+                        if let Some(reading) = reading_of(&index, backend, closing) {
+                            e["reading"] = json!(reading);
+                        }
+                        add_choice(&mut e, q, closing);
+                    }
+                }
+            }
+            needs.push(e);
+        }
+    }
+    json!({
+        "v": FORMAT_VERSION,
+        "session": session,
+        "needs": needs,
+    })
 }
 
 /// What a session holds that an open question depends on, or that keeps
@@ -1045,10 +1170,33 @@ pub enum TickHold {
 /// store is scanned only when it raised a question, and a host-local note
 /// is read only when it holds an answer carrying a prompt, so a session
 /// with neither pays that read alone.
+///
+/// Only the open asks it raised hold it ([`counts_as_question`]): an open
+/// `action`, `check` or `review` need leaves its raiser's terminal tick as
+/// though it weren't there. A parent's sweep of its finished children asks
+/// [`sweep_hold`] instead, which keeps a child for every open need.
 pub fn tick_hold(backend: &Backend, session: &str) -> Option<TickHold> {
+    hold_for(backend, session, true)
+}
+
+/// What keeps a finished child in its parent's sweep for the questions it
+/// holds: [`tick_hold`]'s answer, but held by every open need it raised,
+/// whatever its kind, so a sweep never removes a child whose pending need
+/// could still be settled and read back.
+pub fn sweep_hold(backend: &Backend, session: &str) -> Option<TickHold> {
+    hold_for(backend, session, false)
+}
+
+fn hold_for(backend: &Backend, session: &str, asks_only: bool) -> Option<TickHold> {
     let own = read::read_session_with(backend, session, false);
     if own_decisions(&own).any(is_question) {
-        let open = raised_open(&Index::scan(backend, false), &Runs::new(backend), session);
+        let index = Index::scan(backend, false);
+        let runs = Runs::new(backend);
+        let open: Vec<String> = decisions_in(&index, session)
+            .filter(|b| !asks_only || counts_as_question(b))
+            .filter(|b| is_open(&index, &runs, b))
+            .map(identity)
+            .collect();
         if !open.is_empty() {
             return Some(TickHold::Open(open));
         }
