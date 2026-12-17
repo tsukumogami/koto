@@ -6,7 +6,7 @@ split_mode_source: none
 tracking_level: none
 upstream: docs/designs/DESIGN-typed-needs.md
 milestone: "Typed needs"
-step_count: 5
+step_count: 6
 ---
 
 # PLAN: Typed needs
@@ -90,7 +90,24 @@ suites.
 
 ### Step 3: the scoped read lists need, recipient and options on every form and names runs past the limit
 
-Every form of `decisions open --person --at`, `decisions show` and history carry options, need and recipient, a top-level `limits` names runs past twenty, older questions read as ask unchanged, and the local scan is bounded if the Phase 0 baseline passes one second.
+**Goal**: Every read form tells a person what each open need asks of them without a second lookup. Steps 1 and 2 already put `need_kind`, `options` and any `anomalies` on the `--person` and `--at` elements, on each `decisions open --person --at` (fleet) item and on `decisions show`, through the shared `add_need_fields` helper. This step adds what is still missing: `need` and `recipient` on each fleet item (matching what the `--at` form shows), `need_kind`, `option` and `meaning` on each `questions` element of `report()` (the `koto next` report), the same fields on history entries, and a top-level `limits` list on the fleet read naming each run whose open needs waiting on a person pass twenty. Older untyped questions keep reading as `need_kind: "ask"` with every earlier field unchanged. If the Phase 0 baseline (release build, two 50-session trees with 200 questions each, three runs) passes one second, the local scan is bounded to tree members and the holders of records aimed at them, as `Index::bounded` already does.
+
+**Acceptance Criteria**:
+
+- [ ] Each item of `koto decisions open --person owner --at <session>` carries `need`, `recipient`, `need_kind` and, for a need raised with options, `options` (each with `label`, `meaning` and any `description`); an untyped question's item carries `need_kind: "ask"` and no `options`, and every field it carried before this step is unchanged against recorded output.
+- [ ] `koto decisions open --person owner` and `koto decisions open --at <session>` list the same `need_kind` and `options` for the same need as the fleet item does.
+- [ ] Two unrelated trees, each a parent and a child with one open need each: reading from the first tree's parent lists exactly that tree's two needs and neither of the second's; reading from the first tree's child lists only the child's; a need addressed to another person is not listed.
+- [ ] The fleet read's top level carries `limits`, an empty list when no run has more than twenty open needs waiting on a person; a run reopened or written past twenty (planted in the store, since the write path refuses the twenty-first) gets exactly one entry `{session, open, limit: 20}`, with `session` the run's newest session and `open` its count from `open_to_person`. The read still lists every item and refuses nothing.
+- [ ] The read keeps `{v, items, unread}` alongside `limits`, and `--format text` still exits 2.
+- [ ] `koto next`'s report lists each raised question with `need_kind`, and an answered one with the answer's `option` and `meaning` when the answer gave them.
+- [ ] `koto decisions history` and `koto decisions show` print `need_kind`, `options`, and the answer's `option` and `meaning` when present; an older question and answer print as before.
+- [ ] The step's `summary.md` records the Phase 0 baseline time; when it passes one second, the local scan is bounded and the read's items are unchanged by the bound.
+
+**Check**: Run `cargo test --test decisions_question_test --test fleet_tree_read_test --test decisions_history_test` and see new tests pass that raise an ask with options, an action, a check and a review, plus one untyped question, and compare each read form's `need`, `recipient`, `need_kind` and `options` per item; plant a run past twenty and see one `limits` entry with the right `session` and `open`, and an empty list for a store at or under twenty; build two unrelated trees and see the scoped read list only one, with another person's need excluded; and diff an untyped question's item against recorded pre-change output. Then run `cargo test` and see the existing read, history and cost tests pass.
+
+**Dependencies**: Step 2
+
+**Files**: `src/decisions/fleet.rs`, `src/decisions/questions.rs`, `src/decisions/history.rs`, `src/decisions/standing.rs`, `docs/guides/cli-usage.md`, `plugins/koto-skills/skills/koto-user/references/command-reference.md`, `tests/decisions_question_test.rs`, `tests/fleet_tree_read_test.rs`, `tests/decisions_history_test.rs`
 
 ### Step 4: a session with no workflow reads its own needs with koto decisions raised
 
@@ -100,7 +117,13 @@ Every form of `decisions open --person --at`, `decisions show` and history carry
 
 `tests/needs_cost.rs` (2 s) and the `--person --at` case in `tests/questions_cost.rs` (5 s) run in the release suites, with a fake-bucket test showing a stalled child in `unread`.
 
+### Step 6: an ask reaches a person only with a tied attempt and its context, problem, question, recommendation and alternatives
+
+`decisions record --kind escalate` and `decisions readdress --to person:*` refuse an ask, check or review need (an untyped escalate counts as an ask) addressed to a person unless its `basis` names the raiser's own undecided attempt (`attempt_required` on field `basis`). They also refuse unless its need file or packet carries `context`, `problem` and `question` as single paragraphs and two or more options each with a `reason`, the first option being the recommendation (`ask_incomplete`, naming the part). Session-to-session raises are exempt. Action needs and shirabe `need` items are exempt from the attempt but not from the shape. Earlier steps' tests and fixtures that raise to a person gain an attempt and the parts, and `tests/decisions_ask_shape_test.rs` covers each refusal and each exemption.
+
 ## Implementation Sequence
 
 The steps run in order. Step 4 depends only on step 1, so it can run beside
-steps 2 and 3; step 5 waits for step 3, which fixes the read the bounds time.
+steps 2 and 3; step 5 waits for step 3, which fixes the read the bounds time. Step 6 runs
+last: it changes what every earlier step's tests raise to a person, so it
+updates them once they are all in place.
