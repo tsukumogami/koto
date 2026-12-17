@@ -229,8 +229,45 @@ impl Env {
         for e in extra {
             args.extend_from_slice(&["--subject", e]);
         }
+        // An ask reaching a person cites the raiser's own undecided attempt
+        // and names its content (DESIGN-typed-needs.md, Decision 6).
+        let basis;
+        let packet;
+        if recipient.starts_with("person:") {
+            if let Some(id) = self.attempt(name, question) {
+                basis = format!("{name}:{id}");
+                args.extend_from_slice(&["--basis", &basis]);
+            }
+            if !extra.iter().any(|e| e.starts_with("packet=")) {
+                let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+                packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
+                args.extend_from_slice(&["--subject", &packet]);
+            }
+        }
         args.extend_from_slice(&["--by", "session"]);
         self.run(&args)
+    }
+
+    /// Record an undecided attempt at `question` in `name`; its id, or
+    /// `None` when the record is refused (a session that doesn't exist).
+    pub fn attempt(&self, name: &str, question: &str) -> Option<String> {
+        let what = format!("what=could not decide {question}");
+        let out = self.run(&[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            &what,
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ]);
+        (out.code == 0).then(|| out.json()["id"].as_str().unwrap().to_string())
     }
 
     /// Raise `question` in `name` to `recipient`, with `extra` subject

@@ -17,7 +17,8 @@ use crate::decisions::read::{Entry, Filters};
 use crate::decisions::standing::{self, reasons, Index, QuestionIndex};
 use crate::decisions::store::Area;
 use crate::decisions::{
-    attest, chain, codes, packets, prompt, store, typed, DecisionError, FORMAT_VERSION,
+    ask, attempts, attest, chain, codes, packets, prompt, store, typed, DecisionError,
+    FORMAT_VERSION,
 };
 use crate::session::{Backend, SessionBackend};
 
@@ -478,6 +479,87 @@ fn route_recipient(
 }
 
 /// `koto decisions record <session> --kind <k> --outcome <o> ...`.
+/// The person boundary (DESIGN-typed-needs.md, Decision 6): an escalate
+/// whose recipient, once routed, is a person, or a pass-up of one to a
+/// person, must cite an undecided attempt of the writer's own run (an ask,
+/// check or review; see [`ask::needs_attempt`]) and carry the parts a
+/// person answers from ([`ask::check_shape`]). Each refusal exits 2 before
+/// anything is written: `attempt_required` on field `basis`, then
+/// `ask_incomplete` naming the part. A recipient that isn't a person needs
+/// neither.
+///
+/// `subject` is the question's subject: the one being written on a raise,
+/// the raised escalate's on a pass-up (`passed_up`, with the question).
+/// `content` is the question's content when it is known now: the bytes koto
+/// built from a typed need, or an untyped question's stored packet. An
+/// untyped ask whose packet isn't stored yet is checked when it is, by
+/// `decisions content write`, since shirabe records the escalate first and
+/// writes its content right after.
+fn check_person_boundary(
+    backend: &Backend,
+    command: &str,
+    writer: &str,
+    subject: &std::collections::BTreeMap<String, serde_json::Value>,
+    basis: &[BasisRef],
+    content: Option<&[u8]>,
+    passed_up: Option<&DecisionBody>,
+) {
+    use crate::decisions::body::Recipient;
+    let to_person = subject
+        .get("recipient")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|r| matches!(Recipient::parse(r), Recipient::Person(_)));
+    if !to_person {
+        return;
+    }
+    // On a pass-up the question's own subject says which parts it needs.
+    let question = passed_up.map_or(subject, |q| &q.subject);
+    if ask::needs_attempt(question) {
+        let index = Index::scan(backend, false);
+        let now = crate::engine::types::now_iso8601();
+        let tied = match passed_up {
+            None => attempts::raise_attempt(backend, &index, writer, basis, &now),
+            Some(q) => attempts::readdress_attempt(backend, &index, writer, basis, q, &now),
+        };
+        if !tied {
+            let message = match passed_up {
+                None => format!(
+                    "an ask reaching a person cites an attempt to decide it first: record a \
+                     judgment with --subject result=undecided in '{writer}' (or a session its \
+                     run continues) and give it as --basis <session>:<attempt id>. A basis \
+                     naming another session's attempt, a decided or reversed one, or one \
+                     recorded after the raise doesn't count"
+                ),
+                Some(q) => format!(
+                    "a pass-up to a person cites the passing session's own attempt to decide \
+                     the question: record a judgment with --subject result=undecided in \
+                     '{writer}' whose --basis names {}:{}, and give it as --basis \
+                     <session>:<attempt id>. The raiser's attempt, a decided or reversed one, \
+                     or one tied to another question doesn't count",
+                    q.session.name, q.id
+                ),
+            };
+            refuse(
+                command,
+                &DecisionError {
+                    code: codes::ATTEMPT_REQUIRED,
+                    field: Some("basis".to_string()),
+                    message,
+                    lock_held: None,
+                },
+            );
+        }
+    }
+    match content {
+        Some(bytes) => ask::check_shape_bytes(bytes).unwrap_or_else(|e| refuse(command, &e)),
+        // A typed need's content is always koto's own, and is given.
+        None if question.contains_key("need_kind") => {}
+        None if !question.contains_key("packet") => refuse(command, &ask::no_packet()),
+        // Checked when `decisions content write` stores it.
+        None => {}
+    }
+}
+
 pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<()> {
     const COMMAND: &str = "decisions record";
     let kind = args.kind.clone().unwrap_or_default();
@@ -643,12 +725,8 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
     // the escalate carries its hash, so the existing prompt and typed answer
     // routes check a person's answer against the need's own options and the
     // attested content digest covers every meaning.
-    let need_content = match (
-        subject.get("question").and_then(serde_json::Value::as_str),
-        subject.get("options").and_then(serde_json::Value::as_array),
-    ) {
-        (Some(q), Some(options)) if req.kind == "escalate" => {
-            let bytes = body::need_content(q, options);
+    let need_content = match body::need_content(&subject) {
+        Some(bytes) if req.kind == "escalate" => {
             if bytes.len() > packets::MAX_PACKET_BYTES {
                 refuse(
                     COMMAND,
@@ -670,6 +748,17 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         }
         _ => None,
     };
+    if req.kind == "escalate" {
+        check_person_boundary(
+            backend,
+            COMMAND,
+            name,
+            &subject,
+            &basis,
+            need_content.as_deref(),
+            None,
+        );
+    }
 
     let flags = Flags {
         by: args.by.clone(),
@@ -3012,6 +3101,31 @@ pub fn handle_readdress(
             ),
         );
     }
+    // A pass-up to a person meets the person boundary, with the recording
+    // session's own attempt. The content is the question's: built from a
+    // typed need's subject, else the packet stored for it, which a question
+    // raised to a session may not have yet; its content write checks it.
+    let content = body::need_content(&question.subject).or_else(|| {
+        packets::read(backend, name, id).unwrap_or_else(|e| {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "id",
+                    format!("the content of decision {id} in '{name}' can't be read: {e}"),
+                ),
+            )
+        })
+    });
+    check_person_boundary(
+        backend,
+        COMMAND,
+        &recorder,
+        &subject,
+        &basis,
+        content.as_deref(),
+        Some(&question),
+    );
+
     let target = Target {
         name: name.to_string(),
         id: question.session.id.clone(),
@@ -3509,6 +3623,24 @@ pub fn handle_content_write(
             ),
         ),
     };
+    // Content for a question raised or passed to a person is what the
+    // person answers from, so it meets the person boundary's shape here,
+    // where it arrives: shirabe records the escalate first and writes its
+    // content right after (DESIGN-typed-needs.md, Decision 6). Bytes that
+    // aren't the question's are left to the write's own refusal.
+    if packets::hash(&bytes) == packet {
+        use crate::decisions::body::Recipient;
+        use crate::decisions::questions;
+        let index = Index::scan(backend, false);
+        let runs = questions::Runs::new(backend);
+        let to_person = questions::resolve(&index, &runs, question)
+            .history
+            .iter()
+            .any(|r| matches!(r, Recipient::Person(_)));
+        if to_person {
+            ask::check_shape_bytes(&bytes).unwrap_or_else(|e| refuse(COMMAND, &e));
+        }
+    }
     packets::write(backend, name, id, &packet, &bytes).unwrap_or_else(|e| refuse(COMMAND, &e));
     let identity = crate::decisions::questions::identity(question);
     super::write_contract::emit_value(&serde_json::json!({

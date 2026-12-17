@@ -214,15 +214,13 @@ pub fn validate(req: &Request) -> Result<BTreeMap<String, Value>, DecisionError>
     // A need's kind and options are a structured list, read from
     // `--need-file`; a `--subject` string can't carry them.
     if req.kind == "escalate" {
-        if let Some(f) = ["need_kind", "options"]
-            .iter()
-            .find(|f| given.contains_key(**f))
-        {
+        if let Some(f) = NEED_FIELDS.iter().find(|f| given.contains_key(**f)) {
             return Err(DecisionError::invalid(
                 &format!("subject.{f}"),
                 format!(
-                    "a need's '{f}' isn't a --subject field: pass the need's kind and options \
-                     in --need-file <path|->, as {{\"need_kind\": ..., \"options\": [...]}}"
+                    "a need's '{f}' isn't a --subject field: pass the need's kind, context, \
+                     problem and options in --need-file <path|->, as {{\"need_kind\": ..., \
+                     \"context\": ..., \"problem\": ..., \"options\": [...]}}"
                 ),
             ));
         }
@@ -447,15 +445,35 @@ pub fn validate(req: &Request) -> Result<BTreeMap<String, Value>, DecisionError>
             subject.insert(field, Value::String(values.remove(0)));
         }
     }
-    if let Some((kind, options)) = need {
-        subject.insert("need_kind".to_string(), Value::String(kind));
-        subject.insert("options".to_string(), Value::Array(options));
+    if let Some(need) = need {
+        subject.insert("need_kind".to_string(), Value::String(need.kind));
+        subject.insert("options".to_string(), Value::Array(need.options));
+        for (field, value) in [("context", need.context), ("problem", need.problem)] {
+            if let Some(v) = value {
+                subject.insert(field.to_string(), Value::String(v));
+            }
+        }
     }
     Ok(subject)
 }
 
 /// The most options one need offers.
 pub const MAX_OPTIONS: usize = MAX_LIST_ENTRIES;
+
+/// The fields a need file holds, each stored in the escalate's subject.
+/// `context` and `problem` are the paragraphs a person reads before the
+/// question; with each option's `reason` they are the parts the person
+/// boundary asks of an ask (`super::ask`), and koto writes them into the
+/// content it builds from the need ([`need_content`]).
+pub const NEED_FIELDS: [&str; 4] = ["need_kind", "options", "context", "problem"];
+
+/// A need as [`check_need`] accepts it, in the form the subject stores.
+struct CheckedNeed {
+    kind: String,
+    options: Vec<Value>,
+    context: Option<String>,
+    problem: Option<String>,
+}
 
 /// Whether `c` may not appear in a need's label or description: a control
 /// character (C0 or C1), a bidirectional mark, embedding, override or
@@ -478,25 +496,40 @@ fn hidden_char(c: char) -> bool {
 /// Check a need as `--need-file` holds it, returning its kind and its
 /// options as the subject stores them. Every refusal names the field, such
 /// as `subject.options[1].meaning`.
-fn check_need(need: &Value) -> Result<(String, Vec<Value>), DecisionError> {
+fn check_need(need: &Value) -> Result<CheckedNeed, DecisionError> {
     let obj = need.as_object().ok_or_else(|| {
         DecisionError::invalid(
             "need_file",
             "the need file holds a JSON object: {\"need_kind\": ..., \"options\": [...]}",
         )
     })?;
-    if let Some(k) = obj
-        .keys()
-        .find(|k| k.as_str() != "need_kind" && k.as_str() != "options")
-    {
+    if let Some(k) = obj.keys().find(|k| !NEED_FIELDS.contains(&k.as_str())) {
         return Err(DecisionError::invalid(
             "need_file",
             format!(
-                "the need file holds an unknown field '{}': it takes need_kind and options",
+                "the need file holds an unknown field '{}': it takes need_kind, context, problem \
+                 and options",
                 preview(k)
             ),
         ));
     }
+    // Whether each paragraph is there and is one paragraph is the person
+    // boundary's check (`super::ask`), which refuses with its own code;
+    // here a given one must be a string.
+    let mut paragraphs = [None, None];
+    for (slot, field) in paragraphs.iter_mut().zip(["context", "problem"]) {
+        match obj.get(field) {
+            None => {}
+            Some(Value::String(v)) => *slot = Some(v.clone()),
+            Some(_) => {
+                return Err(DecisionError::invalid(
+                    &format!("subject.{field}"),
+                    format!("a need's '{field}' is a string, one paragraph"),
+                ))
+            }
+        }
+    }
+    let [context, problem] = paragraphs;
     let kind = match obj.get("need_kind") {
         Some(Value::String(k)) if NEED_KINDS.contains(&k.as_str()) => k.clone(),
         Some(Value::String(k)) => {
@@ -547,12 +580,13 @@ fn check_need(need: &Value) -> Result<(String, Vec<Value>), DecisionError> {
         })?;
         if let Some(k) = o
             .keys()
-            .find(|k| !matches!(k.as_str(), "label" | "meaning" | "description"))
+            .find(|k| !matches!(k.as_str(), "label" | "meaning" | "description" | "reason"))
         {
             return Err(DecisionError::invalid(
                 &at(k),
                 format!(
-                    "an option holds label, meaning and description; '{}' isn't one of them",
+                    "an option holds label, meaning, description and reason; '{}' isn't one of \
+                     them",
                     preview(k)
                 ),
             ));
@@ -633,9 +667,34 @@ fn check_need(need: &Value) -> Result<(String, Vec<Value>), DecisionError> {
                 ))
             }
         }
+        // An empty or missing reason is the person boundary's refusal
+        // (`super::ask`); a given one is a string a person can read whole.
+        match o.get("reason") {
+            None => {}
+            Some(Value::String(r)) if !r.chars().any(hidden_char) => {
+                option["reason"] = Value::String(r.clone());
+            }
+            Some(Value::String(_)) => {
+                return Err(DecisionError::invalid(
+                    &at("reason"),
+                    "an option's reason holds a control, bidirectional or zero-width character",
+                ))
+            }
+            Some(_) => {
+                return Err(DecisionError::invalid(
+                    &at("reason"),
+                    "an option's reason is a string",
+                ))
+            }
+        }
         stored.push(option);
     }
-    Ok((kind, stored))
+    Ok(CheckedNeed {
+        kind,
+        options: stored,
+        context,
+        problem,
+    })
 }
 
 /// The most bytes a need file holds: the 16 KiB a decision body may hold.
@@ -714,25 +773,41 @@ pub fn parse_need(bytes: &[u8]) -> Result<Value, DecisionError> {
         })
 }
 
-/// The question content koto writes for a typed need: the question, and
-/// each option's label, meaning and description, so the digest a person's
-/// answer is attested against covers every meaning. Compact JSON, keys in
-/// a fixed order.
-pub fn need_content(question: &str, options: &[Value]) -> Vec<u8> {
+/// The question content koto writes for a typed need: the need's
+/// `context` and `problem`, the question, and each option's label,
+/// description, meaning and reason, in the need's order (the first option
+/// is the recommendation), so the digest a person's answer is attested
+/// against covers every meaning and every part a person reads. Compact
+/// JSON; serde_json's map sorts its keys, so the bytes are fixed. A part
+/// the need doesn't carry is left out, so a need stored before the parts
+/// existed builds the bytes it was raised with. `None` for a subject that
+/// isn't a typed need's.
+pub fn need_content(subject: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
+    let question = subject.get("question")?.as_str()?;
+    let options = subject.get("options")?.as_array()?;
     let options: Vec<Value> = options
         .iter()
         .map(|o| {
             let mut out = serde_json::Map::new();
             out.insert("label".to_string(), o["label"].clone());
-            if let Some(d) = o.get("description") {
-                out.insert("description".to_string(), d.clone());
+            for f in ["description", "reason"] {
+                if let Some(v) = o.get(f) {
+                    out.insert(f.to_string(), v.clone());
+                }
             }
             out.insert("meaning".to_string(), o["meaning"].clone());
             Value::Object(out)
         })
         .collect();
-    serde_json::to_vec(&serde_json::json!({"question": question, "options": options}))
-        .unwrap_or_default()
+    let mut content = serde_json::Map::new();
+    content.insert("question".to_string(), Value::from(question));
+    content.insert("options".to_string(), Value::Array(options));
+    for f in ["context", "problem"] {
+        if let Some(v) = subject.get(f) {
+            content.insert(f.to_string(), v.clone());
+        }
+    }
+    serde_json::to_vec(&Value::Object(content)).ok()
 }
 
 /// Parse `--basis <session>:<id>` entries.
@@ -838,7 +913,7 @@ pub fn validate_stored(
         && (parsed.subject.contains_key("need_kind") || parsed.subject.contains_key("options")))
     .then(|| {
         let mut n = serde_json::Map::new();
-        for f in ["need_kind", "options"] {
+        for f in NEED_FIELDS {
             if let Some(v) = parsed.subject.get(f) {
                 n.insert(f.to_string(), v.clone());
             }
@@ -846,7 +921,7 @@ pub fn validate_stored(
         Value::Object(n)
     });
     for (field, value) in &parsed.subject {
-        if need.is_some() && matches!(field.as_str(), "need_kind" | "options" | "packet") {
+        if need.is_some() && (NEED_FIELDS.contains(&field.as_str()) || field == "packet") {
             continue;
         }
         match (field.as_str(), value) {
@@ -895,11 +970,8 @@ pub fn validate_stored(
     let mut fresh = validate(&req)?;
     // koto set a typed need's packet to the hash of the content it built
     // from the need; a fresh record stores that hash and no other.
-    if let (Some(q), Some(options)) = (
-        fresh.get("question").and_then(Value::as_str),
-        fresh.get("options").and_then(Value::as_array),
-    ) {
-        let packet = super::packets::hash(&need_content(q, options));
+    if let Some(bytes) = need_content(&fresh) {
+        let packet = super::packets::hash(&bytes);
         fresh.insert("packet".to_string(), Value::String(packet));
     }
     if fresh != parsed.subject
@@ -1274,7 +1346,9 @@ mod tests {
             ]}),
         ))
         .unwrap();
-        let bytes = need_content("q", subject["options"].as_array().unwrap());
+        let mut subject = subject;
+        subject.insert("question".to_string(), Value::from("q"));
+        let bytes = need_content(&subject).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["question"], "q");
         assert_eq!(v["options"][0]["meaning"], "confirmed");
