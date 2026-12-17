@@ -2979,12 +2979,15 @@ fn run_command(app: App) -> Result<()> {
     // (`decisions readdress`) refuses on an owed children pointer rather
     // than repairing it, so the ensure step doesn't run for either.
     //
-    // Nor does it run for the reads that record nothing. The ensure step's
+    // Nor does it run for the reads, which write no pointer and nothing to
+    // the session they read (`context get` and `exists` may log the read in
+    // the reader's anchor). The ensure step's
     // workspace migration writes one pointer per anchor and leaves its
     // marker only once every anchor has been tried; a caller that stops a
     // read at its time cap (shirabe's 25 seconds) killed it before the
     // marker landed, so every later read in that workspace paid for the
-    // whole migration again. The workspace's next write command runs it.
+    // whole migration again. The next cloud command in that workspace
+    // outside this list runs it, `koto status` included.
     let skip = match &app.command {
         Command::Decisions {
             subcommand: DecisionsSubcommand::Record { decision, .. },

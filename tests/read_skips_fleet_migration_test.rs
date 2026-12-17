@@ -1,5 +1,5 @@
-//! The reads that record nothing leave the workspace's fleet migration, and
-//! the owed-pointer repair, to the workspace's next write command.
+//! The reads leave the workspace's fleet migration, and the owed-pointer
+//! repair, to the next cloud command in the workspace that isn't one of them.
 //!
 //! The migration writes the children pointer of every anchor homed in the
 //! workspace that names a dispatcher, one request after another, and leaves
@@ -9,7 +9,8 @@
 //! many such anchors every later read in that workspace ran the whole
 //! migration again and was killed again. Here the reads run with the marker
 //! gone and the pointers missing: none of them writes to the bucket or
-//! leaves the marker, and the first write command afterwards migrates.
+//! leaves the marker, and the first other command afterwards (`koto status`,
+//! itself read-only to the store) migrates.
 
 #![cfg(unix)]
 
@@ -24,7 +25,7 @@ use fake_s3::FakeS3;
 use fleet_home::*;
 
 #[test]
-fn reads_leave_the_workspace_migration_to_the_next_write() {
+fn reads_leave_the_workspace_migration_to_the_next_other_command() {
     let s3 = FakeS3::start(BUCKET);
     let a = Home::new(&s3, "machine-a");
     let top = a.anchor("top", &[]);
@@ -107,20 +108,23 @@ fn reads_leave_the_workspace_migration_to_the_next_write() {
             out.stdout,
             out.stderr
         );
-        let puts: Vec<String> = s3
+        let writes: Vec<String> = s3
             .requests()
             .into_iter()
-            .filter(|r| r.method == "PUT")
-            .map(|r| r.key)
+            .filter(|r| r.method != "GET" && r.method != "HEAD")
+            .map(|r| format!("{} {}", r.method, r.key))
             .collect();
-        assert!(puts.is_empty(), "{args:?} wrote to the bucket: {puts:?}");
+        assert!(
+            writes.is_empty(),
+            "{args:?} wrote to the bucket: {writes:?}"
+        );
         assert!(!marker.exists(), "{args:?} ran the workspace migration");
     }
 
-    // The next write command migrates the workspace.
+    // The next command outside the reads migrates the workspace.
     let out = a.run(&["status", "work"]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
-    assert!(marker.exists(), "the write didn't migrate the workspace");
+    assert!(marker.exists(), "koto status didn't migrate the workspace");
     for key in &pointers {
         assert!(s3.object(key).is_some(), "the migration didn't write {key}");
     }
@@ -138,10 +142,10 @@ fn a_read_lists_a_question_below_it_on_its_own_host_without_the_pointer() {
     let kid = a.child_of("kid", &top, &a, &s3);
     a.held("work", &kid);
     let id = a.raise("work", "which-way", "person:owner");
-    for key in s3.keys() {
-        if key.contains("/ctx/koto/dispatched/") && key.ends_with(kid.as_str()) {
-            s3.remove(&key);
-        }
+    let pointers = pointers_of(&s3, &kid);
+    assert_eq!(pointers.len(), 1, "{:?}", s3.keys());
+    for key in &pointers {
+        s3.remove(key);
     }
     std::fs::remove_dir_all(a.home.join(".koto/fleet/migrated-v1")).unwrap();
 
@@ -151,15 +155,66 @@ fn a_read_lists_a_question_below_it_on_its_own_host_without_the_pointer() {
         !a.home.join(".koto/fleet/migrated-v1").exists(),
         "the read ran the workspace migration"
     );
+    for key in &pointers {
+        assert!(s3.object(key).is_none(), "the read wrote {key}");
+    }
+}
+
+/// The same, with the worker in a second workspace on the manager's koto
+/// root: the read still finds it from this host's store.
+#[test]
+fn a_read_lists_a_question_from_another_workspace_on_its_own_host_without_the_pointer() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let a2 = second_workspace(&a, &s3);
+    let top = a.anchor("top", &[]);
+    let kid = a2.child_of("kid", &top, &a, &s3);
+    a2.held("work", &kid);
+    let id = a2.raise("work", "which-way", "person:owner");
+    let pointers = pointers_of(&s3, &kid);
+    assert_eq!(pointers.len(), 1, "{:?}", s3.keys());
+    for key in &pointers {
+        s3.remove(key);
+    }
+    std::fs::remove_dir_all(a.home.join(".koto/fleet/migrated-v1")).unwrap();
+
+    let read = a.fleet_read(&top);
+    assert_eq!(identities(&read), vec![id], "{read}");
+    assert!(
+        !a.home.join(".koto/fleet/migrated-v1").exists(),
+        "the read ran the workspace migration"
+    );
+    for key in &pointers {
+        assert!(s3.object(key).is_none(), "the read wrote {key}");
+    }
+}
+
+/// The children pointers in the bucket that name `kid`.
+fn pointers_of(s3: &FakeS3, kid: &str) -> Vec<String> {
+    s3.keys()
+        .into_iter()
+        .filter(|k| k.contains("/ctx/koto/dispatched/") && k.ends_with(kid))
+        .collect()
+}
+
+/// A second workspace on `home`'s machine, sharing its `HOME` and cache.
+fn second_workspace(home: &Home, s3: &FakeS3) -> Home {
+    let other = Home::new(s3, &home.machine);
+    Home {
+        home: home.home.clone(),
+        cache: home.cache.clone(),
+        ..other
+    }
 }
 
 /// Another host finds the worker only through its pointer, so a pointer
 /// still owed in the worker's workspace leaves its question off that host's
-/// listing until a write command in that workspace writes it. Reads in the
-/// worker's workspace leave it owed; the worker's next write, which a
-/// running workflow makes on every step, writes it.
+/// listing until a command in that workspace other than the reads writes
+/// it. Reads in the worker's workspace leave it owed; the worker's next
+/// other command (a running workflow's `koto next`, or `koto status`)
+/// writes it.
 #[test]
-fn another_host_lists_the_worker_once_its_workspace_runs_a_write() {
+fn another_host_lists_the_worker_once_its_workspace_runs_another_command() {
     let p = pair();
     p.b.held("wf", &p.child);
     let id = p.b.raise("wf", "in-wf", "person:owner");
@@ -188,7 +243,10 @@ fn another_host_lists_the_worker_once_its_workspace_runs_a_write() {
 
     let out = p.b.run(&["status", "wf"]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
-    assert!(p.s3.object(&pointer).is_some(), "the write didn't migrate");
+    assert!(
+        p.s3.object(&pointer).is_some(),
+        "koto status didn't migrate"
+    );
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), vec![id], "{read}");
 }
