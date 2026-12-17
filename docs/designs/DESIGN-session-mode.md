@@ -335,7 +335,7 @@ latest activity, written under the family lock by
 temporary file and rename. A read walks back along recorded predecessors,
 taking each member from the nearest anchor that holds it and leases from the
 whole chain, and applies the PRD's rule at koto's clock. Five subcommands
-under `koto session mode` set, launch, lease, report activity and read; every write
+under `koto session mode` set, launch, lease, activity and get; every write
 inside an agent session is refused except an agent handing its own session to
 `auto`, and a set as a person from inside needs a person-labelled turn. A
 launch `interactive` takes a 900-second launch lease for the person, which an
@@ -455,7 +455,7 @@ drop, `own_runner_id` and the `other_session` refusal, the chain walk, `set`
 (including the agent's switch beside a person's record) and `get` without
 caller values, the error object and the R9 answer with every member; the
 bench lands here so every later phase is measured. Person sets from inside a
-session are refused outright until Phase 3 adds the check.
+session are refused outright until Phase 4 adds the check.
 
 ### Phase 2: Launch values and the launch lease
 
@@ -500,8 +500,10 @@ transcript's latest input is a person's, no more than 600 seconds old.
 These refusals are advisory against a hostile agent running as the same user.
 "Inside" is read from the session's environment, so an agent that strips
 `CLAUDE_CODE_SESSION_ID` and `KOTO_ANCHOR`, or starts a detached process, runs
-koto as a program at the shell and is trusted as one; it can also write the
-bare file directly, delete it (a missing record reads interactive), or hold
+koto as a program at the shell and is trusted as one. One that sets another
+session's id, or points `HOME` at a transcript of its choosing, can pass the
+person-turn check against a transcript with a fresh person input. It can also
+write the bare file directly, delete it (a missing record reads interactive), or hold
 the anchor's lock until a person's lease lapses. koto doesn't defend against a
 process forging its user's files or environment, the same posture as its
 authority key. What the refusals do guarantee is that an agent using koto as
@@ -514,17 +516,24 @@ named in the PRD's Known Limitations as the trust a program at the shell has.
 **A person's hand-set mode has no expiry.** The PRD makes it stay until
 changed. An agent inside a turn a person opened can make that set as the
 person; the freshness bound and the positive allow-list narrow it to a fresh,
-person-labelled latest input, and the record shows the setter and time.
+person-labelled latest input, and the record shows the setter and time. The
+bound doesn't require that no tool ran since the input; an agent acting within
+ten minutes of a person's message can still make the set, which is accepted.
 
 **The predecessor link.** A read inherits leases, records and activity along
 the chain. A resume link comes from a transcript hint koto calls fallible, so
 a session given a wrong predecessor inherits that predecessor's facts until a
 set under its own id. This is the same risk every chain-following read in koto
-carries; the mode adds no new way to choose a link.
+carries. What the mode adds is that a wrong link now carries presence: a
+predecessor's live lease or hand record decides the read. The worst case is a
+person's hand-set `auto` inherited by a session someone is watching, which
+reads not interactive until a set under the new id. The mode adds no new way
+to choose a link.
 
 **Fail-safe reads.** A read that can't decide exits 3 with no answer, and a
 watcher configured to ask koto treats that as "can't tell": it leaves the
-session alone and keeps its unit. So an unreadable store never turns into
+session alone and keeps its unit. That half is the watcher's and the
+adapter's, outside koto; the PRD's watcher requirements bind it. So an unreadable store never turns into
 dismissed dialogs.
 
 **A program at the shell lying about presence.** Any process outside an agent
@@ -532,7 +541,8 @@ session can take a lease, release any holder's lease, report activity or set
 a mode as `person`. That is the trust the PRD accepts: programs acting for the
 owner run as the owner. The holder name is printed in every answer, so a lease
 nobody expected is visible. Caller times are bounded: activity and a caller's
-hand record more than 60 seconds ahead of koto's clock are ignored, and a
+hand record more than 60 seconds ahead of koto's clock are ignored (so a
+caller can stretch presence by at most a minute), and a
 launch lease starts no later than koto's clock.
 
 **Transcript reading.** The person-turn check reads a file the runner writes,
