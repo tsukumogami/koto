@@ -88,7 +88,7 @@ implies:
    and then found the owner's earlier answer to another ask with the same
    label, I settle my own need by option, citing that answer, so that I can
    move on, while the record shows my session settled it, never the owner.
-4. As a worker that has waited a long time on the owner, if I call the
+4. As a worker waiting on the owner, if I call the
    program's settle route on my own need, koto refuses, names the signal it
    saw and the routes an agent may use, so that the need stays open for the
    owner and nothing is written.
@@ -167,7 +167,8 @@ hold a person's answer gets today.
 
 **R6. One settlement per need.** Once a settlement of a need is recorded,
 every later settle of that need, by any route, is refused as a closed need
-and writes nothing. When two settles race, at most one is recorded.
+and writes nothing. When two settles race, exactly one is recorded and the
+other is refused as a closed need.
 
 **R7. Every settlement read says who settled.** `koto next`'s questions
 report, the run read `koto decisions raised`, `koto decisions show` and
@@ -175,7 +176,9 @@ decision history report each settlement's settled-by value, and for
 `person-program` the program's name. `koto decisions list --decider person`
 lists both `person` and `person-program` settlements and each entry carries
 its settled-by value. A `person-program` settlement never reads as
-`person`. The scoped read of open needs lists open needs only, so a settled
+`person`, and its reading is `program`, never the verified or attested
+reading a prompt or typed turn earns; `--decider session` lists neither
+person value. The scoped read of open needs lists open needs only, so a settled
 need leaves it as it does today.
 
 **R8. An agent calling the program route is refused.** When either agent
@@ -188,8 +191,8 @@ add signals; it may not drop these two.
 **R9. An agent settles a need it may settle, by option, as itself.** A
 raising session settling its own need under the existing settle rule (the
 need waits on a decision, not a credential or reserved step, and the settle
-cites as basis the person's earlier answer to another need with the same
-label) may name one of the need's options. The settlement records the
+cites as basis an earlier answer, by the person the need waits on, to
+another need with the same label) may name one of the need's options. The settlement records the
 option, the meaning the need gives for it, the basis it cited, and the
 decider fields a session's settlement records today; its settled-by value is
 `session`. A label the need doesn't offer, free text on a need with options,
@@ -220,12 +223,14 @@ asserted only in the release suite; debug builds check results, not time.
 **R13. Bounded program cost.** A program-route settle meets the same output
 and time bounds as R12.
 
-**R14. Nothing to set up on one machine.** On a fresh koto home, with no
+**R14. Nothing to set up on one machine, either backend.** The program
+route, its record and its reads behave the same under the local and the
+cloud backend; R12's time bounds are measured under the local backend only. On a fresh koto home, with no
 `koto owner trust` run and no configuration file, the program route settles
 a need and the local reads count it.
 
 **R15. Stated limits of the proof.** The CLI guide's section on the program
-route says, in so many words, that a `person-program` settlement records that
+route contains three statements: that a `person-program` settlement records that
 a caller without agent signals settled the need for the person, that it
 carries no harness evidence, and that it doesn't stop an agent that removes
 the agent signals from its own environment.
@@ -268,6 +273,10 @@ the agent signals from its own environment.
   and a superseded raiser's newest successor is rung too; a raiser with no
   wake set reads the settlement in `koto decisions raised` afterwards; a
   cleanup run after the settle doesn't remove the raiser. (R5)
+- [ ] Two program-route settles of the same need started at once, and a
+  program-route settle started at once with the raiser's settle, each end
+  with exactly one recorded settlement and the other refused as a closed
+  need; the test repeats each pair 20 times. (R6)
 - [ ] A program-route settle followed by a second program-route settle, and
   a program-route settle followed by the raiser's settle, each have the
   second refused as a closed need with the store unchanged by it. (R6)
@@ -275,8 +284,9 @@ the agent signals from its own environment.
   answer, one through the program route and one by the raiser's settle,
   `koto next`'s questions report, `koto decisions raised`, `koto decisions
   show` and history report `person`, `person-program` and `session`
-  respectively; `koto decisions list --decider person` lists the first two,
-  each with its value. (R7)
+  respectively; the program-route one reads `program`. `koto decisions
+  list --decider person` lists the first two, each with its value, and
+  `--decider session` lists only the third. (R7)
 - [ ] With a valid harness identifier in the environment, the program route
   exits 2 with the error field naming the harness signal and a message naming
   both agent routes, the store unchanged and the need open. With a koto
@@ -288,7 +298,8 @@ the agent signals from its own environment.
   rule accepts; `koto decisions show` reports settled-by `session`, the
   option, its meaning and the cited basis. The same settle is refused, store
   unchanged, with a label the need doesn't offer, with free text, on a need
-  waiting on a credential, with a basis citing another person's answer, and
+  waiting on a credential, with a basis citing an answer by a person other than the one the need
+  waits on, and
   on a closed need. (R9)
 - [ ] A raiser started with the environment a niwa-dispatched worker carries
   (its `NIWA_` variables, a dispatcher anchor variable and an unattended run
@@ -300,7 +311,7 @@ the agent signals from its own environment.
   unset and with them set. (R10)
 - [ ] The previous koto release, reading a session holding a program-route
   settlement, lists the session's decisions without an unreadable entry and
-  reports the need as open in `koto decisions open --at`. (R11)
+  reports the need as open in `koto decisions open --at <raising session>`. (R11)
 - [ ] A release-suite test times an agent's settle under R9 three consecutive
   times on the 100-session store, each within 2 seconds, and once on the
   1,000-session store within 5 seconds, and checks each output is at most
@@ -309,7 +320,8 @@ the agent signals from its own environment.
   same bounds. (R13)
 - [ ] On a fresh koto home with no `koto owner trust` run and no
   configuration file, the program route settles a need and `koto decisions
-  raised` reports it settled. (R14)
+  raised` reports it settled, under the local backend and under the cloud
+  backend's test double. (R14)
 - [ ] The CLI guide's program-route section contains the three statements R15
   lists. (R15)
 
