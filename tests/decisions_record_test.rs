@@ -812,6 +812,99 @@ fn the_harness_id_is_recorded_only_when_id_shaped() {
     );
 }
 
+// ===== The agent signal: what establishes a session decider =====
+
+/// `decisions record` with no `--by`, under `envs`: the session decider
+/// when the call carries an agent signal, else `decider_missing`.
+fn record_unnamed(env: &Env, envs: &[(&str, &str)], what: &str) -> Out {
+    let subject = format!("what={what}");
+    env.run_env(
+        envs,
+        &[
+            "decisions",
+            "record",
+            "w",
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            &subject,
+        ],
+    )
+}
+
+#[test]
+fn only_a_valid_harness_id_or_a_held_anchor_is_an_agent_signal() {
+    let env = Env::new();
+    let harness = "3f1e2a9c-0b7d-4e55-a1b2-c3d4e5f60718";
+    let anchor = open_anchor(&env, harness, &[], &[]);
+    env.init("w", &[]);
+
+    // A valid harness identifier alone: the session decider.
+    let out = record_unnamed(&env, &[("CLAUDE_CODE_SESSION_ID", harness)], "a");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["decision"]["decider"]["kind"], "session");
+
+    // An anchor the store holds and no harness identifier: the session
+    // decider, with the anchor observed.
+    let out = record_unnamed(&env, &[("KOTO_ANCHOR", &anchor)], "b");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let d = &out.json()["decision"]["decider"];
+    assert_eq!(d["kind"], "session");
+    assert_eq!(d["harness"]["value"], "");
+    assert_eq!(d["anchor"]["value"], anchor.as_str());
+
+    // No signal: an empty or malformed harness identifier, an anchor the
+    // store doesn't hold, or an agent id and run mode alone.
+    let cases: [&[(&str, &str)]; 5] = [
+        &[],
+        &[("CLAUDE_CODE_SESSION_ID", "")],
+        &[("CLAUDE_CODE_SESSION_ID", "abc def")],
+        &[("KOTO_ANCHOR", "no-such-anchor")],
+        &[
+            ("KOTO_AGENT_ID", "agent-7"),
+            ("KOTO_RUN_MODE", "unattended"),
+        ],
+    ];
+    for envs in cases {
+        let before = env.snapshot();
+        let out = record_unnamed(&env, envs, "c");
+        assert_eq!(out.code, 2, "{envs:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.json()["code"], "decider_missing", "{envs:?}");
+        assert!(env.snapshot() == before, "{envs:?} wrote to the store");
+    }
+}
+
+#[test]
+fn the_shared_surface_flag_refuses_the_program_surface() {
+    let env = Env::new();
+    env.init("w", &[]);
+    let before = env.snapshot();
+    let out = env.run_env(
+        &[],
+        &[
+            "decisions",
+            "record",
+            "w",
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=x",
+            "--by",
+            "person:dana",
+            "--surface",
+            "program",
+        ],
+    );
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["field"], "surface", "{}", out.stdout);
+    assert!(env.snapshot() == before, "the refusal wrote to the store");
+    assert!(env.decision_files("w").is_empty());
+}
+
 // ===== R8: no registration =====
 
 #[test]

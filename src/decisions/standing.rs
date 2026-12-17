@@ -1428,6 +1428,7 @@ mod tests {
                 harness: Sourced::observed(""),
                 anchor: Sourced::observed(""),
             },
+            program: None,
         }
     }
 

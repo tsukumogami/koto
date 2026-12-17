@@ -1112,6 +1112,61 @@ mod tests {
     /// koto might add, which this reader must tolerate.
     const ANSWER: &str = r#"{"v":1,"id":"000000000001","session":{"name":"answerer","id":"0e0fd616-b639-42bb-8bba-2dc0379dffbe"},"time":"2026-12-17T04:10:00.000Z","state":"work","log_seq":3,"kind":"answer","outcome":"answered","subject":{"id":"000000000001","meaning":"declined","option":"no","session":"raiser","settled_by":"later-field","text":"no"},"decider":{"kind":"session","session":{"value":"answerer","source":"observed"},"harness":{"value":"","source":"observed"},"anchor":{"value":"","source":"observed"},"agent":{"value":"unknown","source":"observed"},"defaulted":false},"authority":{"kind":"dispatch","level":null,"grants":[],"source":"handed","dispatcher":"none","run_mode":{"value":"unknown","source":"observed"}},"chain":{"links":[],"incomplete":false},"basis":[],"evidence":[],"target":{"name":"raiser","id":"ec7edc9b-977e-4de4-8350-4be248384024","decision":"000000000001"},"written_by":"answerer"}"#;
 
+    /// A host whose note lists every answer: the most generous reading.
+    struct NotesEverything;
+
+    impl QuestionHost for NotesEverything {
+        fn run_predecessors(&self, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn verified_in(&self, _: &str, _: &DecisionBody) -> bool {
+            true
+        }
+    }
+
+    struct Held(super::super::index::Maps);
+
+    impl QuestionIndex for Held {
+        fn maps(&self) -> &super::super::index::Maps {
+            &self.0
+        }
+        fn need_session(&self, _: &str) {}
+        fn need_target(&self, _: &str) {}
+        fn need_all(&self) {}
+    }
+
+    /// [`ANSWER`] entered by a person through a program: surface
+    /// `program`, a program name, an option and no prompt.
+    fn program_answer() -> DecisionBody {
+        let mut v: Value = serde_json::from_str(ANSWER).unwrap();
+        v["decider"] = serde_json::json!({
+            "kind": "person",
+            "handle": {"value": "owner", "source": "handed"},
+            "surface": super::super::decider::PROGRAM_SURFACE,
+            "entering": {
+                "session": {"value": "answerer", "source": "observed"},
+                "harness": {"value": "", "source": "observed"},
+                "anchor": {"value": "", "source": "observed"}
+            },
+            "program": "owner-app"
+        });
+        DecisionBody::parse(v.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_program_answer_is_no_verified_person_answer() {
+        let answer = program_answer();
+        assert_eq!(person_handle(&answer), Some("owner"));
+        let mut sessions = BTreeMap::new();
+        sessions.insert(
+            "answerer".to_string(),
+            vec![Entry::Decision(Box::new(answer.clone()))],
+        );
+        let index = Held(super::super::index::Maps::new(sessions, BTreeMap::new()));
+        assert!(!verified_person(&index, &NotesEverything, &answer));
+    }
+
     #[test]
     fn a_stored_need_reads_its_kind_options_and_meanings() {
         let need = DecisionBody::parse(NEED.as_bytes()).unwrap();
