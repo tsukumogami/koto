@@ -549,10 +549,13 @@ fn check_scope<S: ContextStore + SessionBackend + ?Sized>(
             )),
             SessionScope::Inside { own } => own,
         };
-    let on_chain = own
-        .as_deref()
-        .and_then(|own| anchor_chain::walk(store, own).ok())
-        .is_some_and(|chain| chain.holds(runner_id));
+    // An own id with no anchor holds no chain; an own chain koto can't
+    // read is the store's failure, not the caller's.
+    let on_chain = match own.as_deref().map(|own| anchor_chain::walk(store, own)) {
+        Some(Ok(chain)) => chain.holds(runner_id),
+        Some(Err(e @ ModeError::StoreUnreadable(_))) => return Err(e),
+        Some(Err(_)) | None => false,
+    };
     if !on_chain {
         return Err(ModeError::OtherSession(format!(
             "runner id '{runner_id}' isn't on this agent session's own chain; set another \
@@ -637,8 +640,10 @@ pub fn set<S: ContextStore + SessionBackend + ?Sized>(
             "an agent may set only auto; a session is set interactive by a person".to_string(),
         ));
     }
-    anchor_chain::anchor_of(store, runner_id)?;
+    // The scope first, so a process inside an agent session learns nothing
+    // about ids off its own chain, not even whether they exist.
     check_scope(store, scope, runner_id, by == Setter::Person)?;
+    anchor_chain::anchor_of(store, runner_id)?;
     let set_at = iso8601_at(now);
     write_locked(store, runner_id, now, |file, chain| {
         let nearest = chain

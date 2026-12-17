@@ -210,6 +210,21 @@ fn session_mode_inside_a_session() {
     )
     .unwrap_err();
     assert_eq!(e.code(), "other_session");
+    // Inside a session, an id off its chain is other_session whether or not
+    // it exists, and a conflict refuses every set.
+    let e = set(&b, &me, "nope", Mode::Auto, Setter::Agent, "x", at(0)).unwrap_err();
+    assert_eq!(e.code(), "other_session");
+    let e = set(
+        &b,
+        &SessionScope::Conflict,
+        "nope",
+        Mode::Auto,
+        Setter::Agent,
+        "x",
+        at(0),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), "other_session");
     // An own id with no anchor holds no chain.
     let e = set(
         &b,
