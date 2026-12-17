@@ -360,6 +360,69 @@ pub fn tied_to<'i>(
     out
 }
 
+/// The undecided attempt `basis` cites that the person boundary accepts
+/// (DESIGN-typed-needs.md, Decision 6): a judgment carrying `result:
+/// undecided`, in effect (no reversal of it wins), recorded no later than
+/// `now` and in `writer`'s run, where `writer` is the session recording the
+/// raise or the pass-up. A basis entry names its session by name, which a
+/// later session can reuse, so the cited decision is read now from the
+/// local store and must be an attempt recorded no later than the write
+/// citing it, as a citation resolves everywhere else in this module.
+fn cited_undecided<'i>(
+    backend: &Backend,
+    index: &'i Index,
+    writer: &str,
+    basis: &[super::body::BasisRef],
+    now: &str,
+) -> Vec<&'i DecisionBody> {
+    let mut preds = BTreeMap::new();
+    basis
+        .iter()
+        .filter_map(|c| cited(index, &c.session, &c.id))
+        .filter(|a| is_attempt(a) && subject_str(a, "result") == Some("undecided"))
+        .filter(|a| a.time.as_str() <= now)
+        .filter(|a| index.status(a) == "in-effect")
+        .filter(|a| same_run(backend, &mut preds, writer, &a.session.name))
+        .collect()
+}
+
+/// Whether a raise by `raiser` whose `basis` is this may reach a person:
+/// it cites an undecided attempt of the raiser's own run, recorded no later
+/// than `now` and not reversed. That is the tie [`Ties`] counts for an
+/// escalate naming an attempt, so the question the raise writes is tied to
+/// it.
+pub fn raise_attempt(
+    backend: &Backend,
+    index: &Index,
+    raiser: &str,
+    basis: &[super::body::BasisRef],
+    now: &str,
+) -> bool {
+    !cited_undecided(backend, index, raiser, basis, now).is_empty()
+}
+
+/// Whether a pass-up of `question` to a person, recorded by `recorder`
+/// with this `basis`, may reach the person: it cites an undecided attempt
+/// of the recorder's own run, recorded no later than `now`, not reversed
+/// and tied to `question` ([`tied_to`]). The raiser's attempt doesn't count
+/// for a coordinator passing the question on: the session passing it up
+/// tried to decide it and couldn't.
+pub fn readdress_attempt(
+    backend: &Backend,
+    index: &Index,
+    recorder: &str,
+    basis: &[super::body::BasisRef],
+    question: &DecisionBody,
+    now: &str,
+) -> bool {
+    let cited = cited_undecided(backend, index, recorder, basis, now);
+    if cited.is_empty() {
+        return false;
+    }
+    let tied = tied_to(backend, index, question);
+    cited.iter().any(|a| tied.iter().any(|t| same(a, t)))
+}
+
 /// `koto decisions attempts`: every attempt at the position that passes
 /// the filters, ordered by time, then the recording session's name, then
 /// id.

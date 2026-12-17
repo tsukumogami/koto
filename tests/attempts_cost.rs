@@ -5,8 +5,9 @@
 //! workers under the manager. Each worker records an undecided attempt, a
 //! question to its manager citing it, and a provisional judgment; each
 //! manager records an attempt citing one worker's question and raises a
-//! question to the owner naming one worker's provisional judgment, which
-//! the owner answers in the lead through a recorded prompt fixture.
+//! question to the owner naming one worker's provisional judgment and an
+//! undecided attempt of its own, which the owner answers in the lead
+//! through a recorded prompt fixture.
 //!
 //! `koto decisions attempts --at top` and `koto decisions attempts --in` a
 //! worker each answer within five seconds on a release build, which CI
@@ -193,7 +194,7 @@ impl Store {
         self.ok(&args);
     }
 
-    fn record(&self, session: &str, kind: &str, subjects: &[&str], basis: Option<&str>) -> String {
+    fn record(&self, session: &str, kind: &str, subjects: &[&str], basis: &[&str]) -> String {
         let outcome = if kind == "escalate" {
             "escalated"
         } else {
@@ -211,7 +212,7 @@ impl Store {
         for s in subjects {
             args.extend_from_slice(&["--subject", s]);
         }
-        if let Some(b) = basis {
+        for b in basis {
             args.extend_from_slice(&["--basis", b]);
         }
         args.extend_from_slice(&["--by", "session"]);
@@ -236,7 +237,7 @@ impl Store {
                     "state=implement:1",
                     "result=undecided",
                 ],
-                None,
+                &[],
             );
             let q = self.record(
                 &name,
@@ -247,14 +248,14 @@ impl Store {
                     &recipient,
                     "state=implement:1",
                 ],
-                Some(&format!("{name}:{a}")),
+                &[&format!("{name}:{a}")],
             );
             first_question.get_or_insert(format!("{name}:{q}"));
             self.record(
                 &name,
                 "judgment",
                 &["what=name the table", "result=provisional"],
-                None,
+                &[],
             );
             // The manager answers every worker's question but a's and b's.
             if !OPEN.contains(&w) {
@@ -276,7 +277,7 @@ impl Store {
             &m,
             "judgment",
             &["what=cannot choose", "result=undecided"],
-            first_question.as_deref(),
+            first_question.as_deref().as_slice(),
         );
     }
 
@@ -320,6 +321,13 @@ impl Store {
         let (question, labels) = fx::shown(&fx::lines("accepted"), 1);
         let content = fx::content(&question, &labels);
         let packet = format!("packet={}", fx::packet(&content));
+        // An ask reaching a person cites an attempt of the raiser's own.
+        let attempt = self.record(
+            &m,
+            "judgment",
+            &["what=keep the table name", "result=undecided"],
+            &[],
+        );
         let q = self.record(
             &m,
             "escalate",
@@ -329,7 +337,7 @@ impl Store {
                 "recipient=person:owner",
                 &packet,
             ],
-            Some(&format!("{w}:000000000003")),
+            &[&format!("{w}:000000000003"), &format!("{m}:{attempt}")],
         );
         let file = self.root.join(format!("content-{m}"));
         std::fs::write(&file, &content).unwrap();
@@ -437,18 +445,18 @@ fn check(store: &Store, units: usize) -> Times {
     );
 
     let (all, at) = store.timed(&["decisions", "attempts", "--at", "top"]);
-    // Two attempts per worker and one per manager.
-    assert_eq!(count(&all), units * (WORKERS.len() * 2 + 1));
+    // Two attempts per worker and two per manager.
+    assert_eq!(count(&all), units * (WORKERS.len() * 2 + 2));
     let tied = all["attempts"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|e| !e["question"].is_null())
         .count();
-    // Each worker's undecided attempt and the manager's attempt. The
+    // Each worker's undecided attempt and the manager's two attempts. The
     // question the manager puts to the owner names worker a's provisional,
     // which it reviews but does not tie: the raiser isn't in a's run.
-    assert_eq!(tied, units * (WORKERS.len() + 1));
+    assert_eq!(tied, units * (WORKERS.len() + 2));
 
     let (waiting, awaiting) = store.timed(&[
         "decisions",

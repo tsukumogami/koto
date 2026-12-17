@@ -179,7 +179,29 @@ impl Env {
         self.ok(&args);
     }
 
+    /// Raise `question` in `name` to `recipient` with `extra` subject
+    /// fields. An ask reaching a person first records the raiser's own
+    /// undecided attempt and cites it.
     fn escalate_run(&self, name: &str, question: &str, recipient: &str, extra: &[&str]) -> Out {
+        let basis = recipient
+            .starts_with("person:")
+            .then(|| self.attempt(name, &[]))
+            .flatten()
+            .map(|id| format!("{name}:{id}"));
+        self.escalate_cited(name, question, recipient, extra, basis.as_deref())
+    }
+
+    /// As [`Env::escalate_run`], citing `basis` and recording nothing
+    /// else first. An ask reaching a person carries the accepted fixture's
+    /// content as its packet unless `extra` names one.
+    fn escalate_cited(
+        &self,
+        name: &str,
+        question: &str,
+        recipient: &str,
+        extra: &[&str],
+        basis: Option<&str>,
+    ) -> Out {
         let q = format!("question={question}");
         let t = format!("text=what about {question}?");
         let r = format!("recipient={recipient}");
@@ -201,8 +223,48 @@ impl Env {
         for e in extra {
             args.extend_from_slice(&["--subject", e]);
         }
+        if let Some(b) = basis {
+            args.extend_from_slice(&["--basis", b]);
+        }
+        let packet;
+        if recipient.starts_with("person:") && !extra.iter().any(|e| e.starts_with("packet=")) {
+            let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+            packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
+            args.extend_from_slice(&["--subject", &packet]);
+        }
         args.extend_from_slice(&["--by", "session"]);
         self.run(&args)
+    }
+
+    /// Record an undecided attempt in `name` citing `basis`; its id, or
+    /// `None` when the record is refused.
+    fn attempt(&self, name: &str, basis: &[&str]) -> Option<String> {
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide it",
+            "--subject",
+            "result=undecided",
+        ];
+        for b in basis {
+            args.extend_from_slice(&["--basis", b]);
+        }
+        args.extend_from_slice(&["--by", "session"]);
+        let out = self.run(&args);
+        (out.code == 0).then(|| out.json()["id"].as_str().unwrap().to_string())
+    }
+
+    /// An undecided attempt recorded in `name` citing `basis`, as the
+    /// basis `<name>:<id>` an ask or a pass-up cites.
+    fn tried(&self, name: &str, basis: &[&str]) -> String {
+        let id = self.attempt(name, basis).expect("attempt recorded");
+        format!("{name}:{id}")
     }
 
     /// Raise `question` in `name` to `recipient`, with `extra` subject
@@ -327,8 +389,23 @@ impl Env {
         self.answer_run(q, in_session, &args)
     }
 
+    /// Pass `q` up from `in_session` to `to`. A pass-up to a person first
+    /// records `in_session`'s undecided attempt at the question, citing
+    /// it, and cites that attempt.
     fn readdress_run(&self, q: &Q, in_session: &str, to: &str) -> Out {
-        self.run(&[
+        let cited = format!("{}:{}", q.session, q.id);
+        let basis = to
+            .starts_with("person:")
+            .then(|| self.attempt(in_session, &[&cited]))
+            .flatten()
+            .map(|id| format!("{in_session}:{id}"));
+        self.readdress_cited(q, in_session, to, basis.as_deref())
+    }
+
+    /// As [`Env::readdress_run`], citing `basis` and recording nothing
+    /// else first.
+    fn readdress_cited(&self, q: &Q, in_session: &str, to: &str, basis: Option<&str>) -> Out {
+        let mut args = vec![
             "decisions",
             "readdress",
             &q.session,
@@ -339,7 +416,11 @@ impl Env {
             to,
             "--by",
             "session",
-        ])
+        ];
+        if let Some(b) = basis {
+            args.extend_from_slice(&["--basis", b]);
+        }
+        self.run(&args)
     }
 
     fn readdress(&self, q: &Q, in_session: &str, to: &str) -> String {
@@ -1478,8 +1559,9 @@ fn raise_many(env: &Env, name: &str, n: usize, to: &str) -> Vec<String> {
 }
 
 fn refused_at_limit(env: &Env, name: &str, to: &str) {
+    let basis = env.tried(name, &[]);
     let all0 = env.snapshot_all();
-    let out = env.escalate_run(name, "one-more", to, &[]);
+    let out = env.escalate_cited(name, "one-more", to, &[], Some(&basis));
     assert_eq!(out.code, 2, "{}", out.all());
     assert!(out.error().contains("twenty"), "{}", out.error());
     assert_eq!(env.snapshot_all(), all0);
@@ -1575,8 +1657,9 @@ fn the_count_follows_the_addressee_the_raiser_and_its_run() {
     // records it: `manager`, the addressee, and `worker`, the raiser, are
     // refused and nothing is written. A pass-up to a session isn't.
     for recorder in ["manager", "worker"] {
+        let basis = env.tried(recorder, &[&format!("worker:{}", up.id)]);
         let all0 = env.snapshot_all();
-        let out = env.readdress_run(&up, recorder, "person:owner");
+        let out = env.readdress_cited(&up, recorder, "person:owner", Some(&basis));
         assert_eq!(out.code, 2, "{recorder}: {}", out.all());
         assert_eq!(out.json()["field"], "to", "{}", out.all());
         assert!(out.error().contains("twenty"), "{}", out.error());
@@ -1658,9 +1741,12 @@ fn escalates_run_at_once_at_nineteen_record_only_one() {
     let env = Env::new();
     chain(&env);
     raise_many(&env, "worker", 19, "person:owner");
+    let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+    let packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
     let children: Vec<std::process::Child> = (0..6)
         .map(|i| {
             let q = format!("question=race-{i}");
+            let basis = env.tried("worker", &[]);
             env.command(
                 &[],
                 &[
@@ -1677,6 +1763,10 @@ fn escalates_run_at_once_at_nineteen_record_only_one() {
                     "text=at once?",
                     "--subject",
                     "recipient=person:owner",
+                    "--subject",
+                    &packet,
+                    "--basis",
+                    &basis,
                     "--by",
                     "session",
                 ],
@@ -1710,8 +1800,9 @@ fn q_of(session: &str, id: &str) -> Q {
 /// A pass-up to a person refused at the limit, writing nothing; the
 /// refusal's message.
 fn pass_refused_at_limit(env: &Env, q: &Q, in_session: &str, to: &str) -> String {
+    let basis = env.tried(in_session, &[&format!("{}:{}", q.session, q.id)]);
     let all0 = env.snapshot_all();
-    let out = env.readdress_run(q, in_session, to);
+    let out = env.readdress_cited(q, in_session, to, Some(&basis));
     assert_eq!(out.code, 2, "{}", out.all());
     assert_eq!(out.json()["field"], "to", "{}", out.all());
     assert!(out.error().contains("twenty"), "{}", out.error());
@@ -1723,7 +1814,13 @@ fn pass_refused_at_limit(env: &Env, q: &Q, in_session: &str, to: &str) -> String
 fn a_successors_questions_count_toward_a_pass_up_from_either_recorder() {
     let env = Env::new();
     chain(&env);
-    let held = raise_many(&env, "worker", 5, "session:manager");
+    // Raised with stored content, so each can be passed to a person.
+    let held: Vec<String> = (0..5)
+        .map(|i| {
+            env.raise("worker", &format!("held-{i}"), "session:manager", &[])
+                .id
+        })
+        .collect();
     raise_many(&env, "worker", 10, "person:owner");
     env.init(
         "worker2",
@@ -1762,7 +1859,8 @@ fn an_addressee_with_no_dispatcher_is_told_what_it_can_do_at_the_limit() {
     let env = Env::new();
     chain(&env);
     env.init("lone", &[]);
-    let held = raise_many(&env, "worker", 1, "session:lone");
+    // Raised with stored content, so it can be passed to a person.
+    let held = [env.raise("worker", "held", "session:lone", &[]).id];
     raise_many(&env, "worker", 20, "person:owner");
     let q = q_of("worker", &held[0]);
     let message = pass_refused_at_limit(&env, &q, "lone", "person:owner");
@@ -1795,9 +1893,10 @@ fn a_held_limit_lock_refuses_after_a_bounded_wait() {
         // SAFETY: flock on a descriptor `f` owns for the rest of the test.
         assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) }, 0);
     }
+    let basis = env.tried("worker", &[]);
     let all0 = env.snapshot_all();
     let started = std::time::Instant::now();
-    let out = env.escalate_run("worker", "blocked", "person:owner", &[]);
+    let out = env.escalate_cited("worker", "blocked", "person:owner", &[], Some(&basis));
     let waited = started.elapsed();
     assert_eq!(out.code, 2, "{}", out.all());
     assert!(out.error().contains("lock"), "{}", out.error());

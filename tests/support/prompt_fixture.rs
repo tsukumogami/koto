@@ -72,13 +72,21 @@ pub fn answer_of(lines: &[Value], position: usize) -> String {
         .to_string()
 }
 
-/// Question content as koto stores it: the question and its labels.
+/// Question content as koto stores it: the question and its labels, with
+/// the context, the problem and a reason on each option that an ask
+/// reaching a person carries (DESIGN-typed-needs.md, Decision 6).
 pub fn content(question: &str, labels: &[String]) -> Vec<u8> {
     let options: Vec<Value> = labels
         .iter()
-        .map(|l| serde_json::json!({"label": l, "description": "d"}))
+        .map(|l| serde_json::json!({"label": l, "description": "d", "reason": "r"}))
         .collect();
-    serde_json::to_vec(&serde_json::json!({"question": question, "options": options})).unwrap()
+    serde_json::to_vec(&serde_json::json!({
+        "context": "c",
+        "problem": "p",
+        "question": question,
+        "options": options,
+    }))
+    .unwrap()
 }
 
 /// Change every occurrence of the call id, so one record can hold

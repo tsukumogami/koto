@@ -59,6 +59,23 @@ Work.
 Done.
 "#;
 
+/// The `sha256:<hex>` packet subject for content a person can answer
+/// `question` from: context, problem, the question and two reasoned options.
+fn packet_of(question: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let content = serde_json::to_vec(&serde_json::json!({
+        "context": "c",
+        "problem": "p",
+        "question": question,
+        "options": [
+            {"label": "yes", "description": "d", "reason": "r"},
+            {"label": "no", "description": "d", "reason": "r"},
+        ],
+    }))
+    .unwrap();
+    format!("sha256:{}", hex::encode(Sha256::digest(&content)))
+}
+
 struct Env {
     _tmp: TempDir,
     root: PathBuf,
@@ -127,29 +144,24 @@ impl Env {
         self.run(&[("KOTO_ANCHOR", anchor)], &args);
     }
 
-    /// Raise question `question` in `raiser`, waiting on `recipient`, and
-    /// return its identity.
-    fn raise(&self, raiser: &str, question: &str, recipient: &str) -> String {
-        let q = format!("question={question}");
-        let t = format!("text={question}");
-        let r = format!("recipient={recipient}");
+    /// Record an undecided attempt in `session`; the `--basis` naming it.
+    fn attempt(&self, session: &str, what: &str) -> String {
+        let what = format!("what=could not decide {what}");
         let out: Value = serde_json::from_str(
             self.run(
                 &[],
                 &[
                     "decisions",
                     "record",
-                    raiser,
+                    session,
                     "--kind",
-                    "escalate",
+                    "judgment",
                     "--outcome",
-                    "escalated",
+                    "settled",
                     "--subject",
-                    &q,
+                    &what,
                     "--subject",
-                    &t,
-                    "--subject",
-                    &r,
+                    "result=undecided",
                     "--by",
                     "session",
                 ],
@@ -157,6 +169,40 @@ impl Env {
             .trim(),
         )
         .unwrap();
+        format!("{session}:{}", out["id"].as_str().unwrap())
+    }
+
+    /// Raise question `question` in `raiser`, waiting on `recipient`, and
+    /// return its identity. An ask to a person cites an undecided attempt
+    /// recorded first and names a packet shaped as koto requires.
+    fn raise(&self, raiser: &str, question: &str, recipient: &str) -> String {
+        let q = format!("question={question}");
+        let t = format!("text={question}");
+        let r = format!("recipient={recipient}");
+        let mut args = vec![
+            "decisions",
+            "record",
+            raiser,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--subject",
+            &r,
+            "--by",
+            "session",
+        ];
+        let (packet, basis);
+        if recipient.starts_with("person:") {
+            packet = format!("packet={}", packet_of(question));
+            basis = self.attempt(raiser, question);
+            args.extend(["--subject", &packet, "--basis", &basis]);
+        }
+        let out: Value = serde_json::from_str(self.run(&[], &args).trim()).unwrap();
         format!(
             "{}/{}",
             out["decision"]["session"]["id"].as_str().unwrap(),

@@ -168,6 +168,28 @@ fn record_verified_answer(host: &Host, ws: &Path) -> Answer {
     let (question, labels) = fx::shown(&lines, 1);
     let content = fx::content(&question, &labels);
     let packet = format!("packet={}", fx::packet(&content));
+    // An ask reaching a person cites the raiser's own undecided attempt
+    // (DESIGN-typed-needs.md, Decision 6).
+    let attempt = host.ok(
+        ws,
+        None,
+        &[
+            "decisions",
+            "record",
+            RAISER,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide which-way",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ],
+    );
+    let basis = format!("{RAISER}:{}", attempt["id"].as_str().unwrap());
     let q = host.ok(
         ws,
         None,
@@ -187,6 +209,8 @@ fn record_verified_answer(host: &Host, ws: &Path) -> Answer {
             "recipient=person:owner",
             "--subject",
             &packet,
+            "--basis",
+            &basis,
             "--by",
             "session",
         ],

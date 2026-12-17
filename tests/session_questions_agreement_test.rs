@@ -22,6 +22,8 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -285,6 +287,51 @@ impl Env {
             .to_string()
     }
 
+    /// Pass `q` up from `in_session` to the person `to`, citing an
+    /// undecided attempt at it that `in_session` records first
+    /// (DESIGN-typed-needs.md, Decision 6).
+    fn readdress_to_person(&self, q: &Q, in_session: &str, to: &str) -> String {
+        let on = format!("{}:{}", q.session, q.id);
+        let attempt = self
+            .ok(&[
+                "decisions",
+                "record",
+                in_session,
+                "--kind",
+                "judgment",
+                "--outcome",
+                "settled",
+                "--subject",
+                "what=could not decide it",
+                "--subject",
+                "result=undecided",
+                "--basis",
+                &on,
+                "--by",
+                "session",
+            ])
+            .json();
+        let basis = format!("{in_session}:{}", attempt["id"].as_str().unwrap());
+        self.ok(&[
+            "decisions",
+            "readdress",
+            &q.session,
+            &q.id,
+            "--in",
+            in_session,
+            "--to",
+            to,
+            "--basis",
+            &basis,
+            "--by",
+            "session",
+        ])
+        .json()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
     fn reverse(&self, q: &Q, in_session: &str) {
         self.ok(&[
             "decisions",
@@ -536,9 +583,28 @@ fn store(env: &Env) -> Store {
     let raised = env.raise("worker", "raised", "session:manager");
     let up_once = env.raise("worker", "up-once", "session:manager");
     env.readdress(&up_once, "manager", "session:director");
-    let up_twice = env.raise("worker", "up-twice", "session:manager");
+    // Passed up to a person in the end, so it carries a shaped packet.
+    let labels = ["yes".to_string(), "no".to_string()];
+    let content = prompt_fixture::content("what about up-twice?", &labels);
+    let packet = format!("packet={}", prompt_fixture::packet(&content));
+    let out = env
+        .escalate(
+            "worker",
+            "up-twice",
+            "session:manager",
+            &["label=label of up-twice", &packet],
+        )
+        .json();
+    let up_twice = Q {
+        session: "worker".to_string(),
+        id: out["id"].as_str().unwrap().to_string(),
+        session_id: out["decision"]["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    };
     env.readdress(&up_twice, "manager", "session:director");
-    env.readdress(&up_twice, "director", "person:owner");
+    env.readdress_to_person(&up_twice, "director", "person:owner");
     let answered = env.raise("worker", "answered", "session:manager");
     env.say(&answered, "manager", "yes");
     let settled = env.raise("worker", "settled", "session:manager");
