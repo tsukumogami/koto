@@ -134,6 +134,11 @@ pub(super) fn classify(command: &Command) -> Guard {
             super::wait::WaitCommand::Set { name, .. }
             | super::wait::WaitCommand::Clear { name } => w(name),
             super::wait::WaitCommand::Show { .. } => ReadOnly,
+            // The session `touch` ends is named by the pointer on the root
+            // anchor, so the guard checks that anchor.
+            super::wait::WaitCommand::Touch { harness_session } => {
+                Writes(crate::session::anchor::anchor_name(harness_session))
+            }
         },
         Command::Review { subcommand } => match subcommand {
             review::ReviewSubcommand::Record { name, .. } => match name {

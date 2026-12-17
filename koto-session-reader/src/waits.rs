@@ -249,6 +249,9 @@ pub struct ReadWait {
     pub id: String,
     pub source: WaitSource,
     pub recorded_at: String,
+    /// The harness session the wait was recorded in, `null` when koto
+    /// didn't know it.
+    pub harness_session: Option<String>,
     pub activity_hook: ActivityHook,
     pub items: Vec<ReadItem>,
     pub ended_at: Option<String>,
@@ -347,6 +350,7 @@ pub fn read(session: &str, events: &[Event]) -> WaitRead {
             id: current.record.wait_id.clone(),
             source: current.record.source.clone(),
             recorded_at: current.recorded_at.to_string(),
+            harness_session: current.record.harness_session.clone(),
             activity_hook: current.record.activity_hook,
             items,
             ended_at,

@@ -6,7 +6,19 @@
 //!   `wait_ended{replaced}`, so the log reads in order.
 //! - `clear` ends the wait in effect with `wait_ended{cleared}`; with none in
 //!   effect it writes nothing and exits 0.
-//! - `show` prints the read, `koto_session_reader::waits::read`.
+//! - `show` prints the read, `koto_session_reader::waits::read`, by session
+//!   name or, with `--harness-session`, through the pointer on that harness
+//!   session's root anchor.
+//! - `touch` (hidden) is the tool-call hook's end: it follows the pointer,
+//!   ends the wait it names as `activity` when that wait is still in effect
+//!   and was recorded in the harness session given, and removes the flag.
+//!
+//! A wait recorded while `KOTO_ANCHOR` names an anchor carries that harness
+//! session's id. Recording then writes, in this order, the record, the
+//! pointer `koto/wait/pointer` on the root anchor (`anchor-<id>`, never a
+//! successor), and the flag file `<koto home>/waits/<id>` the hook tests
+//! (DESIGN-declared-waits.md, Decision 2). An id failing
+//! [`anchor::valid_token`] writes neither the pointer nor the flag.
 //!
 //! `set` and `clear` print the read as it stands after their write. Neither
 //! counts as the session working: the read ends a wait, reason `activity`,
@@ -19,7 +31,14 @@
 use clap::{Subcommand, ValueEnum};
 use sha2::{Digest, Sha256};
 
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use crate::decisions::chain::{session_presence, Presence};
 use crate::engine::types::{now_iso8601, Event, EventPayload, WaitEnded, WaitRecorded};
+use crate::session::anchor;
+use crate::session::context::ContextStore;
+use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
 use crate::session::SessionBackend;
 use koto_session_reader::waits::{self, ActivityHook, WaitEndReason, WaitItem, WaitSource};
 
@@ -56,11 +75,30 @@ pub enum WaitCommand {
     /// Read the session's wait: whether it is armed, why, and the wait itself
     Show {
         /// Session name
-        name: String,
+        name: Option<String>,
+
+        /// Read the wait the harness session with this id most recently
+        /// recorded, through the pointer on its root anchor
+        #[arg(
+            long = "harness-session",
+            value_name = "ID",
+            conflicts_with = "name",
+            required_unless_present = "name"
+        )]
+        harness_session: Option<String>,
 
         /// Output format
         #[arg(long, value_enum, default_value = "v1")]
         format: ReadFormat,
+    },
+
+    /// End, as activity, the wait the harness session recorded, and remove
+    /// its flag file; run by the tool-call hook, always exits 0
+    #[command(hide = true)]
+    Touch {
+        /// The harness session's id
+        #[arg(long = "harness-session", value_name = "ID")]
+        harness_session: String,
     },
 }
 
@@ -68,8 +106,218 @@ pub fn handle(backend: &crate::session::Backend, command: WaitCommand) -> anyhow
     match command {
         WaitCommand::Set { name, items } => handle_set(backend, &name, &items),
         WaitCommand::Clear { name } => handle_clear(backend, &name),
-        WaitCommand::Show { name, format: _ } => handle_show(backend, &name),
+        WaitCommand::Show {
+            harness_session: Some(id),
+            ..
+        } => handle_show_harness(backend, &id),
+        WaitCommand::Show { name, .. } => handle_show(backend, name.as_deref().unwrap_or("")),
+        WaitCommand::Touch { harness_session } => {
+            handle_touch(backend, &harness_session);
+            Ok(())
+        }
     }
+}
+
+/// The context key on a root anchor naming the wait its harness session
+/// most recently recorded.
+pub const POINTER_KEY: &str = "koto/wait/pointer";
+
+/// The directory under the koto home holding the flag and stamp files.
+const WAITS_DIR: &str = "waits";
+
+/// The suffix of the stamp file the hook writes on a koto shell call.
+const STAMP_SUFFIX: &str = ".hook";
+
+/// How recent a stamp must be for a record to read `activity_hook: seen`.
+const STAMP_FRESH: Duration = Duration::from_secs(60);
+
+/// The pointer's body: the waiting session and the sequence number of its
+/// `wait_recorded` event.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Pointer {
+    v: u32,
+    session: String,
+    seq: u64,
+}
+
+/// The harness id `KOTO_ANCHOR` names: the root anchor's name without its
+/// `anchor-` prefix, when it passes [`anchor::valid_token`].
+fn harness_from_env() -> Option<String> {
+    let named = anchor::anchor_from_env()?;
+    let id = anchor::family_base(&named).strip_prefix(anchor::ANCHOR_PREFIX)?;
+    anchor::valid_token(id).then(|| id.to_string())
+}
+
+/// `<koto home>/waits`, when the koto home resolves.
+fn waits_dir() -> Option<PathBuf> {
+    crate::koto_home::koto_home().map(|home| home.join(WAITS_DIR))
+}
+
+/// The flag file for harness id `id`. Only called with a valid id.
+fn flag_path(id: &str) -> Option<PathBuf> {
+    waits_dir().map(|dir| dir.join(id))
+}
+
+/// Whether the hook stamped harness id `id` within [`STAMP_FRESH`].
+fn hook_seen(id: &str) -> ActivityHook {
+    let fresh = waits_dir()
+        .and_then(|dir| std::fs::symlink_metadata(dir.join(format!("{id}{STAMP_SUFFIX}"))).ok())
+        .filter(|m| m.is_file())
+        .and_then(|m| m.modified().ok())
+        .is_some_and(|at| {
+            SystemTime::now()
+                .duration_since(at)
+                .map(|age| age <= STAMP_FRESH)
+                .unwrap_or(true)
+        });
+    if fresh {
+        ActivityHook::Seen
+    } else {
+        ActivityHook::Unseen
+    }
+}
+
+/// Create the flag file for `id`: its directory 0700, the file 0600, never
+/// through a symlink. A symlink planted at the flag's path is removed, not
+/// followed. Best effort: a flag that can't be written only means the hook
+/// path doesn't fire.
+#[cfg(unix)]
+fn write_flag(id: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let Some(dir) = waits_dir() else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.file_type().is_dir() => {
+            if m.permissions().mode() & 0o777 != 0o700 {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Ok(_) => {
+            return Err(std::io::Error::other(
+                "the waits directory is not a directory",
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                crate::koto_home::ensure_private_root(parent)?;
+            }
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    let path = dir.join(id);
+    let open = |create_new: bool| {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        if create_new {
+            o.create_new(true);
+        } else {
+            o.create(true);
+        }
+        o.open(&path)
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if !m.file_type().is_file() => {
+            std::fs::remove_file(&path)?;
+            open(true).map(drop)
+        }
+        _ => open(false).map(drop),
+    }
+}
+
+#[cfg(not(unix))]
+fn write_flag(_id: &str) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Remove the flag file for `id`, if there is one.
+fn remove_flag(id: &str) {
+    if let Some(path) = flag_path(id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Write the pointer on `anchor-<id>` naming `session`'s wait record at
+/// `seq`, through koto's writer. Nothing is written when the root isn't an
+/// anchor in this store.
+fn write_pointer(
+    backend: &crate::session::Backend,
+    id: &str,
+    session: &str,
+    seq: u64,
+) -> anyhow::Result<()> {
+    let root = anchor::anchor_name(id);
+    anyhow::ensure!(
+        anchor::is_anchor(backend, &root),
+        "'{root}' is not an anchor in this store"
+    );
+    let body = serde_json::to_vec(&Pointer {
+        v: 1,
+        session: session.to_string(),
+        seq,
+    })?;
+    backend.add_with_writer(&root, POINTER_KEY, &body, WRITER_KOTO)?;
+    append_to_session_best_effort(
+        backend,
+        &root,
+        &added_event(POINTER_KEY, &body, WRITER_KOTO),
+    );
+    Ok(())
+}
+
+/// What the pointer on `anchor-<id>` says.
+enum PointerRead {
+    /// The root anchor isn't in the store, or isn't an anchor.
+    NoAnchor,
+    /// The store couldn't be read to tell.
+    Unreadable(String),
+    /// The anchor holds no pointer.
+    None,
+    Found(Pointer),
+}
+
+fn read_pointer(backend: &crate::session::Backend, id: &str) -> PointerRead {
+    let root = anchor::anchor_name(id);
+    match session_presence(backend, &root) {
+        Presence::Absent => return PointerRead::NoAnchor,
+        Presence::Unreadable => {
+            return PointerRead::Unreadable(format!("the store could not be read for '{root}'"))
+        }
+        Presence::Present => {}
+    }
+    if !anchor::is_anchor(backend, &root) {
+        return PointerRead::NoAnchor;
+    }
+    if !backend.ctx_exists(&root, POINTER_KEY) {
+        return PointerRead::None;
+    }
+    let bytes = match backend.get(&root, POINTER_KEY) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return PointerRead::Unreadable(format!(
+                "the pointer on '{root}' could not be read: {e}"
+            ))
+        }
+    };
+    match serde_json::from_slice::<Pointer>(&bytes) {
+        Ok(p) if crate::discover::validate_workflow_name(&p.session).is_ok() => {
+            PointerRead::Found(p)
+        }
+        _ => PointerRead::Unreadable(format!("the pointer on '{root}' is malformed")),
+    }
+}
+
+/// The wait record at `seq` in `events`, when it was recorded in harness
+/// session `id`.
+fn pointed_record<'e>(events: &'e [Event], seq: u64, id: &str) -> Option<&'e WaitRecorded> {
+    events
+        .iter()
+        .find(|e| e.seq == seq)
+        .and_then(|e| match &e.payload {
+            EventPayload::WaitRecorded(r) if r.harness_session.as_deref() == Some(id) => Some(r),
+            _ => None,
+        })
 }
 
 /// A caller error in `set`'s input: exit 2, nothing written.
@@ -167,16 +415,50 @@ fn handle_set(
             }),
         );
     }
+    let harness = harness_from_env();
+    let previous_harness = waits::current_wait(&events)
+        .filter(|c| c.in_effect())
+        .and_then(|c| c.record.harness_session.clone());
     let now = now_iso8601();
+    let wait_id = new_wait_id(name, &events, &now);
     let record = WaitRecorded {
-        wait_id: new_wait_id(name, &events, &now),
+        wait_id: wait_id.clone(),
         source: WaitSource::Declared,
         items,
-        harness_session: None,
-        activity_hook: ActivityHook::Unseen,
+        harness_session: harness.clone(),
+        activity_hook: harness
+            .as_deref()
+            .map(hook_seen)
+            .unwrap_or(ActivityHook::Unseen),
     };
     append(backend, name, &EventPayload::WaitRecorded(record));
-    print_read(name, &read_log(backend, name))
+    let events = read_log(backend, name);
+    // A replaced wait recorded in another harness session no longer has
+    // anything for that session's hook to end.
+    if let Some(old) = previous_harness.filter(|old| Some(old) != harness.as_ref()) {
+        if anchor::valid_token(&old) {
+            remove_flag(&old);
+        }
+    }
+    if let Some(id) = harness {
+        let seq = events.iter().rev().find_map(|e| match &e.payload {
+            EventPayload::WaitRecorded(r) if r.wait_id == wait_id => Some(e.seq),
+            _ => None,
+        });
+        // The record, then the pointer, then the flag: a flag never points
+        // the hook at a wait the pointer doesn't name.
+        let pointed = seq.map(|seq| write_pointer(backend, &id, name, seq));
+        match pointed {
+            Some(Ok(())) => {
+                if let Err(e) = write_flag(&id) {
+                    eprintln!("warning: the wait's flag file was not written: {e}");
+                }
+            }
+            Some(Err(e)) => eprintln!("warning: the wait's pointer was not written: {e}"),
+            None => {}
+        }
+    }
+    print_read(name, &events)
 }
 
 fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result<()> {
@@ -192,9 +474,102 @@ fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result
             reason: WaitEndReason::Cleared,
         }),
     );
+    if let Some(id) = current
+        .record
+        .harness_session
+        .as_deref()
+        .filter(|id| anchor::valid_token(id))
+    {
+        remove_flag(id);
+    }
     print_read(name, &read_log(backend, name))
 }
 
 fn handle_show(backend: &crate::session::Backend, name: &str) -> anyhow::Result<()> {
     print_read(name, &read_log(backend, name))
+}
+
+/// `show --harness-session <id>`: the read of the session the pointer on
+/// `anchor-<id>` names, checked against the record it points at.
+fn handle_show_harness(backend: &crate::session::Backend, id: &str) -> anyhow::Result<()> {
+    if !anchor::valid_token(id) {
+        ReadRefusal::NoAnchor.emit(&format!(
+            "no anchor for harness session '{}': the id must match ^[A-Za-z0-9_-]{{1,128}}$",
+            anchor::named_preview(id)
+        ));
+    }
+    let pointer = match read_pointer(backend, id) {
+        PointerRead::NoAnchor => ReadRefusal::NoAnchor.emit(&format!(
+            "no anchor for harness session '{id}' ('{}')",
+            anchor::anchor_name(id)
+        )),
+        PointerRead::Unreadable(message) => ReadRefusal::StoreUnreadable.emit(&message),
+        PointerRead::None => {
+            let mut read = serde_json::to_value(waits::read("", &[]))?;
+            read["session"] = serde_json::Value::Null;
+            println!("{}", serde_json::to_string(&read)?);
+            return Ok(());
+        }
+        PointerRead::Found(p) => p,
+    };
+    let events = match backend.read_events(&pointer.session) {
+        Ok((_, events)) => events,
+        Err(e) => ReadRefusal::StoreUnreadable.emit(&format!(
+            "the pointer for harness session '{id}' names '{}', whose log could not be read: {e}",
+            pointer.session
+        )),
+    };
+    if pointed_record(&events, pointer.seq, id).is_none() {
+        ReadRefusal::StoreUnreadable.emit(&format!(
+            "the pointer for harness session '{id}' names event {} of '{}', which is not a wait \
+             recorded in that harness session",
+            pointer.seq, pointer.session
+        ));
+    }
+    print_read(&pointer.session, &events)
+}
+
+/// `touch --harness-session <id>`: end the pointed wait as `activity` when
+/// it is the session's wait in effect and was recorded in harness session
+/// `id`, then remove the flag. Prints nothing and never fails: the hook
+/// runs it on every tool call while the flag is there, so the flag goes on
+/// every exit and a broken store can't keep the hook calling koto.
+fn handle_touch(backend: &crate::session::Backend, id: &str) {
+    if !anchor::valid_token(id) {
+        return;
+    }
+    let Some(flag) = flag_path(id) else {
+        return;
+    };
+    if std::fs::symlink_metadata(&flag).is_err() {
+        return;
+    }
+    end_pointed_wait(backend, id);
+    let _ = std::fs::remove_file(&flag);
+}
+
+fn end_pointed_wait(backend: &crate::session::Backend, id: &str) {
+    let PointerRead::Found(pointer) = read_pointer(backend, id) else {
+        return;
+    };
+    let Ok((_, events)) = backend.read_events(&pointer.session) else {
+        return;
+    };
+    let Some(current) = waits::current_wait(&events) else {
+        return;
+    };
+    if current.seq != pointer.seq
+        || !current.in_effect()
+        || current.record.harness_session.as_deref() != Some(id)
+    {
+        return;
+    }
+    let _ = backend.append_event(
+        &pointer.session,
+        &EventPayload::WaitEnded(WaitEnded {
+            wait_id: current.record.wait_id.clone(),
+            reason: WaitEndReason::Activity,
+        }),
+        &now_iso8601(),
+    );
 }
