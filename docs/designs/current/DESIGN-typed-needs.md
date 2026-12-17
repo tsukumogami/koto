@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Planned
+status: Current
 problem: |
   koto's only record of what a session wants from a person is an `escalate`
   question whose options are packet labels with no meaning, and every open
@@ -41,7 +41,7 @@ decision_provenance: inline-resolved
 
 ## Status
 
-Planned
+Current
 
 ## Context and Problem Statement
 

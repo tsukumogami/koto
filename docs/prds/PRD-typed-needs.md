@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: In Progress
+status: Done
 problem: |
   A koto session that wants something from the owner can only raise a
   question, so an answer owed, an action, a check of an assumption and a
@@ -22,7 +22,7 @@ absorbed:
 
 ## Status
 
-In Progress
+Done
 
 Absorbed [BRIEF-typed-needs](docs/briefs/BRIEF-typed-needs.md); carried in Absorbed Brief.
 
@@ -424,6 +424,6 @@ Compatibility:
 
 ## Downstream Artifacts
 
-- `docs/designs/DESIGN-typed-needs.md` (planned): how the kinds, options and
+- `docs/designs/current/DESIGN-typed-needs.md` (planned): how the kinds, options and
   meanings are stored, the read-back surface for a session with no
   workflow, and how the gate and the limit filter by kind.
