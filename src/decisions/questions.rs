@@ -55,12 +55,13 @@ pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
 pub const PERSON_LIMIT: usize = 20;
 
 pub use koto_session_reader::decisions::questions::{
-    addressed_to, addressees, destination_kept, destination_ok, gone_question_answer,
-    history_labels, identity, is_lifecycle, is_question, label, label_of, lifecycle_rule, may_pass,
-    need_of, person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of,
-    resolve, sequence_of, settle_basis, standing_kind, unsettleable, verified_held,
-    verified_person, waits_on_session, writer_of, Anomaly, Judged, QuestionHost, RaiserTree,
-    Resolution, Runs, ROUTED_ON_TREE,
+    addressed_to, addressees, counts_as_question, destination_kept, destination_ok,
+    gone_question_answer, history_labels, identity, is_lifecycle, is_question, label, label_of,
+    lifecycle_rule, may_pass, meaning_of, need_kind_of, need_of, options_of, person_handle,
+    person_in_effect, question_of, raised_by, reasons, recipient_of, resolve, sequence_of,
+    settle_basis, standing_kind, unsettleable, verified_held, verified_person, waits_on_session,
+    writer_of, Anomaly, Judged, NeedOption, QuestionHost, RaiserTree, Resolution, Runs,
+    ROUTED_ON_TREE,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
@@ -547,7 +548,17 @@ fn element(b: &DecisionBody, history: &[Recipient]) -> Value {
     if let Some(state) = subject_str(b, "state") {
         e["state"] = json!(state);
     }
+    add_need_fields(&mut e, b);
     e
+}
+
+/// Add a question's need kind (`ask` for one raised without it) and, when
+/// it offers them, its options to a read's element for it.
+pub(crate) fn add_need_fields(e: &mut Value, b: &DecisionBody) {
+    e["need_kind"] = json!(need_kind_of(b));
+    if let Some(options) = options_of(b) {
+        e["options"] = Value::Array(options.iter().map(NeedOption::to_json).collect());
+    }
 }
 
 /// `koto decisions open --person <handle>`: every open question in the
@@ -747,14 +758,25 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
                 super::prompt::REMOTE_READING
             });
         }
-        out.push(json!({
+        let mut element = json!({
             "identity": identity(q),
             "session": q.session.name,
             "id": q.id,
             "question": subject_str(q, "question"),
             "state": "answered",
             "answer": answer_json,
-        }));
+            "need_kind": need_kind_of(q),
+        });
+        // The option the answer chose and the meaning the need gives it,
+        // read from the need for the recorded label, never from the
+        // answer's own copy.
+        if let Some(option) = subject_str(answer, "option") {
+            if let Some(meaning) = meaning_of(q, option) {
+                element["option"] = json!(option);
+                element["meaning"] = json!(meaning);
+            }
+        }
+        out.push(element);
     }
     (!out.is_empty()).then_some(Value::Array(out))
 }

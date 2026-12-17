@@ -1734,7 +1734,7 @@ fn item(
         .and_then(|t| now.duration_since(t).ok())
         .map_or(0, |d| d.as_secs());
     let question = subject_str(b, "text").or_else(|| subject_str(b, "question"));
-    json!({
+    let mut item = json!({
         "identity": identity(b),
         "question": question,
         "raised_by": b.session.name,
@@ -1746,7 +1746,11 @@ fn item(
         "key": subject_str(b, "key"),
         "links": Value::Array(Vec::new()),
         "anomalies": c.anomalies,
-    })
+    });
+    // The need's kind and options, added beside the item's own `kind`,
+    // which keeps meaning the question's lifecycle state.
+    crate::decisions::questions::add_need_fields(&mut item, b);
+    item
 }
 
 /// Whether the session `node` names has ended: a workflow that was

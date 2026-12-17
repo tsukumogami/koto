@@ -64,6 +64,12 @@ pub struct RecordArgs {
     /// The harness's identifier for the tool call that recorded it
     #[arg(long = "tool-call")]
     pub tool_call: Option<String>,
+    /// With --kind escalate, a typed need: a JSON file holding
+    /// {"need_kind": ask|action|check|review, "options": [{"label",
+    /// "meaning", "description"?}]}, or standard input when the path is -.
+    /// koto writes the question content from it
+    #[arg(long = "need-file", value_name = "PATH")]
+    pub need_file: Option<std::path::PathBuf>,
 }
 
 impl RecordArgs {
@@ -81,6 +87,7 @@ impl RecordArgs {
             || !self.evidence.is_empty()
             || self.reason.is_some()
             || self.tool_call.is_some()
+            || self.need_file.is_some()
     }
 }
 
@@ -527,6 +534,22 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             ),
         );
     }
+    let need = args.need_file.as_deref().map(|path| {
+        if kind != "escalate" {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "need_file",
+                    format!(
+                        "--need-file goes with --kind escalate; a '{kind}' decision takes no need"
+                    ),
+                ),
+            );
+        }
+        read_need_file(path)
+            .and_then(|bytes| body::parse_need(&bytes))
+            .unwrap_or_else(|e| refuse(COMMAND, &e))
+    });
     let req = Request {
         kind,
         outcome: args.outcome.clone().unwrap_or_default(),
@@ -535,6 +558,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         evidence: args.evidence.clone(),
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
+        need,
     };
     // A raise with no recipient is routed to the raiser's live owner once
     // the session is known; its other fields are checked now, as with one.
@@ -589,11 +613,63 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             COMMAND,
             "subject.recipient",
         );
+        // A need is raised to a person; one routed to a session or an
+        // anchor because it named no recipient is refused before anything
+        // is written.
+        if subject.contains_key("need_kind")
+            && !matches!(
+                crate::decisions::body::Recipient::parse(&routed.recipient),
+                crate::decisions::body::Recipient::Person(_)
+            )
+        {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "subject.recipient",
+                    format!(
+                        "a need with a kind and options is raised to a person, and this one \
+                         would wait on '{}': name its recipient as person:<handle>",
+                        routed.recipient
+                    ),
+                ),
+            );
+        }
         subject.insert(
             "recipient".to_string(),
             serde_json::Value::String(routed.recipient),
         );
     }
+    // A typed need's question content is written by koto from the need, and
+    // the escalate carries its hash, so the existing prompt and typed answer
+    // routes check a person's answer against the need's own options and the
+    // attested content digest covers every meaning.
+    let need_content = match (
+        subject.get("question").and_then(serde_json::Value::as_str),
+        subject.get("options").and_then(serde_json::Value::as_array),
+    ) {
+        (Some(q), Some(options)) if req.kind == "escalate" => {
+            let bytes = body::need_content(q, options);
+            if bytes.len() > packets::MAX_PACKET_BYTES {
+                refuse(
+                    COMMAND,
+                    &DecisionError::invalid(
+                        "need_file",
+                        format!(
+                            "the question content built from the need is larger than the 16 \
+                             KiB cap ({} bytes)",
+                            packets::MAX_PACKET_BYTES
+                        ),
+                    ),
+                );
+            }
+            subject.insert(
+                "packet".to_string(),
+                serde_json::Value::String(packets::hash(&bytes)),
+            );
+            Some(bytes)
+        }
+        _ => None,
+    };
 
     let flags = Flags {
         by: args.by.clone(),
@@ -684,6 +760,25 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         })
     })
     .unwrap_or_else(|e| refuse(COMMAND, &e));
+
+    // The need's question content, written once the escalate holds its
+    // hash. A content write that fails leaves the question raised without
+    // it: the same bytes can still be written with `decisions content
+    // write`, and a person's answer is refused until they are.
+    if let Some(bytes) = &need_content {
+        let packet = written
+            .subject
+            .get("packet")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if let Err(e) = packets::write(backend, name, &written.id, packet, bytes) {
+            eprintln!(
+                "warning: need {} is recorded, but koto couldn't write its question content, \
+                 so a person's answer to it is refused until the content is written: {}",
+                written.id, e.message
+            );
+        }
+    }
 
     // A question waits on its recipient now: ring it, after the write.
     if written.kind == "escalate" {
@@ -1110,6 +1205,7 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
         evidence: args.evidence.clone(),
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
+        need: None,
     };
     let subject = body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e));
     let basis = body::parse_basis(&req.basis).unwrap_or_else(|e| refuse(COMMAND, &e));
@@ -1630,6 +1726,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         evidence: args.evidence.clone(),
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
+        need: None,
     };
     let mut subject = body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e));
     if given_text
@@ -1749,6 +1846,60 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                 ),
             ),
         );
+    }
+    // A need with options is settled by option only: free text can't say
+    // which meaning the person chose. Refused before any evidence is read,
+    // so nothing is written and the need stays open.
+    let need_options = crate::decisions::questions::options_of(&question);
+    if let Some(options) = &need_options {
+        let labels = || {
+            options
+                .iter()
+                .map(|o| format!("'{}'", o.label))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let free_text = if args.words.is_some() {
+            Some("--words")
+        } else if args.words_file.is_some() {
+            Some("--words-file")
+        } else if !person && outcome == "answered" {
+            Some("a session's --text")
+        } else {
+            None
+        };
+        if let Some(how) = free_text {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "option",
+                    format!(
+                        "decision {id} in '{name}' is a need with options, settled by option \
+                         only, so {how} answer isn't taken: a person picks one of {} through \
+                         --prompt or --typed with --option",
+                        labels()
+                    ),
+                ),
+            );
+        }
+        if let Some(o) = &args.option {
+            if !options.iter().any(|x| &x.label == o) {
+                refuse(
+                    COMMAND,
+                    &DecisionError::invalid(
+                        "option",
+                        format!(
+                            "decision {id} in '{name}' offers no option '{}'; it offers {}",
+                            o.chars()
+                                .filter(|c| !c.is_control())
+                                .take(64)
+                                .collect::<String>(),
+                            labels()
+                        ),
+                    ),
+                );
+            }
+        }
     }
     // The question's label rides on every answer recorded for it, copied
     // from the question and never from the caller, so the precedent read
@@ -1945,6 +2096,37 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         Some(t.verified(&found))
     });
 
+    // A person's answer to a need with options records the option it chose
+    // and the meaning the need gives it, copied from the need: no flag sets
+    // the meaning. `text` stays the label, so earlier readers see what they
+    // always saw.
+    if let (Some(options), Some(_)) = (&need_options, &verified) {
+        let chosen = subject
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let Some(o) = options.iter().find(|o| o.label == chosen) else {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "option",
+                    format!(
+                        "the person's reply isn't one of the options decision {id} in '{name}' \
+                         offers, and a need with options is settled by option only"
+                    ),
+                ),
+            );
+        };
+        subject.insert(
+            "option".to_string(),
+            serde_json::Value::String(o.label.clone()),
+        );
+        subject.insert(
+            "meaning".to_string(),
+            serde_json::Value::String(o.meaning.clone()),
+        );
+    }
     standing::settle(backend, &answerer);
     let stamp = standing::stamp(backend, &answerer).unwrap_or_else(|e| refuse(COMMAND, &e));
     let authority = decider::authority(
@@ -2477,6 +2659,50 @@ fn check_typed_open(
     Ok(())
 }
 
+/// A need file's bytes from `path`, or from standard input when it is `-`:
+/// only a regular file (a device or a FIFO could stall or exhaust the
+/// raise), and at most [`body::MAX_NEED_FILE_BYTES`] bytes, read with a hard
+/// cap one byte past it.
+fn read_need_file(path: &std::path::Path) -> Result<Vec<u8>, DecisionError> {
+    use std::io::Read;
+    let limit = body::MAX_NEED_FILE_BYTES as u64 + 1;
+    let fail = |m: String| DecisionError::invalid("need_file", m);
+    let mut bytes = Vec::new();
+    if path == std::path::Path::new("-") {
+        std::io::stdin()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| fail(format!("--need-file couldn't be read: {e}")))?;
+    } else {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options
+            .open(path)
+            .map_err(|e| fail(format!("--need-file couldn't be read: {e}")))?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(fail(
+                "--need-file reads a regular file, or standard input when the path is -"
+                    .to_string(),
+            ));
+        }
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| fail(format!("--need-file couldn't be read: {e}")))?;
+    }
+    if bytes.len() as u64 >= limit {
+        return Err(fail(format!(
+            "--need-file holds more than {} bytes",
+            body::MAX_NEED_FILE_BYTES
+        )));
+    }
+    Ok(bytes)
+}
+
 /// The person's words from `path`, or from standard input when it is `-`:
 /// at most [`body::MAX_REASON_BYTES`] bytes of UTF-8.
 fn read_words(path: &std::path::Path) -> Result<String, String> {
@@ -2620,6 +2846,7 @@ pub fn handle_readdress(
         evidence: args.evidence.clone(),
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
+        need: None,
     };
     let mut subject = body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e));
     let basis = body::parse_basis(&req.basis).unwrap_or_else(|e| refuse(COMMAND, &e));
