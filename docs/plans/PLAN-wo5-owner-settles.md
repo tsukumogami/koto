@@ -58,7 +58,9 @@ reviewed on its own.
 - [ ] Must deliver: `Observed::agent_signal()` with the `harness` and `anchor` return values (required by <<ISSUE:3>>).
 - [ ] Must deliver: `Decider::Person.program` and the `program` surface value in the reader crate, with the old-reader fixture (required by <<ISSUE:2>>, which counts and reports on them, and <<ISSUE:3>>, which writes them).
 
-**Dependencies**: None. This does not need koto PR 997.
+**Dependencies**: None
+
+**External**: none; this issue does not need koto pull request 997.
 
 ### Issue 2: refactor(decisions): split counting a person's answer from reporting who settled
 
@@ -77,7 +79,9 @@ reviewed on its own.
 - [ ] The existing test suite passes with no edits to existing assertions (`cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`), showing prompt and typed answers behave as before.
 - [ ] Must deliver: `counts_as_person` and `settled_by` public in the reader crate, usable from `src/cli/decisions.rs` (required by <<ISSUE:3>>).
 
-**Dependencies**: Blocked by <<ISSUE:1>> (the `program` field on the person decider). Also requires koto PR 997 (typed needs) merged.
+**Dependencies**: Blocked by <<ISSUE:1>>
+
+**External**: koto pull request 997 (typed needs) merged. It uses the `program` field on the person decider from Issue 1.
 
 ### Issue 3: feat(cli): add the program route to koto decisions answer
 
@@ -106,7 +110,9 @@ reviewed on its own.
 - [ ] Must deliver: the route's success output and a store holding a counted program answer, reusable as fixtures for the timing cases (required by <<ISSUE:5>>), and the final flag, refusal fields and success shape (required by <<ISSUE:6>>).
 - [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo test --test doc_names` pass.
 
-**Dependencies**: Blocked by <<ISSUE:1>>, <<ISSUE:2>>. Also needs koto pull request 997 (typed needs) merged.
+**Dependencies**: Blocked by <<ISSUE:1>>, <<ISSUE:2>>
+
+**External**: koto pull request 997 (typed needs) merged.
 
 ### Issue 4: feat(cli): let the raiser settle a need by option
 
@@ -128,7 +134,9 @@ reviewed on its own.
 - [ ] Must deliver: the settle's behavior, flags and refusals final, so the CLI guide and skills describe what ships (required by <<ISSUE:6>>).
 - [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo test --test doc_names` pass.
 
-**Dependencies**: Blocked by <<ISSUE:3>> (the option check, the meaning copy, the `typed-question` marker handling and the closed-need refusal it adds).
+**Dependencies**: Blocked by <<ISSUE:3>>
+
+It builds on Issue 3's option check, meaning copy, `typed-question` marker handling and closed-need refusal.
 
 ### Issue 5: test(decisions): bound the cost of an agent's settle and the program route
 
@@ -149,7 +157,9 @@ reviewed on its own.
 - [ ] `cargo test --release --test questions_cost` and `cargo test --test questions_cost` pass, and `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean.
 - [ ] The file's header comment lists the new cases and their bounds.
 
-**Dependencies**: Blocked by <<ISSUE:3>> (the program route), <<ISSUE:4>> (settle by option).
+**Dependencies**: Blocked by <<ISSUE:3>>, <<ISSUE:4>>
+
+It measures the program route (Issue 3) and the settle by option (Issue 4).
 
 ### Issue 6: docs(decisions): document the program route and update the koto skills
 
