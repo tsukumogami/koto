@@ -83,7 +83,27 @@ own session, and the neutrality and documentation work.
 
 ### Step 3: a program's lease and a reported activity keep a session interactive and lapse on time
 
-`lease`, `release` and `activity` with their periods, caps and future-time bound, all refused inside an agent session.
+**Goal**: A program outside any agent session holds a session interactive with `koto session mode lease`, renewing it on a timer and ending it with `--release`, and a caller reports that a person was active with `koto session mode activity` or as `--caller-active-at`/`--caller-active-label` on `get`. The read answers `because` `lease` or `activity` while either holds and falls back to the record once they lapse, with nothing running in between. None of these writes can be made from inside an agent session.
+
+**Acceptance Criteria**:
+
+- [ ] `lease <id> --holder window:main` then `get <id>` prints `"interactive":true,"because":"lease"` with one lease, holder `window:main`, kind `program`, `expires_at` 120 seconds after koto's clock; `--for 15` and `--for 900` are accepted, and `--for 14`, `--for 901` or a non-integer exit 2 with `invalid_value`.
+- [ ] A second `lease` by the same holder replaces its expiry (whether or not the old one had expired) and still shows one lease; `--release` removes it at once and is not recorded in `ended`; releasing a holder with no live lease exits 0 and changes nothing.
+- [ ] A program lease and the launch lease of the same name are separate: `lease --holder dispatch` and `lease --holder dispatch --release` act only on the program lease, and a live launch lease of holder `dispatch` is untouched.
+- [ ] With a program lease live past its expiry, the library read on an injected clock answers `because` `record` (or `no-record`) with `ended` holder the program, kind `program`, `how` `expired`, and writes nothing.
+- [ ] A seventeenth live holder on one anchor exits 2 with `invalid_value`; expired leases don't count toward the sixteen.
+- [ ] An agent's `set --mode auto` leaves program leases live: the read answers `because` `lease`, not `record`. With no lease live, a person's activity reported within the window still answers `because` `activity` after an agent's `auto`.
+- [ ] `activity <id> --at <t> --label <l>` keeps the latest report: an older one, or one more than 60 seconds ahead of koto's clock, is ignored and exits 0. `get` answers `because` `activity` within the window (900 seconds, or `--window`) and falls back once it passes; a person's `hand` record and a live lease still outrank it.
+- [ ] `get` with `--caller-active-at` and `--caller-active-label` (the two together or not at all) applies activity as `activity` would, alone or beside the five `--caller-*` record flags; on a runner id with no anchor the caller-only answer carries it too.
+- [ ] `lease`, `lease --release`, `activity`, and `get` with either `--caller-active-*` flag, run with `CLAUDE_CODE_SESSION_ID` set, exit 2 with `other_session` and change nothing.
+
+**Check**: In a scratch store, run `koto session mode lease <id> --holder window:main --for 15`, then `get <id>`, and see `"because":"lease"`; wait 16 seconds and `get` again, and see `"ended":{"holder":"window:main","kind":"program","how":"expired",...}`. Then `koto session mode activity <id> --at <now> --label tty` and see `"because":"activity"`. Then `cargo test session_mode` passes.
+
+**Dependencies**: Step 2
+
+**Files**: `src/session/mode.rs`, `src/session/mode/tests.rs`, `src/cli/session_mode.rs`, `src/cli/store_guard.rs`, `tests/session_mode_test.rs`
+
+Notes from step 2: `write_locked` takes a change returning `Reach` (end launch leases across the chain or not); `ModeFile::settle`, `take_launch_lease`, `refuse_inside`, `parse_time` and `CALLER_AHEAD_SECS` are there to reuse. Leases are already compared by (kind, holder) in `take_launch_lease`. Each new verb needs a classification in `src/cli/store_guard.rs` and an entry in its unguarded list, or `store_guard`'s test fails.
 
 ### Step 4: a person can set the mode from inside their own session
 
