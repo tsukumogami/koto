@@ -654,7 +654,8 @@ pub fn migrated_marker(prefix: &str) -> Option<std::path::PathBuf> {
 /// which refuse on an owed pointer instead of repairing it
 /// ([`owed_by`]), and for the reads, which write no pointer and nothing to
 /// the session they read, and which a caller may stop at a time cap before
-/// the migration's marker is written.
+/// the migration's marker is written, and for the `session anchor` verbs,
+/// which hooks run on a time budget the migration can exceed.
 static SKIP_ENSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Keep [`ensure`] from running in this process.
@@ -663,8 +664,8 @@ pub fn skip_ensure() {
 }
 
 /// The ensure step, run once per process at the start of every command
-/// under the cloud backend, except raise, pass-up and the reads
-/// ([`skip_ensure`]):
+/// under the cloud backend, except raise, pass-up, the reads and the
+/// `session anchor` verbs ([`skip_ensure`]):
 /// the store migration when this workspace hasn't run it ([`migrate`]),
 /// then a repair of every owed pointer of an anchor in this workspace
 /// ([`write_pointer`] for each anchor with a mark whose key ends in this
@@ -716,14 +717,22 @@ pub struct Migration {
     pub failed: Vec<String>,
 }
 
+/// How long the migration waits for one dispatcher's listing before it
+/// leaves that dispatcher's pointers to the create-only PUT.
+const MIGRATION_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The store migration: once per workspace, write the children pointer
 /// for every anchor in this workspace's local store whose record names a
 /// dispatcher, so anchors created before koto wrote pointers are in the
 /// tree without running anything themselves.
 ///
-/// Every write is the create-only [`write_pointer`], so a pointer already
-/// there is left as it is and a second run writes nothing new; a write
-/// that fails is left owed for the ensure step. The workspace's marker
+/// It first lists, once per dispatcher, the pointers already in the
+/// bucket, and puts none of those, so a run cut off before its marker
+/// resumes with only the pointers still missing and pays no refused
+/// create-only PUT for the rest. Every write is the create-only
+/// [`write_pointer`], so a pointer already there is left as it is and a
+/// second run writes nothing new; a write that fails is left owed for the
+/// ensure step. The workspace's marker
 /// ([`migrated_marker`]) is written once every anchor has been tried, and
 /// a run with the marker there does nothing. Anchors with no dispatcher
 /// get no pointer. With no koto root and no anchor taken, nothing is
@@ -755,18 +764,50 @@ pub fn migrate(backend: &Backend) -> Migration {
         .unwrap_or_default();
     names.sort();
     let prefix = cloud.workspace_prefix().to_string();
+    let mut taken: Vec<(String, Option<String>)> = Vec::new();
     for name in names {
         let Ok((header, events)) = backend.read_events_local(&name) else {
             continue;
         };
-        if header.session_kind() != crate::engine::types::SessionKind::Anchor
-            || current(&events).is_none()
-        {
+        if header.session_kind() != crate::engine::types::SessionKind::Anchor {
             continue;
         }
+        let Some(record) = current(&events) else {
+            continue;
+        };
         // The local store holds every workspace's sessions; this run takes
-        // only the anchors whose home is this workspace's prefix.
-        if cloud.home(&name) != prefix {
+        // only the anchors whose home is this workspace's prefix. The
+        // local check comes first: settling another workspace's anchor
+        // through `home` costs a listing each.
+        if !cloud.may_be_home_here(&name) || cloud.home(&name) != prefix {
+            continue;
+        }
+        let key = pointer_key(record.prefix_or(&prefix), &record.name, &prefix, &name);
+        taken.push((name, key));
+    }
+    // The pointers already in the bucket, read with one listing per
+    // dispatcher this workspace's anchors name, so a pointer an earlier
+    // run (one cut off before it left the marker, say) or the anchor's own
+    // open wrote costs no create-only PUT and its refusal (koto#985). A
+    // listing that fails leaves its pointers to the PUT, as before.
+    let mut there: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut listed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for key in taken.iter().filter_map(|(_, k)| k.as_deref()) {
+        let Some((dir, _)) = key.rsplit_once('/') else {
+            continue;
+        };
+        let dir = format!("{dir}/");
+        if !listed.insert(dir.clone()) {
+            continue;
+        }
+        if let Ok(found) = cloud.fleet_list_within(&dir, MIGRATION_LIST_WAIT) {
+            there.extend(found.into_iter().map(|l| l.key));
+        }
+    }
+    for (name, key) in taken {
+        if key.as_ref().is_some_and(|k| there.contains(k)) {
+            owed::clear(&name);
+            out.present.push(name);
             continue;
         }
         match write_pointer(backend, &name) {

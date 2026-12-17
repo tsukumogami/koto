@@ -2988,6 +2988,11 @@ fn run_command(app: App) -> Result<()> {
     // marker landed, so every later read in that workspace paid for the
     // whole migration again. The next cloud command in that workspace
     // outside this list runs it, `koto status` included.
+    //
+    // Nor does it run for the anchor verbs, which hooks call on a budget:
+    // a start hook's open is often a new workspace's first koto command,
+    // and the workspace's migration then took over 20 seconds on a cloud
+    // store (koto#985). The open still writes its own anchor's pointer.
     let skip = match &app.command {
         Command::Decisions {
             subcommand: DecisionsSubcommand::Record { decision, .. },
@@ -3012,7 +3017,8 @@ fn run_command(app: App) -> Result<()> {
             subcommand:
                 SessionCommand::Chain { .. }
                 | SessionCommand::Identity { .. }
-                | SessionCommand::Origin { .. },
+                | SessionCommand::Origin { .. }
+                | SessionCommand::Anchor { .. },
         } => true,
         Command::Context {
             subcommand:
@@ -3630,6 +3636,27 @@ fn run_command(app: App) -> Result<()> {
                 Err(e) => session::refuse_list_steps(&format!("{e:#}"), EXIT_INFRASTRUCTURE),
             }
         }
+        // A close that can't open the store still answers for a harness
+        // session with no anchor on this host (koto#985).
+        Command::Session {
+            subcommand:
+                SessionCommand::Anchor {
+                    action:
+                        session_anchor::AnchorCommand::Close {
+                            key,
+                            harness_session,
+                        },
+                },
+        } => match build_backend() {
+            Ok(backend) => session_anchor::handle(
+                &backend,
+                session_anchor::AnchorCommand::Close {
+                    key,
+                    harness_session,
+                },
+            ),
+            Err(e) => session_anchor::close_without_store(&key, &harness_session, e),
+        },
         Command::Session { subcommand } => {
             let backend = build_backend()?;
             match subcommand {

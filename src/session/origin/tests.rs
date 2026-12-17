@@ -110,6 +110,7 @@ fn req(harness: &str, dispatched_by: Option<&str>) -> OpenRequest {
         workspace: None,
         transcript_path: None,
         authority: None,
+        pointer_prefix: None,
     }
 }
 
