@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Draft
+status: Accepted
 problem: |
   A stopped agent session looks the same from outside whatever it waits for,
   and koto records no wait at all: not what the session stopped on, not
@@ -20,7 +20,7 @@ upstream: docs/briefs/BRIEF-declared-waits.md
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
