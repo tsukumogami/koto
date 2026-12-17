@@ -620,14 +620,16 @@ pub mod owed {
 
     /// How long after its write a mark whose anchor doesn't exist is left
     /// alone. An open with a recorded dispatcher writes the anchor's mark
-    /// before it creates the anchor, and only local steps lie between the
-    /// two, so a mark this young with no anchor may be one an open is still
-    /// making; an older one is an orphan.
+    /// before it creates the anchor, with only local steps between the two,
+    /// and the koto-skills start hook cuts an open off after 20 seconds, so
+    /// a mark this young with no anchor may be one an open is still making;
+    /// an older one is an orphan.
     pub const CREATE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
     /// Whether `anchor`'s mark was written less than [`CREATE_GRACE`] ago.
-    /// A mark dated ahead of the clock counts as fresh, so it is kept until
-    /// the clock passes it.
+    /// A mark dated ahead of the clock by no more than [`CREATE_GRACE`]
+    /// counts as fresh; one further ahead is taken as stale, so a mark with
+    /// a bad time can't be kept indefinitely.
     pub fn is_fresh(anchor: &str) -> bool {
         let Some(modified) = path(anchor)
             .and_then(|p| std::fs::symlink_metadata(p).ok())
@@ -637,7 +639,7 @@ pub mod owed {
         };
         match std::time::SystemTime::now().duration_since(modified) {
             Ok(age) => age < CREATE_GRACE,
-            Err(_) => true,
+            Err(ahead) => ahead.duration() <= CREATE_GRACE,
         }
     }
 
@@ -696,8 +698,8 @@ pub fn skip_ensure() {
 /// there). A mark whose anchor doesn't exist is cleared, unless it is
 /// younger than [`owed::CREATE_GRACE`]: an open may be between writing it
 /// and creating the anchor. A write that fails again stays owed and prints
-/// nothing; the next command tries again. With nothing owed and the migration done, it
-/// makes no request.
+/// nothing; the next command tries again. With nothing owed and the
+/// migration done, it makes no request.
 pub fn ensure(backend: &Backend) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     if SKIP_ENSURE.load(std::sync::atomic::Ordering::Relaxed) {

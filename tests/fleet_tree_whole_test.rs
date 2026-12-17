@@ -636,7 +636,8 @@ fn an_ensure_between_the_mark_and_the_create_leaves_the_pointer_owed() {
 
 /// A mark whose anchor never appears is still taken as stale and cleared
 /// once it is older than the grace the ensure step gives an open between
-/// its mark and its create.
+/// its mark and its create, and so is one dated further ahead of the clock
+/// than that grace.
 #[test]
 fn an_orphaned_mark_past_the_grace_is_cleared() {
     let p = pair();
@@ -656,16 +657,26 @@ fn an_orphaned_mark_past_the_grace_is_cleared() {
     };
     let fresh = write_mark("anchor-fresh-orphan");
     let old = write_mark("anchor-old-orphan");
-    std::fs::File::options()
-        .write(true)
-        .open(&old)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(10 * 60))
-        .unwrap();
+    let future = write_mark("anchor-future-orphan");
+    let set_mtime = |path: &PathBuf, at: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    let now = std::time::SystemTime::now();
+    set_mtime(&old, now - Duration::from_secs(10 * 60));
+    set_mtime(&future, now + Duration::from_secs(10 * 60));
 
     let out = p.b.run(&["workflows"]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(!old.exists(), "a mark orphaned past the grace was kept");
+    assert!(
+        !future.exists(),
+        "a mark dated further ahead than the grace was kept"
+    );
     assert!(fresh.exists(), "a mark inside the grace was cleared");
 }
 
