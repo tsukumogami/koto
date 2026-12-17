@@ -35,7 +35,9 @@ person's own turn). koto checks the cited evidence against the harness
 session's transcript on the machine, refuses an unattended `--typed`, signs
 the answer with the machine's Ed25519 key under the
 `koto-answer-attestation` domains, and writes it into the aimed area of the
-`--in` session, which must exist and must not be the asker. The decider it
+`--in` session, which must exist and, for an `answered` answer, must not
+be the asker (the raiser's own `settled` or `withdrawn` is written in the
+raiser). The decider it
 records is `Person{handle, surface: "terminal", link, entering}`, where
 `entering` names the session, harness identifier and anchor koto observed.
 
@@ -116,7 +118,8 @@ reads built on them.
 Delegated to /decision.
 
 A person's answer today lives in the aimed area of the `--in` session,
-which must exist and must not be the asker, and counts only through
+which must exist and is never the asker for an `answered` answer, and
+counts only through
 `verified_person`. Research found that reads find an answer by the
 raiser's id in whichever session holds it, the raiser included, so the
 location doesn't change whether a read finds it. It does decide three
@@ -142,8 +145,9 @@ Key assumptions:
 
 The settlement goes into the aimed area of the raiser's own session, or of
 the newest session continuing it when a supersede has fenced the raiser,
-as the raiser's own settle already does. The rule that an answer is never
-recorded in the asker's session is relaxed for this route only. The entry
+where the raiser's own `settled` and `withdrawn` already go. The rule that
+an `answered` answer is never recorded in the asker's session is relaxed
+for this route only. The entry
 is an `answer` with outcome `answered`, aimed at the need, carrying the
 option label, the meaning copied from the need, the time koto took, and
 decider `Person{handle, surface: "program", program: "<name>", link: none,
@@ -258,13 +262,24 @@ Resolved inline.
 
 The program route is `koto decisions answer <raiser> <id> --by
 person:<handle> --program <name> --option <label>`. The answer handler
-already owns the per-question marker and closed-need refusal that keep one
-settlement per need (R6), the option check, the ring of the raiser and its
+already owns the `typed-question` marker it takes for a typed answer
+(this route and the raiser's settle take it too), the closed-need refusal,
+the option check, the ring of the raiser and its
 newest successor (R5), and the refusal codes for a missing argument or
 unknown id (R1). `--program` conflicts with `--prompt`, `--typed`, `--in`,
 `--text` and `--outcome`; `--option`, which today requires `--typed`, now
 requires `--typed` or `--program`. An older koto rejects the unknown flag
 as a usage error and writes nothing.
+
+One settlement per need (R6) also needs a rule across routes. Today a
+person's later answer replaces an earlier one and skips the closed-need
+refusal. For a need that carries options, the handler refuses a prompt or
+typed answer as closed once a settlement counts on this host, the same
+refusal a session's answer gets. Plain questions, which carry no options,
+keep the replacement rule. A repeat of the program call after it succeeded
+gets the same refusal, so a program that crashed after the write and
+retries learns the need is already settled, and `koto decisions raised`
+shows by whom.
 
 #### Alternatives Considered
 
@@ -272,6 +287,10 @@ as a usage error and writes nothing.
   author, but a second write path into the same aimed area would need its
   own marker and race handling to keep R6, and a second copy of the option
   and ring logic.
+- **Let a later prompt answer replace a program settlement.** Keeps the
+  prompt route unchanged, but two settlements of one need would both
+  stand on record and the option could change after the raiser acted on
+  it, which R6 rules out.
 - **A `program` value for the shared `--surface` flag.** `--surface`
   belongs to the decider flags several commands share; opening it would let
   `koto decisions record` write a `program` surface with none of this
@@ -290,9 +309,9 @@ answers, so `koto decisions raised` reports option and meaning from one
 pair of fields whoever settled. The decider stays the session decider koto
 resolves today, so the settled-by value is `session` (R9). The settle rule
 is unchanged except that a counted program answer is now an acceptable
-basis, since it counts as the person's (R5). The settle takes the same
-`typed-question <identity>` marker as the program route, in the same
-order, so the two can't both land (R6).
+basis, since it counts as the person's (R5). The settle, which takes no
+marker today, takes the same `typed-question <identity>` marker as the
+program route, in the same order, so the two can't both land (R6).
 
 The cost bound needs no new mechanism. The settle is already one
 invocation printing one JSON object of a few hundred bytes. The release
@@ -312,7 +331,7 @@ most 4 KiB, and the same cases time the program route (R12, R13).
 
 ### Decision 5: How the program's name is checked
 
-Resolved inline, as an implicit choice found while writing the
+Resolved inline. This was an implicit choice found while writing the
 architecture.
 
 #### Chosen: The label check typed needs applies to option labels, with a 128-byte cap
@@ -320,7 +339,11 @@ architecture.
 The name is 1 to 128 bytes of UTF-8 holding no C0 or C1 control
 character, no bidirectional override and no zero-width character (R4),
 which is the character rule typed needs applies to option labels, reused
-rather than restated. A failing name is refused on field `program`.
+rather than restated. The name check also refuses the line and paragraph
+separators (U+2028, U+2029), Unicode tag characters and a name that is all
+whitespace, where the label rule doesn't already. A failing name is
+refused on field `program`. The name is self-asserted: reads show it as a
+label the caller chose, never as proof of which program called.
 
 #### Alternatives Considered
 
@@ -337,7 +360,8 @@ decisions answer <raiser> <id> --by person:<handle> --program <name>
 signal. Otherwise it checks the need is open, waits on that handle and
 offers that label, takes the need's `typed-question` marker and the
 raiser's lock, appends a line to this host's `koto-verified-here` note, and
-writes an `answered` answer into the raiser's own aimed area with decider
+writes an `answered` answer into the aimed area of the raiser (or its
+newest successor past a supersede fence) with decider
 `Person{surface: "program", program: <name>}`, the label and its meaning.
 It rings the raiser and its newest successor.
 
@@ -406,9 +430,12 @@ already exists.
   takes the need's `typed-question` marker and the holder's lock, re-checks
   that no person or person-program settlement exists, appends the host
   note, writes the answer, and calls `ring_asker`. The three sites that
-  assume answers never sit in the asker's session get explicit handling:
-  the refusal at the top of the handler (skipped for this branch),
-  `holds_of`'s answer branch, and `gone_question_answer`.
+  assume an `answered` answer never sits in the asker's session each get
+  one change. The refusal at the top of the handler is skipped for this
+  branch. `holds_of` records no hold of the holder on itself: the holder is
+  kept by the person-answer hold the counted answer now gives it.
+  `gone_question_answer` treats a program answer recorded in the raiser as
+  it treats a reversal the raiser records, which goes with the raiser.
 - **Person decider field** (reader crate `decisions/decider.rs`).
   `Decider::Person` gains `program: Option<String>`, skipped when absent;
   `surface` takes the new value `program`, which only this branch writes.
@@ -431,9 +458,8 @@ already exists.
   accepted with `--outcome settled`; the settle takes the `typed-question`
   marker before the raiser's lock, checks the label, copies label and
   meaning, and keeps the session decider.
-- **Answers after a counted settlement.** A prompt or typed answer to a
-  need with options is refused as a closed need once a settlement counts
-  on this host. Plain questions keep today's replacement rule.
+- **Answers after a counted settlement** (`handle_answer`, person branch).
+  The closed-need refusal Decision 3 adds for needs with options.
 
 ### Key Interfaces
 
@@ -449,7 +475,8 @@ error object with exit 2: `field` is `harness` or `anchor` for an agent
 caller, `program` for a bad name, `option` for a label the need doesn't
 offer, `by` for a handle that doesn't match the recipient, and the closed,
 withdrawn, unknown-session and unknown-question codes the handler already
-uses.
+uses. A repeat of a call that already succeeded is refused as closed on
+field `id`.
 
 The stored decider for a program answer:
 
@@ -487,9 +514,13 @@ koto decisions answer <raiser> <id> --in <raiser> --outcome settled --basis <ses
    state, options and label.
 4. koto takes the `typed-question` marker, then the holder's lock, and
    re-checks that the need has no settlement.
-5. koto appends `(host, holder, body digest)` to the holder's
-   `koto-verified-here` note, then writes the answer into the holder's
-   aimed area, then releases the lock and marker.
+5. koto computes the answer's body, appends a `<session id> <decision
+   id> <seal>` line to the holder's `koto-verified-here` note (the same
+   format the prompt route writes, the seal binding the line to this host,
+   the session directory's name and the stored answer), then writes the
+   answer into the holder's aimed area, then releases the lock and marker.
+   The note sits outside everything sync carries, so under the cloud
+   backend it stays on this host while the entry syncs.
 6. koto rings the raiser's wake file and its newest successor's.
 7. The raiser's next tick, or any read, finds the answer by the raiser's
    id; the counting predicate admits it on this host, so the need reads
@@ -500,8 +531,9 @@ koto decisions answer <raiser> <id> --in <raiser> --outcome settled --basis <ses
 
 ## Implementation Approach
 
-Every phase lands in koto and starts only after koto pull request 997
-(typed needs) is merged. None needs a change in another repository.
+Every phase lands in koto, and none needs a change in another
+repository. Phase 1 uses nothing from koto pull request 997 (typed needs)
+and can start before it merges; phases 2 to 5 start after it merges.
 
 ### Phase 1: Agent-caller test and decider field
 
@@ -520,7 +552,8 @@ Deliverables:
 Introduce `counts_as_person` and `settled_by` in the reader crate and
 switch every counting and reporting site to them, with no new write path
 yet. Existing tests must pass unchanged, which shows the split doesn't
-move anything for prompt and typed answers.
+move anything for prompt and typed answers; the `program` branch of each is
+tested on hand-built store fixtures, since no command writes one yet.
 
 Deliverables:
 - reader crate `decisions/questions.rs`, `decisions/body.rs`
@@ -532,7 +565,9 @@ Deliverables:
 Add `--program` to `koto decisions answer` with its refusals, the holder
 resolution, the marker and lock, the host note line, the write and the
 ring; handle the three never-the-asker sites; refuse prompt and typed
-answers to a need with options once a settlement counts. Integration tests
+answers to a need with options once a settlement counts; make the raiser's
+settle take the `typed-question` marker, so the race between the route and
+the settle is closed in this phase. Integration tests
 for every PRD acceptance criterion on the route, including the race pairs
 and the previous-release read.
 
@@ -542,7 +577,7 @@ Deliverables:
 
 ### Phase 4: Settle by option and the cost cases
 
-Accept `--option` on the raiser's settle, take the marker, copy label and
+Accept `--option` on the raiser's settle, check the label, copy label and
 meaning. Add the two timing cases and the 4 KiB check to
 `tests/questions_cost.rs` for both the settle and the program route.
 
@@ -578,8 +613,14 @@ is new is that such a caller, outside an agent session, closes a need
 waiting on a person with no harness evidence: that is the feature, and the
 owner ruled for simplicity over strength. An agent that clears both
 signal variables passes the check, and its settlement reads as the owner's
-through a program. This is the residual risk; the CLI guide states it, and
-the refusal message doesn't name the variables. A process with direct file
+through a program. So does any agent whose environment lacks both signals
+without hiding anything: one under a harness that doesn't set
+`CLAUDE_CODE_SESSION_ID`, one in a sandbox, container or scrubbed shell
+that strips it, or one with no anchor where koto-skills isn't installed.
+The real boundary is "a caller that carries neither signal", and that is
+the residual risk, which the owner's ruling accepts and the CLI guide
+states in those terms. The refusal message not naming the variables is a
+courtesy, not a control: its `field` says which signal tripped. A process with direct file
 access could forge a host-note line or an entry, but it can already forge
 an unsigned prompt answer and its note the same way, so the route opens no
 new path.
@@ -591,9 +632,19 @@ shared `--surface` flag doesn't accept `program`, so no call can write a
 program answer that claims harness evidence. A name like "terminal" is
 shown only as the program's name.
 
+**What a program settlement unlocks.** A counted program answer is an
+accepted settle basis, so a forged one also lets the raiser settle its
+other `decision` needs with the same label. And once it counts, the
+owner's own prompt or typed answer to that need is refused as closed, so a
+wrong settlement isn't replaced: the owner corrects it by having a new
+need raised. The name is self-asserted, so readers treat it as a label,
+not as which program called; it may hold up to 128 bytes of ordinary text,
+which an agent reading the run read sees as data in a JSON field.
+
 **Other machines.** A machine sharing a cloud bucket could write a program
 entry into a synced raiser, but another machine never counts it: counting
-needs this host's own note line. A remote entry, forged or real, reads
+needs this host's own note line, and the note sits outside what sync
+carries and is sealed to this host. A remote entry, forged or real, reads
 only as an uncounted `person-program` entry and never closes a need here.
 
 **Data exposure.** The record adds the program's name and empty observed
@@ -617,12 +668,14 @@ program.
   owner's.
 - Older koto reads the new entry and reports the need as open, so a mixed
   fleet errs toward waiting rather than toward a false settlement.
-- The typed-question marker on the raiser's settle also closes an existing
-  race where two of the raiser's own settles could both land.
+- Taking the typed-question marker on the raiser's settle, which it doesn't
+  take today, also closes a race where two of the raiser's own settles
+  could both land.
 
 ### Negative
 
-- The never-in-the-asker rule gets its first exception, and three sites
+- The rule that an `answered` answer never sits in the asker's session
+  gets its first exception, and three sites
   that assumed it must change.
 - A settlement counts only on the machine that recorded it. A raiser
   running on another machine sees the need open and can only be settled
@@ -638,10 +691,9 @@ program.
 
 - The three never-the-asker sites are named in the architecture and each
   gets a test.
-- The reach limit is stated in the CLI guide and in the settled-by output;
-  a later feature can add a signature with no change to the record.
+- The reach limit is stated in the CLI guide; a later feature can add a signature with no change to the record.
 - The CLI guide states what a program settlement does and doesn't prove,
-  and the refusal message doesn't teach which variable to clear.
+  including that any caller without either signal passes.
   `KOTO_AGENT_ID` is the named first addition if clearing shows up.
 - The prompt-route change applies only to needs with options, which typed
   needs introduces; plain questions keep today's rule.
