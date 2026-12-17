@@ -111,7 +111,23 @@ suites.
 
 ### Step 4: a session with no workflow reads its own needs with koto decisions raised
 
-`koto decisions raised <session> --format v1` lists the run's needs as open, settled or withdrawn, with option, meaning and decider on settled ones.
+**Goal**: A session that raised needs, with or without a workflow, can read what became of each of them without `koto next`. A new read `koto decisions raised <session> --format v1` reuses `report()`'s run walk (the session plus `chain::run_predecessors`) and `resolve()`, with no citation filter and every state, and prints `{v, session, needs: [...]}`. Each element carries `identity`, `session`, `id`, `question` and `need_kind` (plus `options` for a need raised with them, through the shared `add_need_fields`), and a `state` from the closing entry `resolve()` puts in effect: `open` when none; `settled` for an `answered` entry (a person's or an addressee session's) or the raiser's own `settled` close; `withdrawn` for the raiser's `withdrawn`. A closed need adds `closed_at`. An answer that chose an option adds `option` and `meaning`, with the answer's `decider` and the same `reading` `koto next`'s report gives (verified on this host, or the remote reading). A raiser's own `settled` close, a withdrawal and a free-text answer carry no option or meaning. Step 3 left `report()` and `decisions show` carrying `need_kind`, `option` and `meaning`, and history printing the option and meaning recorded on the answer; this read takes its option and meaning from the same source `report()` uses, so the two never disagree for one answer. The read uses the local store only and never writes, locks or calls the network.
+
+**Acceptance Criteria**:
+- [ ] `koto decisions raised <session> --format v1` prints `{v, session, needs}`; each element carries `identity`, `session`, `id`, `question`, `need_kind` and `state`, and `options` when the need was raised with them.
+- [ ] One run raising an ask with options, an action, a check, a review and one untyped question lists all five: the untyped one as `need_kind: "ask"` with no `options`, and each in the state its record puts it in.
+- [ ] A need with no closing entry reads `open` with no `closed_at`; one answered by option reads `settled` with `closed_at`, `option`, `meaning`, `decider` and `reading`; the raiser's own `settled` close reads `settled` with no option or meaning; a withdrawn need reads `withdrawn` with `closed_at` and no option or meaning; a free-text answer an older koto accepted (planted in the store) reads `settled` with no `meaning`.
+- [ ] An answer this host can't verify carries the same `reading` `koto next`'s report gives for it, and a cited answer still lists (no citation filter).
+- [ ] The successor of a superseded session lists both sessions' needs; naming the predecessor lists only its own.
+- [ ] A session that raised nothing prints an empty `needs` and exits 0; an unknown session exits non-zero with an error; `--format text` behaves as the other `decisions` v1-only reads do.
+- [ ] `koto next`'s `questions` report is unchanged: same elements, same citation rule.
+- [ ] `docs/guides/cli-usage.md` and the koto-user command reference document the command, its fields and the local-store limit.
+
+**Check**: Run `cargo test --test decisions_raised_test` and see new tests pass that raise the five needs in one run, close them by option, by free text (planted), by the raiser's own settle and by withdrawal, and compare each element's `state`, `closed_at`, `option`, `meaning`, `decider` and `reading`; supersede a session and see the successor list both sessions' needs; read a session that raised nothing and see `{"needs": []}` with exit 0. Then run `cargo test` and see the existing `koto next` report, question and history tests pass.
+
+**Dependencies**: Step 3
+
+**Files**: `src/decisions/questions.rs`, `src/cli/mod.rs`, `src/cli/decisions.rs`, `docs/guides/cli-usage.md`, `plugins/koto-skills/skills/koto-user/references/command-reference.md`, `tests/decisions_raised_test.rs`
 
 ### Step 5: the release suite fails when the scoped read or the needs read passes its time bound
 
