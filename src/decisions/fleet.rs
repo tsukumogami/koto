@@ -28,6 +28,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::body::{DecisionBody, Recipient};
+use super::chain;
 use super::questions::{self, identity, label, subject_str, Runs};
 use super::read::{self, Entry};
 use super::standing::{Index, QuestionIndex};
@@ -1106,6 +1107,17 @@ pub fn open_fleet_with(
         }
     };
 
+    // The anchors a superseding run took over, for where each listed
+    // question stands now (koto#1006).
+    let taken = {
+        let local = match backend {
+            Backend::Local(l) => l,
+            Backend::Cloud(c) => c.local(),
+        };
+        let names: Vec<String> = local_names.iter().cloned().collect();
+        chain::taken_over(local, &names)
+    };
+
     // This host's store, local copies only, with the walk's reads over
     // it: an answer recorded here is found wherever it was given.
     let mut cutoffs = BTreeMap::new();
@@ -1276,6 +1288,9 @@ pub fn open_fleet_with(
         .map(|c| {
             let node = members.get(c.body.session.name.as_str()).copied();
             let mut v = item(backend, c, node, now, &clock);
+            let (raised_by_now, waiting_on_now) = standing_now(backend, &taken, c);
+            v["raised_by_now"] = json!(raised_by_now);
+            v["waiting_on_now"] = json!(waiting_on_now);
             v["links"] = json!(links.get(&identity(c.body)).cloned().unwrap_or_default());
             v["unverified_answers"] = unverified_answers(&index, backend, c.body);
             v
@@ -1500,14 +1515,21 @@ pub fn question_in_tree(
 /// that session silently. It joins the tree only through the bucket walk
 /// (`walk_from`), when a children pointer the walk verifies names it;
 /// what the walk's deadlines cut, the walk names in `unread`.
+///
+/// The runs and anchors the position took over ([`chain::lane`]: a
+/// predecessor its run continues, and the anchor that predecessor sat
+/// under) are members too, with everything below them, so a lane's
+/// successor reads what its predecessor held (koto#1006).
 fn local_below(backend: &Backend, position: &str) -> BTreeSet<String> {
-    let mut at = BTreeSet::new();
-    at.insert(position.to_string());
     let local = match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
     };
-    crate::session::origin::below(local, &read::local_sessions(backend), &at)
+    let chain::Lane { mut at, below } =
+        chain::lane(local, &read::local_sessions(backend), position);
+    at.remove(position);
+    at.extend(below);
+    at
 }
 
 /// The node for `name` on this host: its header's id and kind, read from
@@ -1747,6 +1769,39 @@ fn item(
         "links": Value::Array(Vec::new()),
         "anomalies": c.anomalies,
     })
+}
+
+/// Where `c` stands now that a run may have been superseded (koto#1006):
+/// the session now standing for its raiser, and the label of the recipient
+/// now standing for the one it waits on.
+///
+/// The raiser's stand-in is the newest member of its run through confirmed
+/// supersede hops ([`chain::run_successors`]), or the raiser itself. A
+/// session recipient is read the same way; an anchor recipient that a
+/// superseding run took over ([`chain::taken_over`]) reads as that run, as
+/// `session:<run>`. Anything else reads as it is. The question still waits
+/// on what `waiting_on` names, and its raiser is still `raised_by`: these
+/// say only where a reader of the tree finds them now.
+fn standing_now(
+    backend: &Backend,
+    taken: &BTreeMap<String, String>,
+    c: &Candidate,
+) -> (String, String) {
+    let newest = |name: &str| {
+        chain::run_successors(backend, name)
+            .pop()
+            .unwrap_or_else(|| name.to_string())
+    };
+    let raiser = newest(&c.body.session.name);
+    let waiting = match &c.waiting_on {
+        Recipient::Session(n) => format!("session:{}", newest(n)),
+        Recipient::Anchor(a) => match taken.get(a) {
+            Some(run) => format!("session:{run}"),
+            None => label(&c.waiting_on),
+        },
+        other => label(other),
+    };
+    (raiser, waiting)
 }
 
 /// Whether the session `node` names has ended: a workflow that was

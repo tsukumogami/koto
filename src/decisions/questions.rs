@@ -45,7 +45,7 @@ use super::chain;
 use super::read::{self, Entry};
 use super::standing::{self, Index, QuestionIndex};
 use super::FORMAT_VERSION;
-use crate::session::{origin, Backend};
+use crate::session::Backend;
 
 /// Set in a test to have `report` say on stderr when it scans the store.
 pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
@@ -575,13 +575,16 @@ pub fn open(backend: &Backend, person: &str) -> Value {
 /// a session below it, each listed once with how the position stands to
 /// it in `relation`.
 ///
-/// The position is the named session or anchor together with the earlier
-/// members of its run (the sessions it continues through koto's confirmed
-/// succession), so a coordinator's successor holds what was addressed to,
-/// raised in or raised below its predecessor. "Below" is the downward walk
-/// of [`origin::below`] over every session in the local store: a session
-/// is directly below the dispatcher `koto session origin` names for it and
-/// below the anchor holding it, matched by name.
+/// The position is the named session or anchor together with what it took
+/// over ([`chain::lane`]): the earlier members of its run, or of a run
+/// below it (the sessions it continues through koto's confirmed
+/// succession), and the anchor such a predecessor sat under when the
+/// successor was opened under another. A coordinator's successor so holds
+/// what was addressed to, raised in or raised below its predecessor's run
+/// or anchor. "Below" is the downward walk of
+/// [`crate::session::origin::below`] over every session in the local
+/// store: a session is directly below the dispatcher `koto session origin`
+/// names for it and below the anchor holding it, matched by name.
 ///
 /// `relation` is `both` when the question was raised at the position and
 /// waits on it, `raised` or `addressee` when only one holds, and `below`
@@ -593,14 +596,13 @@ pub fn open(backend: &Backend, person: &str) -> Value {
 /// and is listed there, as `addressee`.
 pub fn open_at(backend: &Backend, position: &str) -> Value {
     let index = Index::scan(backend, false);
-    let mut at: BTreeSet<String> = BTreeSet::new();
-    at.insert(position.to_string());
-    at.extend(chain::run_predecessors(backend, position));
     let local = match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
     };
-    let below = origin::below(local, &read::local_sessions(backend), &at);
+    // The position, the runs and anchors it took over, and what sits below
+    // them (koto#1006).
+    let chain::Lane { at, below } = chain::lane(local, &read::local_sessions(backend), position);
     let runs = Runs::new(backend);
     let questions: Vec<Value> = open_questions(&index, &runs)
         .iter()
