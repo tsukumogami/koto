@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Accepted
+status: In Progress
 problem: |
   A koto session that wants something from the owner can only raise a
   question, so an answer owed, an action, a check of an assumption and a
@@ -22,7 +22,7 @@ absorbed:
 
 ## Status
 
-Accepted
+In Progress
 
 Absorbed [BRIEF-typed-needs](docs/briefs/BRIEF-typed-needs.md); carried in Absorbed Brief.
 
