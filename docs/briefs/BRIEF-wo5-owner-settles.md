@@ -92,8 +92,9 @@ the record depends on how the raising session started.
 
 A worker raised an ask to the owner, "keep the old default?", with options
 `yes` and `no`. While it waits, a decision record lands that answers the
-question, and the worker, as the raiser of a decision need, is allowed to
-settle it on that basis. It settles by option `no`, citing the record. The
+question. Because the ask waits on a decision rather than a credential or a
+step only the owner can take, its raiser is allowed to settle it on that
+basis. It settles by option `no`, citing the record. The
 need reads settled by the worker's session, with the agent identity koto
 observed, never as the owner's. The settle is one koto call with a bounded
 output, so the agent spends a known small amount to do it.
@@ -135,9 +136,9 @@ of the eight were agents' calls and checks those two.
   caller.
 - The window that shows needs to the owner. Listing needs is the scoped
   read typed needs already adds.
-- Strong proof of who settled. The owner prefers simplicity: the route
-  trusts a caller outside an agent session as the owner, and doesn't try to
-  resist an agent that deliberately hides its session.
+- Strong proof of who settled. The owner chose simplicity over strength
+  here: the route trusts a caller outside an agent session as the owner,
+  and doesn't try to resist an agent that deliberately hides its session.
 - Typed needs themselves (kinds, options, meanings, the scoped read and the
   run read). This feature builds on them and changes none of their rules.
 - Permission grants and the hooks that turn a settled need into a granted
