@@ -936,12 +936,30 @@ pub struct Hold {
 }
 
 impl Hold {
+    /// Whether this is a [`Held::PersonAnswer`] the question's own raiser
+    /// holds: the answer's session id is the question's. Only the program
+    /// route records a person's answer in the raiser itself; every other
+    /// answer sits in the session it was given in.
+    pub fn own_question(&self) -> bool {
+        let sid = |s: &str| s.split('/').next().map(str::to_string);
+        self.held == Held::PersonAnswer
+            && self
+                .answer
+                .as_deref()
+                .is_some_and(|a| sid(a) == sid(&self.identity))
+    }
+
     /// What the session holds, for a message: `it <describe>`, sanitized,
     /// naming the answer of a [`Held::PersonAnswer`].
     pub fn describe(&self) -> String {
         use crate::session::hierarchy::sanitize;
         let identity = sanitize(&self.identity);
         match &self.answer {
+            Some(a) if self.own_question() => format!(
+                "holds the person's answer {}, entered through a program, to its own question \
+                 {identity}",
+                sanitize(a)
+            ),
             Some(a) => format!(
                 "holds the verified person answer {} to the question {identity}",
                 sanitize(a)
@@ -1060,6 +1078,15 @@ pub fn raised_open(index: &Index, runs: &Runs, session: &str) -> Vec<String> {
 /// question reads and whether or not its raiser is in the store. Each is matched by identity,
 /// never by name, so an answer aimed at a removed session's id holds
 /// nothing once that session is gone, whatever now carries its name.
+///
+/// A person's answer a program entered is recorded in the raiser itself
+/// (or the newest session continuing it), the one entry aimed at a
+/// question that sits in the asker's own aimed area and isn't the raiser's
+/// settle or withdrawal. Counted, it holds the raiser as
+/// [`Held::PersonAnswer`] with the raiser as its own `raiser`
+/// ([`Hold::own_question`]): no hold of the holder on itself apart from
+/// that. Uncounted (no note line on this host), it holds nothing, as the
+/// raiser's own entries never do.
 pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
     let mut out: Vec<Hold> = raised_open(index, runs, session)
         .into_iter()
@@ -1099,7 +1126,9 @@ pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
             // effect: an entry that doesn't count, or one outranked by a
             // person's answer, holds nothing. A settle or a withdrawal the
             // raiser recorded in its own directory goes with the question,
-            // so it holds nothing apart from it.
+            // so it holds nothing apart from it. A counted program answer in
+            // the raiser held above as a person's answer; an uncounted one
+            // goes with the raiser like its settles.
             Held::Answer => {
                 b.session.id != q.session.id
                     && index.status(q) == "in-effect"
@@ -1149,6 +1178,10 @@ pub enum TickHold {
 /// store is scanned only when it raised a question, and a host-local note
 /// is read only when it holds an answer carrying a prompt, so a session
 /// with neither pays that read alone.
+///
+/// A raiser holding a counted program answer to its own question keeps it
+/// as [`TickHold::PersonAnswers`] (retention `person_answer`), never as an
+/// open question: the need it answers is closed.
 ///
 /// Only the open asks it raised hold it ([`counts_as_question`]): an open
 /// `action`, `check` or `review` need leaves its raiser's terminal tick as
@@ -1346,6 +1379,13 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
     let each: Vec<String> = holds
         .iter()
         .map(|h| match h.held {
+            // The raiser holding the person's answer to its own question:
+            // there is no other raiser to stay or go.
+            Held::PersonAnswer if h.own_question() => format!(
+                "it {}, which keeps it (removing it would lose {})",
+                h.describe(),
+                h.held.loss()
+            ),
             Held::PersonAnswer => format!(
                 "it {}, which keeps it whether or not its raiser {} stays (removing it would \
                  lose {})",
