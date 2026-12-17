@@ -675,6 +675,11 @@ side):
 - A lease is only as honest as its holder: any program outside an agent
   session can take one. koto refuses leases from inside an agent session, but
   it doesn't authenticate programs at the shell.
+- koto tells inside from outside an agent session by the session's
+  environment. An agent running as the same user that strips those variables,
+  or starts a detached process, is treated as a program at the shell, and can
+  also write koto's files directly. The refusals stop an agent using koto as
+  documented; they don't stop a hostile process acting as the owner.
 - A caller's activity report is trusted the same way. A watcher that counts
   its own delivered prompts as a person's activity will hold sessions it
   should get moving; telling the two apart stays the watcher's job.

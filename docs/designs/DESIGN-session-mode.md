@@ -116,18 +116,20 @@ applied per member during the walk.
 
 Resolved inline.
 
-#### Chosen: a backward walk over recorded predecessors, stopped at the first full answer
+#### Chosen: a whole-chain backward walk over recorded predecessors
 
 A new `session::anchor_chain::walk(runner_id)` opens `anchor-<runner id>`,
 reads its `koto/anchor/mode` file (absent is fine) and its `anchor_started`
-event's predecessor, and repeats on the predecessor. It stops when every
-member (record, activity) has been found or the chain starts,
-and at 256 anchors fails with `store_unreadable`. Every name read from a link is
-checked against koto's session-id grammar before it is used as a path. Leases
-and the ended lease are the members the walk doesn't stop at: a live lease on an older anchor
-still counts (a program renewing under the id it knows keeps working after a
-cleared context), so the walk collects leases and the latest ended lease from the whole chain, which is
-short (one link per re-key).
+event's predecessor, and repeats on the predecessor until the chain starts.
+It always walks the whole chain, because live leases count from every anchor:
+a program renewing under the id it knew keeps working after a cleared context.
+From the walk it takes the record, the activity and the agent switch each from
+the nearest anchor that holds one, the union of every anchor's leases, and the
+latest ended lease. A chain of 256 anchors reads; reaching a 257th fails with
+`store_unreadable`. Every name read from a link is checked against koto's
+session-id grammar before it is used as a path. Chains grow one link per
+re-key, so a whole walk is a handful of file opens; what the bound forbids is
+a store scan, which the walk never does.
 
 A resume link comes from a transcript hint that koto's own code calls fallible,
 and is why the observed marker isn't copied forward on resume. The mode doesn't
@@ -238,11 +240,13 @@ unterminated fragment is never parsed.
 
 *Decide.* The set is accepted only if the last input is outside a sidechain,
 not meta and not a compact replay, carries the asked session id and a
-parseable time, and matches one of two person shapes: origin kind `human` with
-a turn origin absent or `human` and a prompt source absent or one of typed,
-queued or suggestion-accepted; or a nested-session typed prompt with turn
-origin `human` and no origin object. Anything else, an unknown label value
-included, refuses. A refusal names the failed check, never transcript text.
+parseable time no more than 600 seconds before koto's clock, and matches the
+one person shape: origin kind `human` with a turn origin absent or `human` and
+a prompt source absent or one of typed, queued or suggestion-accepted.
+Anything else refuses, an unknown label value and a nested-session prompt
+included. The freshness bound is stricter than the PRD asks; it narrows the
+window in which an agent acting inside a person's long turn can claim the
+person's choice. A refusal names the failed check, never transcript text.
 
 The rationale: it is the only option that catches input arriving mid-turn,
 since counting queued-command attachments closes the gap where a peer message
@@ -279,11 +283,14 @@ The launch lease covers a person walking to a session they just dispatched:
 switching to a window, finding the session, reading what it has done so far.
 That takes minutes, not seconds, and a dialog dismissed during that walk is the
 failure the launch lease exists to prevent. 900 seconds (fifteen minutes)
-covers it with room, and it is also the upper bound on any lease, so no session
-stays interactive with nobody in it for longer than fifteen minutes. A watcher
+covers it with room, and it is also the upper bound on any single lease
+period, so no launch lease or unrenewed program lease keeps a session
+interactive with nobody in it for longer than fifteen minutes. A watcher
 setting its own patience windows can rely on a session dispatched interactive
-reading interactive for exactly 900 seconds after launch unless someone arrives
-or sets it by hand.
+reading interactive until 900 seconds after its launch time (or after koto
+first saw the launch, if that was earlier), unless an agent ends the launch
+lease first; a person's activity, a program lease or a person's hand-set mode
+can keep it interactive longer.
 
 The activity window defaults to 900 seconds for the same reason, and a reader
 may narrow or widen it from 1 to 86,400 seconds.
@@ -328,7 +335,7 @@ latest activity, written under the family lock by
 temporary file and rename. A read walks back along recorded predecessors,
 taking each member from the nearest anchor that holds it and leases from the
 whole chain, and applies the PRD's rule at koto's clock. Five subcommands
-under `koto session mode` set, launch, lease, report and read; every write
+under `koto session mode` set, launch, lease, report activity and read; every write
 inside an agent session is refused except an agent handing its own session to
 `auto`, and a set as a person from inside needs a person-labelled turn. A
 launch `interactive` takes a 900-second launch lease for the person, which an
@@ -355,7 +362,18 @@ gains the own-id and person-turn helpers, and the CLI gains `session mode`.
   takes `lock_anchor` (waiting at most five seconds, else `store_unreadable`),
   reads the anchor's file, moves expired leases into `ended` (keeping the one
   that ended last), applies the change, and writes through the general
-  anchor-key writer.
+  anchor-key writer. Leases are keyed by (kind, holder), so a program lease
+  never matches a launch lease of the same name; a take that would leave
+  seventeen live holders on the anchor is refused with `invalid_value`. A
+  read writes nothing, so `answer` derives `ended` at read time as the latest
+  of the stored ended lease and any expired lease still in the file. An agent's
+  `auto` over a person's `hand` record writes `agent_switch` instead of the
+  record; a person's set clears it. A caller's values on `get` are applied by
+  `apply_caller` under the same lock before the answer, and when no anchor
+  exists `answer` runs on the caller's values alone, counting the launch lease
+  a caller's launch `interactive` implies, with `anchored` false and `source`
+  `caller`. The file is capped at 64 KiB; a larger one, one that doesn't parse,
+  or one whose `v` isn't 1 reads as `store_unreadable`.
 - **`src/session/anchor_chain.rs`** (new). `walk(runner_id) -> ChainFacts`, the
   bounded backward walk of Decision 2, with a counter of anchors opened that
   tests and the bench read.
@@ -371,9 +389,13 @@ gains the own-id and person-turn helpers, and the CLI gains `session mode`.
   `open_plain` and the line-bounded reader, moved out of
   `src/decisions/prompt.rs`, which imports them back unchanged in behavior.
 - **`src/session/person_turn.rs`** (new). `latest_input_is_person(id) ->
-  Result<(), Refusal>`: the typed forward pass and allow-list of Decision 4.
+  Result<(), Refusal>`: the typed forward pass and allow-list of Decision 4,
+  plus a freshness bound: the person's input must be no more than 600 seconds
+  older than koto's clock.
 - **`src/cli/session_mode.rs`** (new). Parses the five subcommands, enforces
-  the inside-session refusals before any write, calls `session::mode`, and
+  the inside-session refusals before any write (a `get` carrying any
+  `--caller-*` flag counts as a write), checks a person set's target is on the
+  session's own chain by walking from the session's own runner id, calls `session::mode`, and
   prints the answer or the error object.
 - **`src/cli/session_anchor.rs`** (edit). The help for `koto session anchor
   correct` stops naming any other tool.
@@ -426,31 +448,42 @@ renewal.
 
 ## Implementation Approach
 
-### Phase 1: The record, the walk and the read
+### Phase 1: Store, walk, refusals and set
 
-`write_anchor_key`, `session::mode` with `set`, `launch` and `get`, the chain
-walk, the import drop, error codes and the R9 object; tests for the round trip,
-refusals, races, the chain, launch values and fail-safe reads. The bench lands
-here so every later phase is measured.
+`write_anchor_key`, the mode file with its cap and version check, the import
+drop, `own_runner_id` and the `other_session` refusal, the chain walk, `set`
+(including the agent's switch beside a person's record) and `get` without
+caller values, the error object and the R9 answer with every member; the
+bench lands here so every later phase is measured. Person sets from inside a
+session are refused outright until Phase 3 adds the check.
 
-### Phase 2: Leases and activity
+### Phase 2: Launch values and the launch lease
 
-`lease`, `release`, `activity`, the launch lease, ended-lease tracking, the agent's end of the launch lease, the caller
-values on `get`, and the read rule's full order, with an injected clock for
-every expiry criterion.
+`launch` with its launch lease, ended-lease tracking at write and read time,
+the agent's end of the launch lease, and caller values on `get` (including the
+no-anchor answer), all refused inside an agent session from their first
+commit.
 
-### Phase 3: Inside-session refusals and the person-turn check
+### Phase 3: Program leases and activity
 
-`own_runner_id`, the transcript module move, `latest_input_is_person` with a
-fixture per known label and one per refusal, the `other_session` and
-`person_turn_required` refusals across every subcommand, and the test that
-attempts every presence write from inside a session and sees the lease still
-lapse on time.
+`lease` and `release` with (kind, holder) identity and the sixteen-holder cap,
+`activity` with its 60-second future bound and window, all refused inside an
+agent session from their first commit, and the test that attempts every
+presence write from inside a session and sees the lease still lapse on time.
 
-### Phase 4: Neutrality and documentation
+### Phase 4: The person-turn check
+
+The transcript module move, `latest_input_is_person` with a fixture per known
+label, per refusal and for the freshness bound, the sentinel test, and person
+sets from inside a session accepted only through it.
+
+### Phase 5: Neutrality and documentation
 
 The help cleanup, the test that walks every help text and output for a
 watcher's name, and the koto-user skill.
+
+Each phase ships only refused or complete surface, so no commit exposes a
+write an agent could use to extend its own presence.
 
 The watcher's side (asking the `mode` question before its own mode row, the
 request and answer fields, "can't tell", the removal rule, the view, and its
@@ -460,17 +493,47 @@ adapter is the workspace's.
 ## Security Considerations
 
 **An agent extending its own presence.** Every write that could make a session
-interactive (lease, activity, launch value, caller record, `interactive` set)
-is refused inside an agent session, except a person's `interactive` set
-in a turn the transcript labels a person's. An agent can still write the bare
-file directly with a shell command, as it can any file its user owns; koto
-doesn't defend against a process forging its user's files, and reads such a
-file the same as one koto wrote. The refusals close every path koto offers.
+interactive (lease, activity, launch value, caller values, a person set) is
+refused inside an agent session, except a person set made while the
+transcript's latest input is a person's, no more than 600 seconds old.
+
+These refusals are advisory against a hostile agent running as the same user.
+"Inside" is read from the session's environment, so an agent that strips
+`CLAUDE_CODE_SESSION_ID` and `KOTO_ANCHOR`, or starts a detached process, runs
+koto as a program at the shell and is trusted as one; it can also write the
+bare file directly, delete it (a missing record reads interactive), or hold
+the anchor's lock until a person's lease lapses. koto doesn't defend against a
+process forging its user's files or environment, the same posture as its
+authority key. What the refusals do guarantee is that an agent using koto as
+documented, including one told by a peer message to mark itself attended,
+gets refused and leaves nothing recorded. Process ancestry and terminal checks
+were weighed and rejected: they misfire under the runner's own subprocesses
+and don't stop a detached process either. This residual is accepted, and
+named in the PRD's Known Limitations as the trust a program at the shell has.
+
+**A person's hand-set mode has no expiry.** The PRD makes it stay until
+changed. An agent inside a turn a person opened can make that set as the
+person; the freshness bound and the positive allow-list narrow it to a fresh,
+person-labelled latest input, and the record shows the setter and time.
+
+**The predecessor link.** A read inherits leases, records and activity along
+the chain. A resume link comes from a transcript hint koto calls fallible, so
+a session given a wrong predecessor inherits that predecessor's facts until a
+set under its own id. This is the same risk every chain-following read in koto
+carries; the mode adds no new way to choose a link.
+
+**Fail-safe reads.** A read that can't decide exits 3 with no answer, and a
+watcher configured to ask koto treats that as "can't tell": it leaves the
+session alone and keeps its unit. So an unreadable store never turns into
+dismissed dialogs.
 
 **A program at the shell lying about presence.** Any process outside an agent
-session can take a lease or report activity. That is the trust the PRD
-accepts: programs acting for the owner run as the owner. The holder name is
-printed in every answer, so a lease nobody expected is visible.
+session can take a lease, release any holder's lease, report activity or set
+a mode as `person`. That is the trust the PRD accepts: programs acting for the
+owner run as the owner. The holder name is printed in every answer, so a lease
+nobody expected is visible. Caller times are bounded: activity and a caller's
+hand record more than 60 seconds ahead of koto's clock are ignored, and a
+launch lease starts no later than koto's clock.
 
 **Transcript reading.** The person-turn check reads a file the runner writes,
 bounded to 8 MiB, decoding labels and times into typed fields only; message
@@ -493,7 +556,9 @@ set, so nothing a caller supplies can inject into a watcher's decision line
 through the adapter.
 
 **Host-local storage.** The file is excluded from sync and import by exact
-name, so another host's copy never replaces this host's record.
+name, so another host's copy never replaces this host's record. The file is
+capped at 64 KiB and leases at sixteen live holders, so a caller can't grow
+it without bound.
 
 ## Consequences
 
