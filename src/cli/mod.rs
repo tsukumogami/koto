@@ -2991,16 +2991,58 @@ fn run_command(app: App) -> Result<()> {
     // A raise (`decisions record --kind escalate`) or a pass-up
     // (`decisions readdress`) refuses on an owed children pointer rather
     // than repairing it, so the ensure step doesn't run for either.
-    let raise_or_pass_up = match &app.command {
+    //
+    // Nor does it run for the reads, which write no pointer and nothing to
+    // the session they read (`context get` and `exists` may log the read in
+    // the reader's anchor). The ensure step's
+    // workspace migration writes one pointer per anchor and leaves its
+    // marker only once every anchor has been tried; a caller that stops a
+    // read at its time cap (shirabe's 25 seconds) killed it before the
+    // marker landed, so every later read in that workspace paid for the
+    // whole migration again. The next cloud command in that workspace
+    // outside this list runs it, `koto status` included.
+    //
+    // Nor does it run for the anchor verbs, which hooks call on a budget:
+    // a start hook's open is often a new workspace's first koto command,
+    // and the workspace's migration then took over 20 seconds on a cloud
+    // store (koto#985). The open still writes its own anchor's pointer.
+    let skip = match &app.command {
         Command::Decisions {
             subcommand: DecisionsSubcommand::Record { decision, .. },
         } => decision.kind.as_deref() == Some("escalate"),
         Command::Decisions {
             subcommand: DecisionsSubcommand::Readdress { .. },
         } => true,
+        Command::Decisions {
+            subcommand:
+                DecisionsSubcommand::List { .. }
+                | DecisionsSubcommand::Show { .. }
+                | DecisionsSubcommand::Chain { .. }
+                | DecisionsSubcommand::Open { .. }
+                | DecisionsSubcommand::Precedent { .. }
+                | DecisionsSubcommand::History { .. }
+                | DecisionsSubcommand::Attempts { .. }
+                | DecisionsSubcommand::Content {
+                    action: decisions::ContentAction::Read { .. },
+                },
+        } => true,
+        Command::Session {
+            subcommand:
+                SessionCommand::Chain { .. }
+                | SessionCommand::Identity { .. }
+                | SessionCommand::Origin { .. }
+                | SessionCommand::Anchor { .. },
+        } => true,
+        Command::Context {
+            subcommand:
+                ContextCommand::Get { .. }
+                | ContextCommand::Exists { .. }
+                | ContextCommand::List { .. }
+                | ContextCommand::History { .. },
+        } => true,
         _ => false,
     };
-    if raise_or_pass_up {
+    if skip {
         crate::session::fleet::skip_ensure();
     }
     match app.command {
@@ -3607,6 +3649,27 @@ fn run_command(app: App) -> Result<()> {
                 Err(e) => session::refuse_list_steps(&format!("{e:#}"), EXIT_INFRASTRUCTURE),
             }
         }
+        // A close that can't open the store still answers for a harness
+        // session with no anchor on this host (koto#985).
+        Command::Session {
+            subcommand:
+                SessionCommand::Anchor {
+                    action:
+                        session_anchor::AnchorCommand::Close {
+                            key,
+                            harness_session,
+                        },
+                },
+        } => match build_backend() {
+            Ok(backend) => session_anchor::handle(
+                &backend,
+                session_anchor::AnchorCommand::Close {
+                    key,
+                    harness_session,
+                },
+            ),
+            Err(e) => session_anchor::close_without_store(&key, &harness_session, e),
+        },
         Command::Session { subcommand } => {
             let backend = build_backend()?;
             match subcommand {

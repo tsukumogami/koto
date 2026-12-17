@@ -581,7 +581,7 @@ fn a_failed_pointer_write_is_owed_refuses_a_raise_and_is_repaired_by_the_next_co
         );
 
         l.s3.clear_faults();
-        assert_code(&l.b.run(&["decisions", "list", &l.w2]), 0);
+        assert_code(&l.b.run(&["status", &l.w2]), 0);
         assert!(l.s3.object(&key).is_some(), "{how}");
         assert!(!owed_mark(&l.b, &l.w2).exists(), "{how}");
         let id = l.b.ask(&l.w2, "which-way", "person:owner");

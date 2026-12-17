@@ -61,6 +61,17 @@ impl Home {
     }
 
     pub fn run_env(&self, env: &[(&str, &str)], args: &[&str]) -> Out {
+        let o = self.command_env(env, args).output().unwrap();
+        Out {
+            code: o.status.code(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    }
+
+    /// The command [`Home::run_env`] runs, for a caller that spawns it.
+    #[allow(dead_code)]
+    pub fn command_env(&self, env: &[(&str, &str)], args: &[&str]) -> std::process::Command {
         let koto_dir = koto_command::koto_bin().parent().unwrap().to_path_buf();
         let mut cmd = koto_command::koto_std();
         cmd.env_clear()
@@ -84,12 +95,7 @@ impl Home {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let o = cmd.output().unwrap();
-        Out {
-            code: o.status.code(),
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-        }
+        cmd
     }
 
     pub fn run(&self, args: &[&str]) -> Out {

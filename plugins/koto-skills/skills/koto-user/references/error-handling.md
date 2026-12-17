@@ -324,10 +324,10 @@ Neither object ever names `--offline` or `--allow-store-mismatch`, and you shoul
 Under the cloud backend, an anchor created with a dispatcher writes a children pointer under that dispatcher so the dispatcher's fleet read (`koto decisions open --person <handle> --at <position>`) can reach it. When that write fails, the anchor's open still succeeds and the pointer is left owed. While it is owed and the bucket answers, a raise (`koto decisions record --kind escalate`) or a pass-up (`koto decisions readdress`) recorded in the anchor, or in a workflow it holds, is refused so the question isn't raised where nobody above can see it. Flat shape, exit 2, nothing written:
 
 ```json
-{"error":"the dispatched pointer <key> for anchor 'anchor-x' is owed: its write to the bucket failed, so the fleet tree can't reach this session's questions yet. The next koto command run in this session writes it; then run this one again","code":"pointer_owed","command":"decisions record"}
+{"error":"the dispatched pointer <key> for anchor 'anchor-x' is owed: its write to the bucket failed, so the fleet tree can't reach this session's questions yet. The next koto command run in this session writes it, unless it only reads (such as `koto decisions list`); then run this one again","code":"pointer_owed","command":"decisions record"}
 ```
 
-Run any other koto command in the session (`koto decisions list <session>` will do): every cloud command except a raise or a pass-up writes the owed pointers first. Then run the raise again. If it keeps coming back, the bucket is refusing that write; tell the user. When the bucket doesn't answer at all, the raise isn't refused for this.
+Run a koto command in the session that isn't on the list below (`koto status <session>` will do): every cloud command writes the owed pointers first, except a raise, a pass-up, a `session anchor` verb and the reads (`koto decisions open`, `list`, `show` and the other decisions reads, `koto session chain`, `identity` and `origin`, and the `koto context` reads). Then run the raise again. If it keeps coming back, the bucket is refusing that write; tell the user. When the bucket doesn't answer at all, the raise isn't refused for this.
 
 ---
 
