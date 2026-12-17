@@ -19,7 +19,10 @@ decision: |
   `decisions open --person --at` adds `need_kind`, `options`, `need`,
   `recipient` and a `limits` list, enforced at 2 and 5 seconds in release
   tests. A new run-scoped read, `koto decisions raised`, gives any session
-  its needs back; no plain-text list ships.
+  its needs back; no plain-text list ships. An ask, check or review to a
+  person is refused unless it cites the raiser's own undecided attempt and
+  carries context, problem, question and reasoned options, recommendation
+  first.
 rationale: |
   Riding on `escalate` keeps resolution, person answers and their
   signatures, pass-ups, wakes, cleanup holds and the tree walk unchanged, so
@@ -395,9 +398,88 @@ session with its own needs.
 live in the answering session's area, so it can't show a settlement without
 the join this read adds.
 
+### Decision 6: What an ask must carry before it reaches a person
+
+Resolved inline. It follows the owner's ruling of 2026-12-17: a person must never
+be the one who sends back an ask that skipped the decision or arrived
+half-formed.
+
+Today koto ties an attempt to a question only through `basis`, and nothing
+at the raise reads it. The rule that a session tries to decide before it
+asks lives in shirabe's question procedure and in its pass-up, so
+`koto decisions record --kind escalate --subject recipient=person:owner`
+with no attempt and a bare question reaches the owner. The question is where
+koto refuses such an ask, and what counts as a well-formed one.
+
+Key assumptions:
+
+- An attempt (a `judgment` with a `result`) recorded in the raiser's own run
+  can be resolved from the local store at write time, as the `questions`
+  report on `koto next` already resolves a citation.
+- shirabe's `question raise` already cites its attempt in the `escalate`'s
+  `basis` and writes `context`, `problem`, `question` and `options` with a
+  `reason` each, recommendation first, so the rule refuses nothing it sends.
+
+#### Chosen: refuse at the person boundary, on both raise and readdress
+
+The rule applies to every write that addresses an ask to a `person:*`
+recipient: `decisions record --kind escalate` and `decisions readdress --to
+person:*`. An `escalate` with no `need_kind` counts as an ask, as it does
+everywhere else in this design. It has two parts, and a raise must meet both.
+
+- **A tied attempt.** The `escalate`'s `basis` names an attempt with result
+  `undecided`, recorded in the raiser's own run (the raiser, the sessions it
+  continues and those that continue it) no later than the raise and not
+  reversed. On a readdress to a person, the readdressing session cites its
+  own attempt tied to the question, as shirabe's pass-up already requires,
+  so a pass-up can't carry a bare ask to a person. A raise without one exits
+  2 on field `basis` with code `attempt_required`, and writes nothing.
+- **A shaped ask.** The content the person answers from carries `context`,
+  `problem` and `question`, each a non-empty single paragraph (no blank
+  line), and at least two options, each with a non-empty `reason` that
+  justifies it. The first option is the recommendation, and the rest are
+  its alternatives. For a typed need these parts live in the need file
+  (`context`, `problem`, and `reason` on each option, beside `label` and
+  `meaning`), and koto writes them into the packet it builds. For an untyped
+  ask they are read from the referenced packet. A missing or empty part
+  exits 2 with code `ask_incomplete`, naming the part (for example
+  `options[1].reason`), and writes nothing.
+
+Two exemptions, each for a stated reason:
+
+- **Session-to-session asks.** These are exempt. The friction the owner
+  named lands where a person reads, and an ask between sessions reaches a
+  person only through a readdress or a fresh raise to a `person:*`
+  recipient, each of which this rule checks. A coordinator answering a
+  worker is itself running the decision procedure, and forcing a shaped
+  packet on every hop would only tax agents with no gain for the person.
+- **Non-choices.** An `action` need, and an untyped `escalate` carrying
+  shirabe's `need` subject field (a credential, or a step only the owner
+  can take), are exempt from the tied attempt, because there is nothing to
+  decide. shirabe's procedure already raises these with no attempt. They
+  still need the shaped parts, since the person still picks how it goes.
+  `check` and `review` needs ask the person to confirm a judgment the
+  session made, so they need both parts, like an ask.
+
+#### Alternatives Considered
+
+**Enforce only in shirabe.** It is already there, and it is what failed: any
+caller of koto, and any skill that skips the procedure, reaches the owner.
+Rejected because the owner's rule is about what reaches the person, and koto
+is the one path every caller shares.
+
+**Check the shape only, not the attempt.** It is cheaper and refuses the
+half-formed ask, but it still lets a session hand the owner a decision it
+never tried to make. Rejected on the ruling's first half.
+
+**Refuse every untyped escalate to a person.** This would force every caller
+onto `--need-file`, but it breaks shirabe's raise path, which writes a
+well-formed packet and an attempt today. Rejected: the rule checks what the
+person receives, not which flag carried it.
+
 ## Decision Outcome
 
-The five choices make one change to one record. A need is an `escalate`
+The first five choices make one change to one record. A need is an `escalate`
 question whose subject carries `need_kind` and `options`, so everything koto
 already does with a question (resolution, person answers and their
 attestation, pass-ups, wakes, cleanup holds, the tree-scoped walk) works on
@@ -415,6 +497,14 @@ needs is open. The scoped read gains `need_kind`, `options`, `need`,
 cost is enforced by release-build tests at 2 and 5 seconds. A session with or
 without a workflow reads its needs back: `koto next` through its existing
 report, and any session through `koto decisions raised`.
+
+The sixth choice guards the person's end of that record. koto refuses an
+ask, check or review addressed to a person unless its basis cites the
+raiser's own undecided attempt and its content carries context, problem and
+question paragraphs and two or more reasoned options, the recommendation
+first. A readdress to a person needs the readdressing session's own
+attempt. Session-to-session raises are exempt, and so are action needs and
+shirabe's credential needs, from the attempt only.
 
 The PRD's question on a plain terminal list is answered as it decided: none
 ships, and `--format v1` stays the only format of `decisions open`.
