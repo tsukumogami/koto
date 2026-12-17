@@ -107,7 +107,24 @@ Notes from step 2: `write_locked` takes a change returning `Reach` (end launch l
 
 ### Step 4: a person can set the mode from inside their own session
 
-The person-turn check admits a set only after a fresh, person-labelled latest input in the transcript and refuses everything else.
+**Goal**: A person working in an agent session can set that session's mode as `person` with `koto session mode set --by person` from inside it, and koto accepts it only when the session's transcript shows the latest input was the person's own, fresh, typing. Everything else that steps 1 to 3 refuse inside a session stays refused, and an agent's `set --by agent --mode auto` on its own chain is still never refused.
+
+**Acceptance Criteria**:
+
+- [ ] Inside a session (`CLAUDE_CODE_SESSION_ID` id-shaped, or only `KOTO_ANCHOR` set), `set <own id> --mode interactive --by person --label <l>` exits 0 and `get` answers `"because":"hand"` when the transcript's last input is origin kind `human`, turn origin absent or `human`, prompt source absent or typed, queued or suggestion-accepted, outside a sidechain, not meta, not a compact replay, carrying the asked session id, and timed no more than 600 seconds before koto's clock.
+- [ ] The same set exits 2 with `person_turn_required` and leaves the mode file byte-for-byte unchanged when the last input is a task notification, a message from another session (a queued-command attachment), a self-wake, carries any origin, turn-origin, prompt-source or wake-up label koto doesn't know, is older than 600 seconds, or names another session id; and when the transcript is missing, ambiguous, unreadable, 8,388,608 bytes plus one, has a complete line that isn't a JSON object with a string `type`, or isn't in the runner's format. A trailing unterminated fragment is ignored, not parsed.
+- [ ] A transcript whose message text holds a sentinel string is read for the check, and the sentinel appears in no stdout, error object or file koto writes; a refusal message names the failed check, never transcript text.
+- [ ] `set --by agent --mode auto` on the session's own chain still succeeds in every refusal case above; a person's set aimed off the session's own chain still exits 2 with `other_session`, and the scope check still runs before the transcript is opened.
+- [ ] The transcript helpers `projects_root`, `find_record`, `open_plain` and the line-bounded reader live in one shared module that `src/decisions/prompt.rs` imports back, and the prompt check's existing tests pass unchanged.
+- [ ] `lease`, `lease --release`, `activity`, `launch` and `get` with any `--caller-*` flag are still refused inside a session with `other_session`, whatever the transcript says.
+
+**Check**: In a scratch HOME with an anchor for `<id>` and a fixture transcript whose last line is a fresh typed `human` input for `<id>`, run `CLAUDE_CODE_SESSION_ID=<id> koto session mode set <id> --mode interactive --by person --label tty` and see `"because":"hand"`; swap in a fixture whose last input is a task notification and see exit 2 with `person_turn_required`. Then `cargo test session_mode` and `cargo test person_turn` pass.
+
+**Dependencies**: Step 3
+
+**Files**: `src/transcript.rs` (new, moved from `src/decisions/prompt.rs`), `src/decisions/prompt.rs`, `src/session/person_turn.rs` (new), `src/session/person_turn/tests.rs` or fixtures under `tests/`, `src/session/mode.rs`, `src/cli/session_mode.rs`, `tests/session_mode_test.rs`
+
+Notes from step 3: the person refusal to replace is the `if person` branch at the end of `check_scope` in `src/session/mode.rs`, which today returns `PersonTurnRequired` outright; it runs after the own-chain check, so the transcript check goes there and only for `Setter::Person`. `refuse_inside` is the separate gate for presence writes (`lease`, `release`, `report_activity`, `launch`, caller values on `get`) and must not consult the transcript. The CLI's `lease` and `activity` handlers call `refuse_inside` before parsing values, as `get` with caller values does. `write_locked` changes now return `Result<Reach, ModeError>`.
 
 ### Step 5: help names no watcher and the koto-user skill documents the mode
 
