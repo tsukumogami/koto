@@ -121,6 +121,12 @@ reviewed on its own.
 
 **External**: koto pull request 997 (typed needs) merged.
 
+**Landed by Issues 1 and 2 (on the shared branch)**: `Observed::agent_signal()` in `src/decisions/decider.rs` returns `SIGNAL_HARNESS` or `SIGNAL_ANCHOR`; the reader crate's `Decider::Person` has `program` and the crate exports `PROGRAM_SURFACE`. The reader crate's `decisions/questions.rs` has `counts_as_person`, `counts_as_person_in`, `is_program_answer` and `settled_by`/`SettledBy`, re-exported from `src/decisions/questions.rs`; `src/decisions/attest.rs` `add_settled` writes `settled_by`, `reading` and `program` into a read's object. koto's person readings are `verified` and `remote`: there is no `attested` reading, and `settled_by` reports `person` with `verified` for any person decider that isn't a program, so the route's output takes its settled-by from `settled_by` and never builds one by hand. The counting predicate needs the host note line the prompt route writes (`koto-verified-here`), so the route appends it through the same sealed-line writer the prompt route uses rather than a copy. Step 2's program-answer fixtures put the answer in the raiser's own session; the three sites that assumed an `answered` answer never sits in the asker's session (the refusal near the top of `handle_answer` in `src/cli/decisions.rs`, `holds_of` in `src/decisions/questions.rs`, and the reader crate's `gone_question_answer`) are still unchanged and are this step's. The `typed-question <identity>` marker is the one `handle_answer` takes today for a typed answer.
+
+**Check**: the integration tests for every criterion above pass under `scripts/run-tests.sh`, including the 20-repetition race pairs and the previous-release read; `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --test doc_names` pass; no existing assertion is edited except where a criterion above changes the behaviour it pins (the prompt or typed answer to a need with options after a counted settlement).
+
+**Files**: `src/cli/decisions.rs` (flags, the program branch, the settle's marker), `src/cli/mod.rs` if the answer flags are declared there, `src/decisions/questions.rs`, `koto-session-reader/src/decisions/questions.rs`, the host-note writer in `src/decisions/attest.rs` or wherever the prompt route writes it, and new tests under `tests/` (for example `tests/decisions_program_answer_test.rs`).
+
 ### Issue 4: feat(cli): let the raiser settle a need by option
 
 **Complexity**: testable
