@@ -556,7 +556,46 @@ Deliverables:
 
 ## Security Considerations
 
-Not written yet: a later /design phase replaces this line.
+**Input from the raiser.** A raise now reads a JSON need file written by the
+raising session. The existing 16 KiB body limit and 64-entry list limit bound
+it before it is parsed, labels are capped at 128 bytes and checked for
+duplicates byte for byte, and kinds and meanings are closed sets checked per
+kind. Every refusal writes nothing. Nothing renders the read as text (no
+plain list ships), and the JSON output escapes control characters, so a label
+or description can't drive a terminal. Under the cloud backend, records read
+from the bucket go through the same parse, and a body this koto can't parse
+is named in `unread`, as today.
+
+**Binding the meaning.** A settlement's meaning can't be chosen by whoever
+records it. koto copies it from the need, readers report the meaning the need
+gives for the recorded label, and a stored meaning that disagrees is flagged
+in `anomalies`. koto writes the packet from the need's options and refuses a
+raise whose supplied packet offers different labels, so the content digest
+the existing attestation signs covers each option's meaning: a verified
+person's answer can't be relabelled to another meaning, and a person can't be
+shown one set of options while another is recorded.
+
+**Who may settle.** Unchanged. A person's answer still needs a verified
+prompt or typed record. A session's `--text` answer is refused on a need with
+options, so an addressee session can't settle a person's need by free text.
+The settle route for a program acting for the owner, and proof of who
+settled, are a later feature; nothing here signs or trusts a new party.
+
+**Scope of the read.** Tree scoping is unchanged: candidates must belong to
+walked members and match their session ids, so a need from another tree
+doesn't reach the owner's read. The limit of twenty still counts every kind,
+so typed needs can't be used to flood a person past it.
+
+**Residual risk.** A raising session could mark an ask as an `action`,
+`check` or `review` to keep the owner gate passing and its own terminal tick
+unheld. The gate is a check over what sessions record, not a control against
+a session that misreports; such a session could already decline to raise at
+all. The need still lists in the owner's read with its kind and options.
+Option descriptions are free text stored, and under the cloud backend
+synced, like question text today; the CLI guide tells raisers not to put
+secrets in them.
+
+No new dependency, permission, download or executed artifact is involved.
 
 ## Consequences
 
