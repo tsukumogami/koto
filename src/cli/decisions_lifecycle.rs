@@ -470,6 +470,7 @@ fn write(backend: &Backend, name: &str, id: &str, l: Lifecycle) -> Result<()> {
         evidence: Vec::new(),
         reason: None,
         tool_call: None,
+        need: None,
     };
     let subject = body::validate(&req).unwrap_or_else(|e| refuse(command, &e));
 

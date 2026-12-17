@@ -110,7 +110,9 @@ fn owed_pair() -> (Pair, String) {
     (p, key)
 }
 
-fn raise_out(home: &Home, session: &str, question: &str) -> fleet_home::Out {
+/// Raise `question` to the owner in `session`, citing the undecided
+/// attempt `basis` and carrying a shaped packet.
+fn raise_out(home: &Home, session: &str, question: &str, basis: &str) -> fleet_home::Out {
     home.run(&[
         "decisions",
         "record",
@@ -125,6 +127,10 @@ fn raise_out(home: &Home, session: &str, question: &str) -> fleet_home::Out {
         &format!("text={question}?"),
         "--subject",
         "recipient=person:owner",
+        "--subject",
+        &fleet_home::packet_subject(question),
+        "--basis",
+        basis,
         "--by",
         "session",
     ])
@@ -148,7 +154,7 @@ fn starting_a_workflow_writes_no_dispatched_pointer_for_it() {
 fn a_question_in_a_workflow_held_on_another_home_is_listed_from_the_dispatcher() {
     let p = pair();
     p.b.held("wf", &p.child);
-    let id = p.b.raise("wf", "in-wf", "person:owner");
+    let id = p.b.ask("wf", "in-wf", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), vec![id], "{read}");
     assert!(unread(&read).is_empty(), "{read}");
@@ -163,7 +169,7 @@ fn a_new_workflow_under_the_same_anchor_leaves_its_pointer_alone() {
     p.b.held("wf-1", &p.child);
     let before = p.s3.object(&child_pointer(&p)).unwrap();
     p.b.held("wf-2", &p.child);
-    let id = p.b.raise("wf-2", "in-wf-2", "person:owner");
+    let id = p.b.ask("wf-2", "in-wf-2", "person:owner");
     assert_eq!(p.s3.object(&child_pointer(&p)).unwrap(), before);
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), vec![id], "{read}");
@@ -173,7 +179,7 @@ fn a_new_workflow_under_the_same_anchor_leaves_its_pointer_alone() {
 fn a_holds_pointer_written_by_a_different_holder_is_ignored() {
     let p = pair();
     p.b.held("wf", &p.child);
-    p.b.raise("wf", "in-wf", "person:owner");
+    p.b.ask("wf", "in-wf", "person:owner");
     let bp = workspace_prefix(&p.b.ws);
     let holds = format!("{bp}/{}/ctx/koto/holds/{bp}/wf", p.child);
     assert!(p.s3.object(&holds).is_some(), "{:?}", p.s3.keys());
@@ -188,7 +194,7 @@ fn a_holds_pointer_written_by_a_different_holder_is_ignored() {
 #[test]
 fn a_pointer_under_an_earlier_dispatcher_is_not_followed() {
     let p = pair();
-    p.b.raise(&p.child, "which-way", "person:owner");
+    p.b.ask(&p.child, "which-way", "person:owner");
     // An earlier dispatcher still holding a pointer to the child, whose
     // record now names `top`.
     let earlier = p.a.anchor("earlier", &[]);
@@ -216,7 +222,8 @@ fn a_failed_pointer_write_leaves_the_pointer_owed() {
 #[test]
 fn an_owed_pointer_refuses_a_raise_and_a_pass_up_while_the_bucket_answers() {
     let (p, key) = owed_pair();
-    let out = raise_out(&p.b, &p.child, "which-way");
+    let basis = p.b.attempt(&p.child, "which-way", None);
+    let out = raise_out(&p.b, &p.child, "which-way", &basis);
     assert_eq!(out.code, Some(2), "{}\n{}", out.stdout, out.stderr);
     let all = format!("{}{}", out.stdout, out.stderr);
     assert!(all.contains("pointer_owed"), "{all}");
@@ -239,12 +246,14 @@ fn an_owed_pointer_refuses_a_raise_and_a_pass_up_while_the_bucket_answers() {
     let all = format!("{}{}", pass.stdout, pass.stderr);
     assert!(all.contains("pointer_owed"), "{all}");
 
-    // Nothing was written: the first raise that goes ahead takes the
-    // first id.
+    // Nothing was written: the first raise that goes ahead takes the id
+    // after its attempt's.
     p.s3.clear_faults();
     p.b.run(&["status", &p.child]);
-    let id = p.b.raise(&p.child, "which-way", "person:owner");
-    assert!(id.ends_with("/000000000001"), "{id}");
+    let out = raise_out(&p.b, &p.child, "which-way", &basis);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let id = out.json()["id"].as_str().unwrap().to_string();
+    assert!(id.ends_with("000000000002"), "{id}");
 }
 
 #[test]
@@ -252,14 +261,16 @@ fn an_owed_pointer_does_not_refuse_a_raise_when_the_bucket_is_unreachable() {
     let (p, key) = owed_pair();
     // The owed pointer's own key doesn't answer: the raise goes ahead.
     p.s3.fail("GET", &key, 503);
-    let out = raise_out(&p.b, &p.child, "which-way");
+    let basis = p.b.attempt(&p.child, "which-way", None);
+    let out = raise_out(&p.b, &p.child, "which-way", &basis);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     assert!(owed_mark(&p.b, &p.child).exists());
 
     // Nothing answers: whatever else stops the raise, the owed pointer
     // doesn't.
+    let basis = p.b.attempt(&p.child, "which-way-2", None);
     p.s3.fail_all(503);
-    let out = raise_out(&p.b, &p.child, "which-way-2");
+    let out = raise_out(&p.b, &p.child, "which-way-2", &basis);
     let all = format!("{}{}", out.stdout, out.stderr);
     assert!(!all.contains("pointer_owed"), "{all}");
 }
@@ -275,7 +286,7 @@ fn the_next_command_writes_the_owed_pointer_and_clears_its_mark() {
         "the owed pointer wasn't written"
     );
     assert!(!owed_mark(&p.b, &p.child).exists());
-    let id = p.b.raise(&p.child, "which-way", "person:owner");
+    let id = p.b.ask(&p.child, "which-way", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), vec![id], "{read}");
 }
@@ -292,7 +303,7 @@ fn the_migration_writes_pointers_for_anchors_made_before_them_once() {
     // An anchor open leaves no marker (it skips the ensure step), so
     // there may be none to remove.
     let _ = std::fs::remove_file(migrated_marker(&p.b));
-    let id = p.b.raise(&p.child, "which-way", "person:owner");
+    let id = p.b.ask(&p.child, "which-way", "person:owner");
 
     let out = p.b.run(&["status", &p.child]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
@@ -760,8 +771,8 @@ fn pointers_past_the_fan_out_cap_are_named_with_the_cap() {
 fn a_stalled_request_times_out_and_its_siblings_are_returned() {
     let p = pair();
     let slow = p.b.child_of("slow", &p.top, &p.a, &p.s3);
-    let id = p.b.raise(&p.child, "which-way", "person:owner");
-    p.b.raise(&slow, "slow-q", "person:owner");
+    let id = p.b.ask(&p.child, "which-way", "person:owner");
+    p.b.ask(&slow, "slow-q", "person:owner");
     let bp = workspace_prefix(&p.b.ws);
     p.s3.stall(
         "GET",
@@ -783,8 +794,8 @@ fn a_stalled_request_times_out_and_its_siblings_are_returned() {
 fn a_stalled_subtree_stops_at_its_deadline_and_is_named() {
     let p = pair();
     let slow = p.b.child_of("slow", &p.top, &p.a, &p.s3);
-    let id = p.b.raise(&p.child, "which-way", "person:owner");
-    p.b.raise(&slow, "slow-q", "person:owner");
+    let id = p.b.ask(&p.child, "which-way", "person:owner");
+    p.b.ask(&slow, "slow-q", "person:owner");
     let bp = workspace_prefix(&p.b.ws);
     let ap = workspace_prefix(&p.a.ws);
     // Each read answers inside the request deadline; together they run

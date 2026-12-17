@@ -934,6 +934,11 @@ pub struct Combined {
     /// The parts the read couldn't take that only a question waiting
     /// outside the tree needed. The listing names them; the gate doesn't.
     pub beyond_unread: Vec<Unread>,
+    /// One `{session, open, limit}` entry for each run with an item in the
+    /// read whose open needs waiting on a person pass
+    /// [`questions::PERSON_LIMIT`], counted as the write path counts them
+    /// ([`questions::open_to_person`]). The read still lists every item.
+    pub limits: Vec<Value>,
 }
 
 /// The first koto version that stamps `written_by` and writes the
@@ -947,6 +952,7 @@ impl Combined {
             "v": FORMAT_VERSION,
             "items": self.items,
             "unread": unread,
+            "limits": self.limits,
         })
     }
 
@@ -958,8 +964,15 @@ impl Combined {
     /// question waiting on a session or anchor outside the tree
     /// ([`Combined::beyond`]) is listed but not counted here, and neither
     /// is a part only such a question needed.
+    ///
+    /// Only asks enter `open` and `closed`: an item whose `need_kind` is
+    /// `action`, `check` or `review` never fails the gate, settled or not.
+    /// Each such item still open is named in `other_needs` (its identity
+    /// and need kind), so a passing gate doesn't read as nothing waiting on
+    /// the person. A stored kind this version can't read reads as `ask`,
+    /// and so counts here, as does an item that carries no `need_kind`.
     pub fn gate_json(&self) -> Value {
-        let counted: Vec<&Value> = self
+        let in_tree: Vec<&Value> = self
             .items
             .iter()
             .filter(|i| {
@@ -968,6 +981,12 @@ impl Combined {
                     .is_some_and(|id| self.beyond.contains(id))
             })
             .collect();
+        // Only the three other kinds leave the counts: an item with any
+        // other `need_kind`, or none, counts as an ask, so the split fails
+        // closed.
+        let (others, counted): (Vec<&Value>, Vec<&Value>) = in_tree
+            .into_iter()
+            .partition(|i| matches!(i["need_kind"].as_str(), Some("action" | "check" | "review")));
         let open: Vec<&Value> = counted
             .iter()
             .copied()
@@ -979,6 +998,11 @@ impl Combined {
             .filter(|i| i["kind"] == "settled-on-intent")
             .map(|i| json!({"identity": i["identity"], "kind": i["kind"]}))
             .collect();
+        let other_needs: Vec<Value> = others
+            .into_iter()
+            .filter(|i| i["kind"] != "settled-on-intent")
+            .map(|i| json!({"identity": i["identity"], "need_kind": i["need_kind"]}))
+            .collect();
         let refused = !self.unstamped.is_empty();
         let mut out = json!({
             "v": FORMAT_VERSION,
@@ -986,6 +1010,7 @@ impl Combined {
             "open": open,
             "closed": closed,
             "unknown": self.unread,
+            "other_needs": other_needs,
             "needs": LIFECYCLE_SINCE,
         });
         if refused {
@@ -1295,13 +1320,47 @@ pub fn open_fleet_with(
             v
         })
         .collect();
+    let limits = limits(backend, &index, &runs, &open);
     Combined {
         items,
         unread,
         unstamped,
         beyond,
         beyond_unread,
+        limits,
     }
+}
+
+/// The `limits` entries of the combined read: for each run that raised a
+/// listed item, the count of its open needs waiting on any person, the
+/// count the write path takes before a raise or a pass-up
+/// ([`questions::open_to_person`] over the run's session ids), and an entry
+/// naming the run's newest session when that count passes
+/// [`questions::PERSON_LIMIT`]. Each run once, in the order its first item
+/// is listed.
+fn limits(backend: &Backend, index: &Index, runs: &Runs, open: &[Candidate]) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for c in open {
+        let raiser = &c.body.session;
+        let run = questions::run_ids(backend, &raiser.name, &raiser.id);
+        if !seen.insert(run.root.clone()) {
+            continue;
+        }
+        let ids: BTreeSet<String> = run.ids.into_iter().collect();
+        let count = questions::open_to_person(index, runs, &ids, None);
+        if count > questions::PERSON_LIMIT {
+            let newest = super::chain::run_successors(backend, &raiser.name)
+                .pop()
+                .unwrap_or_else(|| raiser.name.clone());
+            out.push(json!({
+                "session": newest,
+                "open": count,
+                "limit": questions::PERSON_LIMIT,
+            }));
+        }
+    }
+    out
 }
 
 /// The person answers to `question` that don't read as the person's on
@@ -1759,7 +1818,7 @@ fn item(
         .and_then(|t| now.duration_since(t).ok())
         .map_or(0, |d| d.as_secs());
     let question = subject_str(b, "text").or_else(|| subject_str(b, "question"));
-    json!({
+    let mut item = json!({
         "identity": identity(b),
         "question": question,
         "raised_by": b.session.name,
@@ -1771,7 +1830,15 @@ fn item(
         "key": subject_str(b, "key"),
         "links": Value::Array(Vec::new()),
         "anomalies": c.anomalies,
-    })
+        "need": crate::decisions::questions::need_of(b),
+        "recipient": crate::decisions::questions::recipient_of(b).map(|r| r.to_json()),
+    });
+    // The need's kind and options, added beside the item's own `kind`,
+    // which keeps meaning the question's lifecycle state. `need` and
+    // `recipient` are the `--at` form's: what the question asks for and
+    // the recipient it was raised with.
+    crate::decisions::questions::add_need_fields(&mut item, b);
+    item
 }
 
 /// Where `c` stands now that a run may have been superseded (koto#1006):

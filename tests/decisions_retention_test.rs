@@ -213,25 +213,35 @@ impl Env {
         let q = format!("question={question}");
         let t = format!("text=what about {question}?");
         let r = format!("recipient={recipient}");
-        let out = self
-            .ok(&[
-                "decisions",
-                "record",
-                name,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                &q,
-                "--subject",
-                &t,
-                "--subject",
-                &r,
-                "--by",
-                "session",
-            ])
-            .json();
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--subject",
+            &r,
+        ];
+        // An ask reaching a person cites the raiser's own undecided attempt
+        // and names its content (DESIGN-typed-needs.md, Decision 6).
+        // Every question carries its content's hash, so one raised to a
+        // session can still be passed up to a person.
+        let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+        let packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
+        args.extend_from_slice(&["--subject", &packet]);
+        let basis;
+        if recipient.starts_with("person:") {
+            basis = format!("{name}:{}", self.attempt(name, question, None));
+            args.extend_from_slice(&["--basis", &basis]);
+        }
+        args.extend_from_slice(&["--by", "session"]);
+        let out = self.ok(&args).json();
         Rec {
             session: name.to_string(),
             id: out["id"].as_str().unwrap().to_string(),
@@ -240,6 +250,31 @@ impl Env {
                 .unwrap()
                 .to_string(),
         }
+    }
+
+    /// Record an undecided attempt at `question` in `name`, citing `basis`
+    /// when given; its id.
+    fn attempt(&self, name: &str, question: &str, basis: Option<&str>) -> String {
+        let what = format!("what=could not decide {question}");
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            &what,
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        if let Some(basis) = basis {
+            args.extend_from_slice(&["--basis", basis]);
+        }
+        self.ok(&args).json()["id"].as_str().unwrap().to_string()
     }
 
     /// Answer `q` from `in_session`; returns the answer's id.
@@ -261,7 +296,7 @@ impl Env {
 
     /// Pass `q` up from `in_session` to `to`.
     fn readdress(&self, q: &Rec, in_session: &str, to: &str) -> String {
-        let out = self.ok(&[
+        let mut args = vec![
             "decisions",
             "readdress",
             &q.session,
@@ -270,9 +305,18 @@ impl Env {
             in_session,
             "--to",
             to,
-            "--by",
-            "session",
-        ]);
+        ];
+        // A pass-up to a person cites the passer's own undecided attempt,
+        // tied to the question by its basis.
+        let basis;
+        if to.starts_with("person:") {
+            let question = format!("{}:{}", q.session, q.id);
+            let id = self.attempt(in_session, &question, Some(&question));
+            basis = format!("{in_session}:{id}");
+            args.extend_from_slice(&["--basis", &basis]);
+        }
+        args.extend_from_slice(&["--by", "session"]);
+        let out = self.ok(&args);
         out.json()["id"].as_str().unwrap().to_string()
     }
 
@@ -314,6 +358,7 @@ impl Env {
         let t = format!("text=what about {question}?");
         let r = format!("recipient={recipient}");
         let packet = format!("packet={}", fx::packet(&content));
+        let basis = format!("{name}:{}", self.attempt(name, question, None));
         let out = self
             .ok(&[
                 "decisions",
@@ -331,6 +376,8 @@ impl Env {
                 &r,
                 "--subject",
                 &packet,
+                "--basis",
+                &basis,
                 "--by",
                 "session",
             ])
@@ -2368,6 +2415,26 @@ fn a_cloud_cleanup_refusal_deletes_nothing_from_the_bucket() {
     };
 
     ok(&["init", "a", "--template", "work.md"]);
+    // An ask reaching a person cites the raiser's undecided attempt and
+    // names its content.
+    let attempt = ok(&[
+        "decisions",
+        "record",
+        "a",
+        "--kind",
+        "judgment",
+        "--outcome",
+        "settled",
+        "--subject",
+        "what=could not decide q1",
+        "--subject",
+        "result=undecided",
+        "--by",
+        "session",
+    ]);
+    let basis = format!("a:{}", attempt["id"].as_str().unwrap());
+    let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+    let packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
     let recorded = ok(&[
         "decisions",
         "record",
@@ -2382,6 +2449,10 @@ fn a_cloud_cleanup_refusal_deletes_nothing_from_the_bucket() {
         "text=which?",
         "--subject",
         "recipient=person:owner",
+        "--subject",
+        &packet,
+        "--basis",
+        &basis,
         "--by",
         "session",
     ]);
@@ -2419,4 +2490,520 @@ fn a_cloud_cleanup_refusal_deletes_nothing_from_the_bucket() {
     );
     assert_eq!(s3.keys(), keys);
     assert_eq!(snapshot_dir(&local), files);
+}
+
+// Typed needs: only an `ask` holds its raiser at the terminal tick and
+// fails the owner gate. An open `action`, `check` or `review` need still
+// lists in the reads, still keeps its raiser from cleanup, is named in the
+// gate's `other_needs`, and counts toward the limit of twenty.
+
+/// The options each need kind is raised with here.
+fn need_of_kind(kind: &str) -> Value {
+    let options = match kind {
+        "ask" => json!([
+            {"label": "yes", "meaning": "confirmed"},
+            {"label": "no", "meaning": "declined"},
+        ]),
+        "action" => json!([
+            {"label": "done", "meaning": "done"},
+            {"label": "skip", "meaning": "declined"},
+        ]),
+        "check" => json!([
+            {"label": "right", "meaning": "confirmed"},
+            {"label": "wrong", "meaning": "overturned"},
+        ]),
+        "review" => json!([
+            {"label": "approve", "meaning": "confirmed"},
+            {"label": "reject", "meaning": "declined"},
+        ]),
+        other => panic!("no need kind {other}"),
+    };
+    let mut options = options;
+    for o in options.as_array_mut().unwrap() {
+        o["reason"] = json!("r");
+    }
+    json!({"need_kind": kind, "context": "c", "problem": "p", "options": options})
+}
+
+const OTHER_KINDS: [&str; 3] = ["action", "check", "review"];
+
+impl Env {
+    /// The `koto decisions record` arguments of a typed need raised in
+    /// `name` to `recipient`, read from `need_file`.
+    fn need_args(name: &str, question: &str, recipient: &str, need_file: &str) -> Vec<String> {
+        [
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &format!("question={question}"),
+            "--subject",
+            &format!("text=what about {question}?"),
+            "--subject",
+            &format!("recipient={recipient}"),
+            "--need-file",
+            need_file,
+            "--by",
+            "session",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    /// Raise a typed need of `kind` in `name` to `recipient`.
+    fn raise_kind_run(&self, name: &str, question: &str, kind: &str, recipient: &str) -> Out {
+        // A typed ask, check or review reaching a person cites the raiser's
+        // own undecided attempt; an action needs none.
+        let attempt = (recipient.starts_with("person:") && kind != "action")
+            .then(|| self.attempt(name, question, None));
+        self.raise_kind_citing(name, question, kind, recipient, attempt.as_deref())
+    }
+
+    /// [`Env::raise_kind_run`] citing `name`'s attempt `attempt`, when given.
+    fn raise_kind_citing(
+        &self,
+        name: &str,
+        question: &str,
+        kind: &str,
+        recipient: &str,
+        attempt: Option<&str>,
+    ) -> Out {
+        let file = self.root.join(format!("need-{name}-{question}.json"));
+        std::fs::write(&file, serde_json::to_vec(&need_of_kind(kind)).unwrap()).unwrap();
+        let mut args = Self::need_args(name, question, recipient, file.to_str().unwrap());
+        if let Some(id) = attempt {
+            let at = args.len() - 2;
+            args.splice(at..at, ["--basis".to_string(), format!("{name}:{id}")]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.run(&args);
+        std::fs::remove_file(&file).unwrap();
+        out
+    }
+
+    fn raise_kind(&self, name: &str, question: &str, kind: &str, recipient: &str) -> Rec {
+        let out = self.raise_kind_run(name, question, kind, recipient);
+        assert_eq!(out.code, 0, "{kind}: {}\n{}", out.stdout, out.stderr);
+        let v = out.json();
+        Rec {
+            session: name.to_string(),
+            id: v["id"].as_str().unwrap().to_string(),
+            session_id: v["decision"]["session"]["id"].as_str().unwrap().to_string(),
+        }
+    }
+
+    /// The owner gate over the tree at `position`: its exit code and verdict.
+    fn owner_gate(&self, position: &str) -> (i32, Value) {
+        let out = self.run(&[
+            "decisions",
+            "open",
+            "--person",
+            "owner",
+            "--at",
+            position,
+            "--gate",
+        ]);
+        (out.code, out.json())
+    }
+
+    /// The owner's scoped read of the tree at `position`.
+    fn scoped(&self, position: &str) -> Vec<Value> {
+        self.ok(&["decisions", "open", "--person", "owner", "--at", position])
+            .json()["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    /// Where `name` stores its own decision `id`.
+    fn own_decision_path(&self, name: &str, id: &str) -> PathBuf {
+        self.sessions()
+            .join(name)
+            .join("ctx/koto/decisions")
+            .join(id)
+    }
+
+    /// Rewrite the stored subject field `field` of `q` to `value`: a record
+    /// no current koto writes.
+    fn plant_subject(&self, q: &Rec, field: &str, value: &str) {
+        let path = self.own_decision_path(&q.session, &q.id);
+        let mut body: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        body["subject"][field] = json!(value);
+        std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    /// `person:owner` settles typed need `q` by picking `option`, in a reply
+    /// typed at turn `turn` of the harness record (the caller holds a
+    /// [`fx::Records`]), recorded in `in_session`.
+    fn settle_by_option(&self, q: &Rec, in_session: &str, option: &str, turn: u64) {
+        let shown = self.show(&q.session, &q.id);
+        let header = shown["prompt_header"].as_str().unwrap().to_string();
+        let labels: Vec<&str> = shown["decision"]["subject"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["label"].as_str().unwrap())
+            .collect();
+        let harness = fx::harness();
+        let ask = format!("A{turn}");
+        let reply = format!("R{turn}");
+        let text = format!(
+            "{}\n{}\n{}\n",
+            typed_turn(&ask, 2 * turn, "the brief"),
+            typed_said(&format!(
+                "Waiting on you: {header}. Which option: {}?",
+                labels.join(" or ")
+            )),
+            typed_turn(&reply, 2 * turn + 1, option),
+        );
+        fx::install(&harness, &text);
+        let typed = format!("{harness}/{reply}");
+        let digest = fx::packet(option.as_bytes());
+        let out = self.run_env(
+            &[("CLAUDE_CODE_SESSION_ID", harness.as_str())],
+            &[
+                "decisions",
+                "answer",
+                &q.session,
+                &q.id,
+                "--in",
+                in_session,
+                "--by",
+                "person:owner",
+                "--typed",
+                &typed,
+                "--digest",
+                &digest,
+                "--option",
+                option,
+            ],
+        );
+        assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    }
+}
+
+fn typed_turn(pid: &str, index: u64, text: &str) -> Value {
+    json!({
+        "type": "user",
+        "isSidechain": false,
+        "sessionId": fx::harness(),
+        "promptId": pid,
+        "turnPromptId": pid,
+        "turnPosition": {"promptIndex": index, "turnIndex": index},
+        "timestamp": fx::now(),
+        "message": {"role": "user", "content": text},
+        "turnOrigin": "human",
+        "origin": {"kind": "human"},
+        "promptSource": "typed",
+    })
+}
+
+fn typed_said(text: &str) -> Value {
+    json!({
+        "type": "assistant",
+        "isSidechain": false,
+        "sessionId": fx::harness(),
+        "timestamp": fx::now(),
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+    })
+}
+
+/// The gate's fields an `action`, `check` or `review` need must leave as
+/// they are.
+fn gate_counts(v: &Value) -> Value {
+    json!({
+        "pass": v["pass"],
+        "open": v["open"],
+        "closed": v["closed"],
+        "unknown": v["unknown"],
+    })
+}
+
+#[test]
+fn action_check_and_review_needs_leave_the_terminal_tick_as_no_needs_do() {
+    let env = Env::new();
+    env.init("none", &[]);
+    let none = env.finish("none")["retention"].clone();
+    assert_eq!(none, json!({"retained": false}));
+
+    env.init("others", &[]);
+    for kind in OTHER_KINDS {
+        env.raise_kind("others", kind, kind, "person:owner");
+    }
+    assert_eq!(env.finish("others")["retention"], none);
+
+    // One ask beside them holds the raiser for the ask alone.
+    env.init("with-ask", &[]);
+    let others: Vec<String> = OTHER_KINDS
+        .iter()
+        .map(|k| env.raise_kind("with-ask", k, k, "person:owner").identity())
+        .collect();
+    let ask = env.raise_kind("with-ask", "ask", "ask", "person:owner");
+    let end = env.finish("with-ask");
+    assert_eq!(
+        end["retention"],
+        json!({
+            "retained": true,
+            "reason": "open_question",
+            "open_questions": [ask.identity()],
+        })
+    );
+    for id in &others {
+        assert!(!end["retention"].to_string().contains(id.as_str()), "{end}");
+    }
+
+    // A question raised before typed needs still holds its raiser.
+    env.init("untyped", &[]);
+    let q = env.escalate("untyped", "q1", "person:owner");
+    assert_eq!(
+        env.finish("untyped")["retention"],
+        json!({
+            "retained": true,
+            "reason": "open_question",
+            "open_questions": [q.identity()],
+        })
+    );
+}
+
+#[test]
+fn the_owner_gate_counts_only_asks_and_names_the_other_needs() {
+    let env = Env::new();
+    env.init("empty", &[]);
+    env.init("raiser", &[]);
+    let (code, empty) = env.owner_gate("empty");
+    assert_eq!(code, 0, "{empty}");
+    assert_eq!(empty["other_needs"], json!([]), "{empty}");
+
+    let others: Vec<Rec> = OTHER_KINDS
+        .iter()
+        .map(|k| env.raise_kind("raiser", k, k, "person:owner"))
+        .collect();
+    let named: Vec<Value> = others
+        .iter()
+        .zip(OTHER_KINDS)
+        .map(|(q, k)| json!({"identity": q.identity(), "need_kind": k}))
+        .collect();
+    let (code, v) = env.owner_gate("raiser");
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(gate_counts(&v), gate_counts(&empty), "{v}");
+    assert_eq!(v["pass"], true);
+    assert_eq!(v["open"], json!([]));
+    assert_eq!(v["other_needs"], Value::Array(named.clone()), "{v}");
+
+    // The reads still list every one of them.
+    let scoped: Vec<String> = env
+        .scoped("raiser")
+        .iter()
+        .map(|i| i["identity"].as_str().unwrap().to_string())
+        .collect();
+    let at: Vec<String> = identities(&env.at("raiser"));
+    for q in &others {
+        assert!(scoped.contains(&q.identity()), "{scoped:?}");
+        assert!(at.contains(&q.identity()), "{at:?}");
+    }
+
+    // An ask turns the gate, alone in `open`; the others stay named.
+    let ask = env.raise_kind("raiser", "ask", "ask", "person:owner");
+    let (code, v) = env.owner_gate("raiser");
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["pass"], false);
+    let open: Vec<&str> = v["open"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["identity"].as_str().unwrap())
+        .collect();
+    assert_eq!(open, vec![ask.identity().as_str()], "{v}");
+    assert_eq!(v["other_needs"], Value::Array(named), "{v}");
+}
+
+#[test]
+fn an_action_settled_on_intent_never_enters_the_gates_closed_list() {
+    let env = Env::new();
+    env.init("raiser", &[]);
+    let ask = env.raise_kind("raiser", "ask", "ask", "person:owner");
+    let action = env.raise_kind("raiser", "action", "action", "person:owner");
+    for q in [&ask, &action] {
+        env.ok(&[
+            "decisions",
+            "settle-on-intent",
+            &q.session,
+            &q.id,
+            "--in",
+            "raiser",
+            "--by",
+            "session",
+            "--words",
+            "go ahead",
+            "--source-link",
+            "https://example.invalid/m/1",
+        ]);
+    }
+    let (code, v) = env.owner_gate("raiser");
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["open"], json!([]), "{v}");
+    assert_eq!(
+        v["closed"],
+        json!([{"identity": ask.identity(), "kind": "settled-on-intent"}]),
+        "{v}"
+    );
+    assert_eq!(v["other_needs"], json!([]), "{v}");
+}
+
+#[test]
+fn cleanup_refuses_a_raiser_holding_only_an_open_action() {
+    let env = Env::new();
+    env.init("a", &[]);
+    let q = env.raise_kind("a", "act", "action", "person:owner");
+    let before = env.snapshot_all();
+    let out = env.cleanup("a", &[]);
+    assert_holds_refusal(&out, "a", &[(&q.identity(), "raised")]);
+    assert_eq!(env.snapshot_all(), before);
+    assert_eq!(identities(&env.open("owner")), vec![q.identity()]);
+}
+
+/// A raise or pass-up refused at the limit of twenty, on `field`, saying
+/// "open needs", with nothing written in the session store.
+fn assert_needs_limit(env: &Env, out: &Out, before: &BTreeMap<PathBuf, Vec<u8>>, field: &str) {
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let v = out.json();
+    assert_eq!(v["field"], field, "{v}");
+    let error = v["error"].as_str().unwrap();
+    assert!(error.contains("open needs"), "{error}");
+    assert!(!error.contains("open questions"), "{error}");
+    assert!(error.contains("twenty"), "{error}");
+    let after = snapshot_dir(&env.sessions());
+    let changed: Vec<&PathBuf> = after
+        .keys()
+        .chain(before.keys())
+        .filter(|k| after.get(*k) != before.get(*k))
+        .collect();
+    assert!(changed.is_empty(), "the refusal changed {changed:?}");
+}
+
+#[test]
+fn twenty_open_needs_of_every_kind_refuse_the_next_until_one_is_settled() {
+    let env = Env::new();
+    let _records = fx::Records::new();
+    env.init("full", &[]);
+    env.init("b", &[]);
+    env.init("answerer", &[]);
+    let up = env.escalate("full", "up", "session:b");
+    let mut raised: Vec<(String, Rec)> = Vec::new();
+    for kind in ["ask", "action", "check", "review"] {
+        for i in 0..5 {
+            let q = env.raise_kind("full", &format!("{kind}-{i}"), kind, "person:owner");
+            raised.push((kind.to_string(), q));
+        }
+    }
+
+    // The attempts the refused raise and pass-up cite are recorded first,
+    // so the refusals alone must leave the store as it was.
+    let attempt = env.attempt("full", "one-more", None);
+    let tied = format!("full:{}", up.id);
+    let passer = format!("full:{}", env.attempt("full", "up", Some(&tied)));
+    let before = snapshot_dir(&env.sessions());
+    let out = env.raise_kind_citing("full", "one-more", "ask", "person:owner", Some(&attempt));
+    assert_needs_limit(&env, &out, &before, "subject.recipient");
+    let out = env.run(&[
+        "decisions",
+        "readdress",
+        "full",
+        &up.id,
+        "--in",
+        "full",
+        "--to",
+        "person:owner",
+        "--basis",
+        &passer,
+        "--by",
+        "session",
+    ]);
+    assert_needs_limit(&env, &out, &before, "to");
+
+    // Settling an action by option frees a place for the next raise.
+    let action = &raised.iter().find(|(k, _)| k == "action").unwrap().1;
+    env.settle_by_option(action, "answerer", "done", 1);
+    env.raise_kind("full", "twentieth", "check", "person:owner");
+    let attempt = env.attempt("full", "one-more", None);
+    let before = snapshot_dir(&env.sessions());
+    let out = env.raise_kind_citing("full", "one-more", "ask", "person:owner", Some(&attempt));
+    assert_needs_limit(&env, &out, &before, "subject.recipient");
+
+    // Settling an ask by option frees one for the next pass-up.
+    let ask = &raised.iter().find(|(k, _)| k == "ask").unwrap().1;
+    env.settle_by_option(ask, "answerer", "yes", 2);
+    env.readdress(&up, "full", "person:owner");
+}
+
+#[test]
+fn a_stored_need_of_unknown_kind_reads_as_an_ask_and_counts() {
+    let env = Env::new();
+    env.init("raiser", &[]);
+    let q = env.raise_kind("raiser", "odd", "action", "person:owner");
+    env.plant_subject(&q, "need_kind", "bogus");
+
+    let items = env.scoped("raiser");
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["need_kind"], "ask");
+    let anomalies = items[0]["anomalies"].as_array().unwrap();
+    assert!(
+        anomalies
+            .iter()
+            .any(|a| a["reason"] == "need_kind_unknown" && a["need_kind"] == "bogus"),
+        "{anomalies:?}"
+    );
+    let listed = env.open("owner");
+    assert_eq!(listed[0]["need_kind"], "ask");
+    assert_eq!(listed[0]["anomalies"][0]["reason"], "need_kind_unknown");
+
+    let (code, v) = env.owner_gate("raiser");
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["open"][0]["identity"], q.identity().as_str(), "{v}");
+    assert_eq!(v["other_needs"], json!([]), "{v}");
+
+    assert_eq!(
+        env.finish("raiser")["retention"],
+        json!({
+            "retained": true,
+            "reason": "open_question",
+            "open_questions": [q.identity()],
+        })
+    );
+}
+
+#[test]
+fn a_stored_kind_on_a_question_to_a_session_reads_as_an_ask_and_counts() {
+    let env = Env::new();
+    env.init("lead", &[]);
+    env.init("worker", &["--dispatched-by", "lead"]);
+    let q = env.escalate("worker", "q1", "session:lead");
+    env.plant_subject(&q, "need_kind", "action");
+
+    let items = env.scoped("lead");
+    let item = items
+        .iter()
+        .find(|i| i["identity"] == q.identity().as_str())
+        .unwrap_or_else(|| panic!("not listed: {items:?}"));
+    assert_eq!(item["need_kind"], "ask");
+    assert!(
+        item["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["reason"] == "need_kind_not_person" && a["need_kind"] == "action"),
+        "{item}"
+    );
+
+    let (code, v) = env.owner_gate("lead");
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["open"][0]["identity"], q.identity().as_str(), "{v}");
+    assert_eq!(v["other_needs"], json!([]), "{v}");
+
+    assert_eq!(env.finish("worker")["retention"]["reason"], "open_question");
 }

@@ -1428,9 +1428,9 @@ fn children_linked_to(
 /// for a child holding neither, at the cost of a read of its own decisions.
 fn question_kept_child(backend: &dyn SessionBackend, child: &str) -> Option<KeptChild> {
     use super::next_types::RetentionReason;
-    use crate::decisions::questions::{tick_hold, TickHold};
+    use crate::decisions::questions::{sweep_hold, TickHold};
     let base = backend.session_dir(child).parent()?.to_path_buf();
-    let hold = tick_hold(
+    let hold = sweep_hold(
         &crate::session::Backend::Local(crate::session::local::LocalBackend::with_base_dir(base)),
         child,
     )?;

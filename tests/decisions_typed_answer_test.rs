@@ -178,36 +178,63 @@ impl Env {
         self.raise_in(RAISER, recipient)
     }
 
-    /// Raise a question in `raiser` to `recipient` with stored content.
+    /// Record an undecided attempt in `session`, citing `basis` when given;
+    /// its id.
+    fn attempt(&self, session: &str, basis: Option<&str>) -> String {
+        let mut args = vec![
+            "decisions",
+            "record",
+            session,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide part 3",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        if let Some(basis) = basis {
+            args.extend_from_slice(&["--basis", basis]);
+        }
+        self.ok(&args).json()["id"].as_str().unwrap().to_string()
+    }
+
+    /// Raise a question in `raiser` to `recipient` with stored content; a
+    /// question to a person cites an undecided attempt recorded first.
     fn raise_in(&self, raiser: &str, recipient: &str) -> String {
+        let basis = recipient
+            .starts_with("person:")
+            .then(|| format!("{raiser}:{}", self.attempt(raiser, None)));
         let recipient = format!("recipient={recipient}");
         let labels: Vec<String> = LABELS.iter().map(|l| l.to_string()).collect();
         let content = fx::content(QUESTION, &labels);
         let packet = format!("packet={}", fx::packet(&content));
-        let id = self
-            .ok(&[
-                "decisions",
-                "record",
-                raiser,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                "question=part-3",
-                "--subject",
-                "text=defer part 3?",
-                "--subject",
-                &recipient,
-                "--subject",
-                &packet,
-                "--by",
-                "session",
-            ])
-            .json()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let mut args = vec![
+            "decisions",
+            "record",
+            raiser,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=part-3",
+            "--subject",
+            "text=defer part 3?",
+            "--subject",
+            &recipient,
+            "--subject",
+            &packet,
+            "--by",
+            "session",
+        ];
+        if let Some(basis) = &basis {
+            args.extend_from_slice(&["--basis", basis]);
+        }
+        let id = self.ok(&args).json()["id"].as_str().unwrap().to_string();
         let file = self.root.join(format!("content-{id}"));
         std::fs::write(&file, &content).unwrap();
         self.ok(&[
@@ -608,6 +635,10 @@ fn a_question_passed_to_someone_else_is_refused() {
         let to = "person:dana";
         let env = Env::new();
         let id = env.raise();
+        let basis = format!(
+            "{RAISER}:{}",
+            env.attempt(RAISER, Some(&format!("{RAISER}:{id}")))
+        );
         env.ok(&[
             "decisions",
             "readdress",
@@ -617,6 +648,8 @@ fn a_question_passed_to_someone_else_is_refused() {
             RAISER,
             "--to",
             to,
+            "--basis",
+            &basis,
             "--by",
             "session",
         ]);

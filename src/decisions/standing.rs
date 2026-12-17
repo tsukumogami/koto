@@ -651,6 +651,16 @@ impl Index {
                 out["prompt_header"] = json!(super::prompt::tag(&super::questions::identity(body)));
             }
         }
+        if super::questions::is_question(body) {
+            super::questions::add_need_fields(&mut out, body);
+        }
+        if body.kind == "answer" {
+            for f in ["option", "meaning"] {
+                if let Some(v) = body.subject.get(f) {
+                    out[f] = v.clone();
+                }
+            }
+        }
         if let Some(p) = &body.prompt {
             out["evidence"] = json!(p.evidence());
         }

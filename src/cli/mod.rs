@@ -1831,6 +1831,19 @@ pub enum DecisionsSubcommand {
         /// The question's identity
         identity: String,
     },
+    /// List every need raised in a session or in a session it continues,
+    /// whatever became of it, as `{v, session, needs}`: each need's kind,
+    /// options and state (open, settled, withdrawn, moot or
+    /// settled-on-intent), with the option, meaning, decider and reading
+    /// of an answer that settled it. Works for a session with or without a
+    /// workflow. Reads the local store only; records nothing
+    Raised {
+        /// The session's name
+        name: String,
+        /// Output format; `v1` is the only one
+        #[arg(long)]
+        format: Option<String>,
+    },
     /// List attempts to decide: judgments carrying a `result` subject, in
     /// one session's run (`--in`) or at and below a session or anchor
     /// (`--at`), each with the questions it is tied to and, for a
@@ -4461,6 +4474,9 @@ fn run_command(app: App) -> Result<()> {
                 } => decisions::handle_precedent(&backend, &person, &chain, label.as_deref()),
                 DecisionsSubcommand::History { identity } => {
                     decisions::handle_history(&backend, &identity)
+                }
+                DecisionsSubcommand::Raised { name, format } => {
+                    decisions::handle_raised(&backend, &name, format.as_deref())
                 }
                 DecisionsSubcommand::Attempts { args } => {
                     decisions::handle_attempts(&backend, &args)

@@ -2,15 +2,16 @@
 //! dispatcher chains four deep, holding 200 open questions (some waiting on
 //! `person:owner`, some on a session, some passed up once or twice) beside
 //! questions already answered, `koto decisions open --person`, `koto
-//! decisions open --at <top coordinator>` and `koto next` on a session
-//! holding answered, uncited questions each finish within five seconds and
-//! return the count the generator intended. So do the terminal tick of a
-//! session holding an open question, which keeps it, and the refused
-//! `koto session cleanup` of it. The terminal tick of a lone session with
-//! no question still removes it.
+//! decisions open --at <top coordinator>`, the owner's scoped read `koto
+//! decisions open --person owner --at <top coordinator>` and `koto next` on
+//! a session holding answered, uncited questions each finish within five
+//! seconds and return the count the generator intended. So do the terminal
+//! tick of a session holding an open question, which keeps it, and the
+//! refused `koto session cleanup` of it. The terminal tick of a lone
+//! session with no question still removes it.
 //!
-//! The three reads then run again with the same store as the cloud
-//! backend's local copy, against the in-process endpoint in
+//! The three reads other than the scoped one then run again with the same
+//! store as the cloud backend's local copy, against the in-process endpoint in
 //! `support/fake_s3.rs`. The endpoint must record no request from the two
 //! open reads. `koto next` under the cloud backend syncs the session it
 //! ticks, question or not, so for it the test asserts that the requests
@@ -30,6 +31,8 @@
 mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -214,12 +217,47 @@ impl Store {
         self.ok(&args);
     }
 
-    /// Record a question in `name`; returns its id.
+    /// Record an undecided attempt to decide in `name`, citing `basis`;
+    /// returns it as a basis, `<session>:<id>`.
+    fn attempt(&self, name: &str, basis: Option<&str>) -> String {
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=try to decide it",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        if let Some(b) = basis {
+            args.extend_from_slice(&["--basis", b]);
+        }
+        let out = self.ok(&args);
+        format!("{name}:{}", out.json()["id"].as_str().unwrap())
+    }
+
+    /// Record a question in `name`, carrying the packet of shaped content
+    /// so it can reach a person; returns its id. A question to a person
+    /// cites an undecided attempt recorded in `name` first.
     fn escalate(&self, name: &str, question: &str, recipient: &str) -> String {
         let q = format!("question={question}");
         let t = format!("text=what about {question}?");
         let r = format!("recipient={recipient}");
-        let out = self.ok(&[
+        let content = prompt_fixture::content(
+            &format!("what about {question}?"),
+            &["yes".to_string(), "no".to_string()],
+        );
+        let packet = format!("packet={}", prompt_fixture::packet(&content));
+        let attempt = recipient
+            .starts_with("person:")
+            .then(|| self.attempt(name, None));
+        let mut args = vec![
             "decisions",
             "record",
             name,
@@ -233,14 +271,26 @@ impl Store {
             &t,
             "--subject",
             &r,
+            "--subject",
+            &packet,
             "--by",
             "session",
-        ]);
+        ];
+        if let Some(a) = &attempt {
+            args.extend_from_slice(&["--basis", a]);
+        }
+        let out = self.ok(&args);
         out.json()["id"].as_str().unwrap().to_string()
     }
 
+    /// Pass `raiser`'s question `id` up from `in_session` to `to`. A
+    /// pass-up to a person cites an undecided attempt recorded in
+    /// `in_session` first, naming the question.
     fn readdress(&self, raiser: &str, id: &str, in_session: &str, to: &str) {
-        self.ok(&[
+        let attempt = to
+            .starts_with("person:")
+            .then(|| self.attempt(in_session, Some(&format!("{raiser}:{id}"))));
+        let mut args = vec![
             "decisions",
             "readdress",
             raiser,
@@ -251,7 +301,11 @@ impl Store {
             to,
             "--by",
             "session",
-        ]);
+        ];
+        if let Some(a) = &attempt {
+            args.extend_from_slice(&["--basis", a]);
+        }
+        self.ok(&args);
     }
 
     fn answer(&self, raiser: &str, id: &str, in_session: &str) {
@@ -407,6 +461,24 @@ fn open_reads(label: &str, intended: &Intended, run: &dyn Fn(&[&str]) -> Out) {
     timed(&format!("{label} decisions open --at t0"), out.took);
 }
 
+/// The owner's scoped read, `koto decisions open --person owner --at t0`:
+/// the open questions in the tree under `t0` that wait on the owner or on a
+/// session of that tree, the same count as `--at t0`. It runs under the
+/// local backend only: under the cloud backend it walks the bucket's
+/// pointers, which the open reads above must not touch.
+fn scoped_read(intended: &Intended, run: &dyn Fn(&[&str]) -> Out) {
+    let out = run(&["decisions", "open", "--person", "owner", "--at", "t0"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let v = out.json();
+    assert_eq!(count(&v, "items"), intended.at_top0, "{v}");
+    assert!(v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["waiting_on"] == "person:owner"));
+    timed("local decisions open --person owner --at t0", out.took);
+}
+
 /// `koto next` on the session holding answered, uncited questions.
 fn next_read(label: &str, run: &dyn Fn(&[&str]) -> Out) {
     let out = run(&["next", ANSWERED_HOLDER, "--no-cleanup"]);
@@ -481,6 +553,7 @@ fn the_questions_reads_answer_within_their_bounds_on_a_large_store() {
     assert_eq!(all, intended.open);
 
     open_reads("local", &intended, &|args| store.run(args));
+    scoped_read(&intended, &|args| store.run(args));
     next_read("local", &|args| store.run(args));
 
     // The same reads with the store as the cloud backend's local copy. The

@@ -229,8 +229,72 @@ impl Env {
         for e in extra {
             args.extend_from_slice(&["--subject", e]);
         }
+        // An ask reaching a person cites the raiser's own undecided attempt
+        // and names its content (DESIGN-typed-needs.md, Decision 6).
+        let basis;
+        let packet;
+        if recipient.starts_with("person:") {
+            if let Some(id) = self.attempt(name, question) {
+                basis = format!("{name}:{id}");
+                args.extend_from_slice(&["--basis", &basis]);
+            }
+            if !extra.iter().any(|e| e.starts_with("packet=")) {
+                let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+                packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
+                args.extend_from_slice(&["--subject", &packet]);
+            }
+        }
         args.extend_from_slice(&["--by", "session"]);
         self.run(&args)
+    }
+
+    /// Record an undecided attempt at `question` in `name`; its id, or
+    /// `None` when the record is refused (a session that doesn't exist).
+    pub fn attempt(&self, name: &str, question: &str) -> Option<String> {
+        let what = format!("what=could not decide {question}");
+        let out = self.run(&[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            &what,
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ]);
+        (out.code == 0).then(|| out.json()["id"].as_str().unwrap().to_string())
+    }
+
+    /// Record in `in_session` an undecided attempt at `q` whose basis
+    /// names `q`'s escalate; its id.
+    pub fn tied_attempt(&self, q: &Q, in_session: &str) -> String {
+        let cited = format!("{}:{}", q.session, q.id);
+        self.ok(&[
+            "decisions",
+            "record",
+            in_session,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide it",
+            "--subject",
+            "result=undecided",
+            "--basis",
+            &cited,
+            "--by",
+            "session",
+        ])
+        .json()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     /// Raise `question` in `name` to `recipient`, with `extra` subject
@@ -364,8 +428,18 @@ impl Env {
         out.json()["id"].as_str().unwrap().to_string()
     }
 
+    /// Pass `q` up from `in_session` to `to`; its id. A pass-up to a
+    /// person first records `in_session`'s own undecided attempt at the
+    /// question, citing it, and cites that attempt.
     pub fn readdress(&self, q: &Q, in_session: &str, to: &str) -> String {
-        let out = self.run(&[
+        self.readdress_tried(q, in_session, to).0
+    }
+
+    /// As [`Env::readdress`]: the pass-up's id and, for a person, the id
+    /// of the attempt it cites.
+    pub fn readdress_tried(&self, q: &Q, in_session: &str, to: &str) -> (String, Option<String>) {
+        let mut tried = None;
+        let mut args = vec![
             "decisions",
             "readdress",
             &q.session,
@@ -376,9 +450,17 @@ impl Env {
             to,
             "--by",
             "session",
-        ]);
+        ];
+        let basis;
+        if to.starts_with("person:") {
+            let id = self.tied_attempt(q, in_session);
+            basis = format!("{in_session}:{id}");
+            args.extend_from_slice(&["--basis", &basis]);
+            tried = Some(id);
+        }
+        let out = self.run(&args);
         assert_eq!(out.code, 0, "{}", out.all());
-        out.json()["id"].as_str().unwrap().to_string()
+        (out.json()["id"].as_str().unwrap().to_string(), tried)
     }
 
     /// `koto decisions show <holder> <id>`.

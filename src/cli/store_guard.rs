@@ -118,6 +118,7 @@ pub(super) fn classify(command: &Command) -> Guard {
             | DecisionsSubcommand::Open { .. }
             | DecisionsSubcommand::Precedent { .. }
             | DecisionsSubcommand::History { .. }
+            | DecisionsSubcommand::Raised { .. }
             | DecisionsSubcommand::Attempts { .. } => ReadOnly,
             DecisionsSubcommand::BackfillAimedIndex => Unguarded,
         },
@@ -356,6 +357,7 @@ mod tests {
         "decisions open",
         "decisions precedent",
         "decisions history",
+        "decisions raised",
         "decisions attempts",
         "decisions content read",
         "overrides list",

@@ -1452,7 +1452,7 @@ fn the_two_level_verdict_equals_a_full_read_reference() {
             let present: BTreeSet<String> = j
                 .members
                 .iter()
-                .filter(|m| !m.absent && !(m.migrated && m.name != name))
+                .filter(|m| !(m.absent || (m.migrated && m.name != name)))
                 .map(|m| m.name.clone())
                 .collect();
             let (kept, members) = &answers[name];
@@ -2073,7 +2073,7 @@ fn the_relation_overlay_equals_a_directed_reference_and_joins_nothing() {
             let present: BTreeSet<String> = j
                 .members
                 .iter()
-                .filter(|m| !m.absent && !(m.migrated && m.name != name))
+                .filter(|m| !(m.absent || (m.migrated && m.name != name)))
                 .map(|m| m.name.clone())
                 .collect();
             let (kept, members) = &undirected[name];
