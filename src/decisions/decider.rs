@@ -21,6 +21,13 @@ pub const RUN_MODE_ENV: &str = "KOTO_RUN_MODE";
 /// The run modes R10 allows.
 pub const RUN_MODES: [&str; 3] = ["attended", "unattended", "unknown"];
 
+/// The agent signal an id-shaped harness session identifier gives
+/// ([`Observed::agent_signal`]).
+pub const SIGNAL_HARNESS: &str = "harness";
+
+/// The agent signal a store-held anchor gives ([`Observed::agent_signal`]).
+pub const SIGNAL_ANCHOR: &str = "anchor";
+
 /// The surfaces a person decision can be entered through.
 pub const SURFACES: [&str; 3] = ["terminal", "forge", "relay"];
 
@@ -98,9 +105,9 @@ impl Observed {
     /// establish one.
     pub fn agent_signal(&self) -> Option<&'static str> {
         if self.harness.is_some() {
-            Some("harness")
+            Some(SIGNAL_HARNESS)
         } else if self.anchor.is_some() {
-            Some("anchor")
+            Some(SIGNAL_ANCHOR)
         } else {
             None
         }
