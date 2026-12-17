@@ -31,6 +31,8 @@
 mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -215,12 +217,47 @@ impl Store {
         self.ok(&args);
     }
 
-    /// Record a question in `name`; returns its id.
+    /// Record an undecided attempt to decide in `name`, citing `basis`;
+    /// returns it as a basis, `<session>:<id>`.
+    fn attempt(&self, name: &str, basis: Option<&str>) -> String {
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=try to decide it",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        if let Some(b) = basis {
+            args.extend_from_slice(&["--basis", b]);
+        }
+        let out = self.ok(&args);
+        format!("{name}:{}", out.json()["id"].as_str().unwrap())
+    }
+
+    /// Record a question in `name`, carrying the packet of shaped content
+    /// so it can reach a person; returns its id. A question to a person
+    /// cites an undecided attempt recorded in `name` first.
     fn escalate(&self, name: &str, question: &str, recipient: &str) -> String {
         let q = format!("question={question}");
         let t = format!("text=what about {question}?");
         let r = format!("recipient={recipient}");
-        let out = self.ok(&[
+        let content = prompt_fixture::content(
+            &format!("what about {question}?"),
+            &["yes".to_string(), "no".to_string()],
+        );
+        let packet = format!("packet={}", prompt_fixture::packet(&content));
+        let attempt = recipient
+            .starts_with("person:")
+            .then(|| self.attempt(name, None));
+        let mut args = vec![
             "decisions",
             "record",
             name,
@@ -234,14 +271,26 @@ impl Store {
             &t,
             "--subject",
             &r,
+            "--subject",
+            &packet,
             "--by",
             "session",
-        ]);
+        ];
+        if let Some(a) = &attempt {
+            args.extend_from_slice(&["--basis", a]);
+        }
+        let out = self.ok(&args);
         out.json()["id"].as_str().unwrap().to_string()
     }
 
+    /// Pass `raiser`'s question `id` up from `in_session` to `to`. A
+    /// pass-up to a person cites an undecided attempt recorded in
+    /// `in_session` first, naming the question.
     fn readdress(&self, raiser: &str, id: &str, in_session: &str, to: &str) {
-        self.ok(&[
+        let attempt = to
+            .starts_with("person:")
+            .then(|| self.attempt(in_session, Some(&format!("{raiser}:{id}"))));
+        let mut args = vec![
             "decisions",
             "readdress",
             raiser,
@@ -252,7 +301,11 @@ impl Store {
             to,
             "--by",
             "session",
-        ]);
+        ];
+        if let Some(a) = &attempt {
+            args.extend_from_slice(&["--basis", a]);
+        }
+        self.ok(&args);
     }
 
     fn answer(&self, raiser: &str, id: &str, in_session: &str) {

@@ -20,6 +20,10 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
+
+use prompt_fixture as fx;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -205,25 +209,34 @@ impl Env {
         let q = format!("question={question}");
         let t = format!("text={text}");
         let r = format!("recipient={recipient}");
-        let out = self
-            .ok(&[
-                "decisions",
-                "record",
-                name,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                &q,
-                "--subject",
-                &t,
-                "--subject",
-                &r,
-                "--by",
-                "session",
-            ])
-            .json();
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--subject",
+            &r,
+        ];
+        // Every question carries its content's hash, so one raised to a
+        // session can still be passed up to a person; one raised to a
+        // person cites the raiser's own undecided attempt.
+        let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+        let packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
+        args.extend_from_slice(&["--subject", &packet]);
+        let basis;
+        if recipient.starts_with("person:") {
+            basis = format!("{name}:{}", self.attempt(name, question, None));
+            args.extend_from_slice(&["--basis", &basis]);
+        }
+        args.extend_from_slice(&["--by", "session"]);
+        let out = self.ok(&args).json();
         Rec {
             session: name.to_string(),
             id: out["id"].as_str().unwrap().to_string(),
@@ -232,6 +245,31 @@ impl Env {
                 .unwrap()
                 .to_string(),
         }
+    }
+
+    /// Record an undecided attempt at `question` in `name`, citing `basis`
+    /// when given; its id.
+    fn attempt(&self, name: &str, question: &str, basis: Option<&str>) -> String {
+        let what = format!("what=could not decide {question}");
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            &what,
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        if let Some(basis) = basis {
+            args.extend_from_slice(&["--basis", basis]);
+        }
+        self.ok(&args).json()["id"].as_str().unwrap().to_string()
     }
 
     fn escalate(&self, name: &str, question: &str, recipient: &str) -> Rec {
@@ -563,7 +601,9 @@ fn a_refused_answer_a_person_pass_up_and_a_plain_record_ring_nothing() {
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(env.wakes_state(), before, "a refused answer rang");
 
-    // An accepted pass-up.
+    // An accepted pass-up, citing coord's own attempt tied to q2.
+    let tied = format!("w:{}", q2.id);
+    let basis = format!("coord:{}", env.attempt("coord", "q2", Some(&tied)));
     env.ok(&[
         "decisions",
         "readdress",
@@ -573,6 +613,8 @@ fn a_refused_answer_a_person_pass_up_and_a_plain_record_ring_nothing() {
         "coord",
         "--to",
         "person:owner",
+        "--basis",
+        &basis,
         "--by",
         "session",
     ]);

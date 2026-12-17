@@ -270,6 +270,33 @@ impl Env {
         (out.code == 0).then(|| out.json()["id"].as_str().unwrap().to_string())
     }
 
+    /// Record in `in_session` an undecided attempt at `q` whose basis
+    /// names `q`'s escalate; its id.
+    pub fn tied_attempt(&self, q: &Q, in_session: &str) -> String {
+        let cited = format!("{}:{}", q.session, q.id);
+        self.ok(&[
+            "decisions",
+            "record",
+            in_session,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide it",
+            "--subject",
+            "result=undecided",
+            "--basis",
+            &cited,
+            "--by",
+            "session",
+        ])
+        .json()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
     /// Raise `question` in `name` to `recipient`, with `extra` subject
     /// fields and the content the accepted fixture shows stored for it, so
     /// a person's answer can be recorded to it.
@@ -401,8 +428,18 @@ impl Env {
         out.json()["id"].as_str().unwrap().to_string()
     }
 
+    /// Pass `q` up from `in_session` to `to`; its id. A pass-up to a
+    /// person first records `in_session`'s own undecided attempt at the
+    /// question, citing it, and cites that attempt.
     pub fn readdress(&self, q: &Q, in_session: &str, to: &str) -> String {
-        let out = self.run(&[
+        self.readdress_tried(q, in_session, to).0
+    }
+
+    /// As [`Env::readdress`]: the pass-up's id and, for a person, the id
+    /// of the attempt it cites.
+    pub fn readdress_tried(&self, q: &Q, in_session: &str, to: &str) -> (String, Option<String>) {
+        let mut tried = None;
+        let mut args = vec![
             "decisions",
             "readdress",
             &q.session,
@@ -413,9 +450,17 @@ impl Env {
             to,
             "--by",
             "session",
-        ]);
+        ];
+        let basis;
+        if to.starts_with("person:") {
+            let id = self.tied_attempt(q, in_session);
+            basis = format!("{in_session}:{id}");
+            args.extend_from_slice(&["--basis", &basis]);
+            tried = Some(id);
+        }
+        let out = self.run(&args);
         assert_eq!(out.code, 0, "{}", out.all());
-        out.json()["id"].as_str().unwrap().to_string()
+        (out.json()["id"].as_str().unwrap().to_string(), tried)
     }
 
     /// `koto decisions show <holder> <id>`.

@@ -164,29 +164,36 @@ impl Env {
     /// Raise a question to `recipient` in the raiser with `content` stored
     /// for it.
     fn raise_to(&self, content: &[u8], recipient: &str) -> Q {
+        let to_person = recipient.starts_with("person:");
         let recipient = format!("recipient={recipient}");
         let packet = format!("packet={}", fx::packet(content));
-        let out = self
-            .ok(&[
-                "decisions",
-                "record",
-                RAISER,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                "question=which-way",
-                "--subject",
-                "text=which way?",
-                "--subject",
-                &recipient,
-                "--subject",
-                &packet,
-                "--by",
-                "session",
-            ])
-            .json();
+        let mut args = vec![
+            "decisions",
+            "record",
+            RAISER,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=which-way",
+            "--subject",
+            "text=which way?",
+            "--subject",
+            &recipient,
+            "--subject",
+            &packet,
+            "--by",
+            "session",
+        ];
+        // An ask reaching a person cites the raiser's own undecided attempt
+        // (DESIGN-typed-needs.md, Decision 6).
+        let basis;
+        if to_person {
+            basis = format!("{RAISER}:{}", self.attempt(RAISER, &[]));
+            args.extend_from_slice(&["--basis", &basis]);
+        }
+        let out = self.ok(&args).json();
         let id = out["id"].as_str().unwrap().to_string();
         let file = self.root.join(format!("content-{id}"));
         std::fs::write(&file, content).unwrap();
@@ -205,6 +212,29 @@ impl Env {
             id,
             header: written["prompt_header"].as_str().unwrap().to_string(),
         }
+    }
+
+    /// Record an undecided attempt in `name` citing `basis`; its id.
+    fn attempt(&self, name: &str, basis: &[&str]) -> String {
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide which-way",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        for b in basis {
+            args.extend_from_slice(&["--basis", b]);
+        }
+        self.ok(&args).json()["id"].as_str().unwrap().to_string()
     }
 
     /// Raise a question whose content is what `lines` shows at `position`.
@@ -340,6 +370,11 @@ fn a_passed_up_question_takes_a_verified_answer_by_its_identity() {
     let env = Env::new();
     let lines = fx::lines("accepted");
     let q = env.raise_shown(&lines, 1);
+    // Passing it to a person cites an undecided attempt tied to it.
+    let tied = format!(
+        "{RAISER}:{}",
+        env.attempt(RAISER, &[&format!("{RAISER}:{}", q.id)])
+    );
     env.ok(&[
         "decisions",
         "readdress",
@@ -349,6 +384,8 @@ fn a_passed_up_question_takes_a_verified_answer_by_its_identity() {
         RAISER,
         "--to",
         "person:dana",
+        "--basis",
+        &tied,
         "--by",
         "session",
     ]);
@@ -483,7 +520,11 @@ fn a_call_for_another_question_is_refused() {
     let env = Env::new();
     let lines = fx::lines("accepted");
     let q = env.raise_shown(&lines, 1);
-    let other = env.raise(&fx::content("another question", &["x".to_string()]));
+    // Two options: content a person answers from offers at least two.
+    let other = env.raise(&fx::content(
+        "another question",
+        &["x".to_string(), "y".to_string()],
+    ));
     let wrong = Q {
         id: q.id.clone(),
         header: other.header.clone(),
@@ -1004,7 +1045,11 @@ fn reading_a_verified_entry_does_not_open_the_record() {
 fn a_question_without_stored_content_is_refused() {
     let env = Env::new();
     let lines = fx::lines("accepted");
-    // A question raised with no packet at all.
+    // A question raised naming a packet whose content was never written
+    // (an ask to a person can no longer be raised with no packet at all).
+    let (shown, labels) = fx::shown(&lines, 1);
+    let packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
+    let basis = format!("{RAISER}:{}", env.attempt(RAISER, &[]));
     let out = env
         .ok(&[
             "decisions",
@@ -1020,6 +1065,10 @@ fn a_question_without_stored_content_is_refused() {
             "text=t",
             "--subject",
             "recipient=person:owner",
+            "--subject",
+            &packet,
+            "--basis",
+            &basis,
             "--by",
             "session",
         ])

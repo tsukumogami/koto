@@ -80,7 +80,9 @@ fn id_of(identity: &str) -> &str {
 }
 
 /// Raise `question` in `session`, to `recipient` when one is named, with
-/// `extra` subject pairs.
+/// `extra` subject pairs. A raise to a person cites an undecided attempt
+/// recorded in `session` first and carries a shaped packet, unless `extra`
+/// names one (DESIGN-typed-needs.md, Decision 6).
 fn raise_with(
     home: &Home,
     session: &str,
@@ -90,6 +92,15 @@ fn raise_with(
 ) -> Out {
     let q = format!("question={question}");
     let text = format!("text={question}?");
+    let to_person = recipient.is_some_and(|r| r.starts_with("person:"));
+    let basis = to_person.then(|| attempt(home, session, question));
+    let packet = (to_person && !extra.iter().any(|e| e.starts_with("packet="))).then(|| {
+        let labels = ["yes".to_string(), "no".to_string()];
+        format!(
+            "packet={}",
+            fx::packet(&fx::content(&format!("{question}?"), &labels))
+        )
+    });
     let mut args = vec![
         "decisions",
         "record",
@@ -112,7 +123,35 @@ fn raise_with(
     for e in extra {
         args.extend(["--subject", e]);
     }
+    if let Some(packet) = &packet {
+        args.extend(["--subject", packet.as_str()]);
+    }
+    if let Some(basis) = &basis {
+        args.extend(["--basis", basis.as_str()]);
+    }
     home.run(&args)
+}
+
+/// Record an undecided attempt at `question` in `session`; it as
+/// `<session>:<id>`.
+fn attempt(home: &Home, session: &str, question: &str) -> String {
+    let what = format!("what=could not decide {question}");
+    let a = home.ok(&[
+        "decisions",
+        "record",
+        session,
+        "--kind",
+        "judgment",
+        "--outcome",
+        "settled",
+        "--subject",
+        &what,
+        "--subject",
+        "result=undecided",
+        "--by",
+        "session",
+    ]);
+    format!("{session}:{}", a["id"].as_str().unwrap())
 }
 
 fn identity_of(out: &Out) -> String {

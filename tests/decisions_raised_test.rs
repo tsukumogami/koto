@@ -64,28 +64,39 @@ const CONTROL: &str = "control";
 const ASK: &str = "Ship the default?";
 
 /// The need file of a typed need of `kind`, with two options whose
-/// meanings the kind allows.
+/// meanings the kind allows, each with a reason, and the context and
+/// problem a person reads.
 fn need_of_kind(kind: &str) -> Value {
     let options = match kind {
         "ask" => json!([
-            {"label": "yes", "meaning": "confirmed"},
-            {"label": "no", "meaning": "declined"},
+            {"label": "yes", "meaning": "confirmed", "reason": "r"},
+            {"label": "no", "meaning": "declined", "reason": "r"},
         ]),
         "action" => json!([
-            {"label": "done", "meaning": "done"},
-            {"label": "skip", "meaning": "declined"},
+            {"label": "done", "meaning": "done", "reason": "r"},
+            {"label": "skip", "meaning": "declined", "reason": "r"},
         ]),
         "check" => json!([
-            {"label": "right", "meaning": "confirmed"},
-            {"label": "wrong", "meaning": "overturned"},
+            {"label": "right", "meaning": "confirmed", "reason": "r"},
+            {"label": "wrong", "meaning": "overturned", "reason": "r"},
         ]),
         "review" => json!([
-            {"label": "approve", "meaning": "confirmed"},
-            {"label": "reject", "meaning": "declined"},
+            {"label": "approve", "meaning": "confirmed", "reason": "r"},
+            {"label": "reject", "meaning": "declined", "reason": "r"},
         ]),
         other => panic!("no need kind {other}"),
     };
-    json!({"need_kind": kind, "options": options})
+    json!({"need_kind": kind, "context": "c", "problem": "p", "options": options})
+}
+
+/// The options of a need of `kind` as the reads list them: label and
+/// meaning, without the reason the need file gives the person.
+fn listed_options(kind: &str) -> Value {
+    let mut options = need_of_kind(kind)["options"].clone();
+    for o in options.as_array_mut().unwrap() {
+        o.as_object_mut().unwrap().remove("reason");
+    }
+    options
 }
 
 struct Env {
@@ -196,34 +207,64 @@ impl Env {
         }
     }
 
+    /// Record an undecided attempt in `name`; the `--basis` naming it.
+    fn attempt(&self, name: &str) -> String {
+        let out = self.ok(&[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide it",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ]);
+        format!("{name}:{}", out.json()["id"].as_str().unwrap())
+    }
+
+    /// The `--basis` a raise to `recipient` of a need of `kind` cites: an
+    /// undecided attempt recorded first in `name`, when the need reaches a
+    /// person and isn't an action.
+    fn basis_for(&self, name: &str, kind: &str, recipient: &str) -> Option<String> {
+        (recipient.starts_with("person:") && kind != "action").then(|| self.attempt(name))
+    }
+
     /// Raise a typed need of `kind` in `name` to `recipient`, asking
     /// `question`, through `--need-file`.
     fn raise_kind(&self, name: &str, question: &str, kind: &str, recipient: &str) -> Rec {
         let file = self.root.join(format!("need-{name}-{kind}.json"));
         std::fs::write(&file, serde_json::to_vec(&need_of_kind(kind)).unwrap()).unwrap();
+        let basis = self.basis_for(name, kind, recipient);
         let q = format!("question={question}");
         let r = format!("recipient={recipient}");
-        let out = self
-            .ok(&[
-                "decisions",
-                "record",
-                name,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                &q,
-                "--subject",
-                "text=what about it?",
-                "--subject",
-                &r,
-                "--need-file",
-                file.to_str().unwrap(),
-                "--by",
-                "session",
-            ])
-            .json();
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            "text=what about it?",
+            "--subject",
+            &r,
+            "--need-file",
+            file.to_str().unwrap(),
+            "--by",
+            "session",
+        ];
+        if let Some(basis) = &basis {
+            args.extend_from_slice(&["--basis", basis]);
+        }
+        let out = self.ok(&args).json();
         std::fs::remove_file(&file).unwrap();
         Self::rec(name, &out)
     }
@@ -260,29 +301,32 @@ impl Env {
         let lines = fx::lines("accepted");
         let (shown, labels) = fx::shown(&lines, 1);
         let content = fx::content(&shown, &labels);
+        let basis = self.basis_for(name, "ask", recipient);
         let r = format!("recipient={recipient}");
         let packet = format!("packet={}", fx::packet(&content));
-        let out = self
-            .ok(&[
-                "decisions",
-                "record",
-                name,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                "question=prompted",
-                "--subject",
-                "text=a prompted question",
-                "--subject",
-                &r,
-                "--subject",
-                &packet,
-                "--by",
-                "session",
-            ])
-            .json();
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=prompted",
+            "--subject",
+            "text=a prompted question",
+            "--subject",
+            &r,
+            "--subject",
+            &packet,
+            "--by",
+            "session",
+        ];
+        if let Some(basis) = &basis {
+            args.extend_from_slice(&["--basis", basis]);
+        }
+        let out = self.ok(&args).json();
         let rec = Self::rec(name, &out);
         let file = self.root.join(format!("content-{}", rec.id));
         std::fs::write(&file, &content).unwrap();
@@ -573,7 +617,7 @@ fn one_run_lists_every_kind_of_need_each_in_the_state_its_record_puts_it_in() {
     assert_eq!(e["id"], ask.id.as_str());
     assert_eq!(e["question"], ASK);
     assert_eq!(e["need_kind"], "ask");
-    assert_eq!(e["options"], need_of_kind("ask")["options"]);
+    assert_eq!(e["options"], listed_options("ask"));
     assert_eq!(e["state"], "settled", "{e}");
     assert_eq!(e["option"], "no", "{e}");
     assert_eq!(e["meaning"], "declined", "{e}");

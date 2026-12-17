@@ -65,11 +65,13 @@ fn entry<'d>(doc: &'d Value, session: &str, id: &str) -> &'d Value {
 
 /// q1 as the walkthrough has it: raised in `worker` to `manager` with
 /// `label=cache`, passed up to `director` and then to `person:owner`, and
-/// answered by the owner in `director`. The question, both pass-ups' ids
-/// and the answer's id.
+/// answered by the owner in `director`. The question, both pass-ups' ids,
+/// the id of `director`'s attempt the pass-up to the person cites, and the
+/// answer's id.
 struct Ladder {
     q: Q,
     up1: String,
+    tried: String,
     up2: String,
     answer: String,
 }
@@ -78,11 +80,12 @@ fn ladder(env: &Env) -> Ladder {
     env.ladder();
     let q = env.raise("worker", "q1", "session:manager", &["label=cache"]);
     let up1 = env.readdress(&q, "manager", "session:director");
-    let up2 = env.readdress(&q, "director", "person:owner");
+    let (up2, tried) = env.readdress_tried(&q, "director", "person:owner");
     let answer = env.person(&q, "director");
     Ladder {
         q,
         up1,
+        tried: tried.unwrap(),
         up2,
         answer,
     }
@@ -154,6 +157,7 @@ fn the_document_carries_the_question_where_it_stands_and_its_answer() {
         vec![
             row("raise", "worker", &l.q.id),
             row("pass-up", "manager", &l.up1),
+            row("attempt", "director", &l.tried),
             row("pass-up", "director", &l.up2),
             row("answer", "director", &l.answer),
             row("citing", "worker2", &settle),
@@ -258,6 +262,7 @@ fn pass_ups_with_a_reversed_clock_keep_the_order_of_addressees() {
             row("raise", "worker", &l.q.id),
             row("pass-up", "manager", &l.up1),
             row("pass-up", "director", &l.up2),
+            row("attempt", "director", &l.tried),
             row("answer", "director", &l.answer),
         ]
     );
@@ -524,10 +529,21 @@ fn raise_need(env: &Env, name: &str) -> Q {
     let file = env.root.join(format!("need-{name}.json"));
     std::fs::write(
         &file,
-        serde_json::to_vec(&json!({"need_kind": "ask", "options": need_options()})).unwrap(),
+        serde_json::to_vec(&json!({
+            "need_kind": "ask",
+            "context": "c",
+            "problem": "p",
+            "options": [
+                {"label": "yes", "meaning": "confirmed", "reason": "r"},
+                {"label": "no", "meaning": "declined", "reason": "r"},
+            ],
+        }))
+        .unwrap(),
     )
     .unwrap();
     let q = format!("question={NEED_QUESTION}");
+    let attempt = env.attempt(name, NEED_QUESTION).unwrap();
+    let basis = format!("{name}:{attempt}");
     let out = env
         .ok(&[
             "decisions",
@@ -545,6 +561,8 @@ fn raise_need(env: &Env, name: &str) -> Q {
             "recipient=person:owner",
             "--need-file",
             file.to_str().unwrap(),
+            "--basis",
+            &basis,
             "--by",
             "session",
         ])

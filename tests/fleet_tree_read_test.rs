@@ -164,7 +164,7 @@ fn a_second_create_of_the_same_pointer_keeps_the_first() {
 #[test]
 fn an_owner_question_on_another_home_is_listed_from_the_dispatcher() {
     let p = pair();
-    let id = p.b.raise(&p.child, "which-way", "person:owner");
+    let id = p.b.ask(&p.child, "which-way", "person:owner");
     // A question to the dispatcher is listed there too, waiting on it.
     let to_top = p.b.raise(&p.child, "ask-top", &format!("anchor:{}", p.top));
     let read = p.a.fleet_read(&p.top);
@@ -203,8 +203,8 @@ fn a_run_held_by_the_position_on_this_host_is_listed_too() {
         &["init", "held", "--template", template.to_str().unwrap()],
     );
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
-    let held = p.a.raise("held", "held-q", "person:owner");
-    let far = p.b.raise(&p.child, "far-q", "person:owner");
+    let held = p.a.ask("held", "held-q", "person:owner");
+    let far = p.b.ask(&p.child, "far-q", "person:owner");
     let read = p.a.fleet_read(&p.top);
     let ids = identities(&read);
     assert!(ids.contains(&held) && ids.contains(&far), "{read}");
@@ -221,7 +221,7 @@ fn a_run_held_by_the_position_on_this_host_is_listed_too() {
 #[test]
 fn a_sibling_root_does_not_list_the_childs_question() {
     let p = pair();
-    p.b.raise(&p.child, "which-way", "person:owner");
+    p.b.ask(&p.child, "which-way", "person:owner");
     let sibling = p.a.anchor("sibling", &[]);
     let read = p.a.fleet_read(&sibling);
     assert!(identities(&read).is_empty(), "{read}");
@@ -231,7 +231,7 @@ fn a_sibling_root_does_not_list_the_childs_question() {
 fn a_session_with_no_pointer_is_not_in_the_tree() {
     let p = pair();
     let loose = p.b.anchor("loose", &[]);
-    let id = p.b.raise(&loose, "loose-q", "person:owner");
+    let id = p.b.ask(&loose, "loose-q", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert!(!identities(&read).contains(&id), "{read}");
     let local = p.b.ok(&["decisions", "open", "--person", "owner"]);
@@ -250,7 +250,7 @@ fn a_pointer_the_childs_record_doesnt_back_is_ignored() {
     // An anchor on B whose record names no dispatcher, with a pointer
     // planted under A naming it.
     let stray = p.b.anchor("stray", &[]);
-    let id = p.b.raise(&stray, "stray-q", "person:owner");
+    let id = p.b.ask(&stray, "stray-q", "person:owner");
     let ap = prefix_of(&p.s3, &p.a, &p.top);
     let bp = prefix_of(&p.s3, &p.b, &stray);
     let header = std::fs::read_to_string(
@@ -271,7 +271,7 @@ fn a_pointer_the_childs_record_doesnt_back_is_ignored() {
     // And one whose record names another dispatcher.
     let other_top = p.a.anchor("other-top", &[]);
     let elsewhere = p.b.child_of("elsewhere", &other_top, &p.a, &p.s3);
-    let id2 = p.b.raise(&elsewhere, "elsewhere-q", "person:owner");
+    let id2 = p.b.ask(&elsewhere, "elsewhere-q", "person:owner");
     let elsewhere_body =
         p.s3.object(&pointer_key(&ap, &other_top, &bp, &elsewhere))
             .unwrap();
@@ -297,7 +297,7 @@ fn a_pointer_that_fails_validation_is_named_unread() {
     p.s3.put(&format!("{root}{bp}/anchor-ctl\u{7}x"), b"{}");
     p.s3.put(&format!("{root}{bp}/anchor-big"), &vec![b' '; 8192]);
     p.s3.put(&format!("{root}{bp}/anchor-json"), b"not json");
-    let id = p.b.raise(&p.child, "which-way", "person:owner");
+    let id = p.b.ask(&p.child, "which-way", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), vec![id], "{read}");
     let unread = unread(&read);
@@ -333,7 +333,7 @@ fn the_walk_follows_pointers_level_by_level_across_homes() {
     let p = pair();
     // The child on B dispatches a grandchild back on A.
     let grandchild = p.a.child_of("grand", &p.child, &p.b, &p.s3);
-    let id = p.a.raise(&grandchild, "deep-q", "person:owner");
+    let id = p.a.ask(&grandchild, "deep-q", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), vec![id], "{read}");
     assert_eq!(read["items"][0]["machine"], "machine-a");
@@ -357,7 +357,7 @@ fn a_pointer_cycle_does_not_loop() {
     let y = p.b.child_of("y", &x, &p.b, &p.s3);
     let bx = p.s3.object(&pointer_key(&bp, &p.child, &bp, &x)).unwrap();
     p.s3.put(&pointer_key(&bp, &y, &bp, &x), &bx);
-    let id = p.b.raise(&y, "cycle-q", "person:owner");
+    let id = p.b.ask(&y, "cycle-q", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), vec![id], "{read}");
 }
@@ -403,7 +403,7 @@ fn an_unknown_position_refuses_with_the_existing_message() {
 #[test]
 fn with_the_bucket_unreachable_the_read_names_what_it_didnt_read() {
     let p = pair();
-    p.b.raise(&p.child, "which-way", "person:owner");
+    p.b.ask(&p.child, "which-way", "person:owner");
     p.s3.fail_all(503);
     let read = p.a.fleet_read(&p.top);
     assert!(identities(&read).is_empty(), "{read}");
@@ -432,11 +432,22 @@ fn a_typed_need_on_another_home_lists_its_need_recipient_kind_and_options() {
         {"label": "done", "meaning": "done"},
         {"label": "skip", "meaning": "declined"},
     ]);
+    // The need file gives each option the reason a person reads; the
+    // listing shows the options without it.
+    let mut given = options.clone();
+    for o in given.as_array_mut().unwrap() {
+        o["reason"] = serde_json::json!("r");
+    }
     let file = p.b.home.join("need.json");
     std::fs::write(
         &file,
-        serde_json::to_vec(&serde_json::json!({"need_kind": "action", "options": options}))
-            .unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "need_kind": "action",
+            "context": "c",
+            "problem": "p",
+            "options": given,
+        }))
+        .unwrap(),
     )
     .unwrap();
     let out = p.b.run(&[
@@ -459,7 +470,7 @@ fn a_typed_need_on_another_home_lists_its_need_recipient_kind_and_options() {
         "session",
     ]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
-    let untyped = p.b.raise(&p.child, "which-way", "person:owner");
+    let untyped = p.b.ask(&p.child, "which-way", "person:owner");
 
     let read = p.a.fleet_read(&p.top);
     assert!(unread(&read).is_empty(), "{read}");
@@ -494,14 +505,27 @@ fn a_stalled_child_is_named_unread_while_the_reachable_needs_still_list() {
         {"label": "approve", "meaning": "confirmed"},
         {"label": "reject", "meaning": "declined"},
     ]);
+    // The need file gives each option the reason a person reads; the
+    // listing shows the options without it.
+    let mut given = options.clone();
+    for o in given.as_array_mut().unwrap() {
+        o["reason"] = serde_json::json!("r");
+    }
     let file = p.b.home.join("need.json");
     std::fs::write(
         &file,
-        serde_json::to_vec(&serde_json::json!({"need_kind": "review", "options": options}))
-            .unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "need_kind": "review",
+            "context": "c",
+            "problem": "p",
+            "options": given,
+        }))
+        .unwrap(),
     )
     .unwrap();
+    // A review reaching a person cites the raiser's undecided attempt.
     let typed_raise = |session: &str, question: &str| {
+        let basis = p.b.attempt(session, question, None);
         let q = format!("question={question}");
         let t = format!("text={question}?");
         let out = p.b.run(&[
@@ -520,6 +544,8 @@ fn a_stalled_child_is_named_unread_while_the_reachable_needs_still_list() {
             "recipient=person:owner",
             "--need-file",
             file.to_str().unwrap(),
+            "--basis",
+            &basis,
             "--by",
             "session",
         ]);
@@ -532,9 +558,9 @@ fn a_stalled_child_is_named_unread_while_the_reachable_needs_still_list() {
         )
     };
     let typed = typed_raise(&p.child, "review-draft");
-    let untyped = p.b.raise(&p.child, "which-way", "person:owner");
+    let untyped = p.b.ask(&p.child, "which-way", "person:owner");
     typed_raise(&slow, "slow-review");
-    p.b.raise(&slow, "slow-q", "person:owner");
+    p.b.ask(&slow, "slow-q", "person:owner");
 
     // Every read of the slow child's state file answers after a minute: past
     // the 3 s request deadline, so the walk gives up on it.

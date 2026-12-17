@@ -126,7 +126,7 @@ fn owner_reads_answer_while_another_process_holds_every_lock_in_the_store() {
     for i in 0..6 {
         a.held(&format!("w{i}"), &top);
     }
-    let question = a.raise("w3", "which-way", "person:owner");
+    let question = a.ask("w3", "which-way", "person:owner");
 
     let mut files = Vec::new();
     files_under(&a.home.join(".koto"), &mut files);
@@ -170,8 +170,8 @@ fn busy_store(unrelated: usize) -> Busy {
     }
     a.held("kidwork", &kid);
     let questions = [
-        a.raise("mine1", "q-top", "person:owner"),
-        a.raise("kidwork", "q-kid", "person:owner"),
+        a.ask("mine1", "q-top", "person:owner"),
+        a.ask("kidwork", "q-kid", "person:owner"),
     ];
     let others: Vec<String> = (0..(unrelated / 20).max(1))
         .map(|i| a.anchor(&format!("other{i}"), &[]))
@@ -193,7 +193,7 @@ fn busy_store(unrelated: usize) -> Busy {
                     );
                     assert_eq!(out.code, Some(0), "{}", out.stderr);
                     if j % 50 == 0 {
-                        a.raise(&name, "q-unrelated", "person:owner");
+                        a.ask(&name, "q-unrelated", "person:owner");
                     }
                 }
             });

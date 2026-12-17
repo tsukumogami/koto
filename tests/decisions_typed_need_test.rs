@@ -68,14 +68,26 @@ const CONTROL: &str = "control";
 const QUESTION: &str = "Ship the default?";
 
 fn need() -> Value {
-    json!({"need_kind": "ask", "options": [
-        {"label": "yes", "meaning": "confirmed"},
-        {"label": "no", "meaning": "declined"},
+    json!({"need_kind": "ask", "context": "c", "problem": "p", "options": [
+        {"label": "yes", "meaning": "confirmed", "reason": "r"},
+        {"label": "no", "meaning": "declined", "reason": "r"},
     ]})
 }
 
+/// The need's options as the escalate's subject and the content koto
+/// builds hold them: label, meaning and reason.
 fn options() -> Value {
     need()["options"].clone()
+}
+
+/// The need's options as the reads (`show`, the scoped read) list them:
+/// label and meaning.
+fn listed_options() -> Value {
+    let mut options = options();
+    for o in options.as_array_mut().unwrap() {
+        o.as_object_mut().unwrap().remove("reason");
+    }
+    options
 }
 
 struct Env {
@@ -207,39 +219,21 @@ impl Env {
         args
     }
 
-    /// Raise the `yes`/`no` ask need from a file; its id.
-    fn raise_need(&self) -> String {
-        let file = self.write_need(&need());
-        let args = Self::raise_args(file.to_str().unwrap(), &[]);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.ok(&args).json();
-        out["id"].as_str().unwrap().to_string()
-    }
-
-    /// Raise a question the way koto took one before typed needs: no
-    /// need file, its content written by the raiser.
-    fn raise_plain(&self, recipient: &str, labels: &[&str]) -> String {
-        let labels: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
-        let content = fx::content(QUESTION, &labels);
-        let packet = format!("packet={}", fx::packet(&content));
-        let recipient = format!("recipient={recipient}");
+    /// Record an undecided attempt in the raiser; the `--basis` naming it.
+    fn attempt(&self) -> String {
         let id = self
             .ok(&[
                 "decisions",
                 "record",
                 RAISER,
                 "--kind",
-                "escalate",
+                "judgment",
                 "--outcome",
-                "escalated",
+                "settled",
                 "--subject",
-                "question=old-style",
+                "what=could not decide whether to ship the default",
                 "--subject",
-                "text=an old-style question",
-                "--subject",
-                &recipient,
-                "--subject",
-                &packet,
+                "result=undecided",
                 "--by",
                 "session",
             ])
@@ -247,6 +241,52 @@ impl Env {
             .as_str()
             .unwrap()
             .to_string();
+        format!("{RAISER}:{id}")
+    }
+
+    /// Raise the `yes`/`no` ask need from a file, citing an undecided
+    /// attempt recorded first; its id.
+    fn raise_need(&self) -> String {
+        let file = self.write_need(&need());
+        let basis = self.attempt();
+        let args = Self::raise_args(file.to_str().unwrap(), &["--basis", &basis]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.ok(&args).json();
+        out["id"].as_str().unwrap().to_string()
+    }
+
+    /// Raise a question the way koto took one before typed needs: no
+    /// need file, its content written by the raiser. A question to a
+    /// person cites an undecided attempt recorded first.
+    fn raise_plain(&self, recipient: &str, labels: &[&str]) -> String {
+        let basis = recipient.starts_with("person:").then(|| self.attempt());
+        let labels: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+        let content = fx::content(QUESTION, &labels);
+        let packet = format!("packet={}", fx::packet(&content));
+        let recipient = format!("recipient={recipient}");
+        let mut args = vec![
+            "decisions",
+            "record",
+            RAISER,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=old-style",
+            "--subject",
+            "text=an old-style question",
+            "--subject",
+            &recipient,
+            "--subject",
+            &packet,
+            "--by",
+            "session",
+        ];
+        if let Some(basis) = &basis {
+            args.extend_from_slice(&["--basis", basis]);
+        }
+        let id = self.ok(&args).json()["id"].as_str().unwrap().to_string();
         let file = self.root.join(format!("content-{id}"));
         std::fs::write(&file, &content).unwrap();
         self.ok(&[
@@ -427,12 +467,13 @@ fn walkthrough_an_owner_settles_a_typed_ask_by_option_and_the_raiser_reads_the_m
     // `show` prints the need's kind and its options with their meanings.
     let shown = env.ok(&["decisions", "show", RAISER, &id]).json();
     assert_eq!(shown["need_kind"], "ask", "{shown}");
-    assert_eq!(shown["options"], options(), "{shown}");
+    assert_eq!(shown["options"], listed_options(), "{shown}");
     assert_eq!(shown["decision"]["subject"]["need_kind"], "ask");
     assert_eq!(shown["decision"]["subject"]["options"], options());
 
-    // koto built the question content from the need: the question and each
-    // option's label and meaning, under the hash the escalate carries.
+    // koto built the question content from the need: its context and
+    // problem, the question and each option's label, meaning and reason,
+    // under the hash the escalate carries.
     let identity = format!(
         "{}/{id}",
         shown["decision"]["session"]["id"].as_str().unwrap()
@@ -466,7 +507,7 @@ fn walkthrough_an_owner_settles_a_typed_ask_by_option_and_the_raiser_reads_the_m
     assert_eq!(items[0]["identity"], identity.as_str());
     assert_eq!(items[0]["kind"], "open");
     assert_eq!(items[0]["need_kind"], "ask");
-    assert_eq!(items[0]["options"], options());
+    assert_eq!(items[0]["options"], listed_options());
     assert_eq!(items[0]["waiting_on"], "person:owner");
     assert_eq!(items[0]["raised_by"], RAISER);
 
@@ -500,7 +541,8 @@ fn walkthrough_an_owner_settles_a_typed_ask_by_option_and_the_raiser_reads_the_m
 fn a_need_read_from_standard_input_is_the_need_the_file_form_records() {
     let env = Env::new();
     let from_file = env.raise_need();
-    let args = Env::raise_args("-", &[]);
+    let basis = env.attempt();
+    let args = Env::raise_args("-", &["--basis", &basis]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let need = serde_json::to_string(&need()).unwrap();
     let out = env.run_full(None, &args, Some(&need));

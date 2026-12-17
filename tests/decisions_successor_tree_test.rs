@@ -19,6 +19,8 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -143,29 +145,60 @@ impl Env {
         self.init(succ, &["--continues", pred, "--supersede"]);
     }
 
+    /// Raise `question` in `raiser` to `recipient`. A raise to a person
+    /// cites an undecided attempt recorded in `raiser` first and carries a
+    /// shaped packet (DESIGN-typed-needs.md, Decision 6).
     fn raise(&self, raiser: &str, question: &str, recipient: &str) -> Question {
         let q = format!("question={question}");
         let t = format!("text=what about {question}?");
         let r = format!("recipient={recipient}");
-        let out = self
-            .ok(&[
-                "decisions",
-                "record",
-                raiser,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                &q,
-                "--subject",
-                &t,
-                "--subject",
-                &r,
-                "--by",
-                "session",
-            ])
-            .json();
+        let mut args = vec![
+            "decisions",
+            "record",
+            raiser,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--subject",
+            &r,
+            "--by",
+            "session",
+        ];
+        let parts = recipient.starts_with("person:").then(|| {
+            let what = format!("what=could not decide {question}");
+            let attempt = self
+                .ok(&[
+                    "decisions",
+                    "record",
+                    raiser,
+                    "--kind",
+                    "judgment",
+                    "--outcome",
+                    "settled",
+                    "--subject",
+                    &what,
+                    "--subject",
+                    "result=undecided",
+                    "--by",
+                    "session",
+                ])
+                .json();
+            let labels = ["yes".to_string(), "no".to_string()];
+            let content = prompt_fixture::content(&format!("what about {question}?"), &labels);
+            (
+                format!("packet={}", prompt_fixture::packet(&content)),
+                format!("{raiser}:{}", attempt["id"].as_str().unwrap()),
+            )
+        });
+        if let Some((packet, basis)) = &parts {
+            args.extend(["--subject", packet.as_str(), "--basis", basis.as_str()]);
+        }
+        let out = self.ok(&args).json();
         let id = out["id"].as_str().unwrap().to_string();
         Question {
             raiser: raiser.to_string(),

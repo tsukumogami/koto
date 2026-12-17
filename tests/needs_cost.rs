@@ -113,28 +113,50 @@ const KINDS: [Option<&str>; 5] = [
 ];
 
 /// The need file of a typed need of `kind`, with two options whose meanings
-/// the kind allows.
+/// the kind allows, each with a reason, and the context and problem a
+/// person reads.
 fn need_of_kind(kind: &str) -> Value {
     let options = match kind {
         "ask" => json!([
-            {"label": "yes", "meaning": "confirmed"},
-            {"label": "no", "meaning": "declined"},
+            {"label": "yes", "meaning": "confirmed", "reason": "r"},
+            {"label": "no", "meaning": "declined", "reason": "r"},
         ]),
         "action" => json!([
-            {"label": "done", "meaning": "done"},
-            {"label": "skip", "meaning": "declined"},
+            {"label": "done", "meaning": "done", "reason": "r"},
+            {"label": "skip", "meaning": "declined", "reason": "r"},
         ]),
         "check" => json!([
-            {"label": "right", "meaning": "confirmed"},
-            {"label": "wrong", "meaning": "overturned"},
+            {"label": "right", "meaning": "confirmed", "reason": "r"},
+            {"label": "wrong", "meaning": "overturned", "reason": "r"},
         ]),
         "review" => json!([
-            {"label": "approve", "meaning": "confirmed"},
-            {"label": "reject", "meaning": "declined"},
+            {"label": "approve", "meaning": "confirmed", "reason": "r"},
+            {"label": "reject", "meaning": "declined", "reason": "r"},
         ]),
         other => panic!("no need kind {other}"),
     };
-    json!({"need_kind": kind, "options": options})
+    json!({"need_kind": kind, "context": "c", "problem": "p", "options": options})
+}
+
+/// The content a person answers an untyped `question` from: its context,
+/// problem, the question and two options, each with a reason.
+fn shaped_content(question: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "context": "c",
+        "problem": "p",
+        "question": question,
+        "options": [
+            {"label": "a", "description": "d", "reason": "r"},
+            {"label": "b", "description": "d", "reason": "r"},
+        ],
+    }))
+    .unwrap()
+}
+
+/// The `sha256:<hex>` a packet subject names for `bytes`.
+fn packet_of(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
 fn root(t: &str) -> String {
@@ -263,9 +285,36 @@ impl Store {
         self.ok(&args);
     }
 
+    /// Record an undecided attempt in `name`; the `--basis` naming it.
+    fn attempt(&self, name: &str) -> String {
+        let out = self.ok(&[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide it",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ]);
+        format!("{name}:{}", out.json()["id"].as_str().unwrap())
+    }
+
     /// Raise a need in `name` to `recipient`: typed with options when `kind`
-    /// names one, an untyped question otherwise.
+    /// names one, an untyped question otherwise. A need to a person other
+    /// than an action cites an undecided attempt recorded first, and an
+    /// untyped one carries the shaped content a person answers from,
+    /// written after the raise.
     fn raise(&self, name: &str, question: &str, kind: Option<&str>, recipient: &str) -> Rec {
+        let to_person = recipient.starts_with("person:");
+        let basis = (to_person && kind != Some("action")).then(|| self.attempt(name));
+        let content = shaped_content(question);
+        let packet = format!("packet={}", packet_of(&content));
         let q = format!("question={question}");
         let t = format!("text=what about {question}?");
         let r = format!("recipient={recipient}");
@@ -291,12 +340,22 @@ impl Store {
         if let Some(kind) = kind {
             std::fs::write(&file, serde_json::to_vec(&need_of_kind(kind)).unwrap()).unwrap();
             args.extend_from_slice(&["--need-file", &path]);
+        } else if to_person {
+            args.extend_from_slice(&["--subject", &packet]);
+        }
+        if let Some(basis) = &basis {
+            args.extend_from_slice(&["--basis", basis]);
         }
         let out = self.ok(&args).json();
         if kind.is_some() {
             std::fs::remove_file(&file).unwrap();
         }
         let id = out["id"].as_str().unwrap().to_string();
+        if kind.is_none() && to_person {
+            std::fs::write(&file, &content).unwrap();
+            self.ok(&["decisions", "content", "write", name, &id, "--file", &path]);
+            std::fs::remove_file(&file).unwrap();
+        }
         let sid = out["decision"]["session"]["id"].as_str().unwrap();
         Rec {
             session: name.to_string(),
@@ -392,8 +451,9 @@ impl Store {
             .join(id)
     }
 
-    /// A need of `kind` answered by option `label`: raised to `answerer`,
-    /// answered there, then given the kind's options and the option.
+    /// An ask need `question` in `name` answered by its option `yes`: raised
+    /// to the session `answerer`, answered there, then given the ask's
+    /// options and the option.
     fn answered_by_option(&self, name: &str, question: &str, answerer: &str) -> Rec {
         let q = self.raise(name, question, None, &format!("session:{answerer}"));
         let a = self.answer(&q, answerer);
