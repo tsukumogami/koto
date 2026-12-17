@@ -845,6 +845,19 @@ Leave the recipient out and koto routes the question to the live owner of your p
 
 A named `session:` or `anchor:` recipient, when an anchor holds you, must be in your tree (its dispatcher chain reaches your root); a pass-up taken this way records `route: "tree"` in its subject. `person:owner` is always taken, within the limit of twenty. Refusals write nothing and exit 2: `no_live_owner` (nothing live above you; `climbed` lists the ended sessions), `recipient_outside_tree`, `recipient_unknown`; a failed read exits 3 with `routing_unreadable`. See error-handling.md for what to do with each. A session no anchor holds keeps the older rules: a pass-up names a person or its dispatcher.
 
+### Asking a person
+
+A raise with a `person:` recipient (`--kind escalate`) and a pass-up with `--to person:<handle>` are checked twice before anything is written; each refusal exits 2 and writes nothing.
+
+- **`attempt_required`, field `basis`.** Cite your attempt with `--basis <session>:<id>`: a `judgment` recorded with `--subject result=undecided` in your own run (your session, the sessions it continues and those continuing it), at or before the raise, not reversed. A pass-up cites the readdressing session's own attempt tied to the question (the attempt's `--basis` names the question, or the raise cited it). Another session's, a decided, a reversed or a later attempt doesn't count.
+- **`ask_incomplete`, field naming the part** (`context`, `problem`, `question`, `options`, `options[<i>].reason`, `subject.packet`). `context`, `problem` and `question` are each one non-empty paragraph (no blank line); at least two options, each with a non-empty `reason`, the recommendation first. A typed need puts `context` and `problem` in its `--need-file` beside `need_kind` and `options`, and a `reason` on each option beside `label`, `meaning` and an optional `description`; the question is the `question` subject, and koto writes every part into the packet it builds. An ask without a need file must carry `--subject packet=sha256:<hex>`, and its content (`{"context","problem","question","options":[{"label","reason"}]}`, or with the bare question in `ask` as shirabe stores it) is checked where it arrives: `koto decisions content write` refuses a missing part and stores nothing, and a pass-up checks content already stored.
+
+```json
+{"need_kind":"ask","context":"The cache sits in front of the build store.","problem":"Two stores fit and neither is clearly better.","options":[{"label":"sqlite","meaning":"confirmed","reason":"One file, no server."},{"label":"postgres","meaning":"declined","reason":"Already run for the API."}]}
+```
+
+Exemptions: a `session:` or `anchor:` recipient needs neither. An `action` need, and an untyped escalate with `need=credential` or `need=reserved-step`, needs the shape but no attempt. An ask, check or review need, and an untyped escalate with no `need` or `need=decision`, needs both.
+
 Under the cloud backend, `koto session anchor close` also writes `<prefix>/<anchor>/ctx/koto/closed` beside the anchor, which is how another machine learns it ended; a failed write warns, and closing again writes it.
 
 ---

@@ -2241,6 +2241,26 @@ An `escalate` may carry two optional subject fields beside `question`, `text`, `
 
 No write adds a twenty-first open need waiting on a person to a session's run, whatever the need's kind (`ask`, `action`, `check` or `review`): the session, the sessions it continues and the sessions that continue it through `--continues ... --supersede`. While twenty questions raised in that run are open and wait on a person, whatever the handles, an `escalate` with a `person:` recipient exits 2 on `subject.recipient`, and `decisions readdress` of one of those sessions' questions to a person exits 2 on `to`, whoever records it; both say "open needs", name the limit of twenty and write nothing. A question that already waits on a person can still pass to another person, and an `escalate` or pass-up to a session or anchor is never refused by the limit. The count follows who each question waits on now: one passed from a person to a session doesn't count, and a closed or reversed question doesn't. On one host the count and the write are serialized per run, by a lock under the koto root, so commands run at once can't pass twenty; a command waits at most five seconds for the lock, then exits 2 naming it and writes nothing. An addressee refused at the limit is told the raiser's session and what it can do: answer the question, pass it to its dispatcher if it has one, or leave it waiting until the raiser's run closes one. The count reads this host's store, so commands on two hosts aren't serialized; and since a read never refuses, questions can reopen past twenty without a write, as when settles resting on one person's answer stop counting because that person answers the earlier question again.
 
+### Asking a person
+
+A question that reaches a person has to show the person it was worked on first and give them what they need to answer. `decisions record --kind escalate` with a `person:` recipient and `decisions readdress --to person:<handle>` check two things before they write anything, and each refusal exits 2 and writes nothing.
+
+**A tied attempt** (code `attempt_required`, field `basis`). The raise's `--basis` names an attempt: a `judgment` with `--subject result=undecided` (see [decisions attempts](#decisions-attempts)), recorded in the raiser's own run (the raiser, the sessions it continues and those that continue it), at or before the raise, and not reversed. On a pass-up the readdressing session cites its own attempt, one tied to the question: the attempt's own `--basis` names the question, or, when the readdressing session raised it, the raise cited the attempt. Another session's attempt, a decided one, a reversed one and one recorded after the raise don't count.
+
+**A shaped ask** (code `ask_incomplete`, the field naming the part). `context`, `problem` and `question` are each a non-empty single paragraph, with no blank line, and there are at least two options, each with a non-empty `reason`; the first option is the one the raiser recommends. A refusal names the part: `context`, `problem`, `question`, `options`, or `options[<i>].reason`.
+
+- A typed need carries the parts in its need file (`--need-file`): `context` and `problem` beside `need_kind` and `options`, and a `reason` on each option beside `label`, `meaning` and an optional `description`. The question is the escalate's `question` subject. koto writes all of them into the packet it builds, so `decisions content read` shows the person the context, the problem, the question and each option with its reason, in the order given.
+
+  ```json
+  {"need_kind": "ask", "context": "The cache sits in front of the build store.", "problem": "Two stores fit and neither is clearly better.",
+   "options": [{"label": "sqlite", "meaning": "confirmed", "reason": "One file, no server."},
+               {"label": "postgres", "meaning": "declined", "reason": "Already run for the API."}]}
+  ```
+
+- An ask raised without a need file carries `--subject packet=sha256:<hex>` (with none, the raise is refused on `subject.packet`), and its parts are read from that content: `{"context", "problem", "question", "options": [{"label", "reason"}]}`. Content that keeps the bare question in `ask` and the three paragraphs joined in `question`, as shirabe stores it, is read from `ask`. The raise comes first and the content after it, so [decisions content write](#decisions-content) checks the shape and stores nothing when a part is missing; a pass-up to a person checks content already stored, and leaves content stored later to that write.
+
+**Who needs which.** A raise or pass-up to a `session:` or `anchor:` recipient needs neither. An ask, check or review need, and an untyped escalate with no `need` subject or `need=decision`, needs both. An `action` need, and an untyped escalate whose `need` is `credential` or `reserved-step`, needs the shape but no attempt.
+
 ### decisions precedent
 
 Lists the answers a person gave that are in effect in a chain, so a session about to raise or pass up a question can see whether that person already settled the topic.
@@ -2333,7 +2353,7 @@ koto decisions content write <session> <decision-id> --file <path>
 koto decisions content read <session id>/<decision-id>
 ```
 
-Raise the question first with its content's hash in the subject, `--subject packet=sha256:<hex>` (for example from `sha256sum`). The content is JSON, `{"question": "...", "options": [{"label": "..."}]}`, at most 16 KiB. `write` stores it once under `ctx/koto/packets/<decision-id>` in the raiser's session and prints `{"v":1,"session":...,"id":...,"question":"<identity>","packet":...,"bytes":...,"prompt_header":"#..."}`; it refuses content over the cap, content that doesn't hash to the `packet`, a question without one, and a second write. `read` takes the question's identity and prints the stored bytes unchanged, from any session or directory. `decisions show` and `list --format v1` return `prompt_header` beside every `escalate` that carries a `packet`. No `context` command writes or removes a key under `koto/packets/`.
+Raise the question first with its content's hash in the subject, `--subject packet=sha256:<hex>` (for example from `sha256sum`). The content is JSON, `{"question": "...", "options": [{"label": "..."}]}`, at most 16 KiB. `write` stores it once under `ctx/koto/packets/<decision-id>` in the raiser's session and prints `{"v":1,"session":...,"id":...,"question":"<identity>","packet":...,"bytes":...,"prompt_header":"#..."}`; it refuses content over the cap, content that doesn't hash to the `packet`, a question without one, and a second write. Content for a question that waits on, or has waited on, a person is refused with `ask_incomplete` when a part is missing (see [asking a person](#asking-a-person)). `read` takes the question's identity and prints the stored bytes unchanged, from any session or directory. `decisions show` and `list --format v1` return `prompt_header` beside every `escalate` that carries a `packet`. No `context` command writes or removes a key under `koto/packets/`.
 
 ### decisions attempts
 
