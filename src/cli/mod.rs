@@ -25,6 +25,7 @@ pub mod overrides;
 pub mod owner;
 #[cfg(unix)]
 pub mod pool;
+pub mod read_error;
 mod rebind_whole;
 pub mod request;
 pub mod retry;
@@ -47,6 +48,7 @@ pub mod validate_feed;
 pub mod vars;
 #[cfg(test)]
 mod verb_walk;
+pub mod wait;
 pub mod workspace;
 pub mod workspace_read;
 mod write_contract;
@@ -487,6 +489,13 @@ pub enum Command {
     Owner {
         #[command(subcommand)]
         subcommand: OwnerSubcommand,
+    },
+
+    /// Declared waits: what a session is waiting for, and whether something
+    /// is armed to wake it
+    Wait {
+        #[command(subcommand)]
+        subcommand: wait::WaitCommand,
     },
 
     /// Finding dispute recording (moves nothing)
@@ -4523,6 +4532,10 @@ fn run_command(app: App) -> Result<()> {
         Command::Disputes { subcommand } => {
             let backend = build_backend()?;
             disputes::handle(&backend, subcommand)
+        }
+        Command::Wait { subcommand } => {
+            let backend = build_backend()?;
+            wait::handle(&backend, subcommand)
         }
         Command::Owner {
             subcommand: OwnerSubcommand::Trust(args),
