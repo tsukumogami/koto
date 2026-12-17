@@ -14,7 +14,8 @@ goals: |
   stated time. A settlement reads back as its meaning, to a session with or
   without a workflow, and needs that aren't questions leave the open-question
   gate where it was.
-upstream: docs/briefs/BRIEF-typed-needs.md
+absorbed:
+  - docs/briefs/BRIEF-typed-needs.md
 ---
 
 # PRD: Typed needs
@@ -22,6 +23,38 @@ upstream: docs/briefs/BRIEF-typed-needs.md
 ## Status
 
 Accepted
+
+Absorbed [BRIEF-typed-needs](docs/briefs/BRIEF-typed-needs.md); carried in Absorbed Brief.
+
+## Absorbed Brief
+
+The brief named in Status is folded into this section and its file was
+removed when this PRD absorbed it; this section is the brief's framing, and
+there is no separate file to look for.
+
+The feature was framed before these requirements existed. A koto session
+that wants something from the owner can only raise a question, so an answer
+owed, an action, a check of an assumption and a review of a result look
+alike, a chosen option means only its label text, and every such want counts
+against the open-question gate and the run's limit of twenty. The owner's
+read of what waits on them must come from one session and the sessions below
+it, never from the whole workspace, and koto's tree-scoped read
+(`decisions open --person owner --at <session>`) shows only questions. The
+framed outcome: a session raises a typed need with the owner's choices and
+what each means and keeps working; whoever names a session reads every need
+open in its tree in one read, fast enough to be the normal way to ask what is
+waiting; and a settlement reads back as its meaning, with or without a
+workflow. The framing's four journeys (an agent raising an ask and going on,
+the owner reading one tree and settling, a session learning what a
+settlement meant, and a coordinator reading a fifty-session tree) are the
+user stories below. The framing held in scope the kinds and their bodies,
+settlement meanings, gate and limit counting, the extended read with a cost
+bound, read-back, and a recorded decision on a plain terminal list; it put
+out of scope the program settle route and who-settled, waits and stops, the
+desktop client, retiring the workspace-wide pending listing, and any new or
+replacement read. It pointed at `docs/guides/cli-usage.md` ("decisions
+open", "needs and labels") and `docs/designs/DESIGN-decision-record.md` as
+the material this extends.
 
 ## Problem Statement
 
@@ -353,7 +386,7 @@ Compatibility:
   would bring back the label-matching problem one level down. Fixing it on
   the need, rather than on the settling entry, means the settler can't
   change what an option meant.
-- **Only `ask` counts as an open question.** The brief requires non-question
+- **Only `ask` counts as an open question.** The framing requires non-question
   needs to leave the open-question gate alone; the research found two such
   gates (the terminal-tick `open_question` check and the owner gate), so the
   requirement names both. `ask` keeps today's behavior because it is
