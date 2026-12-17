@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Draft
+status: Accepted
 problem: |
   Whether an agent session is interactive is fixed at launch or kept in one
   watcher's private record. Nothing records in koto that the owner is in a
@@ -28,7 +28,7 @@ motivating_context: |
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
