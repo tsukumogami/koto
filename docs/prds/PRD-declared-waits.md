@@ -287,6 +287,13 @@ wait by that id, so that I don't have to know which koto session it drives.
   `none-declared`. One koto has no anchor for is an error naming it.
 - **R26. Machine-readable.** The read has a JSON form with a version field.
   Fields are only added within a version.
+- **R32. Hook presence.** The read says, for each wait, whether the koto
+  plugin's hook was seen in the harness session that recorded it: `seen` when
+  the hook fired on the tool call that recorded the wait, `unseen` otherwise,
+  including a wait recorded with no harness session. A reader treats a wait
+  whose hook is `unseen` as "can't tell" for armed and for blocking: never as
+  a trusted armed stop, and never as a trusted blocking mark. Nothing expires
+  such a wait.
 
 ### Non-functional
 
@@ -396,6 +403,9 @@ The read
       session id with anchors and no wait reads `none-declared`; an id with no
       anchor exits non-zero naming it. (R25)
 - [ ] The read's JSON carries a version field. (R26)
+- [ ] A wait declared in a harness session where the hook left no stamp reads
+      `activity_hook: unseen`; the same declaration made through a shell call
+      the hook saw reads `activity_hook: seen`. (R32)
 - [ ] A benchmark test reads a session with 10,000 events, with networking
       disabled, and its median over five runs is under 1 second. (R27)
 - [ ] A test linking only the shared reader crate, given the same current time,
@@ -440,7 +450,11 @@ The read
   reader that can (niwa sees the harness's in-flight tasks) can cross-check.
 - R19's tool-call path needs the koto plugin's hooks in the harness session. A
   session without them ends its wait only by a koto write, so one that goes
-  back to work without touching koto keeps reading as waiting.
+  back to work without touching koto keeps reading as waiting, and its named
+  needs as blocking. R32 makes that case visible as `activity_hook: unseen`.
+  What stays hidden is a hook that is installed and fired when the wait was
+  recorded, then starts failing mid-session: the wait reads `seen` and keeps
+  reading as waiting. koto can't detect that cheaply, and nothing expires it.
 - A session that declares its wait and then makes another non-koto tool call
   before its turn ends has ended that wait by R19, and reads as unarmed.
   Declaring must be the last act of the turn (R31).

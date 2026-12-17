@@ -88,6 +88,7 @@ cost and parity checks, and the skills that teach agents to use it.
 - [ ] When the session the pointer names can't be read (its log made unparseable), `touch --harness-session h1` exits 0 and `<koto home>/waits/h1` is gone.
 - [ ] `touch --harness-session 'bad/id'` exits 0 and changes no file under the koto home.
 - [ ] `koto wait clear work-x` exits 0 and `<koto home>/waits/h1` is gone afterward.
+- [ ] With `KOTO_ANCHOR=anchor-h1` and no file `<koto home>/waits/h1.hook`, `set work-x` records a wait that `show work-x --format v1` reads with `wait.activity_hook: "unseen"`. After `<koto home>/waits/h1.hook` is written (as the hook writes it), a second `set` reads `activity_hook: "seen"`. A stamp whose modification time is more than 60 seconds old reads `unseen`, and a `set` with no `KOTO_ANCHOR` reads `unseen` whatever stamps exist.
 - [ ] A second `set work-x` under `KOTO_ANCHOR=anchor-h1` that replaces the wait in effect leaves the old wait's `wait_ended` event reading `replaced`, `show --harness-session h1` returning the new `wait.id`, and `<koto home>/waits/h1` present for the new wait.
 
 **Check**: Run `cargo test --test wait_cli_test` and see the pointer, harness_session mismatch, no-anchor exit, malformed id, and touch-removes-flag cases pass by name. Then walk through it by hand with a scratch home: `export KOTO_HOME=$(mktemp -d)`, `koto session anchor open --harness-session demo-1 --source startup`, create `work-x` as in Step 1's check, `KOTO_ANCHOR=anchor-demo-1 koto wait set work-x --items @items.json` with Step 1's checks item and task signal, then compare `koto wait show work-x --format v1` with `koto wait show --harness-session demo-1 --format v1` and see the same `wait.id`, `armed` and `reason`. `stat -c '%a %n' "$KOTO_HOME/waits" "$KOTO_HOME/waits/demo-1"` shows `700` and `600`. `koto wait touch --harness-session demo-1; echo $?` prints `0`, the flag file is gone, and the read by name shows `ended_reason: "activity"`. `koto wait show --harness-session nobody; echo $?` prints the `no_anchor` error object and `1`.
@@ -106,7 +107,7 @@ cost and parity checks, and the skills that teach agents to use it.
 
 ### Step 5: any tool call that isn't exempt ends the wait through the plugin hook
 
-The every-tool hook ends a declared wait on an Edit, a Read or a non-koto shell call, leaves it standing on an inert koto call or the question tool, and starts no koto process when no flag exists.
+The every-tool hook ends a declared wait on an Edit, a Read or a non-koto shell call, leaves it standing on an inert koto call or the question tool, stamps every koto shell call so the read can report `activity_hook: seen`, and makes one file-system call per tool call when no wait is in effect.
 
 ### Step 6: a template state marked with wait records the wait on entry and ends it on leaving
 

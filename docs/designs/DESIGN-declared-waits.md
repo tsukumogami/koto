@@ -245,8 +245,30 @@ hint and never a record: a stale one costs a single koto call, and a missing
 one only means the hook path doesn't fire while the koto-write path still
 does.
 
+**Hook presence (R32).** A wait in a harness session the hook never sees can
+only end by a koto write, so it can read as waiting for as long as the
+session works. The read says when that may be the case. On a shell call whose
+command's first word is `koto`, the hook writes the stamp file
+`<koto home>/waits/<harness id>.hook` instead of testing the flag. Every
+wait is recorded during such a call: `koto wait set` for a declared wait,
+`koto next` for a template's. Recording checks the stamp for that harness id
+and stores `activity_hook` on the `wait_recorded` event: `seen` when the
+stamp exists and was written in the last 60 seconds, `unseen` otherwise, and
+`unseen` when the caller has no valid harness id. The hook fires before the
+command runs, so in a session with a working hook the declaring call stamps
+before the record checks. The value is fixed at record time and the read
+takes it from the log, so the reader crate computes it too (R28). On a
+non-inert koto call the hook still has to end a wait, so it runs `touch` in
+the background, and `touch` tests the flag itself and exits when it is
+absent. Either way the hook makes one file-system call per tool call (R30).
+A reader treats `unseen` as "can't tell" for armed and for blocking.
+
 #### Alternatives Considered
 
+- **A once-per-session stamp compared to `recorded_at` at read time.** It
+  needs an existence test before the write on every call, which is a second
+  file-system call (R30). It also puts a local file into the read, which the
+  reader crate can't see (R28).
 - **An index file under the koto home as the lookup.** Fast, but it is local
   only and a second store. The pointer lives in the session store and follows
   its backend.
@@ -352,6 +374,7 @@ Key assumptions:
     "id": "w-000041",
     "source": "declared",
     "recorded_at": "2026-12-17T20:40:00Z",
+    "activity_hook": "seen",
     "items": [
       {"kind": "checks", "ref": "https://...", "checks": ["build"],
        "met": "unknown", "signal": {"kind": "task", "id": "b7"}}
@@ -383,7 +406,10 @@ on stdout, with these codes:
 
 A reader treats any non-zero exit, any `error` object, and any `v` it doesn't
 know as "can't tell". None of them means "no blocking need" or "unarmed".
-The skill and the read's doc comment both state this.
+A reader treats a wait whose `activity_hook` is `unseen` as "can't tell" for
+`armed` and for every need's `blocking`. It never takes such a wait as a
+trusted armed stop or a trusted blocking mark (R32). The skill and the read's
+doc comment both state this.
 
 `armed` and `reason` sit at the top level so that they are in the same place
 whether a wait exists or not. `wait` is `null` only when nothing was ever
@@ -594,7 +620,7 @@ needs, into the JSON a person or a program reads.
 ### Components
 
 - **Event types**, in `koto-session-reader/src/engine/types.rs`:
-  - `WaitRecorded { wait_id, source: Declared | State(name), items: Vec<WaitItem>, harness_session: Option<String> }`
+  - `WaitRecorded { wait_id, source: Declared | State(name), items: Vec<WaitItem>, harness_session: Option<String>, activity_hook: Seen | Unseen }`
   - `WaitEnded { wait_id, reason: Replaced | Cleared | Transition | SessionEnded | Activity }`
 
   Each needs a variant, a `pub const` name, a `type_name()` arm and a
@@ -632,7 +658,11 @@ needs, into the JSON a person or a program reads.
   existing Bash-matched `pre-tool-use-agent.sh` stays as it is. The new
   script reads `session_id` from the stdin payload with shell builtins (a
   pattern match on the JSON text, no `jq` and no other process), checks it
-  matches `^[A-Za-z0-9_-]{1,128}$` (exiting otherwise), then does `[ -e "$KOTO_HOME/waits/$session_id" ]`
+  matches `^[A-Za-z0-9_-]{1,128}$` (exiting otherwise). On a shell call
+  whose command's first word is `koto`, it writes the stamp
+  `$KOTO_HOME/waits/$session_id.hook` and, unless the call is inert, runs
+  `touch` in the background (Decision 2, hook presence). On any other call it
+  does `[ -e "$KOTO_HOME/waits/$session_id" ]`
   and exits when the flag is absent. When it is present, it exits without
   touching for the two exemptions:
   - the question tool, named by its harness tool name in this script only;
@@ -750,7 +780,9 @@ Deliverables:
   - the pointer check against `harness_session`;
   - `dialog_need`: a blocking need's tag matches, while another session's
     need's tag and a non-blocking need's tag both give `null`;
-  - an answer recorded by another session not ending a need wait.
+  - an answer recorded by another session not ending a need wait;
+  - a wait declared with no hook stamp reading `activity_hook: unseen`, and
+    one declared right after a fresh stamp reading `seen`.
 
 ### Phase 3: Template marker and engine
 
@@ -789,7 +821,11 @@ Its tests cover these cases:
 - `koto status x && make`, `PATH=/tmp koto status x`, `koto next x` and
   `KOTO_WAIT_KEEP=1 make` each end it;
 - a payload with a malformed session id does nothing;
-- with no flag, no call starts koto;
+- with no flag, no call other than a koto call starts koto;
+- a `koto wait set` call writes the stamp, and a following `show` reads
+  `activity_hook: seen`;
+- every call, koto or not, makes one file-system call when no wait is in
+  effect;
 - a `touch` that fails still removes the flag.
 
 Deliverables:
@@ -914,7 +950,12 @@ tag lets a reader tell an honest session's dialogs apart, and nothing more.
 recorded, not verified). Such a wait reads armed indefinitely and can hide a
 stuck session from a watchdog. The flag is also local to the machine that
 recorded the wait, so on a cloud store the hook path ends waits only there.
-koto can't close either gap, so the read gives readers what they need:
+A session whose hook isn't installed, or failed when it recorded the wait,
+reads `activity_hook: unseen`, and readers don't trust its armed state or its
+blocking marks (R32). A hook that fired at the record and fails later in the
+session isn't detectable cheaply: that wait reads `seen` and stays in effect
+until a koto write ends it. Nothing expires it.
+koto can't close these gaps, so the read gives readers what they need:
 `recorded_at`, and the signal's kind. A watcher that acts on `armed` must cap
 how long it trusts an unverified signal, measured from `recorded_at`. It must
 also treat a failed read, or an unknown `v`, as "can't tell", never as
@@ -957,6 +998,9 @@ koto-user skill tells agents to keep secrets out of event descriptions.
   machines, the hook path fires only on the machine that recorded the wait.
 - `dialog_tag` works only if agents put the tag in the dialog. A dialog
   without it reads as unrelated.
+- A hook that worked when a wait was recorded and fails later in the session
+  goes unnoticed: the wait reads `activity_hook: seen` and keeps reading as
+  waiting until a koto write ends it.
 
 ### Mitigations
 
