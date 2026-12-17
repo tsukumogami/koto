@@ -168,7 +168,7 @@ changes, and the end can't disagree with the log.
 Resolved inline.
 
 niwa and bunki ask by harness session id. The PreToolUse hook runs on every
-Bash call and must cost almost nothing when no wait is in effect.
+tool call and must cost almost nothing when no wait is in effect.
 
 Key assumptions:
 
