@@ -144,11 +144,12 @@ runner id with origin `hand`, recording the fields in R1. A set replaces the
 anchor's record whole. Setter `agent` may set only `auto`; an agent never
 records `interactive`. A set of `auto` with setter `agent` also ends any live
 launch lease on the chain (R4a), recorded as ended by the agent (R9); it
-leaves program leases and activity as they are. Like any set it replaces a
-person's hand-set record too: an agent's switch to `auto` is accepted at any
-time and recorded as the agent's change, and from then on a person who is
-there keeps the session interactive through a program lease or recent
-activity, or sets it by hand again.
+leaves program leases and activity as they are. It is accepted at any time
+and recorded as the agent's change, and it is the session's mode wherever
+nothing outranks it. It never replaces a person's `hand` record: when the
+chain's record is one, koto keeps that record and stores the agent's switch
+beside it as the anchor's agent switch (setter `agent`, label and time), which
+the read prints (R9). A person's later set clears the agent switch.
 
 **R2a. Errors.** Every write (a set, a launch value, a lease take, renewal or
 release, an activity report, and a read's caller values under R7) is refused,
@@ -273,7 +274,9 @@ session is interactive now, taking the first of these that holds:
 5. there is no record: interactive, because `no-record`.
 
 So a mode a person set by hand decides first, in either direction, and no
-lease or activity overrides it until it is changed. An agent's `auto` ends the
+lease, activity or agent's switch overrides it until a person changes it; the
+read then prints the agent's switch beside the person's record, so it says
+why the session still reads as the person set it. An agent's `auto` ends the
 launch lease, which only stood in for a person who might come, but doesn't
 outrank evidence that a person is there: a live program lease or recent
 activity keeps the session interactive, and the read names which. A launch
@@ -291,13 +294,18 @@ null), `leases` (every live lease on the chain, each with `holder`, `kind`
 then holder), `ended` (the lease on the chain that ended most recently other
 than by release, with `holder`, `kind`, `ended_at` and `how`, which is
 `expired` or `agent_auto`; or null; only the most recent end is kept, since
-a reader needs it to tell the current state's cause), and `activity` (`at` and `label`, or
+a reader needs it to tell the current state's cause), `agent_switch` (an
+agent's `auto` recorded beside a person's `hand` record under R2, with
+`label` and `set_at`, or null), and `activity` (`at` and `label`, or
 null). A reader tells a session nobody came to (`because` `record`, `ended`
 with `how` `expired`, and no `activity` after the lease began) from one an
 agent switched (`how` `agent_auto`) and from one a person switched (`because`
 `hand`). A reader ignores members it doesn't know: a later feature may add
 members to this object, so one read can carry both this answer and what that
-feature records about the session.
+feature records about the session. A session a person set `interactive` and
+its agent then switched reads `because` `hand` with `agent_switch` set, which
+a reader renders as "set interactive by hand by a person; agent's switch to
+auto recorded at T".
 
 **R10. The record follows the session.** A read under a runner id walks its
 chain from that anchor back. It takes the record and the activity each from
@@ -354,7 +362,7 @@ watcher, not to koto, and are listed here so its work can pick them up:
    lapses; after it expires with no activity since, they read auto with the
    lease named and the time it lapsed with nobody arriving; after an agent's
    `auto` they read auto as the agent's switch; after a person's set they read
-   the mode as set by hand.
+   the mode as set by hand, naming an agent's later switch when there is one.
 
 **R14a. A program's own prompts are never a person's activity.** The activity
 a watcher passes under R14's second change counts only turns a person typed.
@@ -482,9 +490,15 @@ Launch values and the launch lease:
   `auto` as `person` reads `interactive` false, `because` `hand`, while a
   program lease is live and while activity is recent.
 - [ ] A session set `interactive` as `person` after its launch lease expired
-  reads `because` `hand` until a later set changes it; a set of `auto` as
-  `agent` after it is accepted and reads `because` `record` with the agent's
-  record, or `because` `activity` while a person's activity is recent.
+  reads `because` `hand` until a person's later set changes it.
+- A person's hand-set `interactive` outlasts the agent's switch: after a set of
+  `interactive` as `person` at T, a set of `auto` as `agent` at T plus 60 is
+  accepted (exit 0) and the read prints `interactive` true, `because` `hand`,
+  the person's record unchanged, and `agent_switch` with the agent's label and
+  T plus 60; a set of `auto` as `person` at T plus 120 then reads `interactive`
+  false, `because` `hand`, with `agent_switch` null.
+- With no person's record, an agent's `auto` over a launch record becomes the
+  record (`auto`, `hand`, `agent`) with `agent_switch` null.
 
 Caller values on a read:
 
@@ -620,6 +634,10 @@ side):
   agent's own `auto` is accepted, recorded as the agent's change, and its
   facts read auto as the agent's switch, not as a lapse; a person's set reads
   as set by hand.
+- [ ] In a session a person set `interactive` by hand, the agent's switch to
+  `auto` is accepted and recorded as the agent's change, and the watcher's
+  facts read interactive, set by hand by a person, with the agent's switch to
+  auto and its time named.
 - [ ] A hand-set mode stays until changed: a session dispatched `interactive`
   and set `interactive` by hand right after, and another set so after its
   dispatch lease lapsed, both show interactive, basis `hand`, past the launch
@@ -664,10 +682,6 @@ side):
   other lease and recent activity have all lapsed. A launcher that wants a
   session to stay interactive regardless has to set it by hand, which records
   the choice as a person's.
-- An agent can switch its own session to `auto` over a person's hand-set
-  `interactive`. Only a program lease or recent activity keeps a person who
-  is actually there protected after that; a pin with nobody present doesn't
-  survive the agent's switch.
 - The default lease period (120 seconds) means a crashed program's session
   goes on reading interactive for up to two minutes after the crash.
 
