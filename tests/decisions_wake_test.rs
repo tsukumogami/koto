@@ -6,6 +6,11 @@
 //! hand-written line is never taken as an answer, and a ring that fails
 //! never fails the answer.
 //!
+//! A question rings its addressee the same way: an escalation recorded to
+//! a session or anchor, and a pass-up or carry to one, appends to the wake
+//! file of the session the question now waits on, and never to the one it
+//! waited on before. A person is never rung.
+//!
 //! Every test runs the real binary with `HOME` and `KOTO_HOME` pointed
 //! into its own temporary directory and every variable koto reads an
 //! identity or a session backend from removed. The wake files are under
@@ -15,6 +20,10 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
+
+use prompt_fixture as fx;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -200,25 +209,34 @@ impl Env {
         let q = format!("question={question}");
         let t = format!("text={text}");
         let r = format!("recipient={recipient}");
-        let out = self
-            .ok(&[
-                "decisions",
-                "record",
-                name,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                &q,
-                "--subject",
-                &t,
-                "--subject",
-                &r,
-                "--by",
-                "session",
-            ])
-            .json();
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--subject",
+            &r,
+        ];
+        // Every question carries its content's hash, so one raised to a
+        // session can still be passed up to a person; one raised to a
+        // person cites the raiser's own undecided attempt.
+        let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+        let packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
+        args.extend_from_slice(&["--subject", &packet]);
+        let basis;
+        if recipient.starts_with("person:") {
+            basis = format!("{name}:{}", self.attempt(name, question, None));
+            args.extend_from_slice(&["--basis", &basis]);
+        }
+        args.extend_from_slice(&["--by", "session"]);
+        let out = self.ok(&args).json();
         Rec {
             session: name.to_string(),
             id: out["id"].as_str().unwrap().to_string(),
@@ -227,6 +245,31 @@ impl Env {
                 .unwrap()
                 .to_string(),
         }
+    }
+
+    /// Record an undecided attempt at `question` in `name`, citing `basis`
+    /// when given; its id.
+    fn attempt(&self, name: &str, question: &str, basis: Option<&str>) -> String {
+        let what = format!("what=could not decide {question}");
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            &what,
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        if let Some(basis) = basis {
+            args.extend_from_slice(&["--basis", basis]);
+        }
+        self.ok(&args).json()["id"].as_str().unwrap().to_string()
     }
 
     fn escalate(&self, name: &str, question: &str, recipient: &str) -> Rec {
@@ -527,7 +570,7 @@ fn an_answer_to_a_superseded_raiser_rings_its_newest_successor_too() {
 }
 
 #[test]
-fn a_refused_answer_a_readdress_and_a_record_ring_nothing() {
+fn a_refused_answer_a_person_pass_up_and_a_plain_record_ring_nothing() {
     let env = Env::new();
     env.init("coord", &[]);
     env.init("w", &["--dispatched-by", "coord"]);
@@ -535,12 +578,12 @@ fn a_refused_answer_a_readdress_and_a_record_ring_nothing() {
     let q1 = env.escalate("w", "q1", "session:helper");
     let q2 = env.escalate("w", "q2", "session:coord");
     let q3 = env.escalate("helper", "q3", "session:coord");
-    // Give the wakes directory files to watch: one ring for `w`, one for
-    // `helper`.
+    // Give the wakes directory files to watch: the escalations rang
+    // `helper` and `coord`, and the answers ring `w` and `helper`.
     env.answer(&q1, "helper", "yes");
     env.answer(&q3, "coord", "yes");
     let before = env.wakes_state();
-    assert_eq!(before.len(), 2, "{before:?}");
+    assert_eq!(before.len(), 3, "{before:?}");
     // Coarse filesystem clocks: let any later write land on a later tick.
     std::thread::sleep(Duration::from_millis(50));
 
@@ -558,7 +601,9 @@ fn a_refused_answer_a_readdress_and_a_record_ring_nothing() {
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(env.wakes_state(), before, "a refused answer rang");
 
-    // An accepted pass-up.
+    // An accepted pass-up, citing coord's own attempt tied to q2.
+    let tied = format!("w:{}", q2.id);
+    let basis = format!("coord:{}", env.attempt("coord", "q2", Some(&tied)));
     env.ok(&[
         "decisions",
         "readdress",
@@ -568,12 +613,14 @@ fn a_refused_answer_a_readdress_and_a_record_ring_nothing() {
         "coord",
         "--to",
         "person:owner",
+        "--basis",
+        &basis,
         "--by",
         "session",
     ]);
-    assert_eq!(env.wakes_state(), before, "a readdress rang");
+    assert_eq!(env.wakes_state(), before, "a pass-up to a person rang");
 
-    // Plain records, a question among them.
+    // Plain records, a question to a person among them.
     env.ok(&[
         "decisions",
         "record",
@@ -587,13 +634,15 @@ fn a_refused_answer_a_readdress_and_a_record_ring_nothing() {
         "--by",
         "session",
     ]);
-    env.escalate("helper", "q4", "session:w");
+    env.escalate("helper", "q4", "person:owner");
     assert_eq!(env.wakes_state(), before, "a decisions record rang");
 
     // The raiser withdrawing one question and settling another: accepted,
-    // and neither rings.
+    // and neither rings. Raising them rang `coord`, before the snapshot.
     let q5 = env.escalate("w", "q5", "session:coord");
     let q6 = env.escalate("w", "q6", "session:coord");
+    std::thread::sleep(Duration::from_millis(50));
+    let before = env.wakes_state();
     let bytes_before = snapshot_tree(&env.wakes(), &[]);
     env.ok(&[
         "decisions",
@@ -858,4 +907,266 @@ fn the_wake_file_stays_bounded_across_two_thousand_answers() {
     assert!(env.wake_lines("asker").len() < ANSWERS);
     let (woke, _) = env.watch("asker", "5", Some(&cursor));
     assert!(woke, "a cursor from before the last answer didn't wake");
+}
+
+// ---------------------------------------------------------------------
+// The ring of a question's addressee: an escalation recorded to a session
+// or anchor, and a pass-up or carry to one, rings the session the question
+// now waits on.
+// ---------------------------------------------------------------------
+
+impl Env {
+    /// Open the anchor of harness session `harness` with `extra` flags;
+    /// its name.
+    fn open_anchor(&self, harness: &str, extra: &[&str]) -> String {
+        let mut args = vec![
+            "session",
+            "anchor",
+            "open",
+            "--harness-session",
+            harness,
+            "--source",
+            "startup",
+            "--observed-key",
+            "k",
+        ];
+        args.extend_from_slice(extra);
+        self.ok(&args)
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("anchor="))
+            .unwrap()
+            .to_string()
+    }
+
+    /// Record the anchors of `harness` as closed.
+    fn close_anchors(&self, harness: &str) {
+        let out = self.ok(&[
+            "session",
+            "anchor",
+            "close",
+            "--key",
+            "k",
+            "--harness-session",
+            harness,
+        ]);
+        assert_eq!(out.stdout.trim(), "closed=1", "{}", out.stderr);
+    }
+
+    fn escalate_run(&self, name: &str, question: &str, recipient: &str) -> Out {
+        let q = format!("question={question}");
+        let r = format!("recipient={recipient}");
+        self.run(&[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            "text=what now?",
+            "--subject",
+            &r,
+            "--by",
+            "session",
+        ])
+    }
+
+    /// A `koto request watch` on `session` from `since`, running.
+    fn armed_watch(&self, session: &str, since: &str) -> std::process::Child {
+        let mut child = self
+            .command(&[
+                "request",
+                "watch",
+                "--session",
+                session,
+                "--timeout-secs",
+                "10",
+                "--since",
+                since,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the watch on {session} exited before anything rang"
+        );
+        child
+    }
+}
+
+/// Wait for an armed watch to exit; its `woke`.
+fn watch_result(mut child: std::process::Child) -> bool {
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+    v["woke"].as_bool().unwrap()
+}
+
+const HARNESS_A: &str = "5b3a4c1e-2d9f-4a77-c3d4-e5f607182953";
+const HARNESS_B: &str = "6c4b5d2f-3e0a-4b88-d4e5-f60718293a64";
+
+#[test]
+fn an_escalation_to_a_session_rings_it_and_wakes_an_armed_watch() {
+    let env = Env::new();
+    env.init("raiser", &[]);
+    env.init("manager", &[]);
+    let (_, cursor) = env.watch("manager", "0", None);
+    let watch = env.armed_watch("manager", &cursor);
+
+    let out = env.escalate_run("raiser", "q1", "session:manager");
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["status"], "in-effect");
+
+    assert_eq!(env.wake_lines("manager").len(), 1);
+    assert!(watch_result(watch), "the armed watch didn't wake");
+    // The raiser isn't rung by its own question.
+    assert!(!env.wake_file("raiser").exists());
+}
+
+#[test]
+fn an_escalation_to_a_person_rings_nothing() {
+    let env = Env::new();
+    env.init("raiser", &[]);
+    env.escalate("raiser", "q1", "person:owner");
+    assert!(env.wakes_state().is_empty(), "{:?}", env.wakes_state());
+}
+
+#[test]
+fn an_escalation_to_an_anchor_rings_its_live_session() {
+    let env = Env::new();
+    env.init("raiser", &[]);
+
+    // An open anchor is its own live session.
+    let a = env.open_anchor(HARNESS_A, &[]);
+    env.escalate("raiser", "q1", &format!("anchor:{a}"));
+    assert_eq!(env.wake_lines(&a).len(), 1);
+
+    // A closed anchor whose family went on rings the later anchor.
+    env.close_anchors(HARNESS_A);
+    let a2 = env.open_anchor(HARNESS_A, &[]);
+    assert_ne!(a2, a);
+    env.escalate("raiser", "q2", &format!("anchor:{a}"));
+    assert_eq!(env.wake_lines(&a).len(), 1, "the closed anchor was rung");
+    assert_eq!(env.wake_lines(&a2).len(), 1);
+
+    // A closed anchor with no later anchor has no live session: nothing
+    // rings and the record still succeeds.
+    let b = env.open_anchor(HARNESS_B, &[]);
+    env.close_anchors(HARNESS_B);
+    let before = env.wakes_state();
+    let out = env.escalate_run("raiser", "q3", &format!("anchor:{b}"));
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["status"], "in-effect");
+    assert_eq!(env.wakes_state(), before);
+    assert!(!env.wake_file(&b).exists());
+}
+
+#[test]
+fn a_pass_up_and_a_carry_ring_the_new_addressee_only() {
+    let env = Env::new();
+    env.init("top", &[]);
+    env.init("lead", &["--dispatched-by", "top"]);
+    env.init("sib", &["--dispatched-by", "top"]);
+    env.init("w", &["--dispatched-by", "lead"]);
+
+    // A pass-up from `lead` to its dispatcher rings `top`, not `lead`.
+    let q1 = env.escalate("w", "q1", "session:lead");
+    assert_eq!(env.wake_lines("lead").len(), 1);
+    env.ok(&[
+        "decisions",
+        "readdress",
+        "w",
+        &q1.id,
+        "--in",
+        "lead",
+        "--to",
+        "session:top",
+        "--by",
+        "session",
+    ]);
+    assert_eq!(env.wake_lines("top").len(), 1);
+    assert_eq!(
+        env.wake_lines("lead").len(),
+        1,
+        "the previous addressee rang"
+    );
+
+    // A carry from `lead` to `sib` rings `sib`, not `lead`.
+    let q2 = env.escalate("w", "q2", "session:lead");
+    assert_eq!(env.wake_lines("lead").len(), 2);
+    env.ok(&[
+        "decisions",
+        "carry",
+        "w",
+        &q2.id,
+        "--in",
+        "lead",
+        "--to",
+        "session:sib",
+        "--reason",
+        "sib owns it now",
+        "--by",
+        "session",
+    ]);
+    assert_eq!(env.wake_lines("sib").len(), 1);
+    assert_eq!(env.wake_lines("lead").len(), 2, "the previous holder rang");
+    assert_eq!(env.wake_lines("top").len(), 1);
+}
+
+#[test]
+fn several_escalations_between_two_reads_wake_a_watch_once() {
+    let env = Env::new();
+    env.init("raiser", &[]);
+    env.init("manager", &[]);
+    let (_, cursor) = env.watch("manager", "0", None);
+    for i in 0..3 {
+        env.escalate("raiser", &format!("q{i}"), "session:manager");
+    }
+    assert_eq!(env.wake_lines("manager").len(), 3);
+
+    // One watch from the earlier cursor reports one wake for all three.
+    let (woke, after) = env.watch("manager", "5", Some(&cursor));
+    assert!(woke);
+    // Re-armed with the cursor that wake printed, it doesn't wake again.
+    let (woke, _) = env.watch("manager", "1", Some(&after));
+    assert!(!woke, "a re-armed watch woke again for appends it covered");
+}
+
+#[test]
+fn a_ring_that_fails_never_fails_the_escalation() {
+    if is_root() {
+        // Root writes through any mode, so the case proves nothing there.
+        return;
+    }
+    let env = Env::new();
+    env.init("raiser", &[]);
+    env.init("manager", &[]);
+    std::fs::create_dir_all(env.wakes()).unwrap();
+    std::fs::set_permissions(env.wakes(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let out = env.escalate_run("raiser", "q1", "session:manager");
+    std::fs::set_permissions(env.wakes(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains(RING_WARNING), "{}", out.stderr);
+    let v = out.json();
+    assert_eq!(v["status"], "in-effect");
+    assert_eq!(v["decision"]["kind"], "escalate");
+    assert!(!env.wake_file("manager").exists());
+    // The question was recorded and waits on the manager.
+    let at = env.at("manager");
+    assert_eq!(at.len(), 1, "{at:?}");
 }

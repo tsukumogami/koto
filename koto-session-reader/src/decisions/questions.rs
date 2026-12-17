@@ -122,6 +122,12 @@ pub mod reasons {
     /// A `carried` entry naming a holder outside the raiser's tree, or one
     /// that isn't a session or anchor.
     pub const OUTSIDE_TREE: &str = "outside_tree";
+    /// A need whose stored `need_kind` isn't one this version knows: it
+    /// reads as an `ask`.
+    pub const NEED_KIND_UNKNOWN: &str = "need_kind_unknown";
+    /// A need carrying a `need_kind` while raised to something other than
+    /// a person: it reads as an `ask`.
+    pub const NEED_KIND_NOT_PERSON: &str = "need_kind_not_person";
 }
 
 /// One lifecycle entry its writer rule refused: the question stays as it
@@ -189,6 +195,102 @@ pub fn unsettleable(question: &DecisionBody) -> bool {
 /// A question's `label` subject field, when it has one.
 pub fn label_of(question: &DecisionBody) -> Option<&str> {
     subject_str(question, "label")
+}
+
+/// One option of a typed need, as its `options` subject field stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedOption {
+    pub label: String,
+    pub meaning: String,
+    pub description: Option<String>,
+}
+
+impl NeedOption {
+    /// The option as the reads print it: label and meaning, and the
+    /// description when it has one.
+    pub fn to_json(&self) -> Value {
+        let mut o = serde_json::json!({"label": self.label, "meaning": self.meaning});
+        if let Some(d) = &self.description {
+            o["description"] = Value::String(d.clone());
+        }
+        o
+    }
+}
+
+/// The kind of need a question is: its `need_kind` subject field, or `ask`
+/// for one raised without it, carrying a kind this version doesn't know, or
+/// carrying a kind while addressed to something other than a person (a
+/// record no current koto writes), so such a record still counts as a
+/// question rather than slipping out of the counts.
+pub fn need_kind_of(question: &DecisionBody) -> &str {
+    let person = matches!(recipient_of(question), Some(Recipient::Person(_)));
+    match subject_str(question, "need_kind") {
+        Some(k) if person && super::body::NEED_KINDS.contains(&k) => k,
+        _ => "ask",
+    }
+}
+
+/// Why `question`'s stored `need_kind` reads as `ask` instead of what it
+/// says, as an entry for a read's `anomalies`: a kind this version doesn't
+/// know, or a kind on a question raised to something other than a person.
+/// `None` for a question with no `need_kind` (an older question, an `ask`
+/// by default) or with one that reads as stored.
+pub fn need_kind_anomaly(question: &DecisionBody) -> Option<Value> {
+    let stored = question.subject.get("need_kind")?;
+    let known = stored
+        .as_str()
+        .is_some_and(|k| super::body::NEED_KINDS.contains(&k));
+    let reason = if !known {
+        reasons::NEED_KIND_UNKNOWN
+    } else if !matches!(recipient_of(question), Some(Recipient::Person(_))) {
+        reasons::NEED_KIND_NOT_PERSON
+    } else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "session": question.session.name,
+        "id": question.id,
+        "kind": question.kind,
+        "writer": writer_of(question),
+        "reason": reason,
+        "need_kind": stored,
+    }))
+}
+
+/// A need's options as its subject stores them, or `None` when it has no
+/// `options` field or one this version can't read (an element that isn't
+/// an object with a string `label` and `meaning`).
+pub fn options_of(question: &DecisionBody) -> Option<Vec<NeedOption>> {
+    let list = question.subject.get("options")?.as_array()?;
+    list.iter()
+        .map(|o| {
+            Some(NeedOption {
+                label: o.get("label")?.as_str()?.to_string(),
+                meaning: o.get("meaning")?.as_str()?.to_string(),
+                description: o
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+/// The meaning `need` gives the option labelled `label`, compared byte for
+/// byte, or `None` when the need offers no such option. Readers report this
+/// meaning rather than the one an answer stores.
+pub fn meaning_of(need: &DecisionBody, label: &str) -> Option<String> {
+    options_of(need)?
+        .into_iter()
+        .find(|o| o.label == label)
+        .map(|o| o.meaning)
+}
+
+/// Whether an escalation counts as a question for the open-question hold
+/// and the owner gate: one with no `need_kind`, or with `need_kind: ask`
+/// (an unknown kind reads as `ask`).
+pub fn counts_as_question(body: &DecisionBody) -> bool {
+    body.kind == "escalate" && need_kind_of(body) == "ask"
 }
 
 /// The handle of a person decider.
@@ -371,7 +473,11 @@ pub fn is_lifecycle(kind: &str) -> bool {
 /// - `settled-on-intent` only from a root of the question's own tree.
 ///
 /// The writer is the anchor koto stamped in `written_by` when it wrote the
-/// entry, never one the caller named.
+/// entry, never one the caller named. It stands for itself and the
+/// sessions it continues through a confirmed succession
+/// ([`Runs::stands_for`]): a session that superseded one at the raiser's
+/// place or on its chain holds that place, and one that superseded a root
+/// is the root.
 pub fn lifecycle_rule(
     index: &Index,
     runs: &Runs,
@@ -385,9 +491,14 @@ pub fn lifecycle_rule(
         .iter()
         .any(|h| raised_by(runs, question, h, &e.session.id));
     let tree = runs.raiser_tree(raiser);
-    let on_chain = tree
-        .as_ref()
-        .is_some_and(|t| t.position == writer || t.above.iter().any(|a| a == writer));
+    // A writer stands for itself and every session it superseded: a run
+    // that replaced a session on the chain, or a root, holds its place.
+    let stands = runs.stands_for(writer);
+    let on_chain = tree.as_ref().is_some_and(|t| {
+        stands
+            .iter()
+            .any(|w| &t.position == w || t.above.contains(w))
+    });
     match e.kind.as_str() {
         "carried" => {
             if !(by_raiser || on_chain) {
@@ -404,7 +515,7 @@ pub fn lifecycle_rule(
         }
         "moot" => (!(by_raiser || on_chain)).then_some(reasons::WRITER),
         "settled-on-intent" => {
-            let root = tree.is_some_and(|t| t.roots.iter().any(|r| r == writer));
+            let root = tree.is_some_and(|t| stands.iter().any(|w| t.roots.contains(w)));
             (!root).then_some(reasons::WRITER)
         }
         _ => Some(reasons::WRITER),
@@ -987,5 +1098,80 @@ pub fn standing_kind(r: &Resolution) -> &'static str {
         },
         None if r.applied.last().is_some_and(|a| a.kind == "carried") => "carried",
         None => "open",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A typed need as koto stores it.
+    const NEED: &str = r#"{"v":1,"id":"000000000001","session":{"name":"raiser","id":"ec7edc9b-977e-4de4-8350-4be248384024"},"time":"2026-12-17T04:09:33.427Z","state":"work","log_seq":3,"kind":"escalate","outcome":"escalated","subject":{"need_kind":"ask","options":[{"label":"yes","meaning":"confirmed"},{"label":"no","meaning":"declined","description":"keep the old default"}],"packet":"sha256:112952fa3d4c7991bc3322d10d8c6edc647c701d8844a15f472b1973553007c5","question":"Ship the default?","recipient":"person:owner","text":"ship it"},"decider":{"kind":"session","session":{"value":"raiser","source":"observed"},"harness":{"value":"","source":"observed"},"anchor":{"value":"","source":"observed"},"agent":{"value":"unknown","source":"observed"},"defaulted":false},"authority":{"kind":"dispatch","level":null,"grants":[],"source":"handed","dispatcher":"none","run_mode":{"value":"unknown","source":"observed"}},"chain":{"links":[],"incomplete":false},"basis":[],"evidence":[],"written_by":"raiser"}"#;
+
+    /// An answer to it carrying the option and meaning, and a field a later
+    /// koto might add, which this reader must tolerate.
+    const ANSWER: &str = r#"{"v":1,"id":"000000000001","session":{"name":"answerer","id":"0e0fd616-b639-42bb-8bba-2dc0379dffbe"},"time":"2026-12-17T04:10:00.000Z","state":"work","log_seq":3,"kind":"answer","outcome":"answered","subject":{"id":"000000000001","meaning":"declined","option":"no","session":"raiser","settled_by":"later-field","text":"no"},"decider":{"kind":"session","session":{"value":"answerer","source":"observed"},"harness":{"value":"","source":"observed"},"anchor":{"value":"","source":"observed"},"agent":{"value":"unknown","source":"observed"},"defaulted":false},"authority":{"kind":"dispatch","level":null,"grants":[],"source":"handed","dispatcher":"none","run_mode":{"value":"unknown","source":"observed"}},"chain":{"links":[],"incomplete":false},"basis":[],"evidence":[],"target":{"name":"raiser","id":"ec7edc9b-977e-4de4-8350-4be248384024","decision":"000000000001"},"written_by":"answerer"}"#;
+
+    #[test]
+    fn a_stored_need_reads_its_kind_options_and_meanings() {
+        let need = DecisionBody::parse(NEED.as_bytes()).unwrap();
+        assert!(is_question(&need));
+        assert_eq!(need_kind_of(&need), "ask");
+        assert!(counts_as_question(&need));
+        let options = options_of(&need).unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].label, "yes");
+        assert_eq!(options[0].meaning, "confirmed");
+        assert_eq!(options[0].description, None);
+        assert_eq!(
+            options[1].description.as_deref(),
+            Some("keep the old default")
+        );
+        assert_eq!(meaning_of(&need, "no").as_deref(), Some("declined"));
+        assert_eq!(meaning_of(&need, "maybe"), None);
+    }
+
+    #[test]
+    fn a_stored_answer_reads_its_option_and_meaning_past_an_unknown_field() {
+        let answer = DecisionBody::parse(ANSWER.as_bytes()).unwrap();
+        assert_eq!(subject_str(&answer, "option"), Some("no"));
+        assert_eq!(subject_str(&answer, "meaning"), Some("declined"));
+        assert_eq!(subject_str(&answer, "text"), Some("no"));
+    }
+
+    #[test]
+    fn an_old_question_and_a_misplaced_kind_read_as_an_ask() {
+        let mut v: Value = serde_json::from_str(NEED).unwrap();
+        let subject = v["subject"].as_object_mut().unwrap();
+        subject.remove("need_kind");
+        subject.remove("options");
+        let old = DecisionBody::parse(v.to_string().as_bytes()).unwrap();
+        assert_eq!(need_kind_of(&old), "ask");
+        assert!(options_of(&old).is_none());
+        assert_eq!(need_kind_anomaly(&old), None);
+        let need = DecisionBody::parse(NEED.as_bytes()).unwrap();
+        assert_eq!(need_kind_anomaly(&need), None);
+
+        let mut v: Value = serde_json::from_str(NEED).unwrap();
+        v["subject"]["need_kind"] = Value::String("action".to_string());
+        let action = DecisionBody::parse(v.to_string().as_bytes()).unwrap();
+        assert_eq!(need_kind_of(&action), "action");
+        assert!(!counts_as_question(&action));
+        v["subject"]["recipient"] = Value::String("session:boss".to_string());
+        let to_session = DecisionBody::parse(v.to_string().as_bytes()).unwrap();
+        assert_eq!(need_kind_of(&to_session), "ask");
+        assert!(counts_as_question(&to_session));
+        let anomaly = need_kind_anomaly(&to_session).unwrap();
+        assert_eq!(anomaly["reason"], reasons::NEED_KIND_NOT_PERSON);
+        assert_eq!(anomaly["need_kind"], "action");
+        v["subject"]["need_kind"] = Value::String("wish".to_string());
+        v["subject"]["recipient"] = Value::String("person:owner".to_string());
+        let unknown = DecisionBody::parse(v.to_string().as_bytes()).unwrap();
+        assert_eq!(need_kind_of(&unknown), "ask");
+        assert!(counts_as_question(&unknown));
+        let anomaly = need_kind_anomaly(&unknown).unwrap();
+        assert_eq!(anomaly["reason"], reasons::NEED_KIND_UNKNOWN);
+        assert_eq!(anomaly["need_kind"], "wish");
+        assert_eq!(anomaly["id"], "000000000001");
     }
 }

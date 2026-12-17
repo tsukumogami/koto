@@ -139,6 +139,24 @@ fn raise_person(home: &Home, session: &str, question: &str) -> (String, String) 
     let (text, labels) = fx::shown(&lines, 1);
     let content = fx::content(&text, &labels);
     let packet = format!("packet={}", fx::packet(&content));
+    // An ask reaching a person cites the raiser's own undecided attempt
+    // (DESIGN-typed-needs.md, Decision 6).
+    let attempt = home.ok(&[
+        "decisions",
+        "record",
+        session,
+        "--kind",
+        "judgment",
+        "--outcome",
+        "settled",
+        "--subject",
+        &format!("what=could not decide {question}"),
+        "--subject",
+        "result=undecided",
+        "--by",
+        "session",
+    ]);
+    let basis = format!("{session}:{}", attempt["id"].as_str().unwrap());
     let q = home.ok(&[
         "decisions",
         "record",
@@ -155,6 +173,8 @@ fn raise_person(home: &Home, session: &str, question: &str) -> (String, String) 
         "recipient=person:owner",
         "--subject",
         &packet,
+        "--basis",
+        &basis,
         "--by",
         "session",
     ]);
@@ -715,6 +735,10 @@ fn show_from(reader: &Home, holder: &Home, session: &str, id: &str) -> Value {
         .current_dir(&holder.ws)
         .env("PATH", format!("{}:{SYSTEM_PATH}", koto_dir.display()))
         .env("HOME", &reader.home)
+        .env(
+            koto_command::TEST_ACCOUNT_HOME,
+            koto_command::test_account_home(),
+        )
         .env("XDG_CACHE_HOME", &reader.cache)
         .env("KOTO_MACHINE_NAME", &reader.machine)
         .env("KOTO_SESSION_BACKEND", "cloud")

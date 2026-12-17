@@ -11,6 +11,12 @@
 //! body as `decision` ([`record_with_event`]), so a writer that stops
 //! between the two leaves the event for the session's next command to
 //! repair the key from ([`super::store::repair`]).
+//!
+//! Like every decision writer, each one here settles its session with
+//! [`standing::settle`] before it writes (koto#654), so a reversal entered
+//! through the session that lost a race since gets its `refused` recorded.
+//! The settle runs before [`store`] takes the manifest lock, since it
+//! records through that lock itself.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +25,7 @@ use serde_json::Value;
 use super::body::{self, BasisRef, DecisionBody, Request, SessionRef};
 use super::chain::{self, ChainSnapshot};
 use super::decider::{self, Authority, Decider, Flags, Observed};
-use super::{codes, store, DecisionError, FORMAT_VERSION};
+use super::{codes, standing, store, DecisionError, FORMAT_VERSION};
 use crate::engine::types::EventPayload;
 use crate::session::{Backend, SessionBackend};
 
@@ -154,6 +160,7 @@ pub fn record_with_event(
     mut make_event: impl FnMut(Value) -> EventPayload,
 ) -> Result<DecisionBody, DecisionError> {
     let session = prepared.session.name.as_str();
+    standing::settle(backend, session);
     let mut commit = |body: &DecisionBody| -> Result<(), DecisionError> {
         let value = serde_json::to_value(body)
             .map_err(|e| DecisionError::new(EVENT_APPEND_FAILED, e.to_string()))?;
@@ -171,6 +178,7 @@ pub fn record_with_event(
 
 /// Write `prepared` on its own, after the command's event is appended.
 pub fn record(backend: &Backend, prepared: &Prepared) -> Result<DecisionBody, DecisionError> {
+    standing::settle(backend, &prepared.session.name);
     store::write(backend, &prepared.session.name, |id| Ok(prepared.body(id)))
 }
 

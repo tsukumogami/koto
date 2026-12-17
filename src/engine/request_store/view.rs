@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::engine::request_store::{RequestHeader, RequestStoreError};
 use crate::engine::types::{
     CloseDisposition, Event, EventPayload, LegAttach, LegDeclaration, LegDisposition,
-    LegResultSource, RequestState, TemplateIdentity, WorkflowResult,
+    LegResultSource, LegStamp, RequestState, TemplateIdentity, WorkflowResult,
 };
 
 /// One mid-flight progress append on a leg.
@@ -67,6 +67,26 @@ pub struct LegView {
     /// recorded it. Omitted when absent, like `attach`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_template: Option<TemplateIdentity>,
+    /// The process that bound the leg, as koto observed it there: its
+    /// harness session id, anchor and the label `observed`, each `unknown`
+    /// when koto couldn't read it. Set for a self-attach and for a
+    /// coordinator's bind alike, whatever `issued_by` claims. Omitted for
+    /// an unbound leg and for a bind written before koto stamped them, so a
+    /// missing stamp reads differently from an unknown one. It is the
+    /// latest bind's stamp: a coordinator's re-record at a new dispatch
+    /// epoch replaces it, while the log keeps every earlier one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_by: Option<LegStamp>,
+    /// Whether the bound session was replaced through `koto init
+    /// --supersede`, which strands the leg: the successor can't bind it,
+    /// so a coordinator waiting on it closes it by abandoning its
+    /// request. Replay never sets it, since the request's log holds no
+    /// such event: [`super::mark_bound_superseded`] reads it from the
+    /// bound session's own supersede fence when the view is rendered.
+    /// `None` on an unbound leg, on a view nothing marked, and on one
+    /// whose session store couldn't be opened; serialized only when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_superseded: Option<bool>,
     pub result: Option<WorkflowResult>,
     /// Which path recorded the result: promoted from the bound
     /// session's terminal tick, recorded explicitly, or recorded by koto
@@ -77,6 +97,28 @@ pub struct LegView {
     /// results promoted before koto recorded it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_final_state: Option<String>,
+    /// The process that wrote the leg's result, as koto observed it in
+    /// that process: its harness session id, anchor and the label
+    /// `observed`, each value `unknown` when koto could not read it. Set
+    /// for every result path (promoted, explicit, refused), whatever
+    /// `issued_by` claims. Omitted when there is no result, and for a
+    /// result written before koto stamped them, so a missing stamp reads
+    /// differently from an unknown one. The event carries it as
+    /// `observed`; the view keeps the name `promoted_by` for every path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promoted_by: Option<LegStamp>,
+    /// Whether the result on a self-attached leg was written by a process
+    /// other than the one that attached it: `true` when the two harness ids
+    /// differ or either is `unknown`, `false` when both are the same known
+    /// id. Derived at replay from `bound_by` and `promoted_by`; no event
+    /// carries it, and koto refuses nothing on it.
+    ///
+    /// Omitted when it can't be said or doesn't apply: on a coordinator's
+    /// bind (the dispatched child that promotes is a different process by
+    /// design), before the leg has a result, and when either stamp is
+    /// missing because koto wrote that event before it stamped them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub different_driver: Option<bool>,
     /// The rationale recorded when the leg was abandoned. Read by the
     /// abandonment notice, which needs the verbatim text.
     pub abandoned_rationale: Option<String>,
@@ -89,6 +131,18 @@ impl LegView {
         self.attach == Some(LegAttach::SelfAttached)
     }
 
+    /// `different_driver` as the leg's fields now stand; see that field.
+    /// Replay calls it after every event that sets `attach`, `bound_by` or
+    /// the result, so an arm that changes one of them must call it too.
+    fn derive_different_driver(&self) -> Option<bool> {
+        if !self.is_self_attached() || self.result.is_none() {
+            return None;
+        }
+        let (bound, promoted) = (self.bound_by.as_ref()?, self.promoted_by.as_ref()?);
+        let unknown = |s: &LegStamp| s.harness_id == LegStamp::UNKNOWN;
+        Some(unknown(bound) || unknown(promoted) || bound.harness_id != promoted.harness_id)
+    }
+
     fn new(name: String, declaration: LegDeclaration) -> Self {
         Self {
             name,
@@ -98,9 +152,13 @@ impl LegView {
             bound_epoch: None,
             attach: None,
             bound_template: None,
+            bound_by: None,
+            bound_superseded: None,
             result: None,
             result_source: None,
             result_final_state: None,
+            promoted_by: None,
+            different_driver: None,
             abandoned_rationale: None,
             progress: Vec::new(),
         }
@@ -230,6 +288,7 @@ pub fn project(header: RequestHeader, events: &[Event]) -> Result<RequestView, R
                 dispatch_epoch,
                 attach,
                 template,
+                observed,
                 ..
             } => {
                 let leg = leg_mut(&mut view.legs, &request_id, leg_name, event.seq)?;
@@ -237,6 +296,8 @@ pub fn project(header: RequestHeader, events: &[Event]) -> Result<RequestView, R
                 leg.bound_epoch = *dispatch_epoch;
                 leg.attach = *attach;
                 leg.bound_template = template.clone();
+                leg.bound_by = observed.clone();
+                leg.different_driver = leg.derive_different_driver();
             }
             EventPayload::RequestLegProgress {
                 leg_name,
@@ -257,12 +318,15 @@ pub fn project(header: RequestHeader, events: &[Event]) -> Result<RequestView, R
                 result,
                 source,
                 final_state,
+                observed,
                 ..
             } => {
                 let leg = leg_mut(&mut view.legs, &request_id, leg_name, event.seq)?;
                 leg.result = Some(result.clone());
                 leg.result_source = Some(*source);
                 leg.result_final_state = final_state.clone();
+                leg.promoted_by = observed.clone();
+                leg.different_driver = leg.derive_different_driver();
                 // Abandonment wins if it got there first: the write
                 // path rejects a result on an abandoned leg, so a log
                 // carrying both can only be one written by a build

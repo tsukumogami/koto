@@ -546,7 +546,11 @@ agents encounter today for any state that uses `integration:`.
   sessions whose standing keeps it, which under the cloud backend may be
   sessions only the bucket holds, and `bucket_unchecked` when the bucket
   couldn't be checked for one), or `{"retained": true, "reason":
-  "no_cleanup"}` (a lone session kept because the tick passed `--no-cleanup`). A
+  "no_cleanup"}` (a lone session kept because the tick passed `--no-cleanup`),
+  or `{"retained": true, "reason": "removal_unconfirmed"}` (under the cloud
+  backend the tick's own write was confirmed but the bucket didn't confirm the
+  session's removal, so it was kept; the tick still exits 0, and `koto session
+  cleanup` removes it later). A
   parent kept for `hierarchy` also carries `kept_children`, beside `retention`:
   each terminal child it would once have removed, as `{"name", "reason",
   "detail"}`, with `detail` naming the links and lineage that keep it; a child

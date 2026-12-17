@@ -11,6 +11,8 @@
 mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
 
 use std::path::{Path, PathBuf};
 
@@ -427,6 +429,13 @@ fn the_open_reads_make_no_request_under_the_cloud_backend() {
             "director",
         ],
     );
+    // The question names its content's hash, so it can be passed up to a
+    // person.
+    let (shown, labels) = prompt_fixture::shown(&prompt_fixture::lines("accepted"), 1);
+    let packet = format!(
+        "packet={}",
+        prompt_fixture::packet(&prompt_fixture::content(&shown, &labels))
+    );
     let q = host.ok(
         &ws,
         &[
@@ -443,11 +452,37 @@ fn the_open_reads_make_no_request_under_the_cloud_backend() {
             "text=which?",
             "--subject",
             "recipient=session:director",
+            "--subject",
+            &packet,
             "--by",
             "session",
         ],
     );
     let id = q["id"].as_str().unwrap();
+    // A pass-up to a person cites the passer's own undecided attempt, tied
+    // to the question by its basis.
+    let tied = format!("{NAME}:{id}");
+    let attempt = host.ok(
+        &ws,
+        &[
+            "decisions",
+            "record",
+            "director",
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide q1",
+            "--subject",
+            "result=undecided",
+            "--basis",
+            &tied,
+            "--by",
+            "session",
+        ],
+    );
+    let basis = format!("director:{}", attempt["id"].as_str().unwrap());
     host.ok(
         &ws,
         &[
@@ -459,6 +494,8 @@ fn the_open_reads_make_no_request_under_the_cloud_backend() {
             "director",
             "--to",
             "person:owner",
+            "--basis",
+            &basis,
             "--by",
             "session",
         ],

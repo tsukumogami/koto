@@ -93,6 +93,19 @@ impl Machine {
     }
 
     fn ok(&self, args: &[&str]) -> Out {
+        let out = self.run(args);
+        assert_eq!(
+            out.code,
+            Some(0),
+            "koto {args:?}: stdout: {}; stderr: {}",
+            out.stdout.trim(),
+            out.stderr.trim()
+        );
+        out
+    }
+
+    /// Run koto with `args`, whatever its exit.
+    fn run(&self, args: &[&str]) -> Out {
         let o = koto_command::koto()
             .env_clear()
             .current_dir(&self.dir)
@@ -118,19 +131,11 @@ impl Machine {
             .args(args)
             .output()
             .unwrap();
-        let out = Out {
+        Out {
             code: o.status.code(),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-        };
-        assert_eq!(
-            out.code,
-            Some(0),
-            "koto {args:?}: stdout: {}; stderr: {}",
-            out.stdout.trim(),
-            out.stderr.trim()
-        );
-        out
+        }
     }
 
     fn workspace(&self) -> String {
@@ -286,7 +291,8 @@ fn a_failed_summary_put_is_written_by_the_next_flush() {
 
 /// A summary owed for one state is never PUT for another: while the local
 /// state file isn't the bytes this host last synced (by the stamp's length
-/// and SHA-256), a flush keeps the mark and PUTs nothing; once the file is
+/// and SHA-256), a flush keeps the mark, PUTs nothing and exits 3 with the
+/// summary listed as owed; once the file is
 /// those bytes again, the next flush PUTs the summary and clears the mark.
 #[test]
 fn an_owed_summary_waits_while_the_local_state_is_not_the_synced_bytes() {
@@ -308,12 +314,21 @@ fn an_owed_summary_waits_while_the_local_state_is_not_the_synced_bytes() {
     let state = dir.join(format!("koto-{WF}.state.jsonl"));
     let synced = std::fs::read(&state).unwrap();
 
-    // Other local bytes: the flush PUTs nothing and the mark stays.
+    // Other local bytes: the flush PUTs nothing and the mark stays, so it
+    // exits 3 with the summary still owed.
     let mut other = synced.clone();
     other.extend_from_slice(b"\n");
     std::fs::write(&state, &other).unwrap();
     s3.clear_requests();
-    a.ok(&["session", "flush", WF]);
+    let out = a.run(&["session", "flush", WF]);
+    assert_eq!(out.code, Some(3), "flush: {}", out.stdout.trim());
+    let object: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(object["code"], "push_owed", "{object}");
+    assert_eq!(
+        object["owed"],
+        serde_json::json!([{"object": "summary"}]),
+        "{object}"
+    );
     assert!(
         puts(&s3.requests()).is_empty(),
         "no PUT for bytes the stamp doesn't name: {:?}",

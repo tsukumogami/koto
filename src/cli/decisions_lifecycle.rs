@@ -470,6 +470,7 @@ fn write(backend: &Backend, name: &str, id: &str, l: Lifecycle) -> Result<()> {
         evidence: Vec::new(),
         reason: None,
         tool_call: None,
+        need: None,
     };
     let subject = body::validate(&req).unwrap_or_else(|e| refuse(command, &e));
 
@@ -530,6 +531,12 @@ fn write(backend: &Backend, name: &str, id: &str, l: Lifecycle) -> Result<()> {
         })
     })
     .unwrap_or_else(|e| refuse(command, &e));
+
+    // A carried question waits on its new holder now: ring it, after the
+    // write. The previous holder isn't rung.
+    if let Some(to) = &l.to {
+        super::decisions::ring_addressee(backend, to);
+    }
 
     // Judged as every read will judge it, from the same bounded reads,
     // which now hold the entry.

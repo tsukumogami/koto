@@ -699,8 +699,31 @@ struct ListEnvelope {
     cli_contract: CliContract,
 }
 
-/// Render a view as the response envelope.
+/// `view` with `bound_superseded` set on each bound leg, read from that
+/// leg's bound session's own log: this is I/O, a config load and one log
+/// read per bound leg. The session store is opened only when some leg is
+/// bound. A store that can't be opened leaves the flag out and says so on
+/// stderr, since an absent key on a bound leg would otherwise read as
+/// unbound.
+fn with_bound_superseded(view: &RequestView) -> RequestView {
+    let mut marked = view.clone();
+    if marked.legs.values().all(|leg| leg.bound_child.is_none()) {
+        return marked;
+    }
+    match super::build_backend() {
+        Ok(backend) => request_store::mark_bound_superseded(&mut marked, &backend),
+        Err(e) => eprintln!(
+            "warning: could not open the session store, so bound_superseded is left out: {e}"
+        ),
+    }
+    marked
+}
+
+/// Render a view as the response envelope, after reading each bound
+/// leg's `bound_superseded` through [`with_bound_superseded`].
 fn render(view: &RequestView, written: Option<bool>) -> Result<String, RequestError> {
+    let marked = with_bound_superseded(view);
+    let view = &marked;
     let envelope = RequestEnvelope {
         request_id: &view.header.request_id,
         request_state: view.request_state,
@@ -1462,6 +1485,7 @@ fn bind_dispatched(
             dispatch_epoch: Some(header.dispatch_epoch),
             issued_by,
             timestamp: timestamp.clone(),
+            observed: stamp_here(),
         },
     )
     .map_err(map_store_error)?;
@@ -1573,6 +1597,7 @@ fn attach(
             session: facts,
             issued_by,
             timestamp: timestamp.clone(),
+            observed: stamp_here(),
         },
     )
     .map_err(map_store_error)?;
@@ -1743,6 +1768,7 @@ pub(crate) fn init_precheck_leg(
             session: session.clone(),
             issued_by: None,
             timestamp: now_iso8601(),
+            observed: stamp_here(),
         },
     )
     .map_err(InitLegRefusal::from_store)
@@ -1767,6 +1793,7 @@ pub(crate) fn init_attach_leg(
             session,
             issued_by: None,
             timestamp: timestamp.clone(),
+            observed: stamp_here(),
         },
     )
     .map_err(InitLegRefusal::from_store)?;
@@ -1821,8 +1848,20 @@ pub(crate) fn init_record_refusal(
             result,
             issued_by: None,
             timestamp: now_iso8601(),
+            observed: stamp_here(),
         },
     );
+}
+
+/// The writing process's stamp for a result this command records, read
+/// through the same store `koto next` uses so the anchor can be checked.
+/// A store that can't be opened leaves the anchor `unknown`; nothing
+/// here fails the command.
+fn stamp_here() -> crate::engine::types::LegStamp {
+    match super::build_backend() {
+        Ok(backend) => super::observed_leg_stamp(Some(&backend)),
+        Err(_) => super::observed_leg_stamp(None),
+    }
 }
 
 /// Locate a child's session directory, honoring the same backend
@@ -1928,6 +1967,7 @@ fn resolve(
             issued_by,
             timestamp: now_iso8601(),
             final_state: None,
+            observed: stamp_here(),
         },
     )
     .map_err(map_store_error)?;
@@ -2830,9 +2870,13 @@ mod tests {
             bound_epoch,
             attach: None,
             bound_template: None,
+            bound_by: None,
+            bound_superseded: None,
             result: None,
             result_source: None,
             result_final_state: None,
+            promoted_by: None,
+            different_driver: None,
             abandoned_rationale: None,
             progress: Vec::new(),
         };

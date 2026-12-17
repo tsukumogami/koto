@@ -549,6 +549,25 @@ fn create_marked_session<S: SessionBackend + ?Sized>(
     .map_err(|e| SessionError::Other(e.into()))?;
     header.session_id = generate_session_id();
     header.template_name = Some(compiled.name.clone()).filter(|n| !n.is_empty());
+    // Record the store this process created the session on, as `koto init`
+    // does, so the store guard refuses a later write to it from a process
+    // on another store. Without it the no-origin rule let every anchor verb
+    // through from anywhere. Read after `create` so the store's base
+    // directory canonicalizes as a later reader's will; the anchor path is
+    // the workspace the open named, else where the process runs.
+    header.origin = store.store_identity().and_then(|identity| {
+        let anchor = execution_dir
+            .clone()
+            .or_else(|| std::env::current_dir().ok())?;
+        Some(crate::engine::types::SessionOrigin {
+            anchor,
+            store: identity,
+            anchor_epoch: 0,
+            retired_anchors: Vec::new(),
+            whole_epoch: 0,
+            whole_parts_owed: false,
+        })
+    });
     header.execution_dir = execution_dir;
     header.kind = Some(kind.to_string());
     header.holds_recorded = holds_recorded.then_some(true);
@@ -797,6 +816,13 @@ pub struct OpenRequest {
     /// `KOTO_AUTHORITY` value (empty when unset), recorded in the anchor the
     /// open resolves to. `None` leaves the anchor's record as it is.
     pub authority: Option<String>,
+    /// The workspace prefix of the cloud store the open writes to, `None`
+    /// for a local store. With it, an open creating an anchor with a
+    /// recorded dispatcher marks the anchor's children pointer owed before
+    /// it creates the anchor, so an open cut off before it writes the
+    /// pointer leaves the pointer for the next command to write
+    /// (koto#985). The write that follows the open clears the mark.
+    pub pointer_prefix: Option<String>,
 }
 
 /// What an open did to the anchor it names.
@@ -1221,6 +1247,15 @@ fn create_anchor<S: ContextStore + SessionBackend>(
     // new anchor and a successor say their holds are recorded.
     let holds_recorded =
         started.opened == Opened::New.as_str() || started.opened == Opened::Successor.as_str();
+    if let (Some(peer), Some(own)) = (peer, req.pointer_prefix.as_deref()) {
+        let dispatcher_prefix = started.dispatcher_prefix.as_deref().unwrap_or(own);
+        if let Some(key) = crate::session::fleet::pointer_key(dispatcher_prefix, peer, own, name) {
+            // Best effort: a mark that can't be written leaves the open as
+            // it was before marks were written here.
+            let _ = crate::session::fleet::owed::mark(name, &key);
+            hold_after_owed_mark();
+        }
+    }
     create_marked_session(
         store,
         name,
@@ -1260,6 +1295,33 @@ fn create_anchor<S: ContextStore + SessionBackend>(
         write_marker(store, name, &key)?;
     }
     Ok(origin)
+}
+
+/// A debug-build seam naming a file the open creates once it has written
+/// a new anchor's owed-pointer mark, before it creates the anchor, and then
+/// waits on until the file is gone, so a test can run another command in
+/// that window. A release build never reads it.
+const OWED_MARK_HOLD_ENV: &str = "KOTO_TEST_ANCHOR_OWED_MARK_HOLD";
+
+/// The longest the open waits at [`OWED_MARK_HOLD_ENV`]'s file.
+const OWED_MARK_HOLD_CAP: Duration = Duration::from_secs(60);
+
+/// Wait at [`OWED_MARK_HOLD_ENV`]'s file, in a debug build with the
+/// variable set.
+fn hold_after_owed_mark() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(path) = std::env::var_os(OWED_MARK_HOLD_ENV).map(PathBuf::from) else {
+        return;
+    };
+    if std::fs::write(&path, b"").is_err() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    while path.exists() && started.elapsed() < OWED_MARK_HOLD_CAP {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Write `name`'s dispatched-by link to `peer`, as the anchor writes it.
@@ -1624,6 +1686,24 @@ pub fn sweep_staging(base: &Path, now: SystemTime) {
     }
 }
 
+/// Refuse a close whose key or harness session id isn't a plain name, the
+/// same check whether or not the store can be opened.
+pub fn check_close_args(key: &str, harness: &str) -> anyhow::Result<()> {
+    if !valid_token(key) {
+        return refuse(format!(
+            "--key '{}' must match ^[A-Za-z0-9_-]{{1,128}}$",
+            preview(key)
+        ));
+    }
+    if !valid_token(harness) {
+        return refuse(format!(
+            "--harness-session '{}' must match ^[A-Za-z0-9_-]{{1,128}}$",
+            preview(harness)
+        ));
+    }
+    Ok(())
+}
+
 /// Record every anchor [`close_targets`] names as closed, each in its own
 /// close session. Never writes into an anchor.
 pub fn close<S: ContextStore + SessionBackend>(
@@ -1642,18 +1722,7 @@ pub fn close_with_hook<S: ContextStore + SessionBackend>(
     harness: &str,
     before_rename: &dyn Fn(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<CloseOutcome> {
-    if !valid_token(key) {
-        return refuse(format!(
-            "--key '{}' must match ^[A-Za-z0-9_-]{{1,128}}$",
-            preview(key)
-        ));
-    }
-    if !valid_token(harness) {
-        return refuse(format!(
-            "--harness-session '{}' must match ^[A-Za-z0-9_-]{{1,128}}$",
-            preview(harness)
-        ));
-    }
+    check_close_args(key, harness)?;
     let base = base_dir(store);
     sweep_staging(&base, SystemTime::now());
 

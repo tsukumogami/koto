@@ -15,7 +15,7 @@ on:
           or pin a specific version like 'v0.5.0'. Passed to install.sh --version.
         required: false
         type: string
-        default: 'v0.48.0'
+        default: 'v0.54.2'
       check-html:
         description: >
           Also check HTML freshness. When true, the workflow verifies
@@ -31,6 +31,18 @@ on:
         required: false
         type: string
         default: 'docs'
+      inject-download-failure:
+        description: >
+          Fail the first attempt of the koto install on purpose, to show the
+          retry working. Takes effect only when the calling run is a
+          workflow_dispatch; callers that pass nothing get false.
+        required: false
+        type: boolean
+        default: false
+
+# Read by the koto install's retry. Only a dispatch that asks for it sets `true`.
+env:
+  CI_INJECT_DOWNLOAD_FAILURE: ${{ github.event_name == 'workflow_dispatch' && inputs.inject-download-failure && 'true' || 'false' }}
 
 jobs:
   check-freshness:
@@ -44,26 +56,72 @@ jobs:
       # its floor koto, rather than piping install.sh from main into bash.
       # The installer then checks the koto binary against the release's
       # checksums.txt. To move the installer, change both values together.
+      #
+      # The fetch, the check and the install run as one attempt, retried up
+      # to 3 times. A caller's checkout doesn't hold koto's helper, so the
+      # retry is an inline copy of retry_download from
+      # .github/actions/ci-download/retry-download.sh in the koto repository:
+      # the same attempts, pauses, messages, escaping and injection switch.
+      # Change both together. The installer reads GITHUB_TOKEN when it asks
+      # the GitHub API for the latest release.
       - name: Install koto
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           KOTO_VERSION: ${{ inputs.koto-version }}
           # Commit the v0.13.0 tag points to, and the SHA-256 of its install.sh.
           KOTO_INSTALLER_COMMIT: b4db4518a841b683910cde7072bf541d8c2e659f
           KOTO_INSTALLER_SHA256: 5f8c62f618f8181fa4b48e0e600e1208dddd1f0dab668a73e1b52ae7b52ba319
         run: |
           set -euo pipefail
+          _retry_download_escape() {
+            local s=$1
+            s=${s//%/%25}
+            s=${s//$'\r'/%0D}
+            s=${s//$'\n'/%0A}
+            printf '%s' "$s"
+          }
+          retry_download() {
+            local tool version max_attempts=3 attempt=1 status=0 pause
+            local -a pauses=(5 10)
+            tool=$(_retry_download_escape "$1")
+            version=$(_retry_download_escape "$2")
+            shift 2
+            while :; do
+              if [ "$attempt" -eq 1 ] && [ "${CI_INJECT_DOWNLOAD_FAILURE:-}" = "true" ]; then
+                echo "download: injected failure for ${tool} ${version} on attempt 1 of ${max_attempts}"
+                status=1
+              elif "$@"; then
+                return 0
+              else
+                status=$?
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "::error title=download::downloading ${tool} ${version} failed after ${max_attempts} attempts"
+                return "$status"
+              fi
+              pause=${pauses[$((attempt - 1))]}
+              echo "::warning title=download::${tool} ${version}: attempt ${attempt} of ${max_attempts} failed; retrying in ${pause}s"
+              sleep "$pause"
+              attempt=$((attempt + 1))
+            done
+          }
+
           installer="$RUNNER_TEMP/koto-install.sh"
-          curl -fsSL -o "$installer" \
-            "https://raw.githubusercontent.com/tsukumogami/koto/${KOTO_INSTALLER_COMMIT}/install.sh"
-          if ! echo "${KOTO_INSTALLER_SHA256}  ${installer}" | sha256sum -c -; then
-            echo "::error::install.sh at ${KOTO_INSTALLER_COMMIT} does not match the recorded SHA-256"
-            exit 1
-          fi
           install_args=(--no-modify-path)
           if [ "$KOTO_VERSION" != "latest" ]; then
             install_args+=("--version=$KOTO_VERSION")
           fi
-          bash "$installer" "${install_args[@]}"
+          install_koto() {
+            rm -f "$installer"
+            curl -fsSL -o "$installer" \
+              "https://raw.githubusercontent.com/tsukumogami/koto/${KOTO_INSTALLER_COMMIT}/install.sh" || return 1
+            if ! echo "${KOTO_INSTALLER_SHA256}  ${installer}" | sha256sum -c -; then
+              echo "::error::install.sh at ${KOTO_INSTALLER_COMMIT} does not match the recorded SHA-256"
+              return 1
+            fi
+            bash "$installer" "${install_args[@]}" || return 1
+          }
+          retry_download koto "$KOTO_VERSION" install_koto
           echo "$HOME/.koto/bin" >> "$GITHUB_PATH"
           reported="$("$HOME/.koto/bin/koto" version)"
           echo "$reported"

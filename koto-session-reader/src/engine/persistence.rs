@@ -469,7 +469,7 @@ enum TailReport {
 /// the truncated-final-line recovery; both log families funnel through
 /// it (DESIGN-request-lifecycle.md Decision 1).
 pub fn read_log<H: LogHeader>(path: &Path) -> anyhow::Result<(H, Vec<Event>)> {
-    read_log_inner(path, TailReport::Warn)
+    read_log_inner(path, TailReport::Warn)?.into_whole()
 }
 
 /// [`read_log`] with the truncated-final-line warning suppressed.
@@ -477,20 +477,19 @@ pub fn read_log<H: LogHeader>(path: &Path) -> anyhow::Result<(H, Vec<Event>)> {
 /// For lock-free readers of a multi-writer log, where a torn tail is an
 /// expected race rather than evidence of a crash.
 pub fn read_log_quiet<H: LogHeader>(path: &Path) -> anyhow::Result<(H, Vec<Event>)> {
-    read_log_inner(path, TailReport::Quiet)
+    read_log_inner(path, TailReport::Quiet)?.into_whole()
 }
 
-fn read_log_inner<H: LogHeader>(
-    path: &Path,
-    report: TailReport,
-) -> anyhow::Result<(H, Vec<Event>)> {
+/// The one open of a log file, shared by the whole-log readers and
+/// [`read_events_prefix`]: the log read as far as its events can be read.
+fn read_log_inner<H: LogHeader>(path: &Path, report: TailReport) -> anyhow::Result<LogPrefix<H>> {
     let content = crate::fs_read::open_plain(path)
         .and_then(|mut file| {
             let mut content = String::new();
             file.read_to_string(&mut content).map(|_| content)
         })
         .map_err(|e| anyhow::anyhow!("failed to open state file {}: {}", path.display(), e))?;
-    parse_log_content(&content, &path.display().to_string(), report)
+    parse_log_prefix(&content, &path.display().to_string(), report)
 }
 
 /// Parse a session's state log held in memory, as [`read_events`] parses
@@ -543,6 +542,69 @@ pub fn parse_state_log_at(
     parse_log_content(content, &path.display().to_string(), TailReport::Warn)
 }
 
+/// Where a [`LogPrefix`] read stopped short of the end of its log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogBreak {
+    /// The final line isn't an event and was dropped: the tail recovery
+    /// [`read_events`] applies, which keeps the log readable.
+    TruncatedTail,
+    /// A line before the last isn't an event. [`read_events`] refuses
+    /// the whole log.
+    MalformedEvent,
+    /// An event's `seq` doesn't follow the one before it. [`read_events`]
+    /// refuses the whole log.
+    SequenceGap,
+}
+
+impl LogBreak {
+    /// The break's stable code, as `koto session list --steps` reports it.
+    pub fn code(self) -> &'static str {
+        match self {
+            LogBreak::TruncatedTail => "truncated_tail",
+            LogBreak::MalformedEvent => "malformed_event",
+            LogBreak::SequenceGap => "sequence_gap",
+        }
+    }
+}
+
+/// A log read as far as its events can be read: the header, every event
+/// before the first line that can't be read, and where the read stopped.
+///
+/// [`read_events`] is this read with a stop that refuses the log turned
+/// into its error, so the two never disagree about which events a log
+/// holds.
+#[derive(Debug)]
+pub struct LogPrefix<H> {
+    pub header: H,
+    pub events: Vec<Event>,
+    /// `None` when every line was read.
+    pub stop: Option<LogBreak>,
+    /// The error [`read_events`] returns for this log, set for every stop
+    /// but [`LogBreak::TruncatedTail`].
+    refusal: Option<anyhow::Error>,
+}
+
+impl<H> LogPrefix<H> {
+    /// The header and events, or the error the whole-log read gives.
+    fn into_whole(self) -> anyhow::Result<(H, Vec<Event>)> {
+        match self.refusal {
+            Some(err) => Err(err),
+            None => Ok((self.header, self.events)),
+        }
+    }
+}
+
+/// Read the session log at `path` as far as its events can be read.
+///
+/// The file is opened as [`read_events`] opens it, and a header that can't
+/// be read is the same error. Past the header, a line [`read_events`]
+/// would refuse the log for ends the read instead: the events before it are
+/// returned with the reason in [`LogPrefix::stop`]. A truncated final line
+/// is dropped with the same warning on stderr.
+pub fn read_events_prefix(path: &Path) -> anyhow::Result<LogPrefix<StateFileHeader>> {
+    read_log_inner(path, TailReport::Warn)
+}
+
 /// The one parse of a log's text, shared by the file and in-memory readers.
 /// `source` names the log in a warning.
 fn parse_log_content<H: LogHeader>(
@@ -550,6 +612,16 @@ fn parse_log_content<H: LogHeader>(
     source: &str,
     report: TailReport,
 ) -> anyhow::Result<(H, Vec<Event>)> {
+    parse_log_prefix(content, source, report)?.into_whole()
+}
+
+/// [`parse_log_content`], stopping at the first line it would refuse the
+/// log for instead of failing: the events read so far, and why it stopped.
+fn parse_log_prefix<H: LogHeader>(
+    content: &str,
+    source: &str,
+    report: TailReport,
+) -> anyhow::Result<LogPrefix<H>> {
     let mut lines: Vec<&str> = content.lines().collect();
     // Remove trailing empty lines
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
@@ -567,6 +639,8 @@ fn parse_log_content<H: LogHeader>(
     let event_lines = &lines[1..];
     let mut events = Vec::new();
     let mut expected_seq: u64 = 1;
+    let mut stop = None;
+    let mut refusal = None;
 
     for (i, line) in event_lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -579,13 +653,17 @@ fn parse_log_content<H: LogHeader>(
         match serde_json::from_str::<Event>(trimmed) {
             Ok(event) => {
                 if event.seq != expected_seq {
-                    return Err(EngineError::StateFileCorrupted(format!(
-                        "sequence gap at line {}: expected seq {}, got {}",
-                        i + 2, // +2 because line 1 is header, line numbers are 1-indexed
-                        expected_seq,
-                        event.seq
-                    ))
-                    .into());
+                    stop = Some(LogBreak::SequenceGap);
+                    refusal = Some(
+                        EngineError::StateFileCorrupted(format!(
+                            "sequence gap at line {}: expected seq {}, got {}",
+                            i + 2, // +2 because line 1 is header, line numbers are 1-indexed
+                            expected_seq,
+                            event.seq
+                        ))
+                        .into(),
+                    );
+                    break;
                 }
                 expected_seq = event.seq + 1;
                 events.push(event);
@@ -621,21 +699,31 @@ fn parse_log_content<H: LogHeader>(
                             source, e
                         );
                     }
+                    stop = Some(LogBreak::TruncatedTail);
                     break;
                 } else {
                     // Non-final malformed line: corruption.
-                    return Err(EngineError::StateFileCorrupted(format!(
-                        "malformed event on line {}: {}",
-                        i + 2,
-                        e
-                    ))
-                    .into());
+                    stop = Some(LogBreak::MalformedEvent);
+                    refusal = Some(
+                        EngineError::StateFileCorrupted(format!(
+                            "malformed event on line {}: {}",
+                            i + 2,
+                            e
+                        ))
+                        .into(),
+                    );
+                    break;
                 }
             }
         }
     }
 
-    Ok((header, events))
+    Ok(LogPrefix {
+        header,
+        events,
+        stop,
+        refusal,
+    })
 }
 
 /// Derive the current state from an event log by replay.

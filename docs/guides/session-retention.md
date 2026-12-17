@@ -24,6 +24,19 @@ It keeps that session only. The rest of its hierarchy is kept or released by
 the rule as before, so a pinned child doesn't keep its parent and a pinned
 parent doesn't keep its children.
 
+A pinned child is still reported as its parent's after its lineage is gone.
+`koto init --parent` writes a parent link, `koto/parent`, into the child it
+creates, naming the parent and the session id its header records, and
+`koto session import` carries it to the copy. A kept parent's terminal tick, a
+same-name replace and `koto workspace prune --root` list a finished pinned
+session as a kept child when a log in the parent's tree records it or its
+parent link names the parent or one of its lineage descendants. A session that
+took the parent's name later, under another id, isn't named. The link is the
+child's own record and keeps nothing: an unpinned session is reported exactly
+as it would be without it. Only `koto init --parent` writes it, so a child
+from `koto session start --parent` or a batch spawn has none, and is reported
+only through its lineage or its parent's log.
+
 A session that raised a question still open keeps its hierarchy too, with
 no expiry, and an answer or pass-up aimed at a question joins its holder to
 that hierarchy. A session holding a person's answer that reads `verified` on
@@ -390,7 +403,7 @@ when it was superseded, before `koto decisions answer` returns, so a harness
 running `koto request watch --session <raiser>` knows to tick. The wake is one
 opaque line with nothing of the question or the answer in it; the raiser's
 next `koto next` reads the answer from the store and reports it in its
-`questions` array. A refused answer and a pass-up ring nothing, and a ring
+`questions` array. A refused answer rings nothing; a question raised, passed up or carried to a session or anchor rings its new addressee instead. A ring
 that fails is one warning on stderr, never a failed answer. The
 [CLI usage guide](cli-usage.md#leg-wakes-and-request-watch) covers the wake
 file and the watch.
@@ -438,6 +451,20 @@ pinned under the local backend has its pin uploaded as its own object at its
 first cloud push. When the bucket can't be checked, a removal keeps the session
 and reports `bucket_unchecked` with `unreachable` or `unparseable`;
 `koto session cleanup` and `koto cancel --cleanup` exit 3.
+
+Every removal deletes the bucket's copy before this host's. A copy that still
+owes the bucket a required object (a state log, template, context key or
+version record it couldn't push) is the only whole copy, so it isn't removed:
+`koto session cleanup` and `koto session prune` refuse it with
+`removal_unconfirmed`, `reason: owed`, exit 3, and nothing is deleted. Run
+`koto session flush <name>`, then the removal again. A delete or listing the
+bucket doesn't confirm keeps this host's copy the same way, with `reason`
+`delete_failed` or `listing_failed`, and a bucket copy whose header can't be
+read to confirm it is this session keeps both with `copy_unreadable`. A last tick that fails to remove its
+session keeps it and reports `"retention": {"retained": true, "reason":
+"removal_unconfirmed"}`, exiting 0. The
+[error code reference](../reference/error-codes.md#removal_unconfirmed-and-session_lookup_failed)
+has the fields.
 
 `koto session import` carries a pin and its release record to the moved copy,
 an unreadable pin included. An anchor's recorded authority never travels. The

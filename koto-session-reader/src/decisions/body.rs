@@ -28,6 +28,26 @@ pub const NEEDS: [&str; 3] = ["decision", "credential", "reserved-step"];
 /// The largest `label` an escalation carries, in bytes.
 pub const MAX_LABEL_BYTES: usize = 128;
 
+/// The kinds of need an escalation's `need_kind` subject field takes. An
+/// escalation with no `need_kind` reads as an `ask`. The field is named
+/// `need_kind`, not `kind`, because the open reads already print a `kind`
+/// meaning the question's lifecycle state.
+pub const NEED_KINDS: [&str; 4] = ["ask", "action", "check", "review"];
+
+/// The closed set of meanings a need's option carries.
+pub const MEANINGS: [&str; 4] = ["confirmed", "declined", "overturned", "done"];
+
+/// The meanings a need of `kind` admits on its options, or `None` for a
+/// kind outside [`NEED_KINDS`].
+pub fn meanings_for(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        "ask" | "review" => Some(&["confirmed", "declined", "overturned"]),
+        "action" => Some(&["done", "declined"]),
+        "check" => Some(&["confirmed", "overturned"]),
+        _ => None,
+    }
+}
+
 /// The closed set of kinds and, for each, its closed set of outcomes (R1).
 pub const KINDS: [(&str, &[&str]); 14] = [
     ("accept", &["accepted", "rejected"]),

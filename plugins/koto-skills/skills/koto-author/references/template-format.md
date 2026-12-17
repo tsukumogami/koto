@@ -737,6 +737,7 @@ Each gate type produces structured output that the engine injects into the evide
 | `request-leg` | `valid` | boolean | Resolved, payload is an object, and every `expect` key carries a listed value (extra keys are fine). |
 | `request-leg` | `payload` | object | The result's payload, or `{}`. Route on keys inside it: `gates.<gate>.payload.<key>`. |
 | `request-leg` | `error` | string | Why the leg couldn't be read; empty on a normal read. |
+| `request-leg` | `promoted_by` | object | Who wrote the result, as koto saw it: `{"harness_id", "anchor", "label": "observed"}`, with `"unknown"` for a value it couldn't read. Present only once the leg has a stamped result. Outside the gate's schema: a `when` clause can't read it and an `override_default` doesn't list it. |
 
 `passed` is not a field name in any gate type. Don't use it in `when` conditions.
 

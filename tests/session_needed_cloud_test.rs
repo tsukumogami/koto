@@ -178,11 +178,15 @@ impl Hosts {
         self.ok(host, dir, &args);
     }
 
-    /// Run the verb on `host` over `path` and return its exit code and line.
-    fn needed(&self, host: u8, path: &Path, cloud: bool) -> (i32, String) {
+    /// Run the verb on `host` over `path`, with `flags`, and return its
+    /// exit code and line.
+    fn needed_with(&self, host: u8, path: &Path, cloud: bool, flags: &[&str]) -> (i32, String) {
+        let mut args = vec!["session", "needed"];
+        args.extend_from_slice(flags);
+        args.push(path.to_str().unwrap());
         let out = self
             .cmd(host, &self.root, cloud)
-            .args(["session", "needed", path.to_str().unwrap()])
+            .args(&args)
             .output()
             .unwrap();
         let code = out.status.code().expect("exit code");
@@ -197,9 +201,13 @@ impl Hosts {
     /// Run the verb on host 1 over `path`, checking it wrote nothing to the
     /// host's koto root and asked the bucket only to list and GET.
     fn needed_read_only(&self, path: &Path) -> (i32, String) {
+        self.needed_read_only_with(path, &[])
+    }
+
+    fn needed_read_only_with(&self, path: &Path, flags: &[&str]) -> (i32, String) {
         let before = store_hash(&self.koto_home(1));
         self.s3.clear_requests();
-        let answer = self.needed(1, path, true);
+        let answer = self.needed_with(1, path, true, flags);
         for r in self.s3.requests() {
             assert_eq!(
                 r.method, "GET",
@@ -254,7 +262,10 @@ fn the_cloud_backend_gives_the_local_answers_from_its_own_store() {
 
     assert_eq!(
         h.needed_read_only(&h.w1),
-        (1, "needed: session v1 is running".to_string())
+        (
+            1,
+            "needed: session v1 has an unfinished run; release it with koto cancel v1".to_string()
+        )
     );
     assert_eq!(
         h.needed_read_only(&h.root.join("a").join("repo-2")),
@@ -343,12 +354,45 @@ fn a_successor_the_bucket_cannot_serve_keeps_the_path() {
         h.needed_read_only(&h.w1),
         (
             1,
-            "needed: session v1 is running, and its successors in the bucket can't be checked"
+            "needed: session v1 has an unfinished run, and its successors in the bucket can't be checked"
                 .to_string()
         )
     );
     h.s3.clear_faults();
     assert_eq!(h.needed_read_only(&h.w1), (0, "not needed".to_string()));
+}
+
+/// Under `--owner-ended` a successor the bucket can't serve still keeps the
+/// path with the same line, while a run the bucket reads as kept here is
+/// released, and neither writes anything.
+#[test]
+fn owner_ended_still_keeps_what_the_bucket_cannot_answer() {
+    let h = Hosts::new();
+    h.init(1, &h.w1, "v1", &[]);
+    let w1 = h.w1.to_str().unwrap().to_string();
+    h.init(
+        2,
+        &h.w2,
+        "v2",
+        &["--continues", "v1", "--continues-from", &w1],
+    );
+
+    let state = format!("{}/v2/koto-v2.state.jsonl", prefix_of(&h.w2));
+    h.s3.fail("GET", &state, 500);
+    let plain = h.needed_read_only(&h.w1);
+    assert_eq!(plain.0, 1, "{}", plain.1);
+    assert_eq!(h.needed_read_only_with(&h.w1, &["--owner-ended"]), plain);
+    h.s3.clear_faults();
+
+    // A run with no successor anywhere: kept without the flag, released
+    // with it.
+    let solo = h.root.join("a").join("repo-2");
+    h.init(1, &solo, "solo", &[]);
+    assert_eq!(h.needed_read_only(&solo).0, 1);
+    assert_eq!(
+        h.needed_read_only_with(&solo, &["--owner-ended"]),
+        (0, "not needed".to_string())
+    );
 }
 
 /// v1 imported into host 2's workspace leaves a copy anchored there that

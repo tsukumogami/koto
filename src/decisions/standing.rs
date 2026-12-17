@@ -143,9 +143,27 @@ struct Got {
     ids: std::cell::RefCell<BTreeMap<String, Option<String>>>,
 }
 
-/// How many bucket listings [`Index::printing`] makes at once, so one read
-/// doesn't send a store's worth of listings together.
+/// How many sessions [`Index::printing`] reads in full at once, so one read
+/// doesn't send a store's worth of listings together. Each such read keeps
+/// its own few requests in flight ([`super::OBJECT_WORKERS`]).
 const SCAN_WORKERS: usize = 16;
+
+/// How many `koto/aimed` listings the sweep of every local session makes at
+/// once. Each is one listing of a usually empty area, and a store with
+/// thousands of sessions lists one per session, so at [`SCAN_WORKERS`] a
+/// distant bucket's round trips added up to most of a minute (koto#954).
+const SWEEP_WORKERS: usize = 64;
+
+/// Set once a read in this process swept every local session's aimed area
+/// because the bucket's index of aimed records isn't marked complete.
+static SWEPT_UNINDEXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a read in this process had to sweep every local session's aimed
+/// area for want of a complete index, so the command can start the
+/// backfill that lets later reads skip the sweep (koto#954).
+pub fn swept_without_index() -> bool {
+    SWEPT_UNINDEXED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Run `jobs` with [`SCAN_WORKERS`] threads at most, returning each result
 /// with its job, in the jobs' order. Each job is one session's bucket read,
@@ -153,40 +171,22 @@ const SCAN_WORKERS: usize = 16;
 /// the bucket hadn't answered for when it passed; when no deadline is armed
 /// that reporting does nothing.
 fn concurrently<J: Sync, R: Send>(jobs: Vec<J>, run: impl Fn(&J) -> R + Sync) -> Vec<(J, R)> {
+    concurrently_by(SCAN_WORKERS, jobs, run)
+}
+
+/// [`concurrently`] with `workers` threads at most.
+fn concurrently_by<J: Sync, R: Send>(
+    workers: usize,
+    jobs: Vec<J>,
+    run: impl Fn(&J) -> R + Sync,
+) -> Vec<(J, R)> {
     crate::read_deadline::sessions_asked(jobs.len());
-    let run = |j: &J| {
+    let results = super::fan_out(&jobs, workers, |j| {
         let r = run(j);
         crate::read_deadline::session_answered();
         r
-    };
-    if jobs.len() <= 1 {
-        return jobs
-            .into_iter()
-            .map(|j| {
-                let r = run(&j);
-                (j, r)
-            })
-            .collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..SCAN_WORKERS.min(jobs.len()) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(job) = jobs.get(i) else { break };
-                let r = run(job);
-                done.lock().unwrap_or_else(|p| p.into_inner()).push((i, r));
-            });
-        }
     });
-    let mut done = done.into_inner().unwrap_or_else(|p| p.into_inner());
-    done.sort_by_key(|(i, _)| *i);
-    let mut results: Vec<Option<R>> = done.into_iter().map(|(_, r)| Some(r)).collect();
-    jobs.into_iter()
-        .zip(results.iter_mut())
-        .map(|(j, r)| (j, r.take().expect("every job ran")))
-        .collect()
+    jobs.into_iter().zip(results).collect()
 }
 
 impl Index {
@@ -355,13 +355,15 @@ impl Index {
                 // those are listed; otherwise every local session is.
                 if !Self::read_index(cloud, &local, &mut got, &asked.targets) {
                     got.swept = true;
+                    SWEPT_UNINDEXED.store(true, std::sync::atomic::Ordering::Relaxed);
                     let jobs: Vec<String> = local
                         .iter()
                         .filter(|s| !got.full.contains_key(*s) && !got.aimed.contains_key(*s))
                         .cloned()
                         .collect();
-                    let listed =
-                        concurrently(jobs, |s| cloud.area_objects(s, AIMED_AREA).map_err(fail));
+                    let listed = concurrently_by(SWEEP_WORKERS, jobs, |s| {
+                        cloud.area_objects(s, AIMED_AREA).map_err(fail)
+                    });
                     got.aimed.extend(listed);
                 }
             }
@@ -648,6 +650,19 @@ impl Index {
             if body.subject.contains_key("packet") {
                 out["prompt_header"] = json!(super::prompt::tag(&super::questions::identity(body)));
             }
+        }
+        if super::questions::is_question(body) {
+            super::questions::add_need_fields(&mut out, body);
+        }
+        if body.kind == "answer" {
+            for f in ["option", "meaning"] {
+                if let Some(v) = body.subject.get(f) {
+                    out[f] = v.clone();
+                }
+            }
+        }
+        if let Some(p) = &body.prompt {
+            out["evidence"] = json!(p.evidence());
         }
         if body.prompt.is_some() {
             // The stored mark reads verified only in the session directory

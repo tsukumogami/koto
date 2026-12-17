@@ -23,6 +23,10 @@
 #                              SHA-256 in tests/fixtures/koto-v0.23.0.sha256
 #                              (the release's checksums.txt).
 #
+# `install` retries a failed fetch or checksum check through retry_download
+# (.github/actions/ci-download/retry-download.sh), so the job log names the
+# download (tool `koto`, the version) when every attempt fails.
+#
 # Needs RUNNER_TEMP, curl and sha256sum. Exit codes: 0 done; 1 a download, a
 # checksum or the version check failed; 2 usage.
 set -euo pipefail
@@ -75,22 +79,38 @@ case "$action" in
       exit 1
     fi
     mkdir -p "$dir/bin"
+    # Each fetch, its checksum check and the install run as one attempt of
+    # retry_download (.github/actions/ci-download/retry-download.sh): up to 3
+    # attempts, a mismatch counting as a failed attempt. The attempt runs as
+    # an `if` condition, where `set -e` doesn't apply, so every step that must
+    # not pass ends in `|| return 1`, and none `exit`s past the retry. When
+    # every attempt fails the script exits 1, as before.
+    # shellcheck source=SCRIPTDIR/../../.github/actions/ci-download/retry-download.sh
+    . "$(dirname "${BASH_SOURCE[0]}")/../../.github/actions/ci-download/retry-download.sh"
     if [ -n "$installer_commit" ]; then
       installer="$dir/install.sh"
-      curl -fsSL -o "$installer" \
-        "https://raw.githubusercontent.com/tsukumogami/koto/${installer_commit}/install.sh"
-      if ! echo "${INSTALLER_SHA256}  ${installer}" | sha256sum -c -; then
-        echo "::error::install.sh at ${installer_commit} does not match the recorded SHA-256"
-        exit 1
-      fi
-      KOTO_INSTALL_DIR="$dir" bash "$installer" --version="$version" --no-modify-path
+      install_through_installer() {
+        rm -f "$installer"
+        curl -fsSL -o "$installer" \
+          "https://raw.githubusercontent.com/tsukumogami/koto/${installer_commit}/install.sh" || return 1
+        if ! echo "${INSTALLER_SHA256}  ${installer}" | sha256sum -c -; then
+          echo "::error::install.sh at ${installer_commit} does not match the recorded SHA-256"
+          return 1
+        fi
+        KOTO_INSTALL_DIR="$dir" bash "$installer" --version="$version" --no-modify-path || return 1
+      }
+      retry_download koto "$version" install_through_installer || exit 1
     else
-      curl -fsSL -o "$dir/koto-linux-amd64" \
-        "https://github.com/tsukumogami/koto/releases/download/$version/koto-linux-amd64"
       grep ' koto-linux-amd64$' "tests/fixtures/koto-$version.sha256" >"$dir/expected.sha256"
-      (cd "$dir" && sha256sum -c expected.sha256)
-      mv "$dir/koto-linux-amd64" "$bin"
-      chmod +x "$bin"
+      install_release_binary() {
+        rm -f "$dir/koto-linux-amd64"
+        curl -fsSL -o "$dir/koto-linux-amd64" \
+          "https://github.com/tsukumogami/koto/releases/download/$version/koto-linux-amd64" || return 1
+        (cd "$dir" && sha256sum -c expected.sha256) || return 1
+        mv "$dir/koto-linux-amd64" "$bin" || return 1
+        chmod +x "$bin" || return 1
+      }
+      retry_download koto "$version" install_release_binary || exit 1
     fi
     check_version
     ;;

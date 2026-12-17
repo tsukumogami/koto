@@ -63,7 +63,16 @@ pub struct PathResolution {
 /// cloud-sync layer attaches to state files (Decision 12 Q5), so a
 /// session migrated between machines surfaces matching IDs across the
 /// `sync_status` and `StaleTemplateSourceDir` channels.
+///
+/// Worked out once per process: `koto session list` asks once per session,
+/// and reading the file again for each of thousands of sessions bought
+/// nothing (koto#938).
 pub(crate) fn current_machine_id() -> Option<String> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(read_machine_id).clone()
+}
+
+fn read_machine_id() -> Option<String> {
     if let Ok(id) = std::fs::read_to_string("/etc/machine-id") {
         let trimmed = id.trim();
         if !trimmed.is_empty() {

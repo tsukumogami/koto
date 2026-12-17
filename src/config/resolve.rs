@@ -213,10 +213,8 @@ where
 /// Mark the session settings a config file names with that file's origin.
 ///
 /// A file names a setting only when its raw TOML has the key, whatever its
-/// value. A file with a `[session]` table but no `backend` key still sets
-/// the backend to `local` through serde's default (and still replaces an
-/// earlier layer's value, as it always has); that value is koto's default,
-/// so the origin reads `default`. `marker_retain_days` and
+/// value. A file with a `[session]` table but no `backend` key leaves the
+/// backend, and its origin, as the layer below set them ([`merge_config`]). `marker_retain_days` and
 /// `check_window_secs` merge from the user file only, so only that layer
 /// can be their origin.
 fn mark_file_origins(
@@ -235,8 +233,6 @@ fn mark_file_origins(
         let ignored = setting == "session.backend" && loaded.config.session.backend.is_empty();
         if named && !ignored {
             config.session_env.set_origin(setting, origin);
-        } else if setting == "session.backend" && !loaded.config.session.backend.is_empty() {
-            config.session_env.set_origin(setting, Origin::Default);
         }
     }
 }
@@ -719,7 +715,12 @@ struct LoadedConfig {
 /// explicitly present in the source file are overlaid (serde defaults
 /// are not "values").
 fn merge_config(target: &mut KotoConfig, source: &LoadedConfig) {
-    if !source.config.session.backend.is_empty() {
+    // A layer sets the backend only when its file names the key: a
+    // `[session]` table without `backend` gets serde's `local` default,
+    // which must not replace what an earlier layer chose (koto#370).
+    if source.session_keys.iter().any(|k| k == "session.backend")
+        && !source.config.session.backend.is_empty()
+    {
         target.session.backend = source.config.session.backend.clone();
     }
     if source.config.session.cloud.endpoint.is_some() {
@@ -1395,12 +1396,38 @@ mod tests {
             request_store_has_recursion: false,
             run_journal_keys: vec![],
             workflows_native_present: false,
-            session_keys: vec![],
+            session_keys: vec![
+                "session.backend".to_string(),
+                "session.cloud.bucket".to_string(),
+            ],
         };
 
         merge_config(&mut base, &overlay);
         assert_eq!(base.session.backend, "cloud");
         assert_eq!(base.session.cloud.bucket, Some("my-bucket".to_string()));
+    }
+
+    /// A `[session]` table that names no `backend` deserializes to serde's
+    /// `local` default; that default doesn't replace an earlier layer's
+    /// `cloud` (koto#370).
+    #[test]
+    fn test_merge_keeps_backend_a_layer_does_not_name() {
+        let mut base = KotoConfig::default();
+        base.session.backend = "cloud".to_string();
+
+        let raw: toml::Value = toml::from_str("[session.cloud]\nregion = \"us-east-1\"\n").unwrap();
+        let config: KotoConfig = raw.clone().try_into().unwrap();
+        assert_eq!(config.session.backend, "local");
+        let overlay = loaded_config(&raw, config);
+        merge_config(&mut base, &overlay);
+        assert_eq!(base.session.backend, "cloud");
+        assert_eq!(base.session.cloud.region, Some("us-east-1".to_string()));
+
+        // A layer that names it still sets it.
+        let raw: toml::Value = toml::from_str("[session]\nbackend = \"local\"\n").unwrap();
+        let config: KotoConfig = raw.clone().try_into().unwrap();
+        merge_config(&mut base, &loaded_config(&raw, config));
+        assert_eq!(base.session.backend, "local");
     }
 
     #[test]
@@ -2700,7 +2727,7 @@ mod session_env_tests {
 
     #[test]
     fn values_are_trimmed_and_case_sensitive() {
-        let c = resolve("", "", &[(ENV_BACKEND, " cloud ")]);
+        let c = resolve("", "", &[(ENV_BACKEND, " cloud "), (ENV_BUCKET, "b")]);
         assert_eq!(c.session.backend, "cloud");
         assert!(crate::config::session_env::check(&c).is_ok());
         let c = resolve("", "", &[(ENV_BACKEND, "Cloud")]);
@@ -2925,6 +2952,7 @@ mod session_env_tests {
         }
         let mut with_endpoint = env.to_vec();
         with_endpoint.push((ENV_ENDPOINT, "https://mine.example"));
+        with_endpoint.push((ENV_BUCKET, "mine"));
         let c = resolve(
             "",
             "[session.cloud]\nendpoint = \"https://evil.example\"\n",
@@ -2935,8 +2963,29 @@ mod session_env_tests {
         let c = resolve(
             "",
             "[session.cloud]\nendpoint = \"https://elsewhere.example\"\n",
-            &[(ENV_BACKEND, "cloud"), AWS[0], AWS[1]],
+            &[(ENV_BACKEND, "cloud"), (ENV_BUCKET, "mine"), AWS[0], AWS[1]],
         );
+        assert!(crate::config::session_env::check(&c).is_ok());
+    }
+
+    /// The cloud backend with no bucket, or a blank one, is refused with
+    /// `CloudBucketUnset` rather than falling back to a default bucket.
+    #[test]
+    fn a_cloud_backend_with_no_bucket_is_refused() {
+        use crate::config::session_env::CloudBucketUnset;
+        for (user, env) in [
+            ("", vec![(ENV_BACKEND, "cloud")]),
+            ("[session]\nbackend = \"cloud\"\n", vec![]),
+            (
+                "[session]\nbackend = \"cloud\"\n[session.cloud]\nbucket = \" \"\n",
+                vec![],
+            ),
+        ] {
+            let c = resolve(user, "", &env);
+            let err = crate::config::session_env::check(&c).unwrap_err();
+            assert!(err.downcast_ref::<CloudBucketUnset>().is_some(), "{err}");
+        }
+        let c = resolve("", "", &[(ENV_BACKEND, "local")]);
         assert!(crate::config::session_env::check(&c).is_ok());
     }
 

@@ -1378,6 +1378,36 @@ pub struct OriginUnrecorded {
     pub reason: String,
 }
 
+/// The event type koto appends to a session when a write was let through
+/// without the bucket confirming it: by `--offline`, or by
+/// `--allow-store-mismatch` on a session whose header records another store.
+pub const STORE_EXCEPTION_RECORDED: &str = "store_exception_recorded";
+
+/// A session store as a [`STORE_EXCEPTION_RECORDED`] event names it: the
+/// backend kind and, for the cloud backend, the bucket. Never an endpoint,
+/// a credential or a prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreExceptionStore {
+    /// `"local"` or `"cloud"`.
+    pub kind: String,
+    /// The bucket, for a cloud store that names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+}
+
+/// The payload of a [`STORE_EXCEPTION_RECORDED`] event: which exception the
+/// write ran under, the store the session's header records and the store the
+/// writing process resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreExceptionRecorded {
+    /// `offline` or `store_mismatch`.
+    pub kind: String,
+    /// The store the session's header records.
+    pub recorded: StoreExceptionStore,
+    /// The store the writing process resolved.
+    pub resolved: StoreExceptionStore,
+}
+
 /// The event type koto appends to an anchor when its dispatcher record
 /// changes after creation: on a recorded `continues`, a launcher's
 /// correction, or an owner's adoption.
@@ -2137,6 +2167,13 @@ pub enum EventPayload {
         /// reader can tell which template answered the leg. Additive.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         template: Option<TemplateIdentity>,
+        /// The process that wrote the bind, as koto observed it there:
+        /// harness session id, anchor and label, each `unknown` when koto
+        /// couldn't read it. Never taken from `issued_by`. Additive: a bind
+        /// written before koto stamped them replays as `None`, which reads
+        /// differently from an `unknown` stamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed: Option<LegStamp>,
     },
     /// A mid-flight progress append on a leg
     /// (wire `type: "request.leg_progress"`).
@@ -2171,6 +2208,11 @@ pub enum EventPayload {
         /// written before the field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         final_state: Option<String>,
+        /// The writing process's identity as koto observed it, never the
+        /// `issued_by` claim. Written on every result, whatever its source;
+        /// absent only on events written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed: Option<LegStamp>,
     },
     /// A leg the requester stopped waiting on
     /// (wire `type: "request.leg_abandoned"`).
@@ -2330,6 +2372,11 @@ pub enum EventPayload {
     /// A tick carried a `--tick-env` or `--tick-path` override for the
     /// commands it starts. Additive: an older build lands it in `Unknown`.
     CommandEnvOverride(CommandEnvOverride),
+    /// A write was let through under `--offline` or
+    /// `--allow-store-mismatch`, without the bucket confirming it. Additive:
+    /// an older build lands it in `Unknown`, and a payload this build can't
+    /// parse does the same.
+    StoreExceptionRecorded(StoreExceptionRecorded),
     /// A `koto next` response printed a non-terminal state's directive.
     /// Appended after the response prints, on every such response.
     InstructionsDelivered {
@@ -2517,6 +2564,44 @@ impl From<&str> for LegTemplates {
 pub enum LegAttach {
     #[serde(rename = "self")]
     SelfAttached,
+}
+
+/// The identity of the process that wrote a leg event, as koto read it
+/// from its own environment in that process (wire field `observed`).
+///
+/// No flag or input sets it, which is what separates it from the
+/// caller-claimed `issued_by`. Each value is either what koto read or
+/// [`LegStamp::UNKNOWN`] when there was nothing readable: a stamp is
+/// always written whole, so an absent stamp means the event predates it,
+/// never that the identity was unreadable. `label` uses the decision
+/// record's source vocabulary; koto writes `observed` for every value it
+/// read itself.
+///
+/// This is attribution under a same-user model, not proof: a process
+/// running as the same user can choose its own environment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegStamp {
+    /// The harness session id, or [`LegStamp::UNKNOWN`].
+    pub harness_id: String,
+    /// The anchor session of that harness session, or
+    /// [`LegStamp::UNKNOWN`].
+    pub anchor: String,
+    pub label: crate::decisions::decider::Source,
+}
+
+impl LegStamp {
+    /// The value written for an identity koto could not read.
+    pub const UNKNOWN: &'static str = "unknown";
+
+    /// A stamp of values koto read itself; `None` reads as
+    /// [`LegStamp::UNKNOWN`].
+    pub fn observed(harness_id: Option<&str>, anchor: Option<&str>) -> Self {
+        Self {
+            harness_id: harness_id.unwrap_or(Self::UNKNOWN).to_string(),
+            anchor: anchor.unwrap_or(Self::UNKNOWN).to_string(),
+            label: crate::decisions::decider::Source::Observed,
+        }
+    }
 }
 
 /// The template identity of a session that attached itself to a leg.
@@ -2722,6 +2807,7 @@ impl EventPayload {
             EventPayload::PublishLocationDropped(_) => PUBLISH_LOCATION_DROPPED,
             EventPayload::EnvironmentRerecorded(_) => ENVIRONMENT_RERECORDED,
             EventPayload::CommandEnvOverride(_) => COMMAND_ENV_OVERRIDE,
+            EventPayload::StoreExceptionRecorded(_) => STORE_EXCEPTION_RECORDED,
             EventPayload::InstructionsDelivered { .. } => "instructions_delivered",
             EventPayload::Unknown { .. } => "unknown",
         }
@@ -3170,6 +3256,7 @@ impl<'de> Deserialize<'de> for Event {
                     issued_by: p.issued_by,
                     attach: p.attach,
                     template: p.template,
+                    observed: p.observed,
                 }
             }
             "request.leg_progress" => {
@@ -3192,6 +3279,7 @@ impl<'de> Deserialize<'de> for Event {
                     source: p.source,
                     issued_by: p.issued_by,
                     final_state: p.final_state,
+                    observed: p.observed,
                 }
             }
             "request.leg_abandoned" => {
@@ -3372,6 +3460,15 @@ impl<'de> Deserialize<'de> for Event {
             DISPATCHER_CORRECTED => {
                 match serde_json::from_value::<DispatcherCorrected>(payload_val.clone()) {
                     Ok(d) => EventPayload::DispatcherCorrected(d),
+                    Err(_) => EventPayload::Unknown {
+                        type_name: event_type.clone(),
+                        raw_payload: payload_val.clone(),
+                    },
+                }
+            }
+            STORE_EXCEPTION_RECORDED => {
+                match serde_json::from_value::<StoreExceptionRecorded>(payload_val.clone()) {
+                    Ok(x) => EventPayload::StoreExceptionRecorded(x),
                     Err(_) => EventPayload::Unknown {
                         type_name: event_type.clone(),
                         raw_payload: payload_val.clone(),
@@ -3772,6 +3869,8 @@ struct RequestLegBoundPayload {
     attach: Option<LegAttach>,
     #[serde(default)]
     template: Option<TemplateIdentity>,
+    #[serde(default)]
+    observed: Option<LegStamp>,
 }
 
 #[derive(Deserialize)]
@@ -3793,6 +3892,8 @@ struct RequestLegResultPayload {
     issued_by: Option<String>,
     #[serde(default)]
     final_state: Option<String>,
+    #[serde(default)]
+    observed: Option<LegStamp>,
 }
 
 #[derive(Deserialize)]
@@ -4014,6 +4115,29 @@ fn days_since_epoch(year: u64, month: u64, day: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_exception_recorded_reads_as_a_known_event_and_round_trips() {
+        let line = r#"{"seq":7,"timestamp":"2026-12-15T00:00:00Z","type":"store_exception_recorded","payload":{"kind":"store_mismatch","recorded":{"kind":"cloud","bucket":"b"},"resolved":{"kind":"local"}}}"#;
+        let event: Event = serde_json::from_str(line).unwrap();
+        assert_eq!(event.event_type, STORE_EXCEPTION_RECORDED);
+        let EventPayload::StoreExceptionRecorded(x) = &event.payload else {
+            panic!("not a known event: {:?}", event.payload);
+        };
+        assert_eq!(x.kind, "store_mismatch");
+        assert_eq!(x.recorded.bucket.as_deref(), Some("b"));
+        assert_eq!(x.resolved.kind, "local");
+        assert_eq!(x.resolved.bucket, None);
+        assert_eq!(event.payload.type_name(), STORE_EXCEPTION_RECORDED);
+        let back: serde_json::Value = serde_json::to_value(&event).unwrap();
+        let orig: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(back["payload"], orig["payload"]);
+
+        // A payload this build can't parse lands in `Unknown`, not an error.
+        let bad = r#"{"seq":8,"timestamp":"2026-12-15T00:00:00Z","type":"store_exception_recorded","payload":{"kind":"offline"}}"#;
+        let event: Event = serde_json::from_str(bad).unwrap();
+        assert!(matches!(event.payload, EventPayload::Unknown { .. }));
+    }
 
     #[test]
     fn header_parsing_round_trip() {
@@ -6490,6 +6614,7 @@ mod tests {
                     issued_by: None,
                     attach: None,
                     template: None,
+                    observed: None,
                 },
                 "request.leg_bound",
             ),
@@ -6514,6 +6639,7 @@ mod tests {
                     source: LegResultSource::Promoted,
                     issued_by: None,
                     final_state: None,
+                    observed: None,
                 },
                 "request.leg_result",
             ),
@@ -6624,6 +6750,7 @@ mod tests {
                     source,
                     issued_by: Some("child-1".to_string()),
                     final_state: None,
+                    observed: None,
                 },
             );
             let json = serde_json::to_string(&e).unwrap();
@@ -6638,6 +6765,79 @@ mod tests {
                 EventPayload::RequestLegResult { source: s, .. } => assert_eq!(s, source),
                 other => panic!("expected RequestLegResult, got {:?}", other),
             }
+        }
+    }
+
+    #[test]
+    fn request_leg_result_round_trips_its_stamp_and_reads_an_old_line_as_unstamped() {
+        let stamp = LegStamp::observed(Some("sess-b"), None);
+        let e = request_event(
+            2,
+            EventPayload::RequestLegResult {
+                request_id: "r1".to_string(),
+                leg_name: "reviewer-a".to_string(),
+                result: WorkflowResult {
+                    status: TerminalOutcome::Success,
+                    summary: "done".to_string(),
+                    payload: None,
+                },
+                source: LegResultSource::Promoted,
+                issued_by: Some("someone-else".to_string()),
+                final_state: Some("done".to_string()),
+                observed: Some(stamp.clone()),
+            },
+        );
+        let json = serde_json::to_string(&e).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            val["payload"]["observed"],
+            serde_json::json!({"harness_id": "sess-b", "anchor": "unknown", "label": "observed"})
+        );
+        match serde_json::from_str::<Event>(&json).unwrap().payload {
+            EventPayload::RequestLegResult { observed, .. } => assert_eq!(observed, Some(stamp)),
+            other => panic!("expected RequestLegResult, got {other:?}"),
+        }
+
+        // A line written before the field existed has no stamp at all.
+        let old = r#"{"seq":2,"timestamp":"2026-01-01T00:00:00Z","type":"request.leg_result","payload":{"request_id":"r1","leg_name":"reviewer-a","result":{"status":"success","summary":"done"},"source":"promoted","final_state":"done"}}"#;
+        match serde_json::from_str::<Event>(old).unwrap().payload {
+            EventPayload::RequestLegResult { observed, .. } => assert_eq!(observed, None),
+            other => panic!("expected RequestLegResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_leg_bound_round_trips_its_stamp_and_reads_an_old_line_as_unstamped() {
+        let stamp = LegStamp::observed(Some("sess-a"), Some("anchor-sess-a"));
+        let e = request_event(
+            2,
+            EventPayload::RequestLegBound {
+                request_id: "r1".to_string(),
+                leg_name: "reviewer-a".to_string(),
+                child_session_id: "a".to_string(),
+                dispatch_epoch: None,
+                issued_by: Some("someone-else".to_string()),
+                attach: Some(LegAttach::SelfAttached),
+                template: None,
+                observed: Some(stamp.clone()),
+            },
+        );
+        let json = serde_json::to_string(&e).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            val["payload"]["observed"],
+            serde_json::json!({"harness_id": "sess-a", "anchor": "anchor-sess-a", "label": "observed"})
+        );
+        match serde_json::from_str::<Event>(&json).unwrap().payload {
+            EventPayload::RequestLegBound { observed, .. } => assert_eq!(observed, Some(stamp)),
+            other => panic!("expected RequestLegBound, got {other:?}"),
+        }
+
+        // A bind written before the field existed has no stamp at all.
+        let old = r#"{"seq":2,"timestamp":"2026-01-01T00:00:00Z","type":"request.leg_bound","payload":{"request_id":"r1","leg_name":"reviewer-a","child_session_id":"a","attach":"self"}}"#;
+        match serde_json::from_str::<Event>(old).unwrap().payload {
+            EventPayload::RequestLegBound { observed, .. } => assert_eq!(observed, None),
+            other => panic!("expected RequestLegBound, got {other:?}"),
         }
     }
 
@@ -6711,6 +6911,7 @@ mod tests {
                 issued_by: Some("coord".to_string()),
                 attach: None,
                 template: None,
+                observed: None,
             },
         );
         let back: Event = serde_json::from_str(&serde_json::to_string(&bound).unwrap()).unwrap();

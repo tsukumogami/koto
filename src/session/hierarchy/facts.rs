@@ -89,24 +89,37 @@ struct AimedBody {
 /// `readdress` (the two that join a hierarchy). Anything else, or a file
 /// that can't be read as a decision, joins nothing.
 pub(crate) fn aimed_kind(path: &Path) -> Option<String> {
+    aimed_body_kind(path).filter(|k| joins_hierarchy(k))
+}
+
+/// Whether an aimed decision of `kind` joins a hierarchy: an `answer` or a
+/// `readdress`.
+fn joins_hierarchy(kind: &str) -> bool {
+    matches!(kind, "answer" | "readdress")
+}
+
+/// The kind of the aimed decision at `path`, whatever it is, or `None` for
+/// a file that can't be read as a decision.
+fn aimed_body_kind(path: &Path) -> Option<String> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() && meta.len() <= MAX_AIMED_BODY_BYTES => {}
         _ => return None,
     }
     let bytes = fs::read(path).ok()?;
     let body: AimedBody = serde_json::from_slice(&bytes).ok()?;
-    matches!(body.kind.as_str(), "answer" | "readdress").then_some(body.kind)
+    Some(body.kind)
 }
 
-/// The aimed fact a file under `ctx/koto/` at context key `key` makes.
-fn aimed_fact(key: &str, path: &Path) -> Option<AimedFact> {
+/// The aimed fact a file under `ctx/koto/` at context key `key`, holding
+/// an aimed decision of `kind`, makes.
+fn aimed_fact(key: &str, kind: &str) -> Option<AimedFact> {
     let (target, _id) = key.strip_prefix(AIMED_PREFIX)?.split_once('/')?;
-    if !crate::decisions::store::is_target_id(target) {
+    if !crate::decisions::store::is_target_id(target) || !joins_hierarchy(kind) {
         return None;
     }
     Some(AimedFact {
         target_id: target.to_string(),
-        kind: aimed_kind(path)?,
+        kind: kind.to_string(),
     })
 }
 
@@ -157,6 +170,10 @@ pub struct SessionFacts {
     /// the file is: the targets this session holds any record aimed at,
     /// so a read of one target's records reads only their holders.
     pub aimed_targets: BTreeSet<String>,
+    /// Whether the session holds a `carried` decision under `koto/aimed/`:
+    /// a carry whose standing may rest on a supersede hop, which prune asks
+    /// about only when some session holds one.
+    pub holds_carry: bool,
     /// Whether the session holds any file under `koto/decisions/`, so it
     /// may have raised a question the retention engine must ask about.
     pub holds_decisions: bool,
@@ -468,8 +485,16 @@ impl SessionFacts {
                 .and_then(|r| r.split_once('/'))
             {
                 self.aimed_targets.insert(target.to_string());
+            } else {
+                continue;
             }
-            if let Some(fact) = aimed_fact(key, path) {
+            let Some(kind) = aimed_body_kind(path) else {
+                continue;
+            };
+            if kind == "carried" {
+                self.holds_carry = true;
+            }
+            if let Some(fact) = aimed_fact(key, &kind) {
                 self.aimed.push(fact);
             }
         }

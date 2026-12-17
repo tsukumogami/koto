@@ -8048,6 +8048,7 @@ mod tests {
                     },
                     issued_by: None,
                     timestamp: TS.to_string(),
+                    observed: crate::engine::types::LegStamp::observed(None, None),
                 },
             )
             .unwrap();
@@ -8065,6 +8066,7 @@ mod tests {
                     issued_by: None,
                     timestamp: TS.to_string(),
                     final_state: Some("done".to_string()),
+                    observed: crate::engine::types::LegStamp::observed(None, None),
                 },
             )
             .unwrap();

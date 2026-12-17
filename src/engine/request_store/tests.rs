@@ -66,6 +66,7 @@ fn resolve(root: &Path, id: &ValidatedRequestId, leg: &str, summary: &str) -> Ap
             issued_by: Some("coord-a".to_string()),
             timestamp: ts(3),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("resolve must succeed")
@@ -553,6 +554,7 @@ fn a_second_result_on_a_resolved_leg_is_rejected() {
             issued_by: None,
             timestamp: ts(7),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect_err("a second result must be rejected");
@@ -600,6 +602,7 @@ fn a_result_on_an_abandoned_leg_is_rejected_distinctly() {
             issued_by: None,
             timestamp: ts(7),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect_err("a result on an abandoned leg must be rejected");
@@ -622,6 +625,7 @@ fn rebinding_to_the_same_child_is_a_no_op_success() {
         dispatch_epoch: Some(3),
         issued_by: None,
         timestamp: ts(2),
+        observed: LegStamp::observed(None, None),
     };
 
     let first = bind_leg(root, &id, &bind).expect("first bind");
@@ -653,6 +657,7 @@ fn rebinding_to_a_different_child_is_rejected() {
             dispatch_epoch: Some(1),
             issued_by: None,
             timestamp: ts(2),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("first bind");
@@ -666,6 +671,7 @@ fn rebinding_to_a_different_child_is_rejected() {
             dispatch_epoch: Some(1),
             issued_by: None,
             timestamp: ts(3),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect_err("a conflicting rebind must be rejected");
@@ -1063,6 +1069,7 @@ fn two_simultaneous_resolves_of_one_leg_leave_exactly_one_winner() {
                             issued_by: None,
                             timestamp: ts(3),
                             final_state: None,
+                            observed: LegStamp::observed(None, None),
                         },
                     )
                 })
@@ -1130,6 +1137,7 @@ fn an_identical_resolve_retry_is_not_a_spurious_second_result_rejection() {
         issued_by: None,
         timestamp: ts(3),
         final_state: None,
+        observed: LegStamp::observed(None, None),
     };
 
     record_result(root, &id, &payload).expect("first");
@@ -1139,6 +1147,38 @@ fn an_identical_resolve_retry_is_not_a_spurious_second_result_rejection() {
 
     let view = read_view(root, &id).expect("read");
     assert_eq!(view.revision, 2, "one event, not two");
+}
+
+#[test]
+fn a_retry_stamped_by_another_process_keeps_the_first_result_and_its_stamp() {
+    // The stamp says who wrote a result, not what it is, so the same
+    // result retried from a different process replays like any retry:
+    // nothing is refused, nothing new is written, and the leg keeps the
+    // first writer's stamp.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    let first = LegResult {
+        leg_name: "reviewer-a".to_string(),
+        result: result("the answer"),
+        source: LegResultSource::Promoted,
+        issued_by: None,
+        timestamp: ts(3),
+        final_state: Some("done".to_string()),
+        observed: LegStamp::observed(Some("sess-b"), Some("anchor-sess-b")),
+    };
+    record_result(root, &id, &first).expect("first");
+
+    let mut retry = first.clone();
+    retry.observed = LegStamp::observed(Some("sess-c"), None);
+    let replay = record_result(root, &id, &retry)
+        .expect("a retry from another process must replay, not be refused");
+    assert!(!replay.written, "a replay writes nothing");
+
+    let view = read_view(root, &id).expect("read");
+    assert_eq!(view.revision, 2, "one result event, not two");
+    let leg = view.leg("reviewer-a").expect("leg");
+    assert_eq!(leg.promoted_by.as_ref().unwrap().harness_id, "sess-b");
 }
 
 #[test]
@@ -1769,6 +1809,7 @@ fn attach_req(session: AttachingSession) -> AttachLeg {
         session,
         issued_by: None,
         timestamp: ts(2),
+        observed: LegStamp::observed(None, None),
     }
 }
 
@@ -1922,6 +1963,7 @@ fn the_bound_child_check_is_made_under_the_lock() {
             dispatch_epoch: Some(0),
             issued_by: None,
             timestamp: ts(1),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("bind");
@@ -2074,6 +2116,7 @@ fn the_fenced_writes_are_refused_on_a_self_attached_leg_inside_the_store() {
             issued_by: None,
             timestamp: ts(3),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .unwrap_err();
@@ -2122,6 +2165,7 @@ fn the_fenced_writes_are_refused_on_a_self_attached_leg_inside_the_store() {
             issued_by: None,
             timestamp: ts(4),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("promotion onto a self-attached leg");
@@ -2162,6 +2206,7 @@ fn refusal(reason: &str) -> LegRefusal {
         },
         issued_by: None,
         timestamp: ts(5),
+        observed: LegStamp::observed(None, None),
     }
 }
 
@@ -2215,6 +2260,7 @@ fn a_refusal_is_rejected_on_a_bound_resolved_abandoned_or_closed_leg() {
             issued_by: None,
             timestamp: ts(3),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("resolve");
@@ -2276,6 +2322,7 @@ fn record_result_cannot_write_the_refused_source() {
             issued_by: None,
             timestamp: ts(3),
             final_state: None,
+            observed: LegStamp::observed(None, None),
         },
     )
     .unwrap_err();
@@ -2331,6 +2378,7 @@ fn a_pre_attach_bind_event_replays_with_no_attach_or_identity() {
             dispatch_epoch: Some(0),
             issued_by: None,
             timestamp: ts(1),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("bind");
@@ -2410,6 +2458,7 @@ fn every_disposition_write_rings_before_it_returns() {
             issued_by: None,
             timestamp: ts(3),
             final_state: Some("done".to_string()),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("promoted result");
@@ -2460,6 +2509,7 @@ fn creating_binding_and_progress_do_not_ring() {
             dispatch_epoch: Some(1),
             issued_by: None,
             timestamp: ts(2),
+            observed: LegStamp::observed(None, None),
         },
     )
     .expect("bind");
@@ -2516,4 +2566,408 @@ fn an_unwritable_wakes_directory_does_not_fail_the_write() {
         view.leg("reviewer-a").unwrap().disposition,
         LegDisposition::Resolved
     );
+}
+
+// ===== koto#930: the observed stamp on a leg result =====
+
+fn observed(harness: Option<&str>, anchor: Option<&str>) -> crate::decisions::decider::Observed {
+    crate::decisions::decider::Observed {
+        harness: harness.map(str::to_string),
+        anchor: anchor.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_stamp_carries_the_known_id_and_its_own_anchor() {
+    let s = leg_stamp(&observed(Some("sess-b"), Some("anchor-sess-b")));
+    assert_eq!(s.harness_id, "sess-b");
+    assert_eq!(s.anchor, "anchor-sess-b");
+    assert_eq!(s.label, crate::decisions::decider::Source::Observed);
+    // A successor in the same family still belongs to the session.
+    let s = leg_stamp(&observed(Some("sess-b"), Some("anchor-sess-b-s2")));
+    assert_eq!(s.anchor, "anchor-sess-b-s2");
+}
+
+#[test]
+fn an_anchor_from_another_family_reads_unknown() {
+    // An anchor variable left in the shell from session A never pairs
+    // with session B's id.
+    let s = leg_stamp(&observed(Some("sess-b"), Some("anchor-sess-a")));
+    assert_eq!(s.harness_id, "sess-b");
+    assert_eq!(s.anchor, LegStamp::UNKNOWN);
+}
+
+#[test]
+fn an_unknown_id_makes_the_anchor_unknown_too() {
+    let s = leg_stamp(&observed(None, Some("anchor-sess-a")));
+    assert_eq!(s.harness_id, LegStamp::UNKNOWN);
+    assert_eq!(s.anchor, LegStamp::UNKNOWN);
+    let s = leg_stamp(&observed(None, None));
+    assert_eq!(
+        (s.harness_id.as_str(), s.anchor.as_str()),
+        ("unknown", "unknown")
+    );
+}
+
+#[test]
+fn every_result_path_puts_its_stamp_on_the_view() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    let stamp = LegStamp::observed(Some("sess-b"), Some("anchor-sess-b"));
+    record_result(
+        root,
+        &id,
+        &LegResult {
+            leg_name: "reviewer-a".to_string(),
+            result: result("explicit"),
+            source: LegResultSource::Explicit,
+            issued_by: Some("someone-else".to_string()),
+            timestamp: ts(3),
+            final_state: None,
+            observed: stamp.clone(),
+        },
+    )
+    .expect("record");
+    let mut refusal = refusal("var_mismatch");
+    refusal.leg_name = "reviewer-b".to_string();
+    refusal.observed = LegStamp::observed(Some("sess-c"), None);
+    record_refusal(root, &id, &refusal).expect("refusal");
+
+    let view = read_view(root, &id).expect("view");
+    let a = view.leg("reviewer-a").unwrap();
+    // The stamp names the writing process, never the issued_by claim.
+    assert_eq!(a.promoted_by.as_ref(), Some(&stamp));
+    let b = view.leg("reviewer-b").unwrap();
+    assert_eq!(b.promoted_by.as_ref().unwrap().harness_id, "sess-c");
+    assert_eq!(b.promoted_by.as_ref().unwrap().anchor, "unknown");
+    // The rendered view spells the label out.
+    let json = serde_json::to_value(a).unwrap();
+    assert_eq!(json["promoted_by"]["label"], "observed");
+}
+
+#[test]
+fn a_result_written_before_the_stamp_reads_missing_and_the_view_loads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    // A result line as koto wrote it before the stamp existed.
+    let old = serde_json::json!({
+        "seq": 2,
+        "timestamp": ts(3),
+        "type": "request.leg_result",
+        "payload": {
+            "request_id": id.as_str(),
+            "leg_name": "reviewer-a",
+            "result": {"status": "success", "summary": "old"},
+            "source": "promoted",
+            "final_state": "done"
+        }
+    });
+    let path = log_path(root, &id);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(old.to_string().as_bytes());
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).unwrap();
+
+    let view = read_view(root, &id).expect("an old result must still load");
+    let a = view.leg("reviewer-a").unwrap();
+    assert_eq!(a.disposition, LegDisposition::Resolved);
+    assert_eq!(a.promoted_by, None, "missing, not unknown");
+    let json = serde_json::to_value(a).unwrap();
+    assert!(
+        json.get("promoted_by").is_none(),
+        "a missing stamp is an absent key: {json}"
+    );
+}
+
+// ===== koto#931: the observed stamp on a leg's bind =====
+
+#[test]
+fn a_bind_written_before_the_stamp_reads_missing_and_the_view_loads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    // A self-attach line as koto wrote it before binds were stamped.
+    let old = serde_json::json!({
+        "seq": 2,
+        "timestamp": ts(2),
+        "type": "request.leg_bound",
+        "payload": {
+            "request_id": id.as_str(),
+            "leg_name": "reviewer-a",
+            "child_session_id": "scope-t1",
+            "attach": "self"
+        }
+    });
+    let path = log_path(root, &id);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(old.to_string().as_bytes());
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).unwrap();
+
+    let view = read_view(root, &id).expect("an old bind must still load");
+    let leg = view.leg("reviewer-a").unwrap();
+    assert!(leg.is_self_attached());
+    assert_eq!(leg.bound_by, None, "missing, not unknown");
+
+    // A stamped promotion onto it: with no binder stamp there is nothing to
+    // compare, so the mark is left out rather than guessed.
+    record_result(
+        root,
+        &id,
+        &LegResult {
+            leg_name: "reviewer-a".to_string(),
+            result: result("promoted"),
+            source: LegResultSource::Promoted,
+            issued_by: None,
+            timestamp: ts(3),
+            final_state: Some("done".to_string()),
+            observed: LegStamp::observed(Some("sess-b"), None),
+        },
+    )
+    .expect("promotion");
+    let view = read_view(root, &id).expect("view");
+    let leg = view.leg("reviewer-a").unwrap();
+    assert_eq!(leg.different_driver, None);
+    let json = serde_json::to_value(leg).unwrap();
+    assert!(json.get("bound_by").is_none(), "{json}");
+    assert!(json.get("different_driver").is_none(), "{json}");
+}
+
+#[test]
+fn every_bind_path_puts_its_stamp_on_the_view() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let id = seed(root);
+    let stamp = LegStamp::observed(Some("sess-coord"), None);
+    bind_leg(
+        root,
+        &id,
+        &BindLeg {
+            leg_name: "reviewer-a".to_string(),
+            child_session_id: "child-1".to_string(),
+            dispatch_epoch: Some(0),
+            issued_by: Some("someone-else".to_string()),
+            timestamp: ts(2),
+            observed: stamp.clone(),
+        },
+    )
+    .expect("bind");
+    // The epoch re-record is a bind too, and re-stamps the leg.
+    let rebind = LegStamp::observed(Some("sess-coord-2"), None);
+    bind_leg(
+        root,
+        &id,
+        &BindLeg {
+            leg_name: "reviewer-a".to_string(),
+            child_session_id: "child-1".to_string(),
+            dispatch_epoch: Some(1),
+            issued_by: None,
+            timestamp: ts(3),
+            observed: rebind.clone(),
+        },
+    )
+    .expect("re-record");
+    let view = read_view(root, &id).expect("view");
+    let leg = view.leg("reviewer-a").unwrap();
+    assert_eq!(leg.bound_by.as_ref(), Some(&rebind));
+    assert_eq!(
+        leg.different_driver, None,
+        "an on-behalf bind is never marked"
+    );
+}
+
+// ===== bound_superseded =====
+
+mod bound_superseded {
+    use super::*;
+    use crate::engine::persistence::{
+        append_header, append_supersede_fence, SupersedeFence, FENCE_LOCK_WAIT,
+    };
+    use crate::engine::types::StateFileHeader;
+    use crate::session::local::LocalBackend;
+    use crate::session::SessionBackend;
+
+    fn sessions(dir: &Path) -> LocalBackend {
+        LocalBackend::with_base_dir(dir.join("sessions"))
+    }
+
+    fn make_session(backend: &LocalBackend, name: &str) {
+        let mut header: StateFileHeader = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "workflow": name,
+            "template_hash": "abc",
+            "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        header.session_id = format!("id-{name}");
+        backend.create(name).unwrap();
+        append_header(&log_path(backend, name), &header).unwrap();
+    }
+
+    fn log_path(backend: &LocalBackend, name: &str) -> PathBuf {
+        backend
+            .session_dir(name)
+            .join(crate::session::state_file_name(name))
+    }
+
+    fn fence(backend: &LocalBackend, name: &str, by: &str, replaced: bool) {
+        let fence = SupersedeFence {
+            by: by.to_string(),
+            by_session_id: format!("id-{by}"),
+            actor: Default::default(),
+            at: "2026-01-01T00:00:00Z".to_string(),
+            replaced,
+        };
+        append_supersede_fence(
+            &log_path(backend, name),
+            &fence,
+            "2026-01-01T00:00:00Z",
+            FENCE_LOCK_WAIT,
+        )
+        .unwrap();
+    }
+
+    fn bind(root: &Path, id: &ValidatedRequestId, leg: &str, child: &str) {
+        let bind = BindLeg {
+            leg_name: leg.to_string(),
+            child_session_id: child.to_string(),
+            dispatch_epoch: Some(1),
+            issued_by: None,
+            timestamp: ts(2),
+            observed: LegStamp::observed(None, None),
+        };
+        bind_leg(root, id, &bind).expect("bind");
+    }
+
+    fn marked(root: &Path, id: &ValidatedRequestId, backend: &LocalBackend) -> RequestView {
+        let mut view = read_view(root, id).expect("read");
+        mark_bound_superseded(&mut view, backend);
+        view
+    }
+
+    #[test]
+    fn a_bound_session_replaced_through_supersede_reads_true() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        make_session(&backend, "child-b");
+        bind(root, &id, "reviewer-a", "child-a");
+        fence(&backend, "child-a", "child-b", false);
+
+        let view = marked(root, &id, &backend);
+        assert_eq!(view.leg("reviewer-a").unwrap().bound_superseded, Some(true));
+    }
+
+    #[test]
+    fn a_live_bound_session_reads_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        bind(root, &id, "reviewer-a", "child-a");
+
+        let view = marked(root, &id, &backend);
+        assert_eq!(
+            view.leg("reviewer-a").unwrap().bound_superseded,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_bound_session_that_finished_reads_false() {
+        // A finished root session is cleaned up on its terminal tick unless it
+        // was ticked with --no-cleanup: either way its log holds no fence.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        bind(root, &id, "reviewer-a", "child-a");
+        record_result(
+            root,
+            &id,
+            &LegResult {
+                leg_name: "reviewer-a".to_string(),
+                result: result("done"),
+                source: LegResultSource::Promoted,
+                issued_by: None,
+                timestamp: ts(3),
+                final_state: None,
+                observed: LegStamp::observed(None, None),
+            },
+        )
+        .expect("promote");
+        assert_eq!(
+            marked(root, &id, &backend)
+                .leg("reviewer-a")
+                .unwrap()
+                .bound_superseded,
+            Some(false),
+            "a finished session that was kept has no fence"
+        );
+
+        std::fs::remove_dir_all(backend.session_dir("child-a")).unwrap();
+        assert_eq!(
+            marked(root, &id, &backend)
+                .leg("reviewer-a")
+                .unwrap()
+                .bound_superseded,
+            Some(false),
+            "a finished session that was cleaned up has no log, so no fence"
+        );
+    }
+
+    #[test]
+    fn a_bound_session_closed_through_replace_reads_false() {
+        // `init --replace` cancels the old session in the fence's write, and
+        // that cancel answers the leg, so the leg is not stranded.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        bind(root, &id, "reviewer-a", "child-a");
+        fence(&backend, "child-a", "child-b", true);
+
+        let view = marked(root, &id, &backend);
+        assert_eq!(
+            view.leg("reviewer-a").unwrap().bound_superseded,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn an_unbound_leg_loads_and_is_not_marked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+
+        let view = marked(root, &id, &backend);
+        let leg = view.leg("reviewer-a").unwrap();
+        assert_eq!(leg.bound_child, None);
+        assert_eq!(leg.bound_superseded, None);
+        let json = serde_json::to_value(leg).unwrap();
+        assert!(json.get("bound_superseded").is_none(), "{json}");
+    }
+
+    #[test]
+    fn replay_alone_never_sets_the_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let backend = sessions(root);
+        let id = seed(root);
+        make_session(&backend, "child-a");
+        bind(root, &id, "reviewer-a", "child-a");
+        fence(&backend, "child-a", "child-b", false);
+
+        let view = read_view(root, &id).expect("read");
+        assert_eq!(view.leg("reviewer-a").unwrap().bound_superseded, None);
+    }
 }

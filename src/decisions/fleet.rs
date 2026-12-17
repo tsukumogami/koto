@@ -28,6 +28,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::body::{DecisionBody, Recipient};
+use super::chain;
 use super::questions::{self, identity, label, subject_str, Runs};
 use super::read::{self, Entry};
 use super::standing::{Index, QuestionIndex};
@@ -855,34 +856,43 @@ fn objects_within<B: FleetBucket>(
     areas: &[String],
 ) -> Result<Vec<RemoteObject>, Miss> {
     use super::body::MAX_BODY_BYTES;
+    use crate::decisions::{fan_out, OBJECT_WORKERS};
     let ctx = format!("{prefix}/{name}/ctx/");
-    let mut out = Vec::new();
-    for area in areas {
-        let listed = list(bucket, clock, &format!("{ctx}{area}/"))?;
+    // The areas are listed at once, and then their objects fetched at
+    // once; the first area to fail, in the areas' order, fails the read.
+    let listings = fan_out(areas, OBJECT_WORKERS, |area| {
+        list(bucket, clock, &format!("{ctx}{area}/"))
+    });
+    let mut wanted = Vec::new();
+    for (area, listed) in areas.iter().zip(listings) {
+        let listed = listed?;
         if listed.len() > crate::decisions::MAX_AREA_ENTRIES {
             return Err(Miss::Failed(format!(
                 "the bucket's {area}/ holds too many objects"
             )));
         }
-        for obj in listed {
-            let Some(key) = obj.key.strip_prefix(&ctx) else {
-                continue;
-            };
-            let bytes = if obj.size > MAX_BODY_BYTES as u64 {
-                Err(format!("is larger than {MAX_BODY_BYTES} bytes"))
-            } else {
-                match get(bucket, clock, &obj.key, MAX_BODY_BYTES) {
-                    Ok(Some(b)) if b.len() <= MAX_BODY_BYTES => Ok(b),
-                    Ok(Some(_)) => Err(format!("is larger than {MAX_BODY_BYTES} bytes")),
-                    Ok(None) => Err("was listed and then couldn't be found".to_string()),
-                    // A deadline ends the session's read: what it held is
-                    // named unread, never read as partial.
-                    Err(Miss::Cut(r)) => return Err(Miss::Cut(r)),
-                    Err(Miss::Failed(e)) => Err(e),
-                }
-            };
-            out.push((key.to_string(), bytes));
+        wanted.extend(listed.into_iter().filter_map(|obj| {
+            let key = obj.key.strip_prefix(&ctx)?.to_string();
+            Some((key, obj))
+        }));
+    }
+    let fetched = fan_out(&wanted, OBJECT_WORKERS, |(_, obj)| {
+        if obj.size > MAX_BODY_BYTES as u64 {
+            return Ok(Err(format!("is larger than {MAX_BODY_BYTES} bytes")));
         }
+        match get(bucket, clock, &obj.key, MAX_BODY_BYTES) {
+            Ok(Some(b)) if b.len() <= MAX_BODY_BYTES => Ok(Ok(b)),
+            Ok(Some(_)) => Ok(Err(format!("is larger than {MAX_BODY_BYTES} bytes"))),
+            Ok(None) => Ok(Err("was listed and then couldn't be found".to_string())),
+            // A deadline ends the session's read: what it held is named
+            // unread, never read as partial.
+            Err(Miss::Cut(r)) => Err(Miss::Cut(r)),
+            Err(Miss::Failed(e)) => Ok(Err(e)),
+        }
+    });
+    let mut out = Vec::with_capacity(wanted.len());
+    for ((key, _), bytes) in wanted.into_iter().zip(fetched) {
+        out.push((key, bytes?));
     }
     Ok(out)
 }
@@ -904,16 +914,31 @@ fn entries_from(
 // The combined read
 // ---------------------------------------------------------------------
 
-/// What the combined read found: the open questions waiting on the person
-/// that were raised at or below the position, and every part it couldn't
-/// read.
+/// What the combined read found: the open questions raised at or below the
+/// position that wait on the person, on a session or anchor of the tree,
+/// or on one outside it, and every part it couldn't read.
 pub struct Combined {
     pub items: Vec<Value>,
+    /// The parts the read couldn't take, besides those it read only for a
+    /// question waiting outside the tree.
     pub unread: Vec<Unread>,
-    /// The identities of listed questions whose question or some entry
-    /// about it carries no `written_by`: written by a koto older than
-    /// [`LIFECYCLE_SINCE`].
+    /// The identities of listed questions, besides those waiting outside
+    /// the tree, whose question or some entry about it carries no
+    /// `written_by`: written by a koto older than [`LIFECYCLE_SINCE`].
     pub unstamped: Vec<String>,
+    /// The identities of listed questions that wait on a session or anchor
+    /// outside the tree, passed or carried up past it. The listing shows
+    /// them; the owner gate counts as it did before they were listed, so
+    /// it leaves them out.
+    pub beyond: BTreeSet<String>,
+    /// The parts the read couldn't take that only a question waiting
+    /// outside the tree needed. The listing names them; the gate doesn't.
+    pub beyond_unread: Vec<Unread>,
+    /// One `{session, open, limit}` entry for each run with an item in the
+    /// read whose open needs waiting on a person pass
+    /// [`questions::PERSON_LIMIT`], counted as the write path counts them
+    /// ([`questions::open_to_person`]). The read still lists every item.
+    pub limits: Vec<Value>,
 }
 
 /// The first koto version that stamps `written_by` and writes the
@@ -922,10 +947,12 @@ pub const LIFECYCLE_SINCE: &str = "0.48.0";
 
 impl Combined {
     pub fn to_json(&self) -> Value {
+        let unread: Vec<&Unread> = self.unread.iter().chain(&self.beyond_unread).collect();
         json!({
             "v": FORMAT_VERSION,
             "items": self.items,
-            "unread": self.unread,
+            "unread": unread,
+            "limits": self.limits,
         })
     }
 
@@ -933,18 +960,48 @@ impl Combined {
     /// question waits on the person, no part went unread, and every listed
     /// question was written by a koto at [`LIFECYCLE_SINCE`] or later. A
     /// question settled on the owner's intent is closed and reported by
-    /// its kind; an unread part is unknown for its machine, never zero.
+    /// its kind; an unread part is unknown for its machine, never zero. A
+    /// question waiting on a session or anchor outside the tree
+    /// ([`Combined::beyond`]) is listed but not counted here, and neither
+    /// is a part only such a question needed.
+    ///
+    /// Only asks enter `open` and `closed`: an item whose `need_kind` is
+    /// `action`, `check` or `review` never fails the gate, settled or not.
+    /// Each such item still open is named in `other_needs` (its identity
+    /// and need kind), so a passing gate doesn't read as nothing waiting on
+    /// the person. A stored kind this version can't read reads as `ask`,
+    /// and so counts here, as does an item that carries no `need_kind`.
     pub fn gate_json(&self) -> Value {
-        let open: Vec<&Value> = self
+        let in_tree: Vec<&Value> = self
             .items
             .iter()
+            .filter(|i| {
+                !i["identity"]
+                    .as_str()
+                    .is_some_and(|id| self.beyond.contains(id))
+            })
+            .collect();
+        // Only the three other kinds leave the counts: an item with any
+        // other `need_kind`, or none, counts as an ask, so the split fails
+        // closed.
+        let (others, counted): (Vec<&Value>, Vec<&Value>) = in_tree
+            .into_iter()
+            .partition(|i| matches!(i["need_kind"].as_str(), Some("action" | "check" | "review")));
+        let open: Vec<&Value> = counted
+            .iter()
+            .copied()
             .filter(|i| i["kind"] != "settled-on-intent")
             .collect();
-        let closed: Vec<Value> = self
-            .items
+        let closed: Vec<Value> = counted
             .iter()
+            .copied()
             .filter(|i| i["kind"] == "settled-on-intent")
             .map(|i| json!({"identity": i["identity"], "kind": i["kind"]}))
+            .collect();
+        let other_needs: Vec<Value> = others
+            .into_iter()
+            .filter(|i| i["kind"] != "settled-on-intent")
+            .map(|i| json!({"identity": i["identity"], "need_kind": i["need_kind"]}))
             .collect();
         let refused = !self.unstamped.is_empty();
         let mut out = json!({
@@ -953,6 +1010,7 @@ impl Combined {
             "open": open,
             "closed": closed,
             "unknown": self.unread,
+            "other_needs": other_needs,
             "needs": LIFECYCLE_SINCE,
         });
         if refused {
@@ -996,6 +1054,18 @@ pub fn open_fleet_with(
     // The aimed records this koto can't read, wherever they were found;
     // each one at a listed question names its branch unread.
     let mut odd: Vec<OddAimed> = Vec::new();
+    let local_list = read::local_sessions(backend);
+    let local_names: BTreeSet<String> = local_list.iter().cloned().collect();
+    // The anchors a superseding run took over: they widen the position's
+    // lane and say where each listed question stands now (koto#1006).
+    let taken = {
+        let local = match backend {
+            Backend::Local(l) => l,
+            Backend::Cloud(c) => c.local(),
+        };
+        chain::taken_over(local, &local_list)
+    };
+    let mut position_entries: Option<Vec<Entry>> = None;
     let (tree, remote) = match backend {
         Backend::Cloud(cloud) => {
             let root = position_node(backend, position, &cloud.home(position), &this_machine);
@@ -1003,7 +1073,22 @@ pub fn open_fleet_with(
                 deadlines,
                 areas: AREAS.iter().map(|a| a.to_string()).collect(),
             };
-            let mut tree = walk_from(cloud, root, &opts, clock);
+            // The position's own bucket objects are read while the walk
+            // runs: neither needs the other, and against a distant bucket
+            // each costs round trips the other would wait on (koto#954).
+            let (mut tree, position_read) = std::thread::scope(|scope| {
+                let read = scope.spawn(|| {
+                    local_names
+                        .contains(position)
+                        .then(|| read::read_session_with(backend, position, true))
+                });
+                let tree = walk_from(cloud, root, &opts, clock);
+                (
+                    tree,
+                    read.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                )
+            });
+            position_entries = position_read;
             let mut remote: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
             let unread = std::mem::take(&mut tree.unread);
             for node in &tree.nodes[1..] {
@@ -1023,7 +1108,7 @@ pub fn open_fleet_with(
             let mut nodes = tree.nodes;
             let walked: BTreeSet<String> = nodes.iter().map(|n| n.name.clone()).collect();
             nodes.extend(
-                local_below(backend, position)
+                local_below(backend, &local_list, &taken, position)
                     .into_iter()
                     .filter(|name| !walked.contains(name))
                     .map(|name| {
@@ -1043,7 +1128,7 @@ pub fn open_fleet_with(
         Backend::Local(_) => {
             let mut nodes = vec![position_node(backend, position, "", &this_machine)];
             nodes.extend(
-                local_below(backend, position)
+                local_below(backend, &local_list, &taken, position)
                     .into_iter()
                     .map(|name| position_node(backend, &name, "", &this_machine)),
             );
@@ -1061,13 +1146,19 @@ pub fn open_fleet_with(
     // it: an answer recorded here is found wherever it was given.
     let mut cutoffs = BTreeMap::new();
     let mut sessions: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-    for s in read::local_sessions(backend) {
+    for s in local_names {
         if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
             cutoffs.insert(s.clone(), m.decisions_through);
         }
-        // The position is read with its bucket objects too.
-        let remote_too = s == position && matches!(backend, Backend::Cloud(_));
-        sessions.insert(s.clone(), read::read_session_with(backend, &s, remote_too));
+        // The position is read with its bucket objects too, alongside the
+        // walk above.
+        let ahead = if s == position {
+            position_entries.take()
+        } else {
+            None
+        };
+        let entries = ahead.unwrap_or_else(|| read::read_session_with(backend, &s, false));
+        sessions.insert(s, entries);
     }
     sessions.extend(remote);
     let mut unread = tree.unread;
@@ -1090,14 +1181,25 @@ pub fn open_fleet_with(
     // The records aimed at each candidate question, wherever the bucket's
     // index says they are held, so an answer given outside the tree and
     // off this host still closes its question.
+    let mut beyond_unread = Vec::new();
     if let Backend::Cloud(cloud) = backend {
-        let targets: BTreeSet<String> = candidates(&index, &runs, &members, &want)
+        let found = candidates(&index, &runs, &members, &want);
+        let targets: BTreeSet<String> = found.iter().map(|c| c.body.session.id.clone()).collect();
+        // The raisers a question the gate counts was raised by.
+        let counted: BTreeSet<String> = found
             .iter()
+            .filter(|c| !c.beyond)
             .map(|c| c.body.session.id.clone())
             .collect();
         let mut added = false;
-        for target in targets {
-            match aimed_elsewhere(cloud, backend, &target, &sessions, &clock) {
+        // Each target's records are read at once (koto#954); what they
+        // find is taken in the targets' order.
+        let targets: Vec<String> = targets.into_iter().collect();
+        let reads = super::fan_out(&targets, LEVEL_WORKERS, |target| {
+            aimed_elsewhere(cloud, backend, target, &sessions, &clock)
+        });
+        for (target, read) in targets.into_iter().zip(reads) {
+            match read {
                 Ok((found, unreadable)) => {
                     odd.extend(unreadable);
                     for (name, entries) in found {
@@ -1105,11 +1207,18 @@ pub fn open_fleet_with(
                         added = true;
                     }
                 }
-                Err(miss) => unread.push(Unread::new(
-                    MACHINE_NOT_KNOWN,
-                    format!("records aimed at questions of {target}"),
-                    miss.reason(reasons::ANSWERS_READ),
-                )),
+                Err(miss) => {
+                    let missed = Unread::new(
+                        MACHINE_NOT_KNOWN,
+                        format!("records aimed at questions of {target}"),
+                        miss.reason(reasons::ANSWERS_READ),
+                    );
+                    if counted.contains(&target) {
+                        unread.push(missed);
+                    } else {
+                        beyond_unread.push(missed);
+                    }
+                }
             }
         }
         if added {
@@ -1144,11 +1253,22 @@ pub fn open_fleet_with(
             odd.extend(odd_aimed(&objects, &this_machine, &holder));
         }
     }
+    // The questions the gate counts first, so a record aimed at one of
+    // them is named among the parts the gate reads.
     let mut named = BTreeSet::new();
-    for c in &open {
+    let counted_first = open
+        .iter()
+        .filter(|c| !c.beyond)
+        .chain(open.iter().filter(|c| c.beyond));
+    for c in counted_first {
         for o in odd.iter().filter(|o| o.target == c.body.session.id) {
             if named.insert((o.machine.clone(), o.holder.clone(), o.id.clone())) {
-                unread.push(Unread::new(
+                let into = if c.beyond {
+                    &mut beyond_unread
+                } else {
+                    &mut unread
+                };
+                into.push(Unread::new(
                     &o.machine,
                     format!(
                         "record {} in {} aimed at question {}",
@@ -1166,6 +1286,7 @@ pub fn open_fleet_with(
     // koto that didn't stamp `written_by`: its writer rules can't be read.
     let unstamped = open
         .iter()
+        .filter(|c| !c.beyond)
         .filter(|c| {
             let (sid, id) = (&c.body.session.id, &c.body.id);
             c.body.written_by.is_none()
@@ -1179,6 +1300,11 @@ pub fn open_fleet_with(
         .map(|c| identity(c.body))
         .collect();
 
+    let beyond = open
+        .iter()
+        .filter(|c| c.beyond)
+        .map(|c| identity(c.body))
+        .collect();
     let links = links_both_ways(&index, &open);
     let now = std::time::SystemTime::now();
     let items = open
@@ -1186,16 +1312,55 @@ pub fn open_fleet_with(
         .map(|c| {
             let node = members.get(c.body.session.name.as_str()).copied();
             let mut v = item(backend, c, node, now, &clock);
+            let (raised_by_now, waiting_on_now) = standing_now(backend, &taken, c);
+            v["raised_by_now"] = json!(raised_by_now);
+            v["waiting_on_now"] = json!(waiting_on_now);
             v["links"] = json!(links.get(&identity(c.body)).cloned().unwrap_or_default());
             v["unverified_answers"] = unverified_answers(&index, backend, c.body);
             v
         })
         .collect();
+    let limits = limits(backend, &index, &runs, &open);
     Combined {
         items,
         unread,
         unstamped,
+        beyond,
+        beyond_unread,
+        limits,
     }
+}
+
+/// The `limits` entries of the combined read: for each run that raised a
+/// listed item, the count of its open needs waiting on any person, the
+/// count the write path takes before a raise or a pass-up
+/// ([`questions::open_to_person`] over the run's session ids), and an entry
+/// naming the run's newest session when that count passes
+/// [`questions::PERSON_LIMIT`]. Each run once, in the order its first item
+/// is listed.
+fn limits(backend: &Backend, index: &Index, runs: &Runs, open: &[Candidate]) -> Vec<Value> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for c in open {
+        let raiser = &c.body.session;
+        let run = questions::run_ids(backend, &raiser.name, &raiser.id);
+        if !seen.insert(run.root.clone()) {
+            continue;
+        }
+        let ids: BTreeSet<String> = run.ids.into_iter().collect();
+        let count = questions::open_to_person(index, runs, &ids, None);
+        if count > questions::PERSON_LIMIT {
+            let newest = super::chain::run_successors(backend, &raiser.name)
+                .pop()
+                .unwrap_or_else(|| raiser.name.clone());
+            out.push(json!({
+                "session": newest,
+                "open": count,
+                "limit": questions::PERSON_LIMIT,
+            }));
+        }
+    }
+    out
 }
 
 /// The person answers to `question` that don't read as the person's on
@@ -1285,12 +1450,148 @@ fn links_both_ways(index: &Index, open: &[Candidate]) -> BTreeMap<String, Vec<St
         .collect()
 }
 
+/// Where a raise's `links_to` was looked for in the raiser's tree: whether
+/// the question was found, and each part of the tree that couldn't be read.
+pub struct TreeLookup {
+    pub found: bool,
+    pub unread: Vec<Unread>,
+}
+
+/// Look for the question `<session_id>/<decision_id>` raised in a member of
+/// the tree `raiser` (a session in this host's store) is in, on whichever
+/// machine sharing the bucket raised it: up the raiser's chain to each root
+/// it reaches ([`super::route::chain_up`]), down each root's tree through
+/// its pointers ([`walk_with`], reading no decisions), then the decisions of
+/// the member whose session id is `session_id` only. Never a listing of the
+/// bucket or of this host's store. `Err` when the raiser's chain can't be
+/// read.
+pub fn question_in_tree(
+    cloud: &crate::session::cloud::CloudBackend,
+    backend: &Backend,
+    raiser: &str,
+    session_id: &str,
+    decision_id: &str,
+) -> Result<TreeLookup, String> {
+    use super::route::{self, TreeReads};
+    let reads = route::StoreReads::new(backend);
+    let start = reads.local_place(raiser);
+    let chain = route::chain_up(&reads, &start)?;
+    let mut roots = Vec::new();
+    for place in &chain {
+        if reads
+            .read(place)?
+            .is_some_and(|seen| seen.parents().is_empty())
+        {
+            roots.push(place.clone());
+        }
+    }
+    if roots.is_empty() {
+        roots.extend(chain.last().cloned());
+    }
+    let this_machine = shown(&crate::session::version::machine_name());
+    let areas: Vec<String> = AREAS.iter().map(|a| a.to_string()).collect();
+    let opts = Walk {
+        deadlines: DEADLINES,
+        areas: Vec::new(),
+    };
+    let mut unread = Vec::new();
+    for root in roots {
+        let clock = Clock::start(DEADLINES);
+        let local = cloud.home(&root.name) == root.prefix && backend.exists(&root.name);
+        let node = if local {
+            position_node(backend, &root.name, &root.prefix, &this_machine)
+        } else {
+            match state_of(cloud, &clock, &root.prefix, &root.name) {
+                Ok(Some((header, events))) => Node {
+                    prefix: root.prefix.clone(),
+                    name: root.name.clone(),
+                    machine: MACHINE_NOT_KNOWN.to_string(),
+                    session_id: Some(header.session_id.clone()),
+                    depth: 0,
+                    kind: header.session_kind(),
+                    cancelled: cancelled(&events),
+                    held_by: None,
+                },
+                Ok(None) => continue,
+                Err(reason) => {
+                    unread.push(Unread::new(
+                        MACHINE_NOT_KNOWN,
+                        format!("{}/{}", root.prefix, root.name),
+                        reason,
+                    ));
+                    continue;
+                }
+            }
+        };
+        let tree = walk_with(cloud, node, &opts);
+        unread.extend(tree.unread);
+        for n in tree
+            .nodes
+            .iter()
+            .filter(|n| n.session_id.as_deref() == Some(session_id))
+        {
+            let objects = match objects_at(cloud, &n.prefix, &n.name, &areas) {
+                Ok(objects) => objects,
+                Err(reason) => {
+                    unread.push(Unread::new(&n.machine, n.part(), reason));
+                    continue;
+                }
+            };
+            let found = entries_from(backend, &n.name, objects, session_id)
+                .iter()
+                .any(|e| {
+                    matches!(e, Entry::Decision(b)
+                        if b.session.id == session_id && b.id == decision_id
+                            && questions::is_question(b))
+                });
+            if found {
+                return Ok(TreeLookup {
+                    found: true,
+                    unread: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(TreeLookup {
+        found: false,
+        unread,
+    })
+}
+
 /// The sessions below `position` in this host's store, as `decisions open
 /// --at` reads them ([`crate::session::origin::below`]).
-fn local_below(backend: &Backend, position: &str) -> BTreeSet<String> {
-    let mut at = BTreeSet::new();
-    at.insert(position.to_string());
-    crate::session::origin::below(backend, &read::local_sessions(backend), &at)
+///
+/// The links are read from the local copies only. Don't pass `backend` to
+/// `origin::below` here, though it type-checks: the cloud backend merges
+/// each session's bucket listing into every key listing, so a walk over
+/// every local session makes one or more bucket requests per session, one
+/// after another, so the time grows with the number of local sessions and
+/// can use up the listing deadline the reads after it share (koto#889).
+///
+/// A link this host's copy lacks (written to a local session from another
+/// machine and not pulled yet) isn't seen here, and this function drops
+/// that session silently. It joins the tree only through the bucket walk
+/// (`walk_from`), when a children pointer the walk verifies names it;
+/// what the walk's deadlines cut, the walk names in `unread`.
+///
+/// The runs and anchors the position took over ([`chain::lane`]: a
+/// predecessor its run continues, and the anchor that predecessor sat
+/// under) are members too, with everything below them, so a lane's
+/// successor reads what its predecessor held (koto#1006).
+fn local_below(
+    backend: &Backend,
+    sessions: &[String],
+    taken: &BTreeMap<String, String>,
+    position: &str,
+) -> BTreeSet<String> {
+    let local = match backend {
+        Backend::Local(l) => l,
+        Backend::Cloud(c) => c.local(),
+    };
+    let chain::Lane { mut at, below } = chain::lane(local, sessions, taken, position);
+    at.remove(position);
+    at.extend(below);
+    at
 }
 
 /// The node for `name` on this host: its header's id and kind, read from
@@ -1326,12 +1627,19 @@ struct Candidate<'i> {
     waiting_on: Recipient,
     kind: &'static str,
     anomalies: Vec<Value>,
+    /// The question waits on a session or anchor outside the tree: it was
+    /// passed or carried up past the position's tree. It is listed, since
+    /// it was raised in the tree, and left out of the owner gate.
+    beyond: bool,
 }
 
 /// The questions of `index` raised in a member of the tree, matched by
 /// name and session id, that are open or settled on intent and wait on
-/// `want` or on a session or anchor of the tree (a question routed to the
-/// raiser's owner, or passed or carried up to a manager). Each once.
+/// `want` or on any session or anchor: one of the tree (a question routed
+/// to the raiser's owner, or passed or carried up to a manager), or one
+/// outside it, where a pass-up took it past the position's tree
+/// ([`Candidate::beyond`]). A question waiting on another person is left
+/// out. Each once.
 fn candidates<'i>(
     index: &'i Index,
     runs: &Runs,
@@ -1354,14 +1662,17 @@ fn candidates<'i>(
                 return None;
             }
             let now = r.current()?.clone();
-            let listed = &now == want
-                || matches!(&now, Recipient::Session(n) | Recipient::Anchor(n)
-                    if members.contains_key(n.as_str()));
-            listed.then(|| Candidate {
+            let beyond = match &now {
+                Recipient::Session(n) | Recipient::Anchor(n) => !members.contains_key(n.as_str()),
+                _ if &now == want => false,
+                _ => return None,
+            };
+            Some(Candidate {
                 body: b,
                 waiting_on: now,
                 kind,
                 anomalies: r.anomalies.iter().map(|a| a.to_json()).collect(),
+                beyond,
             })
         })
         .collect()
@@ -1507,7 +1818,7 @@ fn item(
         .and_then(|t| now.duration_since(t).ok())
         .map_or(0, |d| d.as_secs());
     let question = subject_str(b, "text").or_else(|| subject_str(b, "question"));
-    json!({
+    let mut item = json!({
         "identity": identity(b),
         "question": question,
         "raised_by": b.session.name,
@@ -1519,7 +1830,48 @@ fn item(
         "key": subject_str(b, "key"),
         "links": Value::Array(Vec::new()),
         "anomalies": c.anomalies,
-    })
+        "need": crate::decisions::questions::need_of(b),
+        "recipient": crate::decisions::questions::recipient_of(b).map(|r| r.to_json()),
+    });
+    // The need's kind and options, added beside the item's own `kind`,
+    // which keeps meaning the question's lifecycle state. `need` and
+    // `recipient` are the `--at` form's: what the question asks for and
+    // the recipient it was raised with.
+    crate::decisions::questions::add_need_fields(&mut item, b);
+    item
+}
+
+/// Where `c` stands now that a run may have been superseded (koto#1006):
+/// the session now standing for its raiser, and the label of the recipient
+/// now standing for the one it waits on.
+///
+/// The raiser's stand-in is the newest member of its run through confirmed
+/// supersede hops ([`chain::run_successors`]), or the raiser itself. A
+/// session recipient is read the same way; an anchor recipient that a
+/// superseding run took over ([`chain::taken_over`]) reads as that run, as
+/// `session:<run>`. Anything else reads as it is. The question still waits
+/// on what `waiting_on` names, and its raiser is still `raised_by`: these
+/// say only where a reader of the tree finds them now.
+fn standing_now(
+    backend: &Backend,
+    taken: &BTreeMap<String, String>,
+    c: &Candidate,
+) -> (String, String) {
+    let newest = |name: &str| {
+        chain::run_successors(backend, name)
+            .pop()
+            .unwrap_or_else(|| name.to_string())
+    };
+    let raiser = newest(&c.body.session.name);
+    let waiting = match &c.waiting_on {
+        Recipient::Session(n) => format!("session:{}", newest(n)),
+        Recipient::Anchor(a) => match taken.get(a) {
+            Some(run) => format!("session:{run}"),
+            None => label(&c.waiting_on),
+        },
+        other => label(other),
+    };
+    (raiser, waiting)
 }
 
 /// Whether the session `node` names has ended: a workflow that was

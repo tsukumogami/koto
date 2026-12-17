@@ -411,12 +411,9 @@ pub fn handle_overrides_record(
         }
     }
 
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "status": "recorded"
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "status": "recorded"
+    }));
     Ok(())
 }
 

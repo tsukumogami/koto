@@ -19,6 +19,8 @@
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,7 +62,8 @@ const RELEASE: bool = !cfg!(debug_assertions);
 /// Unrelated sessions added beside the hierarchy.
 const UNRELATED: usize = if RELEASE { 10_000 } else { 300 };
 
-/// Unrelated sessions whose decision directories are watched.
+/// Unrelated sessions whose decision directories are watched (Linux only).
+#[cfg(target_os = "linux")]
 const WATCHED: usize = 200;
 
 /// The stated bound on the query at 10,000 unrelated sessions, about
@@ -212,26 +215,82 @@ impl Store {
         );
     }
 
-    /// Raise an open question in `name`, addressed to a person.
-    fn escalate(&self, base: &Path, name: &str) {
-        let out = self
-            .koto(base)
-            .args(["decisions", "record", name, "--kind", "escalate"])
-            .args(["--outcome", "escalated", "--by", "session"])
-            .args([
-                "--subject",
-                "question=q1",
-                "--subject",
-                "text=what about q1?",
-            ])
-            .args(["--subject", "recipient=person:owner"])
-            .output()
-            .unwrap();
+    /// Run `koto` on `base` with `args`, which must succeed; returns its
+    /// output as JSON.
+    fn ok(&self, base: &Path, args: &[&str]) -> Value {
+        let out = self.koto(base).args(args).output().unwrap();
         assert!(
             out.status.success(),
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// Raise an open question in `name`, addressed to a person: an
+    /// undecided attempt first, then the question citing it and carrying
+    /// the packet of shaped content, which is then stored.
+    fn escalate(&self, base: &Path, name: &str) {
+        let attempt = self.ok(
+            base,
+            &[
+                "decisions",
+                "record",
+                name,
+                "--kind",
+                "judgment",
+                "--outcome",
+                "settled",
+                "--subject",
+                "what=q1",
+                "--subject",
+                "result=undecided",
+                "--by",
+                "session",
+            ],
+        );
+        let basis = format!("{name}:{}", attempt["id"].as_str().unwrap());
+        let content =
+            prompt_fixture::content("what about q1?", &["yes".to_string(), "no".to_string()]);
+        let packet = format!("packet={}", prompt_fixture::packet(&content));
+        let raised = self.ok(
+            base,
+            &[
+                "decisions",
+                "record",
+                name,
+                "--kind",
+                "escalate",
+                "--outcome",
+                "escalated",
+                "--by",
+                "session",
+                "--subject",
+                "question=q1",
+                "--subject",
+                "text=what about q1?",
+                "--subject",
+                "recipient=person:owner",
+                "--subject",
+                &packet,
+                "--basis",
+                &basis,
+            ],
+        );
+        let file = self.tmp.path().join("content.json");
+        std::fs::write(&file, &content).unwrap();
+        self.ok(
+            base,
+            &[
+                "decisions",
+                "content",
+                "write",
+                name,
+                raised["id"].as_str().unwrap(),
+                "--file",
+                file.to_str().unwrap(),
+            ],
         );
     }
 

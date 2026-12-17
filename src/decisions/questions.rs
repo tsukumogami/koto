@@ -45,7 +45,7 @@ use super::chain;
 use super::read::{self, Entry};
 use super::standing::{self, Index, QuestionIndex};
 use super::FORMAT_VERSION;
-use crate::session::{origin, Backend};
+use crate::session::Backend;
 
 /// Set in a test to have `report` say on stderr when it scans the store.
 pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
@@ -55,12 +55,13 @@ pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
 pub const PERSON_LIMIT: usize = 20;
 
 pub use koto_session_reader::decisions::questions::{
-    addressed_to, addressees, destination_kept, destination_ok, gone_question_answer,
-    history_labels, identity, is_lifecycle, is_question, label, label_of, lifecycle_rule, may_pass,
-    need_of, person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of,
-    resolve, sequence_of, settle_basis, standing_kind, unsettleable, verified_held,
-    verified_person, waits_on_session, writer_of, Anomaly, Judged, QuestionHost, RaiserTree,
-    Resolution, Runs, ROUTED_ON_TREE,
+    addressed_to, addressees, counts_as_question, destination_kept, destination_ok,
+    gone_question_answer, history_labels, identity, is_lifecycle, is_question, label, label_of,
+    lifecycle_rule, may_pass, meaning_of, need_kind_anomaly, need_kind_of, need_of, options_of,
+    person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of, resolve,
+    sequence_of, settle_basis, standing_kind, unsettleable, verified_held, verified_person,
+    waits_on_session, writer_of, Anomaly, Judged, NeedOption, QuestionHost, RaiserTree, Resolution,
+    Runs, ROUTED_ON_TREE,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
@@ -136,15 +137,19 @@ impl QuestionHost for Placed<'_> {
 }
 
 /// The place of `session` in this host's store, its position and the
-/// chain above that position, nearest first: where a writer looks for a
-/// raiser below it.
+/// chain above that position, nearest first, then every other session that
+/// chain stands for through a supersede hop ([`super::route::standing_up`]):
+/// where a writer looks for a raiser below it. A run that replaced a lane,
+/// or one below such a run, looks below the lane it replaced too.
 pub fn chain_places(backend: &Backend, session: &str) -> Vec<super::route::Place> {
     use super::route;
     let reads = route::StoreReads::new(backend);
     let start = reads.local_place(session);
     let mut out = vec![start.clone()];
     if let Ok((position, _)) = route::position_of(&reads, &start) {
-        for p in route::chain_up(&reads, &position).unwrap_or_else(|_| vec![position]) {
+        let chain = route::chain_up(&reads, &position).unwrap_or_else(|_| vec![position.clone()]);
+        let standing = route::standing_up(&reads, &position).unwrap_or_default();
+        for p in chain.into_iter().chain(standing) {
             if !out.contains(&p) {
                 out.push(p);
             }
@@ -429,13 +434,25 @@ pub fn run_ids(backend: &Backend, raiser: &str, raiser_id: &str) -> Run {
 }
 
 /// The directory under the koto root that holds the limit's locks, one file
-/// per run. The files are never removed: each is empty, and one left by a
-/// run that has ended only costs a directory entry.
+/// per run. The files are never removed: each holds only the stamp of the
+/// last writer that took it, and one left by a run that has ended only
+/// costs a directory entry.
 pub const PERSON_LIMIT_LOCKS_DIR: &str = "person-limit";
 
 /// How long a writer waits for another writer of the same run to release
-/// the limit's lock before it refuses.
-pub const PERSON_LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// the limit's lock before it refuses. A record that escalates to a person
+/// holds this lock while it then waits on the session's manifest lock
+/// ([`super::store::LOCK_WAIT`]), so the two waits add up, and together they
+/// stay inside the ten seconds a caller such as `shirabe question attempt`
+/// gives a write (koto#938).
+pub const PERSON_LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The person-limit wait and the manifest-lock wait after it, end to end,
+/// leave at least a second of a caller's ten for the write itself.
+const _: () = assert!(
+    PERSON_LIMIT_LOCK_WAIT.as_secs() + super::store::LOCK_WAIT.as_secs() <= 9,
+    "the person-limit and manifest-lock waits must leave a second of a caller's ten"
+);
 
 /// The limit's lock on one run, held until dropped.
 pub struct LimitLock {
@@ -451,15 +468,25 @@ pub struct LimitLock {
 /// one of their questions share it. It is a file under the koto root,
 /// outside every session's synced files, and serializes writers on this
 /// host only. A lock still held when the wait ends is an error of kind
-/// `TimedOut` naming the file.
+/// `TimedOut` naming the file and, from the stamp its holder wrote when it
+/// took it, the holder's pid and how long it has held it (koto#954).
 pub fn lock_person_limit(home: &std::path::Path, root: &str) -> std::io::Result<LimitLock> {
+    lock_person_limit_within(home, root, PERSON_LIMIT_LOCK_WAIT)
+}
+
+/// [`lock_person_limit`], waiting at most `wait`.
+fn lock_person_limit_within(
+    home: &std::path::Path,
+    root: &str,
+    wait: std::time::Duration,
+) -> std::io::Result<LimitLock> {
     use sha2::{Digest, Sha256};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let dir = home.join(PERSON_LIMIT_LOCKS_DIR);
     crate::koto_home::ensure_private_root(&dir)?;
     let path = dir.join(hex::encode(Sha256::digest(root.as_bytes())));
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -467,11 +494,15 @@ pub fn lock_person_limit(home: &std::path::Path, root: &str) -> std::io::Result<
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
-    let deadline = std::time::Instant::now() + PERSON_LIMIT_LOCK_WAIT;
+    let deadline = std::time::Instant::now() + wait;
     loop {
         // SAFETY: flock on a descriptor borrowed from `file`, which
         // outlives the call; the lock is released when `file` closes.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // The stamp is a courtesy for a writer that has to wait: a
+            // write that fails leaves the lock held and serializing all
+            // the same.
+            let _ = crate::lock_holder::stamp(&mut file);
             return Ok(LimitLock { _file: file });
         }
         let err = std::io::Error::last_os_error();
@@ -481,12 +512,13 @@ pub fn lock_person_limit(home: &std::path::Path, root: &str) -> std::io::Result<
             _ => return Err(err),
         }
         if std::time::Instant::now() >= deadline {
+            let holder = crate::lock_holder::describe(&path);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
-                    "another koto command has held {} for more than {} seconds",
+                    "another koto command{holder} has held {} for more than {} seconds",
                     path.display(),
-                    PERSON_LIMIT_LOCK_WAIT.as_secs()
+                    wait.as_secs_f64()
                 ),
             ));
         }
@@ -516,7 +548,26 @@ fn element(b: &DecisionBody, history: &[Recipient]) -> Value {
     if let Some(state) = subject_str(b, "state") {
         e["state"] = json!(state);
     }
+    add_need_fields(&mut e, b);
     e
+}
+
+/// Add a question's need kind (`ask` for one raised without it) and, when
+/// it offers them, its options to a read's element for it. A stored kind
+/// that reads as `ask` instead of what it says ([`need_kind_anomaly`]) adds
+/// an entry to the element's `anomalies`, created when the element has
+/// none, so the read says why the need counts as a question.
+pub(crate) fn add_need_fields(e: &mut Value, b: &DecisionBody) {
+    e["need_kind"] = json!(need_kind_of(b));
+    if let Some(options) = options_of(b) {
+        e["options"] = Value::Array(options.iter().map(NeedOption::to_json).collect());
+    }
+    if let Some(anomaly) = need_kind_anomaly(b) {
+        match e.get_mut("anomalies").and_then(Value::as_array_mut) {
+            Some(list) => list.push(anomaly),
+            None => e["anomalies"] = Value::Array(vec![anomaly]),
+        }
+    }
 }
 
 /// `koto decisions open --person <handle>`: every open question in the
@@ -544,27 +595,36 @@ pub fn open(backend: &Backend, person: &str) -> Value {
 /// a session below it, each listed once with how the position stands to
 /// it in `relation`.
 ///
-/// The position is the named session or anchor together with the earlier
-/// members of its run (the sessions it continues through koto's confirmed
-/// succession), so a coordinator's successor holds what was addressed to,
-/// raised in or raised below its predecessor. "Below" is the downward walk
-/// of [`origin::below`] over every session in the local store: a session
-/// is directly below the dispatcher `koto session origin` names for it and
-/// below the anchor holding it, matched by name.
+/// The position is the named session or anchor together with what it took
+/// over ([`chain::lane`]): the earlier members of its run, or of a run
+/// below it (the sessions it continues through koto's confirmed
+/// succession), and the anchor such a predecessor sat under when the
+/// successor was opened under another. A coordinator's successor so holds
+/// what was addressed to, raised in or raised below its predecessor's run
+/// or anchor. "Below" is the downward walk of
+/// [`crate::session::origin::below`] over every session in the local
+/// store: a session is directly below the dispatcher `koto session origin`
+/// names for it and below the anchor holding it, matched by name.
 ///
 /// `relation` is `both` when the question was raised at the position and
 /// waits on it, `raised` or `addressee` when only one holds, and `below`
 /// when it was raised below the position and waits elsewhere.
+///
+/// Every question whose addressee now is a session superseding the
+/// position (one whose run includes the position) is left out, whatever its
+/// relation here would be: it waits on the run that replaced the position
+/// and is listed there, as `addressee`.
 pub fn open_at(backend: &Backend, position: &str) -> Value {
     let index = Index::scan(backend, false);
-    let mut at: BTreeSet<String> = BTreeSet::new();
-    at.insert(position.to_string());
-    at.extend(chain::run_predecessors(backend, position));
     let local = match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
     };
-    let below = origin::below(local, &read::local_sessions(backend), &at);
+    // The position, the runs and anchors it took over, and what sits below
+    // them (koto#1006).
+    let sessions = read::local_sessions(backend);
+    let taken = chain::taken_over(local, &sessions);
+    let chain::Lane { at, below } = chain::lane(local, &sessions, &taken, position);
     let runs = Runs::new(backend);
     let questions: Vec<Value> = open_questions(&index, &runs)
         .iter()
@@ -573,6 +633,18 @@ pub fn open_at(backend: &Backend, position: &str) -> Value {
             let addressed = h
                 .last()
                 .is_some_and(|r| at.iter().any(|p| waits_on_session(r, p)));
+            let superseded_here = !addressed
+                && match h.last() {
+                    Some(Recipient::Session(n) | Recipient::Anchor(n)) => {
+                        chain::run_predecessors(backend, n)
+                            .iter()
+                            .any(|p| at.contains(p))
+                    }
+                    _ => false,
+                };
+            if superseded_here {
+                return None;
+            }
             let relation = match (raised, addressed) {
                 (true, true) => "both",
                 (true, false) => "raised",
@@ -678,34 +750,138 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
             "run_mode": answer.authority.run_mode,
             "time": answer.time,
         });
-        if answer.prompt.is_some() {
-            // The same reading `show` and `list` give: verified only where
-            // this host's note in a holder's directory lists the answer, or
-            // where a trusted key signed its attestation.
-            let here = index
-                .holders(answer)
-                .iter()
-                .any(|h| super::attest::person_verified(&index, backend, h, answer));
+        if let Some(p) = &answer.prompt {
+            answer_json["evidence"] = json!(p.evidence());
             answer_json["attestation"] = super::attest::reading_json(
                 answer,
                 &super::attest::verdict_in(&index, backend, answer),
             );
-            answer_json["reading"] = json!(if here {
-                super::prompt::VERIFIED
-            } else {
-                super::prompt::REMOTE_READING
-            });
         }
-        out.push(json!({
+        if let Some(reading) = reading_of(&index, backend, answer) {
+            answer_json["reading"] = json!(reading);
+        }
+        let mut element = json!({
             "identity": identity(q),
             "session": q.session.name,
             "id": q.id,
             "question": subject_str(q, "question"),
             "state": "answered",
             "answer": answer_json,
-        }));
+            "need_kind": need_kind_of(q),
+        });
+        add_choice(&mut element, q, answer);
+        out.push(element);
     }
     (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// The `reading` a read gives a person's answer on this host, the same
+/// one `show` and `list` give: verified only where this host's note in a
+/// holder's directory lists the answer, or where a trusted key signed its
+/// attestation, and the remote reading otherwise. `None` for an answer
+/// with no prompt, which no person gave.
+fn reading_of(index: &Index, backend: &Backend, answer: &DecisionBody) -> Option<&'static str> {
+    answer.prompt.as_ref()?;
+    let here = index
+        .holders(answer)
+        .iter()
+        .any(|h| super::attest::person_verified(index, backend, h, answer));
+    Some(if here {
+        super::prompt::VERIFIED
+    } else {
+        super::prompt::REMOTE_READING
+    })
+}
+
+/// Add the option `answer` chose and the meaning question `q`'s need gives
+/// it to a read's element. Both are read from the need for the label the
+/// answer recorded, never from the answer's own copy of the meaning, so an
+/// answer that chose no option, or a label the need doesn't offer, adds
+/// neither.
+fn add_choice(e: &mut Value, q: &DecisionBody, answer: &DecisionBody) {
+    if let Some(option) = subject_str(answer, "option") {
+        if let Some(meaning) = meaning_of(q, option) {
+            e["option"] = json!(option);
+            e["meaning"] = json!(meaning);
+        }
+    }
+}
+
+/// `koto decisions raised <session>`: every need raised in `session` or in
+/// an earlier member of its run (the sessions it continues through koto's
+/// confirmed succession), whatever became of it, as `{v, session, needs}`.
+///
+/// It walks the run and resolves each need the way [`report`] does, with
+/// no citation filter: a need whose answer the run has cited still lists.
+/// Each element carries the need's `identity`, `session`, `id`, `question`
+/// and need fields ([`add_need_fields`]), and a `state` from the closing
+/// entry [`answer_in_effect`] finds: `open` when none; `settled` for an
+/// `answered` entry or the raiser's own `settled` close; `withdrawn` for
+/// the raiser's `withdrawn`; and `moot` or `settled-on-intent` for a
+/// lifecycle entry in effect. A closed need adds `closed_at`, the closing
+/// entry's time. An `answered` entry adds its `decider` and, for a
+/// person's answer, the same `reading` [`report`] gives; one that chose an
+/// option adds `option` and `meaning` as [`report`] does. A need no longer
+/// in effect (reversed or superseded) isn't listed.
+///
+/// Like [`report`], it reads the local store only: no write, no lock, no
+/// network call.
+pub fn raised(backend: &Backend, session: &str) -> Value {
+    let mut run = vec![session.to_string()];
+    run.extend(chain::run_predecessors(backend, session));
+    let entries: Vec<Entry> = run
+        .iter()
+        .flat_map(|s| read::read_session_with(backend, s, false))
+        .collect();
+    let own: Vec<&DecisionBody> = entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Decision(b) if is_question(b) => Some(&**b),
+            _ => None,
+        })
+        .collect();
+    let mut needs = Vec::new();
+    if !own.is_empty() {
+        let index = Index::scan(backend, false);
+        let runs = Runs::new(backend);
+        for q in own {
+            if index.status(q) != "in-effect" {
+                continue;
+            }
+            let mut e = json!({
+                "identity": identity(q),
+                "session": q.session.name,
+                "id": q.id,
+                "question": subject_str(q, "question"),
+            });
+            add_need_fields(&mut e, q);
+            match answer_in_effect(&index, &runs, q) {
+                None => e["state"] = json!("open"),
+                Some(closing) => {
+                    e["state"] = json!(match closing.kind.as_str() {
+                        "moot" => "moot",
+                        "settled-on-intent" => "settled-on-intent",
+                        _ if closing.outcome == "withdrawn" => "withdrawn",
+                        _ => "settled",
+                    });
+                    e["closed_at"] = json!(closing.time);
+                    if closing.kind == "answer" && closing.outcome == "answered" {
+                        e["decider"] = json!(closing.decider);
+                        if let Some(reading) = reading_of(&index, backend, closing) {
+                            e["reading"] = json!(reading);
+                        }
+                        add_choice(&mut e, q, closing);
+                    }
+                }
+            }
+            needs.push(e);
+        }
+    }
+    json!({
+        "v": FORMAT_VERSION,
+        "session": session,
+        "needs": needs,
+    })
 }
 
 /// What a session holds that an open question depends on, or that keeps
@@ -994,10 +1170,33 @@ pub enum TickHold {
 /// store is scanned only when it raised a question, and a host-local note
 /// is read only when it holds an answer carrying a prompt, so a session
 /// with neither pays that read alone.
+///
+/// Only the open asks it raised hold it ([`counts_as_question`]): an open
+/// `action`, `check` or `review` need leaves its raiser's terminal tick as
+/// though it weren't there. A parent's sweep of its finished children asks
+/// [`sweep_hold`] instead, which keeps a child for every open need.
 pub fn tick_hold(backend: &Backend, session: &str) -> Option<TickHold> {
+    hold_for(backend, session, true)
+}
+
+/// What keeps a finished child in its parent's sweep for the questions it
+/// holds: [`tick_hold`]'s answer, but held by every open need it raised,
+/// whatever its kind, so a sweep never removes a child whose pending need
+/// could still be settled and read back.
+pub fn sweep_hold(backend: &Backend, session: &str) -> Option<TickHold> {
+    hold_for(backend, session, false)
+}
+
+fn hold_for(backend: &Backend, session: &str, asks_only: bool) -> Option<TickHold> {
     let own = read::read_session_with(backend, session, false);
     if own_decisions(&own).any(is_question) {
-        let open = raised_open(&Index::scan(backend, false), &Runs::new(backend), session);
+        let index = Index::scan(backend, false);
+        let runs = Runs::new(backend);
+        let open: Vec<String> = decisions_in(&index, session)
+            .filter(|b| !asks_only || counts_as_question(b))
+            .filter(|b| is_open(&index, &runs, b))
+            .map(identity)
+            .collect();
         if !open.is_empty() {
             return Some(TickHold::Open(open));
         }
@@ -1186,6 +1385,186 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
     format!("kept: {}", each.join("; "))
 }
 
+/// The part a session plays in a carry's standing across a supersede hop:
+/// one of the hop's ends, or a session the tree test climbs through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopRole {
+    /// The fenced session, whose supersede marker confirms the hop.
+    Predecessor,
+    /// The superseding session, whose continues link names the
+    /// predecessor.
+    Successor,
+    /// The carry's destination, or a session either climb of the tree test
+    /// passes through between the raiser or the destination and the
+    /// session where they meet.
+    Climbed,
+}
+
+/// A session kept because an open question's carry stands on a supersede
+/// hop and the session plays a part in that standing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopHold {
+    /// The question's identity.
+    pub identity: String,
+    /// The session directory that raised the question.
+    pub raiser: String,
+    /// The part the kept session plays.
+    pub role: HopRole,
+    /// For an end, the hop's other end; for [`HopRole::Climbed`], the
+    /// carry's destination.
+    pub other: String,
+}
+
+/// Every session an open question's counted carry stands on through a
+/// supersede hop, with the part it plays ([`HopRole`]). Read once per
+/// prune; [`kept_for_hops`] picks what a removal keeps from it.
+///
+/// A carry counts only while its destination is in the raiser's tree, and
+/// its writer on the raiser's chain ([`lifecycle_rule`]). Since a
+/// superseding session stands for the session it superseded, either can
+/// hold only through a confirmed hop, and confirming one needs both ends:
+/// the predecessor's supersede marker and the successor's continues link.
+/// The tree test also climbs dispatcher chains from the raiser and the
+/// destination up to where they meet, so the destination and every session
+/// on those climbs count too: removing one cuts a chain the test reads.
+/// Removing any of them would make the carry stop counting, and the
+/// question would go back to an earlier addressee. Only what
+/// [`route::named_standing`] finds for the destination (nothing when the
+/// direct chains meet) and, for a writer that isn't on the raiser's chain
+/// itself, the hops from the writer to the sessions it superseded, count.
+///
+/// `carriers` are the sessions that hold a `carried` decision; when there
+/// are none, nothing is read. Read from the local store only.
+pub fn hop_holds(backend: &Backend, carriers: &[String]) -> Vec<(String, HopHold)> {
+    use super::route::{self, TreeReads};
+    let mut out: Vec<(String, HopHold)> = Vec::new();
+    if carriers.is_empty() {
+        return out;
+    }
+    let index = Index::scan(backend, false);
+    let runs = Runs::new(backend);
+    let reads = route::StoreReads::new(backend);
+    for carrier in carriers {
+        for b in decisions_in(&index, carrier) {
+            if b.kind != "carried" {
+                continue;
+            }
+            let Some(t) = &b.target else { continue };
+            let Some(q) = aimed_question(&index, t) else {
+                continue;
+            };
+            let raiser = q.session.name.as_str();
+            if !is_open(&index, &runs, q) {
+                continue;
+            }
+            if !resolve(&index, &runs, q).applied.iter().any(|r| same(r, b)) {
+                continue;
+            }
+            let mut hops: Vec<(String, String)> = Vec::new();
+            let mut held: Vec<(HopRole, String, String)> = Vec::new();
+            if let Some(Recipient::Session(to) | Recipient::Anchor(to)) =
+                subject_str(b, "to").map(Recipient::parse)
+            {
+                if let Ok(Some(start)) = reads.locate(raiser, &[]) {
+                    if let Ok((position, _)) = route::position_of(&reads, &start) {
+                        let standing =
+                            route::named_standing(&reads, &position, &to).unwrap_or_default();
+                        hops.extend(standing.hops.into_iter().map(|(s, p)| (s.name, p.name)));
+                        held.extend(
+                            standing
+                                .visited
+                                .into_iter()
+                                .map(|p| (HopRole::Climbed, p.name, to.clone())),
+                        );
+                    }
+                }
+            }
+            let writer = writer_of(b);
+            let stands = runs.stands_for(writer);
+            let direct = runs
+                .raiser_tree(raiser)
+                .is_some_and(|t| t.position == writer || t.above.iter().any(|a| a == writer));
+            if !direct {
+                // `stands_for` lists the writer, then each session it
+                // continues, nearest first: each pair is (successor,
+                // predecessor).
+                for w in stands.windows(2) {
+                    hops.push((w[0].clone(), w[1].clone()));
+                }
+            }
+            // An end of a hop is named for the hop, ahead of its place on a
+            // climb.
+            let mut ends: Vec<(HopRole, String, String)> = Vec::new();
+            for (succ, pred) in hops {
+                ends.push((HopRole::Predecessor, pred.clone(), succ.clone()));
+                ends.push((HopRole::Successor, succ, pred));
+            }
+            held.retain(|(_, name, _)| !ends.iter().any(|(_, n, _)| n == name));
+            ends.extend(held);
+            for (role, name, other) in ends {
+                let hold = HopHold {
+                    identity: identity(q),
+                    raiser: raiser.to_string(),
+                    role,
+                    other,
+                };
+                if !out.iter().any(|(n, h)| *n == name && *h == hold) {
+                    out.push((name, hold));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The members of `removing` a by-rule removal keeps for [`hop_holds`]'s
+/// `holds`: each hold whose question's raiser isn't removed with them.
+pub fn kept_for_hops(
+    holds: &[(String, HopHold)],
+    removing: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<HopHold>> {
+    let mut kept: BTreeMap<String, Vec<HopHold>> = BTreeMap::new();
+    for (name, hold) in holds {
+        if removing.contains(name) && !removing.contains(&hold.raiser) {
+            kept.entry(name.clone()).or_default().push(hold.clone());
+        }
+    }
+    kept
+}
+
+/// Why [`kept_for_hops`] keeps a member, one reason per hold joined by
+/// "; ", with no "kept: " prefix so a caller can add it to another
+/// holder's detail.
+pub fn kept_for_hops_reasons(holds: &[HopHold]) -> String {
+    use crate::session::hierarchy::sanitize;
+    let each: Vec<String> = holds
+        .iter()
+        .map(|h| {
+            let what = match h.role {
+                HopRole::Predecessor => format!(
+                    "the predecessor end of the supersede hop ({} superseding it)",
+                    sanitize(&h.other)
+                ),
+                HopRole::Successor => format!(
+                    "the successor end of the supersede hop (it superseding {})",
+                    sanitize(&h.other)
+                ),
+                HopRole::Climbed => format!(
+                    "on the dispatcher chains the tree test climbs to reach {}, the destination",
+                    sanitize(&h.other)
+                ),
+            };
+            format!(
+                "it is {what} of a carry that open question {}, raised by {}, stands on \
+                 (removing it would send the question back to an earlier addressee)",
+                sanitize(&h.identity),
+                sanitize(&h.raiser),
+            )
+        })
+        .collect();
+    each.join("; ")
+}
+
 /// The open questions each of `sessions` raised, as [`open_by_session`]
 /// reads them, but reading in full only what deciding them needs
 /// ([`Index::printing_local`], with its `holders_of` and `listed`), and
@@ -1221,4 +1600,52 @@ pub fn open_by_session(backend: &Backend) -> BTreeMap<String, Vec<String>> {
             (!open.is_empty()).then(|| (s.clone(), open))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod limit_lock_tests {
+    use super::*;
+
+    /// A writer that can't take the lock names the file, the pid that
+    /// holds it and how long it has held it.
+    #[test]
+    fn a_held_limit_lock_names_its_holder() {
+        let home = tempfile::tempdir().unwrap();
+        let _held = lock_person_limit(home.path(), "run-root").unwrap();
+        let err = match lock_person_limit_within(
+            home.path(),
+            "run-root",
+            std::time::Duration::from_millis(100),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("a second take of a held lock succeeded"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("(pid {}, ", std::process::id()))
+                && message.contains("holding it for "),
+            "{message}"
+        );
+        assert!(message.contains(PERSON_LIMIT_LOCKS_DIR), "{message}");
+    }
+
+    /// Once the holder drops the lock, the next writer takes it and its
+    /// own stamp replaces the last one.
+    #[test]
+    fn a_released_limit_lock_is_taken_and_restamped() {
+        let home = tempfile::tempdir().unwrap();
+        drop(lock_person_limit(home.path(), "run-root").unwrap());
+        let _again = lock_person_limit(home.path(), "run-root").unwrap();
+        let dir = home.path().join(PERSON_LIMIT_LOCKS_DIR);
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let holder = crate::lock_holder::read(&file).expect("a stamp");
+        assert_eq!(holder.pid, std::process::id());
+        assert!(holder.held_secs < 60);
+    }
 }

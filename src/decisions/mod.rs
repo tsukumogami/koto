@@ -31,6 +31,7 @@
 //! - [`standing`]: who may reverse what, where a reversal is recorded,
 //!   racing reversals and each decision's status.
 
+pub mod ask;
 pub mod attempts;
 pub mod attest;
 pub mod body;
@@ -48,6 +49,7 @@ pub mod read;
 pub mod route;
 pub mod standing;
 pub mod store;
+pub mod typed;
 
 pub use koto_session_reader::decisions::{
     is_decision_area_key, is_decision_id, is_write_once_key, AIMED_AREA, DECISIONS_AREA,
@@ -63,6 +65,50 @@ pub const AREAS: [&str; 3] = [DECISIONS_AREA, AIMED_AREA, PACKS_AREA];
 /// body, so the readers that iterate [`AREAS`] never see it, but it is as
 /// write-once as they are.
 pub const PACKETS_AREA: &str = "koto/packets";
+
+/// How many bucket requests one session's read keeps in flight: its area
+/// listings, then the GETs of the objects they list.
+pub(crate) const OBJECT_WORKERS: usize = 8;
+
+/// `run` over every item of `items`, at most `workers` threads at once,
+/// each result in its item's place, every item run whatever the others
+/// returned. Bucket reads and writes that don't depend on each other (a
+/// session's area listings and objects, the aimed records of each target,
+/// the aimed index's backfill) go through it, since against a distant
+/// bucket asking one after another costs one round trip each (koto#954).
+/// It reports nothing to the read deadline; `standing`'s `concurrently`
+/// counts each job as a session asked and answered on top of it. Not the
+/// cloud backend's private `in_parallel`, which runs writes in chunks and
+/// stops at a failing chunk.
+pub(crate) fn fan_out<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    run: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() <= 1 || workers <= 1 {
+        return items.iter().map(run).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<std::sync::Mutex<Option<R>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(items.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let r = run(item);
+                *done[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
+            });
+        }
+    });
+    done.into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .expect("every item ran")
+        })
+        .collect()
+}
 
 /// The id `n` formats to.
 pub fn format_id(n: u64) -> String {
@@ -104,6 +150,20 @@ pub mod codes {
     /// The sessions routing has to read couldn't be read; nothing was
     /// decided and nothing was written.
     pub const ROUTING_UNREADABLE: &str = "routing_unreadable";
+    /// Another koto command held the session's manifest lock for the whole
+    /// of the writer's bounded wait; the message names the lock and, from
+    /// its stamp, the holder's pid, command and how long it has held it.
+    /// Nothing was written.
+    pub const STORE_LOCK_HELD: &str = "store_lock_held";
+    /// An ask, check or review raised or passed to a person cites no
+    /// undecided attempt of the writer's own run tied to it
+    /// ([`super::attempts::raise_attempt`], [`super::attempts::readdress_attempt`]).
+    /// Nothing was written.
+    pub const ATTEMPT_REQUIRED: &str = "attempt_required";
+    /// The content a person would answer from misses a part, or holds one
+    /// that is empty or more than one paragraph ([`super::ask::check_shape`]).
+    /// The field names the part. Nothing was written.
+    pub const ASK_INCOMPLETE: &str = "ask_incomplete";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names
@@ -113,6 +173,10 @@ pub struct DecisionError {
     pub code: &'static str,
     pub field: Option<String>,
     pub message: String,
+    /// For [`codes::STORE_LOCK_HELD`], the held lock and its holder alone,
+    /// without the message's advice, so a command that appended its own
+    /// event before the decision can say what was and wasn't written.
+    pub lock_held: Option<String>,
 }
 
 impl DecisionError {
@@ -121,6 +185,7 @@ impl DecisionError {
             code: codes::INVALID_DECISION,
             field: Some(field.to_string()),
             message: message.into(),
+            lock_held: None,
         }
     }
 
@@ -129,6 +194,26 @@ impl DecisionError {
             code,
             field: None,
             message: message.into(),
+            lock_held: None,
+        }
+    }
+
+    /// The warning a command prints when it appended `what` (its own event)
+    /// and the decision written after it failed. A held lock gets its own
+    /// wording: the event is in, the decision isn't, and running the command
+    /// again would append `what` a second time.
+    pub fn after_event_warning(&self, session: &str, what: &str) -> String {
+        match &self.lock_held {
+            Some(held) => format!(
+                "warning: the {what} was recorded in '{session}', but not as a decision: {held}. \
+                 Don't run the command again, which would record the {what} a second time; \
+                 to add the decision, run `koto decisions record` with `--kind judgment` once \
+                 that command ends"
+            ),
+            None => format!(
+                "warning: the {what} recorded in '{session}' wasn't recorded as a decision: {}",
+                self.message
+            ),
         }
     }
 }

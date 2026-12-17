@@ -211,7 +211,7 @@ fn continues_appends_a_correction_readable_from_the_other_home() {
 #[test]
 fn after_continues_the_read_at_the_new_dispatcher_lists_the_question_and_the_old_one_doesnt() {
     let l = lane();
-    let id = l.b.raise(&l.w2, "which-way", "person:owner");
+    let id = l.b.ask(&l.w2, "which-way", "person:owner");
     assert_eq!(identities(&l.a.fleet_read(&l.w1)), vec![id.clone()]);
     assert!(identities(&l.a.fleet_read(&l.m)).contains(&id));
 
@@ -424,7 +424,7 @@ fn a_dispatcher_in_another_workspace_is_recorded_and_pointed_to_under_its_prefix
         corrections(&l.s3, &l.bp, &l.w2)[0]["new_prefix"],
         l.ap.as_str()
     );
-    let id = l.b.raise(&l.w2, "which-way", "person:owner");
+    let id = l.b.ask(&l.w2, "which-way", "person:owner");
     assert!(identities(&l.a.fleet_read(&l.m)).contains(&id));
 }
 
@@ -475,8 +475,8 @@ fn after_adoption_the_adopter_lists_the_subtree_and_the_old_dispatcher_doesnt() 
     let l = lane();
     let o = l.a.anchor("owner", &[]);
     let w3 = l.b.child_of("w3", &l.w2, &l.b, &l.s3);
-    let q2 = l.b.raise(&l.w2, "at-w2", "person:owner");
-    let q3 = l.b.raise(&w3, "at-w3", "person:owner");
+    let q2 = l.b.ask(&l.w2, "at-w2", "person:owner");
+    let q3 = l.b.ask(&w3, "at-w3", "person:owner");
     let mut both = vec![q2, q3];
     both.sort();
     let mut before = identities(&l.a.fleet_read(&l.w1));
@@ -573,7 +573,7 @@ fn a_failed_pointer_write_is_owed_refuses_a_raise_and_is_repaired_by_the_next_co
             serde_json::from_slice(&std::fs::read(owed_mark(&l.b, &l.w2)).unwrap()).unwrap();
         assert_eq!(mark["key"], key.as_str(), "{how}");
 
-        let raised = l.b.raise_run(&l.w2, "which-way", Some("person:owner"));
+        let raised = l.b.ask_run(&l.w2, "which-way", Some("person:owner"));
         assert_code(&raised, 2);
         assert!(
             format!("{}{}", raised.stdout, raised.stderr).contains("pointer_owed"),
@@ -581,10 +581,10 @@ fn a_failed_pointer_write_is_owed_refuses_a_raise_and_is_repaired_by_the_next_co
         );
 
         l.s3.clear_faults();
-        assert_code(&l.b.run(&["decisions", "list", &l.w2]), 0);
+        assert_code(&l.b.run(&["status", &l.w2]), 0);
         assert!(l.s3.object(&key).is_some(), "{how}");
         assert!(!owed_mark(&l.b, &l.w2).exists(), "{how}");
-        let id = l.b.raise(&l.w2, "which-way", "person:owner");
+        let id = l.b.ask(&l.w2, "which-way", "person:owner");
         assert!(identities(&l.a.fleet_read(&l.m)).contains(&id), "{how}");
     }
 }
@@ -607,7 +607,7 @@ fn a_later_dispatched_by_link_changes_neither_origin_nor_the_walk() {
     let l = lane();
     let o = l.a.anchor("owner", &[]);
     assert_code(&correct(&l.b, &l.w2, &l.w1, &l.m, Some(&l.ap)), 0);
-    let id = l.b.raise(&l.w2, "which-way", "person:owner");
+    let id = l.b.ask(&l.w2, "which-way", "person:owner");
     let out = l.b.run(&["session", "link", &l.w2, "--dispatched-by", &o]);
     assert_code(&out, 0);
     assert_eq!(dispatcher(&l.b, &l.w2), l.m);

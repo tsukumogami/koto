@@ -7,7 +7,6 @@ use koto_session_reader::source::{CTX_DIR, MANIFEST_FILE, MANIFEST_LOCK_FILE};
 
 use crate::cache::sha256_hex;
 use crate::engine::persistence;
-use crate::engine::template_source_status::check_template_source_dir;
 use crate::engine::types::{now_iso8601, Event, EventPayload, StateFileHeader};
 use crate::session::context::{ContextStore, KeyMeta, Manifest};
 use crate::session::validate::{validate_context_key, validate_session_id};
@@ -291,22 +290,20 @@ impl SessionBackend for LocalBackend {
                 continue;
             }
 
+            // A directory with no state file fails the read and is skipped
+            // with the unreadable ones, so no separate existence check: one
+            // fewer `stat` per session on a walk of the whole store.
             let state_path = entry.path().join(state_file_name(&dir_name));
-            if !state_path.exists() {
-                continue;
-            }
-
             match persistence::read_header(&state_path) {
                 Ok(header) => {
-                    // Compute from the header already in memory -- no new I/O.
-                    let template_source_status = check_template_source_dir(&header);
                     let session_id = (!header.session_id.is_empty()).then_some(header.session_id);
                     results.push(SessionInfo {
                         id: dir_name,
                         created_at: header.created_at,
                         template_hash: header.template_hash,
                         parent_workflow: header.parent_workflow,
-                        template_source_status,
+                        template_source_status: None,
+                        template_source_dir: header.template_source_dir,
                         execution_dir: header.execution_dir,
                         session_id,
                         kind: header.kind,
@@ -861,6 +858,44 @@ impl LocalBackend {
         f().map(Some)
     }
 
+    /// [`with_manifest_lock`](Self::with_manifest_lock) for a writer whose
+    /// caller can't wait long (koto#938): it waits at most `wait`, and once
+    /// it has waited `note_after` it says on stderr which lock it waits on
+    /// and who holds it, so a caller that stops it first still has the
+    /// reason. `Ok(Err(..))`, with `f` never run, when the lock is still
+    /// held once `wait` has passed.
+    pub(crate) fn with_manifest_lock_reporting<T>(
+        &self,
+        session: &str,
+        note_after: std::time::Duration,
+        wait: std::time::Duration,
+        f: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<Result<T, LockHeld>> {
+        let ctx_dir = self.ctx_dir(session);
+        fs::create_dir_all(&ctx_dir)
+            .with_context(|| format!("failed to create ctx directory: {}", ctx_dir.display()))?;
+        let path = self.manifest_lock_path(session);
+        let started = std::time::Instant::now();
+        let first = note_after.min(wait);
+        if let Some(_lock) = self.lock_manifest_within(session, first)? {
+            return f().map(Ok);
+        }
+        eprintln!(
+            "koto: waiting for {}, which another koto command{} holds",
+            path.display(),
+            crate::lock_holder::describe(&path)
+        );
+        let rest = wait.saturating_sub(started.elapsed());
+        if let Some(_lock) = self.lock_manifest_within(session, rest)? {
+            return f().map(Ok);
+        }
+        Ok(Err(LockHeld {
+            holder: crate::lock_holder::read(&path),
+            path,
+            waited: started.elapsed(),
+        }))
+    }
+
     /// Take `session`'s manifest lock, whose directory the caller created,
     /// waiting as long as it takes. When this thread already holds it, the
     /// outer hold covers the caller and nothing is taken.
@@ -869,9 +904,17 @@ impl LocalBackend {
         if held_manifest_locks::held_by_this_thread(&path) {
             return Ok(ManifestLock::nested());
         }
+        #[cfg(unix)]
+        let file = {
+            let mut file = Self::acquire_flock(&path)?;
+            // Who holds it, for a writer that has to wait (koto#938); a
+            // stamp that can't be written leaves the lock held all the same.
+            let _ = crate::lock_holder::stamp(&mut file);
+            file
+        };
         Ok(ManifestLock {
             #[cfg(unix)]
-            file: Some(Self::acquire_flock(&path)?),
+            file: Some(file),
             _held: Some(held_manifest_locks::hold(&path)),
         })
     }
@@ -889,10 +932,12 @@ impl LocalBackend {
             return Ok(Some(ManifestLock::nested()));
         }
         #[cfg(unix)]
-        let Some(file) = Self::acquire_flock_within(&path, wait)?
+        let Some(mut file) = Self::acquire_flock_within(&path, wait)?
         else {
             return Ok(None);
         };
+        #[cfg(unix)]
+        let _ = crate::lock_holder::stamp(&mut file);
         #[cfg(not(unix))]
         let _ = wait;
         Ok(Some(ManifestLock {
@@ -1242,6 +1287,31 @@ mod held_manifest_locks {
     }
 }
 
+/// A lock another koto command still held when a bounded wait for it
+/// ended: the lock file, who its stamp says holds it, and how long the
+/// waiter waited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockHeld {
+    pub path: PathBuf,
+    pub holder: Option<crate::lock_holder::Holder>,
+    pub waited: std::time::Duration,
+}
+
+impl std::fmt::Display for LockHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another koto command{} holds {}, and it was still held after {:.1} seconds",
+            self.holder
+                .as_ref()
+                .map(crate::lock_holder::Holder::parenthesis)
+                .unwrap_or_default(),
+            self.path.display(),
+            self.waited.as_secs_f64()
+        )
+    }
+}
+
 /// A session's manifest lock, held until dropped: the `flock` and this
 /// thread's record of it, or neither when this thread already held the lock
 /// and the hold is the outer one's.
@@ -1255,6 +1325,10 @@ struct ManifestLock {
 impl Drop for ManifestLock {
     fn drop(&mut self) {
         if let Some(file) = &self.file {
+            // Clear the stamp before letting go, so a waiter that reads it
+            // after the next holder takes the lock, and before that holder
+            // stamps, finds no holder rather than this one.
+            let _ = file.set_len(0);
             LocalBackend::release_flock(file);
         }
     }
@@ -2116,12 +2190,16 @@ mod tests {
         assert_eq!(sessions[0].template_source_status, None);
     }
 
+    /// `list()` carries the recorded `template_source_dir` and leaves the
+    /// check of it to `koto session list`, which prints it: a walk of the
+    /// whole store stats no template directory (koto#938). The check
+    /// itself is covered through the command in
+    /// `tests/stale_template_source_dir_cli_test.rs`.
     #[test]
-    fn list_reports_existing_template_source_status() {
+    fn list_carries_the_template_source_dir_without_checking_it() {
         let tmp = TempDir::new().unwrap();
         let backend = test_backend(tmp.path());
 
-        // Use the temp dir itself as an existing "source" directory.
         let source_dir = tmp.path().join("template-source");
         fs::create_dir_all(&source_dir).unwrap();
         write_state_file_with_template_source_dir(
@@ -2129,22 +2207,6 @@ mod tests {
             "has-source",
             Some(source_dir.clone()),
         );
-
-        let sessions = backend.list().unwrap();
-        assert_eq!(sessions.len(), 1);
-        let status = sessions[0]
-            .template_source_status
-            .as_ref()
-            .expect("template_source_status must be Some when template_source_dir is recorded");
-        assert!(status.exists, "existing directory must report exists: true");
-        assert_eq!(status.path, source_dir);
-    }
-
-    #[test]
-    fn list_reports_missing_template_source_status() {
-        let tmp = TempDir::new().unwrap();
-        let backend = test_backend(tmp.path());
-
         let missing_dir = tmp.path().join("does-not-exist");
         write_state_file_with_template_source_dir(
             tmp.path(),
@@ -2153,16 +2215,11 @@ mod tests {
         );
 
         let sessions = backend.list().unwrap();
-        assert_eq!(sessions.len(), 1);
-        let status = sessions[0]
-            .template_source_status
-            .as_ref()
-            .expect("template_source_status must be Some when template_source_dir is recorded");
-        assert!(
-            !status.exists,
-            "missing directory must report exists: false"
-        );
-        assert_eq!(status.path, missing_dir);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].id, "has-source");
+        assert_eq!(sessions[0].template_source_dir, Some(source_dir));
+        assert_eq!(sessions[1].template_source_dir, Some(missing_dir));
+        assert!(sessions.iter().all(|s| s.template_source_status.is_none()));
     }
 
     // -- scenario 9: list skips directories without state files --

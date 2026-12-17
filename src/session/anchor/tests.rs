@@ -70,6 +70,7 @@ fn req(harness: &str, source: Source) -> OpenRequest {
         workspace: None,
         transcript_path: None,
         authority: None,
+        pointer_prefix: None,
     }
 }
 

@@ -17,7 +17,8 @@ use crate::decisions::read::{Entry, Filters};
 use crate::decisions::standing::{self, reasons, Index, QuestionIndex};
 use crate::decisions::store::Area;
 use crate::decisions::{
-    attest, chain, codes, packets, prompt, store, DecisionError, FORMAT_VERSION,
+    ask, attempts, attest, chain, codes, packets, prompt, store, typed, DecisionError,
+    FORMAT_VERSION,
 };
 use crate::session::{Backend, SessionBackend};
 
@@ -64,6 +65,12 @@ pub struct RecordArgs {
     /// The harness's identifier for the tool call that recorded it
     #[arg(long = "tool-call")]
     pub tool_call: Option<String>,
+    /// With --kind escalate, a typed need: a JSON file holding
+    /// {"need_kind": ask|action|check|review, "options": [{"label",
+    /// "meaning", "description"?}]}, or standard input when the path is -.
+    /// koto writes the question content from it
+    #[arg(long = "need-file", value_name = "PATH")]
+    pub need_file: Option<std::path::PathBuf>,
 }
 
 impl RecordArgs {
@@ -81,6 +88,7 @@ impl RecordArgs {
             || !self.evidence.is_empty()
             || self.reason.is_some()
             || self.tool_call.is_some()
+            || self.need_file.is_some()
     }
 }
 
@@ -183,7 +191,7 @@ pub(crate) fn refuse(command: &str, err: &DecisionError) -> ! {
     if let Some(field) = &err.field {
         out["field"] = serde_json::json!(field);
     }
-    let code = if err.code == "decision_write_failed" {
+    let code = if err.code == "decision_write_failed" || err.code == codes::STORE_LOCK_HELD {
         EXIT_INFRASTRUCTURE
     } else {
         EXIT_CALLER_ERROR
@@ -207,8 +215,8 @@ fn split_pairs(command: &str, field: &str, pairs: &[String]) -> Vec<(String, Str
 /// The limit of twenty, checked by a writer that would leave one more
 /// question waiting on a person: an `escalate` to a person, or a pass-up to
 /// a person. `raiser` (whose session id is `raiser_id`) is the question's
-/// raiser, whoever records the entry. The count is of the open questions
-/// raised in the raiser's run (its own session and the sessions it
+/// raiser, whoever records the entry. The count is of the open needs, of
+/// every need kind, raised in the raiser's run (its own session and the sessions it
 /// continues, by session id, so a new session reusing a removed session's
 /// name starts at zero) that wait on a person now, across every handle,
 /// leaving out the question being passed up, which is already counted
@@ -240,7 +248,7 @@ fn check_person_limit(
                     field,
                     format!(
                         "koto couldn't take the lock that keeps the run of '{raiser}' within \
-                         the limit of twenty open questions waiting on a person, so it can't \
+                         the limit of twenty open needs waiting on a person, so it can't \
                          count them safely and wrote nothing: {e}"
                     ),
                 ),
@@ -252,7 +260,7 @@ fn check_person_limit(
     let open = questions::open_to_person(&index, &runs, &raisers, except);
     if open >= questions::PERSON_LIMIT {
         let mut message = format!(
-            "the run of '{raiser}' holds {open} open questions waiting on a person, and the \
+            "the run of '{raiser}' holds {open} open needs waiting on a person, and the \
              limit of twenty ({}) is reached: one has to be answered, settled or withdrawn \
              before another waits on a person",
             questions::PERSON_LIMIT
@@ -267,8 +275,11 @@ fn check_person_limit(
 }
 
 /// Refuse a raise whose `links_to` names no question this machine's store
-/// holds: exit 2 naming the identity, and nothing is written.
-fn check_link(backend: &Backend, link: &str, command: &str) {
+/// holds and, under the cloud backend, none raised in the raiser's tree on
+/// any machine sharing the bucket
+/// ([`crate::decisions::fleet::question_in_tree`]): exit 2 naming the
+/// identity, and nothing is written.
+fn check_link(backend: &Backend, raiser: &str, link: &str, command: &str) {
     let (sid, did) = link.split_once('/').unwrap_or_default();
     let index = Index::scan(backend, false);
     let found = index.sessions().values().flatten().any(|e| {
@@ -276,19 +287,40 @@ fn check_link(backend: &Backend, link: &str, command: &str) {
             if b.session.id == sid && b.id == did
                 && crate::decisions::questions::is_question(b))
     });
-    if !found {
-        refuse(
-            command,
-            &DecisionError {
-                code: codes::DECISION_NOT_FOUND,
-                field: Some("subject.links_to".to_string()),
-                message: format!(
-                    "links_to '{link}' resolves to no question in this machine's store; nothing \
-                     was written"
-                ),
-            },
-        );
+    if found {
+        return;
     }
+    // A question raised on another machine sharing the bucket, in the
+    // raiser's tree: found through the tree, never a listing of the bucket.
+    let mut looked = "this machine's store";
+    let mut note = String::new();
+    if let Backend::Cloud(cloud) = backend {
+        looked = "this machine's store or the raiser's tree";
+        match crate::decisions::fleet::question_in_tree(cloud, backend, raiser, sid, did) {
+            Ok(lookup) if lookup.found => return,
+            Ok(lookup) if !lookup.unread.is_empty() => {
+                let parts: Vec<String> = lookup
+                    .unread
+                    .iter()
+                    .map(|u| format!("{} ({})", u.part, u.reason))
+                    .collect();
+                note = format!(" (parts of the tree not read: {})", parts.join("; "));
+            }
+            Ok(_) => {}
+            Err(e) => note = format!(" (the raiser's tree couldn't be read: {e})"),
+        }
+    }
+    refuse(
+        command,
+        &DecisionError {
+            code: codes::DECISION_NOT_FOUND,
+            field: Some("subject.links_to".to_string()),
+            message: format!(
+                "links_to '{link}' resolves to no question in {looked}{note}; nothing was written"
+            ),
+            lock_held: None,
+        },
+    );
 }
 
 /// Refuse a raise or pass-up recorded in `session` while a children
@@ -446,6 +478,87 @@ fn route_recipient(
     }
 }
 
+/// The person boundary (DESIGN-typed-needs.md, Decision 6): an escalate
+/// whose recipient, once routed, is a person, or a pass-up of one to a
+/// person, must cite an undecided attempt of the writer's own run (an ask,
+/// check or review; see [`ask::needs_attempt`]) and carry the parts a
+/// person answers from ([`ask::check_shape`]). Each refusal exits 2 before
+/// anything is written: `attempt_required` on field `basis`, then
+/// `ask_incomplete` naming the part. A recipient that isn't a person needs
+/// neither.
+///
+/// `subject` is the question's subject: the one being written on a raise,
+/// the raised escalate's on a pass-up (`passed_up`, with the question).
+/// `content` is the question's content when it is known now: the bytes koto
+/// built from a typed need on a raise, or, on a pass-up, an untyped
+/// question's stored packet. An untyped ask whose packet isn't stored yet is checked when it is, by
+/// `decisions content write`, since shirabe records the escalate first and
+/// writes its content right after.
+fn check_person_boundary(
+    backend: &Backend,
+    command: &str,
+    writer: &str,
+    subject: &std::collections::BTreeMap<String, serde_json::Value>,
+    basis: &[BasisRef],
+    content: Option<&[u8]>,
+    passed_up: Option<&DecisionBody>,
+) {
+    use crate::decisions::body::Recipient;
+    let to_person = subject
+        .get("recipient")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|r| matches!(Recipient::parse(r), Recipient::Person(_)));
+    if !to_person {
+        return;
+    }
+    // On a pass-up the question's own subject says which parts it needs.
+    let question = passed_up.map_or(subject, |q| &q.subject);
+    if ask::needs_attempt(question) {
+        let index = Index::scan(backend, false);
+        let now = crate::engine::types::now_iso8601();
+        let tied = match passed_up {
+            None => attempts::raise_attempt(backend, &index, writer, basis, &now),
+            Some(q) => attempts::readdress_attempt(backend, &index, writer, basis, q, &now),
+        };
+        if !tied {
+            let message = match passed_up {
+                None => format!(
+                    "an ask reaching a person cites an attempt to decide it first: record a \
+                     judgment with --subject result=undecided in '{writer}' (or a session its \
+                     run continues) and give it as --basis <session>:<attempt id>. A basis \
+                     naming another session's attempt, a decided or reversed one, or one \
+                     recorded after the raise doesn't count"
+                ),
+                Some(q) => format!(
+                    "a pass-up to a person cites the passing session's own attempt to decide \
+                     the question: record a judgment with --subject result=undecided in \
+                     '{writer}' whose --basis names {}:{}, and give it as --basis \
+                     <session>:<attempt id>. The raiser's attempt, a decided or reversed one, \
+                     or one tied to another question doesn't count",
+                    q.session.name, q.id
+                ),
+            };
+            refuse(
+                command,
+                &DecisionError {
+                    code: codes::ATTEMPT_REQUIRED,
+                    field: Some("basis".to_string()),
+                    message,
+                    lock_held: None,
+                },
+            );
+        }
+    }
+    match content {
+        Some(bytes) => ask::check_shape_bytes(bytes).unwrap_or_else(|e| refuse(command, &e)),
+        // A typed need's content is always koto's own, and is given.
+        None if question.contains_key("need_kind") => {}
+        None if !question.contains_key("packet") => refuse(command, &ask::no_packet()),
+        // Checked when `decisions content write` stores it.
+        None => {}
+    }
+}
+
 /// `koto decisions record <session> --kind <k> --outcome <o> ...`.
 pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<()> {
     const COMMAND: &str = "decisions record";
@@ -503,6 +616,22 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             ),
         );
     }
+    let need = args.need_file.as_deref().map(|path| {
+        if kind != "escalate" {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "need_file",
+                    format!(
+                        "--need-file goes with --kind escalate; a '{kind}' decision takes no need"
+                    ),
+                ),
+            );
+        }
+        read_need_file(path)
+            .and_then(|bytes| body::parse_need(&bytes))
+            .unwrap_or_else(|e| refuse(COMMAND, &e))
+    });
     let req = Request {
         kind,
         outcome: args.outcome.clone().unwrap_or_default(),
@@ -511,6 +640,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         evidence: args.evidence.clone(),
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
+        need,
     };
     // A raise with no recipient is routed to the raiser's live owner once
     // the session is known; its other fields are checked now, as with one.
@@ -551,7 +681,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
     }
     if req.kind == "escalate" {
         if let Some(link) = subject.get("links_to").and_then(serde_json::Value::as_str) {
-            check_link(backend, link, COMMAND);
+            check_link(backend, name, link, COMMAND);
         }
         refuse_if_pointer_owed(backend, name, COMMAND);
         let named = subject
@@ -565,9 +695,68 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             COMMAND,
             "subject.recipient",
         );
+        // A need is raised to a person; one routed to a session or an
+        // anchor because it named no recipient is refused before anything
+        // is written.
+        if subject.contains_key("need_kind")
+            && !matches!(
+                crate::decisions::body::Recipient::parse(&routed.recipient),
+                crate::decisions::body::Recipient::Person(_)
+            )
+        {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "subject.recipient",
+                    format!(
+                        "a need with a kind and options is raised to a person, and this one \
+                         would wait on '{}': name its recipient as person:<handle>",
+                        routed.recipient
+                    ),
+                ),
+            );
+        }
         subject.insert(
             "recipient".to_string(),
             serde_json::Value::String(routed.recipient),
+        );
+    }
+    // A typed need's question content is written by koto from the need, and
+    // the escalate carries its hash, so the existing prompt and typed answer
+    // routes check a person's answer against the need's own options and the
+    // attested content digest covers every meaning.
+    let need_content = match body::need_content(&subject) {
+        Some(bytes) if req.kind == "escalate" => {
+            if bytes.len() > packets::MAX_PACKET_BYTES {
+                refuse(
+                    COMMAND,
+                    &DecisionError::invalid(
+                        "need_file",
+                        format!(
+                            "the question content built from the need is larger than the 16 \
+                             KiB cap ({} bytes)",
+                            packets::MAX_PACKET_BYTES
+                        ),
+                    ),
+                );
+            }
+            subject.insert(
+                "packet".to_string(),
+                serde_json::Value::String(packets::hash(&bytes)),
+            );
+            Some(bytes)
+        }
+        _ => None,
+    };
+    if req.kind == "escalate" {
+        check_person_boundary(
+            backend,
+            COMMAND,
+            name,
+            &subject,
+            &basis,
+            need_content.as_deref(),
+            None,
         );
     }
 
@@ -661,16 +850,43 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
     })
     .unwrap_or_else(|e| refuse(COMMAND, &e));
 
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": name,
-            "id": written.id,
-            "status": if written.kind == "refused" { "refused" } else { "in-effect" },
-            "decision": written,
-        }))?
-    );
+    // The need's question content, written once the escalate holds its
+    // hash. A content write that fails leaves the question raised without
+    // it: the same bytes can still be written with `decisions content
+    // write`, and a person's answer is refused until they are.
+    if let Some(bytes) = &need_content {
+        let packet = written
+            .subject
+            .get("packet")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if let Err(e) = packets::write(backend, name, &written.id, packet, bytes) {
+            eprintln!(
+                "warning: need {} is recorded, but koto couldn't write its question content, \
+                 so a person's answer to it is refused until the content is written: {}",
+                written.id, e.message
+            );
+        }
+    }
+
+    // A question waits on its recipient now: ring it, after the write.
+    if written.kind == "escalate" {
+        if let Some(r) = written
+            .subject
+            .get("recipient")
+            .and_then(serde_json::Value::as_str)
+        {
+            ring_addressee(backend, &crate::decisions::body::Recipient::parse(r));
+        }
+    }
+
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": name,
+        "id": written.id,
+        "status": if written.kind == "refused" { "refused" } else { "in-effect" },
+        "decision": written,
+    }));
     Ok(())
 }
 
@@ -703,10 +919,7 @@ pub fn record_choice_judgment(
         gate_pass::record(backend, &prepared)
     })();
     if let Err(e) = written {
-        eprintln!(
-            "warning: the choice recorded in '{name}' wasn't recorded as a decision: {}",
-            e.message
-        );
+        eprintln!("{}", e.after_event_warning(name, "choice"));
     }
 }
 
@@ -750,10 +963,12 @@ pub fn directed_gate_pass(
             )
         })
         .unwrap_or_else(|e| {
-            let code = if e.code == codes::DECIDER_MISSING {
-                NextErrorCode::DeciderMissing
-            } else {
-                NextErrorCode::InvalidDecision
+            let code = match e.code {
+                codes::DECIDER_MISSING => NextErrorCode::DeciderMissing,
+                // Recording the refusal hit a held lock or a failed write:
+                // exit 3, as the tick's own write would.
+                codes::STORE_LOCK_HELD | "decision_write_failed" => NextErrorCode::PersistenceError,
+                _ => NextErrorCode::InvalidDecision,
             };
             let err = NextError {
                 code,
@@ -823,7 +1038,25 @@ pub fn handle_list(backend: &Backend, name: &str, args: &ListArgs) -> Result<()>
     let out = serde_json::to_string(&standing::list(backend, name, args.below, &filters))?;
     crate::read_deadline::settle();
     println!("{out}");
+    hint_aimed_backfill();
     Ok(())
+}
+
+/// The line on stderr after a read that had to list every local session's
+/// aimed area because the bucket's index of aimed records isn't marked
+/// complete ([`standing::swept_without_index`]): the answer is complete,
+/// but every such read costs one listing per session until the index is
+/// built (koto#954).
+pub const AIMED_INDEX_MISSING_HINT: &str = "koto: this bucket's index of aimed records isn't \
+     marked complete, so this read listed every session's aimed area; run `koto decisions \
+     backfill-aimed-index` once to build it";
+
+/// Print [`AIMED_INDEX_MISSING_HINT`] when a read in this process had to
+/// sweep for want of the index.
+fn hint_aimed_backfill() {
+    if standing::swept_without_index() {
+        eprintln!("{AIMED_INDEX_MISSING_HINT}");
+    }
 }
 
 /// `koto decisions show <session> <id>`.
@@ -855,6 +1088,7 @@ pub fn handle_show(backend: &Backend, name: &str, id: &str) -> Result<()> {
             let out = serde_json::to_string(&out)?;
             crate::read_deadline::settle();
             println!("{out}");
+            hint_aimed_backfill();
         }
         None => refuse(
             COMMAND,
@@ -1060,6 +1294,7 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
         evidence: args.evidence.clone(),
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
+        need: None,
     };
     let subject = body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e));
     let basis = body::parse_basis(&req.basis).unwrap_or_else(|e| refuse(COMMAND, &e));
@@ -1328,16 +1563,13 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
         );
     }
 
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": recorded_in,
-            "id": written.id,
-            "status": "in-effect",
-            "decision": written,
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": recorded_in,
+        "id": written.id,
+        "status": "in-effect",
+        "decision": written,
+    }));
     Ok(())
 }
 
@@ -1358,14 +1590,47 @@ pub struct AnswerArgs {
     /// --basis or --evidence the question accepts)
     #[arg(long, default_value = "answered")]
     pub outcome: String,
-    /// Who answered: session, or person:<handle> with --prompt
+    /// Who answered: session, or person:<handle> with --prompt or --typed
     #[arg(long)]
     pub by: Option<String>,
     /// The question prompt a person answered, as <harness session id>/<call
     /// id>/<position>: the question-tool call in this harness session's
     /// record that showed the question at that 1-based position
-    #[arg(long, value_name = "HARNESS/CALL/POSITION")]
+    #[arg(long, value_name = "HARNESS/CALL/POSITION", conflicts_with = "typed")]
     pub prompt: Option<String>,
+    /// The turn a person typed their answer in, as <harness session
+    /// id>/<turn id>: the latest turn of this harness session's record,
+    /// typed by a person after the session's opening turn. Goes with
+    /// --by person:<handle>, --digest and one of --option or --words, and
+    /// only for a question open and waiting on that person
+    #[arg(long, value_name = "HARNESS/TURN", conflicts_with = "text")]
+    pub typed: Option<String>,
+    /// With --typed, the SHA-256 of the turn's typed text, as sha256:<hex>
+    #[arg(long, value_name = "sha256:HEX", requires = "typed")]
+    pub digest: Option<String>,
+    /// With --typed, the question's option the person's typed reply picks,
+    /// exactly as the option is labelled
+    #[arg(
+        long,
+        value_name = "LABEL",
+        requires = "typed",
+        conflicts_with = "words"
+    )]
+    pub option: Option<String>,
+    /// With --typed, the person's own words: the turn's whole typed text,
+    /// compared with whitespace normalized
+    #[arg(long, value_name = "TEXT", requires = "typed", conflicts_with_all = ["option", "words_file"])]
+    pub words: Option<String>,
+    /// With --typed, the person's own words read from a file, or from
+    /// standard input when the path is -, so they never appear in the
+    /// command line
+    #[arg(
+        long = "words-file",
+        value_name = "PATH",
+        requires = "typed",
+        conflicts_with = "option"
+    )]
+    pub words_file: Option<std::path::PathBuf>,
     /// The agent within the answering session that answered
     #[arg(long)]
     pub agent: Option<String>,
@@ -1449,14 +1714,60 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             &DecisionError::invalid("reason", "a withdrawal needs --reason saying why"),
         );
     }
+    let typed = match (&args.typed, person) {
+        (Some(_), false) => refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "typed",
+                "--typed is a person's typed-turn evidence and goes with --by person:<handle>; \
+                 a session's answer never carries it",
+            ),
+        ),
+        (Some(t), true) => {
+            let t = typed::Pointer::parse(t)
+                .unwrap_or_else(|m| refuse(COMMAND, &DecisionError::invalid("typed", m)));
+            let digest_ok = args.digest.as_deref().is_some_and(|d| {
+                d.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+            });
+            if !digest_ok {
+                refuse(
+                    COMMAND,
+                    &DecisionError::invalid(
+                        "digest",
+                        "--typed needs --digest sha256:<64 lowercase hex digits>, the SHA-256 of \
+                         the turn's typed text",
+                    ),
+                );
+            }
+            if args.option.is_none() && args.words.is_none() && args.words_file.is_none() {
+                refuse(
+                    COMMAND,
+                    &DecisionError::invalid(
+                        "typed",
+                        "--typed needs one of --option <label> (the option the person's reply \
+                         picks), --words-file <path> or --words <text> (the person's own \
+                         words, as typed; - reads them from standard input)",
+                    ),
+                );
+            }
+            Some(t)
+        }
+        (None, _) => None,
+    };
     let pointer = match (&args.prompt, person) {
+        (None, true) if typed.is_some() => None,
         (None, true) => refuse(
             COMMAND,
             &DecisionError::invalid(
                 "prompt",
                 "a person's answer needs the question-prompt evidence: pass --prompt <harness \
                  session id>/<call id>/<position>, naming the question-tool call that showed \
-                 the question",
+                 the question, or --typed <harness session id>/<turn id> for a reply the person \
+                 typed",
             ),
         ),
         (Some(_), false) => refuse(
@@ -1477,6 +1788,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // question is known; until then a placeholder passes the shape check.
     let given_text = match (&pointer, &args.text) {
         (Some(_), _) => Some("-".to_string()),
+        (None, _) if typed.is_some() => Some("-".to_string()),
         (None, Some(t)) => Some(t.clone()),
         (None, None) if outcome == "withdrawn" => None,
         (None, None) if outcome == "settled" => refuse(
@@ -1503,6 +1815,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         evidence: args.evidence.clone(),
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
+        need: None,
     };
     let mut subject = body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e));
     if given_text
@@ -1539,6 +1852,38 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         );
     }
     let run_mode = decider::run_mode(&flags, &observed).unwrap_or_else(|e| refuse(COMMAND, &e));
+    // A prompt another program delivers into an unattended run (a retask, a
+    // resume) carries the typed label too: with no person there, no turn
+    // counts as their typed reply. The harness's own mark counts as well:
+    // `CLAUDE_CODE_SESSION_ATTENDED=0` is a background session, as shirabe
+    // reads it, even where koto's run mode is unset and reads unknown.
+    let harness_unattended = std::env::var("CLAUDE_CODE_SESSION_ATTENDED")
+        .ok()
+        .as_deref()
+        == Some("0");
+    if typed.is_some()
+        && (run_mode.value == "unattended"
+            || observed.run_mode.as_deref() == Some("unattended")
+            || harness_unattended)
+    {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "typed",
+                "koto's run mode or the harness's CLAUDE_CODE_SESSION_ATTENDED reads unattended, \
+                 so no person is there to have typed a reply; a typed reply is recorded only in \
+                 an attended session",
+            ),
+        );
+    }
+    let words = match (&args.words, &args.words_file) {
+        (Some(w), _) => Some(w.clone()),
+        (None, Some(path)) => Some(
+            read_words(path)
+                .unwrap_or_else(|m| refuse(COMMAND, &DecisionError::invalid("words", m))),
+        ),
+        (None, None) => None,
+    };
 
     // The question, read from the asker's own copy with no lock and no
     // pull: nothing in the asker's session is touched.
@@ -1591,6 +1936,60 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             ),
         );
     }
+    // A need with options is settled by option only: free text can't say
+    // which meaning the person chose. Refused before any evidence is read,
+    // so nothing is written and the need stays open.
+    let need_options = crate::decisions::questions::options_of(&question);
+    if let Some(options) = &need_options {
+        let labels = || {
+            options
+                .iter()
+                .map(|o| format!("'{}'", o.label))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let free_text = if args.words.is_some() {
+            Some("--words")
+        } else if args.words_file.is_some() {
+            Some("--words-file")
+        } else if !person && outcome == "answered" {
+            Some("a session's --text")
+        } else {
+            None
+        };
+        if let Some(how) = free_text {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "option",
+                    format!(
+                        "decision {id} in '{name}' is a need with options, settled by option \
+                         only, so {how} answer isn't taken: a person picks one of {} through \
+                         --prompt or --typed with --option",
+                        labels()
+                    ),
+                ),
+            );
+        }
+        if let Some(o) = &args.option {
+            if !options.iter().any(|x| &x.label == o) {
+                refuse(
+                    COMMAND,
+                    &DecisionError::invalid(
+                        "option",
+                        format!(
+                            "decision {id} in '{name}' offers no option '{}'; it offers {}",
+                            o.chars()
+                                .filter(|c| !c.is_control())
+                                .take(64)
+                                .collect::<String>(),
+                            labels()
+                        ),
+                    ),
+                );
+            }
+        }
+    }
     // The question's label rides on every answer recorded for it, copied
     // from the question and never from the caller, so the precedent read
     // still has it once the raiser is gone. A question with no label adds
@@ -1618,6 +2017,16 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     check_closing(
         backend, &index, &question, &answerer, &outcome, person, &basis, &evidence,
     );
+    if typed.is_some() {
+        if let Err(e) = check_typed_open(
+            backend,
+            &index,
+            &question,
+            args.by.as_deref().unwrap_or_default(),
+        ) {
+            refuse(COMMAND, &e);
+        }
+    }
     // A person's answer to a question that already has a verified person
     // answer in effect replaces it, and says so in its `basis`: a person
     // answer cited by another of the question's answers is never the one in
@@ -1703,7 +2112,110 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         subject.insert("text".to_string(), serde_json::Value::String(text));
         pointer.verified()
     });
+    // A person's typed reply: check the turn against the harness's record
+    // and take the words from it, or the option from the question.
+    let verified = verified.or_else(|| {
+        let t = typed.as_ref()?;
+        let fail = |c: typed::Check| -> ! { refuse(COMMAND, &c.error(&t.display())) };
+        let reused = answer_index(backend, name, &question.session.id, &answerer, &[])
+            .answers_of(&question.session.id, id)
+            .iter()
+            .any(|a| a.prompt.as_ref().is_some_and(|p| t.cites(p)));
+        if reused {
+            fail(typed::Check::Reused);
+        }
+        let root = prompt::projects_root();
+        let recorded =
+            crate::telemetry::sidecar::read(&backend.session_dir(&answerer)).and_then(|s| s.driver);
+        let identity = crate::decisions::questions::identity(&question);
+        let found = typed::verify(
+            root.as_deref(),
+            observed.harness.as_deref(),
+            recorded.as_deref(),
+            t,
+            args.digest.as_deref().unwrap_or_default(),
+            &identity,
+            crate::engine::wake::parse_rfc3339_millis(&question.time),
+            std::time::SystemTime::now(),
+        )
+        .unwrap_or_else(|c| fail(c));
+        if typed::holds_secret(&found.text) {
+            fail(typed::Check::Secret);
+        }
+        let text = match (&args.option, &words) {
+            (Some(o), _) => {
+                let expected = question_content(backend, &question)
+                    .and_then(|b| prompt::Expected::from_content(&b, &identity, &question.time))
+                    .unwrap_or_else(|_| fail(typed::Check::Content));
+                if !expected.labels.iter().any(|l| l == o) {
+                    fail(typed::Check::Option);
+                }
+                // The reply maps to an option only if the message it
+                // replied to put that option to the person.
+                if !typed::offers(&found.replied, o) {
+                    fail(typed::Check::Unoffered);
+                }
+                o.clone()
+            }
+            (None, Some(w)) => {
+                if typed::normalized(w) != typed::normalized(&found.text) {
+                    fail(typed::Check::Words);
+                }
+                found.text.trim().to_string()
+            }
+            (None, None) => unreachable!("--typed was checked for --option or words"),
+        };
+        if text.trim().is_empty()
+            || text.len() > body::MAX_REASON_BYTES
+            || found.text.len() > body::MAX_REASON_BYTES
+        {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "typed",
+                    format!(
+                        "the typed reply or the answer taken from it is empty or larger than {} \
+                         bytes",
+                        body::MAX_REASON_BYTES
+                    ),
+                ),
+            );
+        }
+        subject.insert("text".to_string(), serde_json::Value::String(text));
+        Some(t.verified(&found))
+    });
 
+    // A person's answer to a need with options records the option it chose
+    // and the meaning the need gives it, copied from the need: no flag sets
+    // the meaning. `text` stays the label, so earlier readers see what they
+    // always saw.
+    if let (Some(options), Some(_)) = (&need_options, &verified) {
+        let chosen = subject
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let Some(o) = options.iter().find(|o| o.label == chosen) else {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "option",
+                    format!(
+                        "the person's reply isn't one of the options decision {id} in '{name}' \
+                         offers, and a need with options is settled by option only"
+                    ),
+                ),
+            );
+        };
+        subject.insert(
+            "option".to_string(),
+            serde_json::Value::String(o.label.clone()),
+        );
+        subject.insert(
+            "meaning".to_string(),
+            serde_json::Value::String(o.meaning.clone()),
+        );
+    }
     standing::settle(backend, &answerer);
     let stamp = standing::stamp(backend, &answerer).unwrap_or_else(|e| refuse(COMMAND, &e));
     let authority = decider::authority(
@@ -1748,6 +2260,50 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                          citing it: {e}",
                         p.display()
                     ),
+                    lock_held: None,
+                },
+            ),
+        }
+    });
+    // One typed answer per question at a time on this host, whatever
+    // session it is recorded in: the question is checked open again under
+    // this marker and the answering session's lock, so of two typed replies
+    // racing on one question the second finds it closed. The marker is freed
+    // once the write is done.
+    let typed_marker = typed.as_ref().map(|t| {
+        let key = format!(
+            "typed-question {}",
+            crate::decisions::questions::identity(&question)
+        );
+        let taken = koto_home
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("the koto root can't be resolved"))
+            .and_then(|home| prompt::take_marker(home, &key, || false));
+        match taken {
+            Ok(Some(m)) => m,
+            Ok(None) => refuse(
+                COMMAND,
+                &DecisionError {
+                    code: codes::PROMPT_UNVERIFIED,
+                    field: Some("typed".to_string()),
+                    message: format!(
+                        "another typed answer to decision {id} in '{name}' is being recorded on \
+                         this host now, so {} isn't recorded; read the question again",
+                        t.display()
+                    ),
+                    lock_held: None,
+                },
+            ),
+            Err(e) => refuse(
+                COMMAND,
+                &DecisionError {
+                    code: codes::PROMPT_UNVERIFIED,
+                    field: Some("typed".to_string()),
+                    message: format!(
+                        "koto couldn't hold decision {id} in '{name}' for one typed answer on \
+                         this host, so it can't rule out a second racing it: {e}"
+                    ),
+                    lock_held: None,
                 },
             ),
         }
@@ -1796,10 +2352,26 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     let build = |aid: &str| {
         // Under the lock: a racing answer in this session that cites the
         // same call position was published first.
-        if let Some(p) = &verified {
+        if let Some(p) = verified.as_ref().filter(|p| p.typed.is_none()) {
             if cites_position(backend, &answerer, p) {
                 return Err(prompt::Check::CallPositionReused.error(&p.display()));
             }
+        }
+        if let Some(t) = &typed {
+            let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
+            let cited = index
+                .answers_of(&question.session.id, id)
+                .iter()
+                .any(|a| a.prompt.as_ref().is_some_and(|p| t.cites(p)));
+            if cited {
+                return Err(typed::Check::Reused.error(&t.display()));
+            }
+            check_typed_open(
+                backend,
+                &index,
+                &question,
+                args.by.as_deref().unwrap_or_default(),
+            )?;
         }
         let time = crate::engine::types::now_iso8601();
         let (attestation, unsigned) = match (&signing, &verified) {
@@ -1828,6 +2400,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                     at: time.clone(),
                     sequence,
                     signature: String::new(),
+                    typed: attest::AttestedTurn::of(p),
                 }
                 .sign(key);
                 (serde_json::to_value(signed).ok(), None)
@@ -1878,6 +2451,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     if let Some(m) = marker.take() {
         m.keep();
     }
+    drop(typed_marker);
     if let Some(e) = note_error {
         eprintln!(
             "warning: the answer is recorded, but this host couldn't note that it checked \
@@ -1891,17 +2465,14 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         ring_asker(backend, name);
     }
 
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": answerer,
-            "id": written.id,
-            "status": "in-effect",
-            "question": crate::decisions::questions::identity(&question),
-            "decision": written,
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": answerer,
+        "id": written.id,
+        "status": "in-effect",
+        "question": crate::decisions::questions::identity(&question),
+        "decision": written,
+    }));
     Ok(())
 }
 
@@ -1949,20 +2520,69 @@ fn answer_index(
 /// FIFO at the path) is one warning on stderr, and the path is left as it
 /// was.
 fn ring_asker(backend: &Backend, asker: &str) {
+    ring_with_successor(backend, asker);
+}
+
+/// Ring `session`'s wake file and, when it was superseded, the newest
+/// session continuing it. Best-effort: each failure is one warning on
+/// stderr.
+fn ring_with_successor(backend: &Backend, session: &str) {
     use crate::engine::wake_signal::ring;
     let Some(root) = crate::koto_home::koto_home() else {
-        eprintln!("warning: no wake delivered to {asker:?}: the koto root can't be resolved");
+        eprintln!("warning: no wake delivered to {session:?}: the koto root can't be resolved");
         return;
     };
     // The succession is read from the sessions directory this command
     // used, wherever it sits, so a moved sessions base still reaches the
-    // newest session continuing the asker.
-    let newest = crate::engine::supersede_chain::newest_member(backend.local_base_dir(), asker);
-    for session in std::iter::once(asker.to_string()).chain(newest) {
-        if let Err(e) = ring(&root, &session) {
-            eprintln!("warning: could not deliver a wake to {session:?}: {e}");
+    // newest session continuing it.
+    let newest = crate::engine::supersede_chain::newest_member(backend.local_base_dir(), session);
+    for name in std::iter::once(session.to_string()).chain(newest) {
+        if let Err(e) = ring(&root, &name) {
+            eprintln!("warning: could not deliver a wake to {name:?}: {e}");
         }
     }
+}
+
+/// Ring the wake file of the session a question now waits on, after the
+/// entry that put it there (an escalation, a pass-up or a carry) was
+/// written, so a session waiting on its wake file hears a question
+/// addressed to it. A wake carries no content: the addressee's next read
+/// of the store finds the question.
+///
+/// A `session:` recipient rings that session, and the newest session
+/// continuing it when it was superseded, as [`ring_asker`] rings a raiser.
+/// An `anchor:` recipient rings the anchor's live session
+/// ([`live_anchor`]); an anchor with none rings nothing. A person rings
+/// nothing. Ringing never fails the command, whose entry is already
+/// written: any refusal is one warning on stderr.
+pub(super) fn ring_addressee(backend: &Backend, recipient: &crate::decisions::body::Recipient) {
+    use crate::decisions::body::Recipient;
+    match recipient {
+        Recipient::Session(name) => ring_with_successor(backend, name),
+        Recipient::Anchor(name) => {
+            if let Some(live) = live_anchor(backend, name) {
+                ring_with_successor(backend, &live);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The live session of the anchor `name` in this host's store: the anchor
+/// itself while it doesn't read closed; once it reads closed, its
+/// family's current anchor when that is a later one that doesn't read
+/// closed. `None` when `name` isn't an anchor here or none of its family
+/// is still open.
+fn live_anchor(backend: &Backend, name: &str) -> Option<String> {
+    use crate::session::anchor;
+    if !anchor::is_anchor(backend, name) {
+        return None;
+    }
+    if !anchor::close_check(backend, name).is_closed() {
+        return Some(name.to_string());
+    }
+    let current = anchor::current_of_family(backend, anchor::family_base(name));
+    (current != name && !anchor::close_check(backend, &current).is_closed()).then_some(current)
 }
 
 /// The checks `answer` makes against the question's resolution before
@@ -2087,6 +2707,112 @@ fn check_closing(
     }
 }
 
+/// Refuse a person's typed answer unless the question is open now and
+/// waits on the person `by` names: a typed reply answers the question put
+/// to that person, never one already closed or passed to someone else.
+fn check_typed_open(
+    backend: &Backend,
+    index: &Index,
+    question: &DecisionBody,
+    by: &str,
+) -> Result<(), DecisionError> {
+    use crate::decisions::body::Recipient;
+    use crate::decisions::questions;
+    let (name, id) = (&question.session.name, &question.id);
+    let runs = questions::Runs::new(backend);
+    let resolution = questions::resolve(index, &runs, question);
+    if let Some(c) = resolution.in_effect {
+        return Err(DecisionError::invalid(
+            "id",
+            format!(
+                "decision {id} in '{name}' is already closed ({}): entry in effect {}:{}, so \
+                     a typed reply can't answer it",
+                c.outcome, c.session.name, c.id
+            ),
+        ));
+    }
+    let waits_on_by = matches!(
+        resolution.current(),
+        Some(Recipient::Person(h)) if by.strip_prefix("person:") == Some(h.as_str())
+    );
+    if !waits_on_by {
+        return Err(DecisionError::invalid(
+            "typed",
+            format!(
+                "decision {id} in '{name}' doesn't wait on {by} now ({}), so a reply {by} typed \
+                 can't answer it",
+                questions::history_labels(index, &runs, question).join(" -> ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A need file's bytes from `path`, or from standard input when it is `-`:
+/// only a regular file (a device or a FIFO could stall or exhaust the
+/// raise), and at most [`body::MAX_NEED_FILE_BYTES`] bytes, read with a hard
+/// cap one byte past it.
+fn read_need_file(path: &std::path::Path) -> Result<Vec<u8>, DecisionError> {
+    use std::io::Read;
+    let limit = body::MAX_NEED_FILE_BYTES as u64 + 1;
+    let fail = |m: String| DecisionError::invalid("need_file", m);
+    let mut bytes = Vec::new();
+    if path == std::path::Path::new("-") {
+        std::io::stdin()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| fail(format!("--need-file couldn't be read: {e}")))?;
+    } else {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options
+            .open(path)
+            .map_err(|e| fail(format!("--need-file couldn't be read: {e}")))?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(fail(
+                "--need-file reads a regular file, or standard input when the path is -"
+                    .to_string(),
+            ));
+        }
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| fail(format!("--need-file couldn't be read: {e}")))?;
+    }
+    if bytes.len() as u64 >= limit {
+        return Err(fail(format!(
+            "--need-file holds more than {} bytes",
+            body::MAX_NEED_FILE_BYTES
+        )));
+    }
+    Ok(bytes)
+}
+
+/// The person's words from `path`, or from standard input when it is `-`:
+/// at most [`body::MAX_REASON_BYTES`] bytes of UTF-8.
+fn read_words(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let limit = body::MAX_REASON_BYTES as u64 + 1;
+    let mut bytes = Vec::new();
+    let read = if path == std::path::Path::new("-") {
+        std::io::stdin().take(limit).read_to_end(&mut bytes)
+    } else {
+        std::fs::File::open(path).and_then(|f| f.take(limit).read_to_end(&mut bytes))
+    };
+    read.map_err(|e| format!("--words-file couldn't be read: {e}"))?;
+    if bytes.len() as u64 >= limit {
+        return Err(format!(
+            "--words-file holds more than {} bytes",
+            body::MAX_REASON_BYTES
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| "--words-file isn't UTF-8 text".to_string())
+}
+
 /// The flags `readdress` takes beyond the question's session and id.
 #[derive(Args, Debug, Clone, Default)]
 pub struct ReaddressArgs {
@@ -2209,6 +2935,7 @@ pub fn handle_readdress(
         evidence: args.evidence.clone(),
         reason: args.reason.clone(),
         tool_call: args.tool_call.clone(),
+        need: None,
     };
     let mut subject = body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e));
     let basis = body::parse_basis(&req.basis).unwrap_or_else(|e| refuse(COMMAND, &e));
@@ -2344,6 +3071,20 @@ pub fn handle_readdress(
             ),
         );
     }
+    // A typed need waits on a person: only a person settles it by option,
+    // so passing it to a session or an anchor would leave it unsettleable.
+    if question.subject.contains_key("need_kind") && !matches!(to, Recipient::Person(_)) {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "to",
+                format!(
+                    "decision {id} in '{name}' is a need with a kind and options, which waits \
+                     on a person: pass it to person:<handle>, not '{to_text}'"
+                ),
+            ),
+        );
+    }
     let dispatcher = questions::dispatcher_for(backend, &recorder);
     // A destination routed on the fleet tree is recorded as such, so a
     // later read applies it from what the entry says.
@@ -2367,13 +3108,38 @@ pub fn handle_readdress(
                         "a pass-up goes to a person or to the recording session's dispatcher: \
                          '{recorder}' has no recorded dispatcher, so it may pass a question \
                          only to person:<handle>, not '{to_text}'; while the run of '{name}' \
-                         holds twenty questions waiting on a person, '{recorder}' can only \
+                         holds twenty open needs waiting on a person, '{recorder}' can only \
                          answer it itself, or leave it waiting until that run closes one"
                     ),
                 },
             ),
         );
     }
+    // A pass-up to a person meets the person boundary, with the recording
+    // session's own attempt. The content is the question's: built from a
+    // typed need's subject, else the packet stored for it, which a question
+    // raised to a session may not have yet; its content write checks it.
+    let content = body::need_content(&question.subject).or_else(|| {
+        packets::read(backend, name, id).unwrap_or_else(|e| {
+            refuse(
+                COMMAND,
+                &DecisionError::invalid(
+                    "id",
+                    format!("the content of decision {id} in '{name}' can't be read: {e}"),
+                ),
+            )
+        })
+    });
+    check_person_boundary(
+        backend,
+        COMMAND,
+        &recorder,
+        &subject,
+        &basis,
+        content.as_deref(),
+        Some(&question),
+    );
+
     let target = Target {
         name: name.to_string(),
         id: question.session.id.clone(),
@@ -2462,21 +3228,22 @@ pub fn handle_readdress(
     })
     .unwrap_or_else(|e| refuse(COMMAND, &e));
 
+    // The question waits on its new addressee now; the previous one isn't
+    // rung.
+    ring_addressee(backend, &to);
+
     let mut addressees: Vec<serde_json::Value> = history.iter().map(Recipient::to_json).collect();
     addressees.push(to.to_json());
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": recorder,
-            "id": written.id,
-            "status": "in-effect",
-            "question": questions::identity(&question),
-            "addressee": to.to_json(),
-            "addressees": addressees,
-            "decision": written,
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": recorder,
+        "id": written.id,
+        "status": "in-effect",
+        "question": questions::identity(&question),
+        "addressee": to.to_json(),
+        "addressees": addressees,
+        "decision": written,
+    }));
     Ok(())
 }
 
@@ -2582,6 +3349,36 @@ pub fn handle_open_at(backend: &Backend, at: &str) -> Result<()> {
     }
     let out = serde_json::to_string(&crate::decisions::questions::open_at(backend, at))?;
     crate::read_deadline::settle();
+    println!("{out}");
+    Ok(())
+}
+
+/// `koto decisions raised <session>`: every need raised in the session's
+/// run and what became of it ([`crate::decisions::questions::raised`]).
+pub fn handle_raised(backend: &Backend, name: &str, format: Option<&str>) -> Result<()> {
+    const COMMAND: &str = "decisions raised";
+    if format.is_some_and(|f| f != "v1") {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid("format", "--format takes v1"),
+        );
+    }
+    if crate::discover::validate_workflow_name(name).is_err() {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid("name", "the session name isn't a valid session name"),
+        );
+    }
+    if !chain::session_present(backend, name) {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "name",
+                format!("no session named '{name}' in the local store"),
+            ),
+        );
+    }
+    let out = serde_json::to_string(&crate::decisions::questions::raised(backend, name))?;
     println!("{out}");
     Ok(())
 }
@@ -2840,20 +3637,35 @@ pub fn handle_content_write(
             ),
         ),
     };
+    // Content for a question raised or passed to a person is what the
+    // person answers from, so it meets the person boundary's shape here,
+    // where it arrives: shirabe records the escalate first and writes its
+    // content right after (DESIGN-typed-needs.md, Decision 6). Bytes that
+    // aren't the question's are left to the write's own refusal.
+    if packets::hash(&bytes) == packet {
+        use crate::decisions::body::Recipient;
+        use crate::decisions::questions;
+        let index = Index::scan(backend, false);
+        let runs = questions::Runs::new(backend);
+        let to_person = questions::resolve(&index, &runs, question)
+            .history
+            .iter()
+            .any(|r| matches!(r, Recipient::Person(_)));
+        if to_person {
+            ask::check_shape_bytes(&bytes).unwrap_or_else(|e| refuse(COMMAND, &e));
+        }
+    }
     packets::write(backend, name, id, &packet, &bytes).unwrap_or_else(|e| refuse(COMMAND, &e));
     let identity = crate::decisions::questions::identity(question);
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "v": FORMAT_VERSION,
-            "session": name,
-            "id": id,
-            "question": identity,
-            "packet": packet,
-            "bytes": bytes.len(),
-            "prompt_header": prompt::tag(&identity),
-        }))?
-    );
+    super::write_contract::emit_value(&serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": name,
+        "id": id,
+        "question": identity,
+        "packet": packet,
+        "bytes": bytes.len(),
+        "prompt_header": prompt::tag(&identity),
+    }));
     Ok(())
 }
 

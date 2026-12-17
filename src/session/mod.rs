@@ -20,6 +20,8 @@ pub mod local;
 pub mod name_index;
 pub mod needed;
 pub mod origin;
+pub mod owed;
+pub mod parent_link;
 pub mod pin;
 pub mod read_spool;
 pub mod rebind_fence;
@@ -28,6 +30,7 @@ pub mod remote_feed;
 pub mod reports;
 pub use koto_session_reader::session::row;
 pub mod state_log;
+pub mod store_context;
 pub mod summary;
 pub mod sync;
 pub mod sync_stamp;
@@ -417,6 +420,10 @@ pub enum LookupFailedReason {
     /// The bucket answered a listing with a failure or a throttle, still,
     /// once asked again.
     ListingFailed,
+    /// The bucket answered the existence check a create makes (a HEAD of
+    /// the session's state object, no listing) with a failure other than
+    /// not-found, such as a 5xx or a 403.
+    CheckFailed,
 }
 
 impl LookupFailedReason {
@@ -426,6 +433,7 @@ impl LookupFailedReason {
             LookupFailedReason::TimedOut => "timed_out",
             LookupFailedReason::Unreachable => "unreachable",
             LookupFailedReason::ListingFailed => "listing_failed",
+            LookupFailedReason::CheckFailed => "check_failed",
         }
     }
 }
@@ -463,6 +471,135 @@ impl fmt::Display for LookupFailed {
 }
 
 impl std::error::Error for LookupFailed {}
+
+/// A removal of a cloud session that couldn't be confirmed, so this host's
+/// copy was kept (DESIGN-koto-cloud-write-integrity, Decision 6). A copy is
+/// removed only after nothing required is owed, so the bucket holds the
+/// whole record, and the bucket then confirmed its delete; when either
+/// doesn't hold, both copies stay as they were or the bucket's is partly
+/// gone, and the local one is what a later removal starts from.
+///
+/// `koto session cleanup` and `koto session prune` print it as
+/// [`RemovalUnconfirmed::CODE`], exit 3, `applied: false`; the last tick
+/// reports the session retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalUnconfirmed {
+    /// The session whose removal was refused.
+    pub session: String,
+    /// What stopped it.
+    pub reason: RemovalReason,
+    /// What this host's copy owes the bucket, when that stopped it.
+    pub owed: Vec<owed::OwedObject>,
+    /// The bucket's keys whose delete failed, still there.
+    pub remaining: Vec<String>,
+}
+
+impl RemovalUnconfirmed {
+    /// The `code` field of the refusal.
+    pub const CODE: &'static str = "removal_unconfirmed";
+}
+
+/// Why a removal couldn't be confirmed ([`RemovalUnconfirmed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalReason {
+    /// This host's copy owes the bucket a required object: the bucket
+    /// doesn't hold the whole record, so the local copy is the only one.
+    /// No delete was sent.
+    Owed,
+    /// A delete in the bucket failed; the keys still there are listed.
+    DeleteFailed,
+    /// The bucket couldn't list the session's objects, so nothing was
+    /// deleted and what it holds is unknown.
+    ListingFailed,
+    /// The header of the bucket's copy couldn't be read, so koto couldn't
+    /// confirm the copy is this session's and deleted nothing.
+    CopyUnreadable,
+    /// The command sends no request to the session's bucket (`--offline`,
+    /// or `--allow-store-mismatch` on a session of another store), so the
+    /// bucket's copy couldn't be deleted. Nothing was deleted.
+    Offline,
+}
+
+impl RemovalReason {
+    /// The value of the refusal's `reason` field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemovalReason::Owed => "owed",
+            RemovalReason::DeleteFailed => "delete_failed",
+            RemovalReason::ListingFailed => "listing_failed",
+            RemovalReason::CopyUnreadable => "copy_unreadable",
+            RemovalReason::Offline => "offline",
+        }
+    }
+}
+
+impl fmt::Display for RemovalUnconfirmed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Fixed text: nothing the bucket or the endpoint said.
+        match self.reason {
+            RemovalReason::Owed => write!(
+                f,
+                "session '{}' owes the bucket writes it hasn't confirmed, so its copy here is \
+                 the only whole one and was kept; nothing was deleted. Run `koto session flush \
+                 {}`, then the removal again",
+                self.session, self.session
+            ),
+            RemovalReason::DeleteFailed => write!(
+                f,
+                "the bucket didn't confirm the delete of session '{}', so its copy here was \
+                 kept; run the removal again once the bucket answers",
+                self.session
+            ),
+            RemovalReason::ListingFailed => write!(
+                f,
+                "the bucket couldn't list the objects of session '{}', so nothing was deleted \
+                 and its copy here was kept; run the removal again once the bucket answers",
+                self.session
+            ),
+            RemovalReason::CopyUnreadable => write!(
+                f,
+                "the bucket's copy of session '{}' couldn't be read to confirm it is this \
+                 session, so nothing was deleted and its copy here was kept; run the removal \
+                 again once the bucket answers",
+                self.session
+            ),
+            RemovalReason::Offline => write!(
+                f,
+                "this command sends no request to the bucket of session '{}', so its copy \
+                 there wasn't deleted and its copy here was kept; nothing was deleted. Run the \
+                 removal again from a command on the session's own store",
+                self.session
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RemovalUnconfirmed {}
+
+/// Objects of a session a resolve, a rebind's carry or a rename couldn't
+/// move, by their bucket key or context key. The command that met it names
+/// them instead of reporting the move done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectsNotMoved {
+    /// The session the objects belong to (under its new name for a rename).
+    pub session: String,
+    /// The keys that weren't moved.
+    pub objects: Vec<String>,
+}
+
+impl fmt::Display for ObjectsNotMoved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} object(s) of session '{}' couldn't be moved: {}",
+            self.objects.len(),
+            self.session,
+            self.objects.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ObjectsNotMoved {}
 
 /// A bounded prefix read of one context key's local content, from
 /// [`Backend::read_context_prefix`].
@@ -553,12 +690,24 @@ pub trait SessionBackend: Send + Sync {
     /// Check if a session exists (state file present, not just directory).
     fn exists(&self, id: &str) -> bool;
 
+    /// [`SessionBackend::exists`] for a command that creates a session
+    /// under `id` when it is absent (`koto init`, `koto session start`): a
+    /// check that couldn't finish is an error ([`LookupFailed`] under the
+    /// cloud backend), never "absent", since creating on it could put a
+    /// second session beside one the bucket holds. A backend with nothing
+    /// remote to ask answers as `exists` does.
+    fn exists_checked(&self, id: &str) -> anyhow::Result<bool> {
+        Ok(self.exists(id))
+    }
+
     /// # Stability: additive-only (Issue 19 / Decision 5)
     ///
     /// Not part of the Stage 1 frozen four; signature evolution is
     /// permitted in minor releases.
     ///
     /// Remove all session artifacts. Idempotent on missing directories.
+    /// Under the cloud backend the bucket's copy goes first, and this
+    /// host's only once the bucket confirmed it ([`RemovalUnconfirmed`]).
     fn cleanup(&self, id: &str) -> anyhow::Result<()>;
 
     /// # Stability: Stage 1 — Frozen (Issue 19 / Decision 5)
@@ -1094,6 +1243,43 @@ impl Backend {
         }
     }
 
+    /// Push what an earlier command left owed of `id` before this one
+    /// writes ([`cloud::CloudBackend::settle_owed`]). The local backend owes
+    /// nothing.
+    pub fn settle_owed(&self, id: &str) -> anyhow::Result<()> {
+        match self {
+            Backend::Local(_) => Ok(()),
+            Backend::Cloud(b) => b.settle_owed(id),
+        }
+    }
+
+    /// Push the optional classes `id` owes, best effort
+    /// ([`cloud::CloudBackend::settle_optional`]).
+    pub fn settle_optional(&self, id: &str) {
+        if let Backend::Cloud(b) = self {
+            b.settle_optional(id);
+        }
+    }
+
+    /// What the bucket hasn't confirmed of `id` ([`owed::owed`]), read from
+    /// this host's files only. Always empty under the local backend.
+    pub fn owed(&self, id: &str) -> Vec<owed::OwedObject> {
+        match self {
+            Backend::Local(_) => Vec::new(),
+            Backend::Cloud(b) => owed::owed(&b.session_dir(id)),
+        }
+    }
+
+    /// Whether another process pushes this process's writes to `id` (the
+    /// tick that runs it, or a write window's flush). Never under the local
+    /// backend.
+    pub fn defers_to_another(&self, id: &str) -> bool {
+        match self {
+            Backend::Local(_) => false,
+            Backend::Cloud(b) => b.defers_to_another(id),
+        }
+    }
+
     /// Close a write window on `id` (`koto session flush`): push the writes
     /// it deferred ([`batch`]) and say whether there were any. The local
     /// backend writes nothing it defers, so it has nothing to push.
@@ -1216,6 +1402,15 @@ fn refuse_move_in_flight(backend: &Backend, from: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuse a write to session `id` from this process when its header, as
+/// this host holds it, records another session store
+/// ([`store_context::check_session_dir`]). Called by the mutating methods
+/// below that don't append; every append is checked in the append path.
+fn refuse_store_mismatch(backend: &Backend, id: &str) -> anyhow::Result<()> {
+    store_context::check_session_dir(&backend.session_dir(id), id)?;
+    Ok(())
+}
+
 impl SessionBackend for Backend {
     fn create(&self, id: &str) -> anyhow::Result<PathBuf> {
         match self {
@@ -1238,7 +1433,15 @@ impl SessionBackend for Backend {
         }
     }
 
+    fn exists_checked(&self, id: &str) -> anyhow::Result<bool> {
+        match self {
+            Backend::Local(b) => b.exists_checked(id),
+            Backend::Cloud(b) => b.exists_checked(id),
+        }
+    }
+
     fn cleanup(&self, id: &str) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, id)?;
         match self {
             Backend::Local(b) => {
                 // The pointer it left beside its predecessor goes first; the
@@ -1309,6 +1512,7 @@ impl SessionBackend for Backend {
         event: &EventPayload,
         timestamp: &str,
     ) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, id)?;
         match self {
             Backend::Local(b) => b.add_context_locked(id, store_write, event, timestamp),
             Backend::Cloud(b) => b.add_context_locked(id, store_write, event, timestamp),
@@ -1341,6 +1545,7 @@ impl SessionBackend for Backend {
         id: &str,
         f: &dyn Fn(StateFileHeader) -> StateFileHeader,
     ) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, id)?;
         match self {
             Backend::Local(b) => b.rewrite_header(id, f),
             Backend::Cloud(b) => b.rewrite_header(id, f),
@@ -1367,6 +1572,7 @@ impl SessionBackend for Backend {
     }
 
     fn relocate(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, from)?;
         refuse_move_in_flight(self, from)?;
         match self {
             Backend::Local(b) => {
@@ -1386,6 +1592,7 @@ impl SessionBackend for Backend {
     }
 
     fn relocate_checked(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, from)?;
         refuse_move_in_flight(self, from)?;
         match self {
             Backend::Local(b) => {
@@ -1477,6 +1684,7 @@ impl SessionBackend for Backend {
 
 impl ContextStore for Backend {
     fn add(&self, session: &str, key: &str, content: &[u8]) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, session)?;
         match self {
             Backend::Local(b) => b.add(session, key, content),
             Backend::Cloud(b) => b.add(session, key, content),
@@ -1490,6 +1698,7 @@ impl ContextStore for Backend {
         content: &[u8],
         writer: &str,
     ) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, session)?;
         match self {
             Backend::Local(b) => b.add_with_writer(session, key, content, writer),
             Backend::Cloud(b) => b.add_with_writer(session, key, content, writer),
@@ -1503,6 +1712,7 @@ impl ContextStore for Backend {
         content: &[u8],
         writer: &str,
     ) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, session)?;
         match self {
             Backend::Local(b) => b.add_confirmed(session, key, content, writer),
             Backend::Cloud(b) => b.add_confirmed(session, key, content, writer),
@@ -1531,6 +1741,7 @@ impl ContextStore for Backend {
     }
 
     fn remove(&self, session: &str, key: &str) -> anyhow::Result<()> {
+        refuse_store_mismatch(self, session)?;
         match self {
             Backend::Local(b) => b.remove(session, key),
             Backend::Cloud(b) => b.remove(session, key),

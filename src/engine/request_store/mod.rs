@@ -72,7 +72,7 @@ use crate::engine::persistence::{
 };
 use crate::engine::types::{
     CloseDisposition, Event, EventPayload, LegDeclaration, LegDisposition, LegResultSource,
-    LegTemplates, RequestState, WorkflowResult, MAX_LEG_TEMPLATES,
+    LegStamp, LegTemplates, RequestState, WorkflowResult, MAX_LEG_TEMPLATES,
 };
 
 pub use attach::{
@@ -877,6 +877,34 @@ fn validate_leg_templates(
 
 // ===== Reading =====
 
+/// Whether `child` was replaced through `koto init --supersede`: its log
+/// carries a supersede fence that isn't marked `replaced`. Only this
+/// host's copy of the log is read, with no pull. It reads `false` when:
+///
+/// - the fence is marked `replaced`. That comes from `koto init
+///   --replace`, which cancels the session in the same write and then
+///   answers a self-attached leg as failed, best-effort, so a leg that
+///   answer didn't reach stays open with the flag `false`;
+/// - the session is live, or finished, so its log has no fence;
+/// - its log is gone or can't be read, a superseded session's included:
+///   the flag reflects the log as it is.
+pub fn bound_session_superseded(backend: &dyn crate::session::SessionBackend, child: &str) -> bool {
+    crate::session::links::supersede_fence(backend, child).is_some_and(|fence| !fence.replaced)
+}
+
+/// Set `bound_superseded` on every bound leg of `view` from its bound
+/// session's supersede fence; unbound legs stay unset. Reads each bound
+/// session's log once and writes nothing, so it's computed from the
+/// existing supersede record on every render and no input can set it.
+pub fn mark_bound_superseded(view: &mut RequestView, backend: &dyn crate::session::SessionBackend) {
+    for leg in view.legs.values_mut() {
+        leg.bound_superseded = leg
+            .bound_child
+            .as_deref()
+            .map(|child| bound_session_superseded(backend, child));
+    }
+}
+
 /// Replay a request log into its view.
 ///
 /// Takes no lock and writes nothing. A concurrent append can leave a
@@ -1494,10 +1522,10 @@ fn find_by_hash(
         if event.idempotency_hash.as_deref() != Some(hash) {
             continue;
         }
-        let recorded = serde_json::to_value(&event.payload)
+        let recorded = serde_json::to_value(without_stamp(&event.payload))
             .map_err(|e| RequestStoreError::Other(e.to_string()))?;
-        let incoming =
-            serde_json::to_value(payload).map_err(|e| RequestStoreError::Other(e.to_string()))?;
+        let incoming = serde_json::to_value(without_stamp(payload))
+            .map_err(|e| RequestStoreError::Other(e.to_string()))?;
         if recorded == incoming {
             return Ok(Some(event.seq));
         }
@@ -1506,6 +1534,19 @@ fn find_by_hash(
         });
     }
     Ok(None)
+}
+
+/// `payload` as a retry is compared: a leg result without its stamp.
+///
+/// The stamp says which process wrote the result, not what the result
+/// is, so two writers of the same result are one result. Leaving it out
+/// also keeps the hash of a result written before koto stamped results.
+fn without_stamp(payload: &EventPayload) -> EventPayload {
+    let mut bare = payload.clone();
+    if let EventPayload::RequestLegResult { observed, .. } = &mut bare {
+        *observed = None;
+    }
+    bare
 }
 
 /// Reject any leg mutation on a closed request.
@@ -1531,6 +1572,10 @@ pub struct BindLeg {
     pub dispatch_epoch: Option<u32>,
     pub issued_by: Option<String>,
     pub timestamp: String,
+    /// The process that ran the bind, as koto observed it there. Written
+    /// on the bind event as `observed` and read back as the leg's
+    /// `bound_by`. Never derived from `issued_by`.
+    pub observed: LegStamp,
 }
 
 /// Bind, or confirm an existing identical binding.
@@ -1581,6 +1626,7 @@ pub fn bind_leg(
                             issued_by: bind.issued_by.clone(),
                             attach: None,
                             template: None,
+                            observed: Some(bind.observed.clone()),
                         },
                         timestamp: bind.timestamp.clone(),
                         hash: None,
@@ -1602,6 +1648,7 @@ pub fn bind_leg(
                     issued_by: bind.issued_by.clone(),
                     attach: None,
                     template: None,
+                    observed: Some(bind.observed.clone()),
                 },
                 timestamp: bind.timestamp.clone(),
                 hash: None,
@@ -1701,6 +1748,29 @@ pub struct LegResult {
     /// The terminal state a promoted result came from; `None` for an
     /// explicit result.
     pub final_state: Option<String>,
+    /// The writing process's identity, built with [`leg_stamp`] from what
+    /// koto read in that process. Required, so no path that records a
+    /// result can leave it unstamped.
+    pub observed: LegStamp,
+}
+
+/// The stamp koto writes on a leg result from what it read in its own
+/// process.
+///
+/// `harness_id` is the id-shaped harness session id, else `unknown`. The
+/// anchor counts only when that id is known and the anchor belongs to
+/// its family (`anchor-<id>` or a successor of it): an anchor variable
+/// left over from another session's shell is never paired with this
+/// process's id. Never fails: an identity that can't be read is written
+/// as `unknown`.
+pub fn leg_stamp(observed: &crate::decisions::decider::Observed) -> LegStamp {
+    use crate::session::anchor::{anchor_name, family_base};
+    let harness = observed.harness.as_deref();
+    let anchor = match (harness, observed.anchor.as_deref()) {
+        (Some(h), Some(a)) if family_base(a) == anchor_name(h) => Some(a),
+        _ => None,
+    };
+    LegStamp::observed(harness, anchor)
 }
 
 /// Record a leg's result.
@@ -1739,8 +1809,12 @@ pub fn record_result(
             LegResultSource::Promoted => result.final_state.clone(),
             _ => None,
         },
+        observed: Some(result.observed.clone()),
     };
-    let hash = idempotency_hash(&result.leg_name, &payload);
+    // The stamp is left out of the hash, so the same result retried from
+    // another process replays like any retry and keeps the first stamp:
+    // koto refuses nothing over who wrote a result.
+    let hash = idempotency_hash(&result.leg_name, &without_stamp(&payload));
     let probe = IdempotencyProbe {
         hash: hash.clone(),
         payload: payload.clone(),
@@ -1963,6 +2037,8 @@ pub struct LegRefusal {
     pub result: WorkflowResult,
     pub issued_by: Option<String>,
     pub timestamp: String,
+    /// The refusing process's identity; see [`LegResult::observed`].
+    pub observed: LegStamp,
 }
 
 /// Resolve a leg with `source: refused`.
@@ -1992,8 +2068,9 @@ pub fn record_refusal(
         source: LegResultSource::Refused,
         issued_by: refusal.issued_by.clone(),
         final_state: None,
+        observed: Some(refusal.observed.clone()),
     };
-    let hash = idempotency_hash(&refusal.leg_name, &payload);
+    let hash = idempotency_hash(&refusal.leg_name, &without_stamp(&payload));
     let probe = IdempotencyProbe {
         hash: hash.clone(),
         payload: payload.clone(),

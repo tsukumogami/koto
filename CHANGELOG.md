@@ -148,6 +148,18 @@ to `0.9.x`).
 
 ### Added
 
+- **`koto session list --execution-dir <dir> --steps` lists the states each
+  session entered, with times
+  ([koto#943](https://github.com/tsukumogami/koto/issues/943)).** Each row
+  that isn't an anchor gains `steps`: `complete` and `entries`, one
+  `{"state", "entered_at"}` per state the session entered, oldest first,
+  the initial state and every loop or rewind included, each timed by the
+  event that moved the session there. A log that can't be read to its end
+  gives what was read, with `complete: false` and a `reason`. It reads the
+  logs `--state` already reads and writes nothing. Under `--steps` a
+  refusal is one JSON object on stderr, exit 2 for usage and 3 when the
+  store can't be opened; without it the listing is unchanged.
+
 - **`koto session chain` reads forward from a predecessor under the local
   backend ([koto#890](https://github.com/tsukumogami/koto/issues/890)).**
   A session started or linked with `--continues <P>` now leaves a pointer
@@ -824,6 +836,91 @@ to `0.9.x`).
   `LoggingWaker` is removed.
 
 ### Fixed
+
+- **A lane's successor lists the lane's questions
+  ([koto#1006](https://github.com/tsukumogami/koto/issues/1006)).** After a
+  lane manager handed its run to a successor opened by a new agent session
+  (`koto init <new> --continues <old> --supersede` under a new anchor),
+  `koto decisions open --person owner --at <new>` listed nothing, and the
+  workers dispatched under the old anchor dropped out of every read at the
+  successor. A position now covers the runs it, or a run below it,
+  supersedes, and the anchor such a predecessor sat under when the
+  successor sits under a different one. Both reads at the successor and at
+  its anchor list the old run's questions, the old anchor's workers'
+  questions and those addressed to the old run or anchor, each once. A read
+  higher up lists them where it always did. Each item of the combined read
+  adds `raised_by_now` and `waiting_on_now`, naming the session now
+  standing for the raiser and for the recipient, so a reader can show a
+  question beside the successor. The old anchor is taken over only when
+  its agent session was replaced: every run it holds that was superseded
+  went to the same successor and every other run it holds ended (cancelled,
+  or at a state its template marks terminal), or the anchor reads closed.
+  An anchor still holding a live run that wasn't handed over keeps it, and
+  a plain `--continues` takes over nothing. Who may answer, pass up or
+  carry a question is unchanged.
+
+- **A dispatched session on a loaded host gets its anchor, and a failed start
+  is recorded ([koto#985](https://github.com/tsukumogami/koto/issues/985)).**
+  The koto-skills start hook gave each koto call five seconds, and an anchor
+  open on a cloud store under load takes about that long, so most opens were
+  killed and nothing recorded why. Each call now gets 20 seconds, the start's
+  calls together get 25, inside the hook's 30-second timeout, and every call's
+  outcome goes to `anchor-hook/<session id>.log` under the koto root. The
+  `session anchor` verbs no longer run the cloud backend's ensure step: its
+  once-per-workspace pointer migration took over 20 seconds on a loaded host,
+  and a dispatched session's open is usually its workspace's first command.
+  The migration now runs on the workspace's next ordinary command. It also
+  costs less and survives being cut off: it settles another workspace's
+  anchors from their own files instead of asking the bucket about each one
+  (on a host with 92 such anchors, a new workspace's first command went
+  from about 32 seconds to under one), and it lists each dispatcher's
+  pointers once and writes only those missing, so a run killed before it
+  left its marker resumes with the rest. An anchor that was never pushed
+  is still taken by the workspace running the command, as before. An open
+  that creates a dispatched anchor marks its children pointer owed before
+  creating it, so an open cut off before the pointer write leaves it for
+  the next command. The start hook removes logs untouched for 15 days or more.
+  `koto session anchor close` for a harness session with no anchor on this host
+  now prints `closed=0` and exits 0 even when the store can't be opened (a reap
+  with the cloud bucket but not its key pair), instead of exiting 1; with an
+  anchor on this host it exits 3, the verb's documented code.
+
+- **Prune no longer undoes a carry that stands on a supersede hop
+  ([koto#982](https://github.com/tsukumogami/koto/issues/982)).** A carry to
+  a session in the raiser's tree only through `koto init <new> --continues
+  <old> --supersede` counts while that hop confirms, which needs both the
+  fenced `<old>`'s supersede marker and `<new>`'s continues link.
+  `koto session prune` and `koto workspace prune` could remove either end
+  once nothing else kept it: `<new>` when it was the carry's destination and
+  only its own retention kept it, or `<old>` when the raiser sat under `<new>`
+  and the destination under `<old>`. The question then went back to an
+  earlier addressee. Now, while the question is open and its raiser stays,
+  both prunes keep both ends of every hop the carry stands on, the
+  destination, and every session the tree test climbs through between the
+  raiser or the destination and the session where those climbs meet, each
+  on its own under rule h with a detail naming the hop or the destination
+  and the question. A carry whose raiser and destination share a dispatcher
+  chain keeps nothing extra, and once the question closes both ends go under
+  the usual rules. A store where no session holds a carry reads nothing more
+  than before, and one that does reads its carries once per prune.
+
+- **A question carries to the run that superseded a root lane
+  ([koto#978](https://github.com/tsukumogami/koto/issues/978)).** After
+  `koto init <new> --continues <old> --supersede` replaced a session with no
+  dispatcher, `koto decisions carry --to session:<new>` was refused with
+  `recipient_outside_tree`, so its workers' questions stayed waiting on the
+  fenced `<old>`. A superseding session, directly or through a chain of
+  supersedes, now counts as inside every tree its predecessor was in, with or
+  without a dispatched-by link of its own, and so does every session
+  dispatched below it: a carry to any of them is accepted and counts on read,
+  the successor may moot what its predecessor could, and the successor of a
+  root is the root that may settle on intent. Only a confirmed supersede
+  counts: a plain `--continues`, or a continues link the predecessor's fence
+  doesn't name, gives no standing, and a predecessor that can't be read gives
+  none rather than failing the check. A carried question lists once at
+  `<new>` under `koto decisions open --at` with its original raiser and raise
+  time, and no longer at `<old>`. A carry to a session in neither tree is
+  refused as before.
 
 - **A prune says which stop released each session it removes
   ([koto#565](https://github.com/tsukumogami/koto/issues/565)).** Inside the

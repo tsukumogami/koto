@@ -7,9 +7,11 @@ use serde_json::Value;
 
 use super::{is_decision_id, DecisionError};
 
+use koto_session_reader::decisions::body::meanings_for;
 pub use koto_session_reader::decisions::body::{
     outcomes_of, BasisRef, Compensating, DecisionBody, PathStep, Recipient, Refusal, SessionRef,
-    Target, KINDS, MAX_BODY_BYTES, MAX_LABEL_BYTES, MAX_LIST_ENTRIES, MAX_REASON_BYTES, NEEDS,
+    Target, KINDS, MAX_BODY_BYTES, MAX_LABEL_BYTES, MAX_LIST_ENTRIES, MAX_REASON_BYTES, MEANINGS,
+    NEEDS, NEED_KINDS,
 };
 
 /// What a caller asked to record, before koto adds what it stamps itself.
@@ -23,6 +25,10 @@ pub struct Request {
     pub evidence: Vec<String>,
     pub reason: Option<String>,
     pub tool_call: Option<String>,
+    /// A typed need, as `--need-file` holds it: `need_kind` and `options`.
+    /// Only an `escalate` takes one; [`validate`] checks it and stores both
+    /// fields in the subject.
+    pub need: Option<Value>,
 }
 
 /// The subject fields a kind takes: the ones it requires, and the optional
@@ -114,9 +120,11 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
     // The question answered, by its raising session's name and the
     // escalation's id, and the answer's text. A withdrawal carries a reason
     // and may carry no text; `validate` asks for the text otherwise.
+    // `option` and `meaning` are written by koto on an answer to a need
+    // with options, copied from the need, never taken from the caller.
     const ANSWER: &[SubjectShape] = &[SubjectShape {
         required: &["session", "id"],
-        optional: &["text"],
+        optional: &["text", "option", "meaning"],
     }];
     // The question passed up, by its raising session's name and the
     // escalation's id, and the typed recipient it now waits on, with the
@@ -201,6 +209,29 @@ pub fn validate(req: &Request) -> Result<BTreeMap<String, Value>, DecisionError>
             ));
         }
         values.push(value.clone());
+    }
+
+    // A need's kind and options are a structured list, read from
+    // `--need-file`; a `--subject` string can't carry them.
+    if req.kind == "escalate" {
+        if let Some(f) = NEED_FIELDS.iter().find(|f| given.contains_key(**f)) {
+            return Err(DecisionError::invalid(
+                &format!("subject.{f}"),
+                format!(
+                    "a need's '{f}' isn't a --subject field: pass the need's kind, context, \
+                     problem and options in --need-file <path|->, as {{\"need_kind\": ..., \
+                     \"context\": ..., \"problem\": ..., \"options\": [...]}}"
+                ),
+            ));
+        }
+    } else if req.need.is_some() {
+        return Err(DecisionError::invalid(
+            "need_file",
+            format!(
+                "--need-file goes with --kind escalate; a '{}' decision takes no need",
+                req.kind
+            ),
+        ));
     }
 
     let kind_shapes = shapes(&req.kind);
@@ -293,6 +324,28 @@ pub fn validate(req: &Request) -> Result<BTreeMap<String, Value>, DecisionError>
             }
         }
     }
+    let need = match &req.need {
+        Some(need) => {
+            if given.contains_key("packet") {
+                return Err(DecisionError::invalid(
+                    "subject.packet",
+                    "a need takes no 'packet': koto writes the question content from the need's \
+                     options, so the content a person answers from is always the need's",
+                ));
+            }
+            if let Some(r) = given.get("recipient").and_then(|v| v.first()) {
+                if !matches!(Recipient::parse(r), Recipient::Person(_)) {
+                    return Err(DecisionError::invalid(
+                        "subject.recipient",
+                        "a need with a kind and options is raised to a person: its recipient \
+                         is person:<handle>",
+                    ));
+                }
+            }
+            Some(check_need(need)?)
+        }
+        None => None,
+    };
     if req.kind == "judgment" || req.kind == "escalate" {
         if let Some(v) = given.get("state").and_then(|v| v.first()) {
             if !super::attempts::is_state_visit(v) {
@@ -392,7 +445,369 @@ pub fn validate(req: &Request) -> Result<BTreeMap<String, Value>, DecisionError>
             subject.insert(field, Value::String(values.remove(0)));
         }
     }
+    if let Some(need) = need {
+        subject.insert("need_kind".to_string(), Value::String(need.kind));
+        subject.insert("options".to_string(), Value::Array(need.options));
+        for (field, value) in [("context", need.context), ("problem", need.problem)] {
+            if let Some(v) = value {
+                subject.insert(field.to_string(), Value::String(v));
+            }
+        }
+    }
     Ok(subject)
+}
+
+/// The most options one need offers.
+pub const MAX_OPTIONS: usize = MAX_LIST_ENTRIES;
+
+/// The fields a need file holds, each stored in the escalate's subject.
+/// `context` and `problem` are the paragraphs a person reads before the
+/// question; with each option's `reason` they are the parts the person
+/// boundary asks of an ask (`super::ask`), and koto writes them into the
+/// content it builds from the need ([`need_content`]).
+pub const NEED_FIELDS: [&str; 4] = ["need_kind", "options", "context", "problem"];
+
+/// A need as [`check_need`] accepts it, in the form the subject stores.
+struct CheckedNeed {
+    kind: String,
+    options: Vec<Value>,
+    context: Option<String>,
+    problem: Option<String>,
+}
+
+/// Whether `c` may not appear in a need's label or description: a control
+/// character (C0 or C1), a bidirectional mark, embedding, override or
+/// isolate, or a zero-width character. The question content built from them
+/// is what an agent shows a person, and two labels must not differ only by
+/// something the person can't see.
+fn hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Check a need as `--need-file` holds it, returning its kind and its
+/// options as the subject stores them. Every refusal names the field, such
+/// as `subject.options[1].meaning`.
+fn check_need(need: &Value) -> Result<CheckedNeed, DecisionError> {
+    let obj = need.as_object().ok_or_else(|| {
+        DecisionError::invalid(
+            "need_file",
+            "the need file holds a JSON object: {\"need_kind\": ..., \"options\": [...]}",
+        )
+    })?;
+    if let Some(k) = obj.keys().find(|k| !NEED_FIELDS.contains(&k.as_str())) {
+        return Err(DecisionError::invalid(
+            "need_file",
+            format!(
+                "the need file holds an unknown field '{}': it takes need_kind, context, problem \
+                 and options",
+                preview(k)
+            ),
+        ));
+    }
+    // Whether each paragraph is there and is one paragraph is the person
+    // boundary's check (`super::ask`), which refuses with its own code;
+    // here a given one must be a string.
+    let mut paragraphs = [None, None];
+    for (slot, field) in paragraphs.iter_mut().zip(["context", "problem"]) {
+        match obj.get(field) {
+            None => {}
+            Some(Value::String(v)) => *slot = Some(v.clone()),
+            Some(_) => {
+                return Err(DecisionError::invalid(
+                    &format!("subject.{field}"),
+                    format!("a need's '{field}' is a string, one paragraph"),
+                ))
+            }
+        }
+    }
+    let [context, problem] = paragraphs;
+    let kind = match obj.get("need_kind") {
+        Some(Value::String(k)) if NEED_KINDS.contains(&k.as_str()) => k.clone(),
+        Some(Value::String(k)) => {
+            return Err(DecisionError::invalid(
+                "subject.need_kind",
+                format!(
+                    "need kind '{}' isn't one of {}",
+                    preview(k),
+                    NEED_KINDS.join(", ")
+                ),
+            ))
+        }
+        _ => {
+            return Err(DecisionError::invalid(
+                "subject.need_kind",
+                format!(
+                    "a need names its need_kind, one of {}",
+                    NEED_KINDS.join(", ")
+                ),
+            ))
+        }
+    };
+    let allowed = meanings_for(&kind).unwrap_or_default();
+    let options = match obj.get("options") {
+        Some(Value::Array(o)) if !o.is_empty() => o,
+        _ => {
+            return Err(DecisionError::invalid(
+                "subject.options",
+                "a need offers 1 to 64 options, each {\"label\": ..., \"meaning\": ...}",
+            ))
+        }
+    };
+    if options.len() > MAX_OPTIONS {
+        return Err(DecisionError::invalid(
+            "subject.options",
+            format!("a need offers at most {MAX_OPTIONS} options"),
+        ));
+    }
+    let mut labels: Vec<&str> = Vec::new();
+    let mut stored = Vec::with_capacity(options.len());
+    for (i, o) in options.iter().enumerate() {
+        let at = |f: &str| format!("subject.options[{i}].{f}");
+        let o = o.as_object().ok_or_else(|| {
+            DecisionError::invalid(
+                &format!("subject.options[{i}]"),
+                "an option is an object with a label and a meaning",
+            )
+        })?;
+        if let Some(k) = o
+            .keys()
+            .find(|k| !matches!(k.as_str(), "label" | "meaning" | "description" | "reason"))
+        {
+            return Err(DecisionError::invalid(
+                &at(k),
+                format!(
+                    "an option holds label, meaning, description and reason; '{}' isn't one of \
+                     them",
+                    preview(k)
+                ),
+            ));
+        }
+        let label = match o.get("label") {
+            Some(Value::String(l)) if !l.trim().is_empty() => l.as_str(),
+            _ => {
+                return Err(DecisionError::invalid(
+                    &at("label"),
+                    "an option needs a label, a non-empty string",
+                ))
+            }
+        };
+        if label.len() > MAX_LABEL_BYTES {
+            return Err(DecisionError::invalid(
+                &at("label"),
+                format!("an option's label is longer than {MAX_LABEL_BYTES} bytes"),
+            ));
+        }
+        if label.chars().any(hidden_char) {
+            return Err(DecisionError::invalid(
+                &at("label"),
+                "an option's label holds a control, bidirectional or zero-width character",
+            ));
+        }
+        if labels.contains(&label) {
+            return Err(DecisionError::invalid(
+                &at("label"),
+                format!("two options carry the label '{}'", preview(label)),
+            ));
+        }
+        labels.push(label);
+        let meaning = match o.get("meaning") {
+            Some(Value::String(m)) => m.as_str(),
+            _ => {
+                return Err(DecisionError::invalid(
+                    &at("meaning"),
+                    format!("an option needs a meaning, one of {}", allowed.join(", ")),
+                ))
+            }
+        };
+        if !MEANINGS.contains(&meaning) {
+            return Err(DecisionError::invalid(
+                &at("meaning"),
+                format!(
+                    "meaning '{}' isn't one of {}",
+                    preview(meaning),
+                    MEANINGS.join(", ")
+                ),
+            ));
+        }
+        if !allowed.contains(&meaning) {
+            return Err(DecisionError::invalid(
+                &at("meaning"),
+                format!(
+                    "an '{kind}' need's options mean {}; '{meaning}' isn't one of them",
+                    allowed.join(", ")
+                ),
+            ));
+        }
+        let mut option = serde_json::json!({"label": label, "meaning": meaning});
+        match o.get("description") {
+            None => {}
+            Some(Value::String(d)) if !d.chars().any(hidden_char) => {
+                option["description"] = Value::String(d.clone());
+            }
+            Some(Value::String(_)) => {
+                return Err(DecisionError::invalid(
+                    &at("description"),
+                    "an option's description holds a control, bidirectional or zero-width \
+                     character",
+                ))
+            }
+            Some(_) => {
+                return Err(DecisionError::invalid(
+                    &at("description"),
+                    "an option's description is a string",
+                ))
+            }
+        }
+        // An empty or missing reason is the person boundary's refusal
+        // (`super::ask`); a given one is a string a person can read whole.
+        match o.get("reason") {
+            None => {}
+            Some(Value::String(r)) if !r.chars().any(hidden_char) => {
+                option["reason"] = Value::String(r.clone());
+            }
+            Some(Value::String(_)) => {
+                return Err(DecisionError::invalid(
+                    &at("reason"),
+                    "an option's reason holds a control, bidirectional or zero-width character",
+                ))
+            }
+            Some(_) => {
+                return Err(DecisionError::invalid(
+                    &at("reason"),
+                    "an option's reason is a string",
+                ))
+            }
+        }
+        stored.push(option);
+    }
+    Ok(CheckedNeed {
+        kind,
+        options: stored,
+        context,
+        problem,
+    })
+}
+
+/// The most bytes a need file holds: the 16 KiB a decision body may hold.
+pub const MAX_NEED_FILE_BYTES: usize = MAX_BODY_BYTES;
+
+/// Parse a need file's bytes as JSON, refusing an object that carries one
+/// key twice anywhere in it: serde_json would keep the last, another parser
+/// the first, and koto and the reader crate must never read one need two
+/// ways.
+pub fn parse_need(bytes: &[u8]) -> Result<Value, DecisionError> {
+    use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    struct Strict(Value);
+
+    impl<'de> Deserialize<'de> for Strict {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Strict;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a JSON value")
+                }
+                fn visit_bool<E>(self, v: bool) -> Result<Strict, E> {
+                    Ok(Strict(Value::Bool(v)))
+                }
+                fn visit_i64<E>(self, v: i64) -> Result<Strict, E> {
+                    Ok(Strict(Value::from(v)))
+                }
+                fn visit_u64<E>(self, v: u64) -> Result<Strict, E> {
+                    Ok(Strict(Value::from(v)))
+                }
+                fn visit_f64<E>(self, v: f64) -> Result<Strict, E> {
+                    Ok(Strict(Value::from(v)))
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Strict, E> {
+                    Ok(Strict(Value::String(v.to_string())))
+                }
+                fn visit_string<E>(self, v: String) -> Result<Strict, E> {
+                    Ok(Strict(Value::String(v)))
+                }
+                fn visit_unit<E>(self) -> Result<Strict, E> {
+                    Ok(Strict(Value::Null))
+                }
+                fn visit_none<E>(self) -> Result<Strict, E> {
+                    Ok(Strict(Value::Null))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(Strict(v)) = seq.next_element()? {
+                        out.push(v);
+                    }
+                    Ok(Strict(Value::Array(out)))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
+                    let mut out = serde_json::Map::new();
+                    while let Some(k) = map.next_key::<String>()? {
+                        let Strict(v) = map.next_value()?;
+                        if out.insert(k.clone(), v).is_some() {
+                            return Err(serde::de::Error::custom(format!(
+                                "the key '{}' appears twice in one object",
+                                preview(&k)
+                            )));
+                        }
+                    }
+                    Ok(Strict(Value::Object(out)))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    serde_json::from_slice::<Strict>(bytes)
+        .map(|Strict(v)| v)
+        .map_err(|e| {
+            DecisionError::invalid("need_file", format!("the need file isn't usable JSON: {e}"))
+        })
+}
+
+/// The question content koto writes for a typed need: the need's
+/// `context` and `problem`, the question, and each option's label,
+/// description, meaning and reason, in the need's order (the first option
+/// is the recommendation), so the digest a person's answer is attested
+/// against covers every meaning and every part a person reads. Compact
+/// JSON; serde_json's map sorts its keys, so the bytes are fixed. A part
+/// the need doesn't carry is left out, so a need stored before the parts
+/// existed builds the bytes it was raised with. `None` for a subject that
+/// isn't a typed need's.
+pub fn need_content(subject: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
+    let question = subject.get("question")?.as_str()?;
+    let options = subject.get("options")?.as_array()?;
+    let options: Vec<Value> = options
+        .iter()
+        .map(|o| {
+            let mut out = serde_json::Map::new();
+            out.insert("label".to_string(), o["label"].clone());
+            for f in ["description", "reason"] {
+                if let Some(v) = o.get(f) {
+                    out.insert(f.to_string(), v.clone());
+                }
+            }
+            out.insert("meaning".to_string(), o["meaning"].clone());
+            Value::Object(out)
+        })
+        .collect();
+    let mut content = serde_json::Map::new();
+    content.insert("question".to_string(), Value::from(question));
+    content.insert("options".to_string(), Value::Array(options));
+    for f in ["context", "problem"] {
+        if let Some(v) = subject.get(f) {
+            content.insert(f.to_string(), v.clone());
+        }
+    }
+    serde_json::to_vec(&Value::Object(content)).ok()
 }
 
 /// Parse `--basis <session>:<id>` entries.
@@ -492,7 +907,23 @@ pub fn validate_stored(
         ));
     }
     let mut subject = Vec::new();
+    // A typed need's kind and options came from `--need-file`, and go back
+    // through the same check.
+    let need = (parsed.kind == "escalate"
+        && (parsed.subject.contains_key("need_kind") || parsed.subject.contains_key("options")))
+    .then(|| {
+        let mut n = serde_json::Map::new();
+        for f in NEED_FIELDS {
+            if let Some(v) = parsed.subject.get(f) {
+                n.insert(f.to_string(), v.clone());
+            }
+        }
+        Value::Object(n)
+    });
     for (field, value) in &parsed.subject {
+        if need.is_some() && (NEED_FIELDS.contains(&field.as_str()) || field == "packet") {
+            continue;
+        }
         match (field.as_str(), value) {
             ("paths", Value::Array(paths)) => {
                 for p in paths {
@@ -534,8 +965,16 @@ pub fn validate_stored(
         evidence,
         reason: parsed.reason.clone(),
         tool_call: parsed.tool_call.clone(),
+        need,
     };
-    if validate(&req)? != parsed.subject
+    let mut fresh = validate(&req)?;
+    // koto set a typed need's packet to the hash of the content it built
+    // from the need; a fresh record stores that hash and no other.
+    if let Some(bytes) = need_content(&fresh) {
+        let packet = super::packets::hash(&bytes);
+        fresh.insert("packet".to_string(), Value::String(packet));
+    }
+    if fresh != parsed.subject
         || parse_basis(&req.basis)? != parsed.basis
         || parse_evidence(&req.evidence)? != parsed.evidence
     {
@@ -709,6 +1148,213 @@ mod tests {
         validate(&r).unwrap();
         r.reason = Some("a".repeat(MAX_REASON_BYTES + 1));
         assert_eq!(validate(&r).unwrap_err().field.as_deref(), Some("reason"));
+    }
+
+    fn need_req(need: Value) -> Request {
+        let mut r = req(
+            "escalate",
+            "escalated",
+            &[
+                ("question", "q"),
+                ("text", "t"),
+                ("recipient", "person:owner"),
+            ],
+        );
+        r.need = Some(need);
+        r
+    }
+
+    fn need_field(need: Value) -> String {
+        validate(&need_req(need))
+            .unwrap_err()
+            .field
+            .unwrap_or_default()
+    }
+
+    fn opts(pairs: &[(&str, &str)]) -> Value {
+        Value::Array(
+            pairs
+                .iter()
+                .map(|(l, m)| serde_json::json!({"label": l, "meaning": m}))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn each_need_kind_admits_its_row_of_meanings_and_no_other() {
+        let rows: [(&str, &[&str]); 4] = [
+            ("ask", &["confirmed", "declined", "overturned"]),
+            ("action", &["done", "declined"]),
+            ("check", &["confirmed", "overturned"]),
+            ("review", &["confirmed", "declined", "overturned"]),
+        ];
+        for (kind, row) in rows {
+            for meaning in MEANINGS {
+                let need =
+                    serde_json::json!({"need_kind": kind, "options": opts(&[("a", meaning)])});
+                let got = validate(&need_req(need));
+                if row.contains(&meaning) {
+                    let subject = got.unwrap_or_else(|e| panic!("{kind}/{meaning}: {e}"));
+                    assert_eq!(subject["need_kind"], kind);
+                    assert_eq!(subject["options"][0]["meaning"], meaning);
+                } else {
+                    assert_eq!(
+                        got.unwrap_err().field.as_deref(),
+                        Some("subject.options[0].meaning"),
+                        "{kind}/{meaning}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_need_is_refused_on_the_field_at_fault() {
+        let ok = |o: Value| serde_json::json!({"need_kind": "ask", "options": o});
+        assert_eq!(
+            need_field(
+                serde_json::json!({"need_kind": "wish", "options": opts(&[("a", "confirmed")])})
+            ),
+            "subject.need_kind"
+        );
+        assert_eq!(
+            need_field(serde_json::json!({"options": opts(&[("a", "confirmed")])})),
+            "subject.need_kind"
+        );
+        assert_eq!(need_field(ok(Value::Array(vec![]))), "subject.options");
+        assert_eq!(
+            need_field(serde_json::json!({"need_kind": "ask"})),
+            "subject.options"
+        );
+        let many: Vec<(String, &str)> = (0..=MAX_OPTIONS)
+            .map(|i| (format!("o{i}"), "confirmed"))
+            .collect();
+        let many: Vec<(&str, &str)> = many.iter().map(|(l, m)| (l.as_str(), *m)).collect();
+        assert_eq!(need_field(ok(opts(&many))), "subject.options");
+        assert_eq!(
+            need_field(ok(serde_json::json!([{"meaning": "confirmed"}]))),
+            "subject.options[0].label"
+        );
+        assert_eq!(
+            need_field(ok(serde_json::json!([{"label": "a"}]))),
+            "subject.options[0].meaning"
+        );
+        assert_eq!(
+            need_field(ok(opts(&[("a", "confirmed"), ("b", "elsewhere")]))),
+            "subject.options[1].meaning"
+        );
+        assert_eq!(
+            need_field(ok(opts(&[("a", "confirmed"), ("a", "declined")]))),
+            "subject.options[1].label"
+        );
+        let long = "x".repeat(MAX_LABEL_BYTES + 1);
+        assert_eq!(
+            need_field(ok(opts(&[(long.as_str(), "confirmed")]))),
+            "subject.options[0].label"
+        );
+        for hidden in ["a\u{7}", "a\u{85}", "a\u{202E}b", "a\u{200B}", "a\u{2066}"] {
+            assert_eq!(
+                need_field(ok(opts(&[(hidden, "confirmed")]))),
+                "subject.options[0].label",
+                "{hidden:?}"
+            );
+            assert_eq!(
+                need_field(ok(serde_json::json!([
+                    {"label": "a", "meaning": "confirmed", "description": hidden}
+                ]))),
+                "subject.options[0].description",
+                "{hidden:?}"
+            );
+        }
+        assert_eq!(
+            need_field(ok(
+                serde_json::json!([{"label": "a", "meaning": "confirmed", "why": "x"}])
+            )),
+            "subject.options[0].why"
+        );
+        assert_eq!(
+            need_field(
+                serde_json::json!({"need_kind": "ask", "options": opts(&[("a", "confirmed")]), "extra": 1})
+            ),
+            "need_file"
+        );
+        assert_eq!(need_field(serde_json::json!([1])), "need_file");
+    }
+
+    #[test]
+    fn a_need_goes_only_on_an_escalate_to_a_person_and_carries_no_packet() {
+        let need = serde_json::json!({"need_kind": "ask", "options": opts(&[("a", "confirmed")])});
+        let mut to_session = need_req(need.clone());
+        to_session.subject[2].1 = "session:boss".to_string();
+        assert_eq!(
+            validate(&to_session).unwrap_err().field.as_deref(),
+            Some("subject.recipient")
+        );
+        let mut with_packet = need_req(need.clone());
+        with_packet
+            .subject
+            .push(("packet".to_string(), format!("sha256:{}", "0".repeat(64))));
+        assert_eq!(
+            validate(&with_packet).unwrap_err().field.as_deref(),
+            Some("subject.packet")
+        );
+        let mut judgment = req("judgment", "settled", &[("what", "x")]);
+        judgment.need = Some(need);
+        assert_eq!(
+            validate(&judgment).unwrap_err().field.as_deref(),
+            Some("need_file")
+        );
+        for f in ["need_kind", "options"] {
+            let mut r = req(
+                "escalate",
+                "escalated",
+                &[
+                    ("question", "q"),
+                    ("text", "t"),
+                    ("recipient", "person:owner"),
+                ],
+            );
+            r.subject.push((f.to_string(), "ask".to_string()));
+            let e = validate(&r).unwrap_err();
+            assert_eq!(e.field.as_deref(), Some(format!("subject.{f}").as_str()));
+            assert!(e.message.contains("--need-file"), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn a_need_file_with_a_key_given_twice_is_refused() {
+        let e =
+            parse_need(br#"{"need_kind":"ask","need_kind":"action","options":[]}"#).unwrap_err();
+        assert_eq!(e.field.as_deref(), Some("need_file"));
+        let e = parse_need(
+            br#"{"need_kind":"ask","options":[{"label":"a","label":"b","meaning":"confirmed"}]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(e.field.as_deref(), Some("need_file"));
+        let v =
+            parse_need(br#"{"need_kind":"ask","options":[{"label":"a","meaning":"confirmed"}]}"#)
+                .unwrap();
+        assert_eq!(v["options"][0]["label"], "a");
+    }
+
+    #[test]
+    fn the_content_built_from_a_need_carries_each_meaning() {
+        let subject = validate(&need_req(
+            serde_json::json!({"need_kind": "ask", "options": [
+                {"label": "yes", "meaning": "confirmed", "description": "ship it"},
+                {"label": "no", "meaning": "declined"},
+            ]}),
+        ))
+        .unwrap();
+        let mut subject = subject;
+        subject.insert("question".to_string(), Value::from("q"));
+        let bytes = need_content(&subject).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["question"], "q");
+        assert_eq!(v["options"][0]["meaning"], "confirmed");
+        assert_eq!(v["options"][0]["description"], "ship it");
+        assert_eq!(v["options"][1]["label"], "no");
+        assert_eq!(v["options"][1]["meaning"], "declined");
     }
 
     #[test]

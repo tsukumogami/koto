@@ -163,11 +163,19 @@ impl Env {
 
     /// Run the verb on `path` and return its exit code and output line.
     fn needed(&self, path: &Path) -> (i32, String) {
-        let out = self
-            .cmd(&self.root)
-            .args(["session", "needed", path.to_str().unwrap()])
-            .output()
-            .unwrap();
+        self.needed_with(path, &[])
+    }
+
+    /// Run the verb on `path` with `--owner-ended`.
+    fn needed_owner_ended(&self, path: &Path) -> (i32, String) {
+        self.needed_with(path, &["--owner-ended"])
+    }
+
+    fn needed_with(&self, path: &Path, flags: &[&str]) -> (i32, String) {
+        let mut args = vec!["session", "needed"];
+        args.extend_from_slice(flags);
+        args.push(path.to_str().unwrap());
+        let out = self.cmd(&self.root).args(&args).output().unwrap();
         let code = out.status.code().expect("exit code");
         let text = if code == 2 { out.stderr } else { out.stdout };
         let text = String::from_utf8(text).unwrap();
@@ -203,6 +211,31 @@ impl Env {
         let (header, events) = text.split_once('\n').unwrap();
         assert!(!events.is_empty(), "session {name} has no events to follow");
         std::fs::write(&path, format!("{header}\nthis is not an event\n{events}")).unwrap();
+    }
+
+    /// Make the compiled template session `name` runs unreadable, by
+    /// removing it from the cache its log points at.
+    fn drop_template(&self, name: &str) {
+        let text = std::fs::read_to_string(self.state_file(name)).unwrap();
+        let event: serde_json::Value =
+            serde_json::from_str(text.lines().nth(1).expect("an init event")).unwrap();
+        let template = event["payload"]["template_path"].as_str().unwrap();
+        assert!(
+            Path::new(template).starts_with(&self.koto_home),
+            "{template}"
+        );
+        std::fs::remove_file(template).unwrap();
+    }
+
+    /// Make the continues link `holder` keeps about `pred` unparseable.
+    fn garble_link(&self, holder: &str, pred: &str) {
+        let link = self
+            .sessions()
+            .join(holder)
+            .join("ctx/koto/links/continues")
+            .join(pred);
+        assert!(link.is_file(), "{link:?}");
+        std::fs::write(&link, "not a link").unwrap();
     }
 
     /// SHA-256 of every file under the koto root, with its mode, plus every
@@ -241,7 +274,7 @@ fn a_running_session_needs_its_path_until_continued_elsewhere() {
     let (code, line) = env.needed(&repo);
     assert_eq!(code, 1, "{line}");
     assert!(line.contains("v1"), "{line}");
-    assert!(line.contains("running"), "{line}");
+    assert!(line.contains("unfinished"), "{line}");
 
     env.init("v2", &other, &["--continues", "v1"]);
     assert_eq!(env.needed(&repo).0, 0);
@@ -383,7 +416,10 @@ fn a_session_whose_header_cannot_be_read_leaves_the_answer_undecided() {
     env.init("running", &repo, &[]);
     let (code, line) = env.needed(&repo);
     assert_eq!(code, 1, "{line}");
-    assert!(line.contains("session running is running"), "{line}");
+    assert!(
+        line.contains("session running has an unfinished run"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -421,4 +457,180 @@ fn the_verb_writes_nothing_even_over_an_unreadable_session() {
     }
     env.needed(&env.root.join("no/such/dir"));
     assert_eq!(env.store_hash(), before);
+}
+
+#[test]
+fn an_unfinished_run_is_named_as_one_and_the_owner_ended_flag_releases_it() {
+    let env = Env::new();
+    let repo = env.dir("repo");
+    env.init("v1", &repo, &[]);
+
+    let (code, line) = env.needed(&repo);
+    assert_eq!(code, 1, "{line}");
+    assert_eq!(
+        line,
+        "needed: session v1 has an unfinished run; release it with koto cancel v1"
+    );
+    assert!(!line.contains("is running"), "{line}");
+
+    assert_eq!(env.needed_owner_ended(&repo), (0, "not needed".to_string()));
+
+    // The run is left as it was: still listed, still running.
+    let (code, line) = env.needed(&repo);
+    assert_eq!(code, 1, "{line}");
+}
+
+#[test]
+fn an_unreadable_continues_relation_keeps_its_unreadable_half_and_drops_is_running() {
+    let env = Env::new();
+    let repo = env.dir("repo");
+    let elsewhere = env.dir("elsewhere");
+    env.init("v1", &repo, &[]);
+    env.init("v2", &elsewhere, &["--continues", "v1"]);
+    assert_eq!(env.needed(&repo).0, 0);
+
+    env.garble_link("v2", "v1");
+    let (code, line) = env.needed(&repo);
+    assert_eq!(code, 1, "{line}");
+    assert_eq!(
+        line,
+        "needed: session v1 has an unfinished run, and its continues relation from v2 is unreadable"
+    );
+    assert!(!line.contains("is running"), "{line}");
+}
+
+/// Every case that can't be judged gives the same exit code and the same
+/// line with `--owner-ended` as without it.
+#[test]
+fn every_unreadable_case_answers_the_same_under_owner_ended() {
+    let same = |env: &Env, path: &Path, want: i32| {
+        let plain = env.needed(path);
+        assert_eq!(plain.0, want, "{}", plain.1);
+        assert_eq!(env.needed_owner_ended(path), plain);
+    };
+
+    // A run log that can't be read.
+    let env = Env::new();
+    let repo = env.dir("repo");
+    env.init("broken", &repo, &[]);
+    env.corrupt_log("broken");
+    same(&env, &repo, 1);
+    assert!(env.needed(&repo).1.contains("is unreadable"));
+
+    // A template that can't be read.
+    let env = Env::new();
+    let repo = env.dir("repo");
+    env.init("templateless", &repo, &[]);
+    env.drop_template("templateless");
+    same(&env, &repo, 1);
+    assert!(env.needed(&repo).1.contains("is unreadable"));
+
+    // A header that can't be read: where it is anchored is unknown.
+    let env = Env::new();
+    let repo = env.dir("repo");
+    env.init("garbled", &repo, &[]);
+    std::fs::write(env.state_file("garbled"), "not a header\n").unwrap();
+    same(&env, &repo, 2);
+    same(&env, &env.dir("elsewhere"), 2);
+
+    // A continues relation that can't be read.
+    let env = Env::new();
+    let repo = env.dir("repo");
+    env.init("v1", &repo, &[]);
+    env.init("v2", &env.dir("elsewhere"), &["--continues", "v1"]);
+    env.garble_link("v2", "v1");
+    same(&env, &repo, 1);
+    assert!(env.needed(&repo).1.contains("is unreadable"));
+
+    // A path that can't be resolved.
+    let env = Env::new();
+    same(&env, &env.root.join("no/such/dir"), 2);
+
+    // A store that can't be listed.
+    let env = Env::new();
+    let repo = env.dir("repo");
+    env.init("v1", &repo, &[]);
+    let sessions = env.sessions();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A process that can still list it (root) can't exercise this.
+    let listable = std::fs::read_dir(&sessions).is_ok();
+    let plain = env.needed(&repo);
+    let flagged = env.needed_owner_ended(&repo);
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !listable {
+        assert_eq!(plain.0, 2, "{}", plain.1);
+        assert_eq!(flagged, plain);
+    }
+}
+
+#[test]
+fn an_unreadable_session_beside_an_unfinished_run_still_keeps_the_path_under_owner_ended() {
+    let env = Env::new();
+    let repo = env.dir("repo");
+    env.init("a-running", &repo, &[]);
+    env.init("b-broken", &repo, &[]);
+    env.corrupt_log("b-broken");
+
+    let (code, line) = env.needed_owner_ended(&repo);
+    assert_eq!(code, 1, "{line}");
+    assert_eq!(line, "needed: session b-broken is unreadable");
+}
+
+#[test]
+fn terminal_and_continued_elsewhere_runs_answer_the_same_under_owner_ended() {
+    let env = Env::new();
+    let done = env.dir("done");
+    let gone = env.dir("gone");
+    let moved = env.dir("moved");
+    let elsewhere = env.dir("elsewhere");
+    env.init("finished", &done, &[]);
+    env.finish("finished", &done);
+    env.init("cancelled", &gone, &[]);
+    env.cancel("cancelled");
+    env.init("v1", &moved, &[]);
+    env.init("v2", &elsewhere, &["--continues", "v1"]);
+
+    for path in [&done, &gone, &moved] {
+        let plain = env.needed(path);
+        assert_eq!(plain, (0, "not needed".to_string()));
+        assert_eq!(env.needed_owner_ended(path), plain);
+    }
+}
+
+#[test]
+fn the_owner_ended_flag_writes_nothing() {
+    let env = Env::new();
+    let repo = env.dir("repo");
+    let elsewhere = env.dir("elsewhere");
+    env.init("v1", &repo, &[]);
+    env.init("v2", &elsewhere, &["--continues", "v1"]);
+    env.init("running", &repo, &[]);
+    env.init("broken", &repo, &[]);
+    env.init("done", &repo, &[]);
+    env.finish("done", &repo);
+    env.corrupt_log("broken");
+    let solo = env.dir("solo");
+    env.init("solo-run", &solo, &[]);
+
+    let before = env.store_hash();
+    for path in [&repo, &elsewhere, &solo, &env.root] {
+        env.needed_owner_ended(path);
+    }
+    assert_eq!(env.needed_owner_ended(&solo).0, 0);
+    env.needed_owner_ended(&env.root.join("no/such/dir"));
+    assert_eq!(env.store_hash(), before);
+}
+
+#[test]
+fn the_help_describes_the_owner_ended_flag() {
+    let env = Env::new();
+    let out = env
+        .cmd(&env.root)
+        .args(["session", "needed", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("--owner-ended"), "{help}");
+    assert!(help.contains("unfinished run"), "{help}");
 }

@@ -10,15 +10,15 @@
 //! line's timestamp is set to the moment the record is rendered.
 //!
 //! koto reads a harness record only under the effective user's home from
-//! the account database, never under `$HOME` or any other variable: being
-//! impossible to redirect is the point of the check, so no test switch moves
-//! it either. A test therefore installs its records in the real
-//! `~/.claude/projects`, in a project folder of its own named
-//! [`PREFIX`]`<tag>` that [`Records`] removes when dropped. A run that was
-//! killed leaves its folders behind; the first [`Records`] of each run
-//! removes any such folder last changed more than an hour ago. Harness
-//! session ids carry the same per-thread tag, so tests running at once
-//! never find each other's records.
+//! the account database, never under `$HOME`. A debug build reads
+//! `KOTO_TEST_ACCOUNT_HOME` first, and every koto the tests run is given
+//! this process's temporary stand-in home
+//! ([`crate::koto_command::test_account_home`]), so the records a test
+//! installs never touch the real `~/.claude/projects`. Each test still
+//! uses a project folder of its own named [`PREFIX`]`<tag>` that
+//! [`Records`] removes when dropped, and harness session ids carry the same
+//! per-thread tag, so tests running at once never find each other's
+//! records.
 
 #![allow(dead_code)]
 
@@ -72,13 +72,21 @@ pub fn answer_of(lines: &[Value], position: usize) -> String {
         .to_string()
 }
 
-/// Question content as koto stores it: the question and its labels.
+/// Question content as koto stores it: the question and its labels, with
+/// the context, the problem and a reason on each option that an ask
+/// reaching a person carries (DESIGN-typed-needs.md, Decision 6).
 pub fn content(question: &str, labels: &[String]) -> Vec<u8> {
     let options: Vec<Value> = labels
         .iter()
-        .map(|l| serde_json::json!({"label": l, "description": "d"}))
+        .map(|l| serde_json::json!({"label": l, "description": "d", "reason": "r"}))
         .collect();
-    serde_json::to_vec(&serde_json::json!({"question": question, "options": options})).unwrap()
+    serde_json::to_vec(&serde_json::json!({
+        "context": "c",
+        "problem": "p",
+        "question": question,
+        "options": options,
+    }))
+    .unwrap()
 }
 
 /// Change every occurrence of the call id, so one record can hold
@@ -140,9 +148,26 @@ pub fn render_at(lines: &[Value], harness: &str, headers: &[&str], at: &str) -> 
     out
 }
 
-/// The root koto reads records under: the account home's
-/// `.claude/projects`, as koto itself resolves it.
+/// The root the koto under test reads records under. A debug build reads
+/// the stand-in account home, so that home's `.claude/projects`. A release
+/// build (the release suites) ignores the override and reads the account
+/// database's home, so its records go there, but only on a GitHub-hosted
+/// Actions runner, whose home is thrown away with the job; anywhere else the
+/// test stops rather than write into the real home.
 pub fn records_root() -> PathBuf {
+    if cfg!(debug_assertions) {
+        return crate::koto_command::test_account_home().join(".claude/projects");
+    }
+    // A GitHub-hosted runner only: a self-hosted one may run under a
+    // developer's own user, whose home is real.
+    let runner = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var_os("RUNNER_TEMP").is_some()
+        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted");
+    assert!(
+        runner,
+        "a release build of koto reads harness records only under the real account home; \
+         run the record tests in a debug build, or on a GitHub-hosted Actions runner"
+    );
     koto::decisions::prompt::projects_root().expect("the account database names no home")
 }
 
@@ -185,31 +210,6 @@ pub fn project() -> String {
     format!("{PREFIX}{}", tag())
 }
 
-/// Remove the [`PREFIX`] folders an earlier, killed run left under
-/// [`records_root`]: those last changed more than an hour ago, so a run
-/// going on at the same moment keeps its own.
-fn sweep_leftovers() {
-    let Ok(dir) = std::fs::read_dir(records_root()) else {
-        return;
-    };
-    let hour = std::time::Duration::from_secs(3600);
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().starts_with(PREFIX) {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age > hour);
-        if old {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
 /// This thread's project folder, emptied when made and removed when
 /// dropped: a test that makes a second environment starts it with no
 /// records from the first.
@@ -217,8 +217,6 @@ pub struct Records(());
 
 impl Records {
     pub fn new() -> Self {
-        static SWEPT: std::sync::Once = std::sync::Once::new();
-        SWEPT.call_once(sweep_leftovers);
         let _ = std::fs::remove_dir_all(records_root().join(project()));
         Records(())
     }

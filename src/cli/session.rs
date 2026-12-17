@@ -190,7 +190,9 @@ pub fn handle_start(
         anyhow::bail!("parent workflow '{}' not found", validated_parent);
     }
 
-    if backend.exists(name) {
+    // A check that couldn't finish is refused (`session_lookup_failed`), never
+    // read as "absent": the name may be in use in the bucket (koto#667).
+    if backend.exists_checked(name)? {
         anyhow::bail!(
             "session '{}' already exists; run `koto session cleanup {}` first",
             name,
@@ -1067,17 +1069,33 @@ pub fn handle_unpin(backend: &Backend, name: &str, reason: Option<&str>) -> Resu
 /// which is only listed and read. A reader that can't be made keeps every
 /// running session it would have been asked about. A configuration that
 /// can't be loaded or checked exits 2, like any other undecided answer.
+/// `owner_ended` is `--owner-ended`, passed through to the judgment.
 ///
 /// [`CloudBackend::bucket_reader`]: crate::session::cloud::CloudBackend::bucket_reader
-pub fn handle_needed(path: &str) -> Result<()> {
+pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
     use crate::session::cloud::CloudBackend;
     use crate::session::needed::{needed, Answer, Bucket};
 
     let answer = match needed_store() {
-        Ok((base, None)) => needed(&base, std::path::Path::new(path), &Bucket::None),
+        Ok((base, None)) => needed(
+            &base,
+            std::path::Path::new(path),
+            &Bucket::None,
+            owner_ended,
+        ),
         Ok((base, Some(cloud))) => match CloudBackend::bucket_reader(base.clone(), &cloud) {
-            Ok(reader) => needed(&base, std::path::Path::new(path), &Bucket::Reads(&reader)),
-            Err(_) => needed(&base, std::path::Path::new(path), &Bucket::Unavailable),
+            Ok(reader) => needed(
+                &base,
+                std::path::Path::new(path),
+                &Bucket::Reads(&reader),
+                owner_ended,
+            ),
+            Err(_) => needed(
+                &base,
+                std::path::Path::new(path),
+                &Bucket::Unavailable,
+                owner_ended,
+            ),
         },
         Err(e) => Answer::Undecided(format!(
             "can't decide: the sessions directory can't be found: {e:#}"
@@ -2082,8 +2100,16 @@ pub fn handle_rebind(backend: &dyn SessionBackend, name: &str, to: Option<&str>)
 
     // The rewrite pushed the state file to the new home; the context keys
     // go there too, or stderr names the ones that didn't (koto#524).
+    // A key that didn't is marked owed at the new home, and the rebind,
+    // already done, exits 3 with `push_owed` naming it: `koto session flush`
+    // sends it.
     if let (Some(cloud), Some(before)) = (backend.as_cloud(), home_before) {
-        cloud.carry_context_after_rebind(name, before.as_deref());
+        if !cloud
+            .carry_context_after_rebind(name, before.as_deref())
+            .is_empty()
+        {
+            super::write_contract::exit_push_owed_for(cloud.local().base_dir(), name);
+        }
     }
 
     println!(
@@ -2195,8 +2221,9 @@ pub fn handle_dir(backend: &dyn SessionBackend, name: &str) -> Result<()> {
 
 /// Print all sessions as a JSON array.
 ///
-/// Each row's `template_source_status` (already populated by the backend's
-/// `list()`, no new I/O here) gains a `note` field when its `exists` is
+/// Each row's `template_source_status` is checked here, one `stat` of its
+/// recorded `template_source_dir` per printed row (the backend's `list()`
+/// leaves it out), and gains a `note` field when its `exists` is
 /// `false`, worded via `format_stale_template_source_note` and gated on
 /// `backend.is_cloud()` -- softened for `CloudBackend` sessions, direct for
 /// `LocalBackend`. Takes `&Backend` (the concrete enum) rather than `&dyn
@@ -2210,9 +2237,30 @@ pub fn handle_dir(backend: &dyn SessionBackend, name: &str) -> Result<()> {
 /// counts the cloud backend's remote-only rows, which have no header to
 /// match. `with_state` adds each row's `state`, `status`, `failure` and
 /// `finished_at` from one inspection per session; the filter runs on the
-/// header first, so only matching rows are inspected.
-pub fn handle_list(backend: &Backend, execution_dir: Option<&str>, with_state: bool) -> Result<()> {
-    use crate::cli::session_inventory::{inspect, normalize_filter, under_dir, TemplateCache};
+/// header first, so only matching rows are inspected. `with_steps` (given
+/// only with `execution_dir`) adds each non-anchor row's `steps`, read with
+/// its state from one read of its log.
+pub fn handle_list(
+    backend: &Backend,
+    execution_dir: Option<&str>,
+    with_state: bool,
+    with_steps: bool,
+) -> Result<()> {
+    let rows = list_rows(backend, execution_dir, with_state, with_steps)?;
+    println!("{}", serde_json::to_string_pretty(&rows)?);
+    Ok(())
+}
+
+/// The rows [`handle_list`] prints, built without printing anything.
+pub fn list_rows(
+    backend: &Backend,
+    execution_dir: Option<&str>,
+    with_state: bool,
+    with_steps: bool,
+) -> Result<serde_json::Value> {
+    use crate::cli::session_inventory::{
+        inspect, inspect_with_steps, normalize_filter, under_dir, TemplateCache,
+    };
 
     let mut sessions = backend.list()?;
     let base = backend.local_base_dir().to_path_buf();
@@ -2232,6 +2280,14 @@ pub fn handle_list(backend: &Backend, execution_dir: Option<&str>, with_state: b
         });
     }
     let with_state = with_state || execution_dir.is_some();
+    // The backend leaves this out of its walk; it is checked here, for the
+    // rows this command prints and no others.
+    for s in &mut sessions {
+        s.template_source_status =
+            crate::engine::template_source_status::check_template_source_path(
+                s.template_source_dir.as_deref(),
+            );
+    }
 
     let mut rows = serde_json::to_value(&sessions)?;
     if let serde_json::Value::Array(rows) = &mut rows {
@@ -2245,7 +2301,16 @@ pub fn handle_list(backend: &Backend, execution_dir: Option<&str>, with_state: b
                         row[key] = serde_json::Value::Null;
                     }
                 } else {
-                    let seen = inspect(&base, &id, &mut cache);
+                    // An anchor or its close session is bookkeeping, not a
+                    // run, and has no steps.
+                    let anchor = row.get("kind").is_some_and(|k| !k.is_null());
+                    let seen = if with_steps && !anchor {
+                        let (seen, steps) = inspect_with_steps(&base, &id, &mut cache);
+                        row["steps"] = serde_json::to_value(steps)?;
+                        seen
+                    } else {
+                        inspect(&base, &id, &mut cache)
+                    };
                     row["state"] = serde_json::json!(seen.state);
                     row["status"] = serde_json::json!(seen.status);
                     row["failure"] = serde_json::json!(seen.failure);
@@ -2273,8 +2338,62 @@ pub fn handle_list(backend: &Backend, execution_dir: Option<&str>, with_state: b
             "excluded_remote_only": excluded_remote_only,
         });
     }
-    println!("{}", serde_json::to_string_pretty(&rows)?);
-    Ok(())
+    Ok(rows)
+}
+
+/// Whether `args` (the process's arguments after the program name) run
+/// `koto session list` with `--steps`: their first two words, past a global
+/// `--workspace` and its value, are `session list`, and `--steps` is among
+/// the rest.
+///
+/// `parse_app` asks this before clap prints a usage error, because under
+/// `--steps` a refusal must be one JSON object on stderr and clap only
+/// renders text. `--workspace` is the one flag that goes before the verb,
+/// so it is the only one skipped.
+pub(super) fn names_list_steps(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let mut words = Vec::new();
+    let mut args = args.into_iter().map(|a| a.to_string_lossy().into_owned());
+    while words.len() < 2 {
+        let Some(arg) = args.next() else {
+            return false;
+        };
+        if words.is_empty() && arg == "--workspace" {
+            args.next();
+            continue;
+        }
+        if words.is_empty() && arg.starts_with("--workspace=") {
+            continue;
+        }
+        words.push(arg);
+    }
+    words == ["session", "list"] && args.any(|a| a == "--steps")
+}
+
+/// Refuse `koto session list --steps`: one JSON object on stderr naming the
+/// error, nothing on stdout, and exit `code`.
+pub(super) fn refuse_list_steps(error: &str, code: i32) -> ! {
+    let body = serde_json::json!({ "error": error, "command": "session list" });
+    crate::read_deadline::settle();
+    eprintln!("{body}");
+    crate::exit::exit(code);
+}
+
+/// Refuse a usage error clap found in `koto session list --steps`, exit 2.
+/// The message is clap's first line, without its usage text; a `--steps`
+/// given without `--execution-dir` is named as such.
+pub(super) fn refuse_list_steps_usage(err: &clap::Error) -> ! {
+    use clap::error::ErrorKind;
+    let message = match err.kind() {
+        ErrorKind::MissingRequiredArgument => {
+            "--steps is valid only with --execution-dir".to_string()
+        }
+        _ => {
+            let rendered = err.render().to_string();
+            let first = rendered.lines().next().unwrap_or_default();
+            first.strip_prefix("error: ").unwrap_or(first).to_string()
+        }
+    };
+    refuse_list_steps(&message, super::EXIT_CALLER_ERROR)
 }
 
 /// Report, and with `apply` restore, the sessions the old-layout migration
@@ -2483,7 +2602,29 @@ pub fn handle_resolve(
     // The parent leg's time is reported: on a large session it is the one
     // that moves every object (koto#428).
     let started = std::time::Instant::now();
-    cloud.resolve_conflict(name, keep)?;
+    if let Err(e) = cloud.resolve_conflict(name, keep) {
+        // An object `--keep remote` couldn't fetch: nothing was written
+        // here, and the conflict stays to settle once the bucket answers.
+        if let Some(not_moved) = e.downcast_ref::<crate::session::ObjectsNotMoved>() {
+            super::exit_with_error_code(
+                serde_json::json!({
+                    "error": format!(
+                        "{} object(s) of session '{}' couldn't be fetched from the bucket, so \
+                         this host's copy was left as it was; run the resolve again once the \
+                         bucket answers",
+                        not_moved.objects.len(),
+                        not_moved.session
+                    ),
+                    "command": "session resolve",
+                    "applied": false,
+                    "session": not_moved.session,
+                    "objects": not_moved.objects,
+                }),
+                super::EXIT_INFRASTRUCTURE,
+            );
+        }
+        return Err(e);
+    }
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let children_result = apply_children_policy(cloud, backend, name, children);

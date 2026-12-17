@@ -107,6 +107,16 @@ pub fn append(session_dir: &Path, timestamp: &str, payload: &EventPayload) -> an
     if !spooled(payload) {
         anyhow::bail!("only an anchorless context_read or a sync context_added is spooled");
     }
+    // A read from a process whose store isn't the session's is of a copy
+    // only this host holds: it is served, but leaves the directory as it
+    // was, so nothing here makes the copy look current.
+    let session = session_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if crate::session::store_context::check_session_dir(session_dir, &session).is_err() {
+        return Ok(());
+    }
     let line = serde_json::to_string(&SpooledRead {
         timestamp,
         event_type: payload.type_name(),

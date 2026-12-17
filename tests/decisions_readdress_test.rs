@@ -159,37 +159,14 @@ impl Env {
         assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     }
 
+    /// Raise `question` in `name` to `recipient`, with a shaped packet
+    /// stored for it.
     fn escalate(&self, name: &str, question: &str, recipient: &str) -> Rec {
-        let q = format!("question={question}");
-        let t = format!("text=what about {question}?");
-        let r = format!("recipient={recipient}");
-        let out = self
-            .ok(&[
-                "decisions",
-                "record",
-                name,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                &q,
-                "--subject",
-                &t,
-                "--subject",
-                &r,
-                "--by",
-                "session",
-            ])
-            .json();
-        Rec {
-            session: name.to_string(),
-            id: out["id"].as_str().unwrap().to_string(),
-            session_id: out["decision"]["session"]["id"]
-                .as_str()
-                .unwrap()
-                .to_string(),
-        }
+        let content = prompt_fixture::content(
+            &format!("what about {question}?"),
+            &["yes".to_string(), "no".to_string()],
+        );
+        self.raise(name, question, recipient, &content).0
     }
 
     /// Raise `question` in `name` to `recipient` with the content the
@@ -204,31 +181,68 @@ impl Env {
     ) -> (Rec, String) {
         let (shown, labels) = prompt_fixture::shown(lines, 1);
         let content = prompt_fixture::content(&shown, &labels);
+        self.raise(name, question, recipient, &content)
+    }
+
+    /// Record an undecided attempt to decide in `name`, citing `basis`;
+    /// returns it as a basis, `<session>:<id>`.
+    fn attempt(&self, name: &str, basis: &[String]) -> String {
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=try to decide it",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        for b in basis {
+            args.extend_from_slice(&["--basis", b]);
+        }
+        let out = self.ok(&args).json();
+        format!("{name}:{}", out["id"].as_str().unwrap())
+    }
+
+    /// Raise `question` in `name` to `recipient` carrying the packet of
+    /// `content`, and store `content`. A raise to a person cites an
+    /// undecided attempt recorded in `name` first.
+    fn raise(&self, name: &str, question: &str, recipient: &str, content: &[u8]) -> (Rec, String) {
         let q = format!("question={question}");
         let t = format!("text=what about {question}?");
         let r = format!("recipient={recipient}");
-        let packet = format!("packet={}", prompt_fixture::packet(&content));
-        let out = self
-            .ok(&[
-                "decisions",
-                "record",
-                name,
-                "--kind",
-                "escalate",
-                "--outcome",
-                "escalated",
-                "--subject",
-                &q,
-                "--subject",
-                &t,
-                "--subject",
-                &r,
-                "--subject",
-                &packet,
-                "--by",
-                "session",
-            ])
-            .json();
+        let packet = format!("packet={}", prompt_fixture::packet(content));
+        let attempt = recipient
+            .starts_with("person:")
+            .then(|| self.attempt(name, &[]));
+        let mut args = vec![
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--subject",
+            &r,
+            "--subject",
+            &packet,
+            "--by",
+            "session",
+        ];
+        if let Some(a) = &attempt {
+            args.extend_from_slice(&["--basis", a]);
+        }
+        let out = self.ok(&args).json();
         let rec = Rec {
             session: name.to_string(),
             id: out["id"].as_str().unwrap().to_string(),
@@ -238,7 +252,7 @@ impl Env {
                 .to_string(),
         };
         let file = self.root.join(format!("content-{}-{}", name, rec.id));
-        std::fs::write(&file, &content).unwrap();
+        std::fs::write(&file, content).unwrap();
         let written = self
             .ok(&[
                 "decisions",
@@ -301,8 +315,28 @@ impl Env {
     }
 
     /// Pass `q` up from `in_session` to `to`; returns the printed entry.
+    /// A pass-up to a person cites an undecided attempt recorded in
+    /// `in_session` first, naming `q`.
     fn readdress(&self, q: &Rec, in_session: &str, to: &str) -> Value {
-        let out = self.readdress_run(q, in_session, to);
+        let out = if to.starts_with("person:") {
+            let attempt = self.attempt(in_session, &[format!("{}:{}", q.session, q.id)]);
+            self.run(&[
+                "decisions",
+                "readdress",
+                &q.session,
+                &q.id,
+                "--in",
+                in_session,
+                "--to",
+                to,
+                "--by",
+                "session",
+                "--basis",
+                &attempt,
+            ])
+        } else {
+            self.readdress_run(q, in_session, to)
+        };
         assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
         out.json()
     }

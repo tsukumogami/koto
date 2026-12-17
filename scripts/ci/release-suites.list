@@ -51,14 +51,14 @@ check-lifecycle-compat-v0-14-1 | pr,push | * | - | bash scripts/ci/floor-koto.sh
 # five pool and background event types.
 pool-compat-v0-38-0 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.38.0 test/compat/pool-v0_38_0.sh && bash scripts/ci/floor-koto.sh run v0.38.0 test/compat/pool-v0_38_0.sh --self-test
 
-# Not a suite of its own: builds the six release test binaries the entries
+# Not a suite of its own: builds the eight release test binaries the entries
 # below run, in one cargo invocation. Each links under LTO for minutes, and
-# one invocation links them side by side, where six `cargo test` calls would
+# one invocation links them side by side, where eight `cargo test` calls would
 # link them one after another. It also keeps compiling out of the cost
 # entries. It sits after the compatibility entries, so they report before
 # this build starts. A `--test` the entries below name and this line doesn't
 # still runs; its entry just compiles it first.
-release-test-binaries | pr,push | * | - | cargo test --locked --release --no-run --test koto_session_list_test --test retention_cost --test hierarchy_cost --test questions_cost --test attempts_cost --test precedent_cost --test pool_compat
+release-test-binaries | pr,push | * | - | cargo test --locked --release --no-run --test koto_session_list_test --test retention_cost --test hierarchy_cost --test questions_cost --test needs_cost --test attempts_cost --test precedent_cost --test pool_compat
 
 # koto-session-list reads koto's session store through koto-session-reader
 # alone. On the release build this checks that nothing in its build can reach
@@ -77,8 +77,11 @@ session-list | pr,push | * | - | bash scripts/ci/session-list-build-checks.sh "$
 # judgment within 10. Beside it, the hierarchy read's own bound: beside
 # 10,000 unrelated sessions holding decisions, `koto session hierarchy`
 # opens none of their decision bodies and answers within 2.5 seconds. The
-# questions cost test runs last, as before.
-retention-cost | pr,push | * | alone | cargo test --locked --release --test retention_cost -- --nocapture && cargo test --locked --release --test hierarchy_cost -- --nocapture && cargo test --locked --release --test questions_cost -- --nocapture
+# questions cost test runs after them, as before, and the needs reads' cost
+# test last: on two unrelated 50-session trees holding 200 open needs each,
+# `koto decisions open --person owner --at <root>` (three runs) and
+# `koto decisions raised` each answer within 2 seconds.
+retention-cost | pr,push | * | alone | cargo test --locked --release --test retention_cost -- --nocapture && cargo test --locked --release --test hierarchy_cost -- --nocapture && cargo test --locked --release --test questions_cost -- --nocapture && cargo test --locked --release --test needs_cost -- --nocapture
 
 # The attempts read's cost bound: on a generated store of 1,000 sessions in
 # chains four deep, `koto decisions attempts --at` the top coordinator and
