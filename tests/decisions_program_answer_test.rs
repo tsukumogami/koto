@@ -2,7 +2,9 @@
 //! <id> --by person:<handle> --program <name> --option <label>`, a person's
 //! choice of one of a need's options, entered for them by a program with no
 //! agent signal, recorded in the raiser (or its newest successor) as an
-//! `answered` answer by a person decider with surface `program`.
+//! `answered` answer by a person decider with surface `program`; and the
+//! raiser's own settle by option, `--outcome settled --option <label>`,
+//! which shares the route's option check and its one-settlement guard.
 //!
 //! Every test runs the real binary with `HOME`, `KOTO_HOME` and
 //! `KOTO_SESSIONS_BASE` in its own temporary directory, and no agent
@@ -13,6 +15,8 @@
 
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
+#[path = "support/held_marker.rs"]
+mod held_marker;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -451,8 +455,8 @@ impl Env {
         self.run_env(envs, &Self::program_args(q, OWNER, name, option))
     }
 
-    /// The raiser's settle of `q` (as it stands before `--option`), citing
-    /// `basis` as `<raiser>:<id>`.
+    /// The raiser's settle of `q` in free text, as a need without options
+    /// takes it, citing `basis` as `<raiser>:<id>`.
     fn settle_args(q: &Rec, basis: &str) -> Vec<String> {
         [
             "decisions",
@@ -476,9 +480,70 @@ impl Env {
     }
 
     fn settle(&self, q: &Rec, basis: &str) -> Out {
-        let args = Self::settle_args(q, basis);
+        self.run_strings(&Self::settle_args(q, basis))
+    }
+
+    /// The raiser's settle of `q` by `option`, citing `basis` as
+    /// `<raiser>:<id>`.
+    fn settle_option_args(q: &Rec, basis: &str, option: &str) -> Vec<String> {
+        [
+            "decisions",
+            "answer",
+            &q.session,
+            &q.id,
+            "--in",
+            &q.session,
+            "--outcome",
+            "settled",
+            "--option",
+            option,
+            "--basis",
+            &format!("{}:{basis}", q.session),
+            "--by",
+            "session",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    fn settle_option(&self, q: &Rec, basis: &str, option: &str) -> Out {
+        self.run_strings(&Self::settle_option_args(q, basis, option))
+    }
+
+    /// The raiser's withdrawal of `q`.
+    fn withdraw_args(q: &Rec) -> Vec<String> {
+        [
+            "decisions",
+            "answer",
+            &q.session,
+            &q.id,
+            "--in",
+            &q.session,
+            "--outcome",
+            "withdrawn",
+            "--reason",
+            "not needed",
+            "--by",
+            "session",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    fn run_strings(&self, args: &[String]) -> Out {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run(&args)
+    }
+
+    /// The program route's answer to `q`, by `person:owner` through
+    /// [`PROGRAM`], picking `option`.
+    fn program_strings(q: &Rec, option: &str) -> Vec<String> {
+        Self::program_args(q, OWNER, PROGRAM, option)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     }
 
     fn raised(&self, name: &str) -> Vec<Value> {
@@ -579,7 +644,7 @@ fn assert_refused(
 // ===== Settling =====
 
 #[test]
-fn a_program_settles_an_ask_raised_by_a_session_with_a_workflow() {
+fn a_program_answers_an_ask_raised_by_a_session_with_a_workflow() {
     let env = Env::new();
     let attempt = env.attempt(RAISER);
     let q = env.raise(RAISER, "Ship the default?", "ship", &attempt);
@@ -638,7 +703,7 @@ fn a_program_settles_an_ask_raised_by_a_session_with_a_workflow() {
 }
 
 #[test]
-fn a_program_settles_an_action_need_of_a_session_with_no_workflow() {
+fn a_program_answers_an_action_need_of_a_session_with_no_workflow() {
     let env = Env::new();
     env.ok(&["session", "start", "bare", "--parent", RAISER]);
     let attempt = env.attempt("bare");
@@ -904,7 +969,7 @@ fn flag_conflicts_and_meaning_are_usage_errors() {
 }
 
 #[test]
-fn every_kind_and_need_value_is_settled() {
+fn every_kind_and_need_value_is_answered() {
     let env = Env::new();
     let attempt = env.attempt(RAISER);
     for kind in ["ask", "action", "check", "review"] {
@@ -1024,7 +1089,7 @@ fn an_agent_caller_is_refused_on_harness_or_anchor() {
 // ===== After the settle =====
 
 #[test]
-fn after_the_settle_the_need_no_longer_holds_or_counts() {
+fn after_the_program_answer_the_need_no_longer_holds_or_counts() {
     let env = Env::new();
     let attempt = env.attempt(RAISER);
     let q = env.raise(RAISER, "Ship the default?", "ship", &attempt);
@@ -1071,13 +1136,13 @@ fn after_the_settle_the_need_no_longer_holds_or_counts() {
     // At the limit no longer: one more is raised.
     let extra = env.raise(RAISER, "One more?", "ship", &attempt);
     // A settle citing it as basis is taken.
-    let out = env.settle(&extra, &aid);
+    let out = env.settle_option(&extra, &aid, "yes");
     assert_eq!(out.code, 0, "{}", out.all());
     assert_eq!(need(&env.raised(RAISER), &extra)["state"], "settled");
 }
 
 #[test]
-fn the_raisers_terminal_tick_is_not_held_by_the_settled_need() {
+fn the_raisers_terminal_tick_is_not_held_by_the_answered_need() {
     let env = Env::new();
     let attempt = env.attempt(RAISER);
     let q = env.raise(RAISER, "Ship the default?", "ship", &attempt);
@@ -1149,6 +1214,41 @@ fn spawn(env: &Env, args: &[String]) -> std::process::Child {
         .unwrap()
 }
 
+/// [`spawn`] with `envs` set.
+fn spawn_env(env: &Env, envs: &[(&str, &str)], args: &[String]) -> std::process::Child {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    env.command(envs, &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Run `a` and `b` against need `q` with the interleave the re-check under
+/// the marker guards forced (`support/held_marker.rs`): the test holds
+/// `q`'s marker, starts both, and releases it only once both have reached
+/// it, so both are past every check made before the marker and read the
+/// need open. The loser can then be refused only by the re-check made under
+/// the marker and its holder's lock: with that re-check gone, both write and
+/// [`one_winner`] fails.
+fn race_at_marker(env: &Env, q: &Rec, a: &[String], b: &[String], round: usize) -> (Out, Out) {
+    let arrived = held_marker::arrival_dir(&env.root, &q.identity());
+    let held = held_marker::hold(&env.home(), &q.identity());
+    let seam = [(held_marker::ARRIVED_ENV, arrived.to_str().unwrap())];
+    let (mut ca, mut cb) = (spawn_env(env, &seam, a), spawn_env(env, &seam, b));
+    let reached = held_marker::await_both(&arrived, &mut ca, &mut cb);
+    drop(held);
+    let (a, b) = (finish(ca), finish(cb));
+    assert_eq!(
+        reached,
+        2,
+        "round {round}: both writers reach the marker before it is released\n{}\n{}",
+        a.all(),
+        b.all()
+    );
+    (a, b)
+}
+
 fn finish(child: std::process::Child) -> Out {
     let o = child.wait_with_output().unwrap();
     Out {
@@ -1179,7 +1279,7 @@ fn one_winner(env: &Env, q: &Rec, a: Out, b: Out, round: usize) {
 }
 
 #[test]
-fn two_program_settles_race_20_times() {
+fn two_program_answers_race_20_times() {
     let env = Env::new();
     let attempt = env.attempt(RAISER);
     for round in 0..20 {
@@ -1194,7 +1294,7 @@ fn two_program_settles_race_20_times() {
 }
 
 #[test]
-fn a_program_settle_races_the_raisers_settle_20_times() {
+fn a_program_answer_races_the_raisers_settle_20_times() {
     let env = Env::new();
     let attempt = env.attempt(RAISER);
     // A counted person answer under the same label: the raiser's settle
@@ -1205,18 +1305,15 @@ fn a_program_settle_races_the_raisers_settle_20_times() {
     let basis = out.json()["id"].as_str().unwrap().to_string();
     for round in 0..20 {
         let q = env.raise(RAISER, &format!("Race {round}?"), "race", &attempt);
-        let program: Vec<String> = Env::program_args(&q, OWNER, PROGRAM, "yes")
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let settle = Env::settle_args(&q, &basis);
-        let (a, b) = (spawn(&env, &program), spawn(&env, &settle));
-        one_winner(&env, &q, finish(a), finish(b), round);
+        let program = Env::program_strings(&q, "yes");
+        let settle = Env::settle_option_args(&q, &basis, "no");
+        let (a, b) = race_at_marker(&env, &q, &program, &settle, round);
+        one_winner(&env, &q, a, b, round);
     }
 }
 
 #[test]
-fn a_repeat_program_settle_and_a_later_raiser_settle_are_refused_closed() {
+fn a_repeat_program_answer_and_a_later_raiser_settle_are_refused_closed() {
     let env = Env::new();
     let attempt = env.attempt(RAISER);
     let first = env.raise(RAISER, "Basis?", "ship", &attempt);
@@ -1228,12 +1325,12 @@ fn a_repeat_program_settle_and_a_later_raiser_settle_are_refused_closed() {
 
     let out = env.program(&q, "no");
     assert_refused(&env, &before, &out, "id", "a repeat");
-    let out = env.settle(&q, &basis);
+    let out = env.settle_option(&q, &basis, "no");
     assert_refused(&env, &before, &out, "id", "the raiser's settle");
 }
 
 #[test]
-fn a_later_prompt_or_typed_answer_after_a_program_settle_is_refused_closed() {
+fn a_later_prompt_or_typed_answer_after_a_program_answer_is_refused_closed() {
     let env = Env::new();
     env.init(ANSWERER);
     let attempt = env.attempt(RAISER);
@@ -1459,7 +1556,7 @@ fn previous_release_reads_open(stored: &[u8]) {
 }
 
 #[test]
-fn a_fresh_home_settles_and_reads_under_the_local_backend() {
+fn a_fresh_home_answers_and_reads_under_the_local_backend() {
     let env = Env::new();
     assert!(!env.home().join("config.toml").exists());
     let attempt = env.attempt(RAISER);
@@ -1481,7 +1578,7 @@ fn a_fresh_home_settles_and_reads_under_the_local_backend() {
 }
 
 #[test]
-fn a_fresh_home_settles_and_reads_under_the_cloud_test_double() {
+fn a_fresh_home_answers_and_reads_under_the_cloud_test_double() {
     const BUCKET: &str = "koto-program";
     let s3 = fake_s3::FakeS3::start(BUCKET);
     let root = tempfile::TempDir::new().unwrap();
@@ -1635,4 +1732,219 @@ fn the_raisers_settle_on_a_need_without_options_is_otherwise_unchanged() {
         "{}",
         out.stderr
     );
+}
+
+// ===== The raiser's settle by option =====
+
+/// A counted program answer to another need labelled `label`, by
+/// `person:owner`: a settle basis for the raiser's needs under that label.
+fn program_basis(env: &Env, attempt: &str, label: &str) -> String {
+    let first = env.raise(RAISER, &format!("Basis for {label}?"), label, attempt);
+    let out = env.program(&first, "yes");
+    assert_eq!(out.code, 0, "{}", out.all());
+    out.json()["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn the_raiser_settles_by_option_citing_a_program_answer_and_reads_session() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    // A counted program answer to another need with the same label is the
+    // basis.
+    let basis = program_basis(&env, &attempt, "ship");
+    let q = env.raise(RAISER, "Ship it?", "ship", &attempt);
+
+    let out = env.settle_option(&q, &basis, "no");
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(out.stdout.trim().lines().count(), 1, "{}", out.stdout);
+    let v = out.json();
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["decision", "id", "meaning", "option", "question", "session", "status", "v"],
+        "{v}"
+    );
+    assert_eq!(v["session"], RAISER);
+    assert_eq!(v["status"], "in-effect");
+    assert_eq!(v["question"], q.identity().as_str());
+    assert_eq!(v["option"], "no");
+    assert_eq!(v["meaning"], "declined");
+    let aid = v["id"].as_str().unwrap().to_string();
+
+    let shown = env.show(RAISER, &aid);
+    assert_eq!(shown["settled_by"], "session", "{shown}");
+    assert_eq!(shown["option"], "no", "{shown}");
+    assert_eq!(shown["meaning"], "declined", "{shown}");
+    let d = &shown["decision"];
+    assert_eq!(d["outcome"], "settled", "{shown}");
+    assert_eq!(d["decider"]["kind"], "session", "{shown}");
+    assert_eq!(d["subject"]["text"], "no", "{shown}");
+    assert_eq!(
+        d["basis"],
+        json!([{"session": RAISER, "id": basis}]),
+        "{shown}"
+    );
+
+    let e = need(&env.raised(RAISER), &q).clone();
+    assert_eq!(e["state"], "settled", "{e}");
+    assert_eq!(e["option"], "no", "{e}");
+    assert_eq!(e["meaning"], "declined", "{e}");
+    assert_eq!(e["settled_by"], "session", "{e}");
+    assert_eq!(env.history(&q)["open"], false);
+}
+
+#[test]
+fn each_bad_settle_by_option_is_refused_on_its_field() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let basis = program_basis(&env, &attempt, "ship");
+    let open = env.raise(RAISER, "Ship it?", "ship", &attempt);
+    let credential = env.raise_kind(
+        RAISER,
+        "The deploy key?",
+        "ask",
+        Some("credential"),
+        OWNER,
+        "ship",
+        &attempt,
+    );
+    let reserved = env.raise_kind(
+        RAISER,
+        "The release step?",
+        "ask",
+        Some("reserved-step"),
+        OWNER,
+        "ship",
+        &attempt,
+    );
+    let no_options = env.raise_plain_person(RAISER, &attempt);
+    let closed = env.raise(RAISER, "Ship it again?", "ship", &attempt);
+    assert_eq!(env.program(&closed, "yes").code, 0);
+    // A counted answer of another person, under the same label.
+    let theirs = env.raise_kind(
+        RAISER,
+        "Ship it for someone?",
+        "ask",
+        None,
+        "person:someone",
+        "ship",
+        &attempt,
+    );
+    let out = env.run(&Env::program_args(
+        &theirs,
+        "person:someone",
+        PROGRAM,
+        "yes",
+    ));
+    assert_eq!(out.code, 0, "{}", out.all());
+    let someones = out.json()["id"].as_str().unwrap().to_string();
+    let before = env.snapshot();
+
+    let cases: [(&str, Out, &str); 10] = [
+        (
+            "an unoffered label",
+            env.settle_option(&open, &basis, "maybe"),
+            "option",
+        ),
+        (
+            "the label in another case",
+            env.settle_option(&open, &basis, "Yes"),
+            "option",
+        ),
+        (
+            "the label with a trailing space",
+            env.settle_option(&open, &basis, "yes "),
+            "option",
+        ),
+        (
+            "free text on a need with options",
+            env.settle(&open, &basis),
+            "option",
+        ),
+        (
+            "--option on a need with no options",
+            env.settle_option(&no_options, &attempt, "yes"),
+            "option",
+        ),
+        (
+            "a need waiting on a credential",
+            env.settle_option(&credential, &basis, "yes"),
+            "outcome",
+        ),
+        (
+            "a need waiting on a reserved step",
+            env.settle_option(&reserved, &basis, "yes"),
+            "outcome",
+        ),
+        (
+            "a basis answered by another person",
+            env.settle_option(&open, &someones, "yes"),
+            "basis",
+        ),
+        (
+            "a basis the existing rule rejects",
+            env.settle_option(&open, &attempt, "yes"),
+            "basis",
+        ),
+        (
+            "a closed need",
+            env.settle_option(&closed, &basis, "no"),
+            "id",
+        ),
+    ];
+    for (case, out, field) in cases {
+        assert_refused(&env, &before, &out, field, case);
+    }
+    assert_eq!(need(&env.raised(RAISER), &open)["state"], "open");
+}
+
+#[test]
+fn option_goes_only_with_typed_program_or_a_settle() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let basis = program_basis(&env, &attempt, "ship");
+    let q = env.raise(RAISER, "Ship it?", "ship", &attempt);
+    let before = env.snapshot();
+
+    // With a withdrawal: a usage error naming the routes.
+    let mut withdraw = Env::withdraw_args(&q);
+    withdraw.extend(["--option".to_string(), "yes".to_string()]);
+    let out = env.run_strings(&withdraw);
+    assert_eq!(out.code, 2, "{}", out.all());
+    assert!(out.stderr.contains("--outcome settled"), "{}", out.all());
+    assert_eq!(env.snapshot(), before);
+
+    // With --text on a settle: a conflict.
+    let mut both = Env::settle_option_args(&q, &basis, "yes");
+    both.extend(["--text".to_string(), "yes".to_string()]);
+    let out = env.run_strings(&both);
+    assert_eq!(out.code, 2, "{}", out.all());
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn two_raiser_settles_by_option_race_20_times() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let basis = program_basis(&env, &attempt, "race");
+    for round in 0..20 {
+        let q = env.raise(RAISER, &format!("Race {round}?"), "race", &attempt);
+        let yes = Env::settle_option_args(&q, &basis, "yes");
+        let no = Env::settle_option_args(&q, &basis, "no");
+        let (a, b) = race_at_marker(&env, &q, &yes, &no, round);
+        one_winner(&env, &q, a, b, round);
+    }
+}
+
+#[test]
+fn a_withdrawal_races_a_program_answer_20_times() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    for round in 0..20 {
+        let q = env.raise(RAISER, &format!("Race {round}?"), "race", &attempt);
+        let program = Env::program_strings(&q, "yes");
+        let withdraw = Env::withdraw_args(&q);
+        let (a, b) = race_at_marker(&env, &q, &program, &withdraw, round);
+        one_winner(&env, &q, a, b, round);
+    }
 }

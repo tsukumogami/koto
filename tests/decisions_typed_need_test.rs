@@ -12,6 +12,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/held_marker.rs"]
+mod held_marker;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 #[path = "support/prompt_fixture.rs"]
@@ -853,4 +855,208 @@ fn an_old_style_question_reads_as_an_ask_with_every_earlier_field_unchanged() {
         q.get("option").is_none() && q.get("meaning").is_none(),
         "{q}"
     );
+}
+
+// ===== A typed reply racing a settle or a program's answer =====
+
+const PROGRAM: &str = "owner-app";
+
+impl Env {
+    /// The command [`Env::run_full`] runs, spawned with `envs` set and its
+    /// output piped, without waiting for it.
+    fn spawn(
+        &self,
+        harness: Option<&str>,
+        envs: &[(&str, &str)],
+        args: &[String],
+    ) -> std::process::Child {
+        let mut cmd = koto_command::koto_std();
+        for name in CLEARED_ENV {
+            cmd.env_remove(name);
+        }
+        if let Some(h) = harness {
+            cmd.env("CLAUDE_CODE_SESSION_ID", h);
+        }
+        cmd.current_dir(self.root.join("ws"));
+        cmd.env("HOME", self.root.join("home"));
+        cmd.env("KOTO_HOME", self.root.join("home"));
+        cmd.env("KOTO_SESSIONS_BASE", self.root.join("sessions"));
+        cmd.envs(envs.iter().copied());
+        cmd.args(args);
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// The raiser's session id, which a need's identity starts with.
+    fn raiser_id(&self, id: &str) -> String {
+        self.ok(&["decisions", "show", RAISER, id]).json()["decision"]["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Raise the `yes`/`no` ask need labelled `label`, citing an undecided
+    /// attempt; its id.
+    fn raise_labelled(&self, label: &str) -> String {
+        let file = self.write_need(&need());
+        let basis = self.attempt();
+        let l = format!("label={label}");
+        let args = Self::raise_args(
+            file.to_str().unwrap(),
+            &["--basis", &basis, "--subject", &l],
+        );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.ok(&args).json()["id"].as_str().unwrap().to_string()
+    }
+
+    /// Every answer stored for need `id`, in the raiser and the answerer.
+    fn answers_to(&self, id: &str) -> usize {
+        self.store()
+            .iter()
+            .filter_map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).ok())
+            .filter(|v| v["kind"] == "answer" && v["target"]["decision"] == id)
+            .count()
+    }
+}
+
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+/// The program route's answer to need `id`, picking `option`.
+fn program_args(id: &str, option: &str) -> Vec<String> {
+    strings(&[
+        "decisions",
+        "answer",
+        RAISER,
+        id,
+        "--by",
+        "person:owner",
+        "--program",
+        PROGRAM,
+        "--option",
+        option,
+    ])
+}
+
+/// The typed reply `no` to need `id`, from turn P2 of the record
+/// [`install_reply`] put down.
+fn typed_args(id: &str) -> Vec<String> {
+    let typed = format!("{}/P2", fx::harness());
+    strings(&[
+        "decisions",
+        "answer",
+        RAISER,
+        id,
+        "--in",
+        ANSWERER,
+        "--by",
+        "person:owner",
+        "--typed",
+        &typed,
+        "--digest",
+        &digest("no"),
+        "--option",
+        "no",
+    ])
+}
+
+/// Race a typed reply to need `id` against `other` with both held at the
+/// need's marker until both reach it (`support/held_marker.rs`), so both
+/// read the need open before either writes. The loser must be refused as
+/// closed on field `id` by the re-check under the marker, never told that
+/// another typed answer is being recorded, and the need must hold one
+/// answer.
+fn typed_race(env: &Env, id: &str, other: &[String], round: usize) {
+    // A fresh record for this need, its header and the reply after it.
+    let _ = std::fs::remove_file(fx::record_path(&fx::harness()));
+    install_reply(&env.header(id), "no");
+    let identity = format!("{}/{id}", env.raiser_id(id));
+    let arrived = held_marker::arrival_dir(&env.root, &identity);
+    let held = held_marker::hold(&env.root.join("home"), &identity);
+    let seam = [(held_marker::ARRIVED_ENV, arrived.to_str().unwrap())];
+    let harness = fx::harness();
+    let mut typed = env.spawn(Some(harness.as_str()), &seam, &typed_args(id));
+    let mut other = env.spawn(None, &seam, other);
+    let reached = held_marker::await_both(&arrived, &mut typed, &mut other);
+    drop(held);
+    let outs: Vec<Out> = [typed, other]
+        .into_iter()
+        .map(|c| {
+            let o = c.wait_with_output().unwrap();
+            Out {
+                code: o.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+            }
+        })
+        .collect();
+    let (t, o) = (&outs[0], &outs[1]);
+    assert_eq!(
+        reached,
+        2,
+        "round {round}: both writers reach the marker before it is released\n{}\n{}",
+        t.all(),
+        o.all()
+    );
+    let (won, lost) = match (t.code, o.code) {
+        (0, _) => (t, o),
+        (_, 0) => (o, t),
+        _ => panic!("round {round}: neither won\n{}\n{}", t.all(), o.all()),
+    };
+    assert_eq!(won.code, 0, "round {round}");
+    let j = refused(lost, "id");
+    let message = j["error"].as_str().unwrap();
+    assert!(message.contains("already closed"), "round {round}: {j}");
+    assert!(
+        !message.contains("another typed answer"),
+        "round {round}: {j}"
+    );
+    assert_eq!(env.answers_to(id), 1, "round {round}");
+}
+
+#[test]
+fn a_typed_reply_racing_a_program_answer_loses_as_closed_20_times() {
+    let env = Env::new();
+    for round in 0..20 {
+        let id = env.raise_need();
+        typed_race(&env, &id, &program_args(&id, "yes"), round);
+    }
+}
+
+#[test]
+fn a_typed_reply_racing_the_raisers_settle_loses_as_closed_20_times() {
+    let env = Env::new();
+    // A counted person answer under the same label: the settle's basis.
+    let first = env.raise_labelled("race");
+    let out = env.run(
+        &program_args(&first, "yes")
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+    let basis = format!("{RAISER}:{}", out.json()["id"].as_str().unwrap());
+    for round in 0..20 {
+        let id = env.raise_labelled("race");
+        let settle = strings(&[
+            "decisions",
+            "answer",
+            RAISER,
+            &id,
+            "--in",
+            RAISER,
+            "--outcome",
+            "settled",
+            "--option",
+            "yes",
+            "--basis",
+            &basis,
+            "--by",
+            "session",
+        ]);
+        typed_race(&env, &id, &settle, round);
+    }
 }
