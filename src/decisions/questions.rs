@@ -602,7 +602,9 @@ pub fn open_at(backend: &Backend, position: &str) -> Value {
     };
     // The position, the runs and anchors it took over, and what sits below
     // them (koto#1006).
-    let chain::Lane { at, below } = chain::lane(local, &read::local_sessions(backend), position);
+    let sessions = read::local_sessions(backend);
+    let taken = chain::taken_over(local, &sessions);
+    let chain::Lane { at, below } = chain::lane(local, &sessions, &taken, position);
     let runs = Runs::new(backend);
     let questions: Vec<Value> = open_questions(&index, &runs)
         .iter()

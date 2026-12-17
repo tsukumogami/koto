@@ -851,9 +851,11 @@ to `0.9.x`).
   higher up lists them where it always did. Each item of the combined read
   adds `raised_by_now` and `waiting_on_now`, naming the session now
   standing for the raiser and for the recipient, so a reader can show a
-  question beside the successor. An anchor whose runs went to two different
-  successors is taken over by neither, and a plain `--continues` takes over
-  nothing. Who may answer, pass up or carry a question is unchanged.
+  question beside the successor. The old anchor is taken over only when
+  its agent session was replaced: every run it holds that was superseded
+  went to the same successor and every other run it holds was cancelled, or
+  the anchor reads closed. An anchor still holding a live run that wasn't
+  handed over keeps it, and a plain `--continues` takes over nothing. Who may answer, pass up or carry a question is unchanged.
 
 - **A dispatched session on a loaded host gets its anchor, and a failed start
   is recorded ([koto#985](https://github.com/tsukumogami/koto/issues/985)).**

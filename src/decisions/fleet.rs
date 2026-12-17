@@ -1029,7 +1029,17 @@ pub fn open_fleet_with(
     // The aimed records this koto can't read, wherever they were found;
     // each one at a listed question names its branch unread.
     let mut odd: Vec<OddAimed> = Vec::new();
-    let local_names: BTreeSet<String> = read::local_sessions(backend).into_iter().collect();
+    let local_list = read::local_sessions(backend);
+    let local_names: BTreeSet<String> = local_list.iter().cloned().collect();
+    // The anchors a superseding run took over: they widen the position's
+    // lane and say where each listed question stands now (koto#1006).
+    let taken = {
+        let local = match backend {
+            Backend::Local(l) => l,
+            Backend::Cloud(c) => c.local(),
+        };
+        chain::taken_over(local, &local_list)
+    };
     let mut position_entries: Option<Vec<Entry>> = None;
     let (tree, remote) = match backend {
         Backend::Cloud(cloud) => {
@@ -1073,7 +1083,7 @@ pub fn open_fleet_with(
             let mut nodes = tree.nodes;
             let walked: BTreeSet<String> = nodes.iter().map(|n| n.name.clone()).collect();
             nodes.extend(
-                local_below(backend, position)
+                local_below(backend, &local_list, &taken, position)
                     .into_iter()
                     .filter(|name| !walked.contains(name))
                     .map(|name| {
@@ -1093,7 +1103,7 @@ pub fn open_fleet_with(
         Backend::Local(_) => {
             let mut nodes = vec![position_node(backend, position, "", &this_machine)];
             nodes.extend(
-                local_below(backend, position)
+                local_below(backend, &local_list, &taken, position)
                     .into_iter()
                     .map(|name| position_node(backend, &name, "", &this_machine)),
             );
@@ -1105,17 +1115,6 @@ pub fn open_fleet_with(
                 BTreeMap::new(),
             )
         }
-    };
-
-    // The anchors a superseding run took over, for where each listed
-    // question stands now (koto#1006).
-    let taken = {
-        let local = match backend {
-            Backend::Local(l) => l,
-            Backend::Cloud(c) => c.local(),
-        };
-        let names: Vec<String> = local_names.iter().cloned().collect();
-        chain::taken_over(local, &names)
     };
 
     // This host's store, local copies only, with the walk's reads over
@@ -1520,13 +1519,17 @@ pub fn question_in_tree(
 /// predecessor its run continues, and the anchor that predecessor sat
 /// under) are members too, with everything below them, so a lane's
 /// successor reads what its predecessor held (koto#1006).
-fn local_below(backend: &Backend, position: &str) -> BTreeSet<String> {
+fn local_below(
+    backend: &Backend,
+    sessions: &[String],
+    taken: &BTreeMap<String, String>,
+    position: &str,
+) -> BTreeSet<String> {
     let local = match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
     };
-    let chain::Lane { mut at, below } =
-        chain::lane(local, &read::local_sessions(backend), position);
+    let chain::Lane { mut at, below } = chain::lane(local, sessions, taken, position);
     at.remove(position);
     at.extend(below);
     at

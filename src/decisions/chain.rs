@@ -22,7 +22,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::marker::{self, Successor, SupersedeMarker};
-use crate::engine::types::SupersedeActor;
+use crate::engine::types::{EventPayload, SupersedeActor};
 use crate::session::links::{
     LinkBody, LinkKind, LINKS_PREFIX, MAX_LINK_BODY_BYTES, MAX_SUPERSEDE_HOPS,
 };
@@ -537,43 +537,96 @@ pub fn predecessors(store: &dyn SessionBackend, sessions: &[String], session: &s
 ///
 /// A run whose successor was opened by another agent session sits under its
 /// own anchor, and so do the workers it dispatched, while the successor sits
-/// under a new one that nothing links to the old. An anchor counts as taken
-/// over when it holds a run superseded through a confirmed hop
-/// ([`run_successors`]) and the run's direct successor isn't held by that
-/// same anchor: the agent session behind it was replaced, not merely
-/// rotated in place. The newest member of the successor's run is the one
-/// that stands for it. An anchor whose superseded runs name different
-/// newest successors is ambiguous and taken over by none of them.
+/// under a new one that nothing links to the old. An anchor is taken over
+/// when its agent session was replaced, which reads as all of:
 ///
-/// Only sessions among `sessions` with a supersede marker are read past
-/// one `stat`. Reads only; no lock, no pull, no write.
-pub fn taken_over(store: &dyn SessionBackend, sessions: &[String]) -> BTreeMap<String, String> {
+/// - some run it holds was superseded through a confirmed hop
+///   ([`run_successors`]) by a run under another anchor, so the session
+///   wasn't merely rotated in place;
+/// - every run it holds that was superseded names the same newest member
+///   of its run, and that run isn't held by the anchor itself;
+/// - every other run it holds has ended (it was cancelled), unless the
+///   anchor reads closed ([`crate::session::anchor::close_check`]), in
+///   which case its agent session is gone whatever it left behind.
+///
+/// An anchor still holding a live run that wasn't handed over stays its
+/// own: that run's questions, and its workers', belong to no successor.
+/// Reads only; no lock, no pull, no write.
+pub fn taken_over(
+    local: &crate::session::local::LocalBackend,
+    sessions: &[String],
+) -> BTreeMap<String, String> {
     let held = |s: &str| -> BTreeSet<String> {
-        peers(store, s, LinkKind::HeldBy)
+        peers(local, s, LinkKind::HeldBy)
             .map(|p| p.into_iter().map(|(name, _)| name).collect())
             .unwrap_or_default()
     };
-    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Each anchor's held runs, and each superseded run's later members.
+    let mut holds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut handed: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for s in sessions {
-        if !matches!(marker::read(&store.session_dir(s).join("ctx")), Ok(Some(_))) {
-            continue;
-        }
-        let successors = run_successors(store, s);
-        let (Some(direct), Some(newest)) = (successors.first(), successors.last()) else {
-            continue;
-        };
-        let direct_held = held(direct);
         for anchor in held(s) {
-            if !direct_held.contains(&anchor) {
-                found.entry(anchor).or_default().insert(newest.clone());
+            holds.entry(anchor).or_default().push(s.clone());
+        }
+    }
+    for runs in holds.values() {
+        for s in runs {
+            if !matches!(marker::read(&local.session_dir(s).join("ctx")), Ok(Some(_))) {
+                continue;
+            }
+            let successors = run_successors(local, s);
+            if !successors.is_empty() {
+                handed.insert(s.clone(), successors);
             }
         }
     }
-    found
-        .into_iter()
-        .filter(|(_, newest)| newest.len() == 1)
-        .filter_map(|(anchor, newest)| newest.into_iter().next().map(|n| (anchor, n)))
-        .collect()
+    let cancelled = |s: &str| {
+        local
+            .read_events_local(s)
+            .map(|(_, events)| {
+                events
+                    .iter()
+                    .any(|e| matches!(e.payload, EventPayload::WorkflowCancelled { .. }))
+            })
+            .unwrap_or(false)
+    };
+    let mut out = BTreeMap::new();
+    for (anchor, runs) in &holds {
+        let mut newest: BTreeSet<&str> = BTreeSet::new();
+        let mut left = false;
+        let mut live_unhanded = false;
+        for s in runs {
+            match handed.get(s) {
+                Some(successors) => {
+                    if let Some(n) = successors.last() {
+                        newest.insert(n.as_str());
+                    }
+                    if successors
+                        .first()
+                        .is_some_and(|d| !held(d).contains(anchor))
+                    {
+                        left = true;
+                    }
+                }
+                None => {
+                    if !cancelled(s) {
+                        live_unhanded = true;
+                    }
+                }
+            }
+        }
+        let [only] = newest.into_iter().collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        if !left || runs.iter().any(|r| r == only) {
+            continue;
+        }
+        if live_unhanded && !crate::session::anchor::close_check(local, anchor).is_closed() {
+            continue;
+        }
+        out.insert(anchor.clone(), only.to_string());
+    }
+    out
 }
 
 /// What a read at `position` covers in this host's store: the names it
@@ -592,23 +645,23 @@ pub struct Lane {
 ///
 /// A superseding run takes over what its predecessor held: the predecessor
 /// itself, through its continues link, and the anchor the predecessor sat
-/// under when that anchor was replaced along with it, with everything the
-/// anchor holds or dispatched. Both join `at`, so a question the
-/// predecessor raised reads as raised at the position, one addressed to
-/// the predecessor's run or anchor as addressed to it, and the workers
-/// under the old anchor as below it. A predecessor or anchor the read
-/// already reaches from above (a read at the top of the tree, which holds
-/// both lanes) stays where it is, and so does an anchor above `position`,
-/// so a read never climbs out of its own subtree.
+/// under when that anchor was replaced along with it (`taken`, from
+/// [`taken_over`]), with everything the anchor holds or dispatched. Both
+/// join `at`, so a question the predecessor raised reads as raised at the
+/// position, one addressed to the predecessor's run or anchor as addressed
+/// to it, and the workers under the old anchor as below it. A predecessor
+/// or anchor the read already reaches from above (a read at the top of the
+/// tree, which holds both lanes) stays where it is, and so does an anchor
+/// above `position`, so a read never climbs out of its own subtree.
 ///
 /// `sessions` is the store's session list. Reads only.
 pub fn lane(
     local: &crate::session::local::LocalBackend,
     sessions: &[String],
+    taken: &BTreeMap<String, String>,
     position: &str,
 ) -> Lane {
     use crate::session::origin;
-    let taken = taken_over(local, sessions);
     // The anchors and sessions above the position: never taken into it.
     let mut above: BTreeSet<String> = BTreeSet::new();
     let mut queue = vec![position.to_string()];
@@ -622,9 +675,10 @@ pub fn lane(
             }
         }
     }
+    let children = origin::Children::read(local, sessions);
     let mut at: BTreeSet<String> = BTreeSet::new();
     at.insert(position.to_string());
-    let mut below = origin::below(local, sessions, &at);
+    let mut below = children.below(&at);
     for _ in 0..MAX_SUPERSEDE_HOPS {
         let covered = |n: &str| at.contains(n) || below.contains(n) || above.contains(n);
         let mut added: Vec<String> = Vec::new();
@@ -635,7 +689,7 @@ pub fn lane(
                 }
             }
         }
-        for (anchor, newest) in &taken {
+        for (anchor, newest) in taken {
             let reached = at.contains(newest) || below.contains(newest);
             if reached && !covered(anchor) && !added.contains(anchor) {
                 added.push(anchor.clone());
@@ -645,7 +699,7 @@ pub fn lane(
             break;
         }
         at.extend(added);
-        below = origin::below(local, sessions, &at);
+        below = children.below(&at);
     }
     Lane { at, below }
 }

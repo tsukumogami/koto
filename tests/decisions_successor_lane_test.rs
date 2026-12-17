@@ -100,15 +100,19 @@ impl Env {
     /// Open the anchor of harness session `harness`, dispatched by
     /// `dispatcher` when one is named, and return its name.
     fn anchor(&self, harness: &str, dispatcher: Option<&str>) -> String {
+        self.anchor_with(harness, dispatcher, &[])
+    }
+
+    /// [`Env::anchor`] with `extra` arguments to the open.
+    fn anchor_with(&self, harness: &str, dispatcher: Option<&str>, extra: &[&str]) -> String {
         let env: Vec<(&str, &str)> = dispatcher
             .map(|d| ("KOTO_DISPATCHER_ANCHOR", d))
             .into_iter()
             .collect();
         let harness = format!("--harness-session={harness}");
-        let out = self.run(
-            &env,
-            &["session", "anchor", "open", &harness, "--source=startup"],
-        );
+        let mut args = vec!["session", "anchor", "open", &harness, "--source=startup"];
+        args.extend_from_slice(extra);
+        let out = self.run(&env, &args);
         out.lines()
             .find_map(|l| l.strip_prefix("anchor="))
             .unwrap_or_else(|| panic!("no anchor= line: {out}"))
@@ -398,4 +402,118 @@ fn an_anchor_split_between_two_successors_is_taken_over_by_neither() {
     let top_read = env.owner_read(&top);
     assert_eq!(top_read.len(), 1, "{top_read:?}");
     assert!(top_read.contains_key(&q));
+}
+
+/// A lane whose old anchor also holds `siderun`, a run never handed over,
+/// which raised an owner question; the lane run is then superseded under
+/// a new anchor. The old anchor is opened with an observed key so a test
+/// can close it. Returns the env, the top, the old anchor, the side run's
+/// question and the worker's question to its manager.
+fn lane_with_side_run() -> (Env, String, String, String, String) {
+    let env = Env::new();
+    let top = env.anchor("top", None);
+    let old_anchor = env.anchor_with("lane", Some(&top), &["--observed-key", "k"]);
+    env.held("lanerun", &old_anchor, &[]);
+    env.held("siderun", &old_anchor, &[]);
+    let side_q = env.raise("siderun", "still mine", "person:owner");
+    let worker_anchor = env.anchor("worker", Some(&old_anchor));
+    env.held("workrun", &worker_anchor, &[]);
+    let to_manager = format!("anchor:{old_anchor}");
+    let worker_q = env.raise("workrun", "is the schema final?", &to_manager);
+    let new_anchor = env.anchor("lane2", Some(&top));
+    env.held(
+        "lanerun2",
+        &new_anchor,
+        &["--continues", "lanerun", "--supersede"],
+    );
+    (env, top, old_anchor, side_q, worker_q)
+}
+
+#[test]
+fn an_anchor_still_holding_a_live_run_is_not_taken_over() {
+    let (env, top, old_anchor, side_q, worker_q) = lane_with_side_run();
+    for at in ["lanerun2", "anchor-lane2"] {
+        let owner = env.owner_read(at);
+        let plain = env.plain_read(at);
+        for q in [&side_q, &worker_q] {
+            assert!(!owner.contains_key(q), "{q} at {at}: {owner:?}");
+            assert!(!plain.contains_key(q), "{q} at {at}: {plain:?}");
+        }
+    }
+    let top_read = env.owner_read(&top);
+    assert!(top_read.contains_key(&side_q), "{top_read:?}");
+    assert_eq!(
+        top_read[&worker_q]["waiting_on_now"],
+        format!("anchor:{old_anchor}")
+    );
+}
+
+#[test]
+fn a_cancelled_side_run_no_longer_holds_the_anchor() {
+    let (env, _top, _old, side_q, worker_q) = lane_with_side_run();
+    env.run(&[], &["cancel", "siderun"]);
+    let read = env.owner_read("lanerun2");
+    assert!(read.contains_key(&worker_q), "{read:?}");
+    assert_eq!(read[&worker_q]["waiting_on_now"], "session:lanerun2");
+    // The cancelled run's own question is still the old anchor's, below
+    // the successor now, and listed there once.
+    assert!(read.contains_key(&side_q), "{read:?}");
+}
+
+#[test]
+fn a_closed_anchor_is_taken_over_whatever_it_left_behind() {
+    let (env, _top, _old, side_q, worker_q) = lane_with_side_run();
+    env.run(
+        &[],
+        &[
+            "session",
+            "anchor",
+            "close",
+            "--key=k",
+            "--harness-session=lane",
+        ],
+    );
+    let read = env.owner_read("lanerun2");
+    assert!(read.contains_key(&worker_q), "{read:?}");
+    assert!(read.contains_key(&side_q), "{read:?}");
+}
+
+/// A root coordinator: its run is held directly by the top anchor, which
+/// has no dispatcher, and another lane is dispatched under the top with a
+/// worker question. The coordinator run is then superseded by a run under
+/// a fresh anchor with no dispatcher. With `also_live`, the top anchor
+/// also holds a second run that isn't handed over.
+fn replaced_root(also_live: bool) -> (Env, String) {
+    let env = Env::new();
+    let top = env.anchor("top", None);
+    env.held("coord", &top, &[]);
+    if also_live {
+        env.held("notes", &top, &[]);
+    }
+    let lane = env.anchor("lane", Some(&top));
+    env.held("lanerun", &lane, &[]);
+    let q = env.raise("lanerun", "a lane question", "person:owner");
+    let fresh = env.anchor("top2", None);
+    env.held("coord2", &fresh, &["--continues", "coord", "--supersede"]);
+    (env, q)
+}
+
+#[test]
+fn a_root_whose_every_live_run_was_handed_over_is_taken_over() {
+    // The root was replaced: its successor reads the whole tree.
+    let (env, q) = replaced_root(false);
+    for at in ["coord2", "anchor-top2"] {
+        let read = env.owner_read(at);
+        assert!(read.contains_key(&q), "at {at}: {read:?}");
+        assert_eq!(read.len(), 1, "{read:?}");
+    }
+}
+
+#[test]
+fn a_root_still_holding_a_live_run_is_not_taken_over() {
+    let (env, q) = replaced_root(true);
+    for at in ["coord2", "anchor-top2"] {
+        assert!(!env.owner_read(at).contains_key(&q), "at {at}");
+        assert!(!env.plain_read(at).contains_key(&q), "at {at}");
+    }
 }

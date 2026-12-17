@@ -308,24 +308,45 @@ pub fn below<S: OriginStore>(
     sessions: &[String],
     positions: &std::collections::BTreeSet<String>,
 ) -> std::collections::BTreeSet<String> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let reads = Reads::new(store);
-    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for s in sessions {
-        for parent in above_in(&reads, s) {
-            children.entry(parent).or_default().push(s.clone());
-        }
-    }
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut queue: Vec<String> = positions.iter().cloned().collect();
-    while let Some(at) = queue.pop() {
-        for child in children.get(&at).into_iter().flatten() {
-            if !positions.contains(child) && seen.insert(child.clone()) {
-                queue.push(child.clone());
+    Children::read(store, sessions).below(positions)
+}
+
+/// The sessions directly below each session or anchor, read once from the
+/// [`above`] links of `sessions`, for a caller that walks [`below`] from
+/// more than one set of positions.
+pub struct Children(std::collections::BTreeMap<String, Vec<String>>);
+
+impl Children {
+    /// Read the [`above`] links of every session in `sessions`.
+    pub fn read<S: OriginStore>(store: &S, sessions: &[String]) -> Self {
+        let reads = Reads::new(store);
+        let mut children: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for s in sessions {
+            for parent in above_in(&reads, s) {
+                children.entry(parent).or_default().push(s.clone());
             }
         }
+        Children(children)
     }
-    seen
+
+    /// [`below`] over the links read.
+    pub fn below(
+        &self,
+        positions: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeSet<String> {
+        let children = &self.0;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut queue: Vec<String> = positions.iter().cloned().collect();
+        while let Some(at) = queue.pop() {
+            for child in children.get(&at).into_iter().flatten() {
+                if !positions.contains(child) && seen.insert(child.clone()) {
+                    queue.push(child.clone());
+                }
+            }
+        }
+        seen
+    }
 }
 
 /// The peers `session`'s `kind` links name, in key order, from the store's
