@@ -214,8 +214,8 @@ fn split_pairs(command: &str, field: &str, pairs: &[String]) -> Vec<(String, Str
 /// The limit of twenty, checked by a writer that would leave one more
 /// question waiting on a person: an `escalate` to a person, or a pass-up to
 /// a person. `raiser` (whose session id is `raiser_id`) is the question's
-/// raiser, whoever records the entry. The count is of the open questions
-/// raised in the raiser's run (its own session and the sessions it
+/// raiser, whoever records the entry. The count is of the open needs, of
+/// every need kind, raised in the raiser's run (its own session and the sessions it
 /// continues, by session id, so a new session reusing a removed session's
 /// name starts at zero) that wait on a person now, across every handle,
 /// leaving out the question being passed up, which is already counted
@@ -247,7 +247,7 @@ fn check_person_limit(
                     field,
                     format!(
                         "koto couldn't take the lock that keeps the run of '{raiser}' within \
-                         the limit of twenty open questions waiting on a person, so it can't \
+                         the limit of twenty open needs waiting on a person, so it can't \
                          count them safely and wrote nothing: {e}"
                     ),
                 ),
@@ -259,7 +259,7 @@ fn check_person_limit(
     let open = questions::open_to_person(&index, &runs, &raisers, except);
     if open >= questions::PERSON_LIMIT {
         let mut message = format!(
-            "the run of '{raiser}' holds {open} open questions waiting on a person, and the \
+            "the run of '{raiser}' holds {open} open needs waiting on a person, and the \
              limit of twenty ({}) is reached: one has to be answered, settled or withdrawn \
              before another waits on a person",
             questions::PERSON_LIMIT
@@ -3005,7 +3005,7 @@ pub fn handle_readdress(
                         "a pass-up goes to a person or to the recording session's dispatcher: \
                          '{recorder}' has no recorded dispatcher, so it may pass a question \
                          only to person:<handle>, not '{to_text}'; while the run of '{name}' \
-                         holds twenty questions waiting on a person, '{recorder}' can only \
+                         holds twenty open needs waiting on a person, '{recorder}' can only \
                          answer it itself, or leave it waiting until that run closes one"
                     ),
                 },

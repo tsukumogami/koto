@@ -122,6 +122,12 @@ pub mod reasons {
     /// A `carried` entry naming a holder outside the raiser's tree, or one
     /// that isn't a session or anchor.
     pub const OUTSIDE_TREE: &str = "outside_tree";
+    /// A need whose stored `need_kind` isn't one this version knows: it
+    /// reads as an `ask`.
+    pub const NEED_KIND_UNKNOWN: &str = "need_kind_unknown";
+    /// A need carrying a `need_kind` while raised to something other than
+    /// a person: it reads as an `ask`.
+    pub const NEED_KIND_NOT_PERSON: &str = "need_kind_not_person";
 }
 
 /// One lifecycle entry its writer rule refused: the question stays as it
@@ -222,6 +228,33 @@ pub fn need_kind_of(question: &DecisionBody) -> &str {
         Some(k) if person && super::body::NEED_KINDS.contains(&k) => k,
         _ => "ask",
     }
+}
+
+/// Why `question`'s stored `need_kind` reads as `ask` instead of what it
+/// says, as an entry for a read's `anomalies`: a kind this version doesn't
+/// know, or a kind on a question raised to something other than a person.
+/// `None` for a question with no `need_kind` (an older question, an `ask`
+/// by default) or with one that reads as stored.
+pub fn need_kind_anomaly(question: &DecisionBody) -> Option<Value> {
+    let stored = question.subject.get("need_kind")?;
+    let known = stored
+        .as_str()
+        .is_some_and(|k| super::body::NEED_KINDS.contains(&k));
+    let reason = if !known {
+        reasons::NEED_KIND_UNKNOWN
+    } else if !matches!(recipient_of(question), Some(Recipient::Person(_))) {
+        reasons::NEED_KIND_NOT_PERSON
+    } else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "session": question.session.name,
+        "id": question.id,
+        "kind": question.kind,
+        "writer": writer_of(question),
+        "reason": reason,
+        "need_kind": stored,
+    }))
 }
 
 /// A need's options as its subject stores them, or `None` when it has no
@@ -1115,6 +1148,9 @@ mod tests {
         let old = DecisionBody::parse(v.to_string().as_bytes()).unwrap();
         assert_eq!(need_kind_of(&old), "ask");
         assert!(options_of(&old).is_none());
+        assert_eq!(need_kind_anomaly(&old), None);
+        let need = DecisionBody::parse(NEED.as_bytes()).unwrap();
+        assert_eq!(need_kind_anomaly(&need), None);
 
         let mut v: Value = serde_json::from_str(NEED).unwrap();
         v["subject"]["need_kind"] = Value::String("action".to_string());
@@ -1124,9 +1160,18 @@ mod tests {
         v["subject"]["recipient"] = Value::String("session:boss".to_string());
         let to_session = DecisionBody::parse(v.to_string().as_bytes()).unwrap();
         assert_eq!(need_kind_of(&to_session), "ask");
+        assert!(counts_as_question(&to_session));
+        let anomaly = need_kind_anomaly(&to_session).unwrap();
+        assert_eq!(anomaly["reason"], reasons::NEED_KIND_NOT_PERSON);
+        assert_eq!(anomaly["need_kind"], "action");
         v["subject"]["need_kind"] = Value::String("wish".to_string());
         v["subject"]["recipient"] = Value::String("person:owner".to_string());
         let unknown = DecisionBody::parse(v.to_string().as_bytes()).unwrap();
         assert_eq!(need_kind_of(&unknown), "ask");
+        assert!(counts_as_question(&unknown));
+        let anomaly = need_kind_anomaly(&unknown).unwrap();
+        assert_eq!(anomaly["reason"], reasons::NEED_KIND_UNKNOWN);
+        assert_eq!(anomaly["need_kind"], "wish");
+        assert_eq!(anomaly["id"], "000000000001");
     }
 }

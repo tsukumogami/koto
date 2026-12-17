@@ -57,11 +57,11 @@ pub const PERSON_LIMIT: usize = 20;
 pub use koto_session_reader::decisions::questions::{
     addressed_to, addressees, counts_as_question, destination_kept, destination_ok,
     gone_question_answer, history_labels, identity, is_lifecycle, is_question, label, label_of,
-    lifecycle_rule, may_pass, meaning_of, need_kind_of, need_of, options_of, person_handle,
-    person_in_effect, question_of, raised_by, reasons, recipient_of, resolve, sequence_of,
-    settle_basis, standing_kind, unsettleable, verified_held, verified_person, waits_on_session,
-    writer_of, Anomaly, Judged, NeedOption, QuestionHost, RaiserTree, Resolution, Runs,
-    ROUTED_ON_TREE,
+    lifecycle_rule, may_pass, meaning_of, need_kind_anomaly, need_kind_of, need_of, options_of,
+    person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of, resolve,
+    sequence_of, settle_basis, standing_kind, unsettleable, verified_held, verified_person,
+    waits_on_session, writer_of, Anomaly, Judged, NeedOption, QuestionHost, RaiserTree, Resolution,
+    Runs, ROUTED_ON_TREE,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
@@ -553,11 +553,20 @@ fn element(b: &DecisionBody, history: &[Recipient]) -> Value {
 }
 
 /// Add a question's need kind (`ask` for one raised without it) and, when
-/// it offers them, its options to a read's element for it.
+/// it offers them, its options to a read's element for it. A stored kind
+/// that reads as `ask` instead of what it says ([`need_kind_anomaly`]) adds
+/// an entry to the element's `anomalies`, created when the element has
+/// none, so the read says why the need counts as a question.
 pub(crate) fn add_need_fields(e: &mut Value, b: &DecisionBody) {
     e["need_kind"] = json!(need_kind_of(b));
     if let Some(options) = options_of(b) {
         e["options"] = Value::Array(options.iter().map(NeedOption::to_json).collect());
+    }
+    if let Some(anomaly) = need_kind_anomaly(b) {
+        match e.get_mut("anomalies").and_then(Value::as_array_mut) {
+            Some(list) => list.push(anomaly),
+            None => e["anomalies"] = Value::Array(vec![anomaly]),
+        }
     }
 }
 
@@ -1067,10 +1076,33 @@ pub enum TickHold {
 /// store is scanned only when it raised a question, and a host-local note
 /// is read only when it holds an answer carrying a prompt, so a session
 /// with neither pays that read alone.
+///
+/// Only the open asks it raised hold it ([`counts_as_question`]): an open
+/// `action`, `check` or `review` need leaves its raiser's terminal tick as
+/// though it weren't there. A parent's sweep of its finished children asks
+/// [`sweep_hold`] instead, which keeps a child for every open need.
 pub fn tick_hold(backend: &Backend, session: &str) -> Option<TickHold> {
+    hold_for(backend, session, true)
+}
+
+/// What keeps a finished child in its parent's sweep for the questions it
+/// holds: [`tick_hold`]'s answer, but held by every open need it raised,
+/// whatever its kind, so a sweep never removes a child whose pending need
+/// could still be settled and read back.
+pub fn sweep_hold(backend: &Backend, session: &str) -> Option<TickHold> {
+    hold_for(backend, session, false)
+}
+
+fn hold_for(backend: &Backend, session: &str, asks_only: bool) -> Option<TickHold> {
     let own = read::read_session_with(backend, session, false);
     if own_decisions(&own).any(is_question) {
-        let open = raised_open(&Index::scan(backend, false), &Runs::new(backend), session);
+        let index = Index::scan(backend, false);
+        let runs = Runs::new(backend);
+        let open: Vec<String> = decisions_in(&index, session)
+            .filter(|b| !asks_only || counts_as_question(b))
+            .filter(|b| is_open(&index, &runs, b))
+            .map(identity)
+            .collect();
         if !open.is_empty() {
             return Some(TickHold::Open(open));
         }

@@ -957,8 +957,15 @@ impl Combined {
     /// question waiting on a session or anchor outside the tree
     /// ([`Combined::beyond`]) is listed but not counted here, and neither
     /// is a part only such a question needed.
+    ///
+    /// Only asks enter `open` and `closed`: an item whose `need_kind` is
+    /// `action`, `check` or `review` never fails the gate, settled or not.
+    /// Each such item still open is named in `other_needs` (its identity
+    /// and need kind), so a passing gate doesn't read as nothing waiting on
+    /// the person. A stored kind this version can't read reads as `ask`,
+    /// and so counts here.
     pub fn gate_json(&self) -> Value {
-        let counted: Vec<&Value> = self
+        let in_tree: Vec<&Value> = self
             .items
             .iter()
             .filter(|i| {
@@ -967,6 +974,8 @@ impl Combined {
                     .is_some_and(|id| self.beyond.contains(id))
             })
             .collect();
+        let (counted, others): (Vec<&Value>, Vec<&Value>) =
+            in_tree.into_iter().partition(|i| i["need_kind"] == "ask");
         let open: Vec<&Value> = counted
             .iter()
             .copied()
@@ -978,6 +987,11 @@ impl Combined {
             .filter(|i| i["kind"] == "settled-on-intent")
             .map(|i| json!({"identity": i["identity"], "kind": i["kind"]}))
             .collect();
+        let other_needs: Vec<Value> = others
+            .into_iter()
+            .filter(|i| i["kind"] != "settled-on-intent")
+            .map(|i| json!({"identity": i["identity"], "need_kind": i["need_kind"]}))
+            .collect();
         let refused = !self.unstamped.is_empty();
         let mut out = json!({
             "v": FORMAT_VERSION,
@@ -985,6 +999,7 @@ impl Combined {
             "open": open,
             "closed": closed,
             "unknown": self.unread,
+            "other_needs": other_needs,
             "needs": LIFECYCLE_SINCE,
         });
         if refused {
