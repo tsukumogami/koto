@@ -478,7 +478,6 @@ fn route_recipient(
     }
 }
 
-/// `koto decisions record <session> --kind <k> --outcome <o> ...`.
 /// The person boundary (DESIGN-typed-needs.md, Decision 6): an escalate
 /// whose recipient, once routed, is a person, or a pass-up of one to a
 /// person, must cite an undecided attempt of the writer's own run (an ask,
@@ -491,8 +490,8 @@ fn route_recipient(
 /// `subject` is the question's subject: the one being written on a raise,
 /// the raised escalate's on a pass-up (`passed_up`, with the question).
 /// `content` is the question's content when it is known now: the bytes koto
-/// built from a typed need, or an untyped question's stored packet. An
-/// untyped ask whose packet isn't stored yet is checked when it is, by
+/// built from a typed need on a raise, or, on a pass-up, an untyped
+/// question's stored packet. An untyped ask whose packet isn't stored yet is checked when it is, by
 /// `decisions content write`, since shirabe records the escalate first and
 /// writes its content right after.
 fn check_person_boundary(
@@ -560,6 +559,7 @@ fn check_person_boundary(
     }
 }
 
+/// `koto decisions record <session> --kind <k> --outcome <o> ...`.
 pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<()> {
     const COMMAND: &str = "decisions record";
     let kind = args.kind.clone().unwrap_or_default();
