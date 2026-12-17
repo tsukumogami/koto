@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Proposed
+status: Accepted
 problem: |
   koto keeps an anchor for every agent session but no mode, no record of a
   program's report that the owner is present, and no read that answers
@@ -22,9 +22,10 @@ decision: |
 rationale: |
   A per-anchor file reuses the authority key's proven write path and lock,
   keeps the read to the chain's own anchors with no index or cache to drift,
-  and keeps host-local presence out of sync. Events were rejected because
-  leases renew often and would grow the log; a store-wide index was rejected
-  because the bound is met without one. The person check reads transcript
+  and keeps host-local presence out of sync. A synced context key was rejected
+  because another host's stale write could replace the owner's choice, events
+  because every read would replay the log, and an index or copy-forward
+  because a renewed lease under an old id must still count. The person check reads transcript
   labels through a positive allow-list so unknown shapes refuse. The
   in-session boundary is advisory against a hostile same-user process, which
   is accepted, as it is for the authority key.
@@ -37,7 +38,7 @@ decision_provenance: inline-resolved
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context and Problem Statement
 
