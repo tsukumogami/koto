@@ -69,9 +69,9 @@ own session, and the neutrality and documentation work.
 - [ ] `launch` with `--at` twenty minutes in the past records the lease as already ended: `get` prints `"interactive":false,"because":"record"`, `leases` empty, and `ended` with holder `dispatch`, kind `launch`, `how` `expired` and `ended_at` the launch time plus 900 seconds.
 - [ ] With a lease live, the library read at a time past its expiry, given an injected clock, answers `because` `record` with `ended.how` `expired`, and the read writes nothing to the file.
 - [ ] A second `launch` on a chain that already holds a record exits 0 and changes neither the record nor the leases.
-- [ ] `set --by agent --mode auto` while the launch lease is live answers `"interactive":false,"because":"record"` with `ended.how` `agent_auto`, including when the lease sits on an older anchor of the chain.
+- [ ] `set --by agent --mode auto` while the launch lease is live answers `"interactive":false,"because":"record"` with `ended.how` `agent_auto`, including when the lease sits on an older anchor of the chain. Ending a lease on an older anchor takes that anchor's own lock as well as the target's, so the locked write in `src/session/mode.rs` no longer locks the target anchor alone.
 - [ ] A person's hand-set `interactive`, set right after the launch, still reads `because` `hand` after the lease would have lapsed, and the lease never overrides it.
-- [ ] `get` with `--caller-mode interactive --caller-origin launch ...` on an anchor with no record answers as `launch` would. On a runner id with no anchor, it answers from the caller's values with `"anchored":false,"source":"caller"` and the implied launch lease, and writes nothing.
+- [ ] `get` with `--caller-mode interactive --caller-origin launch ...` on an anchor with no record answers as `launch` would. On a runner id with no anchor, it answers from the caller's values with `"anchored":false,"source":"caller"` and the implied launch lease, and writes nothing. A `get` with no caller values on a runner id with no anchor still exits 2 with `no_anchor`, as Step 1 left it.
 - [ ] A caller's `hand` record replaces the chain's record only when strictly later and at most 60 seconds ahead of koto's clock.
 - [ ] `launch`, or `get` with any `--caller-*` flag, run with `CLAUDE_CODE_SESSION_ID` set, exits 2 with `other_session`.
 
@@ -79,7 +79,7 @@ own session, and the neutrality and documentation work.
 
 **Dependencies**: Step 1
 
-**Files**: `src/session/mode.rs`, `src/cli/session_mode.rs`
+**Files**: `src/session/mode.rs`, `src/session/mode/tests.rs`, `src/session/anchor_chain.rs`, `src/cli/session_mode.rs`, `tests/session_mode_test.rs`
 
 ### Step 3: a program's lease and a reported activity keep a session interactive and lapse on time
 
