@@ -73,6 +73,9 @@ static EXCEPTION: Mutex<Option<Exception>> = Mutex::new(None);
 /// The fields a writing command's answer gains under an exception flag,
 /// once the check let the answer through ([`emit`]).
 static EXCEPTION_FIELDS: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+/// The session's writers lock, held until the command exits
+/// ([`owed::hold_writer`]).
+static WRITER: Mutex<Option<owed::WriterHold>> = Mutex::new(None);
 /// Whether `--allow-store-mismatch` was given to `koto session prune`.
 static PRUNE_ALLOWS_MISMATCH: AtomicBool = AtomicBool::new(false);
 /// A refusal the check found in place of a confirmed push (the session
@@ -269,17 +272,41 @@ pub(super) fn begin_write(backend: &Backend) -> anyhow::Result<()> {
         finished: false,
         log_len: log_len(&dir, &session),
     });
+    // Held for the command's life. A writer of the session still running on
+    // this host has marked what it is about to push, and pushes it itself:
+    // settling those marks on its behalf races its push, so only a command
+    // that is the session's one writer settles.
+    let (alone, hold) = match owed::hold_writer(&dir) {
+        Some((hold, alone)) => (alone, Some(hold)),
+        None => (true, None),
+    };
+    let settled = settle_on_begin(backend, &session, &dir, excepted || new_target || !alone);
+    if let Some(hold) = hold {
+        hold.share();
+        *lock(&WRITER) = Some(hold);
+    }
+    settled
+}
+
+/// The settle [`begin_write`] makes, unless `skip`.
+fn settle_on_begin(
+    backend: &Backend,
+    session: &str,
+    dir: &std::path::Path,
+    skip: bool,
+) -> anyhow::Result<()> {
+    let base = backend.local_base_dir().to_path_buf();
     // Under an exception flag nothing is sent: what is owed stays owed for
     // the next command without it.
-    if excepted || new_target || !owed::any_required(&owed::owed(&dir)) {
+    if skip || !owed::any_required(&owed::owed(dir)) {
         return Ok(());
     }
-    if let Err(e) = backend.settle_owed(&session) {
+    if let Err(e) = backend.settle_owed(session) {
         if let Some(failure) = failure_in(&e) {
             // The push's own error on stderr, as a failed push has always
             // said it there; the object on stdout is fixed text.
             eprintln!("koto: {e:#}");
-            let object = push_object(&session, &base, false, Some(failure), &owed::owed(&dir));
+            let object = push_object(session, &base, false, Some(failure), &owed::owed(dir));
             finish_with(object);
         }
         return Err(e);
