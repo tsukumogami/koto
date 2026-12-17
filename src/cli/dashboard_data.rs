@@ -384,6 +384,7 @@ mod tests {
             workspace: None,
             transcript_path: None,
             authority: None,
+            pointer_prefix: None,
         };
         anchor::open(&backend, &req).unwrap();
         anchor::close(&backend, "k1", "h1").unwrap();

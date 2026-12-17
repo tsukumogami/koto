@@ -853,7 +853,11 @@ to `0.9.x`).
   (on a host with 92 such anchors, a new workspace's first command went
   from about 32 seconds to under one), and it lists each dispatcher's
   pointers once and writes only those missing, so a run killed before it
-  left its marker resumes with the rest.
+  left its marker resumes with the rest. An anchor that was never pushed
+  is still taken by the workspace running the command, as before. An open
+  that creates a dispatched anchor marks its children pointer owed before
+  creating it, so an open cut off before the pointer write leaves it for
+  the next command. The start hook removes its logs after 14 days.
   `koto session anchor close` for a harness session with no anchor on this host
   now prints `closed=0` and exits 0 even when the store can't be opened (a reap
   with the cloud bucket but not its key pair), instead of exiting 1; with an

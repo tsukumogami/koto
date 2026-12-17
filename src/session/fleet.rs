@@ -715,6 +715,10 @@ pub struct Migration {
     pub failed: Vec<String>,
 }
 
+/// How long the migration waits for one dispatcher's listing before it
+/// leaves that dispatcher's pointers to the create-only PUT.
+const MIGRATION_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The store migration: once per workspace, write the children pointer
 /// for every anchor in this workspace's local store whose record names a
 /// dispatcher, so anchors created before koto wrote pointers are in the
@@ -794,7 +798,7 @@ pub fn migrate(backend: &Backend) -> Migration {
         if !listed.insert(dir.clone()) {
             continue;
         }
-        if let Ok(found) = cloud.fleet_list(&dir) {
+        if let Ok(found) = cloud.fleet_list_within(&dir, MIGRATION_LIST_WAIT) {
             there.extend(found.into_iter().map(|l| l.key));
         }
     }

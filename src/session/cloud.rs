@@ -1509,13 +1509,21 @@ impl CloudBackend {
     }
 
     /// Whether this workspace's prefix could be the home of `id`, judged
-    /// from this host's files alone, with no request: false only when the
-    /// header records another prefix, or when every prefix
-    /// [`CloudBackend::home_prefix`] could settle on (the one the anchor's
-    /// directory hashes to, the one this host's sync stamp names) is
-    /// another workspace's. The store migration asks it before
-    /// `home_prefix`, so an anchor of another workspace that records no
-    /// prefix costs it no listing (koto#985).
+    /// from this host's files alone, with no request. The store migration
+    /// asks it before [`CloudBackend::home_prefix`], so an anchor of another
+    /// workspace costs it no listing (koto#985).
+    ///
+    /// It follows [`CloudBackend::home_prefix`]'s rule and answers false
+    /// only where that rule can't settle on this prefix: the header records
+    /// another prefix, or the prefix it would look in is another
+    /// workspace's (the anchor's directory hashes there, or, with no
+    /// directory recorded, the sync stamp names it), no candidate is this
+    /// workspace's, and the sync stamp shows the session was pushed, so a
+    /// listing would find its copy there. A session never pushed (an open
+    /// cut off before its first push, say) has no copy to find, and
+    /// `home_prefix` falls back to this workspace's prefix for it, so it
+    /// answers true. A recorded directory that doesn't hash (a relative
+    /// path) answers true too, as `home_prefix` takes it for this one.
     pub(crate) fn may_be_home_here(&self, id: &str) -> bool {
         let dir = self.local.session_dir(id);
         let Some(line) = first_line(&dir.join(state_file_name(id))) else {
@@ -1543,11 +1551,17 @@ impl CloudBackend {
                 .filter(|p| is_workspace_prefix(p))
                 .map(str::to_string)
         });
-        if anchored.is_none() && stamped.is_none() {
-            return true;
+        let own = if anchor.is_some() {
+            anchored.clone()
+        } else {
+            stamped.clone()
+        };
+        let here = |p: &Option<String>| p.as_deref() == Some(self.prefix.as_str());
+        match own {
+            None => true,
+            Some(own) if own == self.prefix => true,
+            Some(_) => stamped.is_none() || here(&anchored) || here(&stamped),
         }
-        anchored.as_deref() == Some(self.prefix.as_str())
-            || stamped.as_deref() == Some(self.prefix.as_str())
     }
 
     /// Take `prefix`, the prefix of the directory a whole rebind is moving
@@ -13213,5 +13227,136 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.to_string(), "item 9");
         assert_eq!(called.load(Ordering::SeqCst), FLUSH_PARALLELISM * 2);
+    }
+}
+
+#[cfg(test)]
+mod may_be_home_here_tests {
+    use super::test_support::{cloud_backend_under, PREFIX};
+    use super::*;
+    use tempfile::TempDir;
+
+    const ID: &str = "anchor-x";
+
+    /// A backend for the workspace whose prefix is [`PREFIX`], with no
+    /// reachable bucket: the check must answer without asking it.
+    fn backend(base: &Path) -> CloudBackend {
+        cloud_backend_under(base, "http://127.0.0.1:9".to_string(), PREFIX)
+    }
+
+    fn write_header(backend: &CloudBackend, header: serde_json::Value) {
+        let dir = backend.local.session_dir(ID);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(state_file_name(ID)), format!("{header}\n")).unwrap();
+    }
+
+    fn stamp(backend: &CloudBackend, prefix: &str) {
+        let dir = backend.local.session_dir(ID);
+        Stamp {
+            state_key: format!("{prefix}/{ID}/{}", state_file_name(ID)),
+            ..Stamp::default()
+        }
+        .save(&dir);
+    }
+
+    /// A real directory whose prefix isn't [`PREFIX`].
+    fn foreign_dir(tmp: &TempDir) -> (String, String) {
+        let dir = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = crate::session::local::prefix_for_workspace(&dir).unwrap();
+        assert_ne!(prefix, PREFIX);
+        (dir.to_string_lossy().into_owned(), prefix)
+    }
+
+    #[test]
+    fn a_stamp_only_session_stamped_here_is_here() {
+        let tmp = TempDir::new().unwrap();
+        let b = backend(&tmp.path().join("store"));
+        write_header(&b, serde_json::json!({"session_id": "s"}));
+        stamp(&b, PREFIX);
+        assert!(b.may_be_home_here(ID));
+    }
+
+    #[test]
+    fn a_session_with_no_stamp_and_no_directory_is_here() {
+        let tmp = TempDir::new().unwrap();
+        let b = backend(&tmp.path().join("store"));
+        write_header(&b, serde_json::json!({"session_id": "s"}));
+        assert!(b.may_be_home_here(ID));
+    }
+
+    /// An open cut off before its first push, run from another directory:
+    /// no copy in the bucket to find, so `home_prefix` falls back to this
+    /// workspace and the migration must still take it.
+    #[test]
+    fn a_never_pushed_session_of_a_foreign_directory_is_here() {
+        let tmp = TempDir::new().unwrap();
+        let b = backend(&tmp.path().join("store"));
+        let (dir, _) = foreign_dir(&tmp);
+        write_header(
+            &b,
+            serde_json::json!({"session_id": "s", "execution_dir": dir}),
+        );
+        assert!(b.may_be_home_here(ID));
+    }
+
+    #[test]
+    fn a_pushed_session_of_a_foreign_directory_is_elsewhere() {
+        let tmp = TempDir::new().unwrap();
+        let b = backend(&tmp.path().join("store"));
+        let (dir, prefix) = foreign_dir(&tmp);
+        write_header(
+            &b,
+            serde_json::json!({"session_id": "s", "execution_dir": dir}),
+        );
+        stamp(&b, &prefix);
+        assert!(!b.may_be_home_here(ID));
+    }
+
+    /// A foreign directory but a stamp naming this workspace: a listing
+    /// could find the copy here.
+    #[test]
+    fn a_foreign_directory_stamped_here_is_here() {
+        let tmp = TempDir::new().unwrap();
+        let b = backend(&tmp.path().join("store"));
+        let (dir, _) = foreign_dir(&tmp);
+        write_header(
+            &b,
+            serde_json::json!({"session_id": "s", "execution_dir": dir}),
+        );
+        stamp(&b, PREFIX);
+        assert!(b.may_be_home_here(ID));
+    }
+
+    /// A recorded directory that doesn't hash is taken for this one, as
+    /// `home_prefix` takes it, whatever the stamp says.
+    #[test]
+    fn a_relative_directory_is_here() {
+        let tmp = TempDir::new().unwrap();
+        let b = backend(&tmp.path().join("store"));
+        let (_, prefix) = foreign_dir(&tmp);
+        write_header(
+            &b,
+            serde_json::json!({"session_id": "s", "execution_dir": "relative/dir"}),
+        );
+        stamp(&b, &prefix);
+        assert!(b.may_be_home_here(ID));
+    }
+
+    #[test]
+    fn a_recorded_prefix_decides() {
+        let tmp = TempDir::new().unwrap();
+        let b = backend(&tmp.path().join("store"));
+        let (_, prefix) = foreign_dir(&tmp);
+        write_header(
+            &b,
+            serde_json::json!({"session_id": "s", "origin": {"store": {"prefix": prefix}}}),
+        );
+        assert!(!b.may_be_home_here(ID));
+        write_header(
+            &b,
+            serde_json::json!({"session_id": "s", "origin": {"store": {"prefix": PREFIX}}}),
+        );
+        assert!(b.may_be_home_here(ID));
     }
 }

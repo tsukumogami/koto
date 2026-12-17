@@ -392,6 +392,134 @@ fn a_new_workspace_migration_asks_nothing_about_other_workspaces_anchors() {
     assert!(migrated_marker(&b2).exists());
 }
 
+/// Every sync stamp of `session` in `home`'s local stores.
+fn stamps_of(home: &Home, session: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![home.home.clone(), home.cache.clone()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if e.file_name() == "cloud-sync.json"
+                && path.parent().and_then(|p| p.file_name()) == Some(session.as_ref())
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// An anchor whose open was cut off before its first push, recorded with
+/// another workspace's directory, has no copy in the bucket and no sync
+/// stamp: its home falls back to the workspace running the command, so
+/// that workspace's migration still writes its pointer (koto#985 review).
+#[test]
+fn a_never_pushed_anchor_of_another_directory_is_still_migrated_here() {
+    let p = pair();
+    let b2 = second_workspace(&p.b, &p.s3);
+    let ap = workspace_prefix(&p.a.ws);
+    let bp = workspace_prefix(&p.b.ws);
+    // As the cut-off open left it: no copy under its directory's prefix,
+    // no pointer, no stamp.
+    for key in p.s3.keys_under(&format!("{bp}/{}/", p.child)) {
+        p.s3.remove(&key);
+    }
+    p.s3.remove(&child_pointer(&p));
+    let stamps = stamps_of(&p.b, &p.child);
+    assert!(!stamps.is_empty(), "the child has no sync stamp to remove");
+    for stamp in stamps {
+        std::fs::remove_file(stamp).unwrap();
+    }
+    let _ = std::fs::remove_file(migrated_marker(&b2));
+
+    let out = b2.run(&["workflows"]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let here = pointer_key(&ap, &p.top, &workspace_prefix(&b2.ws), &p.child);
+    assert!(
+        p.s3.object(&here).is_some(),
+        "the migration skipped the never-pushed anchor; pointers: {:?}",
+        p.s3.keys()
+            .into_iter()
+            .filter(|k| k.contains("/ctx/koto/dispatched/"))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// An open killed after it created a dispatched anchor but before it
+/// wrote the anchor's children pointer leaves the pointer owed, so the
+/// next ordinary command writes it even where the migration already ran
+/// (koto#985 review).
+#[test]
+fn an_open_killed_before_its_pointer_write_leaves_the_pointer_owed() {
+    let p = pair();
+    let ap = workspace_prefix(&p.a.ws);
+    let bp = workspace_prefix(&p.b.ws);
+    let name = "anchor-killed";
+    let key = pointer_key(&ap, &p.top, &bp, name);
+    // The migration has run here, so only the owed mark can repair it.
+    let marker = migrated_marker(&p.b);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, b"1\n").unwrap();
+    // Hold the creation's template write: the anchor is created, and the
+    // open never reaches its pointer write.
+    let held = format!("{bp}/{name}/template.json");
+    p.s3.hold("PUT", &held, STALLED);
+    let mut open =
+        p.b.command_env(
+            &[
+                ("KOTO_DISPATCHER_ANCHOR", &p.top),
+                ("KOTO_DISPATCHER_PREFIX", &ap),
+            ],
+            &[
+                "session",
+                "anchor",
+                "open",
+                "--harness-session=killed",
+                "--source=startup",
+            ],
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !p
+        .s3
+        .requests()
+        .iter()
+        .any(|r| r.method == "PUT" && r.key == held)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the open never reached the held write"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    open.kill().unwrap();
+    let _ = open.wait();
+    assert!(
+        p.s3.object(&key).is_none(),
+        "the killed open wrote its pointer"
+    );
+    assert!(
+        owed_mark(&p.b, name).exists(),
+        "the killed open left its pointer unowed"
+    );
+
+    let out = p.b.run(&["workflows"]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        p.s3.object(&key).is_some(),
+        "the next command wrote no pointer"
+    );
+    assert!(!owed_mark(&p.b, name).exists());
+}
+
 #[test]
 fn each_workspace_on_a_home_is_migrated_the_first_time_a_command_runs_there() {
     let p = pair();

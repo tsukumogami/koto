@@ -82,10 +82,12 @@
 # the watchdog killed it (`watchdog=fired`) or the deadline left it no time
 # (`watchdog=skipped`), and the first line of what koto printed on stderr.
 # The synchronous part then appends a `result` line naming the anchor the
-# open printed (`-` for none) and the one the shells were given. The log is
-# kept to about 64 KiB, the older half moved to `<session id>.log.1`. It is
-# written only into a directory that isn't a symlink, and nothing fails
-# when it can't be written.
+# open printed (`-` for none) and the one the shells were given. Once a log
+# passes about 64 KiB it is moved whole to `<session id>.log.1`, replacing
+# the one there, so a session keeps at most about 128 KiB. A start removes
+# the logs no session has written for LOG_DAYS days. The log is written
+# only into a directory that isn't a symlink, and nothing fails when it
+# can't be written.
 #
 # The watchers run this same script with a `--watch-key` or
 # `--watch-inherit` argument. Both stop after WATCH_LIMIT seconds; the
@@ -118,6 +120,7 @@ LOG=""
 ERRF=""
 LOG_SOURCE=""
 LOG_MAX=65536
+LOG_DAYS=14
 
 # Milliseconds since the epoch: from EPOCHREALTIME where bash has it (5.0
 # on), else from perl (the bash 3.2 macOS ships has neither EPOCHREALTIME
@@ -158,6 +161,9 @@ log_open() {
   [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
   LOG="$dir/$2.log"
   ERRF="$dir/.err.$$"
+  # Regular files only, never followed through a symlink.
+  find "$dir" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.1' -o -name '.err.*' \) \
+    -mtime +"$LOG_DAYS" -exec rm -f {} + 2>/dev/null || true
 }
 
 # Runs koto the way every call in this hook runs it, the open and the

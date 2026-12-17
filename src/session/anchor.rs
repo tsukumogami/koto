@@ -797,6 +797,13 @@ pub struct OpenRequest {
     /// `KOTO_AUTHORITY` value (empty when unset), recorded in the anchor the
     /// open resolves to. `None` leaves the anchor's record as it is.
     pub authority: Option<String>,
+    /// The workspace prefix of the cloud store the open writes to, `None`
+    /// for a local store. With it, an open creating an anchor with a
+    /// recorded dispatcher marks the anchor's children pointer owed before
+    /// it creates the anchor, so an open cut off before it writes the
+    /// pointer leaves the pointer for the next command to write
+    /// (koto#985). The write that follows the open clears the mark.
+    pub pointer_prefix: Option<String>,
 }
 
 /// What an open did to the anchor it names.
@@ -1221,6 +1228,14 @@ fn create_anchor<S: ContextStore + SessionBackend>(
     // new anchor and a successor say their holds are recorded.
     let holds_recorded =
         started.opened == Opened::New.as_str() || started.opened == Opened::Successor.as_str();
+    if let (Some(peer), Some(own)) = (peer, req.pointer_prefix.as_deref()) {
+        let dispatcher_prefix = started.dispatcher_prefix.as_deref().unwrap_or(own);
+        if let Some(key) = crate::session::fleet::pointer_key(dispatcher_prefix, peer, own, name) {
+            // Best effort: a mark that can't be written leaves the open as
+            // it was before marks were written here.
+            let _ = crate::session::fleet::owed::mark(name, &key);
+        }
+    }
     create_marked_session(
         store,
         name,

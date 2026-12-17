@@ -1200,7 +1200,7 @@ KOTO
   PATH="$T/noisy:$PATH" KOTO_HOME="$T/kotohome" hook "$p" "$e"
   check "KOTO_HOME holds the log" [ -f "$T/kotohome/anchor-hook/G5.log" ]
 
-  # A long log keeps its newer half.
+  # A log past its size moves whole to .1.
   log="$(log_of G6)"
   mkdir -p "${log%/*}"
   head -c 70000 /dev/zero | tr '\0' 'x' >"$log"
@@ -1209,6 +1209,25 @@ KOTO
   PATH="$T/noisy:$PATH" hook "$p" "$e"
   check "a log past its size moves to .1" [ -f "$log.1" ]
   check "the new log starts small" [ "$(wc -c <"$log" | tr -d ' ')" -lt 4096 ]
+
+  # A start removes the logs no session has written for LOG_DAYS days, and
+  # keeps the rest.
+  local days old
+  days="$(hook_const LOG_DAYS)"
+  check "logs are kept fourteen days (${days:-none})" [ "$days" = 14 ]
+  old="${log%/*}/G7old.log"
+  printf 'old\n' >"$old"
+  printf 'old\n' >"$old.1"
+  touch -t 202001010000 "$old" "$old.1"
+  ln -s "$old" "${log%/*}/G7link.log"
+  touch -h -t 202001010000 "${log%/*}/G7link.log" 2>/dev/null || true
+  e="$(envfile G7)"
+  p="$(payload G7 startup)"
+  PATH="$T/noisy:$PATH" hook "$p" "$e"
+  check "an old log is removed" [ ! -e "$old" ]
+  check "an old rotated log is removed" [ ! -e "$old.1" ]
+  check "a recent log stays" [ -f "$log" ]
+  check "a symlink is left alone" [ -L "${log%/*}/G7link.log" ]
 }
 
 # ===== The deadline =====
@@ -1264,9 +1283,44 @@ KOTO
 # reap key leaves an anchor with no observed marker (seen on a loaded cloud
 # store, koto#985). That state must not break origin or close, and a later
 # start with the key completes it.
+# half_koto: puts in $T/half a koto whose `session anchor open` creates the
+# anchor without its observed marker and then hangs past the fast hook's
+# limit, as an open cut off between creating the anchor and recording the
+# reap key does. Every other call runs the real koto.
+half_koto() {
+  local real
+  real="$(command -v koto)"
+  mkdir -p "$T/half"
+  cat >"$T/half/koto" <<EOF
+#!/bin/sh
+if [ "\$1 \$2 \$3" = "session anchor open" ]; then
+  shift 3
+  for a in "\$@"; do
+    shift
+    case "\$a" in --observed-key=*) ;; *) set -- "\$@" "\$a" ;; esac
+  done
+  "$real" session anchor open "\$@" >/dev/null 2>&1
+  echo \$\$ >>"$T/half.pids"
+  exec sleep $((FAST_LIMIT + 5))
+fi
+exec "$real" "\$@"
+EOF
+  chmod +x "$T/half/koto"
+}
+
 test_killed_open() {
-  local e p out
-  koto session anchor open --harness-session=X1 --source=startup >/dev/null
+  local e p out fast pid
+  fast="$(fast_hook "$FAST_LIMIT" "$((FAST_LIMIT + 1))")"
+  half_koto
+  e="$(envfile X1)"
+  p="$(payload X1 startup)"
+  NIWA_REAP_KEY=key-x1 PATH="$T/half:$PATH" HOOK="$fast" hook "$p" "$e"
+  check "the half open ran" [ -s "$T/half.pids" ]
+  while IFS= read -r pid; do
+    check "the watchdog killed the half open" sh -c '! kill -0 "$1" 2>/dev/null' sh "$pid"
+  done <"$T/half.pids"
+  check "the log records the kill" grep -q "call=open .* watchdog=fired" "$(log_of X1)"
+  check "the shells got the derived name" [ "$(anchor_in "$e")" = anchor-X1 ]
   check "the half-made anchor exists" [ -d "$T/base/anchor-X1" ]
   check "it carries no marker" sh -c '! koto context list anchor-X1 --prefix koto/anchor/ | grep -q observed'
   out="$(koto session origin anchor-X1)"

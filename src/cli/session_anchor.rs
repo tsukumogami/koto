@@ -230,6 +230,10 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                 // An unset or non-UTF-8 variable hands nothing.
                 authority: record_authority
                     .then(|| std::env::var(anchor::AUTHORITY_ENV).unwrap_or_default()),
+                pointer_prefix: match backend {
+                    Backend::Cloud(c) => Some(c.workspace_prefix().to_string()),
+                    Backend::Local(_) => None,
+                },
             };
             let outcome = anchor::open(backend, &req).unwrap_or_else(|e| fail("open", e));
             if outcome.origin.is_some() {
