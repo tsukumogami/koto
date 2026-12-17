@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: In Progress
+status: Done
 problem: |
   On the cloud backend a koto write can miss the bucket and still exit 0. With
   the bucket unreachable, koto keeps the write on this host and warns on stderr.
@@ -28,7 +28,7 @@ absorbed:
 
 ## Status
 
-In Progress
+Done
 
 Absorbed [BRIEF-koto-cloud-write-integrity](docs/briefs/BRIEF-koto-cloud-write-integrity.md); carried in Absorbed Brief.
 

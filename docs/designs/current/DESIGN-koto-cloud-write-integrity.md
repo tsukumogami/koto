@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Planned
+status: Current
 problem: |
   koto's cloud backend writes to this host first and pushes to the bucket
   afterwards, and a push that fails is a stderr warning with exit 0. The
@@ -34,7 +34,7 @@ decision_provenance: inline-resolved
 
 ## Status
 
-Planned
+Current
 
 ## Context and Problem Statement
 
