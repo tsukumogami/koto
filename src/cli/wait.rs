@@ -58,6 +58,15 @@
 //! `activity_hook` is `unseen` still prints the marks; a reader treats them
 //! as "can't tell", as it does `armed`.
 //!
+//! `set --ended-by-host <program>` is for a host program that starts and
+//! resumes a session running no koto hook: the record carries
+//! `activity_hook: host` and `ended_by: <program>`, the program's promise to
+//! end the wait before it sends the session back to work, and a reader
+//! trusts its `armed` and `blocking` as it does a `seen` wait's. It is
+//! refused (exit 2, `ended_by_host_under_anchor`, nothing written) whenever
+//! `KOTO_ANCHOR` is set, since a session with its own hook records `seen`
+//! the normal way.
+//!
 //! A read that can't answer prints a [`ReadRefusal`] instead of an answer.
 
 use clap::{Subcommand, ValueEnum};
@@ -103,6 +112,13 @@ pub enum WaitCommand {
         /// objects, inline or as `@<file>`
         #[arg(long)]
         items: String,
+
+        /// Record the wait as ended by this host program
+        /// (`activity_hook: host`): the program that starts and resumes a
+        /// session running no koto hook promises to end the wait before it
+        /// sends the session back to work. Refused when `KOTO_ANCHOR` is set
+        #[arg(long = "ended-by-host", value_name = "PROGRAM")]
+        ended_by_host: Option<String>,
     },
 
     /// End the wait in effect, if there is one
@@ -149,7 +165,11 @@ pub enum WaitCommand {
 
 pub fn handle(backend: &crate::session::Backend, command: WaitCommand) -> anyhow::Result<()> {
     match command {
-        WaitCommand::Set { name, items } => handle_set(backend, &name, &items),
+        WaitCommand::Set {
+            name,
+            items,
+            ended_by_host,
+        } => handle_set(backend, &name, &items, ended_by_host.as_deref()),
         WaitCommand::Clear { name } => handle_clear(backend, &name),
         WaitCommand::Show {
             harness_session: Some(id),
@@ -656,11 +676,59 @@ fn new_wait_id(name: &str, events: &[Event], now: &str) -> String {
     format!("w-{}", &hex::encode(h.finalize())[..12])
 }
 
+/// The most bytes an `--ended-by-host` program name holds.
+const ENDED_BY_CAP: usize = 64;
+
+/// A caller error in `--ended-by-host`: exit 2 with `code`, nothing written.
+fn refuse_ended_by(code: &str, message: &str) -> ! {
+    exit_with_error_code(
+        serde_json::json!({
+            "v": waits::READ_VERSION,
+            "error": {"code": code, "message": message},
+        }),
+        EXIT_CALLER_ERROR,
+    );
+}
+
+/// Check `--ended-by-host` before anything is read or written. A session
+/// that runs koto's hook records `seen` the normal way, so the flag is
+/// refused whenever `KOTO_ANCHOR` is set to anything, valid or not. The
+/// name is 1 to [`ENDED_BY_CAP`] ASCII letters, digits, `.`, `_` or `-`, so
+/// it prints as itself wherever a reader shows it.
+fn check_ended_by(program: &str) {
+    let anchored = std::env::var_os(anchor::ANCHOR_ENV)
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if anchored {
+        refuse_ended_by(
+            "ended_by_host_under_anchor",
+            "--ended-by-host is for a host program recording a wait for a session with no koto \
+             hook; KOTO_ANCHOR is set, so record the wait without it",
+        );
+    }
+    let valid = !program.is_empty()
+        && program.len() <= ENDED_BY_CAP
+        && program
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid {
+        refuse_ended_by(
+            "invalid_ended_by",
+            &format!(
+                "--ended-by-host must be 1 to {ENDED_BY_CAP} ASCII letters, digits, '.', '_' or '-'"
+            ),
+        );
+    }
+}
+
 fn handle_set(
     backend: &crate::session::Backend,
     name: &str,
     raw_items: &str,
+    ended_by_host: Option<&str>,
 ) -> anyhow::Result<()> {
+    if let Some(program) = ended_by_host {
+        check_ended_by(program);
+    }
     let items = parse_items(raw_items);
     let events = read_log(backend, name);
     let targets = StoreTargets {
@@ -670,7 +738,14 @@ fn handle_set(
     if let Err(e) = validate::resolve(&items, &targets) {
         refuse_items(format!("--items: {e}"));
     }
-    if let Err(e) = record(backend, name, &events, items, WaitSource::Declared) {
+    if let Err(e) = record(
+        backend,
+        name,
+        &events,
+        items,
+        WaitSource::Declared,
+        ended_by_host,
+    ) {
         write_failed(&e.to_string());
     }
     print_read_after_write(backend, name, Written::Recorded)
@@ -695,7 +770,10 @@ fn write_failed(message: &str) -> ! {
 /// A wait in effect is ended first with `wait_ended{replaced}`, so the log
 /// never holds two waits in effect at once. The record carries the harness
 /// session `KOTO_ANCHOR` names, and `activity_hook: seen` when that
-/// session's hook stamp is fresh. Then, with a harness session, the pointer
+/// session's hook stamp is fresh. With `ended_by_host` (only `koto wait set
+/// --ended-by-host`, which has already refused it under `KOTO_ANCHOR`) it
+/// carries `activity_hook: host` and the program's name in `ended_by`
+/// instead. Then, with a harness session, the pointer
 /// on its root anchor and the flag file, in that order: a flag never points
 /// the hook at a wait the pointer doesn't name. A pointer or flag that
 /// can't be written is a warning; an append that fails is the error, with
@@ -711,6 +789,7 @@ pub(crate) fn record(
     events: &[Event],
     items: Vec<WaitItem>,
     source: WaitSource,
+    ended_by_host: Option<&str>,
 ) -> anyhow::Result<()> {
     let named = named_sessions(&items);
     check_link_names(name, &named)?;
@@ -734,10 +813,12 @@ pub(crate) fn record(
         source,
         items,
         harness_session: harness.clone(),
-        activity_hook: harness
-            .as_deref()
-            .map(hook_seen)
-            .unwrap_or(ActivityHook::Unseen),
+        activity_hook: match (ended_by_host, harness.as_deref()) {
+            (Some(_), _) => ActivityHook::Host,
+            (None, Some(id)) => hook_seen(id),
+            (None, None) => ActivityHook::Unseen,
+        },
+        ended_by: ended_by_host.map(str::to_string),
     };
     backend.append_event(name, &EventPayload::WaitRecorded(record), &now)?;
     write_waited_by(backend, name, &named);

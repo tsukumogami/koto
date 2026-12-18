@@ -454,7 +454,7 @@ The key is absent when the session isn't bound to a leg. It never carries `dispa
 ## koto wait
 
 ```
-koto wait set <name> --items <json | @file>
+koto wait set <name> --items <json | @file> [--ended-by-host <program>]
 koto wait clear <name>
 koto wait show <name> [--format v1] [--dialog-text <text | @file>]
 koto wait show --harness-session <id> [--format v1] [--dialog-text <text | @file>]
@@ -463,6 +463,8 @@ koto wait show --harness-session <id> [--format v1] [--dialog-text <text | @file
 What a stopped session is waiting for, and whether something is armed to wake it. The wait lives on the session's own log as `wait_recorded` and `wait_ended` events. The skill's [Declaring what you're waiting on](../SKILL.md#declaring-what-youre-waiting-on) section has the declare-last rule and the read's fields.
 
 **`set`** records a wait from `--items`, a JSON array of `{kind, <target fields>, signal?}` objects, and ends any wait in effect first (`replaced`). Kinds and their target fields: `checks` (`ref`, `checks`), `session` (`sessions`), `need` (`needs`), `event` (`event`), `time` (`at`, RFC 3339), `task` (`task`), `next-instruction` (none). A `signal` is `{"kind":"task","id":...}`, `{"kind":"schedule"}` or `{"kind":"watcher","name":...}`. Run under `KOTO_ANCHOR`, the record carries the harness session's id, and koto writes the pointer the `--harness-session` read follows and the flag file the tool-call hook tests. A `session` item writes `koto/links/waited-by/<name>` on each session it names, so that session's terminal tick rings this one. Items that fail the checks exit 2 with `invalid_items` and write nothing.
+
+`--ended-by-host <program>` is for a host program that starts and resumes a session running no koto hook and promises to end its wait (`clear` or a new `set`) before it sends the session back to work. The record carries `activity_hook: host` and `ended_by: <program>`, and readers trust it as they do `seen`. `<program>` is 1 to 64 ASCII letters, digits, `.`, `_` or `-` (else `invalid_ended_by`). It is refused whenever `KOTO_ANCHOR` is set (`ended_by_host_under_anchor`). Both refusals exit 2 and write nothing.
 
 **`clear`** ends the wait in effect with `cleared`. With none in effect it writes nothing and exits 0.
 
@@ -475,7 +477,7 @@ What a stopped session is waiting for, and whether something is armed to wake it
 | 0 | the read | Success. |
 | 0 | `{"v":1,"written":"recorded"\|"ended","error":{"code":"store_unreadable",...}}` | `set` or `clear` wrote, and only the read after the write failed. Don't run it again; `koto wait show` once the store answers. |
 | 1 | `unknown_session`, `no_anchor` | No session by that name, or no anchor for that harness id. |
-| 2 | `invalid_items`, `invalid_dialog_text` | Caller error; nothing written. |
+| 2 | `invalid_items`, `invalid_dialog_text`, `invalid_ended_by`, `ended_by_host_under_anchor` | Caller error; nothing written. |
 | 3 | `store_unreadable` | The log or the store couldn't be read. |
 | 3 | `write_failed` | `set` or `clear` couldn't append; nothing landed. |
 

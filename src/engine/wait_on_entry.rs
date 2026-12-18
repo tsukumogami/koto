@@ -171,7 +171,7 @@ pub fn settle(
             return Ok(());
         }
     }
-    crate::cli::wait::record(backend, name, &events, items, source)
+    crate::cli::wait::record(backend, name, &events, items, source, None)
 }
 
 /// Remove the flag of every wait a `wait_ended` past `since_seq` ended, for
@@ -326,6 +326,7 @@ mod tests {
             ],
             harness_session: None,
             activity_hook: ActivityHook::Unseen,
+            ended_by: None,
         })
     }
 

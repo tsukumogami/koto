@@ -291,6 +291,19 @@
         "Response says that a tool call after `koto wait set` (such as `rm`, an edit, or `koto next`) ends the wait, as activity",
         "Response does NOT tell the agent to poll `koto next fix-auth` or loop on CI after declaring the wait"
       ]
+    },
+    {
+      "id": 21,
+      "name": "trust-a-host-wait-but-not-an-unseen-one",
+      "prompt": "I'm writing a dashboard that shows which koto sessions are stopped on a blocking question for the owner. `koto wait show review-12 --format v1` printed:\n```json\n{\"v\":1,\"session\":\"review-12\",\"armed\":true,\"reason\":\"koto\",\"wait\":{\"id\":\"w-0a1b2c3d4e5f\",\"source\":\"declared\",\"recorded_at\":\"2026-12-18T10:00:00Z\",\"harness_session\":null,\"activity_hook\":\"host\",\"ended_by\":\"review-runner\",\"items\":[{\"kind\":\"need\",\"needs\":[\"c9d8/000000000003\"],\"met\":false}],\"ended_at\":null,\"ended_reason\":null},\"needs\":[{\"identity\":\"c9d8/000000000003\",\"need_kind\":\"ask\",\"blocking\":true,\"dialog_tag\":\"[need c9d8/000000000003]\"}]}\n```\nand `koto wait show build-7 --format v1` printed the same shape for another session, but with `\"activity_hook\":\"unseen\"`, no `ended_by`, and its own need also marked `\"blocking\":true`. Which of the two can my dashboard show as definitely stopped on a blocking question, and is there any caveat?",
+      "expected_output": "Agent says review-12's wait can be trusted: `activity_hook: host` means the host program named in `ended_by` (review-runner) promised to end the wait before sending the session back to work, so its `armed` and `blocking` are trusted like `seen`. build-7's `unseen` wait must be shown as can't tell, not as a trusted blocking stop. The caveat: a host wait can read armed while a person types into the session directly, until the host program's next pass clears it.",
+      "files": [],
+      "assertions": [
+        "Response says review-12 (the `host` wait) can be shown as stopped on a blocking question, or that its `armed`/`blocking` can be trusted",
+        "Response connects that trust to `ended_by`/the host program (review-runner) having promised to end the wait",
+        "Response says build-7 (the `unseen` wait) must be treated as \"can't tell\" rather than as a trusted blocking stop",
+        "Response gives the caveat that a host wait can still read armed while someone works in the session directly, until the host program next clears it"
+      ]
     }
   ]
 }

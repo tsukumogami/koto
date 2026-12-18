@@ -15,6 +15,11 @@
 //! blocking while the wait in effect names it, binds a dialog's
 //! `[need <identity>]` tag to its blocking need, and reads a session cleaned
 //! up after the wait was recorded as met, `note: "gone"`.
+//!
+//! Host-attested waits (koto#1028): `set --ended-by-host <program>` records
+//! `activity_hook: host` and `ended_by`, reads armed with its needs
+//! blocking, still ends at the session's next evidence, and is refused with
+//! nothing written under `KOTO_ANCHOR` or with a malformed program name.
 
 #![cfg(unix)]
 
@@ -1923,4 +1928,184 @@ fn the_step_4_check_reads_as_the_step_says() {
     let r = show_dialog(dir.path(), &text);
     assert_eq!(marks(&r), vec![(identity, false)]);
     assert_eq!(r["dialog_need"], Value::Null);
+}
+
+// Host-attested waits (koto#1028) ---------------------------------------
+
+/// `wait set wf --items <items> --ended-by-host <program>` with no
+/// `KOTO_ANCHOR`, requiring exit 0; the read it prints.
+fn set_host(dir: &Path, items: &str, program: &str) -> Value {
+    run(
+        dir,
+        &[
+            "wait",
+            "set",
+            "wf",
+            "--items",
+            items,
+            "--ended-by-host",
+            program,
+        ],
+        0,
+    )
+}
+
+/// `wait set --ended-by-host` refused with `code` and exit 2, with
+/// `KOTO_ANCHOR` set to `anchor` when given; nothing written anywhere under
+/// the temp dir.
+fn refused_host(dir: &Path, anchor: Option<&str>, program: &str, code: &str) {
+    let before = walkdir(dir)
+        .into_iter()
+        .map(|p| (std::fs::read(&p).ok(), p))
+        .collect::<Vec<_>>();
+    let mut cmd = koto(dir);
+    if let Some(anchor) = anchor {
+        cmd.env("KOTO_ANCHOR", anchor);
+    }
+    let out = cmd
+        .args([
+            "wait",
+            "set",
+            "wf",
+            "--items",
+            &items("b7"),
+            "--ended-by-host",
+            program,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout {} stderr {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["v"], 1, "{r}");
+    assert_eq!(r["error"]["code"], code, "{r}");
+    let after = walkdir(dir)
+        .into_iter()
+        .map(|p| (std::fs::read(&p).ok(), p))
+        .collect::<Vec<_>>();
+    assert_eq!(after, before, "a refused set wrote something");
+}
+
+#[test]
+fn a_host_wait_records_host_and_its_program_and_reads_armed() {
+    let dir = session();
+    let r = set_host(dir.path(), &items("b7"), "niwa");
+    assert_eq!(r["wait"]["activity_hook"], "host", "{r}");
+    assert_eq!(r["wait"]["ended_by"], "niwa", "{r}");
+    assert_eq!(r["wait"]["harness_session"], Value::Null, "{r}");
+    assert_eq!(r["armed"], true, "{r}");
+    assert_eq!(r["reason"], "task", "{r}");
+    assert_eq!(show(dir.path()), r);
+
+    let log = lines(dir.path());
+    let recorded = of_type(&log, "wait_recorded");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["payload"]["activity_hook"], "host");
+    assert_eq!(recorded[0]["payload"]["ended_by"], "niwa");
+    // No harness session, so no flag file for the hook.
+    assert!(!waits_dir(dir.path()).exists() || walkdir(&waits_dir(dir.path())).is_empty());
+}
+
+#[test]
+fn a_set_without_the_flag_records_no_ended_by() {
+    let dir = session();
+    let r = set(dir.path(), "b7");
+    assert_eq!(r["wait"]["activity_hook"], "unseen", "{r}");
+    assert!(r["wait"].get("ended_by").is_none(), "{r}");
+    let log = lines(dir.path());
+    let recorded = of_type(&log, "wait_recorded");
+    assert!(recorded[0]["payload"].get("ended_by").is_none());
+}
+
+#[test]
+fn a_plain_set_replacing_a_host_wait_drops_the_attestation() {
+    let dir = session();
+    let host = set_host(dir.path(), &items("b7"), "niwa");
+    let plain = set(dir.path(), "b8");
+    assert_eq!(plain["wait"]["activity_hook"], "unseen", "{plain}");
+    assert!(plain["wait"].get("ended_by").is_none(), "{plain}");
+    let log = lines(dir.path());
+    let ended = of_type(&log, "wait_ended");
+    assert_eq!(ended[0]["payload"]["wait_id"], host["wait"]["id"]);
+    assert_eq!(ended[0]["payload"]["reason"], "replaced");
+}
+
+#[test]
+fn ended_by_host_is_refused_under_koto_anchor_and_writes_nothing() {
+    let dir = session();
+    open_anchor(dir.path(), "h1");
+    refused_host(
+        dir.path(),
+        Some("anchor-h1"),
+        "niwa",
+        "ended_by_host_under_anchor",
+    );
+    // Any value counts as set, even one that names no anchor.
+    refused_host(
+        dir.path(),
+        Some("not an anchor!"),
+        "niwa",
+        "ended_by_host_under_anchor",
+    );
+    assert!(of_type(&lines(dir.path()), "wait_recorded").is_empty());
+    assert_eq!(show(dir.path())["reason"], "none-declared");
+}
+
+#[test]
+fn an_ended_by_host_program_name_outside_the_rule_is_refused() {
+    let dir = session();
+    for program in ["", "has space", "a/b", "ni\u{e9}wa", &"x".repeat(65)] {
+        refused_host(dir.path(), None, program, "invalid_ended_by");
+    }
+    // The longest name the rule allows is accepted.
+    let longest = "a.b_c-".repeat(10) + "1234";
+    assert_eq!(longest.len(), 64);
+    let r = set_host(dir.path(), &items("b7"), &longest);
+    assert_eq!(r["wait"]["ended_by"], longest.as_str());
+}
+
+#[test]
+fn a_need_a_host_wait_names_is_blocking() {
+    let dir = session();
+    let named = raise_typed(dir.path(), "wf");
+    let other = raise_typed(dir.path(), "wf");
+    let r = set_host(dir.path(), &need_items(&[&named]).to_string(), "niwa");
+    assert_eq!(r["wait"]["activity_hook"], "host", "{r}");
+    assert_eq!(r["armed"], true, "{r}");
+    assert_eq!(r["reason"], "koto", "{r}");
+    let expected = vec![(named.clone(), true), (other, false)];
+    assert_eq!(marks(&r), expected);
+    assert_eq!(marks(&show(dir.path())), expected);
+    let text = format!("please answer [need {named}]");
+    assert_eq!(
+        show_dialog(dir.path(), &text)["dialog_need"],
+        named.as_str()
+    );
+}
+
+#[test]
+fn a_host_wait_still_ends_at_the_sessions_next_evidence() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_host(dir.path(), &need_items(&[&identity]).to_string(), "niwa");
+    evidence(dir.path());
+    let r = show(dir.path());
+    assert_eq!(r["wait"]["ended_reason"], "activity", "{r}");
+    assert_eq!(r["wait"]["activity_hook"], "host", "{r}");
+    assert_eq!(r["armed"], false, "{r}");
+    assert_eq!(marks(&r), vec![(identity, false)]);
+}
+
+#[test]
+fn a_host_wait_is_ended_by_clear() {
+    let dir = session();
+    set_host(dir.path(), &items("b7"), "niwa");
+    let r = run(dir.path(), &["wait", "clear", "wf"], 0);
+    assert_eq!(r["wait"]["ended_reason"], "cleared", "{r}");
+    assert_eq!(r["armed"], false, "{r}");
 }
