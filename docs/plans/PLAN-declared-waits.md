@@ -212,7 +212,22 @@ cost and parity checks, and the skills that teach agents to use it.
 
 ### Step 8: the read stays fast on a large session and gives the same answer through the reader crate
 
-A wait read over a 10,000-event session stays within the PRD's cost bound, and the reader crate's read returns the same answer as `koto wait show`.
+**Goal**: Close the PRD's three remaining non-functional requirements on the wait read: it stays local and fast (R27), the shared reader crate computes the same read as the command (R28), and storage stays additive (R29) (DESIGN-declared-waits.md, Phase 6). Steps 1 to 7 left the full read in place. `koto_session_reader::waits::read(session, events, lookups, now)` in `koto-session-reader/src/waits.rs` computes `armed`, `reason`, each item's `met`, and the needs from a whole log through a `Lookups` trait. `koto wait show` (`handle_show`/`handle_show_harness` in `src/cli/wait.rs`) prints that read, filling in `dialog_need`, for a session name or for `--harness-session <id>` through the flag and the anchor pointer. Waits carry `checks`, `session`, `need`, `event`, `time`, `task` and `next-instruction` items. A `session` item is met when the named session is terminal or gone. Step 7 added `koto/links/waited-by/<waiter>` links on named sessions and a terminal-tick ring. Those links are write-only for the read, and retention ignores them, so the read must not depend on them. Two test files land, and the read path is changed only if the benchmark shows a cost over the bound. Any fix keeps the read to the local store with no network call: a `checks` item reads `met: "unknown"` and never calls a provider.
+
+**Acceptance Criteria**:
+
+- [ ] A benchmark test builds a session whose log holds 10,000 events, with a wait in effect that names `checks`, `session`, `need` and `time` items, and reads it with `koto wait show` with networking disabled (no provider credentials, an unroutable proxy). Its median over five runs is under 1 second. It also checks that the answer is the expected read, not just that it returned.
+- [ ] The same benchmark reads through `--harness-session <id>` within the same bound.
+- [ ] A session log written before this feature (a fixture from the previous koto release's format) reads as `none-declared`; a log holding wait records keeps the current schema version; and the previous release's reader (the published `koto-session-reader` version, or a fixture-based check of its parser) reads that log without error (PRD R29).
+- [ ] A test that links only `koto-session-reader` computes `waits::read` over the same log and lookups, with the same `now`, and gets a value equal to the command's JSON. It does this for at least no wait declared, an armed wait, a wait with one met `session` item (the named session terminal), and a wait with an open blocking need. Fields the command adds after the read, such as `dialog_need`, are compared as the command sets them, or the difference is stated in the test.
+- [ ] Neither test reads or writes outside its own temporary `KOTO_HOME` and `HOME`.
+- [ ] Steps 1 to 7's cases still pass.
+
+**Check**: `cargo test --test wait_cost`, `cargo test --test wait_reader_parity_test` and the R29 compatibility case pass. `cargo test --test wait_cli_test`, `--test wait_template_test` and `--test wait_ring_test` still pass.
+
+**Dependencies**: Step 7
+
+**Files**: `tests/wait_cost.rs` (new), `tests/wait_reader_parity_test.rs` (new), an R29 compatibility test and its fixture under `tests/`, `koto-session-reader/src/waits.rs` and `src/cli/wait.rs` (only if the benchmark or the parity test shows a gap)
 
 ### Step 9: an agent guided by the koto skills declares its wait before it stops, and a template author marks waiting states
 
