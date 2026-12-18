@@ -49,14 +49,13 @@ A koto session records an execution directory: the directory every tick runs
 its gates and actions in. `koto next` refuses to run from outside it. When a
 checkout moves, a person or a script runs `koto session rebind NAME --to DIR`.
 
-This design is the third step of a larger effort to make a session
-self-contained and to leave exactly one way to hand a run to a new driver
-(replace). Changing the directory for the same driver has to stay, and has to
+This design belongs to an effort to make a session self-contained and to
+leave exactly one way to hand a run to a new driver (replace). Changing the directory for the same driver has to stay, and has to
 be unremarkable: after it the session has the same id, the same name and the
 same place in the bucket, nothing is refused, and another host finds it the
 way it did before.
 
-Three reviewer scenarios are the test of that:
+Three scenarios test that:
 
 1. Move a running batch child to another worktree and back. The id doesn't
    change, no write is refused, and a listing of the bucket shows the run once.
@@ -113,7 +112,7 @@ different prefix than its parent. koto#536 lists gaps in that carry.
 `origin.anchor_epoch` and `origin.retired_anchors` in the header and checks
 them before every write. Its stated reason is that a predecessor still working
 from the old directory would push a second history under the old directory's
-prefix. That can only happen when the prefix follows the directory. Milestone 1
+prefix. That can only happen when the prefix follows the directory. koto#1032
 removed `rebind --whole`; `check_whole`, `whole_epoch`, `whole_parts_owed`,
 `fence_state` and `pin_moved_home` are left behind with no writer (read).
 
@@ -265,8 +264,8 @@ call they apply as two events in one write.
 lists live (non-terminal) children whose directory differs from the new one
 (`left`). With `--children` each is updated the same way, each with its own
 event, no cascade for terminal children. Children are found from the
-hierarchy read; when Milestone 2 stores a parent's list of children by id,
-that list is the source and the name-prefix walk goes.
+hierarchy read; once a parent's list of children by id exists
+(`docs/designs/DESIGN-parent-child-list.md`, koto#1034), that list is the source and the name-prefix walk goes.
 
 ## Decision Outcome
 
@@ -288,7 +287,7 @@ How the three scenarios are met:
 | Delete the creation directory, point at a new one | `update --execution-dir NEW` run from any directory, including one where the session's old directory is gone (no check that the old one exists); next tick runs in NEW. Test: remove the directory, update from NEW and from a third directory, `next` from NEW, assert marker file in NEW, same state. Also with a session whose header had its prefix stripped (the existing `drop_recorded_prefix` helper), asserting the prefix is recorded by the update and the bucket keys don't move. |
 | Second host opens by name | The update writes the pointer under the new directory's prefix; a host running from that prefix reads the home through it. Test: two hosts on one fake bucket, an update on host 1 to directory D, then `status` and `context get` on host 2 from a directory with D's prefix (the multi-host tests already arrange same-path workspaces); and a same-named different session under D's prefix, which must still refuse. |
 
-*Left open in the milestone:* the name is `session update --execution-dir`
+*Open questions settled here:* the name is `session update --execution-dir`
 (Decision 1); the environment is refreshed by `--refresh-environment` on the
 same verb (Decision 5), which closes the need in koto#971.
 
@@ -322,8 +321,8 @@ same verb (Decision 5), which closes the need in koto#971.
 2. `--refresh-environment` with its event, and the corrected remedy text in
    `command_environment_note`. One PR.
 3. The pointer and its read, the tests of scenario 3. One PR.
-4. `--children` and the `left` list. One PR (shares code with Milestone 2's
-   child list; order after it if it lands first).
+4. `--children` and the `left` list. One PR (shares code with the child list in
+   `docs/designs/DESIGN-parent-child-list.md`; order after it if it lands first).
 
 Each is a behaviour change in koto's engine paths; none changes a template.
 
@@ -361,7 +360,7 @@ per move.
 Mitigations: the error messages that name `rebind` are rewritten in the same
 PR; `koto old-forms` isn't needed since there is no kept form.
 
-Overlap noted: Milestone 2 (children by id, koto#702, #705) and the
+Overlap noted: the parent's child list (`docs/designs/DESIGN-parent-child-list.md`, koto#702, #705) and the
 authority lane's pending work touch `init_child` and `session cleanup`; the
 pointer's removal on cleanup belongs with whoever changes cleanup first.
 Nothing here edits koto#889's scope.
