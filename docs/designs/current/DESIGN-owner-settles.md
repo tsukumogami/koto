@@ -31,7 +31,7 @@ rationale: |
   signals follow the owner's ruling for simplicity over strength; signing
   and cross-machine reach were left out because they need keys or trust
   entries the no-setup requirement rules out.
-upstream: docs/prds/PRD-wo5-owner-settles.md
+upstream: docs/prds/PRD-owner-settles.md
 decision_provenance: inline-resolved
 ---
 

@@ -22,7 +22,7 @@ motivating_context: |
   app that shows the owner what waits on them needs that route to act on a
   click without starting an agent.
 absorbed:
-  - docs/briefs/BRIEF-wo5-owner-settles.md
+  - docs/briefs/BRIEF-owner-settles.md
 ---
 
 # PRD: Owner settles a need through a program
@@ -31,7 +31,7 @@ absorbed:
 
 Done
 
-Absorbed [BRIEF-wo5-owner-settles](docs/briefs/BRIEF-wo5-owner-settles.md); carried in Absorbed Brief.
+Absorbed [BRIEF-owner-settles](docs/briefs/BRIEF-owner-settles.md); carried in Absorbed Brief.
 
 ## Absorbed Brief
 
