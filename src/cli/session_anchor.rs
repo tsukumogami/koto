@@ -173,10 +173,11 @@ pub enum AnchorCommand {
     /// Never writes into an anchor. Prints `closed=<n>`, the number of
     /// anchors this call recorded; a repeat, or a harness session with no
     /// anchor on this host, prints `closed=0` and exits 0. A close that
-    /// leaves the harness session's own anchor open, because that anchor
-    /// was never observed with a key (`marker_missing`) or was observed
-    /// with another (`marker_mismatch`), records nothing for it and exits
-    /// 2 with an error naming the anchor and the reason. When the store can't be
+    /// leaves the harness session's own anchor open because that anchor
+    /// was observed with another key (`marker_mismatch`) records nothing
+    /// for it and exits 2 with an error naming the anchor and the reason;
+    /// an anchor with no marker closes by itself once idle, so a close of
+    /// one prints `closed=0` and exits 0. When the store can't be
     /// opened (no cloud credentials, say), a harness session with no anchor
     /// on this host still prints `closed=0` and exits 0, and one whose
     /// anchor is here exits 3, leaving it open. Under the cloud backend it
@@ -334,11 +335,7 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                 }
             }
             if let Some((open, reason)) = anchor::close_left_open(backend, &key, &harness_session) {
-                let why = if reason == "marker_missing" {
-                    "was never observed with a reap key"
-                } else {
-                    "was observed with a different reap key"
-                };
+                let why = "was observed with a different reap key";
                 super::exit_with_error_code(
                     serde_json::json!({
                         "error": format!(

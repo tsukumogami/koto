@@ -623,17 +623,18 @@ fn a_close_with_another_key_exits_non_zero_and_names_the_anchor() {
     );
 }
 
+/// An anchor with no marker closes once idle, so leaving it open isn't a
+/// failure: a start hook cut off before it wrote the marker is the case.
 #[test]
-fn a_close_of_an_anchor_never_observed_exits_non_zero() {
+fn a_close_of_an_anchor_never_observed_still_exits_zero() {
     let tmp = setup();
     let dir = tmp.path();
     open(dir, "m2", &[]);
 
-    let out = close_with(dir, "k1", "m2");
-    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
-    let err: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
-    assert_eq!(err["anchor"], "anchor-m2", "{err}");
-    assert_eq!(err["reason"], "marker_missing", "{err}");
+    assert_eq!(
+        ok(close_with(dir, "k1", "m2"), "close").stdout.trim(),
+        "closed=0"
+    );
     assert!(!sessions(dir).join("anchor-m2-closed").exists());
 }
 

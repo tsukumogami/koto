@@ -1711,11 +1711,13 @@ pub fn close_targets<S: ContextStore + SessionBackend>(
 }
 
 /// Why a close with `key` for `harness` leaves that harness session's own
-/// anchor open: `marker_missing` when it was never observed with a key,
-/// `marker_mismatch` when it was observed with another. `None` when the
-/// anchor isn't on this host, wasn't started by `harness`, is closed
-/// already, or carries `key`. A close that leaves it open has not ended
-/// the agent session, so the caller can't report success (koto#1037).
+/// anchor open: `marker_mismatch` when it was observed with another key.
+/// An observed anchor closes only through a close with its own key, so
+/// this one would stay open for good, and the caller can't report
+/// success (koto#1037). `None` when the anchor isn't on this host, wasn't
+/// started by `harness`, is closed already, carries `key`, or carries no
+/// marker at all: an unobserved anchor (a start hook cut off before it
+/// wrote the marker, say) closes by itself once the idle period passes.
 pub fn close_left_open<S: ContextStore + SessionBackend>(
     store: &S,
     key: &str,
@@ -1731,9 +1733,8 @@ pub fn close_left_open<S: ContextStore + SessionBackend>(
         return None;
     }
     match read_marker(store, &root) {
-        None => Some((root, "marker_missing")),
         Some(m) if m.key != key => Some((root, "marker_mismatch")),
-        Some(_) => None,
+        _ => None,
     }
 }
 
