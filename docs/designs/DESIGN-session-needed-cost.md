@@ -185,7 +185,7 @@ removing a live instance.
 - **D7. The cloud bucket walk keeps its reads and limits.** koto#501's walk
   runs for running sessions under PATH that the local lineage doesn't
   release, and keeps its limits. Amended by
-  `docs/designs/DESIGN-session-needed-path-index.md`: the walks of one call
+  `docs/designs/current/DESIGN-session-needed-path-index.md`: the walks of one call
   now run concurrently, at most 8 at a time, because a measured cloud walk
   costs about 0.25 seconds per running session and an instance with more
   than about six running sessions misses two seconds on that wait alone.
@@ -909,7 +909,7 @@ and file identities that the store beside it already exposes, and it never
 leaves the host.
 
 **Cloud backend.** Each bucket walk is unchanged (the concurrency amendment
-to D7 is in `docs/designs/DESIGN-session-needed-path-index.md`): it runs for
+to D7 is in `docs/designs/current/DESIGN-session-needed-path-index.md`): it runs for
 the same running sessions under PATH, with koto#501's limits of 64 pointers, 16
 members and 50 requests. The index covers only the local sessions
 directory, and the bucket's own name index (`src/session/name_index.rs`) is

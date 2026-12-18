@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Accepted
+status: Done
 absorbed:
   - docs/briefs/BRIEF-session-needed-path-index.md
 problem: |
@@ -23,7 +23,7 @@ goals: |
 
 ## Status
 
-Accepted
+Done
 
 Absorbed [BRIEF-session-needed-path-index](docs/briefs/BRIEF-session-needed-path-index.md); carried in Absorbed Brief.
 
