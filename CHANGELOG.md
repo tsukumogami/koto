@@ -165,7 +165,11 @@ to `0.9.x`).
   the program's next pass clears it. The read stays at `"v": 1`: `ended_by`
   appears only on a `host` wait, so a log with no host wait reads exactly as
   before. `koto_session_reader::waits::ActivityHook::trusted` says which
-  values a reader may trust.
+  values a reader may trust. A reader must be on this release or later to
+  trust a host wait: an older one can't parse the `wait_recorded` event and
+  reads the session as having no wait in effect (`none-declared`, not
+  armed). A writer can't record one from an older koto either, since
+  `--ended-by-host` is an unknown argument there.
 
 - **`koto session list --execution-dir <dir> --steps` lists the states each
   session entered, with times

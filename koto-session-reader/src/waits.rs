@@ -87,7 +87,12 @@ pub enum WaitSource {
 ///
 /// A reader trusts `armed` and each need's `blocking` only on a `seen` or a
 /// `host` wait ([`ActivityHook::trusted`]), and treats an `unseen` wait as
-/// "can't tell". A value a reader doesn't know reads as `unseen` does.
+/// "can't tell".
+///
+/// A reader must be on a release that knows `host` to trust a host wait.
+/// An older one can't parse the `wait_recorded` event at all and lands it
+/// in `Unknown`, so it sees no wait in effect and reads the session as
+/// `none-declared`, not armed, rather than as "can't tell".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ActivityHook {
