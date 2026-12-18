@@ -1,7 +1,8 @@
 ---
 schema: prd/v1
 status: Accepted
-upstream: docs/briefs/BRIEF-session-needed-path-index.md
+absorbed:
+  - docs/briefs/BRIEF-session-needed-path-index.md
 problem: |
   A workspace manager's removal gate runs `koto session needed PATH` once per
   candidate instance, under a time budget. On a store of about 9,500 sessions
@@ -23,6 +24,30 @@ goals: |
 ## Status
 
 Accepted
+
+Absorbed [BRIEF-session-needed-path-index](docs/briefs/BRIEF-session-needed-path-index.md); carried in Absorbed Brief.
+
+## Absorbed Brief
+
+A workspace manager asks `koto session needed PATH` once per candidate
+instance before it removes anything, under a fixed time budget, one call
+after another. A call that doesn't answer in time keeps the candidate, which
+is safe but for the wrong reason. The call's time grows with the store and,
+under the cloud backend, with one serial bucket walk per running session, so
+a store of about 9,500 sessions or an instance with many running sessions
+outruns the budget. The design that settles the store-scan half is
+`docs/designs/DESIGN-session-needed-cost.md`; it leaves the bucket walk
+untouched.
+
+What the manager should get is a real answer for each of at least twenty
+candidates in under two seconds, on a store of at least 9,500 sessions,
+under either backend, with the answers, exit codes and keep-on-doubt behavior
+koto gives today, and a gate timeout stated against koto's measured time. The
+journeys are a removal pass over twenty finished instances, an operator
+asking about an instance with a dozen running sessions on a cloud-backend
+host, and a koto upgrade onto a host with no index. Out of scope are changing
+what `needed` answers, the continues relation and lineage removal, pruning
+old sessions, and the manager's once-per-pass check.
 
 ## Problem Statement
 
