@@ -805,7 +805,9 @@ fn add_choice(e: &mut Value, q: &DecisionBody, answer: &DecisionBody) {
 /// lifecycle entry in effect. A closed need adds `closed_at`, the closing
 /// entry's time. An `answered` entry adds its `decider` and, for a
 /// person's answer, the same `reading` [`report`] gives; one that chose an
-/// option adds `option` and `meaning` as [`report`] does. A need no longer
+/// option adds `option` and `meaning` as [`report`] does. The raiser's own
+/// settle by option adds `settled_by`, `option` and `meaning` the same
+/// way, and no `decider`. A need no longer
 /// in effect (reversed or superseded) isn't listed.
 ///
 /// Like [`report`], it reads the local store only: no write, no lock, no
@@ -851,6 +853,16 @@ pub fn raised(backend: &Backend, session: &str) -> Value {
                     e["closed_at"] = json!(closing.time);
                     if closing.kind == "answer" && closing.outcome == "answered" {
                         e["decider"] = json!(closing.decider);
+                        super::attest::add_settled(&mut e, &index, backend, closing);
+                        add_choice(&mut e, q, closing);
+                    } else if closing.kind == "answer"
+                        && closing.outcome == "settled"
+                        && subject_str(closing, "option").is_some()
+                    {
+                        // The raiser's own settle by option: who settled,
+                        // and the option and meaning, from the same fields
+                        // a person's answer gives. A free-text settle adds
+                        // neither.
                         super::attest::add_settled(&mut e, &index, backend, closing);
                         add_choice(&mut e, q, closing);
                     }
