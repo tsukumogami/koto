@@ -836,6 +836,23 @@ Creating the key, `--add` and `--remove` change things only in a turn the owner 
 
 ---
 
+## Answers entered through a program
+
+```
+koto decisions answer <raiser-session> <decision-id> --by person:<handle> --program <name> --option <label>
+koto decisions answer <raiser-session> <decision-id> --in <raiser-session> --outcome settled --option <label> --basis <session>:<id> --by session
+```
+
+The first form is a program acting for a person, answering a need with options for them; it is not an agent's command. `--program` needs `--option` and conflicts with `--prompt`, `--typed`, `--in`, `--text`, `--outcome` and the session-answer flags. The answer is recorded in the raiser (or the newest session continuing it), with the label as its text, the option and the need's meaning for it. The name is 1 to 128 bytes of visible text (no control, bidirectional or zero-width character).
+
+**An agent is refused.** A call carrying a harness session id is refused on field `harness`, and one running under an anchor on field `anchor`, before anything else is read; nothing is written. Don't retry it and don't unset variables to get past it: the refusal is the line between the owner's choice and an agent's. Use the routes it names instead: a person's answer through `--prompt`, or shirabe's `shirabe question answer --typed`, or, as the need's raiser, the second form above. Other refusals (exit 2, nothing written) name field `program` (a bad name), `by` (not `person:<handle>`, or the need doesn't wait on that person), `id` (no such need, not in effect, or already closed) and `option` (no options, or a label it doesn't offer).
+
+**The raiser's settle by option** (the second form) is the only settle a need with options takes: a `--text` settle of one is refused on field `option`, `--option` with `--text` is a usage error, and `--option` on a need without options is refused on field `option`. The basis rules of any settle apply; a counted program answer of the same person to a need with the same label is an accepted basis. It prints the usual object plus `option` and `meaning`. A settle, a withdrawal, a typed answer and a program answer to one need wait for each other on this host; the one that comes second is refused as closed on field `id`.
+
+**Reading who settled.** Answer entries in `koto decisions show`, `list --format v1`, `history`, `raised`, `precedent`, an attempt's `review` and the `questions` on `koto next` carry `settled_by`: `person` (a prompt or typed answer), `person-program` (through a program, always with `reading: "program"` and `program: "<name>"`, never `verified`) or `session` (a session's answer, or the raiser's settle). `koto decisions list --decider person` includes `person-program` entries; `--decider session` doesn't. A program answer counts only on the host that recorded it; another machine reads it as an uncounted `person-program` entry and the need as open, and the fleet read lists it in `unverified_answers` with `settled_by` and `reading` in place of an attestation. Once it counts, a later prompt or typed answer to that need with options is refused as closed. It carries no harness evidence: it records only that a caller without agent signals settled the need for the person.
+
+---
+
 ## Raising and passing up on the fleet tree
 
 ```
@@ -897,7 +914,7 @@ Lists every need raised in `<session>` or in a session it continues through a co
 - `withdrawn` for the raiser's withdrawal;
 - `moot` or `settled-on-intent` for a lifecycle entry in effect.
 
-A closed need adds `closed_at`, the closing entry's time. An answer adds its `decider` and, for a person's answer, the same `reading` the `koto next` report gives it (`verified` on this host, or `a remote session's answer`). An answer that chose an option adds `option` and `meaning`, read from the need as the report reads them. A raiser's own settle, a withdrawal and a free-text answer carry no option or meaning. Unlike the `questions` report on `koto next`, the read has no citation filter: an answer the run already cited still lists. A need no longer in effect (reversed) isn't listed.
+A closed need adds `closed_at`, the closing entry's time. An answer adds its `decider`, its `settled_by` (`person`, `person-program` or `session`) and, for a person's answer, the same `reading` the `koto next` report gives it (`verified` on this host, or `a remote session's answer`; `program`, with `program` naming it, for an answer through a program). An answer that chose an option adds `option` and `meaning`, read from the need as the report reads them, and so does the raiser's own settle by option, with `settled_by: "session"`. A free-text settle, a withdrawal and a free-text answer carry no option or meaning. Unlike the `questions` report on `koto next`, the read has no citation filter: an answer the run already cited still lists. A need no longer in effect (reversed) isn't listed.
 
 The read uses this host's local store only: it takes no lock, pulls nothing, calls no network and writes nothing, so under the cloud backend a need answered on another machine reads open until that answer reaches this host. It takes no `--deadline-secs`, and `--workspace` is refused. A session that raised nothing prints an empty `needs` and exits 0. An unknown session, and `--format` other than `v1`, exit 2 with `invalid_decision`.
 
