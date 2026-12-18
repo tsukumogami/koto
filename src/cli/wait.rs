@@ -767,9 +767,18 @@ fn write_waited_by(backend: &crate::session::Backend, waiter: &str, named: &[Str
 /// A waiter is rung when its wait in effect still names `name` in a
 /// `session` item, or when its log can't be read, since a ring only means
 /// "look again". A waiter whose wait ended, was replaced by one that no
-/// longer names `name`, or that the store no longer holds, is not. Never
-/// fails the caller: every refusal is one warning on stderr.
+/// longer names `name`, or that the store no longer holds, is not, and
+/// neither is a link naming no valid session. Never fails the caller: a
+/// links read, root or ring that fails is one warning on stderr.
+///
+/// A process that sends no request for `name` (`--offline`, or
+/// `--allow-store-mismatch` on a session of another store) rings nothing:
+/// a cloud store's link listing asks the bucket, and such a tick must send
+/// nothing. The waiter's read still finds the session ended.
 pub(crate) fn ring_waiters(backend: &dyn SessionBackend, store: &dyn ContextStore, name: &str) {
+    if crate::session::store_context::offline_for(name) {
+        return;
+    }
     let waiters: Vec<String> = match links::read_links(store, name) {
         Ok(found) => found
             .into_iter()
