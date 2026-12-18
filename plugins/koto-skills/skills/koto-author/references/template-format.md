@@ -1549,6 +1549,15 @@ and prints a warning on stderr; the workflow still moves. A `children: true`
 item with no children yet is left out, and a wait left with no items isn't
 recorded.
 
+Between ticks the state's wait behaves like a declared one. The agent's next
+tool call that isn't exempt ends it as `activity` (the koto plugin's tool-call
+hook does this; see koto-user's "Declaring what you're waiting on"), and the
+next `koto next` that ends in the state records it again. So write the
+state's directive for an agent that stops right after the tick that lands it
+there: work the directive asks for after that tick ends the wait. A `session`
+item, `children: true` included, also writes the links that make each named
+session's terminal tick ring the waiting session's wake file.
+
 Compile-time rules: not on a terminal state, not an empty list, no unknown
 field on an item, and each item must pass the same checks as
 `koto wait set` with references left unresolved (a known kind, its target

@@ -136,6 +136,21 @@
         "The response concludes that rewording would make `proceed` lose its eligibility (the paired-observation count starts over), and recommends not rewording before promotion or accepting a fresh round in shadow",
         "The response does NOT claim that the report or koto changes the mode automatically once a value is eligible"
       ]
+    },
+    {
+      "id": 11,
+      "name": "wait-marker-on-states-that-stop",
+      "prompt": "I'm writing a koto template for a release workflow. It takes a `PR_URL` variable. In state `await_ci` the agent has opened the PR and has to stop until its `build` check finishes; a CI relay watcher named `ci-relay` wakes it. In state `await_shards` the workflow has spawned one child session per shard (as children of this session) and has to stop until they all finish. Both states should tell anyone reading the session what it's waiting on. Show me the YAML for those two states (accepts and transitions can be placeholders) and tell me what the directives should say.",
+      "expected_output": "Agent puts a `wait:` marker on both states rather than telling the directive to run `koto wait set`. `await_ci` gets a `checks` item with `ref: \"{{PR_URL}}\"`, `checks: [build]` and `signal: {kind: watcher, name: ci-relay}`. `await_shards` gets a `session` item with `children: true`. It says koto records the wait when a tick ends in the state and ends it when the workflow leaves the state, and that the directive should have the agent stop after the tick that lands it there.",
+      "files": [],
+      "assertions": [
+        "Response writes a `wait:` marker on `await_ci` and on `await_shards`",
+        "The `await_ci` wait has a `checks` item whose `ref` is `{{PR_URL}}` and whose `checks` include `build`",
+        "The `await_ci` item carries `signal` with `kind: watcher` and `name: ci-relay`",
+        "The `await_shards` wait has a `session` item with `children: true` (not a hard-coded list of child names)",
+        "Response says that leaving the state (a transition) ends the state's wait",
+        "Response does NOT tell the directive to have the agent run `koto wait set` in these states"
+      ]
     }
   ]
 }

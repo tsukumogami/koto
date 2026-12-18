@@ -259,8 +259,10 @@ command runs, so in a session with a working hook the declaring call stamps
 before the record checks. The value is fixed at record time and the read
 takes it from the log, so the reader crate computes it too (R28). On a
 non-inert koto call the hook still has to end a wait, so it runs `touch` in
-the background, and `touch` tests the flag itself and exits when it is
-absent. Either way the hook makes one file-system call per tool call (R30).
+the foreground, before the call it answers, and `touch` tests the flag
+itself and exits when it is absent. Running it in the background would let
+a `touch` still in flight end the wait that the call it answers (a `koto
+next` entering a marked state) has just recorded. Either way the hook makes one file-system call per tool call (R30).
 A reader treats `unseen` as "can't tell" for armed and for blocking.
 
 #### Alternatives Considered
@@ -451,7 +453,10 @@ waiting on this one rings nothing. When the waiter's log can't be read, the
 ring is sent anyway, since a ring only means "look again". Session names are
 validated against koto's session-name rule before they go into a key. Links
 aren't removed when a wait ends. A stale one costs one check at the terminal
-tick, and links go away with the named session.
+tick, and links go away with the named session. Retention ignores
+`waited-by` links: waiting on a session doesn't keep it, so a named session
+is removed on its usual terms, and the waiter's read finds it gone (met,
+with `note: "gone"`).
 
 For `need` items, R4 restricts them to needs the declaring session raised,
 so the waiter is the raiser, and the existing `ring_asker` reaches it when the
@@ -660,8 +665,9 @@ needs, into the JSON a person or a program reads.
   pattern match on the JSON text, no `jq` and no other process), checks it
   matches `^[A-Za-z0-9_-]{1,128}$` (exiting otherwise). On a shell call
   whose command's first word is `koto`, it writes the stamp
-  `$KOTO_HOME/waits/$session_id.hook` and, unless the call is inert, runs
-  `touch` in the background (Decision 2, hook presence). On any other call it
+  `$KOTO_HOME/waits/$session_id.hook` (never through a symlink planted at
+  that path) and, unless the call is inert, runs `touch` in the foreground
+  (Decision 2, hook presence). On any other call it
   does `[ -e "$KOTO_HOME/waits/$session_id" ]`
   and exits when the flag is absent. When it is present, it exits without
   touching for the two exemptions:
@@ -671,8 +677,8 @@ needs, into the JSON a person or a program reads.
     function).
 
   Any other call runs `koto wait touch --harness-session "$session_id"` in
-  the background with a short timeout. The hook never blocks or rejects the
-  call.
+  the foreground; it returns at once when the flag is gone. The hook never
+  rejects the call.
 - **Skills**: koto-user gets `wait set/clear/show`, declare-last, and
   `dialog_tag`. koto-author gets the `wait:` marker. koto-adhoc gets
   declaring a wait at a stop.
@@ -914,8 +920,9 @@ that unsets it) the dispatcher check can't run. That matches every other
 koto write: koto trusts the local user and the processes running as that
 user.
 
-The hook never blocks or rejects a tool call. It runs `touch` in the
-background with a short timeout. `touch` removes the flag on every exit, so
+The hook never rejects a tool call. It runs `touch` in the foreground, so
+a `touch` can't race the call it answers. `touch` removes the flag on every
+exit, so
 a broken store can't make every later call start koto. Appends go through
 the backend's existing per-session append path, so a racing `touch` can't
 corrupt the log.

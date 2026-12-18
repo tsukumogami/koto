@@ -46,6 +46,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `--workspace <id>` before `status` or `context get/exists/list` | Reader — cloud backend only, a session in another workspace, read in place |
 | `--offline`, `--allow-store-mismatch` before a writing verb | Operator only — a person's decision to write this host's copy without the bucket; never an agent's recovery step |
 | `koto status` | Runner — primary |
+| `koto wait set/clear/show` | Runner — declaring what a stopped session waits for; readers — whether it is armed to wake |
 | `koto request create/bind/get/wait/list` | Runner — coordinator |
 | `koto request attach` | Runner — whoever starts a root session on a requester's behalf |
 | `koto request progress/resolve/abandon` | Runner — coordinator and delegate |
@@ -447,6 +448,38 @@ The key is absent when the session isn't bound to a leg. It never carries `dispa
 
 **Error cases:**
 - Exit 2: workflow not found
+
+---
+
+## koto wait
+
+```
+koto wait set <name> --items <json | @file>
+koto wait clear <name>
+koto wait show <name> [--format v1] [--dialog-text <text | @file>]
+koto wait show --harness-session <id> [--format v1] [--dialog-text <text | @file>]
+```
+
+What a stopped session is waiting for, and whether something is armed to wake it. The wait lives on the session's own log as `wait_recorded` and `wait_ended` events. The skill's [Declaring what you're waiting on](../SKILL.md#declaring-what-youre-waiting-on) section has the declare-last rule and the read's fields.
+
+**`set`** records a wait from `--items`, a JSON array of `{kind, <target fields>, signal?}` objects, and ends any wait in effect first (`replaced`). Kinds and their target fields: `checks` (`ref`, `checks`), `session` (`sessions`), `need` (`needs`), `event` (`event`), `time` (`at`, RFC 3339), `task` (`task`), `next-instruction` (none). A `signal` is `{"kind":"task","id":...}`, `{"kind":"schedule"}` or `{"kind":"watcher","name":...}`. Run under `KOTO_ANCHOR`, the record carries the harness session's id, and koto writes the pointer the `--harness-session` read follows and the flag file the tool-call hook tests. A `session` item writes `koto/links/waited-by/<name>` on each session it names, so that session's terminal tick rings this one. Items that fail the checks exit 2 with `invalid_items` and write nothing.
+
+**`clear`** ends the wait in effect with `cleared`. With none in effect it writes nothing and exits 0.
+
+**`show`** prints the read. `--harness-session <id>` reads the wait the harness session with that id recorded last, through the pointer on its root anchor; a root anchor with no pointer reads `none-declared` with `session: null`. `--dialog-text` adds `dialog_need`, the blocking need whose `[need <identity>]` tag the text carries, or `null`; over 64 KiB it exits 2 with `invalid_dialog_text`, and the text is never echoed.
+
+`set` and `clear` print the same read after their write. Exit codes:
+
+| Exit | Output | Meaning |
+|------|--------|---------|
+| 0 | the read | Success. |
+| 0 | `{"v":1,"written":"recorded"\|"ended","error":{"code":"store_unreadable",...}}` | `set` or `clear` wrote, and only the read after the write failed. Don't run it again; `koto wait show` once the store answers. |
+| 1 | `unknown_session`, `no_anchor` | No session by that name, or no anchor for that harness id. |
+| 2 | `invalid_items`, `invalid_dialog_text` | Caller error; nothing written. |
+| 3 | `store_unreadable` | The log or the store couldn't be read. |
+| 3 | `write_failed` | `set` or `clear` couldn't append; nothing landed. |
+
+A reader treats any error object, any non-zero exit and any `v` it doesn't know as "can't tell", never as "unarmed" or "no blocking need".
 
 ---
 

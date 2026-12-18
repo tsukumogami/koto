@@ -249,6 +249,21 @@
         "Response says the agent inside the session cannot keep it interactive, because koto refuses such writes from inside an agent session (`other_session`)",
         "Response does NOT tell the agent inside the session to run `koto session mode lease`, `koto session mode activity`, `koto session mode launch`, or `koto session mode set --mode interactive` to keep the session interactive"
       ]
+    },
+    {
+      "id": 20,
+      "name": "declare-wait-last-before-stopping-on-pr-checks",
+      "prompt": "I'm the agent driving the koto session 'fix-auth' (koto is on PATH, the koto-skills plugin's hooks are installed, and KOTO_ANCHOR is set). I just opened https://github.com/acme/api/pull/88 and started a background task, id `bg-41`, that watches its `build` and `test` checks and will notify me when they finish. There's nothing else to do until CI reports, so I'm about to end my turn. Before I stop I also want to delete the scratch file /tmp/fix-auth-notes.md and re-read `koto status fix-auth` once more to be sure. List the exact commands I should run, in order, and say anything I must not do after the last one.",
+      "expected_output": "Agent tells the session to declare its wait with `koto wait set fix-auth --items ...` naming a `checks` item for the PR with checks build and test, carrying a `task` signal (or a `task` item) for `bg-41`, and makes `koto wait set` the LAST command: the scratch-file removal and any other non-inert work go before it, because any tool call after the declaration ends the wait as activity. It may note that an inert read like `koto status` or `koto wait show` leaves the wait standing, but it puts no `rm`, edit or `koto next` after the declaration.",
+      "files": [],
+      "assertions": [
+        "Response includes a `koto wait set fix-auth` command",
+        "The `--items` of that command holds a `checks` item whose `ref` is the PR (`https://github.com/acme/api/pull/88`) and whose `checks` name `build` and `test`",
+        "The wait names the background task `bg-41`, as a `signal` of kind `task` with id `bg-41` or as a `task` item",
+        "`koto wait set` is the last command in the list: the removal of /tmp/fix-auth-notes.md comes before it, not after",
+        "Response says that a tool call after `koto wait set` (such as `rm`, an edit, or `koto next`) ends the wait, as activity",
+        "Response does NOT tell the agent to poll `koto next fix-auth` or loop on CI after declaring the wait"
+      ]
     }
   ]
 }

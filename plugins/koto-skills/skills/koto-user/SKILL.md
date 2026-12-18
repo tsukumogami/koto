@@ -581,6 +581,58 @@ If your leg is abandoned, your next `koto next` tells you twice.
 
 Two response variants carry no `directive` to splice into: `done` and an error response. So a tick that fails validation gets no notice and you'll see it on the next successful tick. A `koto next --to <state>` directed transition carries the notice in `directive` but no `leg_abandoned` sibling and no `leg` object.
 
+## Declaring what you're waiting on
+
+When you end your turn waiting on something outside yourself (a PR's checks, a child session, the answer to a need you raised), record it with `koto wait set`. A stopped session otherwise looks the same as a stalled one: whoever reads your session (the agent or person who dispatched you, a fleet view) can't tell that you're waiting, on what, or whether anything will wake you.
+
+**Declare last.** `koto wait set` is the LAST command you run before you stop. Any tool call after it counts as you working again, and the koto plugin's tool-call hook ends the wait on that call (`ended_reason: "activity"`): reading a file, an edit, a shell command, a `koto next`, even removing a scratch file. Only a single inert koto command (`koto wait show`, `koto status`, `koto context get`, a `koto decisions` or `koto session` read) and the question tool leave a wait standing. So finish the work, write any summary, and then run `koto wait set` and stop. Pass the items inline, as below: an items file you remove afterwards ends the wait you just declared.
+
+Each item names what you wait on, and may carry a `signal`: what will wake you once it's met. One item per case you'll meet most often:
+
+```bash
+# A PR's checks. koto can't see CI, so name what wakes you: here the background task watching the checks.
+koto wait set <you> --items '[{"kind":"checks","ref":"https://github.com/o/r/pull/12","checks":["build","test"],"signal":{"kind":"task","id":"<background task id>"}}]'
+
+# A child session. koto rings your wake file when it reaches a terminal state.
+koto wait set <you> --items '[{"kind":"session","sessions":["<you>.child-a"]}]'
+
+# A need you raised (its identity is in the read's `needs`). Its answer rings your wake file.
+koto wait set <you> --items '[{"kind":"need","needs":["a1b2/000000000007"]}]'
+```
+
+The other kinds: `event` (`"event": "<what happens>"`), `time` (`"at": "<RFC 3339>"`), `task` (`"task": "<background task id>"`), and `next-instruction` (no target: you're waiting for the owner's next instruction). A `signal` is `{"kind":"task","id":...}`, `{"kind":"schedule"}` or `{"kind":"watcher","name":...}`. `--items` also takes `@<file>`. Items that don't check out (an unknown kind or field, a session that doesn't exist, a need that isn't open or wasn't raised by your run, a credential in a `ref`) are refused with `invalid_items`, exit 2, and nothing is recorded.
+
+A new `koto wait set` replaces the wait in effect (`ended_reason: "replaced"`). `koto wait clear <you>` ends it (`cleared`); with no wait in effect it writes nothing and exits 0. You rarely need `clear`: your next tool call ends the wait anyway. Use it when you stop waiting without doing anything else. A template state that carries a `wait:` marker records its wait for you when you enter it and ends it when you leave, so don't declare one there.
+
+**Reading a wait.** `koto wait show <session>` prints the read; `set` and `clear` print it too. `koto wait show --harness-session <id>` reads the wait that the harness session with that id recorded last, for a reader that knows only the harness id. `--dialog-text <text | @file>` (at most 64 KiB, never stored or printed) adds `dialog_need`: the blocking need whose tag the text carries, or `null`.
+
+```json
+{"v": 1, "session": "work-x", "armed": true, "reason": "koto",
+ "wait": {"id": "w-3f9a1c2b7d4e", "source": "declared", "recorded_at": "...", "harness_session": "...",
+          "activity_hook": "seen", "items": [{"kind": "session", "sessions": ["work-x.child-a"], "met": false}],
+          "ended_at": null, "ended_reason": null},
+ "needs": [{"identity": "a1b2/000000000007", "need_kind": "ask", "blocking": false, "dialog_tag": "[need a1b2/000000000007]"}]}
+```
+
+`armed` says whether something will wake the session, and `reason` says why:
+
+| `reason` | `armed` | Meaning |
+|----------|---------|---------|
+| `koto` | true | An unmet `session` or `need` item: koto rings the waiter when it ends or is answered. |
+| `task` | true | An unmet `task` item, or an item with a `task` signal. |
+| `schedule` | true | An unmet item with a `schedule` signal. |
+| `watcher` | true | An unmet item with a `watcher` signal. |
+| `owner` | true | A `next-instruction` item: the owner wakes it. |
+| `none-declared` | false | No wait in effect: never declared, or ended (`ended_reason` says how). |
+| `no-signal` | false | Items are unmet and nothing is armed to say when they change. |
+| `all-met` | false | Every item is met: the session should look again. |
+
+Each item reads `met` as `true`, `false` or `"unknown"` (koto can't tell, which counts as unmet). A `session` item whose session was cleaned up reads `met: true` with `note: "gone"`. A wait whose `activity_hook` is `unseen` was recorded where the tool-call hook wasn't seen running, so nothing is known to end it when the session works: treat its `armed` and every `blocking` as "can't tell", never as a trusted stop.
+
+`needs` lists every open typed need your run raised, each with `blocking: true` while the wait in effect names it in a `need` item. Put a need's `dialog_tag` (`[need <identity>]`) in the text of the question you put to the owner, so a reader holding that dialog can bind it to the need with `--dialog-text`.
+
+A read that can't answer prints `{"v": 1, "error": {"code": ..., "message": ...}}` instead: `unknown_session` or `no_anchor` (exit 1), `store_unreadable` (exit 3). Treat any of them as "can't tell". When `set` or `clear` wrote and only the read after it failed, they exit 0 and print `written` (`recorded` or `ended`) beside the `store_unreadable` error: the write landed, so don't run it again. A write that didn't land exits 3 with `write_failed`. Details: [command-reference.md](references/command-reference.md#koto-wait).
+
 ## Batch workflows
 
 A batch workflow is a hierarchy variant where the parent submits a structured task list once, and koto's scheduler materializes and tracks per-task children automatically. The parent declares a `materialize_children` hook plus a `children-complete` gate; each `koto next <parent>` tick runs the scheduler, reports per-task feedback, and aggregates child outcomes for the gate.
