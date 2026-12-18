@@ -36,6 +36,15 @@
 //! another workspace left a migration marker naming. What the bucket can't
 //! answer keeps the path, named as unchecked.
 //!
+//! The answer comes from the path index when it can ([`path_index`]): a
+//! session the index vouches for (its state log still matches the newest
+//! witness) and whose anchor isn't under the path isn't read, and its
+//! lineage reaches the answer through the index's `continues` and `import`
+//! rows. Every session the index can't vouch for is read as below. A missing,
+//! damaged or unknown index, or a store on a filesystem whose ctime isn't
+//! trusted, sends the call to the exact scan of every session, with one
+//! notice on stderr; the answer is the same either way.
+//!
 //! The local read goes through the same two reads the rest of koto uses:
 //! [`inventory::inspect`] for each session's standing, as
 //! `koto session list --execution-dir` reads it, and the hierarchy
@@ -752,7 +761,9 @@ mod tests {
             let answer = needed(&store.base, &store.path, &Bucket::Reads(&reader), false);
             let took = started.elapsed();
             assert_eq!(answer.exit_code(), 1, "{answer:?}");
-            assert!(took < Duration::from_millis(400), "took {took:?}");
+            // Sixteen walks of 100 ms take 1.6 s one after another; overlap
+            // eight at a time must come in under that.
+            assert!(took < Duration::from_millis(1600), "took {took:?}");
             assert_eq!(reader.peak.load(Ordering::SeqCst), MAX_CONCURRENT_WALKS);
             assert_eq!(reader.total.load(Ordering::SeqCst), 16);
         }

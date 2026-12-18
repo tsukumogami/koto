@@ -1344,3 +1344,34 @@ fn status_text_leads_with_the_verdict_and_names_the_numbers() {
     assert!(text.starts_with("verdict: untrusted ("), "{text}");
     assert!(text.contains("2 with no witness"), "{text}");
 }
+
+#[test]
+fn a_link_whose_row_was_not_written_leaves_the_holder_read_not_vouched() {
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    let elsewhere = env.dir("ws/other");
+    env.init("pred", &instance);
+    env.init("succ", &elsewhere);
+    settle();
+    env.rebuild();
+    let status = env.status();
+    assert_eq!(status["sessions"]["witness_differs"], 0, "{status}");
+    assert_eq!(env.needed(&instance).code, 1);
+
+    // The writer can't record its row (a lock timeout or a failed append).
+    let out = env
+        .cmd(&elsewhere)
+        .env("KOTO_TEST_PATH_INDEX_SKIP_LINEAGE_ROWS", "1")
+        .args(["session", "link", "succ", "--continues", "pred"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out);
+    assert!(env.rows_of("continues").is_empty());
+
+    // The holder is no longer vouched for, so `needed` reads it and finds
+    // the relation, as the exact scan does.
+    let status = env.status();
+    assert_eq!(status["sessions"]["witness_differs"], 1, "{status}");
+    let (with_index, _) = env.same_as_scan(&instance);
+    assert_eq!(with_index.code, 0, "{}", with_index.line());
+}

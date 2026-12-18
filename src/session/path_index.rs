@@ -21,10 +21,13 @@
 //! witness, a session with no witness, and a session with a fact row after
 //! its newest witness are all read, never trusted.
 //!
-//! The one rule behind every choice here: anything the index can't vouch
-//! for is read, and anything that can't be read keeps the path. The index
-//! only ever adds sessions to the set `needed` judges; it never removes one
-//! the exact scan would have judged as needing the path. An index that is
+//! The rule behind every choice here: anything the index can't vouch for is
+//! read, and anything that can't be read keeps the path. A session is read
+//! unless its witness still matches its log, and a vouched session's
+//! lineage reaches the answer only through the `continues` and `import`
+//! rows. Those rows are best effort, so a writer whose row didn't land
+//! touches the holder's state log (see [`LineageGuard`]), which moves its
+//! ctime and makes the session a candidate that is read. An index that is
 //! missing, damaged or in a format this build doesn't know, a store on a
 //! filesystem whose ctime isn't trusted, and a listing entry that isn't a
 //! plain session directory all send the call to the exact scan.
@@ -69,7 +72,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 const HOUSEKEEPING_LOCK_WAIT: Duration = Duration::from_millis(250);
 
 /// How long a writer waits for the shared lock before it goes on without
-/// appending its row (a missing row only keeps a path needed).
+/// appending its row (the writer then touches the holder's log instead).
 const WRITER_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// The refresh runs at most this often: the lock file's mtime is the clock.
@@ -1048,8 +1051,11 @@ fn maintain_inner(base: &Path) -> Result<()> {
     let names = crate::session::hierarchy::session_names(base)?;
     match index {
         Ok(index) if !is_oversized(&index, names.len()) => {
-            // Downgrade to shared with no gap in which a rebuild could slip
-            // in, then append what the sweep finds.
+            // Downgrade to shared, then append what the sweep finds. The
+            // conversion isn't atomic, so another process could take the
+            // lock in between; that is safe because the refresh only
+            // appends rows, each describing a log it lstatted first, and
+            // never rewrites the index.
             if flock_shared_within(&claimed, Duration::ZERO)? {
                 refresh_rows(base, &index, &names)?;
             }
@@ -1170,18 +1176,48 @@ pub enum LineageRow {
     },
 }
 
-/// The index lock, held shared. Dropping it releases the lock. A guard that
-/// holds nothing is the best-effort outcome when there is no index or the
-/// lock can't be had in time.
+/// The index lock, held shared, plus the debt of a row that wasn't written.
+/// Dropping it releases the lock and, when a row the writer owed didn't
+/// land, touches each holder's state log (sets its mtime to its current
+/// value), which moves the log's ctime. The index's witness for that
+/// session then differs, so `needed` reads it instead of trusting it. The
+/// caller drops the guard after the write the row describes, so the touch
+/// is the last thing that happens to the log. A guard that holds nothing is
+/// the outcome when there is no index.
+#[must_use = "the guard holds the index lock until the write it covers is done"]
 #[derive(Debug)]
 pub struct LineageGuard {
     _lock: Option<fs::File>,
+    /// State logs to touch on drop: the holders whose row wasn't recorded.
+    unrecorded: Vec<std::path::PathBuf>,
 }
 
 impl LineageGuard {
     /// A guard that holds nothing.
     pub fn none() -> Self {
-        LineageGuard { _lock: None }
+        LineageGuard {
+            _lock: None,
+            unrecorded: Vec::new(),
+        }
+    }
+}
+
+impl Drop for LineageGuard {
+    fn drop(&mut self) {
+        for log in &self.unrecorded {
+            let Ok(meta) = fs::symlink_metadata(log) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(log) {
+                let _ = file.set_modified(mtime);
+            }
+        }
     }
 }
 
@@ -1191,14 +1227,24 @@ impl LineageGuard {
 /// is done, so a rebuild can't replace the index between the row and the
 /// write.
 ///
-/// Best effort, and never an error: a store with no index has nothing to
-/// append to (the next rebuild reads the link from the store), and a row that
-/// can't be written only leaves a successor out of the closure, which keeps
-/// a path needed.
+/// Best effort, and never an error. A store with no index has nothing to
+/// append to (the next rebuild reads the link from the store). When the
+/// index exists but the lock wasn't taken in time or the append failed, no
+/// row is written; a vouched holder would then be left out of the closure
+/// `needed` follows, so the guard touches the holder's state log when it is
+/// dropped and the holder is read as a candidate from then on.
 pub fn record_lineage(base: &Path, rows: &[LineageRow]) -> LineageGuard {
-    let guard = hold_shared(base);
-    if guard._lock.is_some() {
-        let _ = append_lineage(base, rows);
+    let mut guard = hold_shared(base);
+    let recorded = guard._lock.is_some() && append_lineage(base, rows).is_ok();
+    if !recorded && !rows.is_empty() && fs::symlink_metadata(base.join(INDEX_FILE)).is_ok() {
+        guard.unrecorded = rows
+            .iter()
+            .map(|r| match r {
+                LineageRow::Continues { holder, .. } => holder,
+                LineageRow::Import { copy, .. } => copy,
+            })
+            .map(|name| base.join(name).join(state_file_name(name)))
+            .collect();
     }
     guard
 }
@@ -1207,6 +1253,7 @@ pub fn record_lineage(base: &Path, rows: &[LineageRow]) -> LineageGuard {
 pub fn hold_shared(base: &Path) -> LineageGuard {
     LineageGuard {
         _lock: shared_lock(base),
+        unrecorded: Vec::new(),
     }
 }
 
@@ -1231,6 +1278,12 @@ fn shared_lock(_base: &Path) -> Option<fs::File> {
 }
 
 fn append_lineage(base: &Path, rows: &[LineageRow]) -> Result<()> {
+    // A debug build can leave the row out, as a lock timeout or a failed
+    // append does.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("KOTO_TEST_PATH_INDEX_SKIP_LINEAGE_ROWS").is_some() {
+        anyhow::bail!("lineage rows skipped by the test switch");
+    }
     let path = base.join(INDEX_FILE);
     // No `create`: an index that isn't there isn't started by a writer.
     let mut file = fs::OpenOptions::new().append(true).open(&path)?;
@@ -1336,6 +1389,43 @@ mod tests {
         lock.set_modified(now + Duration::from_secs(3600)).unwrap();
         drop(lock);
         assert!(claim(base, now).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_owing_a_row_moves_the_holders_ctime_when_dropped() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        fs::write(
+            base.join(INDEX_FILE),
+            row("built", json!({"koto": "x", "at": "y"})),
+        )
+        .unwrap();
+        fs::create_dir(base.join("h")).unwrap();
+        let log = base.join("h").join(state_file_name("h"));
+        fs::write(&log, "{}\n").unwrap();
+        let before = fs::metadata(&log).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // The lock is held exclusively, so the writer can't take it.
+        let held = lock_exclusive(base, Duration::ZERO).unwrap();
+        let rows = [LineageRow::Continues {
+            holder: "h".into(),
+            peer: "p".into(),
+            peer_id: None,
+        }];
+        let guard = record_lineage(base, &rows);
+        drop(guard);
+        drop(held);
+        let after = fs::metadata(&log).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_ne!(
+            (after.ctime(), after.ctime_nsec()),
+            (before.ctime(), before.ctime_nsec())
+        );
+        assert!(read_index(base).unwrap().continues.is_empty());
     }
 
     #[cfg(unix)]
