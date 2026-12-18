@@ -32,6 +32,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session replace` | Runner — closing a run in favour of an existing session that restarts its work |
 | `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or a session that carries on another's work, naming it with `--continues`; or an owner adopting an anchor with `--adopted-by` |
 | `koto session anchor open/observe/correct/close` | Hooks and operators — an agent session's start hook, its watcher, a launcher fixing a wrong dispatcher, and a workspace's reap command |
+| `koto session mode set/launch/lease/activity/get` | Agents and workspace commands — whether a session counts as interactive now and why; a launcher, a window or a person recording the mode and presence it reads |
 | `koto session hierarchy` | Runner and operator — why a session is kept, and when its hierarchy is released |
 | `koto session chain` | Runner and operator — the members of a succession chain, oldest first, from any member |
 | `koto session identity` | Tooling and runner — a session's id, its run's id and its run's template, as JSON |
@@ -1270,6 +1271,70 @@ koto session anchor close --key=demo-key --harness-session=demo-1    # closed=1
 ```
 
 **The plugin's start hook.** koto-skills registers `hooks/session-start.sh` for every start, resume, compaction and `/clear`. It opens `anchor-<session id>`, passing the dispatcher it inherited (`KOTO_DISPATCHER_ANCHOR`, else `KOTO_ANCHOR`) whatever it holds, cut to 256 bytes, so koto records the origin, with niwa's `NIWA_REAP_KEY` as the marker only when no `KOTO_ANCHOR` was inherited. It writes `export KOTO_ANCHOR='<anchor>'` and `export KOTO_DISPATCHER_ANCHOR='<anchor>'` (both its own anchor), `export KOTO_DISPATCHER_PREFIX='<prefix>'` with the `prefix=` the open printed, `unset NIWA_REAP_KEY` and `unset KOTO_AUTHORITY` into its `# >>> koto-skills` block of `CLAUDE_ENV_FILE`. A worker launched from these shells so records this anchor with this anchor's own prefix. When the open printed no valid prefix (the local backend, or an open cut off or failed) the block writes `unset KOTO_DISPATCHER_PREFIX` instead, so the prefix of the dispatcher this session inherited is never kept. Each koto call it makes gets 20 seconds before it is cut off, and the start's calls together get 25, so a slow store holds a start for at most about 25 seconds, inside the hook's 30-second timeout. Each call's outcome (exit status, milliseconds, the seconds allowed, whether the watchdog cut it off, and koto's first stderr line) is appended to `anchor-hook/<session id>.log` under the koto root (`KOTO_HOME`, else `~/.koto`), with a `result` line naming the anchor the open printed and the one the shells got; read it when a session has no anchor. A start removes logs untouched for 15 days or more. When the open is cut off or fails without a refusal, both anchor variables name `anchor-<session id>`, the family's first name, so a slow store doesn't erase the dispatcher; only a refused open writes `unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX`. Without a usable env file it returns the `KOTO_ANCHOR` export line as `additionalContext`, only for an anchor the open printed. A detached watcher picks up a reap key niwa writes later, or a `/clear` predecessor's marker. So in a session with the plugin `KOTO_ANCHOR` is already set: don't run the anchor verbs, and ask `koto session hierarchy` why a session is kept.
+
+---
+
+## koto session mode
+
+```
+koto session mode set <runner-id> --mode <auto|interactive> --by <person|agent> --label <label>
+koto session mode launch <runner-id> --mode <auto|interactive> --by <person|agent> --at <rfc3339> --label <label>
+koto session mode lease <runner-id> --holder <label> [--for <seconds>] [--release]
+koto session mode activity <runner-id> --at <rfc3339> --label <label>
+koto session mode get <runner-id> [--window <seconds>]
+    [--caller-mode <m> --caller-origin <launch|hand> --caller-by <s> --caller-at <rfc3339> --caller-label <l>]
+    [--caller-active-at <rfc3339> --caller-active-label <l>]
+```
+
+Answers one question: does this agent session count as interactive now, and why. `<runner-id>` is the agent session's own id (the one its anchor is named after, `anchor-<id>`). Everything lives in one host-local file per anchor, never synced to the bucket, and nothing runs in the background: a lease lapses because a later read finds its expiry passed. Labels and holders are 1 to 64 characters from `A-Z a-z 0-9 . _ : -`; times are RFC 3339.
+
+- **get** reads and writes nothing (unless `--caller-*` values are given). `--window` is the activity window in seconds, 1 to 86400, default 900.
+- **set** records a mode by hand (`origin: hand`), replacing the anchor's record. An agent may set only `auto`; over a person's hand-set record its switch is kept beside it as `agent_switch` instead of replacing it, and a person's later set clears the switch.
+- **launch** records the mode a session was launched with (`origin: launch`), only when no anchor on the chain holds a record yet; otherwise it changes nothing and exits 0. A launch `interactive` also takes a launch lease for the person on the way: holder `--label`, kind `launch`, 900 seconds from the earlier of `--at` and koto's clock. Nothing renews it; an agent's own `set --mode auto` ends it early (`ended.how: agent_auto`).
+- **lease** takes or renews a program lease (kind `program`) for `--holder`, `--for` 15 to 900 seconds (default 120). Renew on a timer shorter than the period. `--release` ends the holder's lease at once and records nothing; `--release` with `--for` is `invalid_value`. An anchor keeps at most 16 live leases.
+- **activity** keeps `--at`/`--label` as the session's latest activity when it is later than what the chain holds and no more than 60 seconds ahead of koto's clock; otherwise it changes nothing. Report only a person's own activity, never a prompt a program delivered.
+- **The `--caller-*` flags on get.** The five record flags go together or not at all and carry the caller's own record, applied before the answer: a `launch` record as `launch` would, a `hand` record when the chain holds none or when it is strictly later than the chain's and no more than 60 seconds ahead. When koto holds no anchor for the id, the answer comes from the caller's values alone (`anchored: false`, `source: "caller"`) and nothing is written. `--caller-active-at`/`--caller-active-label` go together and are applied as `activity` would.
+
+Every verb prints one JSON object on stdout: the answer below (the write verbs print what `get` prints right after), or `{"error":{"code","message"}}` (see "koto session mode errors" in error-handling.md).
+
+```json
+{"v":1,"runner_id":"0a6f2c1e-0433-4c4b-9d2e-5f0a1b2c3d4e","anchored":true,"source":"koto",
+ "read_at":"2026-12-17T20:05:00.000Z","interactive":true,"because":"lease",
+ "record":{"mode":"interactive","origin":"launch","set_by":"person","label":"dispatch","set_at":"2026-12-17T20:00:00.000Z"},
+ "leases":[{"holder":"dispatch","kind":"launch","expires_at":"2026-12-17T20:15:00.000Z"}],
+ "ended":null,"agent_switch":null,"activity":null}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `v` | answer version, `1` |
+| `runner_id` | the id asked about |
+| `anchored` | `false` when koto holds no anchor and the answer came from caller values |
+| `source` | `koto`, or `caller` for a caller-only answer |
+| `read_at` | koto's clock at the read |
+| `interactive` | the answer |
+| `because` | why: `hand`, `lease`, `activity`, `record` or `no-record` |
+| `record` | the nearest record on the chain: `mode`, `origin`, `set_by`, `label`, `set_at`; `null` when none |
+| `leases` | the live leases on the whole chain, each `holder`, `kind` (`launch` or `program`), `expires_at` |
+| `ended` | the lease that ended most recently other than by release: `holder`, `kind`, `how` (`expired` or `agent_auto`), `ended_at` |
+| `agent_switch` | an agent's `auto` kept beside a person's hand-set record: `label`, `set_at` |
+| `activity` | the latest reported activity: `at`, `label` |
+
+A reader ignores members it doesn't know.
+
+**The read rule.** The read walks the chain back from the id's anchor through the anchors a resume or a cleared context linked (at most 256), takes the record and the activity from the nearest anchor that holds each and the leases from every anchor, then answers from the first of these that holds:
+
+1. a person's hand-set mode: `interactive` is that mode, `because: "hand"`;
+2. a live lease: interactive, `because: "lease"`;
+3. activity within the window: interactive, `because: "activity"`;
+4. any other record (a launch record, or an agent's `auto`): not interactive, `because: "record"`;
+5. no record at all: interactive, `because: "no-record"`.
+
+So a launch `interactive` reads `lease` for 15 minutes, then `record` (not interactive) with `ended.how: "expired"` if nobody arrived; an agent's `auto` reads `record` with `ended.how: "agent_auto"`.
+
+**Inside an agent session.** A session is "inside" when `CLAUDE_CODE_SESSION_ID` holds an id or `KOTO_ANCHOR` is set. `get` without caller values is never refused. `set` is accepted only on the session's own chain, else `other_session`; there `--by agent --mode auto` is always accepted, so an agent can hand its own session to `auto` but never keep it interactive. `--by person` from inside is accepted only when the session's transcript shows its latest input was the person's own typing, no more than 600 seconds old; otherwise it exits with `person_turn_required` and the message names the check that failed: `record`, `unreadable`, `size`, `format`, `no_input`, `sidechain`, `meta`, `compact`, `session`, `time`, `stale` or `not_person`. A person can always set the mode from a shell outside the session. `launch`, `lease`, `activity` and `get` with any `--caller-*` flag are refused inside with `other_session`, before their values are checked.
+
+**Connecting a watcher.** koto names no watcher. A workspace that runs one owns a small adapter command: for each question the watcher asks about a session, it runs one `koto session mode get <id>`, passing the watcher's own record and activity as `--caller-*` values, and maps the answer onto the watcher's contract: `interactive` true to its interactive mode and false to its unattended one, `because` to its basis, and the deciding lease's holder (or `ended.holder` after a lease ended) to its holder. When koto isn't on `PATH` the adapter answers from the watcher's own record; when koto exits non-zero the adapter exits non-zero. A program that shows the person a session (a desktop window, say) renews `koto session mode lease <id> --holder <label>` while the session is in view and releases it when it leaves view.
 
 ---
 

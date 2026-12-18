@@ -9,7 +9,8 @@ description: >-
   or a coordinator that has been waiting on its children longer than it
   should. It is also the answer to "where did we leave off on that?", "resume
   the thing from yesterday", "we did that out of order, undo the last step",
-  and to a ~/.koto that keeps growing or discovery scans that have got slow.
+  to a ~/.koto that keeps growing or discovery scans that have got slow, and
+  to "does this session count as interactive right now, and why?".
   Guessing through these is expensive and quiet: an anchor refusal names a
   repair that is right only when the checkout really moved, and reaching for
   it otherwise binds the session to the wrong tree; some blocking conditions
@@ -704,6 +705,18 @@ A location koto found itself from `CLAUDE_CODE_SESSION_ID` follows the Claude Co
 Under the cloud backend both keys stay on the host that wrote them: they aren't uploaded, and `koto session import` doesn't carry them, so an imported session publishes its own location on its first commit on the new host.
 
 To verify the path end-to-end without a live Claude Code TUI, run `scripts/verify-native-workflows.sh`; the manual TUI procedure is in `docs/guides/native-workflows-verification.md`.
+
+## Whether a session counts as interactive
+
+When you're asked whether an agent session is interactive (whether a person is there, or should be treated as there), don't guess from the conversation: ask koto with the session's own id.
+
+```bash
+koto session mode get <session-id> | jq '{interactive, because}'
+```
+
+`interactive` is the answer and `because` says why, from the first of these that holds along the session's chain of resumed and cleared anchors: `hand` (a person set the mode by hand), `lease` (a launch or a program holds the session interactive), `activity` (a person was active within the window, default 900 seconds), `record` (any other record, such as a launch `auto` or an agent's own `auto`; not interactive), `no-record` (nothing recorded; interactive). Report both, plus the lease holder or `ended` when `because` turns on one. `get` writes nothing and is never refused inside a session.
+
+From inside your own session the only write you may make is handing it to `auto`: `koto session mode set <your-id> --mode auto --by agent --label <label>`. Every write that could keep a session interactive (`launch`, `lease`, `activity`, a `get` with `--caller-*` values, a set on another session) is refused with `other_session`, and a `set --by person` passes only when the person typed it themselves as their latest input (`person_turn_required` otherwise). Don't try to work around either refusal; ask the person instead. A workspace connects its own watcher through an adapter command that runs one `get` per question and maps `interactive` and `because` onto the watcher's contract; koto names no watcher. The verbs, the answer's fields and the refusal checks are in [command-reference.md](references/command-reference.md#koto-session-mode), the error codes in [error-handling.md](references/error-handling.md#koto-session-mode-errors).
 
 ## Reference material
 
