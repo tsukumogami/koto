@@ -86,7 +86,23 @@ Walking skeleton. Step 1 crosses the whole path the design opens on a three-sess
 
 ### Step 4: path-index status says whether the index is trusted
 
-`status` prints the index's row counts, age and trust verdict in text and `--json`, and names the reason when it isn't trusted.
+**Goal**: `koto session path-index status` reports what the index knows and whether `needed` would trust it right now, in text and with `--json`, reading the same sessions directory `needed` reads and writing nothing.
+
+**Acceptance Criteria**:
+
+- [ ] Text and `--json` carry the row count per row type, the number of sessions listed in the store, how many of them `needed` would read as candidates for having no witness, a witness that differs from the log, or a fact row after the newest witness, the last rebuild (`built` row) and the refresh clock's age (the lock file's mtime).
+- [ ] The verdict is `trusted` exactly when `needed` would take the index route, and otherwise names the same cause `needed`'s stderr notice names: a missing index, a damaged one (unknown version, unknown row type, a line that doesn't parse), an untrusted filesystem, or a session entry that isn't a real directory. The verdict and `needed` are computed by the same code, not restated.
+- [ ] An oversized index and an expired refresh clock are reported as facts beside the verdict; neither makes the verdict untrusted.
+- [ ] `status` leaves the index and the lock file byte-identical with the same mtimes, on a trusted index and on an untrusted one.
+- [ ] `status` exits 0 whenever it could read the store, whatever the verdict, and 2 when the sessions directory can't be found or listed.
+- [ ] The `session needed` section of `docs/guides/cli-usage.md` documents `path-index rebuild` and `path-index status`, and the koto-user skill's reference names them where it covers `session needed`.
+- [ ] The step 1, 2 and 3 cases in `tests/session_needed_index_test.rs` still pass.
+
+**Check**: Run `cargo test --test session_needed_index_test` and see a case per verdict cause, the oversized and expired-clock facts, and the no-write rule pass; then in a scratch store run `koto next`, `koto session path-index status --json`, delete the index, run it again, and compare the verdicts and the index and lock bytes and mtimes.
+
+**Dependencies**: Step 3
+
+**Files**: `src/session/path_index.rs`, `src/cli/session.rs`, `src/cli/session_path_index.rs`, `tests/session_needed_index_test.rs`, `docs/guides/cli-usage.md`, `plugins/koto-skills/skills/koto-user/`
 
 ### Step 5: bucket walks of one call run concurrently, at most 8, with the same answer
 
