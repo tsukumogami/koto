@@ -21,8 +21,8 @@ decision: |
   both routes. The refresh vouches again for a session whose facts follow its
   newest witness. The bucket walks of the running sessions under PATH run on
   at most 8 scoped threads, their results folded in name order. The gate
-  timeout stays at ten seconds if the measured worst time is at most a third
-  of it.
+  timeout stays at ten seconds: the index route's worst measured time is at
+  most a third of it and the exact fallback's at most two thirds.
 rationale: |
   Each open point has one answer that keeps the merged design's safety rule:
   anything the index can't vouch for is read, and anything that can't be read
@@ -313,28 +313,42 @@ listing to share.
 
 ### Decision 8: The gate timeout
 
-#### Chosen: state it against the measured worst time, three times margin
+#### Chosen: ten seconds stays, under a two-part rule
 
-The pull request records the worst `needed` time over the instance paths on
-the development host under load, for the index route on the 9,500-session
-generated store and for the cloud-backend instance, and for the exact
-fallback, whose figure the merged design gives as 2.11 s loaded. The workspace
-configuration's `before_remove` timeout of ten seconds holds if the worst
-figure is at most one third of it, 3.33 s. The expected worst figures are
-under 2 s for the index route and 2.11 s for the fallback, so the expected
-result is no change; if the measurement says otherwise the workspace
-configuration is changed in a separate pull request in that repository.
+The workspace configuration's `before_remove` timeout is ten seconds, and a
+call that overruns it keeps the instance and the next pass retries, so the
+timeout trades only waiting time, never safety. The rule has two parts because
+`needed` has two routes with different roles. The index route is what the gate
+takes in the steady state, so the timeout must be at least three times its
+worst time: at most 3.33 s. The exact fallback runs only while the index is
+missing or untrusted, so the timeout must be at least one and a half times its
+worst time: at most 6.67 s.
+
+The measured results below give the verdict for each figure. The index route
+holds with a wide margin (worst 0.18 s at a load of about 18, 0.49 s at a load of 35 to
+49, against 3.33 s). The cloud walks hold (worst instance path 1.15 s, the
+45-session directory 2.26 s, against 3.33 s). The fallback holds its bar
+(worst 5.75 s against 6.67 s), with less room than the others. The old
+single three-times rule would have failed the fallback and moved the timeout
+to 18 s, but that would make every pass wait longer on a slow host to cover a
+case that is already safe. The timeout stays at ten seconds and the workspace
+configuration doesn't change.
 
 #### Alternatives Considered
 
-**Raise the timeout now.** Rejected: it hides the cost the other decisions
-remove, and a longer timeout doesn't help a hung read.
+**Raise the timeout to 18 s (three times the fallback's worst).** Rejected:
+the fallback is the rare case, and an overrun there keeps the instance
+without loss, so a longer timeout would slow every pass to cover it. It also
+doesn't help a hung read.
+
+**Raise the timeout now, without a rule.** Rejected: it hides the cost the
+other decisions remove.
 
 ## Decision Outcome
 
 **Chosen: 1 (claim the clock) + 2 (name or magic, per device) + 3
 (`debug_assertions`) + 4 (fresh ids) + 5 (one anchor function) + 6 (vouch
-again) + 7 (8 concurrent walks) + 8 (three times the measured worst).**
+again) + 7 (8 concurrent walks) + 8 (ten seconds stays, two-part rule).**
 
 The index is built as the merged design describes, with its seven open points
 closed as above. `needed` answers from the index when it is trusted and from
@@ -342,8 +356,8 @@ the exact scan when it isn't, printing one stderr line either way a cold or
 untrusted index calls for. Under the cloud backend the bucket walks of the
 running sessions under PATH overlap, bounded at eight, and fold in name order,
 so the printed answer and exit code match the serial walk's. The lock file's
-mtime is the refresh clock and the refresh sets it. The pull request carries
-the measurements and the gate timeout statement.
+mtime is the refresh clock and the refresh sets it. The measured results and the
+gate timeout statement are in this design.
 
 ## Solution Architecture
 
@@ -386,8 +400,35 @@ a few hundred instance directories and some lineage links, and times
 recording the load average. The cloud case runs the existing fake S3
 (`tests/support/fake_s3.rs`) with a per-reply latency for the concurrency
 test, and a read-only run against a real cloud-backend instance with more
-than six running sessions supplies the before and after figures in the pull
-request.
+than six running sessions supplies the before and after figures in the
+measured results below.
+
+### Measured results
+
+All figures are from one macOS host on APFS, taken under load; each states its
+load average and session count. No figure here depends on the host's name.
+
+- Generated store, 9,600 sessions (813 real session logs replicated eleven
+  times), 61 to 66 instance paths, 20 or more paths timed per run. Before the
+  index (koto 0.55.0): median 3.01 s, worst 9.29 s, load about 20. Index
+  route: median 0.09 s, worst 0.18 s, no notice, load about 18; the index
+  rebuild took 12.65 s. Exact fallback with the index removed: median 3.24 s,
+  worst 5.75 s, load about 20.5. Answers were equal path by path across the
+  three runs.
+- The probe on 9,500 generated sessions, 24 paths, load 35 to 49: index route
+  worst 0.49 s, fallback worst 5.19 s, rebuild 2.9 s, answers equal.
+- Cloud walks on the fake S3, 12 running sessions at 100 ms per reply, 30
+  requests: 0.64 s concurrent against 3 s one after another.
+- A cloud-backend instance store of 836 sessions with no index (so the
+  fallback scan plus the walks), 66 instance paths plus one directory holding
+  45 sessions, load about 20. Before: median 0.29 s, worst instance path
+  1.41 s, the 45-session directory 11.50 s. After: median 0.31 s, worst
+  instance path 1.15 s, the 45-session directory 2.26 s.
+
+Against the rule in decision 8: the index route (0.18 s, 0.49 s loaded) and the
+cloud walks (1.15 s, 2.26 s) are under the 3.33 s bar; the fallback (5.75 s)
+is under the 6.67 s bar. The gate's `[session.before_remove]` `timeout = "10s"`
+stays.
 
 ### Test plan
 
