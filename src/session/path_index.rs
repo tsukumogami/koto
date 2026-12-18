@@ -863,7 +863,8 @@ fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
 // Status
 // ---------------------------------------------------------------------------
 
-/// The row types an index holds, in the order a report lists them.
+/// The row types an index holds. A new type in `fold_row` goes here too, or
+/// `status` leaves it out of its counts.
 const ROW_TYPES: [&str; 7] = [
     "built",
     "session",
@@ -918,24 +919,31 @@ pub fn header_cause(name: &str) -> String {
 /// Read the index's state for the sessions directory `base`, without
 /// writing anything: no lock is taken, and the lock file is only lstatted.
 /// `Err` only when the sessions directory can't be listed. The verdict comes
-/// from [`survey`], the code `needed` runs, plus the header read `needed`
-/// makes of every session the index can't vouch for. A session the index
+/// from [`survey`], the code `needed` runs, plus `headers_readable`, which
+/// the caller supplies as `needed`'s own header read and which is asked
+/// about every session the index can't vouch for. A session the index
 /// vouches for but whose anchor falls under the path asked about is read
 /// per call, so it is not part of this verdict.
-pub fn status(base: &Path) -> Result<Status> {
+///
+/// The pieces are read one after another, not under a lock, so a rebuild
+/// running at the same moment can leave the verdict and the counts from
+/// different generations of the index; for a diagnostic that is tolerable.
+pub fn status(
+    base: &Path,
+    headers_readable: impl Fn(&Path, &[String]) -> Result<(), String>,
+) -> Result<Status> {
     let (listed, _) = list_candidates(base).map_err(anyhow::Error::msg)?;
-    let sessions_listed = crate::session::hierarchy::session_names(base)?.len();
+    let sessions_listed = listed.len();
 
     let cause = survey(base)
         .and_then(|survey| {
-            for (name, standing) in &survey.standing {
-                if *standing != Standing::Vouched
-                    && crate::session::needed::read_anchor(base, name).is_err()
-                {
-                    return Err(header_cause(name));
-                }
-            }
-            Ok(())
+            let unvouched: Vec<String> = survey
+                .standing
+                .iter()
+                .filter(|(_, standing)| **standing != Standing::Vouched)
+                .map(|(name, _)| name.clone())
+                .collect();
+            headers_readable(base, &unvouched)
         })
         .err();
 
@@ -975,9 +983,11 @@ pub fn status(base: &Path) -> Result<Status> {
         built: parsed.as_ref().ok().and_then(|i| i.built.clone()),
         clock_age,
         clock_expired: !clock_is_young(base, now),
-        oversized: parsed
-            .as_ref()
-            .is_ok_and(|index| is_oversized(index, sessions_listed)),
+        oversized: parsed.as_ref().is_ok_and(|index| {
+            // The same session count `maintain_inner` weighs the index against.
+            crate::session::hierarchy::session_names(base)
+                .is_ok_and(|names| is_oversized(index, names.len()))
+        }),
     })
 }
 

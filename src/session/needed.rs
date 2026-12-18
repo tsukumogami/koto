@@ -205,14 +205,27 @@ fn indexed_graph(
     anchors: &mut BTreeMap<String, Anchor>,
 ) -> Result<Graph, String> {
     let found = path_index::candidates(base, target)?;
-    for name in &found.candidates {
+    anchors.extend(read_anchors(base, &found.candidates)?);
+    Ok(Graph::scan_names(base, found.closure))
+}
+
+/// The real anchor of each of `names`, read from its header. `Err` names the
+/// first session whose header can't be read, in the words of the notice. The
+/// one check `needed` makes of every candidate and `koto session path-index
+/// status` makes of every session the index can't vouch for.
+pub(crate) fn read_anchors(
+    base: &Path,
+    names: &[String],
+) -> Result<BTreeMap<String, Anchor>, String> {
+    let mut out = BTreeMap::new();
+    for name in names {
         let anchor = read_anchor(base, name);
         if anchor.is_err() {
             return Err(path_index::header_cause(name));
         }
-        anchors.insert(name.clone(), anchor);
+        out.insert(name.clone(), anchor);
     }
-    Ok(Graph::scan_names(base, found.closure))
+    Ok(out)
 }
 
 /// Judge `target` over `graph`, whose sessions are every one that could
@@ -373,7 +386,7 @@ fn anchor_of(anchors: &mut BTreeMap<String, Anchor>, base: &Path, name: &str) ->
 /// file. Only the header is read, so a log that doesn't parse past it still
 /// says where the session is anchored. `Ok(None)` is a header with no
 /// anchor recorded (a session from before anchoring, never ticked since).
-pub(crate) fn read_anchor(base: &Path, name: &str) -> Anchor {
+fn read_anchor(base: &Path, name: &str) -> Anchor {
     let header = read_header(base, name)?;
     match header.get("execution_dir") {
         None | Some(serde_json::Value::Null) => Ok(None),

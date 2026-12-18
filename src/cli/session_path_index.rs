@@ -61,7 +61,11 @@ pub fn handle(action: PathIndexCommand) -> Result<()> {
         }
         PathIndexCommand::Status { json } => {
             let status = super::session::needed_store()
-                .and_then(|(base, _)| path_index::status(&base))
+                .and_then(|(base, _)| {
+                    path_index::status(&base, |base, names| {
+                        crate::session::needed::read_anchors(base, names).map(|_| ())
+                    })
+                })
                 .unwrap_or_else(|e| {
                     eprintln!("can't read the path index: the sessions directory can't be found or listed: {e:#}");
                     crate::exit::exit(super::EXIT_CALLER_ERROR);
