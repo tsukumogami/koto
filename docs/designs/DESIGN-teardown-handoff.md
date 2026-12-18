@@ -1,19 +1,48 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   When a session is removed, its open questions and needs go with it or are
   left stranded. koto's removal check releases an unfinished run whatever it
   holds once its harness sessions have ended, and nothing hands the
   session's decision records to the session that dispatched it. The parent
   can't find what a removed child decided, or what it was still waiting on.
+decision: |
+  Every decision record a child writes is also written, create-only, as a
+  self-contained copy into a reserved area, koto/children/, in its parent
+  or in the nearest reachable session up its chain. The copy is spooled
+  locally before the record commits, so a failed put leaves it owed and
+  blocks the next record rather than going missing. A reader accepts a
+  copy only when the parent's own children pointer names its holder. The
+  removal check keeps a path while any session under it holds an open
+  item or an owed copy, and names the responsible session in its line; a
+  new koto session ensure command writes owed and missing copies before
+  that check runs. The responsible session takes an item on with koto
+  decisions inherit or closes it with koto decisions dismiss, both refused
+  for anyone else or while the child is still deciding. The reserved area
+  follows the coordinator across restarts and outlives a child holding
+  undecided copies. A session with no reachable parent is kept until a
+  person forces its removal.
+rationale: |
+  No storage in the bucket can write a record and its copy atomically, so
+  the design picks the crash window that is never silent: spooling first
+  turns every failure into a recorded debt that the next record, the
+  removal check and ensure all see. Keying copies by the children
+  pointer's own segments makes the membership check one read per child.
+  Two new verbs, rather than new flags on moot, put the responsibility
+  and liveness refusals at write time without changing moot for its
+  existing callers. One shared resolver gives the removal check, the
+  pending list and the verbs the same answer about who decides. Teardown
+  snapshots, owner-facing fallbacks and bulk verbs were rejected because a
+  forced removal or crash would leave nothing, or because each item has to
+  be disposed of on its own, by the session that dispatched the work.
 ---
 
 # DESIGN: Teardown hands a child's decisions to its parent
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
