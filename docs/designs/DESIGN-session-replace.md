@@ -1080,13 +1080,16 @@ answered:
 - **Resolution.** The cloud pull path re-targets from a fence's `place`, or
   the root's last `name_forwarded`, before a batch opens, and calls
   `forget_probe`. Fleet walks from a seat and answer delivery follow it.
+  A place is adopted only after the checks in Security Considerations.
 - **Retention.**
   - `status_of` (`src/session/inventory.rs`) reads a replaced seal as close
     kind `Replaced`, stopped at the seal's `at`.
   - `deletable_keys` keeps the tombstone.
   - Prune and cleanup apply Decision 3's deletion rule to attempts. They
     keep a sealed source's bulk while its successor is pending, and they
-    remove the bulk at each absorbed place once `retention.keep` has passed.
+    remove the bulk at each absorbed place once `retention.keep` has passed. Cleanup
+    deletes an attempt's place only after the checks in Security
+    Considerations.
 - **Index audit and the dashboard** (`src/session/index_audit.rs`,
   `src/session/remote_feed.rs`) recognise a synthetic prefix by the header's
   or summary's `root`, and group by it instead of reading P' as a workspace.
@@ -1290,7 +1293,75 @@ evals run per the repo's skill rules.
 
 ## Security Considerations
 
-Not written yet: a later /design phase replaces this line.
+Replace keeps koto's trust model as it is. Anyone who can write to the
+bucket can already rewrite a session's log, and the owner attestations
+remain the only signed claims. What's new are four reads of bucket objects
+whose contents drive deletion, routing and identity. Each of them needs a
+check, so that a planted object can't reach a session its planter couldn't
+already name.
+
+**Cleanup steered by a planted attempt record.** Cleanup deletes the place
+an attempt record names, so a record naming another session's prefix would
+delete that session. To prevent that:
+
+- P' is never read from the record. It's recomputed from the record's `sid`.
+- A record whose name isn't `<uuid>.json` is ignored.
+- Objects at P' are deleted only when P' holds no log, or holds a pending log
+  whose header names that `sid` and `root = (P, N)`.
+
+`--as` target claims follow the same rules.
+
+**Resolution redirected by a forged fence `place` or forward.** A host
+adopts a new place only when all of these hold:
+
+- the prefix is 16 lowercase hex
+- the header's `session_id` equals the fence's or forward's `by_session_id`
+- its `root` is `(P, N)`
+- its last absorbed entry names the session the fence or forward was read
+  from
+- it isn't pending
+
+#1035's pointer needs the same check, and the two should share it.
+
+**Absorbed ids claimed by a forged header.** Readers accept a body under an
+absorbed id only from the claimant's own areas. When two sessions claim the
+same id, the question index reports both and resolves neither. Attestations
+still verify against the raiser id they sign, so a claim can't forge an
+owner's signature.
+
+**Integrity of parts.** Each part is hashed against the log and the package
+index, and rust-s3's Content-MD5 catches transit corruption. That gives
+integrity, not authenticity. The template comes from this machine's cache,
+or from the bucket only under `--trust-template`, as import does today.
+
+**Permissions.** Replace uses the same operations as import, on the source's
+and the successor's prefixes and on `koto-names/`. It adds no new principal
+and no dependency. DELETE reaches only:
+
+- the run's own attempt record and claim
+- its own place when it loses a race
+- in cleanup, places that pass the checks above
+
+The store guard keeps replace inside the store the session records.
+
+**Data exposure.** The successor copies every context key into a new place
+in the same store, secrets included. Answers other sessions aimed at the
+source are copied too. The data stays under the same access control.
+
+- The kept command-environment record holds variable names and the fixed
+  `PATH`, `HOME` and `XDG_CONFIG_HOME` values, not secret values.
+- Unsigned person answers read as verified only on the replacing host, so
+  trust doesn't spread to hosts that never checked them.
+
+**Residual risk.**
+
+- A planted attempt record at the source's current cut makes import refuse
+  until the source moves on. Import names the record so it can be removed.
+  That's a denial of service a bucket writer could cause in worse ways
+  already.
+- A secret lives in two places until prune removes the source's bulk after
+  `retention.keep`. People who keep secrets in context keys should know that
+  replace copies them.
 
 ## Consequences
 
