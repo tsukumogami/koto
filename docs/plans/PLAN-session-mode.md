@@ -128,7 +128,24 @@ Notes from step 3: the person refusal to replace is the `if person` branch at th
 
 ### Step 5: help names no watcher and the koto-user skill documents the mode
 
-The `koto session anchor correct` help cleanup, a test that scans every help text and output for a watcher name, and the koto-user skill section.
+**Goal**: Nothing koto prints names a watcher tool, and an agent running koto-backed work learns from the koto-user skill what `koto session mode` does, how its answer is decided, and how a workspace connects a watcher to it without koto naming one.
+
+**Acceptance Criteria**:
+
+- [ ] The help for `koto session anchor correct` no longer names any other tool; it describes the caller generically, as a launcher that knows from its own launch record which session dispatched an agent session, and the command's behavior and output are unchanged.
+- [ ] A test walks the whole clap tree and renders every command's long and short help, and fails when any of it contains `niwa` (case-insensitive). It fails today on the `anchor correct` help and passes after the cleanup.
+- [ ] The same test, or a sibling, runs each `koto session mode` subcommand through its success answer and every error code it can exit with (`no_anchor`, `invalid_value`, `other_session`, `person_turn_required`, `store_unreadable`), and finds `niwa` in no stdout or stderr.
+- [ ] The koto-user skill documents the five subcommands (`set`, `launch`, `lease` with `--release`, `activity`, `get` with `--window` and the `--caller-*` flags) with the answer object's fields, the read rule in its order (a person's hand-set mode, a live lease, recent activity, any other record, no record), the error codes with their exit codes, the in-session person set and its refusal check names quoted verbatim from `src/session/person_turn.rs`, and the adapter pattern in generic terms: a workspace-owned command that runs one `get` per question and maps `interactive` and `because` onto its watcher's contract. It names no watcher tool.
+- [ ] koto-author and koto-adhoc are assessed for broken contracts and new surface; any change goes in this step, or the PR description records that neither needs one.
+- [ ] koto-user's `evals.json` gains at least one eval on reading a session's mode (for example: an agent asked whether a session counts as interactive runs `koto session mode get` and reports `because`), and the skill evals run with results for the PR description.
+
+**Check**: `koto session anchor correct --help` prints no `niwa`; the help-scan test passes, and fails when the old sentence is put back. `cargo test --test doc_names` passes over the new skill text. `scripts/run-evals.sh koto-user` grades every eval.
+
+**Dependencies**: Step 4
+
+**Files**: `src/cli/session_anchor.rs`, a help-scan test under `tests/`, `plugins/koto-skills/skills/koto-user/SKILL.md`, `plugins/koto-skills/skills/koto-user/references/command-reference.md`, `plugins/koto-skills/skills/koto-user/references/error-handling.md`, `plugins/koto-skills/skills/koto-user/evals/evals.json`
+
+Notes from step 4: the check names are the `name()` values of `Refusal` in `src/session/person_turn.rs` (record, unreadable, size, format, no_input, sidechain, meta, compact, session, time, stale, not_person). The `Set` help in `src/cli/session_mode.rs` already describes the in-session person set; the skill can follow it and the help scan covers it. `lease`, `lease --release`, `activity`, `launch` and `get` with caller flags are refused inside a session with `other_session` and never read the transcript.
 
 ## Implementation Sequence
 
