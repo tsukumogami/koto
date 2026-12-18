@@ -55,13 +55,13 @@ pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
 pub const PERSON_LIMIT: usize = 20;
 
 pub use koto_session_reader::decisions::questions::{
-    addressed_to, addressees, counts_as_question, destination_kept, destination_ok,
-    gone_question_answer, history_labels, identity, is_lifecycle, is_question, label, label_of,
-    lifecycle_rule, may_pass, meaning_of, need_kind_anomaly, need_kind_of, need_of, options_of,
-    person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of, resolve,
-    sequence_of, settle_basis, standing_kind, unsettleable, verified_held, verified_person,
-    waits_on_session, writer_of, Anomaly, Judged, NeedOption, QuestionHost, RaiserTree, Resolution,
-    Runs, ROUTED_ON_TREE,
+    addressed_to, addressees, counts_as_person, counts_as_person_in, counts_as_question,
+    destination_kept, destination_ok, gone_question_answer, history_labels, identity, is_lifecycle,
+    is_program_answer, is_question, label, label_of, lifecycle_rule, may_pass, meaning_of,
+    need_kind_anomaly, need_kind_of, need_of, options_of, person_handle, person_in_effect,
+    question_of, raised_by, reasons, recipient_of, resolve, sequence_of, settle_basis, settled,
+    settled_by, standing_kind, unsettleable, waits_on_session, writer_of, Anomaly, Judged,
+    NeedOption, QuestionHost, RaiserTree, Resolution, Runs, SettledBy, ROUTED_ON_TREE,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
@@ -280,7 +280,7 @@ pub fn judge_entry(index: &Index, backend: &Backend, body: &DecisionBody) -> Ent
             return lost;
         };
         let governs = same(w, body);
-        return if governs || verified_person(index, backend, body) {
+        return if governs || counts_as_person(index, backend, body) {
             EntryJudgment {
                 counted: true,
                 reason: Some(reasons::QUESTION_GONE),
@@ -750,16 +750,18 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
             "run_mode": answer.authority.run_mode,
             "time": answer.time,
         });
-        if let Some(p) = &answer.prompt {
+        if let Some(p) = answer
+            .prompt
+            .as_ref()
+            .filter(|_| !is_program_answer(answer))
+        {
             answer_json["evidence"] = json!(p.evidence());
             answer_json["attestation"] = super::attest::reading_json(
                 answer,
                 &super::attest::verdict_in(&index, backend, answer),
             );
         }
-        if let Some(reading) = reading_of(&index, backend, answer) {
-            answer_json["reading"] = json!(reading);
-        }
+        super::attest::add_settled(&mut answer_json, &index, backend, answer);
         let mut element = json!({
             "identity": identity(q),
             "session": q.session.name,
@@ -773,24 +775,6 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
         out.push(element);
     }
     (!out.is_empty()).then_some(Value::Array(out))
-}
-
-/// The `reading` a read gives a person's answer on this host, the same
-/// one `show` and `list` give: verified only where this host's note in a
-/// holder's directory lists the answer, or where a trusted key signed its
-/// attestation, and the remote reading otherwise. `None` for an answer
-/// with no prompt, which no person gave.
-fn reading_of(index: &Index, backend: &Backend, answer: &DecisionBody) -> Option<&'static str> {
-    answer.prompt.as_ref()?;
-    let here = index
-        .holders(answer)
-        .iter()
-        .any(|h| super::attest::person_verified(index, backend, h, answer));
-    Some(if here {
-        super::prompt::VERIFIED
-    } else {
-        super::prompt::REMOTE_READING
-    })
 }
 
 /// Add the option `answer` chose and the meaning question `q`'s need gives
@@ -821,7 +805,9 @@ fn add_choice(e: &mut Value, q: &DecisionBody, answer: &DecisionBody) {
 /// lifecycle entry in effect. A closed need adds `closed_at`, the closing
 /// entry's time. An `answered` entry adds its `decider` and, for a
 /// person's answer, the same `reading` [`report`] gives; one that chose an
-/// option adds `option` and `meaning` as [`report`] does. A need no longer
+/// option adds `option` and `meaning` as [`report`] does. The raiser's own
+/// settle by option adds `settled_by`, `option` and `meaning` the same
+/// way, and no `decider`. A need no longer
 /// in effect (reversed or superseded) isn't listed.
 ///
 /// Like [`report`], it reads the local store only: no write, no lock, no
@@ -867,9 +853,17 @@ pub fn raised(backend: &Backend, session: &str) -> Value {
                     e["closed_at"] = json!(closing.time);
                     if closing.kind == "answer" && closing.outcome == "answered" {
                         e["decider"] = json!(closing.decider);
-                        if let Some(reading) = reading_of(&index, backend, closing) {
-                            e["reading"] = json!(reading);
-                        }
+                        super::attest::add_settled(&mut e, &index, backend, closing);
+                        add_choice(&mut e, q, closing);
+                    } else if closing.kind == "answer"
+                        && closing.outcome == "settled"
+                        && subject_str(closing, "option").is_some()
+                    {
+                        // The raiser's own settle by option: who settled,
+                        // and the option and meaning, from the same fields
+                        // a person's answer gives. A free-text settle adds
+                        // neither.
+                        super::attest::add_settled(&mut e, &index, backend, closing);
                         add_choice(&mut e, q, closing);
                     }
                 }
@@ -918,8 +912,8 @@ impl Held {
             Held::Answer => "the answer in effect: the question reads open again",
             Held::PassUp => "a pass-up: the question waits on the addressee it had before it",
             Held::PersonAnswer => {
-                "a person's answer this host verified against its prompt: no other copy of it \
-                 reads verified here"
+                "a person's answer that counts on this host only (verified against its prompt, \
+                 or entered through a program and noted here): no other copy of it counts here"
             }
         }
     }
@@ -954,12 +948,30 @@ pub struct Hold {
 }
 
 impl Hold {
+    /// Whether this is a [`Held::PersonAnswer`] the question's own raiser
+    /// holds: the answer's session id is the question's. Only the program
+    /// route records a person's answer in the raiser itself; every other
+    /// answer sits in the session it was given in.
+    pub fn own_question(&self) -> bool {
+        let sid = |s: &str| s.split('/').next().map(str::to_string);
+        self.held == Held::PersonAnswer
+            && self
+                .answer
+                .as_deref()
+                .is_some_and(|a| sid(a) == sid(&self.identity))
+    }
+
     /// What the session holds, for a message: `it <describe>`, sanitized,
     /// naming the answer of a [`Held::PersonAnswer`].
     pub fn describe(&self) -> String {
         use crate::session::hierarchy::sanitize;
         let identity = sanitize(&self.identity);
         match &self.answer {
+            Some(a) if self.own_question() => format!(
+                "holds the person's answer {}, entered through a program, to its own question \
+                 {identity}",
+                sanitize(a)
+            ),
             Some(a) => format!(
                 "holds the verified person answer {} to the question {identity}",
                 sanitize(a)
@@ -981,19 +993,16 @@ pub fn way_out(holds: &[Hold]) -> &'static str {
 }
 
 /// Whether `b`, read from session directory `holder`, is a person's answer
-/// whose `reading` is `verified` here: an answer aimed at a question that
-/// carries a prompt (only a person's answer does), judged by
-/// its attestation when it carries one and otherwise by
-/// [`standing::verified_in`] for `holder`, the test `koto decisions show`
-/// prints `reading` from.
+/// that counts here: an answer aimed at a question that carries a prompt
+/// (only a person's answer does), judged by its attestation when it carries
+/// one and otherwise by [`standing::verified_in`] for `holder`, the test
+/// `koto decisions show` prints `reading` from; or a program answer this
+/// host's note in `holder` lists ([`counts_as_person_in`]).
 fn person_answer_held(backend: &dyn QuestionHost, holder: &str, b: &DecisionBody) -> bool {
     b.kind == "answer"
         && b.target.is_some()
-        && b.prompt.is_some()
-        && match &b.attestation {
-            Some(_) => backend.attestation_verified(b, None),
-            None => backend.verified_in(holder, b),
-        }
+        && (b.prompt.is_some() || is_program_answer(b))
+        && counts_as_person_in(None, backend, holder, b)
 }
 
 /// A person's answer a session holds whose reading is `verified` here.
@@ -1081,6 +1090,15 @@ pub fn raised_open(index: &Index, runs: &Runs, session: &str) -> Vec<String> {
 /// question reads and whether or not its raiser is in the store. Each is matched by identity,
 /// never by name, so an answer aimed at a removed session's id holds
 /// nothing once that session is gone, whatever now carries its name.
+///
+/// A person's answer a program entered is recorded in the raiser itself
+/// (or the newest session continuing it), the one entry aimed at a
+/// question that sits in the asker's own aimed area and isn't the raiser's
+/// settle or withdrawal. Counted, it holds the raiser as
+/// [`Held::PersonAnswer`] with the raiser as its own `raiser`
+/// ([`Hold::own_question`]): no hold of the holder on itself apart from
+/// that. Uncounted (no note line on this host), it holds nothing, as the
+/// raiser's own entries never do.
 pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
     let mut out: Vec<Hold> = raised_open(index, runs, session)
         .into_iter()
@@ -1120,7 +1138,9 @@ pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
             // effect: an entry that doesn't count, or one outranked by a
             // person's answer, holds nothing. A settle or a withdrawal the
             // raiser recorded in its own directory goes with the question,
-            // so it holds nothing apart from it.
+            // so it holds nothing apart from it. A counted program answer in
+            // the raiser held above as a person's answer; an uncounted one
+            // goes with the raiser like its settles.
             Held::Answer => {
                 b.session.id != q.session.id
                     && index.status(q) == "in-effect"
@@ -1170,6 +1190,10 @@ pub enum TickHold {
 /// store is scanned only when it raised a question, and a host-local note
 /// is read only when it holds an answer carrying a prompt, so a session
 /// with neither pays that read alone.
+///
+/// A raiser holding a counted program answer to its own question keeps it
+/// as [`TickHold::PersonAnswers`] (retention `person_answer`), never as an
+/// open question: the need it answers is closed.
 ///
 /// Only the open asks it raised hold it ([`counts_as_question`]): an open
 /// `action`, `check` or `review` need leaves its raiser's terminal tick as
@@ -1367,6 +1391,13 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
     let each: Vec<String> = holds
         .iter()
         .map(|h| match h.held {
+            // The raiser holding the person's answer to its own question:
+            // there is no other raiser to stay or go.
+            Held::PersonAnswer if h.own_question() => format!(
+                "it {}, which keeps it (removing it would lose {})",
+                h.describe(),
+                h.held.loss()
+            ),
             Held::PersonAnswer => format!(
                 "it {}, which keeps it whether or not its raiser {} stays (removing it would \
                  lose {})",

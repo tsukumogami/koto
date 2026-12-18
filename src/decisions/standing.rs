@@ -661,10 +661,23 @@ impl Index {
                 }
             }
         }
+        let by = super::questions::settled_by(body);
+        let program = by.settled_by == super::questions::settled::PERSON_PROGRAM;
+        if body.kind == "answer" {
+            out["settled_by"] = json!(by.settled_by);
+            if let Some(p) = by.program {
+                out["program"] = json!(p);
+            }
+        }
+        if program {
+            // A program answer reads `program` whether or not this host's
+            // note lists it: `counted` says whether it counts here.
+            out["reading"] = json!(by.reading);
+        }
         if let Some(p) = &body.prompt {
             out["evidence"] = json!(p.evidence());
         }
-        if body.prompt.is_some() {
+        if body.prompt.is_some() && !program {
             // The stored mark reads verified only in the session directory
             // of the host that checked the prompt; a copy that arrived by
             // import or by a pull, or under another name, reads it as a
@@ -1428,6 +1441,7 @@ mod tests {
                 harness: Sourced::observed(""),
                 anchor: Sourced::observed(""),
             },
+            program: None,
         }
     }
 

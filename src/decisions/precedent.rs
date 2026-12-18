@@ -114,7 +114,7 @@ pub fn in_effect<'i>(index: &'i Index, backend: &Backend) -> Vec<Precedent<'i>> 
                     continue;
                 }
                 match questions::answer_in_effect(index, &runs, q) {
-                    Some(w) if questions::verified_person(index, backend, w) => w,
+                    Some(w) if questions::counts_as_person(index, backend, w) => w,
                     _ => continue,
                 }
             }
@@ -176,7 +176,7 @@ pub fn precedent(backend: &Backend, person: &str, at: &str, label: Option<&str>)
         .iter()
         .map(|p| {
             let a = p.answer;
-            json!({
+            let mut v = json!({
                 "identity": p.identity,
                 "label": p.label,
                 "session": a.session.name,
@@ -184,10 +184,11 @@ pub fn precedent(backend: &Backend, person: &str, at: &str, label: Option<&str>)
                 "text": questions::subject_str(a, "text"),
                 "time": a.time,
                 "decider": a.decider,
-                "reading": super::prompt::VERIFIED,
                 "cited": cited.contains(&(a.session.id.clone(), a.id.clone())),
                 "below": run.contains(&a.session.name) || below.contains(&a.session.name),
-            })
+            });
+            super::attest::add_settled(&mut v, &index, backend, a);
+            v
         })
         .collect();
     json!({

@@ -1513,24 +1513,32 @@ fn limits(backend: &Backend, index: &Index, runs: &Runs, open: &[Candidate]) -> 
 fn unverified_answers(index: &Index, backend: &Backend, question: &DecisionBody) -> Value {
     let mut out = Vec::new();
     for a in index.answers_of(&question.session.id, &question.id) {
-        if a.prompt.is_none() || a.outcome != "answered" {
+        let program = questions::is_program_answer(a);
+        if (a.prompt.is_none() && !program) || a.outcome != "answered" {
             continue;
         }
-        let held = index
-            .holders(a)
-            .iter()
-            .any(|h| super::attest::person_verified(index, backend, h, a));
+        let held = if program {
+            questions::counts_as_person(index, backend, a)
+        } else {
+            index
+                .holders(a)
+                .iter()
+                .any(|h| super::attest::person_verified(index, backend, h, a))
+        };
         if held {
             continue;
         }
-        out.push(json!({
+        let mut v = json!({
             "session": a.session.name,
             "id": a.id,
-            "attestation": super::attest::reading_json(
-                a,
-                &super::attest::verdict(backend, a, Some(question)),
-            ),
-        }));
+        });
+        if program {
+            super::attest::add_settled(&mut v, index, backend, a);
+        } else {
+            v["attestation"] =
+                super::attest::reading_json(a, &super::attest::verdict(backend, a, Some(question)));
+        }
+        out.push(v);
     }
     Value::Array(out)
 }

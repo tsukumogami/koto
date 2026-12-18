@@ -569,6 +569,35 @@ pub fn take_marker(
     ))
 }
 
+/// [`take_marker`] for a writer that must not lose to a busy marker: while
+/// another process holds `key`'s marker, wait for it (short sleeps, growing
+/// from 5 to 50 ms) and try again, until `wait` has passed. `Ok(None)` once
+/// it has. Nothing is cited here, so a stale marker is taken over at once.
+///
+/// The program route and the raiser's settle take the `typed-question`
+/// marker this way: the loser of a race then waits, re-checks the need
+/// under the holder's lock, and is refused as closed, rather than told
+/// that another answer is being recorded.
+pub fn wait_marker(
+    koto_home: &Path,
+    key: &str,
+    wait: std::time::Duration,
+) -> std::io::Result<Option<UseMarker>> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut pause = std::time::Duration::from_millis(5);
+    loop {
+        if let Some(m) = take_marker(koto_home, key, || false)? {
+            return Ok(Some(m));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(pause.min(deadline - now));
+        pause = (pause * 2).min(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Check `pointer` for a person's answer recorded by a command running in
 /// harness session `observed`, against the record under `root`, and return
 /// the answer text the call's result holds for the pointer's position.
@@ -968,5 +997,35 @@ mod tests {
             .collect();
         assert!(names.is_empty());
         assert!(take_use(&home, &pointer, || true).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_waiting_taker_gets_the_marker_once_its_holder_drops_it() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("koto");
+        let key = "typed-question s1/000000000001";
+        let held = take_marker(&home, key, || false).unwrap().unwrap();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| wait_marker(&home, key, Duration::from_secs(10)));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!waiter.is_finished(), "the waiter took a held marker");
+            drop(held);
+            let got = waiter.join().unwrap().unwrap();
+            assert!(got.is_some(), "the waiter never got the freed marker");
+        });
+    }
+
+    #[test]
+    fn a_waiting_taker_gives_up_after_its_wait() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("koto");
+        let key = "typed-question s1/000000000002";
+        let _held = take_marker(&home, key, || false).unwrap().unwrap();
+        let start = Instant::now();
+        let got = wait_marker(&home, key, Duration::from_millis(150)).unwrap();
+        assert!(got.is_none());
+        assert!(start.elapsed() >= Duration::from_millis(150));
     }
 }

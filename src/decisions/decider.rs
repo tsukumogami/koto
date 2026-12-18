@@ -21,6 +21,13 @@ pub const RUN_MODE_ENV: &str = "KOTO_RUN_MODE";
 /// The run modes R10 allows.
 pub const RUN_MODES: [&str; 3] = ["attended", "unattended", "unknown"];
 
+/// The agent signal an id-shaped harness session identifier gives
+/// ([`Observed::agent_signal`]).
+pub const SIGNAL_HARNESS: &str = "harness";
+
+/// The agent signal a store-held anchor gives ([`Observed::agent_signal`]).
+pub const SIGNAL_ANCHOR: &str = "anchor";
+
 /// The surfaces a person decision can be entered through.
 pub const SURFACES: [&str; 3] = ["terminal", "forge", "relay"];
 
@@ -89,6 +96,22 @@ impl Observed {
                 .filter(|v| RUN_MODES.contains(&v.as_str())),
         }
     }
+
+    /// koto's one test of whether this call comes from an agent session:
+    /// `harness` when an id-shaped harness session identifier is set,
+    /// else `anchor` when `KOTO_ANCHOR` names an anchor the store holds,
+    /// else `None`. The harness is checked first. `KOTO_AGENT_ID` and
+    /// `KOTO_RUN_MODE` are no signal: they describe an agent, they don't
+    /// establish one.
+    pub fn agent_signal(&self) -> Option<&'static str> {
+        if self.harness.is_some() {
+            Some(SIGNAL_HARNESS)
+        } else if self.anchor.is_some() {
+            Some(SIGNAL_ANCHOR)
+        } else {
+            None
+        }
+    }
 }
 
 /// Resolve the decider for a decision recorded in `session`. Refuses with
@@ -134,7 +157,7 @@ pub fn resolve(
         ));
     }
     let Some(by) = flags.by.as_deref() else {
-        if observed.harness.is_none() && observed.anchor.is_none() {
+        if observed.agent_signal().is_none() {
             return Err(DecisionError::new(
                 codes::DECIDER_MISSING,
                 format!(
@@ -200,6 +223,9 @@ pub fn resolve(
         surface,
         link: flags.link.clone(),
         entering,
+        // Only the program route names a program; a decider resolved from
+        // the shared flags never carries one.
+        program: None,
     })
 }
 
@@ -300,6 +326,58 @@ mod tests {
             anchor: anchor.map(str::to_string),
             ..Observed::default()
         }
+    }
+
+    #[test]
+    fn the_agent_signal_is_the_harness_first_then_the_anchor() {
+        assert_eq!(observed(None, None).agent_signal(), None);
+        assert_eq!(
+            observed(Some("abc-1"), None).agent_signal(),
+            Some("harness")
+        );
+        assert_eq!(
+            observed(None, Some("anchor-1")).agent_signal(),
+            Some("anchor")
+        );
+        assert_eq!(
+            observed(Some("abc-1"), Some("anchor-1")).agent_signal(),
+            Some("harness")
+        );
+    }
+
+    #[test]
+    fn an_agent_id_and_a_run_mode_alone_are_no_agent_signal() {
+        let o = Observed {
+            agent: Some("agent-7".to_string()),
+            run_mode: Some("unattended".to_string()),
+            ..Observed::default()
+        };
+        assert_eq!(o.agent_signal(), None);
+        let err = resolve("w", &Flags::default(), &o).unwrap_err();
+        assert_eq!(err.code, codes::DECIDER_MISSING);
+    }
+
+    #[test]
+    fn a_person_decider_entered_without_a_program_carries_none() {
+        let flags = Flags {
+            by: Some("person:dana".to_string()),
+            surface: Some("terminal".to_string()),
+            ..Flags::default()
+        };
+        let json =
+            serde_json::to_value(resolve("w", &flags, &observed(None, None)).unwrap()).unwrap();
+        assert!(json.get("program").is_none(), "{json}");
+    }
+
+    #[test]
+    fn the_shared_surface_flag_refuses_the_program_surface() {
+        let flags = Flags {
+            by: Some("person:dana".to_string()),
+            surface: Some(koto_session_reader::decisions::decider::PROGRAM_SURFACE.to_string()),
+            ..Flags::default()
+        };
+        let err = resolve("w", &flags, &observed(None, None)).unwrap_err();
+        assert_eq!(err.code, codes::INVALID_DECISION);
     }
 
     #[test]

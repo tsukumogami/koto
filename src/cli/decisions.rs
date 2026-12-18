@@ -1574,15 +1574,45 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
 }
 
 /// The flags `answer` takes beyond the question's session and id.
+///
+/// `--option` goes with one of the two routes that pick an option for a
+/// person, `--typed` or `--program` (one at a time, through the
+/// `option_route` group), or with the raiser's own `--outcome settled`;
+/// `handle_answer` refuses it anywhere else as a usage error.
 #[derive(Args, Debug, Clone, Default)]
+#[command(group(
+    clap::ArgGroup::new("option_route")
+        .args(["typed", "program"])
+        .multiple(false)
+))]
 pub struct AnswerArgs {
     /// The session the answer is given in. The answer is recorded there,
-    /// never in the question's session
-    #[arg(long = "in", value_name = "SESSION", required = true)]
-    pub in_session: String,
-    /// The answer. A session's answer and a settle need it; a person's
-    /// answer takes its text from the question prompt's result and ignores
-    /// this; a withdrawal may leave it out
+    /// never in the question's session. Not given with --program, whose
+    /// answer is recorded in the raiser
+    #[arg(
+        long = "in",
+        value_name = "SESSION",
+        required_unless_present = "program"
+    )]
+    pub in_session: Option<String>,
+    /// The program a person used to answer a need with options, with --by
+    /// person:<handle> and --option: the person's answer, recorded in the
+    /// raiser (or the newest session continuing it). Refused for a caller
+    /// koto reads as an agent session
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "option",
+        conflicts_with_all = [
+            "prompt", "typed", "in_session", "text", "outcome", "digest", "words",
+            "words_file", "agent", "run_mode", "basis", "evidence", "reason", "tool_call",
+        ]
+    )]
+    pub program: Option<String>,
+    /// The answer. A session's answer and a settle need it, except a settle
+    /// by --option, whose text is the option's label; a person's answer takes
+    /// its text from the question prompt's result and ignores this; a
+    /// withdrawal may leave it out
     #[arg(long)]
     pub text: Option<String>,
     /// answered (the default), or, recorded --in the question's raiser or a
@@ -1590,7 +1620,8 @@ pub struct AnswerArgs {
     /// --basis or --evidence the question accepts)
     #[arg(long, default_value = "answered")]
     pub outcome: String,
-    /// Who answered: session, or person:<handle> with --prompt or --typed
+    /// Who answered: session, or person:<handle> with --prompt, --typed or
+    /// --program
     #[arg(long)]
     pub by: Option<String>,
     /// The question prompt a person answered, as <harness session id>/<call
@@ -1608,14 +1639,10 @@ pub struct AnswerArgs {
     /// With --typed, the SHA-256 of the turn's typed text, as sha256:<hex>
     #[arg(long, value_name = "sha256:HEX", requires = "typed")]
     pub digest: Option<String>,
-    /// With --typed, the question's option the person's typed reply picks,
-    /// exactly as the option is labelled
-    #[arg(
-        long,
-        value_name = "LABEL",
-        requires = "typed",
-        conflicts_with = "words"
-    )]
+    /// With --typed or --program, the question's option the person picks,
+    /// exactly as the option is labelled; with --outcome settled, the option
+    /// the raiser settles its own need by
+    #[arg(long, value_name = "LABEL", conflicts_with_all = ["words", "text"])]
     pub option: Option<String>,
     /// With --typed, the person's own words: the turn's whole typed text,
     /// compared with whitespace normalized
@@ -1677,7 +1704,9 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             &DecisionError::invalid("session", "the question's session isn't a session name"),
         );
     }
-    let answerer = args.in_session.clone();
+    // clap requires --in whenever --program is absent, and the program
+    // route never reaches this handler (`handle_program_answer`).
+    let answerer = args.in_session.clone().unwrap_or_default();
     let outcome = args.outcome.clone();
     let closing_own = outcome == "settled" || outcome == "withdrawn";
     if !closing_own && outcome != "answered" {
@@ -1694,6 +1723,18 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                 "an answer is recorded in the session it is given in, never in the asker's",
             ),
         );
+    }
+    // `--option` picks an option for a person through `--typed` (the
+    // program route never reaches this handler), or is the raiser's own
+    // settle by option. Anywhere else it is a usage error, as clap reports
+    // one, since clap can't tie a flag to another flag's value.
+    if args.option.is_some() && args.typed.is_none() && outcome != "settled" {
+        clap::Error::raw(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "--option goes with --typed or --program, the routes that pick an option for a \
+             person, or with --outcome settled, the raiser's own settle by option\n",
+        )
+        .exit();
     }
     let person = args.by.as_deref().is_some_and(|b| b.starts_with("person:"));
     if closing_own && person {
@@ -1791,9 +1832,15 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         (None, _) if typed.is_some() => Some("-".to_string()),
         (None, Some(t)) => Some(t.clone()),
         (None, None) if outcome == "withdrawn" => None,
+        // A settle by option records the option's label as its text, as
+        // every answer that picks an option does.
+        (None, None) if outcome == "settled" && args.option.is_some() => args.option.clone(),
         (None, None) if outcome == "settled" => refuse(
             COMMAND,
-            &DecisionError::invalid("text", "a settle needs --text"),
+            &DecisionError::invalid(
+                "text",
+                "a settle needs --text, or --option on a need with options",
+            ),
         ),
         (None, None) => refuse(
             COMMAND,
@@ -1937,58 +1984,55 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         );
     }
     // A need with options is settled by option only: free text can't say
-    // which meaning the person chose. Refused before any evidence is read,
-    // so nothing is written and the need stays open.
+    // which meaning was chosen. Refused before any evidence is read, so
+    // nothing is written and the need stays open. An option given here (a
+    // typed reply's, or the raiser's settle's) is checked and copied onto
+    // the answer now.
     let need_options = crate::decisions::questions::options_of(&question);
-    if let Some(options) = &need_options {
-        let labels = || {
-            options
-                .iter()
-                .map(|o| format!("'{}'", o.label))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let free_text = if args.words.is_some() {
-            Some("--words")
-        } else if args.words_file.is_some() {
-            Some("--words-file")
-        } else if !person && outcome == "answered" {
-            Some("a session's --text")
-        } else {
-            None
-        };
-        if let Some(how) = free_text {
-            refuse(
-                COMMAND,
-                &DecisionError::invalid(
-                    "option",
-                    format!(
-                        "decision {id} in '{name}' is a need with options, settled by option \
-                         only, so {how} answer isn't taken: a person picks one of {} through \
-                         --prompt or --typed with --option",
-                        labels()
-                    ),
-                ),
-            );
-        }
-        if let Some(o) = &args.option {
-            if !options.iter().any(|x| &x.label == o) {
+    match &need_options {
+        Some(options) => {
+            let free_text = if args.words.is_some() {
+                Some("a --words answer")
+            } else if args.words_file.is_some() {
+                Some("a --words-file answer")
+            } else if !person && outcome == "answered" {
+                Some("a session's --text answer")
+            } else if outcome == "settled" && args.option.is_none() {
+                Some("a settle's --text")
+            } else {
+                None
+            };
+            if let Some(how) = free_text {
                 refuse(
                     COMMAND,
                     &DecisionError::invalid(
                         "option",
                         format!(
-                            "decision {id} in '{name}' offers no option '{}'; it offers {}",
-                            o.chars()
-                                .filter(|c| !c.is_control())
-                                .take(64)
-                                .collect::<String>(),
-                            labels()
+                            "decision {id} in '{name}' is a need with options, settled by \
+                             option only, so {how} isn't taken: a person picks one of {} through \
+                             --prompt or --typed with --option, and its raiser settles it with \
+                             --outcome settled --option",
+                            option_labels(options)
                         ),
                     ),
                 );
             }
+            if let Some(o) = &args.option {
+                choose_option(&mut subject, &question, options, o)
+                    .unwrap_or_else(|e| refuse(COMMAND, &e));
+            }
         }
+        None if outcome == "settled" && args.option.is_some() => refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "option",
+                format!(
+                    "decision {id} in '{name}' is a need with no options, so it isn't settled by \
+                     option: settle it with --text"
+                ),
+            ),
+        ),
+        None => {}
     }
     // The question's label rides on every answer recorded for it, copied
     // from the question and never from the caller, so the precedent read
@@ -2018,11 +2062,13 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         backend, &index, &question, &answerer, &outcome, person, &basis, &evidence,
     );
     if typed.is_some() {
-        if let Err(e) = check_typed_open(
+        if let Err(e) = check_person_open(
             backend,
             &index,
             &question,
             args.by.as_deref().unwrap_or_default(),
+            "typed",
+            "a typed reply",
         ) {
             refuse(COMMAND, &e);
         }
@@ -2188,33 +2234,16 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // A person's answer to a need with options records the option it chose
     // and the meaning the need gives it, copied from the need: no flag sets
     // the meaning. `text` stays the label, so earlier readers see what they
-    // always saw.
+    // always saw. A prompt answer's option is known only now, from the
+    // prompt's result.
     if let (Some(options), Some(_)) = (&need_options, &verified) {
         let chosen = subject
             .get("text")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let Some(o) = options.iter().find(|o| o.label == chosen) else {
-            refuse(
-                COMMAND,
-                &DecisionError::invalid(
-                    "option",
-                    format!(
-                        "the person's reply isn't one of the options decision {id} in '{name}' \
-                         offers, and a need with options is settled by option only"
-                    ),
-                ),
-            );
-        };
-        subject.insert(
-            "option".to_string(),
-            serde_json::Value::String(o.label.clone()),
-        );
-        subject.insert(
-            "meaning".to_string(),
-            serde_json::Value::String(o.meaning.clone()),
-        );
+        choose_option(&mut subject, &question, options, &chosen)
+            .unwrap_or_else(|e| refuse(COMMAND, &e));
     }
     standing::settle(backend, &answerer);
     let stamp = standing::stamp(backend, &answerer).unwrap_or_else(|e| refuse(COMMAND, &e));
@@ -2265,49 +2294,31 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             ),
         }
     });
-    // One typed answer per question at a time on this host, whatever
-    // session it is recorded in: the question is checked open again under
-    // this marker and the answering session's lock, so of two typed replies
-    // racing on one question the second finds it closed. The marker is freed
-    // once the write is done.
-    let typed_marker = typed.as_ref().map(|t| {
-        let key = format!(
-            "typed-question {}",
-            crate::decisions::questions::identity(&question)
-        );
-        let taken = koto_home
-            .as_deref()
-            .ok_or_else(|| std::io::Error::other("the koto root can't be resolved"))
-            .and_then(|home| prompt::take_marker(home, &key, || false));
-        match taken {
-            Ok(Some(m)) => m,
-            Ok(None) => refuse(
-                COMMAND,
-                &DecisionError {
-                    code: codes::PROMPT_UNVERIFIED,
-                    field: Some("typed".to_string()),
-                    message: format!(
-                        "another typed answer to decision {id} in '{name}' is being recorded on \
-                         this host now, so {} isn't recorded; read the question again",
-                        t.display()
-                    ),
-                    lock_held: None,
-                },
-            ),
-            Err(e) => refuse(
-                COMMAND,
-                &DecisionError {
-                    code: codes::PROMPT_UNVERIFIED,
-                    field: Some("typed".to_string()),
-                    message: format!(
-                        "koto couldn't hold decision {id} in '{name}' for one typed answer on \
-                         this host, so it can't rule out a second racing it: {e}"
-                    ),
-                    lock_held: None,
-                },
-            ),
+    // One answer per question at a time on this host, whatever session it
+    // is recorded in: a typed answer takes the need's `typed-question`
+    // marker, waiting for it as the program route and the raiser's settle
+    // do, and checks the question open again under it and the answering
+    // session's lock. The loser of a race with another typed reply, a
+    // settle or a program's answer is then refused as closed, never told
+    // that another answer is being recorded. The marker is freed once the
+    // write is done.
+    let typed_marker = typed
+        .as_ref()
+        .map(|_| wait_question_marker(COMMAND, &question));
+    // A settle, a withdrawal, and a prompt answer to a need with options,
+    // take the same marker the same way, so each re-checks the need under
+    // the marker and this session's lock, and the loser of a race with the
+    // route (or with a typed answer) reads it closed. A typed answer already
+    // holds the marker.
+    let recheck = match outcome.as_str() {
+        "settled" => Some("a settle"),
+        "withdrawn" => Some("a withdrawal"),
+        "answered" if pointer.is_some() && need_options.is_some() => {
+            Some("a person's later answer")
         }
-    });
+        _ => None,
+    };
+    let need_marker = recheck.map(|_| wait_question_marker(COMMAND, &question));
     // This host checked the prompt: note it outside the synced files,
     // sealed to this host and this answer, so only this host's copy of the
     // session reads the mark verified. The note goes in before the answer is
@@ -2366,12 +2377,20 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             if cited {
                 return Err(typed::Check::Reused.error(&t.display()));
             }
-            check_typed_open(
+            check_person_open(
                 backend,
                 &index,
                 &question,
                 args.by.as_deref().unwrap_or_default(),
+                "typed",
+                "a typed reply",
             )?;
+        }
+        if let Some(what) = recheck {
+            let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
+            if let Some(e) = closed_now(backend, &index, &question, what) {
+                return Err(e);
+            }
         }
         let time = crate::engine::types::now_iso8601();
         let (attestation, unsigned) = match (&signing, &verified) {
@@ -2452,6 +2471,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         m.keep();
     }
     drop(typed_marker);
+    drop(need_marker);
     if let Some(e) = note_error {
         eprintln!(
             "warning: the answer is recorded, but this host couldn't note that it checked \
@@ -2465,14 +2485,428 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         ring_asker(backend, name);
     }
 
-    super::write_contract::emit_value(&serde_json::json!({
+    let mut out = serde_json::json!({
         "v": FORMAT_VERSION,
         "session": answerer,
         "id": written.id,
         "status": "in-effect",
         "question": crate::decisions::questions::identity(&question),
-        "decision": written,
-    }));
+    });
+    // A settle by option says which option and meaning it recorded, as the
+    // program route's output does; every other answer's shape is unchanged.
+    if outcome == "settled" {
+        for field in ["option", "meaning"] {
+            if let Some(v) = written.subject.get(field) {
+                out[field] = v.clone();
+            }
+        }
+    }
+    out["decision"] = serde_json::to_value(&written)?;
+    super::write_contract::emit_value(&out);
+    Ok(())
+}
+
+/// The labels of `options`, quoted, for a refusal's message.
+fn option_labels(options: &[crate::decisions::questions::NeedOption]) -> String {
+    options
+        .iter()
+        .map(|o| format!("'{}'", o.label))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The one option check every route that picks an option runs: a person's
+/// prompt or typed answer, the program route, and the raiser's settle by
+/// option. `label` must be one of need `question`'s `options` byte for
+/// byte (a label in another case or with a trailing space is not the
+/// option the need offers), or the answer is refused on field `option`.
+/// The option and the meaning the need gives it are copied onto `subject`:
+/// no flag sets the meaning.
+fn choose_option(
+    subject: &mut std::collections::BTreeMap<String, serde_json::Value>,
+    question: &DecisionBody,
+    options: &[crate::decisions::questions::NeedOption],
+    label: &str,
+) -> Result<crate::decisions::questions::NeedOption, DecisionError> {
+    let Some(o) = options.iter().find(|o| o.label == label) else {
+        return Err(DecisionError::invalid(
+            "option",
+            format!(
+                "decision {} in '{}' offers no option '{}'; it offers {}",
+                question.id,
+                question.session.name,
+                label
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect::<String>(),
+                option_labels(options)
+            ),
+        ));
+    };
+    subject.insert(
+        "option".to_string(),
+        serde_json::Value::String(o.label.clone()),
+    );
+    subject.insert(
+        "meaning".to_string(),
+        serde_json::Value::String(o.meaning.clone()),
+    );
+    Ok(o.clone())
+}
+
+/// How long the program route, the raiser's settle and withdrawal, and a
+/// typed answer wait for a need's `typed-question` marker that another
+/// writer holds.
+const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A debug-build seam naming a directory: a writer about to wait on a
+/// need's `typed-question` marker first creates a file there named after
+/// its process id. A race test holds the marker itself, starts both
+/// writers, and releases it once both files exist, so both are past every
+/// check made before the marker and only the re-check under it can refuse
+/// the loser. A release build never reads it.
+const MARKER_ARRIVED_ENV: &str = "KOTO_TEST_MARKER_ARRIVED";
+
+/// Take need `question`'s `typed-question <identity>` marker, waiting for
+/// one another writer holds ([`prompt::wait_marker`]). A wait that runs out,
+/// or a marker that can't be taken, refuses with `decision_write_failed`
+/// (exit 3): never as closed, since the need wasn't read under it.
+fn wait_question_marker(command: &str, question: &DecisionBody) -> prompt::UseMarker {
+    let identity = crate::decisions::questions::identity(question);
+    let key = format!("typed-question {identity}");
+    if cfg!(debug_assertions) {
+        if let Some(dir) = std::env::var_os(MARKER_ARRIVED_ENV) {
+            let _ = std::fs::write(
+                std::path::Path::new(&dir).join(std::process::id().to_string()),
+                b"",
+            );
+        }
+    }
+    let taken = crate::koto_home::koto_home()
+        .ok_or_else(|| std::io::Error::other("the koto root can't be resolved"))
+        .and_then(|home| prompt::wait_marker(&home, &key, MARKER_WAIT));
+    let why = match taken {
+        Ok(Some(m)) => return m,
+        Ok(None) => format!(
+            "another answer to the need {identity} was still being recorded on this host after \
+             {} seconds; nothing was written, so run the command again",
+            MARKER_WAIT.as_secs()
+        ),
+        Err(e) => format!(
+            "koto couldn't hold the need {identity} for one answer on this host, so it can't \
+             rule out a second racing it; nothing was written: {e}"
+        ),
+    };
+    refuse(command, &DecisionError::new("decision_write_failed", why))
+}
+
+/// The refusal of `--program` for a caller koto reads as an agent session,
+/// on field `signal` ([`Observed::agent_signal`]). It names the two routes
+/// open to that caller and no environment variable.
+fn agent_caller_refusal(signal: &str) -> DecisionError {
+    let what = if signal == decider::SIGNAL_HARNESS {
+        "this call carries a harness session identifier"
+    } else {
+        "this call runs under an anchor this store holds"
+    };
+    DecisionError::invalid(
+        signal,
+        format!(
+            "{what}, so koto reads it as an agent session, and --program is a person's choice \
+             entered through a program, never an agent's: an agent records a person's answer \
+             through the person-answer route (--by person:<handle> with --prompt or --typed), \
+             or, as the need's raiser, its own settle (--in <raiser> --outcome settled)"
+        ),
+    )
+}
+
+/// `koto decisions answer <raiser> <id> --by person:<handle> --program
+/// <name> --option <label>`: a person's choice of one of a need's options,
+/// entered for them by the program `name` with no agent signal, recorded as
+/// an `answered` answer by a person decider with surface `program` in the
+/// raiser's aimed area, or its newest successor's when a supersede fence
+/// stands in front of the raiser.
+///
+/// The order is fixed: the agent-caller test first, before anything is
+/// read from the store; then the name; then `--by`, the id and the raiser;
+/// then the need (open, waiting on that person, its options, the label
+/// byte for byte). The write takes the need's `typed-question` marker, then
+/// the holder's lock, re-checks under them that nothing closed the need,
+/// and appends this host's note line before it publishes the answer: an
+/// unnoted program answer never counts. Nothing is read from the caller's
+/// environment past the agent test, so the record is the same whoever
+/// raised the need and whatever the program's process carries.
+pub fn handle_program_answer(
+    backend: &Backend,
+    name: &str,
+    id: &str,
+    args: AnswerArgs,
+) -> Result<()> {
+    use crate::decisions::questions;
+    const COMMAND: &str = "decisions answer";
+    let program = args.program.clone().unwrap_or_default();
+
+    // 1. The agent-caller test, before any other check.
+    let observed = Observed::from_env(backend);
+    if let Some(signal) = observed.agent_signal() {
+        refuse(COMMAND, &agent_caller_refusal(signal));
+    }
+    // 2. The program's name.
+    body::check_program_name(&program).unwrap_or_else(|e| refuse(COMMAND, &e));
+    // 3. The person.
+    let by = args.by.clone().unwrap_or_default();
+    let Some(handle) = by.strip_prefix("person:") else {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "by",
+                "--program enters a person's answer: pass --by person:<handle>, the person the \
+                 need waits on",
+            ),
+        );
+    };
+    decider::check_handle("by", handle).unwrap_or_else(|e| refuse(COMMAND, &e));
+    let label = args.option.clone().unwrap_or_default();
+    // 4. The id and the raiser.
+    if !crate::decisions::is_decision_id(id) {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "id",
+                format!(
+                    "'{id}' isn't a decision id: {} digits",
+                    crate::decisions::ID_WIDTH
+                ),
+            ),
+        );
+    }
+    if crate::discover::validate_workflow_name(name).is_err() {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid("session", "the question's session isn't a session name"),
+        );
+    }
+    super::refuse_if_unlocated(backend, name, COMMAND);
+    require_session(backend, name, COMMAND);
+
+    // The need.
+    let entries = crate::decisions::read::read_session_with(backend, name, false);
+    let found = entries.iter().find(|e| match e {
+        Entry::Decision(b) => b.id == id,
+        Entry::Unreadable { id: Some(i), .. } => i == id,
+        Entry::Unreadable { id: None, .. } => false,
+    });
+    let question = match found {
+        None => refuse(
+            COMMAND,
+            &DecisionError::new(
+                codes::DECISION_NOT_FOUND,
+                format!("'{name}' holds no decision {id}"),
+            ),
+        ),
+        Some(Entry::Unreadable { reason, .. }) => refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "id",
+                format!("decision {id} in '{name}' can't be read: {reason}"),
+            ),
+        ),
+        Some(Entry::Decision(b)) => (**b).clone(),
+    };
+    if question.kind != "escalate" || !questions::is_question(&question) {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "id",
+                format!("decision {id} in '{name}' isn't a need koto answers"),
+            ),
+        );
+    }
+    // 5. The holder, and the need open and waiting on this person, the
+    // recipient checked before the options: a need waiting on a session
+    // (which never carries options) is refused on `by`.
+    let holder = crate::engine::supersede_chain::newest_member(backend.local_base_dir(), name)
+        .unwrap_or_else(|| name.to_string());
+    if holder != name {
+        super::refuse_if_unlocated(backend, &holder, COMMAND);
+        require_session(backend, &holder, COMMAND);
+    }
+    super::refuse_if_superseded(backend, &holder, COMMAND);
+    let sid = question.session.id.clone();
+    let check_open = || -> Result<(), DecisionError> {
+        let index = answer_index(backend, name, &sid, &holder, &[]);
+        let status = index.status(&question);
+        if status != "in-effect" {
+            return Err(DecisionError::invalid(
+                "id",
+                format!(
+                    "decision {id} in '{name}' reads '{status}', and only a need in effect is \
+                     answered"
+                ),
+            ));
+        }
+        check_person_open(backend, &index, &question, &by, "by", "a program's answer")
+    };
+    check_open().unwrap_or_else(|e| refuse(COMMAND, &e));
+
+    // 6. Its options, and the label among them.
+    let Some(options) = questions::options_of(&question) else {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "option",
+                format!(
+                    "decision {id} in '{name}' is a need with no options, and a program answers \
+                     a need only by one of its options"
+                ),
+            ),
+        );
+    };
+    // Byte for byte, through the one option check every route runs; the
+    // option and its meaning join the answer's subject below.
+    let mut picked = std::collections::BTreeMap::new();
+    let chosen = choose_option(&mut picked, &question, &options, &label)
+        .unwrap_or_else(|e| refuse(COMMAND, &e));
+
+    // 7. The answer. Its text is the label, as the prompt and typed routes
+    // store it, so an older reader sees the label.
+    let req = Request {
+        kind: "answer".to_string(),
+        outcome: "answered".to_string(),
+        subject: vec![
+            ("session".to_string(), name.to_string()),
+            ("id".to_string(), id.to_string()),
+            ("text".to_string(), label.clone()),
+        ],
+        basis: Vec::new(),
+        evidence: Vec::new(),
+        reason: None,
+        tool_call: None,
+        need: None,
+    };
+    let mut subject = body::validate(&req).unwrap_or_else(|e| refuse(COMMAND, &e));
+    subject.extend(picked);
+    if let Some(l) = questions::label_of(&question) {
+        subject.insert(
+            "label".to_string(),
+            serde_json::Value::String(l.to_string()),
+        );
+    }
+    // The decider and authority come from the arguments alone: no entering
+    // session, harness or anchor (none acted), no dispatcher and no run
+    // mode the caller's environment could set.
+    let decider = decider::Decider::Person {
+        handle: decider::Sourced::handed(handle),
+        surface: koto_session_reader::decisions::decider::PROGRAM_SURFACE.to_string(),
+        link: None,
+        entering: decider::Entering {
+            session: decider::Sourced::observed(""),
+            harness: decider::Sourced::observed(""),
+            anchor: decider::Sourced::observed(""),
+        },
+        program: Some(program.clone()),
+    };
+    let authority = decider::authority(
+        backend,
+        &decider,
+        None,
+        None,
+        decider::Sourced::observed("unknown"),
+    );
+    let chain = chain::snapshot(backend, &holder);
+    let written_by = crate::decisions::route::writer_anchor(backend, &holder);
+    standing::settle(backend, &holder);
+    let stamp = standing::stamp(backend, &holder).unwrap_or_else(|e| refuse(COMMAND, &e));
+    let target = Target {
+        name: name.to_string(),
+        id: sid.clone(),
+        decision: id.to_string(),
+    };
+    let Some(koto_home) = crate::koto_home::koto_home() else {
+        refuse(
+            COMMAND,
+            &DecisionError::new(
+                "decision_write_failed",
+                "the koto root can't be resolved, so this host can't note the answer",
+            ),
+        );
+    };
+
+    // 8. The marker, then the holder's lock; the need re-checked under
+    // both. The note goes in before the answer is published, and a note
+    // that fails publishes nothing: an unnoted program answer would never
+    // count here, and would stand in the way of the retry.
+    let marker = wait_question_marker(COMMAND, &question);
+    let holder_dir = backend.session_dir(&holder);
+    let mut note = |b: &DecisionBody| -> Result<(), DecisionError> {
+        prompt::note_verified_here(&koto_home, &holder_dir, &holder, b).map_err(|e| {
+            DecisionError::new(
+                "decision_write_failed",
+                format!(
+                    "this host couldn't note the program's answer, so nothing was written: {e}"
+                ),
+            )
+        })
+    };
+    let build = |aid: &str| {
+        check_open()?;
+        Ok(DecisionBody {
+            v: FORMAT_VERSION,
+            id: aid.to_string(),
+            session: stamp.session.clone(),
+            time: crate::engine::types::now_iso8601(),
+            state: stamp.state.clone(),
+            log_seq: stamp.log_seq,
+            kind: "answer".to_string(),
+            outcome: "answered".to_string(),
+            subject,
+            decider: decider.clone(),
+            authority,
+            chain,
+            basis: Vec::new(),
+            evidence: Vec::new(),
+            reason: None,
+            tool_call: None,
+            target: Some(target.clone()),
+            standing: None,
+            path: None,
+            compensating: None,
+            replacement: None,
+            refusal: None,
+            prompt: None,
+            attestation: None,
+            unsigned: None,
+            written_by: Some(written_by.clone()),
+        })
+    };
+    let written = store::write_in_with(
+        backend,
+        &holder,
+        &Area::Aimed(target.id.clone()),
+        build,
+        &mut note,
+    )
+    .unwrap_or_else(|e| refuse(COMMAND, &e));
+    drop(marker);
+
+    // 9. Ring the raiser and its newest successor; never fails the command.
+    ring_asker(backend, name);
+
+    // 10. The success shape, settled-by from the shared read.
+    let index = answer_index(backend, name, &sid, &holder, &[]);
+    let mut out = serde_json::json!({
+        "v": FORMAT_VERSION,
+        "session": holder,
+        "id": written.id,
+        "status": "in-effect",
+        "question": questions::identity(&question),
+        "option": chosen.label,
+        "meaning": chosen.meaning,
+    });
+    attest::add_settled(&mut out, &index, backend, &written);
+    out["decision"] = serde_json::to_value(&written)?;
+    super::write_contract::emit_value(&out);
     Ok(())
 }
 
@@ -2611,6 +3045,14 @@ fn check_closing(
     let (name, id) = (&question.session.name, &question.id);
     let closing_own = outcome != "answered";
     if !closing_own && person {
+        // One settlement per need with options: once one counts here, a
+        // person's later prompt or typed answer is refused as closed. A
+        // plain question keeps the replacement rule (`person_in_effect`).
+        if questions::options_of(question).is_some() {
+            if let Some(e) = closed_now(backend, index, question, "a person's later answer") {
+                refuse(COMMAND, &e);
+            }
+        }
         return;
     }
     let runs = questions::Runs::new(backend);
@@ -2707,40 +3149,65 @@ fn check_closing(
     }
 }
 
-/// Refuse a person's typed answer unless the question is open now and
-/// waits on the person `by` names: a typed reply answers the question put
-/// to that person, never one already closed or passed to someone else.
-fn check_typed_open(
+/// The closed-need refusal, on field `id`, when `question` has an entry in
+/// effect as `index` reads it: `what` (for the message) can't answer it.
+/// Its one owner: [`check_person_open`], the re-checks made under a need's
+/// marker and the later-answer check all refuse a closed need through it.
+fn closed_now(
+    backend: &Backend,
+    index: &Index,
+    question: &DecisionBody,
+    what: &str,
+) -> Option<DecisionError> {
+    use crate::decisions::questions;
+    let runs = questions::Runs::new(backend);
+    let c = questions::resolve(index, &runs, question).in_effect?;
+    Some(DecisionError::invalid(
+        "id",
+        format!(
+            "decision {} in '{}' is already closed ({}): entry in effect {}:{}, so {what} can't \
+             answer it",
+            question.id, question.session.name, c.outcome, c.session.name, c.id
+        ),
+    ))
+}
+
+/// Refuse a person's answer (`what`, for the message) unless the question
+/// is open now and waits on the person `by` names: a typed reply or a
+/// program's answer answers the question put to that person, never one
+/// already closed or passed to someone else. A closed question is refused
+/// on field `id`; one waiting on anyone else on `field`.
+fn check_person_open(
     backend: &Backend,
     index: &Index,
     question: &DecisionBody,
     by: &str,
+    field: &str,
+    what: &str,
 ) -> Result<(), DecisionError> {
     use crate::decisions::body::Recipient;
     use crate::decisions::questions;
     let (name, id) = (&question.session.name, &question.id);
+    if let Some(e) = closed_now(backend, index, question, what) {
+        return Err(e);
+    }
     let runs = questions::Runs::new(backend);
     let resolution = questions::resolve(index, &runs, question);
-    if let Some(c) = resolution.in_effect {
-        return Err(DecisionError::invalid(
-            "id",
-            format!(
-                "decision {id} in '{name}' is already closed ({}): entry in effect {}:{}, so \
-                     a typed reply can't answer it",
-                c.outcome, c.session.name, c.id
-            ),
-        ));
-    }
     let waits_on_by = matches!(
         resolution.current(),
         Some(Recipient::Person(h)) if by.strip_prefix("person:") == Some(h.as_str())
     );
     if !waits_on_by {
+        let whose = if field == "typed" {
+            format!("a reply {by} typed")
+        } else {
+            format!("{what} for {by}")
+        };
         return Err(DecisionError::invalid(
-            "typed",
+            field,
             format!(
-                "decision {id} in '{name}' doesn't wait on {by} now ({}), so a reply {by} typed \
-                 can't answer it",
+                "decision {id} in '{name}' doesn't wait on {by} now ({}), so {whose} can't \
+                 answer it",
                 questions::history_labels(index, &runs, question).join(" -> ")
             ),
         ));

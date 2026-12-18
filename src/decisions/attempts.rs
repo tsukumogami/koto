@@ -245,7 +245,7 @@ fn governing_person_answer<'i>(
     question: &DecisionBody,
 ) -> Option<&'i DecisionBody> {
     questions::answer_in_effect(index, runs, question)
-        .filter(|a| questions::verified_person(index, backend, a))
+        .filter(|a| questions::counts_as_person(index, backend, a))
 }
 
 /// `reversals` is the index whose `status` the response prints beside the
@@ -277,18 +277,19 @@ fn review_with(
         .collect();
     for q in &live {
         if let Some(a) = governing_person_answer(backend, index, &runs, q) {
+            let mut answer = json!({
+                "session": a.session.name,
+                "id": a.id,
+                "text": subject_str(a, "text"),
+                "decider": a.decider,
+                "run_mode": a.authority.run_mode,
+                "time": a.time,
+            });
+            super::attest::add_settled(&mut answer, index, backend, a);
             return json!({
                 "state": "reviewed",
                 "question": questions::identity(q),
-                "answer": {
-                    "session": a.session.name,
-                    "id": a.id,
-                    "text": subject_str(a, "text"),
-                    "decider": a.decider,
-                    "reading": super::prompt::VERIFIED,
-                    "run_mode": a.authority.run_mode,
-                    "time": a.time,
-                },
+                "answer": answer,
             });
         }
     }

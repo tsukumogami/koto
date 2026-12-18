@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 /// The longest handle or check name stored, in bytes.
 pub const MAX_HANDLE_BYTES: usize = 256;
 
+/// The surface of a person's answer entered through a program acting for
+/// them. Only the program route writes it; the shared `--surface` flag
+/// refuses it.
+pub const PROGRAM_SURFACE: &str = "program";
+
 /// Where an identity value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -84,6 +89,11 @@ pub enum Decider {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link: Option<String>,
         entering: Entering,
+        /// The program that entered the person's answer for them, present
+        /// only with surface [`PROGRAM_SURFACE`]. Absent from the body when
+        /// unset, so a person decider without one reads as it always has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program: Option<String>,
     },
     Check {
         name: Sourced,
@@ -168,4 +178,68 @@ pub fn handle_ok(value: &str) -> bool {
     !(value.trim().is_empty()
         || value.len() > MAX_HANDLE_BYTES
         || value.chars().any(char::is_control))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A person decider as every koto before the program route wrote it.
+    const PERSON: &str = r#"{"kind":"person","handle":{"value":"dana","source":"handed"},"surface":"terminal","entering":{"session":{"value":"w","source":"observed"},"harness":{"value":"","source":"observed"},"anchor":{"value":"","source":"observed"}}}"#;
+
+    /// A person decider entered through a program.
+    const PROGRAM: &str = r#"{"kind":"person","handle":{"value":"dana","source":"handed"},"surface":"program","entering":{"session":{"value":"w","source":"observed"},"harness":{"value":"","source":"observed"},"anchor":{"value":"","source":"observed"}},"program":"owner-app"}"#;
+
+    /// The previous release's decider shape: no `program` field and no
+    /// `deny_unknown_fields`, as that reader parses a body.
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "lowercase")]
+    enum OldDecider {
+        Session {
+            session: Sourced,
+        },
+        Person {
+            handle: Sourced,
+            surface: String,
+            #[serde(default)]
+            link: Option<String>,
+            entering: Entering,
+        },
+        Check {
+            name: Sourced,
+        },
+    }
+
+    #[test]
+    fn a_person_decider_without_a_program_serializes_as_it_always_has() {
+        let d: Decider = serde_json::from_str(PERSON).unwrap();
+        assert!(matches!(&d, Decider::Person { program: None, .. }));
+        assert_eq!(serde_json::to_string(&d).unwrap(), PERSON);
+    }
+
+    #[test]
+    fn a_program_decider_round_trips_its_surface_and_program() {
+        let d: Decider = serde_json::from_str(PROGRAM).unwrap();
+        let Decider::Person {
+            surface, program, ..
+        } = &d
+        else {
+            panic!("not a person: {d:?}");
+        };
+        assert_eq!(surface, PROGRAM_SURFACE);
+        assert_eq!(program.as_deref(), Some("owner-app"));
+        assert_eq!(serde_json::to_string(&d).unwrap(), PROGRAM);
+        let again: Decider = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(again, d);
+    }
+
+    #[test]
+    fn the_previous_reader_parses_a_program_decider() {
+        let old: OldDecider = serde_json::from_str(PROGRAM).unwrap();
+        let OldDecider::Person { surface, .. } = old else {
+            panic!("not read as a person");
+        };
+        assert_eq!(surface, PROGRAM_SURFACE);
+    }
 }
