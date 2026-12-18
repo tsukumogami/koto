@@ -1456,6 +1456,11 @@ pub struct WaitRecorded {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_session: Option<String>,
     pub activity_hook: crate::waits::ActivityHook,
+    /// The host program that promised to end the wait, recorded with
+    /// `activity_hook: host` (`koto wait set --ended-by-host`). Absent on
+    /// every other wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<String>,
 }
 
 /// The payload of a [`WAIT_ENDED`] event. Additive, and degrades like

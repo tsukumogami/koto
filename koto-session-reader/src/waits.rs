@@ -83,14 +83,37 @@ pub enum WaitSource {
     State(String),
 }
 
-/// Whether the harness's tool-call hook was seen running for the session
-/// that recorded the wait. A reader treats an `unseen` wait as "can't tell"
-/// for `armed`: nothing is known to end it when the session works.
+/// What is known to end the wait when the session goes back to work.
+///
+/// A reader trusts `armed` and each need's `blocking` only on a `seen` or a
+/// `host` wait ([`ActivityHook::trusted`]), and treats an `unseen` wait as
+/// "can't tell".
+///
+/// A reader must be on a release that knows `host` to trust a host wait.
+/// An older one can't parse the `wait_recorded` event at all and lands it
+/// in `Unknown`, so it sees no wait in effect and reads the session as
+/// `none-declared`, not armed, rather than as "can't tell".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ActivityHook {
+    /// The harness's tool-call hook was seen running for the session that
+    /// recorded the wait, so the hook ends it when the session works.
     Seen,
+    /// Nothing is known to end the wait when the session works.
     Unseen,
+    /// The host program the record names in `ended_by` promised to end the
+    /// wait before it sends the session back to work. It can't see a person
+    /// typing into the session directly, so such a wait can read armed while
+    /// the session works, until the program's next pass clears it.
+    Host,
+}
+
+impl ActivityHook {
+    /// Whether a reader can trust `armed` and `blocking` on a wait carrying
+    /// this value: `seen` and `host` yes, `unseen` no.
+    pub fn trusted(self) -> bool {
+        matches!(self, ActivityHook::Seen | ActivityHook::Host)
+    }
 }
 
 /// Why a wait ended.
@@ -270,7 +293,8 @@ pub struct OpenNeed {
 /// stops naming it, or ends for any reason, `activity` included, leaves it
 /// non-blocking. On a wait whose `activity_hook` is `unseen`, a reader
 /// treats `blocking` as "can't tell" (R32), as it does `armed`: nothing is
-/// known to end the wait when the session goes back to work.
+/// known to end the wait when the session goes back to work. On a `seen` or
+/// `host` wait it trusts `blocking` ([`ActivityHook::trusted`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadNeed {
     pub identity: String,
@@ -298,6 +322,10 @@ pub struct ReadWait {
     /// didn't know it.
     pub harness_session: Option<String>,
     pub activity_hook: ActivityHook,
+    /// The host program that promised to end the wait, set only on a
+    /// `host` wait; left out of the read otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<String>,
     pub items: Vec<ReadItem>,
     pub ended_at: Option<String>,
     pub ended_reason: Option<WaitEndReason>,
@@ -310,7 +338,9 @@ pub struct ReadWait {
 /// never recorded one.
 ///
 /// A reader treats a wait whose `activity_hook` is `unseen` as "can't tell"
-/// for `armed`, never as a trusted armed stop.
+/// for `armed`, never as a trusted armed stop. A `seen` or `host` wait's
+/// `armed` is trusted ([`ActivityHook::trusted`]); a `host` wait names the
+/// program it trusted in `ended_by`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WaitRead {
     pub v: u32,
@@ -627,6 +657,18 @@ fn millis_since_epoch(now: std::time::SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+/// The `activity_hook` and `ended_by` the read reports for `record`. A
+/// `host` wait counts only with a program named to end it, so one recorded
+/// with no `ended_by` (koto never writes one) reads `unseen`. `ended_by` is
+/// reported only on a `host` wait.
+fn attested(record: &crate::engine::types::WaitRecorded) -> (ActivityHook, Option<String>) {
+    match (record.activity_hook, &record.ended_by) {
+        (ActivityHook::Host, Some(by)) if !by.is_empty() => (ActivityHook::Host, Some(by.clone())),
+        (ActivityHook::Host, _) => (ActivityHook::Unseen, None),
+        (hook, _) => (hook, None),
+    }
+}
+
 /// Read `session`'s wait from its whole log, asking `lookups` about the
 /// sessions and needs its items name and the needs the session raised, and
 /// comparing `time` items to `now`. `dialog_need` is left unset.
@@ -673,6 +715,7 @@ pub fn read(
         Some(end) => (Some(end.at.clone()), Some(end.reason)),
         None => (None, None),
     };
+    let (activity_hook, ended_by) = attested(current.record);
     Ok(WaitRead {
         v: READ_VERSION,
         session: session.to_string(),
@@ -685,7 +728,8 @@ pub fn read(
             source: current.record.source.clone(),
             recorded_at: current.recorded_at.to_string(),
             harness_session: current.record.harness_session.clone(),
-            activity_hook: current.record.activity_hook,
+            activity_hook,
+            ended_by,
             items,
             ended_at,
             ended_reason,
@@ -723,6 +767,7 @@ mod tests {
             items,
             harness_session: None,
             activity_hook: ActivityHook::Unseen,
+            ended_by: None,
         })
     }
 
@@ -985,6 +1030,7 @@ mod tests {
                 items: vec![],
                 harness_session: Some("h1".into()),
                 activity_hook: ActivityHook::Seen,
+                ended_by: None,
             }),
         );
         let line = serde_json::to_string(&state).unwrap();
@@ -1396,5 +1442,124 @@ mod tests {
             {"kind": "event", "event": "e", "signal": {"kind": "task", "id": "t"}}
         ]);
         assert_eq!(reason_of(items), (true, ArmedReason::Task));
+    }
+
+    // Host-attested waits (koto#1028) ------------------------------------
+
+    /// A wait naming the open need, parsed from its log form with `extra`
+    /// fields set on the payload.
+    fn need_wait_line(extra: serde_json::Value) -> Event {
+        let mut payload = serde_json::json!({
+            "wait_id": "w-1", "source": "declared",
+            "items": [{"kind": "need", "needs": [OPEN]}],
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let line = serde_json::json!({
+            "seq": 1, "timestamp": "2026-12-17T20:40:01Z",
+            "type": "wait_recorded", "payload": payload,
+        });
+        serde_json::from_value(line).unwrap()
+    }
+
+    fn read_one(e: Event) -> serde_json::Value {
+        let r = read("wf", &[e], &FIXED, std::time::SystemTime::now()).unwrap();
+        serde_json::to_value(r).unwrap()
+    }
+
+    #[test]
+    fn waits_only_seen_and_host_are_trusted() {
+        assert!(ActivityHook::Seen.trusted());
+        assert!(ActivityHook::Host.trusted());
+        assert!(!ActivityHook::Unseen.trusted());
+    }
+
+    #[test]
+    fn waits_a_host_wait_reads_host_armed_blocking_and_names_its_program() {
+        let e = need_wait_line(serde_json::json!({"activity_hook": "host", "ended_by": "niwa"}));
+        assert!(matches!(&e.payload, EventPayload::WaitRecorded(r)
+            if r.activity_hook == ActivityHook::Host && r.ended_by.as_deref() == Some("niwa")));
+        let r = read_one(e);
+        assert_eq!(r["wait"]["activity_hook"], "host", "{r}");
+        assert_eq!(r["wait"]["ended_by"], "niwa", "{r}");
+        assert_eq!(r["armed"], true, "{r}");
+        assert_eq!(r["reason"], "koto", "{r}");
+        assert_eq!(r["needs"][0]["blocking"], true, "{r}");
+    }
+
+    #[test]
+    fn waits_a_host_wait_still_ends_at_the_sessions_next_activity() {
+        let host = need_wait_line(serde_json::json!({"activity_hook": "host", "ended_by": "niwa"}));
+        let r = read(
+            "wf",
+            &[host, event(2, evidence())],
+            &FIXED,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!((r.armed, r.reason), (false, ArmedReason::NoneDeclared));
+        let wait = r.wait.unwrap();
+        assert_eq!(wait.ended_reason, Some(WaitEndReason::Activity));
+        assert_eq!(wait.activity_hook, ActivityHook::Host);
+        assert!(!r.needs[0].blocking);
+    }
+
+    #[test]
+    fn waits_a_host_wait_naming_no_program_reads_unseen() {
+        for extra in [
+            serde_json::json!({"activity_hook": "host"}),
+            serde_json::json!({"activity_hook": "host", "ended_by": ""}),
+        ] {
+            let r = read_one(need_wait_line(extra));
+            assert_eq!(r["wait"]["activity_hook"], "unseen", "{r}");
+            assert!(r["wait"].get("ended_by").is_none(), "{r}");
+        }
+    }
+
+    #[test]
+    fn waits_ended_by_on_a_wait_that_is_not_host_is_not_reported() {
+        let r = read_one(need_wait_line(
+            serde_json::json!({"activity_hook": "seen", "ended_by": "niwa"}),
+        ));
+        assert_eq!(r["wait"]["activity_hook"], "seen", "{r}");
+        assert!(r["wait"].get("ended_by").is_none(), "{r}");
+    }
+
+    /// A log written before host waits (no `ended_by` anywhere) reads
+    /// exactly as it did: `unseen` is still "can't tell", the marks are
+    /// computed as before, and the read gains no key.
+    #[test]
+    fn waits_a_log_from_before_host_waits_reads_as_before() {
+        let r = read_one(need_wait_line(
+            serde_json::json!({"activity_hook": "unseen"}),
+        ));
+        let wait = r["wait"].as_object().unwrap();
+        let keys: std::collections::BTreeSet<&str> = wait.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from([
+                "id",
+                "source",
+                "recorded_at",
+                "harness_session",
+                "activity_hook",
+                "items",
+                "ended_at",
+                "ended_reason"
+            ]),
+            "{r}"
+        );
+        assert_eq!(r["wait"]["activity_hook"], "unseen");
+        assert_eq!(r["armed"], true, "{r}");
+        assert_eq!(r["needs"][0]["blocking"], true, "{r}");
+        let hook: ActivityHook =
+            serde_json::from_value(r["wait"]["activity_hook"].clone()).unwrap();
+        assert!(!hook.trusted(), "unseen still means can't tell");
+        // The record itself round-trips without gaining `ended_by`.
+        let e = need_wait_line(serde_json::json!({"activity_hook": "unseen"}));
+        let back = serde_json::to_value(&e).unwrap();
+        assert!(back["payload"].get("ended_by").is_none(), "{back}");
     }
 }

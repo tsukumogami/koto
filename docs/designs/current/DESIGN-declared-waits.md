@@ -265,6 +265,27 @@ a `touch` still in flight end the wait that the call it answers (a `koto
 next` entering a marked state) has just recorded. Either way the hook makes one file-system call per tool call (R30).
 A reader treats `unseen` as "can't tell" for armed and for blocking.
 
+**Host attestation
+([koto#1028](https://github.com/tsukumogami/koto/issues/1028)).** A session
+that runs no koto hook, started and resumed by a host program, can only ever
+record `unseen`. When that program is the only thing that sends the session
+back to work, it can take over ending the wait: `koto wait set
+--ended-by-host <program>` records `activity_hook: host` with `ended_by:
+<program>`, and the program promises to end the wait (`clear`, or a new
+`set`) before or as it resumes the session. A reader trusts `host` as it
+trusts `seen`. The promise sits in the record, so every reader gives the same
+answer without knowing how the session was launched. The flag is refused
+whenever `KOTO_ANCHOR` is set, since a session with its own hook records
+`seen`. A `host` record naming no program reads `unseen`. The derived
+`activity` end still applies on top. The bound: the program can only end the
+wait before turns it sends itself, so a person typing into the session
+directly leaves a host wait reading armed until the program's next pass
+clears it. The record carries the program's name, not its pass interval:
+koto can't check an interval, a reader would trust the wait the same way
+whatever it said, and the number would go stale if the program's
+configuration changed while the wait stood. The program documents its own
+bound.
+
 #### Alternatives Considered
 
 - **A once-per-session stamp compared to `recorded_at` at read time.** It
@@ -625,7 +646,7 @@ needs, into the JSON a person or a program reads.
 ### Components
 
 - **Event types**, in `koto-session-reader/src/engine/types.rs`:
-  - `WaitRecorded { wait_id, source: Declared | State(name), items: Vec<WaitItem>, harness_session: Option<String>, activity_hook: Seen | Unseen }`
+  - `WaitRecorded { wait_id, source: Declared | State(name), items: Vec<WaitItem>, harness_session: Option<String>, activity_hook: Seen | Unseen | Host, ended_by: Option<String> }`
   - `WaitEnded { wait_id, reason: Replaced | Cleared | Transition | SessionEnded | Activity }`
 
   Each needs a variant, a `pub const` name, a `type_name()` arm and a

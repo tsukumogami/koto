@@ -725,7 +725,7 @@ It still carries the `directive` and `expects` of the state it was cancelled in,
 Declared waits: what a stopped session is waiting for, and whether something is armed to wake it. A wait is two kinds of event on the session's own log, `wait_recorded` and `wait_ended`, so it travels with the session and an older koto skips them.
 
 ```bash
-koto wait set <name> --items <json | @file>
+koto wait set <name> --items <json | @file> [--ended-by-host <program>]
 koto wait clear <name>
 koto wait show <name> [--format v1] [--dialog-text <text | @file>]
 koto wait show --harness-session <id> [--format v1] [--dialog-text <text | @file>]
@@ -751,6 +751,10 @@ A wait in effect is ended first with `wait_ended{replaced}`. Under `KOTO_ANCHOR`
 
 **Declare last.** The plugin's tool-call hook ends the wait (`activity`) on the session's next tool call, unless that call is a single inert koto command (`koto wait`, `koto status`, `koto context get`/`exists`/`list`, the `koto decisions` and `koto session` reads) or the harness's question tool. So an agent runs `koto wait set` as the last command before it stops. A session's own koto writes (evidence, a transition, a context write outside `koto/`) end the wait too, with nothing extra written: the read derives the end from the log.
 
+**A host program ending the wait itself.** A session that runs no koto hook, such as one a host program starts and resumes in a container, records `activity_hook: unseen`, which readers treat as "can't tell". When the program that starts and resumes the session takes over ending its wait, it records the wait from the host with `--ended-by-host <program>`. The record carries `activity_hook: host` and `ended_by: <program>`, and readers trust its `armed` and `blocking` as they do a `seen` wait's. In return the program must end the wait (`koto wait clear`, or a new `koto wait set`) before or as it sends the session back to work. The session's own koto writes still end it as `activity`. `<program>` is 1 to 64 ASCII letters, digits, `.`, `_` or `-` (else exit 2, `invalid_ended_by`). The flag is refused whenever `KOTO_ANCHOR` is set, exit 2 with `ended_by_host_under_anchor` and nothing written, because a session with its own hook records `seen` the normal way.
+
+The program can only end the wait before turns it sends itself. If a person types into the session directly, the wait stays in effect until the program's next pass sees the session working and clears it, so a host wait can read armed while the session works, for up to that program's pass interval. The record doesn't carry the interval: koto can't check it, a reader trusts the wait the same way whatever it is, and the program's documentation is where its bound belongs. `ended_by` names the program, so a reader can say whose promise it trusted.
+
 #### wait clear
 
 Ends the wait in effect with `wait_ended{cleared}` and removes its flag file. With no wait in effect it writes nothing and exits 0.
@@ -769,12 +773,14 @@ Prints the read. `set` and `clear` print it too, after their write.
 
 `armed` and `reason` sit at the top level whether or not a wait exists. Armed reasons, in the order that breaks a tie: `koto` (an unmet `session` or `need` item koto will ring for), `task`, `schedule`, `watcher` (an unmet item with that signal; a `task` item counts as `task`), `owner` (a `next-instruction` item). Unarmed: `none-declared` (no wait in effect), `no-signal` (unmet items, nothing armed), `all-met`. `wait` is `null` only when nothing was ever recorded; after an end it stays, with `ended_at` and `ended_reason` (`replaced`, `cleared`, `transition`, `session-ended`, `activity`). `source` is `declared`, or `{"state": "<state>"}` for a template state's `wait:` marker. A `session` item whose session was cleaned up reads `met: true` with `note: "gone"`; one whose standing can't be read reads `"unknown"` and arms nothing.
 
-`activity_hook` is `seen` when the hook stamped this harness session within the last 60 seconds of the record, else `unseen`. A reader treats an `unseen` wait as "can't tell" for `armed` and for every `blocking`.
+`activity_hook` is `seen` when the hook stamped this harness session within the last 60 seconds of the record, `host` when a host program recorded the wait with `--ended-by-host`, else `unseen`. A `host` wait also carries `ended_by`, the program's name; no other wait has the field. A reader trusts `armed` and every `blocking` on a `seen` or `host` wait, and treats an `unseen` wait, or any value it doesn't know, as "can't tell".
 
 `needs` lists the open typed needs the session's run raised, each `blocking` while the wait in effect names it in a `need` item, with its `dialog_tag`.
 
 - `--harness-session <id>` reads the wait the harness session with that id recorded last, through the pointer on `anchor-<id>`. A root anchor with no pointer reads `none-declared` with `session: null`.
 - `--dialog-text <text | @file>` adds `dialog_need`: the identity of the first blocking need whose `dialog_tag` the text carries, else `null`. The text is capped at 64 KiB (over it: exit 2, `invalid_dialog_text`), searched only for the tags, and neither stored nor printed.
+
+The read stays at `"v": 1` with host waits: `host` is a new value of `activity_hook` and `ended_by` a new field that appears only beside it, so a reader that trusts only the values it knows (`seen`) stays correct, and a log with no host wait reads exactly as before.
 
 A read that can't answer prints `{"v":1,"error":{"code":"<code>","message":"..."}}` and exits non-zero: `unknown_session` or `no_anchor` (1), `store_unreadable` (3). A `set` or `clear` that couldn't append exits 3 with `write_failed`. When the append landed and only the read after it failed, `set` and `clear` exit 0 and print `{"v":1,"written":"recorded"|"ended","error":{"code":"store_unreadable","message":"..."}}`. A reader treats any error object, any non-zero exit and any `v` it doesn't know as "can't tell".
 
