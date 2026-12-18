@@ -114,9 +114,6 @@ pub struct PruneArgs<'a> {
     pub confirm_short_retention: bool,
     /// Marker mode: the source workspace whose migration markers to judge.
     pub migrated_from: Option<&'a str>,
-    /// Marker mode: `--source-retired`, accepted but no longer deciding
-    /// removal; a run that passes it reports it `ignored`.
-    pub source_retired: bool,
     /// Marker mode: `session.cloud.marker_retain_days` when a config file
     /// sets it, which no longer decides removal either; `None` when unset.
     pub marker_retain_days: Option<u64>,
@@ -864,9 +861,6 @@ fn refuse_short_retention(
 pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
     if args.migrated_from.is_some() {
         return markers::handle(backend, &args);
-    }
-    if args.source_retired {
-        usage("--source-retired applies to migration markers; pass it with --migrated-from");
     }
     let filtered = args.execution_dir.is_some() || args.older_than.is_some() || args.all;
     if args.plan.is_some() && !args.apply {

@@ -385,7 +385,7 @@ fn a_successor_outside_the_path_releases_it_through_the_index_too() {
     let instance = env.dir("ws/instance");
     let elsewhere = env.dir("ws/other");
     env.init("v1", &instance);
-    env.init_with("v2", &elsewhere, &["--continues", "v1"]);
+    env.init_with("v2", &elsewhere, &["--continues", "v1", "--supersede"]);
     std::thread::sleep(std::time::Duration::from_millis(2300));
     env.rebuild();
     let with_index = env.needed(&instance);
@@ -1031,17 +1031,13 @@ fn a_continues_link_appends_its_row_and_releases_the_path_without_a_rebuild() {
     let instance = env.dir("ws/instance");
     let elsewhere = env.dir("ws/other");
     env.init("pred", &instance);
-    env.init("succ", &elsewhere);
     settle();
     env.rebuild();
     assert!(env.rows_of("continues").is_empty());
     let held = env.needed(&instance);
     assert_eq!(held.code, 1);
 
-    env.ok(
-        &elsewhere,
-        &["session", "link", "succ", "--continues", "pred"],
-    );
+    env.init_with("succ", &elsewhere, &["--continues", "pred", "--supersede"]);
     let rows = env.rows_of("continues");
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["holder"], "succ");
@@ -1060,11 +1056,7 @@ fn a_store_with_no_index_gets_none_from_a_writer() {
     let instance = env.dir("ws/instance");
     let elsewhere = env.dir("ws/other");
     env.init("pred", &instance);
-    env.init("succ", &elsewhere);
-    env.ok(
-        &elsewhere,
-        &["session", "link", "succ", "--continues", "pred"],
-    );
+    env.init_with("succ", &elsewhere, &["--continues", "pred", "--supersede"]);
     assert!(!env.index().exists());
     assert!(!env.lock().exists());
 }
@@ -1355,7 +1347,6 @@ fn a_link_whose_row_was_not_written_leaves_the_holder_read_not_vouched() {
     let instance = env.dir("ws/instance");
     let elsewhere = env.dir("ws/other");
     env.init("pred", &instance);
-    env.init("succ", &elsewhere);
     env.init("bystander", &env.dir("ws/third"));
     settle();
     env.rebuild();
@@ -1367,7 +1358,15 @@ fn a_link_whose_row_was_not_written_leaves_the_holder_read_not_vouched() {
     let out = env
         .cmd(&elsewhere)
         .env("KOTO_TEST_PATH_INDEX_SKIP_LINEAGE_ROWS", "1")
-        .args(["session", "link", "succ", "--continues", "pred"])
+        .args([
+            "init",
+            "succ",
+            "--template",
+            env.template.to_str().unwrap(),
+            "--continues",
+            "pred",
+            "--supersede",
+        ])
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", out);
@@ -1375,8 +1374,9 @@ fn a_link_whose_row_was_not_written_leaves_the_holder_read_not_vouched() {
 
     // The holder is no longer vouched for, so `needed` reads it and finds
     // the relation, as the exact scan does.
+    // The holder was created after the rebuild, so it has no witness.
     let status = env.status();
-    assert_eq!(status["sessions"]["witness_differs"], 1, "{status}");
+    assert_eq!(status["sessions"]["no_witness"], 1, "{status}");
     let (with_index, _) = env.same_as_scan(&instance);
     assert_eq!(with_index.code, 0, "{}", with_index.line());
 
@@ -1385,11 +1385,11 @@ fn a_link_whose_row_was_not_written_leaves_the_holder_read_not_vouched() {
     settle();
     env.set_clock(Duration::from_secs(660), false);
     env.tick("bystander", &env.dir("ws/third"));
-    // The holder is witnessed again (the tick moved only the bystander).
+    // The holder is witnessed now (the tick moved only the bystander).
     let witnesses = env.rows_of("witness");
     assert_eq!(
         witnesses.iter().filter(|r| r["name"] == "succ").count(),
-        2,
+        1,
         "{witnesses:?}"
     );
     let rows = env.rows_of("continues");

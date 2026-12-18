@@ -16,17 +16,16 @@ pub mod disputes;
 pub mod init_child;
 pub mod init_entry;
 #[cfg(unix)]
-mod init_replace;
 pub mod init_supersede;
 pub(crate) mod move_aside;
 pub mod next;
 pub mod next_types;
+pub(crate) mod old_forms;
 pub mod overrides;
 pub mod owner;
 #[cfg(unix)]
 pub mod pool;
 pub mod read_error;
-mod rebind_whole;
 pub mod request;
 pub mod retry;
 pub mod review;
@@ -169,6 +168,24 @@ pub enum Command {
         json: bool,
     },
 
+    /// List the old command forms this host has run, and what ran each.
+    ///
+    /// Some forms still work but are due to be removed once nothing runs
+    /// them: `init --supersede`, `--expect-state` and `--carry`, `session
+    /// import`, `session link --adopted-by`, `session anchor correct` and
+    /// `session chain`. Each run of one appends a line to
+    /// `<koto root>/_old_forms.jsonl` naming the forms, the time, the koto
+    /// version, the directory and what ran koto: the parent process's
+    /// command line and whether it looks like a script, an agent's command
+    /// or a person's. This prints each form with its count, its last run
+    /// and its callers. Reads only; exits 3 when the file can't be read.
+    #[command(name = "old-forms")]
+    OldForms {
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Initialize a new workflow from a template
     Init {
         /// Workflow name
@@ -243,28 +260,14 @@ pub enum Command {
         #[arg(long = "dispatched-by", value_name = "NAME")]
         dispatched_by: Option<String>,
 
-        /// Record that this session continues session PRED, its
-        /// predecessor: a continues relation in the new, attached or
-        /// replacement session's own context, written before the command
-        /// reports the session, as `koto session link --continues` writes
-        /// it. The relation keeps PRED from every removal by rule while
-        /// this session, or a session continuing it, is pinned, alive or
-        /// within its own retention. PRED is checked before anything is
-        /// written: a name that fails the session-name rule or is this
-        /// session's own, a name with no session, and an anchor or close
-        /// record exit 2.
-        #[arg(long = "continues", value_name = "PRED")]
+        /// With --supersede, the session PRED this session takes over and
+        /// continues: a continues relation in this session's own context,
+        /// written before the command reports it. PRED is checked before
+        /// anything is written: a name that fails the session-name rule or is
+        /// this session's own, a name with no session, and an anchor or close
+        /// record exit 2. Requires --supersede.
+        #[arg(long = "continues", value_name = "PRED", requires = "supersede")]
         continues: Option<String>,
-
-        /// The workspace PRED lives in: its absolute path or its workspace
-        /// id (16 lowercase hex digits). Defaults to this session's own
-        /// workspace.
-        #[arg(
-            long = "continues-from",
-            value_name = "WORKSPACE",
-            requires = "continues"
-        )]
-        continues_from: Option<String>,
 
         /// Take PRED's work over: fence PRED, then open this session
         /// continuing it. The fence is a `session_superseded` event
@@ -302,35 +305,6 @@ pub enum Command {
         /// written) unless PRED is in state STATE.
         #[arg(long = "expect-state", value_name = "STATE", requires = "supersede")]
         expect_state: Option<String>,
-
-        /// Restart OLD's work as this new session, and close OLD: it is
-        /// cancelled, naming this session, and fenced so nothing drives it
-        /// again, in one write to its log after this session is created.
-        /// This session records OLD in its `koto/replaces` key and neither
-        /// continues OLD nor carries anything from it. Not the same as
-        /// --replace-terminal, which reuses a finished session's own name.
-        /// OLD's tick.lock is taken first (see --wait), so a tick of OLD in
-        /// flight finishes before anything is written. Can't be used with
-        /// --continues, --supersede, --carry, --expect-state, --parent,
-        /// --from-stdin, --vars-file, --attach-live, --replace-terminal or
-        /// --koto-leg. Refusals before the lock write nothing; running the
-        /// same command again finishes an interrupted run, or changes
-        /// nothing.
-        #[arg(long = "replaces", value_name = "OLD")]
-        replaces: Option<String>,
-
-        /// With --replaces, ask for OLD's tick.lock once and, when a tick
-        /// holds it, close OLD anyway, reporting `tick_in_flight: true`;
-        /// only the fence then holds that tick's later writes off. For a
-        /// tick that can't be stopped. Can't be used with --wait.
-        #[arg(long, requires = "replaces", conflicts_with = "wait")]
-        abandon_tick: bool,
-
-        /// With --replaces, how long to wait for a tick of OLD in flight to
-        /// return, in seconds (default 10). Still held then refuses
-        /// `session_busy`, exit 1, nothing written; 0 refuses at once.
-        #[arg(long, value_name = "SECS", requires = "replaces")]
-        wait: Option<u64>,
 
         /// Directory this session's commands run in (its execution
         /// anchor). Defaults to the directory `koto init` is run in,
@@ -701,20 +675,16 @@ pub enum ConfigCommand {
 
 #[derive(Subcommand)]
 pub enum SessionCommand {
-    /// Start a child session under `--parent`.
+    /// Start a child session under `--parent` that awaits agent dispatch.
     ///
-    /// Decision 1's request-store authoring surface: the spawning
-    /// subagent calls `koto session start --parent <p>` and either
-    /// (a) provides `--needs-agent` plus the full
-    /// `--role` / `--template` / `--inputs` companion set to enqueue
-    /// a dispatch request on the new child, or (b) leaves all four
-    /// off to start a plain child session whose header carries no
-    /// dispatch-request marker.
+    /// The spawning subagent calls `koto session start <name> --parent <p>
+    /// --needs-agent` with the full `--role` / `--template` / `--inputs`
+    /// companion set, which enqueues a dispatch request on the new child.
+    /// A plain child session, with no dispatch request, is opened with
+    /// `koto init <name> --parent <p>`.
     ///
-    /// Companion-flag contract (enforced at parse time):
-    ///   --needs-agent set → --role + --template + --inputs ALL required.
-    ///   Any of --role/--template/--inputs/--coordinator-of-record
-    ///     present without --needs-agent → reject naming --needs-agent.
+    /// Companion-flag contract (enforced at parse time): --needs-agent
+    /// requires --role, --template and --inputs.
     Start {
         /// Name of the new child session.
         name: String,
@@ -725,8 +695,9 @@ pub enum SessionCommand {
         parent: String,
 
         /// Mark this session as awaiting agent dispatch
-        /// (writes `needs_agent = true` to the header).
-        #[arg(long = "needs-agent")]
+        /// (writes `needs_agent = true` to the header). Required: a plain
+        /// child session is opened with `koto init --parent`.
+        #[arg(long = "needs-agent", required = true)]
         needs_agent: bool,
 
         /// Role identifier the assigning coordinator should match
@@ -854,8 +825,8 @@ pub enum SessionCommand {
     /// `koto session hierarchy`), its `chain/parent` context key is malformed
     /// (d), it is bound to a request leg still waiting (e), or, under the
     /// cloud backend, its remote copy may be newer (g). A session's name
-    /// keeps nothing. A session a later session continues (`koto
-    /// session link --continues`) is kept while that session, or one
+    /// keeps nothing. A session a later session continues (`koto init
+    /// --continues --supersede`, `koto session import`) is kept while that session, or one
     /// continuing it, is pinned, alive or within its own retention (r), with
     /// `kept_by_relation` and `relation_keepers` naming each keeper. A
     /// failed removal, or a sessions directory that can't be read, exits 3;
@@ -870,8 +841,8 @@ pub enum SessionCommand {
     /// session after it, still running, pinned or inside its retention
     /// keeps it, reason `relation`); removal deletes everything under the
     /// old session's prefix, the marker last.
-    /// `session.cloud.marker_retain_days` and `--source-retired` no longer
-    /// decide removal: a run that sets either lists it under `ignored`.
+    /// `session.cloud.marker_retain_days` no longer decides removal: a run
+    /// that sets it lists it under `ignored`.
     Prune {
         /// Only sessions whose execution directory is this directory or lies
         /// under it. Filters narrow the candidates only: a session outside
@@ -913,11 +884,6 @@ pub enum SessionCommand {
         /// `--older-than` or `--all`.
         #[arg(long = "migrated-from", value_name = "WORKSPACE")]
         migrated_from: Option<String>,
-
-        /// With `--migrated-from`: accepted for older scripts, but no longer
-        /// decides removal; the run reports it under `ignored`.
-        #[arg(long = "source-retired")]
-        source_retired: bool,
     },
     /// Resolve a session version conflict
     Resolve {
@@ -959,8 +925,8 @@ pub enum SessionCommand {
         intent: String,
     },
 
-    /// Record that another session dispatched this one, or that this one
-    /// continues another.
+    /// Record that another session dispatched this one, or that an anchor
+    /// adopted it.
     ///
     /// With `--dispatched-by NAME`, writes a dispatched-by link,
     /// `koto/links/dispatched-by/<NAME>`, into SESSION's own context and
@@ -970,28 +936,8 @@ pub enum SessionCommand {
     /// session-name rule, or names SESSION itself, exits 2 and writes
     /// nothing.
     ///
-    /// With `--continues PRED`, records that SESSION continues PRED: the
-    /// relation `koto/links/continues/<PRED>`, in SESSION, which keeps PRED
-    /// from every removal by rule while SESSION, or a session continuing
-    /// it, is pinned, alive or within its own retention. Under the local
-    /// backend SESSION also leaves a pointer beside PRED, which
-    /// `koto session chain` reads forward from. It
-    /// needs no anchor, authority, request leg or dispatcher, and grants no
-    /// authority. A session continues at most one predecessor. Exits 2 and
-    /// writes nothing for a name that fails the session-name rule or is
-    /// SESSION's own, a name with no session, an anchor or close record, and
-    /// a SESSION already continuing another session.
-    ///
-    /// When SESSION is held by an anchor whose dispatcher differs from the
-    /// current dispatcher of the anchor holding PRED, recording the
-    /// relation also moves that anchor under PRED's anchor's dispatcher: a
-    /// `dispatcher_corrected` event with cause `continues`, and its
-    /// dispatched pointer written under the new dispatcher. A PRED with no
-    /// recorded dispatcher, or an anchor already under it, changes nothing.
-    ///
     /// With `--adopted-by ADOPTER`, SESSION must be an anchor: records that
-    /// ADOPTER, an anchor in this workspace or in the one
-    /// `--adopter-prefix` names, adopted it. Writes the link
+    /// ADOPTER, an anchor in this workspace, adopted it. Writes the link
     /// `koto/links/adopted-by/<ADOPTER>` and makes ADOPTER the anchor's
     /// dispatcher (a `dispatcher_corrected` event with cause `adopted`,
     /// and the dispatched pointer under ADOPTER). A name that fails the
@@ -999,12 +945,12 @@ pub enum SessionCommand {
     /// that isn't an anchor, exit 2 and write nothing.
     ///
     /// Recording a link the session already holds changes nothing and
-    /// exits 0. Exactly one of `--dispatched-by`, `--continues` and
-    /// `--adopted-by` is required.
+    /// exits 0. Exactly one of `--dispatched-by` and `--adopted-by` is
+    /// required.
     #[command(group(
         clap::ArgGroup::new("link_kind")
             .required(true)
-            .args(["dispatched_by", "continues", "adopted_by"])
+            .args(["dispatched_by", "adopted_by"])
     ))]
     Link {
         /// The session to record the link in
@@ -1017,29 +963,6 @@ pub enum SessionCommand {
         /// Name of the anchor that adopted SESSION, an anchor
         #[arg(long = "adopted-by", value_name = "ADOPTER")]
         adopted_by: Option<String>,
-
-        /// The workspace prefix ADOPTER lives under in the shared bucket
-        /// (16 lowercase hex digits). Defaults to SESSION's own
-        #[arg(
-            long = "adopter-prefix",
-            value_name = "PREFIX",
-            requires = "adopted_by"
-        )]
-        adopter_prefix: Option<String>,
-
-        /// Name of the session SESSION continues (its predecessor)
-        #[arg(long = "continues", value_name = "PRED")]
-        continues: Option<String>,
-
-        /// The workspace PRED lives in: its absolute path or its workspace
-        /// id (16 lowercase hex digits). Defaults to SESSION's own
-        /// workspace.
-        #[arg(
-            long = "continues-from",
-            value_name = "WORKSPACE",
-            requires = "continues"
-        )]
-        continues_from: Option<String>,
     },
 
     /// Pin a session so no removal by rule takes it.
@@ -1159,31 +1082,6 @@ pub enum SessionCommand {
         name: String,
 
         /// Print JSON instead of text
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Print a session's identity: its id, its run's id and its run's
-    /// template.
-    ///
-    /// With `--json`, one JSON object whose keys are the attribute names
-    /// the session's records carry: `koto.session.id`, `koto.run.id`,
-    /// `koto.run.template.name` and `koto.run.template.hash`. A run is a
-    /// root session and every session spawned under it; its id and its
-    /// template are the root's. A value that can't be resolved (a child
-    /// whose ancestors are gone from this host, a template with no name) is
-    /// left out, never guessed. Without `--json`, the same pairs as
-    /// `key=value` lines.
-    ///
-    /// Reads this host's session store only and writes nothing. Exits 0
-    /// when the session exists, even with keys left out; 2 for an invalid
-    /// name or a session this host doesn't hold; 3 when the session's
-    /// header can't be read.
-    Identity {
-        /// The session whose identity to print
-        name: String,
-
-        /// Print one JSON object instead of `key=value` lines
         #[arg(long)]
         json: bool,
     },
@@ -1370,56 +1268,6 @@ pub enum SessionCommand {
         /// checkout you moved to and rebind.
         #[arg(long = "to")]
         to: Option<String>,
-
-        /// Move the whole binding, as the session's new holder: the
-        /// anchor, the held-by links (only the caller's `KOTO_ANCHOR`
-        /// stays), the `/workflows` publish location and the recorded
-        /// command environment, under the session's tick lock. A process
-        /// that read the session before the move is refused afterwards.
-        #[arg(long)]
-        whole: bool,
-
-        /// With --whole: how many seconds to wait for a tick in flight
-        /// before refusing with `session_busy` (default 10; 0 refuses at
-        /// once).
-        #[arg(long, requires = "whole", value_name = "SECS")]
-        wait: Option<u64>,
-    },
-
-    /// Close a run in favour of an existing session that restarts its work.
-    ///
-    /// The close `koto init NEW --replaces OLD` makes, for a NEW that
-    /// already exists: OLD's runner is stopped, and OLD is cancelled,
-    /// naming NEW, and fenced so nothing drives it again, in one write to
-    /// its log. NEW gets a `koto/replaces` key naming OLD when it doesn't
-    /// hold one, which also repairs a NEW an interrupted `koto init
-    /// --replaces` left without it. A NEW whose key names another run is
-    /// refused with `session_exists`. OLD's tick.lock is taken first (see
-    /// --wait). Refusals print `{"error": {"code", "message"}, "command":
-    /// "session replace"}` and, before the lock, write nothing. Running the
-    /// same command again finishes an interrupted close, or changes
-    /// nothing.
-    Replace {
-        /// The run to close
-        #[arg(value_name = "OLD")]
-        old: String,
-
-        /// The existing session that replaces OLD
-        #[arg(long = "by", value_name = "NEW")]
-        by: String,
-
-        /// Ask for OLD's tick.lock once and, when a tick holds it, close
-        /// OLD anyway, reporting `tick_in_flight: true`; only the fence
-        /// then holds that tick's later writes off. Can't be used with
-        /// --wait.
-        #[arg(long, conflicts_with = "wait")]
-        abandon_tick: bool,
-
-        /// How long to wait for a tick of OLD in flight to return, in
-        /// seconds (default 10). Still held then refuses `session_busy`,
-        /// exit 1, nothing written; 0 refuses at once.
-        #[arg(long, value_name = "SECS")]
-        wait: Option<u64>,
     },
 
     /// Import a session from another workspace's copy in the bucket.
@@ -1475,24 +1323,12 @@ pub enum SessionCommand {
         trust_template: bool,
     },
 
-    /// List, and optionally restore, sessions the old-layout migration set
-    /// aside because their name was already taken.
+    /// List sessions the old-layout migration set aside because their name
+    /// was already taken.
     ///
-    /// Reports without touching anything by default. `--apply` performs the
-    /// moves. Each session comes back as `r<repo-id>-<name>`, which is
-    /// unique per originating repository and keeps parent/child pairs
-    /// together. Nothing is deleted and no existing session is written over.
-    Recover {
-        /// Perform the moves. Without it the command only reports what it
-        /// would do.
-        #[arg(long)]
-        apply: bool,
-
-        /// Limit to quarantined sessions with this name. Repeat for
-        /// several. Without it, every quarantined session is in scope.
-        #[arg(long = "session", value_name = "NAME")]
-        sessions: Vec<String>,
-    },
+    /// Reports without touching anything. Each session is listed with the
+    /// name it was set aside under; nothing is moved, deleted or written.
+    Recover {},
 }
 
 /// Policy for reconciling a parent's children during `session resolve`.
@@ -2985,6 +2821,9 @@ fn mark_write_target(command: &Command) {
 }
 
 fn run_command(app: App) -> Result<()> {
+    // A run of an old form is recorded before anything can refuse it: a
+    // refused run still says something runs the form.
+    old_forms::note(&app.command);
     // `koto wait touch` takes its flag before anything can refuse it, the
     // store guard below included, so a refused touch leaves no flag. With
     // no flag there is nothing to end, and it returns before reading any
@@ -3075,7 +2914,6 @@ fn run_command(app: App) -> Result<()> {
         Command::Session {
             subcommand:
                 SessionCommand::Chain { .. }
-                | SessionCommand::Identity { .. }
                 | SessionCommand::Origin { .. }
                 | SessionCommand::Anchor { .. }
                 | SessionCommand::Mode { .. },
@@ -3119,6 +2957,7 @@ fn run_command(app: App) -> Result<()> {
                 }
             }
         },
+        Command::OldForms { json } => old_forms::handle(json),
         Command::Version { json } => {
             let info = buildinfo::build_info();
             if json {
@@ -3142,35 +2981,15 @@ fn run_command(app: App) -> Result<()> {
             intent,
             dispatched_by,
             continues,
-            continues_from,
             supersede,
             carry,
             expect_state,
-            replaces,
-            abandon_tick,
-            wait,
             execution_dir,
             legacy_environment,
         } => {
             // Entry-flag usage errors come first, before any IO: they are
             // caller mistakes, and there is no leg yet to record them on.
             let entry_flags_used = attach_live || replace_terminal || koto_leg.is_some();
-            if replaces.is_some()
-                && (entry_flags_used
-                    || continues.is_some()
-                    || supersede
-                    || !carry.is_empty()
-                    || expect_state.is_some()
-                    || parent.is_some()
-                    || from_stdin
-                    || vars_file.is_some())
-            {
-                init_entry::usage_error(
-                    "--replaces can't be used with --continues, --supersede, --carry, \
-                     --expect-state, --parent, --from-stdin, --vars-file, --attach-live, \
-                     --replace-terminal or --koto-leg",
-                );
-            }
             if supersede && (entry_flags_used || from_stdin || parent.is_some()) {
                 init_entry::usage_error(
                     "--supersede can't be used with --parent, --from-stdin, --attach-live, \
@@ -3236,35 +3055,6 @@ fn run_command(app: App) -> Result<()> {
                     2,
                 ),
             };
-            if let Some(old) = replaces.as_deref() {
-                let template = template.unwrap_or_else(|| {
-                    init_entry::usage_error("koto init --replaces requires --template <path>")
-                });
-                let execution_dir = execution_dir.map(canonical_dir);
-                #[cfg(unix)]
-                init_replace::run(
-                    &backend,
-                    &init_replace::ReplaceArgs {
-                        name: &name,
-                        template: &template,
-                        vars: &vars,
-                        intent: intent.as_deref(),
-                        dispatched_by: dispatched_by.as_deref(),
-                        old,
-                        execution_dir: execution_dir.as_deref(),
-                        legacy_environment,
-                        wait,
-                        abandon_tick,
-                    },
-                )?;
-                #[cfg(not(unix))]
-                {
-                    let _ = (old, template, execution_dir, wait, abandon_tick);
-                    init_entry::usage_error("--replaces needs flock, which this platform lacks");
-                }
-                session_anchor::hold_from_env(&backend, &name, "init");
-                return Ok(());
-            }
             if supersede {
                 // `requires` holds both: clap refuses --supersede without
                 // --continues, and the --from-stdin path is refused above.
@@ -3282,7 +3072,6 @@ fn run_command(app: App) -> Result<()> {
                         intent: intent.as_deref(),
                         dispatched_by: dispatched_by.as_deref(),
                         pred,
-                        continues_from: continues_from.as_deref(),
                         execution_dir: execution_dir.as_deref(),
                         legacy_environment,
                         carry: &carry,
@@ -3292,19 +3081,6 @@ fn run_command(app: App) -> Result<()> {
                 session_anchor::hold_from_env(&backend, &name, "init");
                 return Ok(());
             }
-            // `--continues` is checked before anything is written, so a
-            // refused predecessor leaves no session behind (R3); the
-            // relation itself is written once the session exists, before
-            // the command reports it.
-            let continues = continues.as_deref().map(|pred| {
-                session::resolve_continues(&backend, &name, pred, continues_from.as_deref())
-                    .unwrap_or_else(|e| {
-                        exit_with_error_code(
-                            serde_json::json!({"error": e.message, "command": "init"}),
-                            e.exit,
-                        )
-                    })
-            });
             // Resolve `--execution-dir` once, before either init path:
             // a directory that does not resolve is a caller error, and
             // both paths record the canonical form.
@@ -3358,11 +3134,7 @@ fn run_command(app: App) -> Result<()> {
                     intent.as_deref(),
                     execution_dir.as_deref(),
                     legacy_environment,
-                    &|| {
-                        if let Some(target) = &continues {
-                            session::record_continues_at_init(&backend, &name, target);
-                        }
-                    },
+                    &|| {},
                 )?;
                 // The inline path's helper sees the store only as a
                 // `SessionBackend`, so `--dispatched-by` is recorded here,
@@ -3391,7 +3163,6 @@ fn run_command(app: App) -> Result<()> {
                             vars: &vars,
                             intent: intent.as_deref(),
                             dispatched_by: dispatched_by.as_deref(),
-                            continues: continues.as_ref(),
                             execution_dir: execution_dir.as_deref(),
                             legacy_environment,
                         },
@@ -3408,7 +3179,6 @@ fn run_command(app: App) -> Result<()> {
                         execution_dir.as_deref(),
                         legacy_environment,
                         dispatched_by.as_deref(),
-                        continues.as_ref(),
                     )
                 };
                 // The agent session that ran this init holds the session
@@ -3823,7 +3593,6 @@ fn run_command(app: App) -> Result<()> {
                     plan,
                     confirm_short_retention,
                     migrated_from,
-                    source_retired,
                 } => session_prune::handle_prune(
                     &backend,
                     session_prune::PruneArgs {
@@ -3834,7 +3603,6 @@ fn run_command(app: App) -> Result<()> {
                         plan: plan.as_deref(),
                         confirm_short_retention,
                         migrated_from: migrated_from.as_deref(),
-                        source_retired,
                         // Only marker mode reads the setting, to report it
                         // ignored, so a config that fails to load can't stop
                         // a session-mode prune.
@@ -3898,9 +3666,7 @@ fn run_command(app: App) -> Result<()> {
                     );
                     Ok(())
                 }
-                SessionCommand::Recover { apply, sessions } => {
-                    session::handle_recover(&backend, apply, &sessions)
-                }
+                SessionCommand::Recover {} => session::handle_recover(&backend),
                 SessionCommand::Update { name, intent } => {
                     refuse_if_migrated(&backend, &name, "session update");
                     session::handle_update(&backend, &name, &intent)?;
@@ -3914,26 +3680,14 @@ fn run_command(app: App) -> Result<()> {
                     session,
                     dispatched_by,
                     adopted_by,
-                    adopter_prefix,
-                    continues,
-                    continues_from,
-                } => match (dispatched_by, continues, adopted_by) {
-                    (Some(dispatched_by), None, None) => {
+                } => match (dispatched_by, adopted_by) {
+                    (Some(dispatched_by), None) => {
                         session::handle_link(&backend, &session, &dispatched_by)
                     }
-                    (None, Some(pred), None) => session::handle_link_continues(
-                        &backend,
-                        &session,
-                        &pred,
-                        continues_from.as_deref(),
-                    ),
-                    (None, None, Some(adopter)) => session::handle_link_adopted(
-                        &backend,
-                        &session,
-                        &adopter,
-                        adopter_prefix.as_deref(),
-                    ),
-                    _ => unreachable!("clap requires exactly one of the three"),
+                    (None, Some(adopter)) => {
+                        session::handle_link_adopted(&backend, &session, &adopter)
+                    }
+                    _ => unreachable!("clap requires exactly one of the two"),
                 },
                 SessionCommand::Anchor { action } => session_anchor::handle(&backend, action),
                 SessionCommand::Mode { action } => session_mode::handle(&backend, action),
@@ -3947,17 +3701,8 @@ fn run_command(app: App) -> Result<()> {
                     session::handle_hierarchy(&backend, &name, json)
                 }
                 SessionCommand::Chain { .. } => unreachable!("handled before the backend"),
-                SessionCommand::Identity { name, json } => {
-                    session::handle_identity(&backend, &name, json)
-                }
                 SessionCommand::Origin { name } => session::handle_origin(&backend, &name),
-                SessionCommand::Rebind {
-                    name,
-                    to,
-                    whole: true,
-                    wait,
-                } => rebind_whole::handle(&backend, &name, to.as_deref(), wait),
-                SessionCommand::Rebind { name, to, .. } => {
+                SessionCommand::Rebind { name, to } => {
                     if let Err(e) = session::rebind_guard(&backend, &name, to.as_deref()) {
                         refuse_if_lookup_failed(&e, "session rebind");
                         exit_with_error_code(
@@ -3969,32 +3714,6 @@ fn run_command(app: App) -> Result<()> {
                         );
                     }
                     session::handle_rebind(&backend, &name, to.as_deref())
-                }
-                SessionCommand::Replace {
-                    old,
-                    by,
-                    abandon_tick,
-                    wait,
-                } => {
-                    #[cfg(unix)]
-                    {
-                        init_replace::run_session(&backend, &old, &by, wait, abandon_tick)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = (old, by, abandon_tick, wait);
-                        exit_with_error_code(
-                            serde_json::json!({
-                                "error": {
-                                    "code": "invalid_usage",
-                                    "message": "koto session replace needs flock, which this \
-                                                platform lacks",
-                                },
-                                "command": "session replace",
-                            }),
-                            EXIT_CALLER_ERROR,
-                        )
-                    }
                 }
                 SessionCommand::Import {
                     name,
@@ -4906,7 +4625,6 @@ fn handle_init(
     execution_dir: Option<&Path>,
     legacy_environment: bool,
     dispatched_by: Option<&str>,
-    continues: Option<&session::ContinuesTarget>,
 ) -> Result<()> {
     let (initial_state, environment_report) = create_session(
         backend,
@@ -4918,7 +4636,7 @@ fn handle_init(
         execution_dir,
         legacy_environment,
         dispatched_by,
-        continues,
+        None,
         None,
     )?;
     let mut out = serde_json::json!({
@@ -12765,7 +12483,6 @@ Done.
             None,
             false,
             None,
-            None,
         )
         .expect("init should succeed");
 
@@ -12796,7 +12513,6 @@ Done.
             None,
             None,
             false,
-            None,
             None,
         )
         .expect("init should succeed");
@@ -12885,7 +12601,6 @@ Done.
             None,
             None,
             false,
-            None,
             None,
         )
         .expect("init should succeed");

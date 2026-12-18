@@ -91,7 +91,6 @@ fn reads_leave_the_workspace_migration_to_the_next_other_command() {
             "work",
         ],
         vec!["session", "chain", "work"],
-        vec!["session", "identity", "work"],
         vec!["session", "origin", "work"],
         vec!["context", "get", "work", "note.md"],
         vec!["context", "exists", "work", "note.md"],

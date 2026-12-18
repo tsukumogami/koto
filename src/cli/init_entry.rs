@@ -528,8 +528,6 @@ pub(crate) struct InitArgs<'a> {
     pub intent: Option<&'a str>,
     /// `--dispatched-by`, already validated.
     pub dispatched_by: Option<&'a str>,
-    /// `--continues`, already checked.
-    pub continues: Option<&'a crate::cli::session::ContinuesTarget>,
     pub execution_dir: Option<&'a Path>,
     pub legacy_environment: bool,
 }
@@ -649,8 +647,8 @@ fn spawn_kind_code(kind: &SpawnErrorKind) -> String {
 }
 
 /// Refuse `--replace-terminal` over session `name` when its log holds a
-/// fence marked `replaced`: another run replaced it, with `koto init
-/// --replaces` or `koto session replace`. Code `session_replaced`, exit 2,
+/// fence marked `replaced`: another run replaced it, through an older koto's
+/// replace close. Code `session_replaced`, exit 2,
 /// nothing judged, moved or removed.
 fn refuse_replaced(backend: &Backend, entry: &EntryFlags, name: &str, events: &[Event]) {
     let fence = match crate::engine::persistence::superseded_by(events) {
@@ -992,9 +990,6 @@ fn create(
 
     // The links come last, into this session only: `--dispatched-by`, and a
     // leg-bound session's requester once the leg is its own.
-    if let Some(target) = args.continues {
-        crate::cli::session::record_continues_at_init(backend, name, target);
-    }
     if let Some(dispatcher) = args.dispatched_by {
         crate::cli::session::record_dispatched_by(backend, name, dispatcher);
     }
@@ -1242,9 +1237,6 @@ fn attach(
         );
     }
 
-    if let Some(target) = args.continues {
-        crate::cli::session::record_continues_at_init(backend, name, target);
-    }
     if let Some(dispatcher) = args.dispatched_by {
         crate::cli::session::record_dispatched_by(backend, name, dispatcher);
     }

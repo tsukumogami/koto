@@ -352,7 +352,7 @@ fn build(store: &Store, plan: &[Planned], jobs: usize) {
             let pred;
             let at = if let Some(from) = p.continues {
                 pred = plan[from].name.clone();
-                args.extend(["--continues", pred.as_str()]);
+                args.extend(["--continues", pred.as_str(), "--supersede"]);
                 // A successor lives outside the predecessor's anchor, so the
                 // lineage walks have a link that releases a path.
                 elsewhere.clone()

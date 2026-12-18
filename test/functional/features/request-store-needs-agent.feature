@@ -75,12 +75,6 @@ Feature: koto session start --needs-agent companion-flag validation
     And the error output contains "--needs-agent"
     And the error output contains "--coordinator-of-record"
 
-  Scenario: Plain session start without dispatch flags succeeds
-    When I run "koto session start child --parent parent"
-    Then the exit code is 0
-    And the JSON output field "name" equals "child"
-    And the JSON output field "needs_agent" is false
-
   Scenario: koto next on unclaimed needs-agent child surfaces typed error
     # An unclaimed needs-agent session has needs_agent=true,
     # assignment_claim=null, and a WorkflowInitialized event with

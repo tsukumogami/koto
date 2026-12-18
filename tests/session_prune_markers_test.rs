@@ -294,8 +294,8 @@ fn each_target_status_is_named_and_siblings_never_cross_match() {
         b"{\"migrated_at\":\"2020-01-01T00:00:00Z\"}",
     );
 
-    for extra in [&[][..], &["--source-retired"][..]] {
-        let out = h.prune_ok(extra);
+    {
+        let out = h.prune_ok(&[]);
         assert_eq!(out["mode"], "preview");
         assert_eq!(out["prefix"], h.a.prefix());
         let all = entries(&out);
@@ -319,8 +319,7 @@ fn each_target_status_is_named_and_siblings_never_cross_match() {
             assert_eq!(e["age_days"], 0, "{name}: {e:#}");
             assert!(e["migrated_at"].as_str().is_some(), "{name}: {e:#}");
             if status != "present" {
-                // Kept at any age and with or without the flag, the status
-                // being the reason.
+                // Kept at any age, the status being the reason.
                 assert_eq!(e["removable"], false, "{name}: {e:#}");
                 assert_eq!(e["reason"], status, "{name}: {e:#}");
             }
@@ -330,19 +329,14 @@ fn each_target_status_is_named_and_siblings_never_cross_match() {
         assert_eq!(broken["reason"], "unreadable");
         assert!(broken["target_status"].is_null());
 
-        // `foo-2`'s copy runs on B, so the relation keeps it, with or
-        // without the flag, which is only reported ignored.
+        // `foo-2`'s copy runs on B, so the relation keeps it.
         let foo2 = &all["foo-2"];
         assert_eq!(foo2["removable"], false, "{foo2:#}");
         assert_eq!(foo2["reason"], "relation", "{foo2:#}");
         assert_eq!(foo2["relation_keepers"][0]["keeper"], "foo-2", "{foo2:#}");
         assert_eq!(foo2["relation_keepers"][0]["standing"], "alive", "{foo2:#}");
         assert!(names(&out["remove"]).is_empty());
-        if extra.is_empty() {
-            assert!(out.get("ignored").is_none(), "{out:#}");
-        } else {
-            assert_eq!(out["ignored"], serde_json::json!(["source_retired"]));
-        }
+        assert!(out.get("ignored").is_none(), "{out:#}");
     }
     let replaced = &entries(&h.prune_ok(&[]))["again"];
     assert!(
@@ -355,7 +349,7 @@ fn each_target_status_is_named_and_siblings_never_cross_match() {
 }
 
 #[test]
-fn neither_the_age_bound_nor_source_retired_decides_a_present_target() {
+fn the_age_bound_doesnt_decide_a_present_target() {
     let h = Hosts::new();
     h.migrate("foo");
     h.migrate("foo-2");
@@ -372,21 +366,6 @@ fn neither_the_age_bound_nor_source_retired_decides_a_present_target() {
         );
         assert!(e["detail"].as_str().unwrap().contains("continued by"));
     }
-    // --source-retired no longer widens the rule; it is reported ignored.
-    let run = h.prune(&["--source-retired"]);
-    assert!(run.ok(), "{}", run.describe());
-    assert!(names(&run.json["remove"]).is_empty());
-    assert_eq!(
-        ignored(&run.json),
-        Some(serde_json::json!(["source_retired"]))
-    );
-    assert!(
-        run.stderr
-            .contains("ignored: source_retired no longer decides removal"),
-        "{}",
-        run.stderr
-    );
-
     // The bound is a user config key. A project can't set it: setting it
     // there is refused, and a project file that holds it is ignored, so it
     // isn't reported either.
@@ -647,19 +626,8 @@ fn arguments_and_the_local_backend_are_checked_before_anything_runs() {
         let run = h.prune(extra);
         refused(&run, "invalid_arguments", 2);
     }
-    // --source-retired no longer decides anything, so an apply of a plan
-    // takes it and exits as it would without it: here, no such plan.
-    let run = h.prune(&[
-        "--apply",
-        "--plan",
-        "0123456789abcdef0123456789abcdef",
-        "--source-retired",
-    ]);
-    refused(&run, "prune_plan_unknown", 4);
     let run =
         h.b.koto(&["session", "prune", "--migrated-from", "relative/path"]);
-    refused(&run, "invalid_arguments", 2);
-    let run = h.b.koto(&["session", "prune", "--source-retired"]);
     refused(&run, "invalid_arguments", 2);
 
     // Under the local backend the flag is refused.
@@ -671,7 +639,7 @@ fn arguments_and_the_local_backend_are_checked_before_anything_runs() {
     migration_carrier::project_trust::trust(&h.b.home.join(".koto"), &h.b.ws);
     let run = h.prune(&[]);
     refused(&run, "invalid_arguments", 2);
-    let run = h.prune(&["--apply", "--source-retired"]);
+    let run = h.prune(&["--apply"]);
     refused(&run, "invalid_arguments", 2);
 
     assert_eq!(h.bucket(), before);
@@ -752,9 +720,9 @@ fn a_truncated_or_corrupt_target_log_keeps_the_marker_and_the_source_through_pre
     assert_eq!(names(&run.json["error"]["dropped"]), vec!["cut", "garbled"]);
     assert_eq!(h.bucket(), before, "a stale plan removed something");
 
-    // A fresh preview keeps both, whatever the age or the flag.
-    for extra in [&[][..], &["--source-retired"][..]] {
-        let all = entries(&h.prune_ok(extra));
+    // A fresh preview keeps both, whatever the age.
+    {
+        let all = entries(&h.prune_ok(&[]));
         for name in ["cut", "garbled"] {
             let e = &all[name];
             assert_eq!(e["target_status"], "unverified", "{name}: {e:#}");

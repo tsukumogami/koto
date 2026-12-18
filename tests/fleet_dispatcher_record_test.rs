@@ -93,18 +93,10 @@ fn line<'o>(out: &'o Out, key: &str) -> &'o str {
         .unwrap_or_else(|| panic!("no {key}= line: {}\n{}", out.stdout, out.stderr))
 }
 
-/// `koto session link <anchor> --adopted-by <adopter> --adopter-prefix
-/// <prefix>` on `home`.
-fn adopt(home: &Home, anchor: &str, adopter: &str, prefix: &str) -> Out {
-    home.run(&[
-        "session",
-        "link",
-        anchor,
-        "--adopted-by",
-        adopter,
-        "--adopter-prefix",
-        prefix,
-    ])
+/// `koto session link <anchor> --adopted-by <adopter>` on `home`; the
+/// adopter is an anchor in `home`'s own workspace.
+fn adopt(home: &Home, anchor: &str, adopter: &str) -> Out {
+    home.run(&["session", "link", anchor, "--adopted-by", adopter])
 }
 
 fn assert_code(out: &Out, code: i32) {
@@ -117,9 +109,12 @@ fn assert_code(out: &Out, code: i32) {
     );
 }
 
-/// A lane across two homes. On home A: manager M, and worker W1 dispatched
-/// by M holding workflow `wf1`. On home B: successor W2, launched from
-/// W1's shell (so its creation event names W1), holding workflow `wf2`.
+/// A lane across two homes. On home A: manager M. On home B: worker W1
+/// dispatched by M holding workflow `wf1`, and successor W2, launched
+/// from W1's shell (so its creation event names W1), holding workflow
+/// `wf2`. A continues relation is recorded in one workspace, so the
+/// predecessor and successor share home B; M, the dispatcher a continues
+/// moves W2 under, is in home A's workspace.
 struct Lane {
     s3: FakeS3,
     a: Home,
@@ -136,9 +131,9 @@ fn lane() -> Lane {
     let a = Home::new(&s3, "machine-a");
     let b = Home::new(&s3, "machine-b");
     let m = a.anchor("m", &[]);
-    let w1 = a.child_of("w1", &m, &a, &s3);
-    a.held("wf1", &w1);
-    let w2 = b.child_of("w2", &w1, &a, &s3);
+    let w1 = b.child_of("w1", &m, &a, &s3);
+    b.held("wf1", &w1);
+    let w2 = b.child_of("w2", &w1, &b, &s3);
     b.held("wf2", &w2);
     let ap = workspace_prefix(&a.ws);
     let bp = workspace_prefix(&b.ws);
@@ -162,7 +157,7 @@ fn lane() -> Lane {
 fn continues_moves_the_successor_under_its_predecessors_dispatcher() {
     let l = lane();
     assert_eq!(dispatcher(&l.b, &l.w2), l.w1);
-    l.b.continues("wf2", "wf1", &l.ap);
+    l.b.continues(&l.w2, "wf2b", "wf1");
 
     let o = origin(&l.b, &l.w2);
     assert_eq!(o["dispatcher"], l.m.as_str(), "{o}");
@@ -174,7 +169,7 @@ fn continues_moves_the_successor_under_its_predecessors_dispatcher() {
 #[test]
 fn init_continues_under_koto_anchor_moves_that_anchor_too() {
     let l = lane();
-    let w4 = l.b.child_of("w4", &l.w1, &l.a, &l.s3);
+    let w4 = l.b.child_of("w4", &l.w1, &l.b, &l.s3);
     let template = l.b.ws.join("work.md");
     let out = l.b.run_env(
         &[("KOTO_ANCHOR", w4.as_str())],
@@ -185,8 +180,7 @@ fn init_continues_under_koto_anchor_moves_that_anchor_too() {
             template.to_str().unwrap(),
             "--continues",
             "wf1",
-            "--continues-from",
-            &l.ap,
+            "--supersede",
         ],
     );
     assert_code(&out, 0);
@@ -197,7 +191,7 @@ fn init_continues_under_koto_anchor_moves_that_anchor_too() {
 #[test]
 fn continues_appends_a_correction_readable_from_the_other_home() {
     let l = lane();
-    l.b.continues("wf2", "wf1", &l.ap);
+    l.b.continues(&l.w2, "wf2b", "wf1");
     // The event is in W2's state file in the bucket, which home A reads.
     let c = corrections(&l.s3, &l.bp, &l.w2);
     assert_eq!(c.len(), 1, "{c:?}");
@@ -212,17 +206,17 @@ fn continues_appends_a_correction_readable_from_the_other_home() {
 fn after_continues_the_read_at_the_new_dispatcher_lists_the_question_and_the_old_one_doesnt() {
     let l = lane();
     let id = l.b.ask(&l.w2, "which-way", "person:owner");
-    assert_eq!(identities(&l.a.fleet_read(&l.w1)), vec![id.clone()]);
+    assert_eq!(identities(&l.b.fleet_read(&l.w1)), vec![id.clone()]);
     assert!(identities(&l.a.fleet_read(&l.m)).contains(&id));
 
-    l.b.continues("wf2", "wf1", &l.ap);
+    l.b.continues(&l.w2, "wf2b", "wf1");
     let new_key = pointer_key(&l.ap, &l.m, &l.bp, &l.w2);
-    let old_key = pointer_key(&l.ap, &l.w1, &l.bp, &l.w2);
+    let old_key = pointer_key(&l.bp, &l.w1, &l.bp, &l.w2);
     assert!(l.s3.object(&new_key).is_some(), "{:?}", l.s3.keys());
 
     let at_m = l.a.fleet_read(&l.m);
     assert!(identities(&at_m).contains(&id), "{at_m}");
-    let at_w1 = l.a.fleet_read(&l.w1);
+    let at_w1 = l.b.fleet_read(&l.w1);
     assert!(!identities(&at_w1).contains(&id), "{at_w1}");
     // The pointer under W1 is ignored, not deleted.
     assert!(l.s3.object(&old_key).is_some());
@@ -245,7 +239,7 @@ fn the_successor_takes_the_predecessors_corrected_dispatcher() {
     assert_code(&correct(&b, &w1, &m, &m2, Some(&ap)), 0);
     assert_eq!(dispatcher(&b, &w1), m2);
 
-    b.continues("wf2", "wf1", &workspace_prefix(&b.ws));
+    b.continues(&w2, "wf2b", "wf1");
     assert_eq!(dispatcher(&b, &w2), m2);
     let c = corrections(&s3, &workspace_prefix(&b.ws), &w2);
     assert_eq!(c.len(), 1, "{c:?}");
@@ -256,9 +250,9 @@ fn the_successor_takes_the_predecessors_corrected_dispatcher() {
 #[test]
 fn the_successor_takes_the_predecessors_adopter() {
     let l = lane();
-    let o = l.a.anchor("owner", &[]);
-    assert_code(&adopt(&l.a, &l.w1, &o, &l.ap), 0);
-    l.b.continues("wf2", "wf1", &l.ap);
+    let o = l.b.anchor("owner", &[]);
+    assert_code(&adopt(&l.b, &l.w1, &o), 0);
+    l.b.continues(&l.w2, "wf2b", "wf1");
     assert_eq!(dispatcher(&l.b, &l.w2), o);
     let c = corrections(&l.s3, &l.bp, &l.w2);
     assert_eq!(c[0]["new"], o.as_str(), "{c:?}");
@@ -267,13 +261,12 @@ fn the_successor_takes_the_predecessors_adopter() {
 #[test]
 fn a_predecessor_with_no_dispatcher_leaves_the_successor_as_it_was() {
     let s3 = FakeS3::start(BUCKET);
-    let a = Home::new(&s3, "machine-a");
     let b = Home::new(&s3, "machine-b");
-    let w1 = a.anchor("w1", &[]);
-    a.held("wf1", &w1);
-    let w2 = b.child_of("w2", &w1, &a, &s3);
+    let w1 = b.anchor("w1", &[]);
+    b.held("wf1", &w1);
+    let w2 = b.child_of("w2", &w1, &b, &s3);
     b.held("wf2", &w2);
-    b.continues("wf2", "wf1", &workspace_prefix(&a.ws));
+    b.continues(&w2, "wf2b", "wf1");
     assert_eq!(dispatcher(&b, &w2), w1);
     assert!(origin(&b, &w2).get("changed_by").is_none());
     assert!(corrections(&s3, &workspace_prefix(&b.ws), &w2).is_empty());
@@ -287,8 +280,8 @@ fn a_successor_already_under_the_dispatcher_writes_nothing() {
     let ap = workspace_prefix(&a.ws);
     let bp = workspace_prefix(&b.ws);
     let m = a.anchor("m", &[]);
-    let w1 = a.child_of("w1", &m, &a, &s3);
-    a.held("wf1", &w1);
+    let w1 = b.child_of("w1", &m, &a, &s3);
+    b.held("wf1", &w1);
     let w2 = b.child_of("w2", &m, &a, &s3);
     b.held("wf2", &w2);
     let root = format!("{ap}/{m}/ctx/koto/dispatched/");
@@ -296,7 +289,7 @@ fn a_successor_already_under_the_dispatcher_writes_nothing() {
     let body = s3.object(&pointer_key(&ap, &m, &bp, &w2)).unwrap();
     s3.clear_requests();
 
-    b.continues("wf2", "wf1", &ap);
+    b.continues(&w2, "wf2b", "wf1");
     assert!(corrections(&s3, &bp, &w2).is_empty());
     assert_eq!(s3.keys_under(&root), before);
     assert_eq!(s3.object(&pointer_key(&ap, &m, &bp, &w2)).unwrap(), body);
@@ -311,34 +304,24 @@ fn a_successor_already_under_the_dispatcher_writes_nothing() {
 #[test]
 fn refused_continues_still_exit_2_and_correct_nothing() {
     let l = lane();
-    // A session already continuing another: a workflow under W2 that
-    // continues one no anchor holds, so nothing moves.
-    l.b.held("loose", &l.w2);
-    l.b.held("wf3", &l.w2);
-    let out = l.b.run(&["session", "link", "wf3", "--continues", "loose"]);
-    assert_code(&out, 0);
     // A close record on home B.
     l.b.anchor_with("gone", &[], &["--observed-key=k"]);
     l.b.close("gone", "k");
 
-    let cases: Vec<Vec<&str>> = vec![
-        vec!["wf2", "--continues", "a~1"],
-        vec!["wf2", "--continues", "wf2"],
-        vec!["wf2", "--continues", "no-such-session"],
-        vec!["wf2", "--continues", &l.w1, "--continues-from", &l.ap],
-        vec!["wf2", "--continues", "anchor-gone-closed"],
-        vec!["wf3", "--continues", "wf1", "--continues-from", &l.ap],
-    ];
-    for case in cases {
-        let mut args = vec!["session", "link"];
-        args.extend(case.iter().copied());
-        let out = l.b.run(&args);
+    for pred in [
+        "a~1",
+        "wf2b",
+        "no-such-session",
+        l.w1.as_str(),
+        "anchor-gone-closed",
+    ] {
+        let out = l.b.continues_run(&l.w2, "wf2b", pred);
         assert_code(&out, 2);
-        assert!(corrections(&l.s3, &l.bp, &l.w2).is_empty(), "{case:?}");
-        assert_eq!(dispatcher(&l.b, &l.w2), l.w1, "{case:?}");
+        assert!(corrections(&l.s3, &l.bp, &l.w2).is_empty(), "{pred}");
+        assert_eq!(dispatcher(&l.b, &l.w2), l.w1, "{pred}");
     }
     let continues =
-        l.s3.keys_under(&format!("{}/wf2/ctx/koto/links/continues/", l.bp));
+        l.s3.keys_under(&format!("{}/wf2b/ctx/koto/links/continues/", l.bp));
     assert!(continues.is_empty(), "{continues:?}");
 }
 
@@ -435,9 +418,9 @@ fn a_dispatcher_in_another_workspace_is_recorded_and_pointed_to_under_its_prefix
 #[test]
 fn an_adopted_by_link_makes_the_adopter_the_dispatcher_ahead_of_a_correction() {
     let l = lane();
-    let o = l.a.anchor("owner", &[]);
+    let o = l.b.anchor("owner", &[]);
     assert_code(&correct(&l.b, &l.w2, &l.w1, &l.m, Some(&l.ap)), 0);
-    let out = adopt(&l.b, &l.w2, &o, &l.ap);
+    let out = adopt(&l.b, &l.w2, &o);
     assert_code(&out, 0);
     let printed = out.json();
     assert_eq!(printed["kind"], "adopted-by");
@@ -453,14 +436,14 @@ fn an_adopted_by_link_makes_the_adopter_the_dispatcher_ahead_of_a_correction() {
 #[test]
 fn adoption_refuses_a_non_anchor_and_a_bad_adopter() {
     let l = lane();
-    let o = l.a.anchor("owner", &[]);
+    let o = l.b.anchor("owner", &[]);
     for (session, adopter) in [
         ("wf2", o.as_str()),
         (l.w2.as_str(), "a~1"),
         (l.w2.as_str(), l.w2.as_str()),
         (l.w2.as_str(), "anchor-nowhere"),
     ] {
-        let out = adopt(&l.b, session, adopter, &l.ap);
+        let out = adopt(&l.b, session, adopter);
         assert_code(&out, 2);
     }
     assert!(corrections(&l.s3, &l.bp, &l.w2).is_empty());
@@ -473,28 +456,28 @@ fn adoption_refuses_a_non_anchor_and_a_bad_adopter() {
 #[test]
 fn after_adoption_the_adopter_lists_the_subtree_and_the_old_dispatcher_doesnt() {
     let l = lane();
-    let o = l.a.anchor("owner", &[]);
+    let o = l.b.anchor("owner", &[]);
     let w3 = l.b.child_of("w3", &l.w2, &l.b, &l.s3);
     let q2 = l.b.ask(&l.w2, "at-w2", "person:owner");
     let q3 = l.b.ask(&w3, "at-w3", "person:owner");
     let mut both = vec![q2, q3];
     both.sort();
-    let mut before = identities(&l.a.fleet_read(&l.w1));
+    let mut before = identities(&l.b.fleet_read(&l.w1));
     before.sort();
     assert_eq!(before, both);
 
-    assert_code(&adopt(&l.b, &l.w2, &o, &l.ap), 0);
-    let mut at_o = identities(&l.a.fleet_read(&o));
+    assert_code(&adopt(&l.b, &l.w2, &o), 0);
+    let mut at_o = identities(&l.b.fleet_read(&o));
     at_o.sort();
     assert_eq!(at_o, both);
-    assert!(identities(&l.a.fleet_read(&l.w1)).is_empty());
+    assert!(identities(&l.b.fleet_read(&l.w1)).is_empty());
 }
 
 #[test]
 fn after_adoption_a_correction_and_continues_apply_against_the_adopter() {
     let l = lane();
-    let o = l.a.anchor("owner", &[]);
-    assert_code(&adopt(&l.b, &l.w2, &o, &l.ap), 0);
+    let o = l.b.anchor("owner", &[]);
+    assert_code(&adopt(&l.b, &l.w2, &o), 0);
 
     // A correction naming the creation's dispatcher as old no longer
     // matches: the adopter is what is recorded.
@@ -503,7 +486,7 @@ fn after_adoption_a_correction_and_continues_apply_against_the_adopter() {
     assert_eq!(out.json()["recorded"], o.as_str());
 
     // continues moves it on from the adopter.
-    l.b.continues("wf2", "wf1", &l.ap);
+    l.b.continues(&l.w2, "wf2b", "wf1");
     assert_eq!(dispatcher(&l.b, &l.w2), l.m);
     let c = corrections(&l.s3, &l.bp, &l.w2);
     assert_eq!(c.len(), 2, "{c:?}");
@@ -511,7 +494,7 @@ fn after_adoption_a_correction_and_continues_apply_against_the_adopter() {
     assert_eq!(c[1]["new"], l.m.as_str());
 
     // And a correction against the latest entry applies.
-    assert_code(&correct(&l.b, &l.w2, &l.m, &o, Some(&l.ap)), 0);
+    assert_code(&correct(&l.b, &l.w2, &l.m, &o, Some(&l.bp)), 0);
     assert_eq!(dispatcher(&l.b, &l.w2), o);
 }
 
@@ -519,20 +502,23 @@ fn after_adoption_a_correction_and_continues_apply_against_the_adopter() {
 // Pointers and durability
 // ---------------------------------------------------------------------
 
+/// The dispatcher `how` moves W2 of `l` under, with its workspace prefix:
+/// M in home A's workspace for a continues or a correction, and for an
+/// adoption a new anchor in W2's own workspace, the one an adopter is
+/// looked up in.
+fn target<'l>(l: &'l Lane, how: &str) -> (String, String, &'l Home) {
+    match how {
+        "adopted" => (l.b.anchor("owner", &[]), l.bp.clone(), &l.b),
+        _ => (l.m.clone(), l.ap.clone(), &l.a),
+    }
+}
+
 /// Apply one of the three changes, moving W2 of `l` under `to`.
 fn change(l: &Lane, how: &str, to: &str) -> Out {
     match how {
-        "continues" => l.b.run(&[
-            "session",
-            "link",
-            "wf2",
-            "--continues",
-            "wf1",
-            "--continues-from",
-            &l.ap,
-        ]),
+        "continues" => l.b.continues_run(&l.w2, "wf2b", "wf1"),
         "correction" => correct(&l.b, &l.w2, &l.w1, to, Some(&l.ap)),
-        "adopted" => adopt(&l.b, &l.w2, to, &l.ap),
+        "adopted" => adopt(&l.b, &l.w2, to),
         _ => unreachable!(),
     }
 }
@@ -541,9 +527,10 @@ fn change(l: &Lane, how: &str, to: &str) -> Out {
 fn each_change_writes_the_new_pointer_as_a_conditional_create() {
     for how in ["continues", "correction", "adopted"] {
         let l = lane();
-        let key = pointer_key(&l.ap, &l.m, &l.bp, &l.w2);
+        let (to, tp, _) = target(&l, how);
+        let key = pointer_key(&tp, &to, &l.bp, &l.w2);
         l.s3.clear_requests();
-        assert_code(&change(&l, how, &l.m), 0);
+        assert_code(&change(&l, how, &to), 0);
         assert!(l.s3.object(&key).is_some(), "{how}");
         let puts: Vec<_> =
             l.s3.requests()
@@ -562,13 +549,14 @@ fn each_change_writes_the_new_pointer_as_a_conditional_create() {
 fn a_failed_pointer_write_is_owed_refuses_a_raise_and_is_repaired_by_the_next_command() {
     for how in ["continues", "correction", "adopted"] {
         let l = lane();
-        let key = pointer_key(&l.ap, &l.m, &l.bp, &l.w2);
+        let (to, tp, reader) = target(&l, how);
+        let key = pointer_key(&tp, &to, &l.bp, &l.w2);
         l.s3.fail("PUT", &key, 503);
-        let out = change(&l, how, &l.m);
+        let out = change(&l, how, &to);
         assert_code(&out, 0);
         assert!(out.stderr.contains(&key), "{how}: {}", out.stderr);
         // The record changed; the pointer is owed.
-        assert_eq!(dispatcher(&l.b, &l.w2), l.m, "{how}");
+        assert_eq!(dispatcher(&l.b, &l.w2), to, "{how}");
         let mark: Value =
             serde_json::from_slice(&std::fs::read(owed_mark(&l.b, &l.w2)).unwrap()).unwrap();
         assert_eq!(mark["key"], key.as_str(), "{how}");
@@ -585,7 +573,7 @@ fn a_failed_pointer_write_is_owed_refuses_a_raise_and_is_repaired_by_the_next_co
         assert!(l.s3.object(&key).is_some(), "{how}");
         assert!(!owed_mark(&l.b, &l.w2).exists(), "{how}");
         let id = l.b.ask(&l.w2, "which-way", "person:owner");
-        assert!(identities(&l.a.fleet_read(&l.m)).contains(&id), "{how}");
+        assert!(identities(&reader.fleet_read(&to)).contains(&id), "{how}");
     }
 }
 
@@ -593,10 +581,11 @@ fn a_failed_pointer_write_is_owed_refuses_a_raise_and_is_repaired_by_the_next_co
 fn an_existing_pointer_under_the_new_dispatcher_is_never_overwritten() {
     for how in ["continues", "correction", "adopted"] {
         let l = lane();
-        let key = pointer_key(&l.ap, &l.m, &l.bp, &l.w2);
+        let (to, tp, _) = target(&l, how);
+        let key = pointer_key(&tp, &to, &l.bp, &l.w2);
         let planted = br#"{"v":1,"holder_session_id":"planted","machine":"elsewhere","at":"2026-12-01T00:00:00Z"}"#;
         l.s3.put(&key, planted);
-        assert_code(&change(&l, how, &l.m), 0);
+        assert_code(&change(&l, how, &to), 0);
         assert_eq!(l.s3.object(&key).unwrap(), planted.to_vec(), "{how}");
         assert!(!owed_mark(&l.b, &l.w2).exists(), "{how}");
     }

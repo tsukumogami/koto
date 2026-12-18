@@ -1,17 +1,21 @@
 //! The continues relation through the real binary on the local backend:
-//! `--continues` on `koto init` and `koto session link`, every local
-//! removal point keeping a predecessor while a later session has standing,
-//! the report each one prints, and the refusals. The cloud backend's half,
+//! every local removal point keeping a predecessor while a later session
+//! has standing, the report each one prints, and the refusals. The
+//! relations are written unfenced (`support/continues_fixture.rs`), as an
+//! older koto's `--continues` alone wrote them and old stores keep them;
+//! `koto init --continues --supersede` has its own tests. The cloud backend's half,
 //! the back-reference and the bucket walk, is in
 //! `session_continues_cloud_test.rs`.
 //!
-//! The **chain** is v1, v2 and v3 in one workspace: v2 created continuing v1
-//! in its creating command, v3 continuing v2 the same way, v1 and v2
+//! The **chain** is v1, v2 and v3 in one workspace: v2 continuing v1, v3
+//! continuing v2, v1 and v2
 //! finished with `--no-cleanup` and v3 running. The retention is one second,
 //! waited out before each removal, so only the relation can keep a session.
 
 #![cfg(unix)]
 
+#[path = "support/continues_fixture.rs"]
+mod continues_fixture;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -148,6 +152,12 @@ impl Env {
         self.ok(&args)
     }
 
+    /// Record that `succ` continues `pred` without fencing `pred`, as an
+    /// older koto's `--continues` alone did.
+    fn link(&self, succ: &str, pred: &str) {
+        continues_fixture::link_unfenced(&self.sessions(), succ, pred);
+    }
+
     fn tick(&self, name: &str, no_cleanup: bool) -> Value {
         let mut args = vec!["next", name, "--with-data", r#"{"go": "yes"}"#];
         if no_cleanup {
@@ -162,8 +172,10 @@ impl Env {
     /// retention waited out.
     fn chain(&self) {
         self.init("v1", &[]);
-        self.init("v2", &["--continues", "v1"]);
-        self.init("v3", &["--continues", "v2"]);
+        self.init("v2", &[]);
+        self.link("v2", "v1");
+        self.init("v3", &[]);
+        self.link("v3", "v2");
         self.tick("v1", true);
         self.tick("v2", true);
         settle();
@@ -261,7 +273,8 @@ fn keeper(name: &str, standing: &str, path: &[&str]) -> Value {
 fn the_relation_records_the_predecessors_name_id_and_workspace() {
     let env = Env::new();
     env.init("v1", &[]);
-    env.init("v2", &["--continues", "v1"]);
+    env.init("v2", &[]);
+    env.link("v2", "v1");
     let body: Value =
         serde_json::from_slice(&std::fs::read(env.relation_path("v2", "v1")).unwrap()).unwrap();
     assert_eq!(body["v"], 1);
@@ -365,8 +378,10 @@ fn the_chain_keeps_its_predecessors_at_every_removal_point() {
 fn the_terminal_tick_keeps_a_predecessor_and_names_its_keeper() {
     let env = Env::new();
     env.init("v1", &[]);
-    env.init("v2", &["--continues", "v1"]);
-    env.init("v3", &["--continues", "v2"]);
+    env.init("v2", &[]);
+    env.link("v2", "v1");
+    env.init("v3", &[]);
+    env.link("v3", "v2");
     // Without --no-cleanup: kept all the same, every keeper named (v2 and
     // v3 both still run).
     let t1 = env.tick("v1", false);
@@ -463,8 +478,10 @@ fn a_pin_on_the_newest_keeps_the_chain_and_one_on_the_oldest_only_itself() {
     // A running v1 keeps nothing later either.
     let env = Env::new();
     env.init("v1", &[]);
-    env.init("v2", &["--continues", "v1"]);
-    env.init("v3", &["--continues", "v2"]);
+    env.init("v2", &[]);
+    env.link("v2", "v1");
+    env.init("v3", &[]);
+    env.link("v3", "v2");
     env.tick("v2", true);
     env.tick("v3", true);
     settle();
@@ -477,8 +494,10 @@ fn a_pin_on_the_newest_keeps_the_chain_and_one_on_the_oldest_only_itself() {
 fn two_successors_keep_the_predecessor_while_either_stands() {
     let env = Env::new();
     env.init("v1", &[]);
-    env.init("v2a", &["--continues", "v1"]);
-    env.init("v2b", &["--continues", "v1"]);
+    env.init("v2a", &[]);
+    env.link("v2a", "v1");
+    env.init("v2b", &[]);
+    env.link("v2b", "v1");
     env.tick("v1", true);
     settle();
     let out = env.preview();
@@ -594,7 +613,8 @@ fn the_parent_sweep_keeps_a_child_a_later_session_continues() {
     env.init("child", &["--parent", "x"]);
     env.tick("child", true);
     env.tick("x", true);
-    env.init("succ", &["--continues", "child"]);
+    env.init("succ", &[]);
+    env.link("succ", "child");
     settle();
     // x's hierarchy (x and its child) is released, so the replace removes
     // x and sweeps its children; the relation keeps the child.
@@ -633,8 +653,10 @@ fn cleanup_and_cancel_remove_anyway_and_report_what_they_passed_over() {
     // A running v1, cancelled with --cleanup.
     let env = Env::new();
     env.init("v1", &[]);
-    env.init("v2", &["--continues", "v1"]);
-    env.init("v3", &["--continues", "v2"]);
+    env.init("v2", &[]);
+    env.link("v2", "v1");
+    env.init("v3", &[]);
+    env.link("v3", "v2");
     env.tick("v2", true);
     settle();
     let out = env.run(&["cancel", "v1", "--cleanup"]);
@@ -655,7 +677,8 @@ fn cleanup_and_cancel_remove_anyway_and_report_what_they_passed_over() {
     assert_eq!(v["error"]["code"], "pinned", "{v:#}");
     let env = Env::new();
     env.init("v1", &[]);
-    env.init("v2", &["--continues", "v1"]);
+    env.init("v2", &[]);
+    env.link("v2", "v1");
     env.ok(&["session", "pin", "v1", "--reason", "hold"]);
     let v = env.fails(&["cancel", "v1", "--cleanup"], 2);
     assert_eq!(v["error"]["code"], "pinned", "{v:#}");
@@ -667,11 +690,7 @@ fn a_relation_recorded_on_an_open_session_keeps_the_predecessor() {
     env.init("v1", &[]);
     env.tick("v1", true);
     env.init("v2", &[]);
-    let v = env.ok(&["session", "link", "v2", "--continues", "v1"]);
-    assert_eq!(
-        v,
-        json!({"name": "v2", "kind": "continues", "peer": "v1", "written": true})
-    );
+    env.link("v2", "v1");
     settle();
     let out = env.prune_all();
     assert!(removed(&out).is_empty(), "{out:#}");
@@ -682,167 +701,6 @@ fn a_relation_recorded_on_an_open_session_keeps_the_predecessor() {
 }
 
 #[test]
-fn a_stranger_records_a_takeover_with_no_anchor_authority_or_leg() {
-    let env = Env::new();
-    // v1 was dispatched by a coordinator that is gone.
-    env.init("v1", &["--dispatched-by", "coordinator-a"]);
-    env.tick("v1", true);
-    // An operator by hand, then an unrelated agent session's driver, each
-    // with nothing linking it to v1 or its dispatcher.
-    env.init("v2", &[]);
-    env.ok(&["session", "link", "v2", "--continues", "v1"]);
-    let b = env.run_env(
-        &[
-            "init",
-            "v3",
-            "--template",
-            env.template.to_str().unwrap(),
-            "--continues",
-            "v1",
-        ],
-        &[("KOTO_ANCHOR", "anchor-b")],
-    );
-    assert!(b.status.success(), "{b:?}");
-    settle();
-    let out = env.prune_all();
-    assert!(env.exists("v1"), "{out:#}");
-    let e = kept(&out, "v1");
-    assert_eq!(
-        e["relation_keepers"],
-        json!([keeper("v2", "alive", &[]), keeper("v3", "alive", &[])]),
-        "{e:#}"
-    );
-    // The relation is the only record naming v1, and nothing names the
-    // dispatcher.
-    for s in ["v2", "v3"] {
-        let keys = env.ok(&["context", "list", s]);
-        let links: Vec<&str> = keys
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|k| k.as_str())
-            .filter(|k| k.starts_with("koto/links/"))
-            .filter(|k| k.ends_with("/v1") || k.contains("coordinator-a"))
-            .collect();
-        assert_eq!(links, vec!["koto/links/continues/v1"], "{s}");
-    }
-}
-
-#[test]
-fn the_verb_refuses_and_writes_nothing() {
-    let env = Env::new();
-    env.init("v1", &[]);
-    env.init("v2", &["--continues", "v1"]);
-    env.init("other", &[]);
-    let anchor = env.run(&[
-        "session",
-        "anchor",
-        "open",
-        "--harness-session",
-        "h1",
-        "--source",
-        "startup",
-    ]);
-    assert!(anchor.status.success(), "{anchor:?}");
-    let anchors: Vec<String> = std::fs::read_dir(env.sessions())
-        .unwrap()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .filter(|n| n.starts_with("anchor-"))
-        .collect();
-    let anchor = anchors.first().expect("an anchor").clone();
-    // An anchor's close record, as its header marks it.
-    let closed = env.sessions().join("anchor-x-closed");
-    std::fs::create_dir_all(&closed).unwrap();
-    let header = json!({
-        "schema_version": 1, "workflow": "anchor-x-closed", "template_hash": "h",
-        "created_at": "2026-01-01T00:00:00Z", "session_id": "id-closed", "kind": "anchor-close",
-    });
-    std::fs::write(
-        closed.join("koto-anchor-x-closed.state.jsonl"),
-        format!("{header}\n"),
-    )
-    .unwrap();
-    let before = env.hashes("v2");
-    for pred in [
-        "a/b",
-        "v2",
-        "nosuch",
-        anchor.as_str(),
-        "anchor-x-closed",
-        "other",
-    ] {
-        let v = env.fails(&["session", "link", "v2", "--continues", pred], 2);
-        assert_eq!(v["command"], "session link", "{pred}: {v:#}");
-        assert_eq!(env.hashes("v2"), before, "{pred}");
-    }
-    // Repeating the relation the session holds changes nothing.
-    let v = env.ok(&["session", "link", "v2", "--continues", "v1"]);
-    assert_eq!(v["written"], false);
-    assert_eq!(env.hashes("v2"), before);
-    // Exactly one of the two link kinds.
-    env.fails(&["session", "link", "v2"], 2);
-    env.fails(
-        &[
-            "session",
-            "link",
-            "v2",
-            "--continues",
-            "v1",
-            "--dispatched-by",
-            "other",
-        ],
-        2,
-    );
-    // --continues-from takes a workspace.
-    env.fails(
-        &[
-            "session",
-            "link",
-            "v2",
-            "--continues",
-            "v1",
-            "--continues-from",
-            "relative/path",
-        ],
-        2,
-    );
-    // At init, a refused predecessor leaves no session behind.
-    let out = env.run(&[
-        "init",
-        "v9",
-        "--template",
-        env.template.to_str().unwrap(),
-        "--continues",
-        "nosuch",
-    ]);
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(!env.exists("v9"));
-}
-
-#[test]
-fn the_verb_takes_a_running_finished_or_pinned_predecessor() {
-    let env = Env::new();
-    env.init("running", &[]);
-    env.init("finished", &[]);
-    env.tick("finished", true);
-    env.init("pinned", &[]);
-    env.ok(&["session", "pin", "pinned", "--reason", "hold"]);
-    for pred in ["running", "finished", "pinned"] {
-        let succ = format!("after-{pred}");
-        env.init(&succ, &[]);
-        let v = env.ok(&["session", "link", &succ, "--continues", pred]);
-        assert_eq!(v["written"], true, "{pred}");
-    }
-    let from = env.work.to_str().unwrap().to_string();
-    env.init(
-        "by-path",
-        &["--continues", "finished", "--continues-from", &from],
-    );
-    assert!(env.relation_path("by-path", "finished").is_file());
-}
-
-#[test]
 fn an_unreadable_relation_keeps_what_it_names() {
     for (body, reason) in [
         (b"not json".to_vec(), "unparseable"),
@@ -850,7 +708,8 @@ fn an_unreadable_relation_keeps_what_it_names() {
     ] {
         let env = Env::new();
         env.init("v1", &[]);
-        env.init("v2", &["--continues", "v1"]);
+        env.init("v2", &[]);
+        env.link("v2", "v1");
         env.tick("v1", true);
         env.tick("v2", true);
         std::fs::write(env.relation_path("v2", "v1"), &body).unwrap();
@@ -868,7 +727,8 @@ fn an_unreadable_relation_keeps_what_it_names() {
 fn a_new_session_under_a_removed_predecessors_name_is_a_mismatch() {
     let env = Env::new();
     env.init("v1", &[]);
-    env.init("v2", &["--continues", "v1"]);
+    env.init("v2", &[]);
+    env.link("v2", "v1");
     env.ok(&["session", "cleanup", "v1"]);
     env.init("v1", &[]);
     env.tick("v1", true);
@@ -885,8 +745,10 @@ fn a_new_session_under_a_removed_predecessors_name_is_a_mismatch() {
 fn a_cycle_of_relations_keeps_every_session_on_it() {
     let env = Env::new();
     env.init("v1", &[]);
-    env.init("v2", &["--continues", "v1"]);
-    env.init("v3", &["--continues", "v2"]);
+    env.init("v2", &[]);
+    env.link("v2", "v1");
+    env.init("v3", &[]);
+    env.link("v3", "v2");
     // v1 continues v3 too, written by hand.
     let body = json!({
         "v": 1, "session": "v3", "session_id": env.header("v3")["session_id"],
@@ -920,7 +782,7 @@ fn the_relation_grants_no_authority() {
         env.init("v1", &[]);
         env.init("v2", &[]);
         if related {
-            env.ok(&["session", "link", "v2", "--continues", "v1"]);
+            env.link("v2", "v1");
         }
         env.ok(&["session", "pin", "v1", "--reason", "hold"]);
         let a = env.run(&[
@@ -949,4 +811,20 @@ fn the_relation_grants_no_authority() {
         ));
     }
     assert_eq!(shown[0], shown[1]);
+}
+
+#[test]
+fn a_supersede_naming_no_session_leaves_no_session_behind() {
+    let env = Env::new();
+    let out = env.run(&[
+        "init",
+        "v9",
+        "--template",
+        env.template.to_str().unwrap(),
+        "--continues",
+        "nosuch",
+        "--supersede",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!env.exists("v9"));
 }

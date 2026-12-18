@@ -53,6 +53,7 @@ of authority for this document).
 ├── _run_journal.jsonl                         # host-local record for external readers (see below)
 ├── _run_journal.NNNNNNNNNN.jsonl              # rotated journal files, when rotation is on
 ├── _run_journal.readers/                      # reader positions, written by readers (see below)
+├── _old_forms.jsonl                           # host-local record of old command forms run (see below)
 ├── _terminal_index.jsonl                      # derived (request-store skip-list)
 └── _terminal_index.compact.lock               # derived (request-store compaction lease)
 ```
@@ -126,7 +127,7 @@ Kept sessions accumulate only under a root that is itself kept (a root
 at a failure terminal, or one driven with `--no-cleanup` on every
 tick), until that root is pruned.
 
-A session started or linked with `--continues <P>` under the local
+A session started with `--continues <P>` under the local
 backend leaves a pointer beside its predecessor,
 `<P>/ctx/koto/continued-by/<prefix>/<successor>`, where `<prefix>` is the
 successor's workspace prefix. Its body is
@@ -157,8 +158,8 @@ would with the pointer deleted.
 holds sessions the layout migration could not place because their name
 was already taken at the flat level. They are whole sessions with their
 event logs intact, and deleting the directory destroys them. Run `koto
-session recover` to see what is in there and `koto session recover
---apply` to move it back into the session list.
+session recover` to see what is in there; it reports only, and moves
+nothing.
 
 Request records under `~/.koto/requests/` are authoritative too and
 have no cleanup verb at all, and so is the decider ledger. The four
@@ -398,6 +399,26 @@ readers directory holds files readers write, which koto only reads.
 `docs/reference/run-journal.md` documents the record format, the rotation
 and reader rules, the settings and how to remove the journal by hand.
 
+## Old forms record: `~/.koto/_old_forms.jsonl`
+
+One JSON line for each run of a command form that still works but is due
+to be removed once nothing runs it (`koto init --continues --supersede`
+with its `--carry` and `--expect-state`, `koto session import`,
+`koto session link --adopted-by`, `koto session anchor correct` and
+`koto session chain`). A line names the forms, the time, the koto
+version, the directory, and what ran koto: the parent process's command
+line, a guess at whether that was a script, an agent or a person, and
+`KOTO_ANCHOR` when set. `koto old-forms` reads it back; the
+[CLI usage guide](guides/cli-usage.md#old-forms) gives the line format.
+
+- **Derivability:** none, but nothing koto does depends on it: no
+  command other than `koto old-forms` reads it, and deleting it only
+  forgets the runs recorded so far.
+- **Permissions:** koto creates it mode 0600.
+- **Failure:** the append is best effort. A file that can't be written
+  never fails the command it records.
+- **Cloud sync:** it stays on this host.
+
 ## Derived files introduced by the request-store
 
 ### 1. `~/.koto/_terminal_index.jsonl`
@@ -532,8 +553,7 @@ together with the old copy beside it, only when the session it points
 at is present at its target, with a log that reads cleanly and begins
 with every event of the old copy's log, and the copy (or any session
 continuing it) is no longer running, pinned or within retention.
-`session.cloud.marker_retain_days` and `--source-retired` are accepted
-but no longer decide. That mode works on the bucket only and never touches
+`session.cloud.marker_retain_days` is accepted but no longer decides. That mode works on the bucket only and never touches
 `$HOME/.koto/sessions/` beyond its stored plan; see
 `docs/guides/cloud-sync-setup.md` for the rule.
 

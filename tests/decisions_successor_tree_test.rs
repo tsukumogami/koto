@@ -17,6 +17,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/continues_fixture.rs"]
+mod continues_fixture;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 #[path = "support/prompt_fixture.rs"]
@@ -456,8 +458,14 @@ fn a_lane_under_a_superseding_director_is_in_the_old_directors_tree() {
 fn a_plain_continues_gains_no_standing() {
     let env = Env::new();
     let q = root_lane(&env);
-    // Continues the lane, but nothing fenced it: no supersede hop.
-    env.init("rlane2", &["--continues", "rlane1"]);
+    // Continues the lane, but nothing fenced it (an older koto's
+    // `--continues` alone): no supersede hop.
+    env.init("rlane2", &[]);
+    continues_fixture::link_unfenced(&env.sessions(), "rlane2", "rlane1");
+    assert!(env
+        .sessions()
+        .join("rlane2/ctx/koto/links/continues/rlane1")
+        .is_file());
 
     let before = env.snapshot();
     outside_tree(&env.carry(&q, "rlane1w", "rlane2"));
@@ -472,7 +480,11 @@ fn a_continuation_the_fence_does_not_name_gains_no_standing() {
     // continue the lane.
     env.supersede("rlane2", "rlane1");
     env.init("rlane3", &[]);
-    env.ok(&["session", "link", "rlane3", "--continues", "rlane1"]);
+    continues_fixture::link_unfenced(&env.sessions(), "rlane3", "rlane1");
+    assert!(env
+        .sessions()
+        .join("rlane3/ctx/koto/links/continues/rlane1")
+        .is_file());
 
     let before = env.snapshot();
     outside_tree(&env.carry(&q, "rlane1w", "rlane3"));

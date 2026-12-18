@@ -469,7 +469,8 @@ Body text.
         }
     }
 
-    /// The events `koto session rebind --whole` writes, each missing a field
+    /// The events an older koto's whole-binding move wrote, which old logs
+    /// still carry, each missing a field
     /// koto-session-reader's payload type requires (or, for the move's own
     /// `execution_anchor_rebound`, with `epoch` of the wrong type), so a
     /// clean result can only mean the spec doesn't declare the shape.
@@ -504,8 +505,8 @@ Body text.
         }
     }
 
-    /// The lines the close of a replaced run writes (`koto init --replaces`,
-    /// `koto session replace`): a `workflow_cancelled` naming the new run
+    /// The lines the close of a replaced run wrote under an older koto,
+    /// which old logs still carry: a `workflow_cancelled` naming the new run
     /// and a `session_superseded` fence marked `replaced`, beside a plain
     /// fence without the flag, validate clean. Each malformed variant is
     /// rejected, which only a spec that declares the fields can do: the

@@ -485,7 +485,20 @@ fn session_start_refuses_when_the_existence_check_cant_finish() {
     f.init("parent");
     let before = f.bucket_under(&f.session_prefix("kid"));
     fail_lookup(&f, "kid");
-    let out = f.koto(&["session", "start", "kid", "--parent", "parent"]);
+    let out = f.koto(&[
+        "session",
+        "start",
+        "kid",
+        "--parent",
+        "parent",
+        "--needs-agent",
+        "--role",
+        "worker",
+        "--template",
+        "work-on",
+        "--inputs",
+        "{}",
+    ]);
     let object = assert_refused(&out, "session_lookup_failed");
     assert!(object["reason"].is_string(), "{object}");
     assert!(

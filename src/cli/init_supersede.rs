@@ -38,7 +38,7 @@
 //! Under the cloud backend the predecessor usually lives under another
 //! workspace's prefix, and steps 1 and 2 work on the bucket's copy there,
 //! not on this host's: its state is pulled with its ETag (from the
-//! `--continues-from` prefix, else the one its local copy records), checked,
+//! prefix its local copy records), checked,
 //! its decision areas are listed for the marker's decision id, and it is
 //! pushed back with the fence appended, conditional on that ETag. A failed
 //! listing, a refused or failed conditional push, or a bucket that can't
@@ -328,7 +328,6 @@ pub(crate) struct SupersedeArgs<'a> {
     pub intent: Option<&'a str>,
     pub dispatched_by: Option<&'a str>,
     pub pred: &'a str,
-    pub continues_from: Option<&'a str>,
     pub execution_dir: Option<&'a Path>,
     pub legacy_environment: bool,
     pub carry: &'a [String],
@@ -476,19 +475,18 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
     }
     // The predecessor's name, existence and kind, checked before anything
     // is written, as plain `--continues` checks them.
-    let target = super::session::resolve_continues(backend, name, pred, args.continues_from)
-        .unwrap_or_else(|e| {
-            super::exit_with_error_code(
-                serde_json::json!({"error": e.message, "command": "init"}),
-                e.exit,
-            )
-        });
+    let target = super::session::resolve_continues(backend, name, pred).unwrap_or_else(|e| {
+        super::exit_with_error_code(
+            serde_json::json!({"error": e.message, "command": "init"}),
+            e.exit,
+        )
+    });
 
     // 1. Check: the bucket's copy under the cloud backend, else the log.
     let pred_log = backend.session_dir(pred).join(state_file_name(pred));
     let pulled = backend
         .as_cloud()
-        .map(|cloud| pull_pred(cloud, pred, args.continues_from, &target));
+        .map(|cloud| pull_pred(cloud, pred, &target));
     let pred_events = match &pulled {
         Some(pulled) => pulled.events.clone(),
         None => {
@@ -1188,26 +1186,21 @@ fn trusted(pred: &str, fence: SupersedeFence) -> SupersedeFence {
     fence
 }
 
-/// Pull `pred`'s state from the bucket for the fence: from the
-/// `--continues-from` workspace when one was named, else from the prefix
-/// this host's copy records as its home, else from the prefix it was looked
-/// up under. A copy that can't be read exits 3, and a prefix holding none
+/// Pull `pred`'s state from the bucket for the fence: from the prefix this
+/// host's copy records as its home, else from the prefix it was looked up
+/// under. A copy that can't be read exits 3, and a prefix holding none
 /// exits 3 `fence_unavailable`; either way nothing is written.
 fn pull_pred(
     cloud: &CloudBackend,
     pred: &str,
-    continues_from: Option<&str>,
     target: &super::session::ContinuesTarget,
 ) -> PulledState {
-    let prefix = match (continues_from, target.prefix()) {
-        (Some(_), Some(prefix)) => prefix.to_string(),
-        (_, looked_up) => cloud
-            .home_prefix(pred)
-            .map(|home| home.prefix)
-            .ok()
-            .or_else(|| looked_up.map(str::to_string))
-            .unwrap_or_else(|| cloud.workspace_prefix().to_string()),
-    };
+    let prefix = cloud
+        .home_prefix(pred)
+        .map(|home| home.prefix)
+        .ok()
+        .or_else(|| target.prefix().map(str::to_string))
+        .unwrap_or_else(|| cloud.workspace_prefix().to_string());
     match cloud.pull_for_fence(&prefix, pred) {
         Ok(Some(pulled)) => pulled,
         Ok(None) => refuse(

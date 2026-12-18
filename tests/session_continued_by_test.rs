@@ -1,8 +1,8 @@
-//! The local successor pointer: `koto init S --continues P` and
-//! `koto session link S --continues P` leave
+//! The local successor pointer: `koto init S --continues P --supersede`
+//! leaves
 //! `<sessions>/<P>/ctx/koto/continued-by/<Sp>/<S>` and the store's
-//! `.continued-by-since` stamp, a failed write is owed and repaired by the
-//! next tick, and removing or moving `S` takes its pointer along.
+//! `.continued-by-since` stamp, a failed pointer write is owed and repaired
+//! by the next tick, and removing or moving `S` takes its pointer along.
 //!
 //! Every koto process runs in its own temporary directory, under a scratch
 //! `HOME` and `KOTO_HOME`, with every `KOTO_*` variable inherited from the
@@ -12,6 +12,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/continues_fixture.rs"]
+mod continues_fixture;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -152,6 +154,12 @@ impl Env {
         self.ok(&args)
     }
 
+    /// Record that `succ` continues `pred` without fencing `pred`, as an
+    /// older koto's `--continues` alone did: the relation, then the pointer.
+    fn link(&self, succ: &str, pred: &str) {
+        continues_fixture::link_unfenced(&self.sessions(), succ, pred);
+    }
+
     fn header(&self, name: &str) -> Value {
         let log = self
             .sessions()
@@ -200,16 +208,12 @@ fn json(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn stderr(out: &std::process::Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
 #[test]
 fn init_continues_writes_the_pointer_and_the_stamp() {
     let env = Env::new();
     env.init("p", &[]);
     assert!(!env.stamp().exists(), "no successor recorded yet");
-    env.init("q", &["--continues", "p"]);
+    env.init("q", &["--continues", "p", "--supersede"]);
     env.assert_pointer("p", "q");
     assert_eq!(
         json(&env.stamp()),
@@ -217,7 +221,7 @@ fn init_continues_writes_the_pointer_and_the_stamp() {
     );
     assert!(!env.owed("q"));
 
-    // With --supersede too, and the stamp is kept as it was.
+    // A second successor, and the stamp is kept as it was.
     let stamp = std::fs::read(env.stamp()).unwrap();
     env.init("r", &["--continues", "q", "--supersede"]);
     env.assert_pointer("q", "r");
@@ -225,18 +229,15 @@ fn init_continues_writes_the_pointer_and_the_stamp() {
 }
 
 #[test]
-fn session_link_writes_the_pointer_and_a_rerun_repairs_it() {
+fn a_rerun_of_the_supersede_repairs_the_pointer() {
     let env = Env::new();
     env.init("p", &[]);
-    env.init("s", &[]);
-    env.ok(&["session", "link", "s", "--continues", "p"]);
+    env.init("s", &["--continues", "p", "--supersede"]);
     env.assert_pointer("p", "s");
     assert!(env.stamp().is_file());
 
     std::fs::remove_file(env.pointer("p", "s")).unwrap();
-    let out = env.ok(&["session", "link", "s", "--continues", "p"]);
-    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(printed["written"], false, "the relation was already held");
+    env.init("s", &["--continues", "p", "--supersede"]);
     env.assert_pointer("p", "s");
 }
 
@@ -251,13 +252,9 @@ fn a_failed_write_warns_exits_0_and_the_next_tick_repairs_it() {
     env.init("p", &[]);
     let koto = env.sessions().join("p").join("ctx").join("koto");
     std::fs::set_permissions(&koto, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let out = env.init("s", &["--continues", "p"]);
+    env.init("s", &[]);
+    env.link("s", "p");
     std::fs::set_permissions(&koto, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(
-        stderr(&out).contains("could not record that 's' continues 'p' for session chain"),
-        "{}",
-        stderr(&out)
-    );
     assert!(!env.pointer("p", "s").exists());
     assert!(env.owed("s"));
 
@@ -271,12 +268,8 @@ fn a_removed_ctx_stays_removed() {
     let env = Env::new();
     env.init("p", &[]);
     std::fs::remove_dir_all(env.sessions().join("p").join("ctx")).unwrap();
-    let out = env.init("s", &["--continues", "p"]);
-    assert!(
-        stderr(&out).contains("could not record"),
-        "{}",
-        stderr(&out)
-    );
+    env.init("s", &[]);
+    env.link("s", "p");
     assert!(!env.sessions().join("p").join("ctx").exists());
     assert!(env.owed("s"));
 }
@@ -286,7 +279,7 @@ fn prune_removes_the_successor_and_its_pointer_goes_with_it() {
     let env = Env::new();
     // The predecessor is still running, so the prune keeps it.
     env.init("p", &[]);
-    env.init("s", &["--continues", "p"]);
+    env.init("s", &["--continues", "p", "--supersede"]);
     env.assert_pointer("p", "s");
     env.ok(&[
         "next",
@@ -307,7 +300,7 @@ fn prune_removes_the_successor_and_its_pointer_goes_with_it() {
 fn session_cleanup_takes_the_pointer_with_it() {
     let env = Env::new();
     env.init("p", &[]);
-    env.init("s", &["--continues", "p"]);
+    env.init("s", &["--continues", "p", "--supersede"]);
     env.assert_pointer("p", "s");
     env.ok(&["session", "cleanup", "s"]);
     assert!(!env.sessions().join("s").exists(), "s was not cleaned up");
@@ -332,7 +325,8 @@ fn names(chain: &Value) -> Vec<String> {
 fn the_chain_read_from_the_predecessor_lists_its_successor_complete() {
     let env = Env::new();
     env.init("p", &[]);
-    env.init("s", &["--continues", "p"]);
+    env.init("s", &[]);
+    env.link("s", "p");
     let from_p = chain(&env, "p");
     assert_eq!(names(&from_p), ["p", "s"]);
     assert_eq!(from_p["stretches"][0]["complete"], true, "{from_p}");
@@ -353,7 +347,8 @@ fn the_chain_read_from_the_predecessor_lists_its_successor_complete() {
 fn a_forged_pointer_id_is_a_broken_hop_and_is_left_as_it_is() {
     let env = Env::new();
     env.init("p", &[]);
-    env.init("s", &["--continues", "p"]);
+    env.init("s", &[]);
+    env.link("s", "p");
     let pointer = env.pointer("p", "s");
     let forged = br#"{"v":1,"holder_session_id":"forged"}"#;
     std::fs::write(&pointer, forged).unwrap();
@@ -372,7 +367,7 @@ fn a_holder_created_before_the_stamp_predates_the_record() {
     // creation is before the stamp's `at`.
     std::thread::sleep(Duration::from_millis(20));
     env.init("p", &[]);
-    env.init("q", &["--continues", "p"]);
+    env.init("q", &["--continues", "p", "--supersede"]);
     assert!(env.stamp().is_file());
 
     let from_old = chain(&env, "old");
