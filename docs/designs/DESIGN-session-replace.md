@@ -43,6 +43,7 @@ rationale: |
   because a stale writer, an older build or a second host could lose data
   under them. The version floor (koto#669) is a precondition, and import's
   conditional commit is a follow-up.
+upstream: docs/briefs/BRIEF-session-replace.md
 ---
 
 # DESIGN: Session replace
