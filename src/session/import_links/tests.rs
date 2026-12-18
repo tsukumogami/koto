@@ -552,3 +552,37 @@ fn the_copy_holds_one_relation_naming_the_source() {
     );
     assert_consistent(&s.ctx, &manifest);
 }
+
+/// An import records its two lineage facts in the path index before it
+/// writes them, and starts no index for a store that has none.
+#[test]
+fn an_import_appends_its_import_and_continues_rows_to_an_existing_index() {
+    let s = store();
+    let mut manifest = staged(&s.ctx, &[]);
+    settle(&s, None, &mut manifest);
+    assert!(!s.base.join(crate::session::path_index::INDEX_FILE).exists());
+
+    let s = store();
+    let index = s.base.join(crate::session::path_index::INDEX_FILE);
+    std::fs::write(
+        &index,
+        "{\"v\":1,\"t\":\"built\",\"koto\":\"x\",\"at\":\"y\"}\n",
+    )
+    .unwrap();
+    let mut manifest = staged(&s.ctx, &[]);
+    settle(&s, None, &mut manifest);
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&index)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[1]["t"], "import");
+    assert_eq!(rows[1]["copy"], "copy");
+    assert_eq!(rows[1]["from"], "src");
+    assert_eq!(rows[1]["from_id"], "src-id");
+    assert_eq!(rows[2]["t"], "continues");
+    assert_eq!(rows[2]["holder"], "copy");
+    assert_eq!(rows[2]["peer"], "src");
+    assert_eq!(rows[2]["peer_id"], "src-id");
+}

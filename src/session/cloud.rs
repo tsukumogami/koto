@@ -6462,6 +6462,12 @@ impl CloudBackend {
             .unwrap_or_default();
         let ctx_dir = session_dir.join("ctx");
         std::fs::create_dir_all(&ctx_dir)?;
+        // The path index learns of each lineage key the pull brings before
+        // it is written, under the shared index lock held across the loop.
+        let _index = crate::session::path_index::record_lineage(
+            self.local.base_dir(),
+            &lineage_rows_of_pull(id, &objects),
+        );
         for (file_name, mut data) in objects {
             let local_path = ctx_dir.join(&file_name);
             if let Some(parent) = local_path.parent() {
@@ -6481,6 +6487,42 @@ impl CloudBackend {
 
         Ok(())
     }
+}
+
+/// The path index rows for the lineage keys a pull of session `id` brings:
+/// the continues relation (`koto/links/continues/<pred>`) and the imported-from
+/// record. A body that can't be read still gets its continues row, naming the
+/// predecessor without an id.
+fn lineage_rows_of_pull(
+    id: &str,
+    objects: &[(String, Vec<u8>)],
+) -> Vec<crate::session::path_index::LineageRow> {
+    use crate::session::path_index::LineageRow;
+    let prefix = crate::session::links::continues_prefix();
+    let mut rows = Vec::new();
+    for (key, bytes) in objects {
+        let body = serde_json::from_slice::<serde_json::Value>(bytes).ok();
+        let text = |field: &str| {
+            body.as_ref()
+                .and_then(|b| b.get(field))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        if let Some(pred) = key.strip_prefix(prefix.as_str()) {
+            rows.push(LineageRow::Continues {
+                holder: id.to_string(),
+                peer: pred.to_string(),
+                peer_id: text("session_id").filter(|s| !s.is_empty()),
+            });
+        } else if key == crate::session::import_links::IMPORTED_FROM_KEY {
+            rows.push(LineageRow::Import {
+                copy: id.to_string(),
+                from: text("from_session").unwrap_or_default(),
+                from_id: text("from_session_id").unwrap_or_default(),
+            });
+        }
+    }
+    rows
 }
 
 /// Bring a decision object down to `local_path` create-only: a file, or
@@ -8941,6 +8983,10 @@ impl CloudBackend {
                     let manifest = self.read_source_manifest(&source)?;
                     let template = self.import_template(req, &source)?;
                     let machine_id = import_machine_id()?;
+                    // The path index's lock, shared, until the copy is in
+                    // place: a rebuild can't replace the index between the
+                    // rows the settlement appends and the move they describe.
+                    let _index = crate::session::path_index::hold_shared(self.local.base_dir());
                     let (mut staging, session_id, manifest) =
                         self.stage_import(req, &source, &template, manifest, &machine_id, None)?;
                     // The back-reference first, so no copy holding the
@@ -14314,6 +14360,55 @@ mod tests {
         assert!(started.elapsed() >= hold / 2, "the force pull did not wait");
         holder.join().unwrap();
         assert_eq!(fs::read(&state).unwrap(), remote);
+    }
+
+    /// A force pull of a session whose bucket copy holds a continues relation
+    /// and an imported-from record appends their rows to the path index, so
+    /// `needed` finds the successor without a rebuild.
+    #[cfg(unix)]
+    #[test]
+    fn a_force_pull_records_the_lineage_keys_it_brings_in_the_path_index() {
+        let remote = guard_log("wf", "id-a", None);
+        let continues = serde_json::json!({"v": 1, "session": "pred", "session_id": "id-pred"});
+        let imported = serde_json::json!({"from_session": "src", "from_session_id": "id-src"});
+        let endpoint = serve(vec![
+            ("/wf/koto-wf.state.jsonl".to_string(), remote),
+            (
+                "/wf/ctx/koto/links/continues/pred".to_string(),
+                serde_json::to_vec(&continues).unwrap(),
+            ),
+            (
+                "/wf/ctx/koto/imported-from".to_string(),
+                serde_json::to_vec(&imported).unwrap(),
+            ),
+        ])
+        .url;
+        let tmp = TempDir::new().unwrap();
+        write_log(tmp.path(), "wf", &guard_log("wf", "id-a", None));
+        let index = tmp.path().join(crate::session::path_index::INDEX_FILE);
+        fs::write(
+            &index,
+            "{\"v\":1,\"t\":\"built\",\"koto\":\"x\",\"at\":\"y\"}\n",
+        )
+        .unwrap();
+        let backend = cloud_backend_at(tmp.path(), endpoint);
+        backend.force_pull_session("wf").unwrap();
+        let rows: Vec<serde_json::Value> = fs::read_to_string(&index)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let continues: Vec<_> = rows.iter().filter(|r| r["t"] == "continues").collect();
+        assert_eq!(continues.len(), 1, "{rows:?}");
+        assert_eq!(continues[0]["holder"], "wf");
+        assert_eq!(continues[0]["peer"], "pred");
+        assert_eq!(continues[0]["peer_id"], "id-pred");
+        let imports: Vec<_> = rows.iter().filter(|r| r["t"] == "import").collect();
+        assert_eq!(imports.len(), 1, "{rows:?}");
+        assert_eq!(imports[0]["copy"], "wf");
+        assert_eq!(imports[0]["from"], "src");
+        assert_eq!(imports[0]["from_id"], "id-src");
+        assert!(tmp.path().join("wf/ctx/koto/imported-from").exists());
     }
 
     /// `context add` takes the log's append lock once and passes it to its

@@ -1074,33 +1074,39 @@ pub fn handle_unpin(backend: &Backend, name: &str, reason: Option<&str>) -> Resu
 /// [`CloudBackend::bucket_reader`]: crate::session::cloud::CloudBackend::bucket_reader
 pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
     use crate::session::cloud::CloudBackend;
-    use crate::session::needed::{needed, Answer, Bucket};
+    use crate::session::needed::{needed_noted, Answer, Bucket};
 
-    let answer = match needed_store() {
-        Ok((base, None)) => needed(
+    let (answer, notice) = match needed_store() {
+        Ok((base, None)) => needed_noted(
             &base,
             std::path::Path::new(path),
             &Bucket::None,
             owner_ended,
         ),
         Ok((base, Some(cloud))) => match CloudBackend::bucket_reader(base.clone(), &cloud) {
-            Ok(reader) => needed(
+            Ok(reader) => needed_noted(
                 &base,
                 std::path::Path::new(path),
                 &Bucket::Reads(&reader),
                 owner_ended,
             ),
-            Err(_) => needed(
+            Err(_) => needed_noted(
                 &base,
                 std::path::Path::new(path),
                 &Bucket::Unavailable,
                 owner_ended,
             ),
         },
-        Err(e) => Answer::Undecided(format!(
-            "can't decide: the sessions directory can't be found: {e:#}"
-        )),
+        Err(e) => (
+            Answer::Undecided(format!(
+                "can't decide: the sessions directory can't be found: {e:#}"
+            )),
+            None,
+        ),
     };
+    if let Some(notice) = notice {
+        eprintln!("{notice}");
+    }
     match &answer {
         Answer::Undecided(_) => eprintln!("{}", answer.line()),
         _ => println!("{}", answer.line()),

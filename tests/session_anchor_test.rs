@@ -201,13 +201,15 @@ fn hashes(dir: &Path, session: &str) -> BTreeMap<PathBuf, String> {
     out
 }
 
-/// Hashes of every session in the store except `except`.
+/// Hashes of every session in the store except `except`. The path index and
+/// its lock sit beside the sessions, which `koto next` keeps current; they
+/// are not sessions.
 fn store_hashes(dir: &Path, except: &[&str]) -> BTreeMap<String, BTreeMap<PathBuf, String>> {
     std::fs::read_dir(sessions(dir))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !except.contains(&n.as_str()))
+        .filter(|n| !except.contains(&n.as_str()) && !n.starts_with(".path-index."))
         .map(|n| {
             let h = hashes(dir, &n);
             (n, h)

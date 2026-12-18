@@ -132,15 +132,21 @@ pub(crate) fn session_names(base: &Path) -> anyhow::Result<Vec<String>> {
         if name.starts_with('.') || validate_session_id(&name).is_err() {
             continue;
         }
-        let state = base.join(&name).join(state_file_name(&name));
-        if fs::symlink_metadata(&state).is_ok()
-            || fs::symlink_metadata(base.join(&name)).is_ok_and(|m| m.file_type().is_symlink())
-        {
+        if is_session_entry(base, &name) {
             names.push(name);
         }
     }
     names.sort();
     Ok(names)
+}
+
+/// Whether `name`, a valid session id, is a session under `base` as
+/// [`session_names`] counts one: its state file exists, or its directory is
+/// a symlink (which later reads refuse as a store problem).
+pub(crate) fn is_session_entry(base: &Path, name: &str) -> bool {
+    let state = base.join(name).join(state_file_name(name));
+    fs::symlink_metadata(&state).is_ok()
+        || fs::symlink_metadata(base.join(name)).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// The `session_imported` fields the migration check compares.
@@ -195,7 +201,15 @@ impl Graph {
     /// the sessions directory can't be listed; anything else unreadable is
     /// recorded as a problem that keeps what it touches.
     pub fn scan(base: &Path) -> anyhow::Result<Graph> {
-        let names = session_names(base)?;
+        Ok(Self::scan_names(base, session_names(base)?))
+    }
+
+    /// Read the sessions `names` under `base` and build the graph over just
+    /// those. [`Graph::scan`] is this over every session; the path index's
+    /// read path passes the sessions it can't rule out and the sessions
+    /// their lineage reaches, so a link to a session outside `names` reads
+    /// as naming nothing here.
+    pub(crate) fn scan_names(base: &Path, names: Vec<String>) -> Graph {
         let mut facts = BTreeMap::new();
         for name in names {
             let f = SessionFacts::read(base, &name);
@@ -218,7 +232,7 @@ impl Graph {
         };
         graph.build_edges();
         graph.build_directed();
-        Ok(graph)
+        graph
     }
 
     /// Resolve every continues link, outside the undirected edges and the

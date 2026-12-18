@@ -65,6 +65,7 @@ use std::path::Path;
 pub use facts::{
     AimedFact, ContinuesFact, ImportedFrom, LinkFact, SessionFacts, IMPORTED_FROM_KEY,
 };
+pub(crate) use graph::{is_session_entry, session_names};
 pub use graph::{Directed, Edge, Graph, Scope, Via};
 pub use judge::{
     CloseKind, Judge, Judgment, Keeper, Member, MemberKind, ReleaseInstant, Retention, Unreadable,

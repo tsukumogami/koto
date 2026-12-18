@@ -38,6 +38,7 @@ pub mod session_chain;
 pub mod session_index;
 pub(crate) mod session_inventory;
 pub mod session_mode;
+pub mod session_path_index;
 #[cfg(unix)]
 pub(crate) mod session_prune;
 pub(crate) mod session_reports;
@@ -1335,6 +1336,17 @@ pub enum SessionCommand {
     Index {
         #[command(subcommand)]
         action: session_index::IndexCommand,
+    },
+
+    /// Build, or check, the index `koto session needed` reads.
+    ///
+    /// The path index lets `needed` read only the sessions that could be
+    /// anchored under a path, not every session in the store. `rebuild`
+    /// writes it; `status` says what it holds and whether `needed` would
+    /// trust it.
+    PathIndex {
+        #[command(subcommand)]
+        action: session_path_index::PathIndexCommand,
     },
 
     /// Move a session's execution anchor to another directory.
@@ -3600,6 +3612,9 @@ fn run_command(app: App) -> Result<()> {
         Command::Session {
             subcommand: SessionCommand::Index { action },
         } => session_index::handle(action),
+        Command::Session {
+            subcommand: SessionCommand::PathIndex { action },
+        } => session_path_index::handle(action),
         // Reads the store directly, so it needs no backend: refusing before
         // one is built keeps every exit on its own stderr object.
         Command::Session {
@@ -3735,6 +3750,7 @@ fn run_command(app: App) -> Result<()> {
                 }
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Index { .. } => unreachable!("handled before the backend"),
+                SessionCommand::PathIndex { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Workflows { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Reports { .. } => unreachable!("handled before the backend"),
                 SessionCommand::List {
@@ -7735,6 +7751,16 @@ fn handle_next(
                 );
             }
         }
+    }
+
+    // The path index `koto session needed` reads: built when missing and
+    // refreshed at most every ten minutes. The sessions directory is the one
+    // `needed` resolves, which `KOTO_SESSIONS_BASE` can place away from the
+    // koto home the passes above key off. Best effort and silent: a store or
+    // config that can't be resolved, or an index that can't be written,
+    // leaves this tick's answer as it would be without it.
+    if let Ok((sessions_base, _)) = session::needed_store() {
+        crate::session::path_index::maintain(&sessions_base);
     }
 
     // 1. Mutual exclusivity check
