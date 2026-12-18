@@ -257,7 +257,7 @@ impl Hosts {
             .is_some()
     }
 
-    /// `koto init <succ> --continues p --continues-from W1 --supersede`
+    /// `koto init <succ> --continues p --supersede`, run from W2
     /// with every carried prefix.
     fn supersede_args(&self, succ: &str) -> Vec<String> {
         let mut args: Vec<String> = [
@@ -267,8 +267,6 @@ impl Hosts {
             self.template.to_str().unwrap(),
             "--continues",
             "p",
-            "--continues-from",
-            self.w1.to_str().unwrap(),
             "--supersede",
         ]
         .iter()
@@ -335,7 +333,7 @@ fn exit_of(out: &std::process::Output) -> Option<i32> {
     out.status.code()
 }
 
-/// A successor on another host, in another workspace, fences the
+/// A successor in another workspace on the predecessor's host fences the
 /// predecessor in W1's prefix with one conditional PUT of its state,
 /// creates itself in W2's prefix, carries every carried key there and
 /// writes the marker. A re-run changes nothing.
@@ -348,7 +346,7 @@ fn a_cross_prefix_supersede_fences_creates_and_carries() {
     let before = h.bucket();
     h.s3.clear_requests();
 
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     let body = printed_json(&out.stdout);
     assert_eq!(body["outcome"], "superseded");
@@ -393,9 +391,6 @@ fn a_cross_prefix_supersede_fences_creates_and_carries() {
     assert_eq!(marker["actor"], fences[0]["payload"]["actor"]);
     assert_eq!(marker["time"], fences[0]["payload"]["at"]);
     assert!(marker["decisions_through"].is_null());
-    // Host 1's own copy of p gets the marker on its next pull, not from
-    // this host, which holds no copy of p.
-    assert!(!h.sessions(2).join("p/ctx/koto/superseded-by").exists());
 
     // Under W1 only p's state file and the marker changed, besides the
     // back-reference `--continues` puts beside it.
@@ -409,6 +404,20 @@ fn a_cross_prefix_supersede_fences_creates_and_carries() {
         }
         assert_eq!(before.get(key), Some(bytes), "{key} changed under W1");
     }
+    // The back-reference sits beside p in its own workspace, not beside a
+    // copy of p under the successor's.
+    assert!(
+        after
+            .keys()
+            .any(|k| k.starts_with(&format!("{w1}/p/ctx/koto/continued-by/"))),
+        "no back-reference beside p under W1"
+    );
+    assert!(
+        !after
+            .keys()
+            .any(|k| k.starts_with(&format!("{w2}/p/ctx/koto/continued-by/"))),
+        "a back-reference landed under W2"
+    );
 
     // Under W2: every carried key, nothing else of p's, and the marker.
     for (key, value) in PRED_KEYS {
@@ -455,7 +464,7 @@ fn a_cross_prefix_supersede_fences_creates_and_carries() {
 
     // A re-run changes nothing.
     let again = h.bucket();
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     let body = printed_json(&out.stdout);
     assert_eq!(body["outcome"], "unchanged");
@@ -498,7 +507,7 @@ fn the_marker_records_the_bucket_s_decisions_and_a_re_run_writes_a_missing_one()
             ],
         );
     }
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["marker"], "written");
     let marker_key = h.pred_ctx("koto/superseded-by");
@@ -507,7 +516,7 @@ fn the_marker_records_the_bucket_s_decisions_and_a_re_run_writes_a_missing_one()
     assert_eq!(marker["decisions_through"], "000000000002");
 
     h.s3.remove(&marker_key);
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     let body = printed_json(&out.stdout);
     assert_eq!(body["outcome"], "unchanged");
@@ -516,7 +525,7 @@ fn the_marker_records_the_bucket_s_decisions_and_a_re_run_writes_a_missing_one()
     assert_eq!(again, marker);
 
     let before = h.s3.object(&marker_key);
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["marker"], "present");
     assert_eq!(h.s3.object(&marker_key), before);
@@ -533,12 +542,12 @@ fn a_refused_conditional_push_exits_3_with_nothing_written() {
     for status in [412, 501] {
         let before = h.bucket();
         h.s3.fail("PUT", &h.pred_state_key(), status);
-        let out = h.supersede(2, "s");
+        let out = h.supersede(1, "s");
         assert_eq!(exit_of(&out), Some(3), "{status}: {out:?}");
         assert_eq!(printed_json(&out.stdout)["code"], "fence_unavailable");
         h.s3.clear_faults();
         assert_eq!(h.bucket(), before, "{status}: the bucket changed");
-        assert!(!h.sessions(2).join("s").exists(), "{status}: s was created");
+        assert!(!h.sessions(1).join("s").exists(), "{status}: s was created");
         assert!(h.fences().is_empty());
     }
 }
@@ -555,7 +564,7 @@ fn two_racing_successors_yield_one_fence_and_one_refusal() {
     let args_t = h.supersede_args("t");
     let (a, b) = std::thread::scope(|scope| {
         let a = scope.spawn(|| h.cmd(1, &h.w2).args(&args_s).output().unwrap());
-        let b = scope.spawn(|| h.cmd(2, &h.w2).args(&args_t).output().unwrap());
+        let b = scope.spawn(|| h.cmd(1, &h.w2).args(&args_t).output().unwrap());
         (a.join().unwrap(), b.join().unwrap())
     });
     let codes = [exit_of(&a), exit_of(&b)];
@@ -594,7 +603,7 @@ fn a_re_run_after_the_fence_finishes_the_carry_once() {
     let h = Hosts::new();
     h.predecessor();
     h.s3.fail("GET", &h.pred_ctx("record/a"), 500);
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(1), "{out:?}");
     let refused = printed_json(&out.stdout);
     assert_eq!(refused["code"], "carry_incomplete", "{refused}");
@@ -613,7 +622,7 @@ fn a_re_run_after_the_fence_finishes_the_carry_once() {
     h.s3.clear_faults();
     h.s3.clear_requests();
 
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     let body = printed_json(&out.stdout);
     assert_eq!(body["outcome"], "unchanged");
@@ -630,7 +639,7 @@ fn a_re_run_after_the_fence_finishes_the_carry_once() {
     let read: Vec<String> = h.carried_gets().into_iter().map(|r| r.key).collect();
     assert_eq!(read, vec![h.pred_ctx("record/a")]);
 
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["carried"], 0);
     assert_eq!(h.fences().len(), 1);
@@ -646,12 +655,12 @@ fn a_key_only_the_successor_s_bucket_manifest_lists_is_fetched() {
     let h = Hosts::new();
     h.predecessor();
     h.s3.fail("GET", &h.pred_ctx("record/a"), 500);
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(1), "{out:?}");
     h.s3.clear_faults();
     let pushed: Value =
         serde_json::from_slice(&h.s3.object(&h.succ_ctx("manifest.json")).unwrap()).unwrap();
-    let ctx = h.sessions(2).join("s").join("ctx");
+    let ctx = h.sessions(1).join("s").join("ctx");
     let local_manifest = ctx.join("manifest.json");
     let mut local: Value =
         serde_json::from_slice(&std::fs::read(&local_manifest).unwrap()).unwrap();
@@ -663,7 +672,7 @@ fn a_key_only_the_successor_s_bucket_manifest_lists_is_fetched() {
     std::fs::write(&local_manifest, local.to_string()).unwrap();
     h.s3.clear_requests();
 
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["carried"], 5);
     for (key, value) in carried_pred_keys() {
@@ -706,7 +715,7 @@ fn a_carry_reads_its_keys_in_parallel() {
     }
     h.s3.clear_requests();
 
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["carried"], carried.len());
     let gets = h.carried_gets();
@@ -736,7 +745,7 @@ fn a_key_whose_read_fails_once_is_still_carried() {
     h.predecessor();
     h.s3.fail_times("GET", &h.pred_ctx("record/a"), 503, 2);
     h.s3.clear_requests();
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["carried"], 5);
     assert_eq!(h.gets_of("record/a"), 3);
@@ -757,7 +766,7 @@ fn a_value_that_does_not_match_its_manifest_hash_is_never_carried() {
     h.predecessor();
     h.s3.put(&h.pred_ctx("record/a"), b"tampered");
     h.s3.clear_requests();
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(3), "{out:?}");
     let refused = printed_json(&out.stdout);
     assert_eq!(refused["code"], "carry_incomplete", "{refused}");
@@ -768,7 +777,7 @@ fn a_value_that_does_not_match_its_manifest_hash_is_never_carried() {
     assert_eq!(h.gets_of("record/a"), 2);
     assert!(!h.has_marker());
     assert!(h.s3.object(&h.succ_ctx("record/a")).is_none());
-    let local = h.sessions(2).join("s").join("ctx");
+    let local = h.sessions(1).join("s").join("ctx");
     assert!(
         local.join("taken_legs").exists(),
         "the keys read with record/a reached s locally"
@@ -781,7 +790,7 @@ fn a_value_that_does_not_match_its_manifest_hash_is_never_carried() {
     h.s3.put(&key, b"tampered");
     h.s3.put_after("GET", &key, &key, b"alpha");
     h.s3.clear_requests();
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["carried"], 5);
     assert_eq!(h.gets_of("record/a"), 2);
@@ -801,7 +810,7 @@ fn a_missing_predecessor_manifest_fails_only_when_its_log_names_a_carried_key() 
     h.predecessor();
     h.s3.remove(&h.pred_ctx("manifest.json"));
     h.s3.clear_requests();
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(3), "{out:?}");
     let refused = printed_json(&out.stdout);
     assert_eq!(refused["code"], "carry_incomplete", "{refused}");
@@ -814,27 +823,27 @@ fn a_missing_predecessor_manifest_fails_only_when_its_log_names_a_carried_key() 
     let h = Hosts::new();
     h.predecessor_with(&[("coord/x", "coordinator only")]);
     h.s3.remove(&h.pred_ctx("manifest.json"));
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["carried"], 0);
     assert!(h.has_marker());
 }
 
 /// After the fence every write to the predecessor is refused
-/// `session_superseded`, naming the newest member: from W1 on the host
-/// that created it (whose copy predates the fence), and from W1 and W2 on
-/// a host that shares one store between them. Reads keep working.
+/// `session_superseded`, naming the newest member: from W1 on another host,
+/// which pulls the fenced copy, and from W1 and W2 on the host that fenced
+/// it, which shares one store between them. Reads keep working.
 #[test]
 fn writes_to_the_predecessor_after_the_fence_are_refused_from_either_workspace() {
-    // Another host fenced it: host 1's copy in W1 predates the fence.
+    // Host 1 fenced it from W2; host 2, which holds no copy, writes from W1.
     let h = Hosts::new();
     h.predecessor();
     let w1 = prefix_of(&h.w1);
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     let before = h.bucket();
     let refused = h.fails(
-        1,
+        2,
         &h.w1,
         &[
             "context",
@@ -850,14 +859,14 @@ fn writes_to_the_predecessor_after_the_fence_are_refused_from_either_workspace()
     assert!(refused.to_string().contains("'s'"), "{refused}");
     assert!(h.s3.object(&format!("{w1}/p/ctx/record/b")).is_none());
     let refused = h.fails(
-        1,
+        2,
         &h.w1,
         &["next", "p", "--with-data", r#"{"marker":"done"}"#],
         2,
     );
     assert_eq!(refused["error"]["code"], "session_superseded", "{refused}");
     assert_eq!(h.bucket(), before, "a refused write reached the bucket");
-    let out = h.run(1, &h.w1, &["context", "get", "p", "record/a"]);
+    let out = h.run(2, &h.w1, &["context", "get", "p", "record/a"]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"alpha");
 
@@ -977,11 +986,11 @@ fn names_from_the_bucket_that_fail_validation_are_refused() {
     );
     h.s3.put(&key, forged.as_bytes());
     let before = h.bucket();
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(2), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["code"], "invalid_fence");
     assert_eq!(h.bucket(), before);
-    assert!(!h.sessions(2).join("s").exists());
+    assert!(!h.sessions(1).join("s").exists());
     assert!(h.s3.requests().iter().all(|r| !r.key.contains("evil")));
 
     // A manifest naming a key `koto context add` would refuse.
@@ -992,7 +1001,7 @@ fn names_from_the_bucket_that_fail_validation_are_refused() {
     manifest["keys"]["record/../escape"] = meta;
     h.s3.put(&manifest_key, manifest.to_string().as_bytes());
     h.s3.clear_requests();
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(3), "{out:?}");
     let refused = printed_json(&out.stdout);
     assert_eq!(refused["failure"], "invalid_source", "{refused}");
@@ -1035,7 +1044,7 @@ fn a_transient_read_failure_refuses_carry_incomplete_on_exit_1_with_its_counts()
     let h = Hosts::new();
     h.predecessor();
     h.s3.fail("GET", &h.pred_ctx("record/a"), 503);
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(1), "{out:?}");
     let refused = printed_json(&out.stdout);
     for (field, value) in [
@@ -1064,7 +1073,7 @@ fn a_denied_read_refuses_carry_incomplete_on_exit_3() {
     let h = Hosts::new();
     h.predecessor();
     h.s3.fail("GET", &h.pred_ctx("record/a"), 403);
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(3), "{out:?}");
     let refused = printed_json(&out.stdout);
     assert_eq!(refused["code"], "carry_incomplete", "{refused}");
@@ -1082,7 +1091,7 @@ fn a_failed_final_push_refuses_push_failed_on_exit_1() {
     let h = Hosts::new();
     h.predecessor();
     h.s3.fail("PUT", &h.succ_ctx("koto/superseded-carry-complete"), 500);
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(1), "{out:?}");
     let refused = printed_json(&out.stdout);
     for (field, value) in [
@@ -1100,7 +1109,7 @@ fn a_failed_final_push_refuses_push_failed_on_exit_1() {
     assert!(!h.has_marker());
     h.s3.clear_faults();
 
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
     assert_eq!(printed_json(&out.stdout)["carried"], 0);
     assert!(h.has_marker());
@@ -1124,7 +1133,7 @@ fn a_manifest_key_the_carry_refuses_never_reaches_the_refusal() {
         let meta = manifest["keys"]["record/a"].clone();
         manifest["keys"][bad] = meta;
         h.s3.put(&manifest_key, manifest.to_string().as_bytes());
-        let out = h.supersede(2, "s");
+        let out = h.supersede(1, "s");
         assert_eq!(exit_of(&out), Some(3), "{out:?}");
         let refused = printed_json(&out.stdout);
         assert_eq!(refused["code"], "carry_incomplete", "{refused}");
@@ -1186,7 +1195,7 @@ fn the_fence_comes_before_the_marker_and_the_marker_before_the_successor() {
     let h = Hosts::new();
     h.predecessor();
     h.s3.clear_requests();
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(0), "{out:?}");
 
     let marker_key = h.pred_ctx("koto/superseded-by");
@@ -1207,12 +1216,12 @@ fn the_fence_comes_before_the_marker_and_the_marker_before_the_successor() {
     let h = Hosts::new();
     h.predecessor();
     h.s3.fail("PUT", &h.pred_ctx("koto/superseded-by"), 500);
-    let out = h.supersede(2, "s");
+    let out = h.supersede(1, "s");
     assert_eq!(exit_of(&out), Some(3), "{out:?}");
     let body = printed_json(&out.stdout);
     assert_eq!(body["code"], "persistence_error", "{body}");
     assert_eq!(h.fences().len(), 1);
     let succ_prefix = format!("{}/s/", prefix_of(&h.w2));
     assert!(h.s3.keys_under(&succ_prefix).is_empty());
-    assert!(!h.sessions(2).join("s").exists());
+    assert!(!h.sessions(1).join("s").exists());
 }

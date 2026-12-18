@@ -402,18 +402,30 @@ impl Home {
         assert_eq!(out.stdout.trim(), "closed=1", "{}", out.stderr);
     }
 
-    /// Record that `successor` continues `pred`, which lives in workspace
-    /// `pred_prefix`.
-    pub fn continues(&self, successor: &str, pred: &str, pred_prefix: &str) {
-        let out = self.run(&[
-            "session",
-            "link",
-            successor,
-            "--continues",
-            pred,
-            "--continues-from",
-            pred_prefix,
-        ]);
+    /// `koto init <successor> --continues <pred> --supersede` from this
+    /// home's workspace, under `KOTO_ANCHOR=<holder>`: creates `successor`
+    /// from the work template, held by `holder`, fences `pred` (held in
+    /// that same workspace) and records the relation.
+    pub fn continues_run(&self, holder: &str, successor: &str, pred: &str) -> Out {
+        let template = self.ws.join("work.md");
+        std::fs::write(&template, TEMPLATE).unwrap();
+        self.run_env(
+            &[("KOTO_ANCHOR", holder)],
+            &[
+                "init",
+                successor,
+                "--template",
+                template.to_str().unwrap(),
+                "--continues",
+                pred,
+                "--supersede",
+            ],
+        )
+    }
+
+    /// [`Home::continues_run`], which must succeed.
+    pub fn continues(&self, holder: &str, successor: &str, pred: &str) {
+        let out = self.continues_run(holder, successor, pred);
         assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     }
 }

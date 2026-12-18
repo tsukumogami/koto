@@ -1090,7 +1090,6 @@ fn stdin_and_session_start_sessions_write_session_started() {
     assert_eq!(inline[0]["koto.run.id"], inline[0]["koto.session.id"]);
 
     let parent_id = env.session_id("inline");
-    env.ok(&["session", "start", "plain", "--parent", "inline"]);
     env.ok(&[
         "session",
         "start",
@@ -1105,15 +1104,13 @@ fn stdin_and_session_start_sessions_write_session_started() {
         "--inputs",
         "{}",
     ]);
-    for name in ["plain", "asked"] {
-        let records = env.records(name);
-        assert_eq!(kinds(&records), vec!["session_started"], "{name}");
-        assert_eq!(records[0]["koto.run.id"], parent_id.as_str());
-        assert_eq!(records[0]["koto.parent.session.id"], parent_id.as_str());
-        assert!(records[0].get("koto.template.hash").is_none());
-        assert_eq!(records[0]["koto.fixture"], false);
-    }
-    assert_eq!(env.records("asked")[0]["koto.template.name"], "work-on");
+    let records = env.records("asked");
+    assert_eq!(kinds(&records), vec!["session_started"]);
+    assert_eq!(records[0]["koto.run.id"], parent_id.as_str());
+    assert_eq!(records[0]["koto.parent.session.id"], parent_id.as_str());
+    assert!(records[0].get("koto.template.hash").is_none());
+    assert_eq!(records[0]["koto.fixture"], false);
+    assert_eq!(records[0]["koto.template.name"], "work-on");
 }
 
 #[test]

@@ -172,6 +172,22 @@ impl Hosts {
 
     /// Create session `name` on `host`, anchored at `dir`, with `extra`
     /// init flags.
+    /// Host 2 takes `pred` from W1's prefix, then starts `succ` in W2
+    /// continuing it, fencing it: host 1 never pulls `succ`.
+    fn succeed_from_w2(&self, succ: &str, pred: &str) {
+        self.ok(
+            2,
+            &self.w1,
+            &["template", "compile", self.template.to_str().unwrap()],
+        );
+        self.ok(
+            2,
+            &self.w1,
+            &["session", "resolve", pred, "--keep", "remote"],
+        );
+        self.init(2, &self.w2, succ, &["--continues", pred, "--supersede"]);
+    }
+
     fn init(&self, host: u8, dir: &Path, name: &str, extra: &[&str]) {
         let mut args = vec!["init", name, "--template", self.template.to_str().unwrap()];
         args.extend_from_slice(extra);
@@ -324,13 +340,7 @@ fn a_successor_only_the_bucket_knows_releases_the_path() {
     h.init(1, &h.w1, "v1", &[]);
     assert_eq!(h.needed_read_only(&h.w1).0, 1);
 
-    let w1 = h.w1.to_str().unwrap().to_string();
-    h.init(
-        2,
-        &h.w2,
-        "v2",
-        &["--continues", "v1", "--continues-from", &w1],
-    );
+    h.succeed_from_w2("v2", "v1");
     assert!(!h.koto_home(1).join("sessions").join("v2").exists());
     assert_eq!(h.needed_read_only(&h.w1), (0, "not needed".to_string()));
 }
@@ -340,13 +350,7 @@ fn a_successor_only_the_bucket_knows_releases_the_path() {
 fn a_successor_the_bucket_cannot_serve_keeps_the_path() {
     let h = Hosts::new();
     h.init(1, &h.w1, "v1", &[]);
-    let w1 = h.w1.to_str().unwrap().to_string();
-    h.init(
-        2,
-        &h.w2,
-        "v2",
-        &["--continues", "v1", "--continues-from", &w1],
-    );
+    h.succeed_from_w2("v2", "v1");
 
     let state = format!("{}/v2/koto-v2.state.jsonl", prefix_of(&h.w2));
     h.s3.fail("GET", &state, 500);
@@ -369,13 +373,7 @@ fn a_successor_the_bucket_cannot_serve_keeps_the_path() {
 fn owner_ended_still_keeps_what_the_bucket_cannot_answer() {
     let h = Hosts::new();
     h.init(1, &h.w1, "v1", &[]);
-    let w1 = h.w1.to_str().unwrap().to_string();
-    h.init(
-        2,
-        &h.w2,
-        "v2",
-        &["--continues", "v1", "--continues-from", &w1],
-    );
+    h.succeed_from_w2("v2", "v1");
 
     let state = format!("{}/v2/koto-v2.state.jsonl", prefix_of(&h.w2));
     h.s3.fail("GET", &state, 500);

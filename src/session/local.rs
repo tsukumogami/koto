@@ -148,34 +148,6 @@ impl LocalBackend {
         Ok(commit)
     }
 
-    /// Close `id`'s log as a replaced run with [`persistence::append_close`],
-    /// under `id`'s manifest lock and then its append lock, each waited for
-    /// at most `wait`, in the order a decision writer takes them. The
-    /// after-commit steps run once per event written, after both locks are
-    /// released. A manifest lock still held once `wait` has passed is
-    /// [`persistence::CloseOutcome::Unavailable`], with nothing written.
-    pub(crate) fn append_close(
-        &self,
-        id: &str,
-        close: &persistence::Close,
-        timestamp: &str,
-        wait: std::time::Duration,
-    ) -> anyhow::Result<persistence::CloseOutcome> {
-        let path = self.state_path(id);
-        let locked = self.with_manifest_lock_within(id, wait, || {
-            persistence::append_close(&path, close, timestamp, wait)
-        })?;
-        let Some(outcome) = locked else {
-            return Ok(persistence::CloseOutcome::Unavailable);
-        };
-        if let persistence::CloseOutcome::Closed { commits, .. } = &outcome {
-            for (payload, commit) in commits {
-                self.after_commit(id, payload, commit);
-            }
-        }
-        Ok(outcome)
-    }
-
     /// [`SessionBackend::add_context_locked`] with the wait for `id`'s
     /// manifest lock and then its append lock bounded by `wait` in all.
     ///
@@ -1593,7 +1565,7 @@ fn migrate_if_needed(base: &Path) {
     if quarantined_count > 0 {
         eprintln!(
             "koto: {} session(s) were moved aside as name collisions and are not listed; \
-             run `koto session recover` to see them and `koto session recover --apply` to restore them",
+             run `koto session recover` to see them",
             quarantined_count
         );
     }
@@ -3532,16 +3504,11 @@ mod tests {
         assert_eq!(ids, vec!["conflict".to_string()]);
     }
 
-    /// koto#193's actual defect, end to end: a session whose name was taken
-    /// at the flat level had no way back into the session list, on any
-    /// number of invocations. Migration strands it here, and recovery is
-    /// what returns it.
-    ///
-    /// The two halves have to be tested together. Quarantine on its own
-    /// looks correct -- nothing is deleted -- while leaving the session
-    /// exactly as unreachable as the skip it replaced.
+    /// A session whose name was taken at the flat level is set aside by the
+    /// migration, not lost: `koto session recover` finds it in the
+    /// quarantine with the name it would answer to.
     #[test]
-    fn a_quarantined_session_is_reachable_again_after_recovery() {
+    fn a_quarantined_session_is_found_by_the_recover_report() {
         use crate::session::recover;
 
         let tmp = TempDir::new().unwrap();
@@ -3566,34 +3533,15 @@ mod tests {
             "the migration cannot list both, which is the condition being recovered from"
         );
 
+        // `koto session recover` reports it, under the name it would answer
+        // to, and moves nothing.
         let quarantined = recover::scan(tmp.path());
         assert_eq!(quarantined.len(), 1);
-        for entry in &quarantined {
-            let outcome = recover::recover_one(tmp.path(), entry);
-            assert!(
-                matches!(outcome, recover::Outcome::Recovered { .. }),
-                "{outcome:?}"
-            );
-        }
-
-        let after_recovery: Vec<String> =
-            backend.list().unwrap().into_iter().map(|s| s.id).collect();
         assert_eq!(
-            after_recovery,
-            vec!["deploy".to_string(), "rabcdef1234567890-deploy".to_string()],
-            "both sessions must be listable once recovery has run"
+            quarantined[0].proposed_id().as_deref(),
+            Some("rabcdef1234567890-deploy")
         );
-
-        // The recovered one is the old-layout copy, not a second view of the
-        // session that won the flat name.
-        let recovered = backend
-            .list()
-            .unwrap()
-            .into_iter()
-            .find(|s| s.id == "rabcdef1234567890-deploy")
-            .unwrap();
-        assert_eq!(recovered.created_at, "2025-06-01T00:00:00Z");
-        assert!(backend.exists("rabcdef1234567890-deploy"));
+        assert!(quarantined[0].path.exists());
     }
 
     /// Every path under `root`, relative and sorted, for comparing a

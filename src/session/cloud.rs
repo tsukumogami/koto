@@ -1629,16 +1629,6 @@ impl CloudBackend {
             .insert(id.to_string(), prefix.to_string());
     }
 
-    /// [`CloudBackend::home_prefix`] for a header naming `from` as its `execution_dir`, uncached.
-    pub(crate) fn home_prefix_from(&self, id: &str, from: &Path) -> Result<Home, Unlocated> {
-        let mut header: Option<serde_json::Value> = first_line(&self.local.state_path(id))
-            .and_then(|line| serde_json::from_str(line.trim()).ok());
-        if let Some(h) = header.as_mut().and_then(|h| h.as_object_mut()) {
-            h.insert("execution_dir".into(), from.to_string_lossy().into());
-        }
-        self.home_of_header(id, header, None, false)
-    }
-
     /// [`CloudBackend::home_prefix`]'s rule, applied to `header`.
     fn home_of_header(
         &self,
@@ -1919,18 +1909,6 @@ impl CloudBackend {
         crate::session::fence_state::note_read(&path, epoch);
     }
 
-    /// Record `epoch` as the one this process holds of `id` on both records,
-    /// after a whole-binding move committed it (`fence_state::note_mover`),
-    /// so the move's own later writes pass the fence it raised.
-    pub(crate) fn note_mover(&self, id: &str, epoch: u64) {
-        self.epochs_read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), epoch);
-        let path = self.local.session_dir(id).join(state_file_name(id));
-        crate::session::fence_state::note_mover(&path, epoch);
-    }
-
     /// Refuse a write of `id` that a rebind fenced off: the session was
     /// rebound after this process read it, or this command runs from an
     /// anchor a rebind retired (`crate::session::rebind_fence`), by its
@@ -2186,25 +2164,6 @@ impl CloudBackend {
     /// `id`'s stamp, when it is for `id`'s state key.
     fn stamp(&self, id: &str) -> Option<Stamp> {
         Stamp::load(&self.local.session_dir(id)).filter(|s| s.state_key == self.state_key(id))
-    }
-
-    /// Whether this host's copy of `id`'s state file may hold a write the
-    /// bucket lacks: the local file isn't the bytes this host's stamp
-    /// records, or there is no stamp that can be read for `id`'s current
-    /// state key. A missing or unreadable local file counts as differing
-    /// too. Reads local files only and makes no request, so a caller can
-    /// push strictly when this says so and skip the PUT otherwise.
-    ///
-    /// A best-effort push that failed leaves the stamp on the bytes before
-    /// the write, and a pull that kept the local copy over a bucket copy
-    /// differing only by its header leaves the stamp on the bucket's bytes;
-    /// both read as unpushed here.
-    pub(crate) fn state_unpushed(&self, id: &str) -> bool {
-        let Some(stamp) = self.stamp(id) else {
-            return true;
-        };
-        let path = self.local.session_dir(id).join(state_file_name(id));
-        !std::fs::read(path).is_ok_and(|bytes| stamp.matches(&bytes))
     }
 
     /// The id of the tick this process runs under, read from the ticked
@@ -2685,100 +2644,6 @@ impl CloudBackend {
         let local = self.read_local_state_bytes(id)?;
         let remote = self.remote_header_bytes(&self.state_key(id)).ok()??;
         rebound_refusal(id, &local, &remote)
-    }
-
-    /// The first half of a whole-binding move's commit
-    /// (`koto session rebind --whole`): PUT `moved`, the session's log with
-    /// the move's event and header, over the copy this host last pulled,
-    /// and nothing else. Conditional on the stamp's ETag, so a copy that
-    /// moved since the pull is never written over: that is
-    /// [`MovedPut::Lost`], with the probe dropped so a pull asks again. A
-    /// bucket without conditional writes is asked for the copy's ETag
-    /// first, and a copy that moved is lost the same way. The local copy is
-    /// left as it is for [`CloudBackend::adopt_moved_state`].
-    pub(crate) fn put_moved_state(&self, id: &str, moved: &[u8]) -> anyhow::Result<MovedPut> {
-        let key = self.state_key(id);
-        self.refuse_if_read_only(&format!("S3 PUT of {}", key))?;
-        let indexed = self.ensure_indexed(id)?;
-        let stamped = self.stamp(id).and_then(|s| s.state_etag);
-        let mut sent = self.put_state_if(&key, moved, stamped.as_deref());
-        if sent
-            .as_ref()
-            .is_err_and(|e| matches!(e, S3Error::HttpFailWithBody(501, _)))
-        {
-            // As narrow as `put_state`'s fallback: a write landing between
-            // this read and the PUT is still written over.
-            let current = self.fetch_state_with_etag(&key)?.map(|(_, etag)| etag);
-            if current.as_deref().filter(|e| !e.is_empty()) != stamped.as_deref() {
-                self.forget_probe(id);
-                return Ok(MovedPut::Lost);
-            }
-            sent = self.bucket.put_object(&key, moved);
-        }
-        match sent {
-            Ok(response) => {
-                self.forget_probe(id);
-                Ok(MovedPut::Taken {
-                    etag: response_etag(&response),
-                    indexed,
-                })
-            }
-            Err(e) if is_precondition_failed(&e) => {
-                self.forget_probe(id);
-                Ok(MovedPut::Lost)
-            }
-            Err(e) => Err(e).with_context(|| format!("S3 PUT failed for key: {}", key)),
-        }
-    }
-
-    /// The second half of a whole-binding move's commit, once the bucket
-    /// took `moved` under `etag`: the local log becomes those bytes, under
-    /// its append lock, and is stamped as synced, so this host's copy is
-    /// the bucket's. The bucket is the commit point, so the local file is
-    /// replaced whatever it holds now: an append that landed here since the
-    /// move read it was made at the epoch the move retired, and its push is
-    /// refused as `session_rebound`.
-    pub(crate) fn adopt_moved_state(
-        &self,
-        id: &str,
-        moved: &[u8],
-        put: &MovedPut,
-    ) -> anyhow::Result<()> {
-        let MovedPut::Taken { etag, indexed } = put else {
-            anyhow::bail!("internal error: the bucket didn't take the moved copy of '{id}'");
-        };
-        let path = self.local.state_path(id);
-        crate::engine::persistence::with_log_replace_lock(
-            &path,
-            crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
-            || crate::engine::persistence::replace_log_bytes(&path, moved),
-        )?;
-        self.record_synced(id, etag.as_deref(), moved, *indexed);
-        self.put_summary(id, moved, etag.as_deref());
-        Ok(())
-    }
-
-    /// The bucket's `version.json` of `id`, for a whole-binding move's check
-    /// that this host pushed the session last: `None` when there is none.
-    pub(crate) fn remote_version(
-        &self,
-        id: &str,
-    ) -> anyhow::Result<Option<crate::session::version::SessionVersion>> {
-        self.read_remote_version(id)
-    }
-
-    /// After a whole-binding move: `version.json` one above both the
-    /// version the move read in the bucket (`before`) and this host's, as
-    /// this machine's, here and in the bucket. A host that pushed before the
-    /// move and flushes after it then meets a version conflict before any of
-    /// its writes go up (`flush_batch`), which it reports as the move.
-    pub(crate) fn push_moved_version(&self, id: &str, before: Option<u64>) -> anyhow::Result<()> {
-        let mut version = self.load_or_create_local_version(id)?;
-        version.version = version.version.max(before.unwrap_or(0)) + 1;
-        version.last_sync_base = version.version;
-        version.machine_id = crate::session::version::get_or_create_machine_id()?;
-        version.save(&self.local_version_path(id))?;
-        self.push_version(id)
     }
 
     /// PUT `id`'s state file over the bucket's copy, and stamp it: for a
@@ -8794,8 +8659,7 @@ mod push_tests;
 #[path = "cloud_supersede.rs"]
 mod supersede;
 pub(crate) use supersede::{
-    check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudClose, CloudFence,
-    PulledState,
+    check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudFence, PulledState,
 };
 
 impl CloudBackend {
@@ -9031,7 +8895,7 @@ impl CloudBackend {
 
     /// On a re-run that found the copy `target` complete here: add the
     /// relation naming `source` when the copy holds none, back-reference
-    /// first, as `koto session link --continues` records one. A copy that
+    /// first, as `koto init --continues --supersede` records one. A copy that
     /// already holds it is left alone. A copy holding a relation naming
     /// another session refuses `relation_conflict`, and nothing is written.
     fn settle_relation(&self, target: &str, source: &ImportSource) -> Result<(), ImportError> {
@@ -11193,17 +11057,6 @@ fn discard_owed(result: anyhow::Result<()>) -> anyhow::Result<()> {
     }
 }
 
-/// What the bucket said to the first half of a whole-binding move's commit
-/// ([`CloudBackend::put_moved_state`]).
-pub(crate) enum MovedPut {
-    /// The bucket holds the moved copy, under `etag`; `indexed` is what
-    /// [`CloudBackend::ensure_indexed`] said, for the stamp.
-    Taken { etag: Option<String>, indexed: bool },
-    /// The bucket's copy moved since this host pulled it, and the PUT wrote
-    /// nothing.
-    Lost,
-}
-
 /// The refusal of a write of `id`'s log `pushed` over the bucket's copy
 /// `remote` (whose first line is all that is read of either), when a
 /// rebind elsewhere moved the copy past the one this host holds: the
@@ -11883,28 +11736,6 @@ mod tests {
         r.unwrap_err()
             .downcast::<crate::session::rebind_fence::SessionRebound>()
             .unwrap()
-    }
-
-    #[test]
-    fn an_epoch_refusal_reaches_the_cloud_movers_own_process_once_another_move_raises_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = "whole-mover-moved-on";
-        let (backend, path) = fenced_session(dir.path(), "/ws/old", id);
-        write_line(&path, &whole_moved_line(id, 1));
-        let header: StateFileHeader = serde_json::from_str(&whole_moved_line(id, 1)).unwrap();
-        backend.note_epoch_read(id, &header);
-        write_line(&path, &whole_moved_line(id, 2));
-        backend.note_mover(id, 2);
-        let check = || {
-            crate::session::fence_state::with_cwd(Path::new("/ws/old"), || backend.check_fence(id))
-        };
-        // The mover, run from the directory it retired, passes both the
-        // prefix rule and the path rule at the epoch it wrote.
-        assert!(check().is_ok());
-        // Another process moved the session on: the epoch refusal reaches
-        // the mover, and the lift doesn't let it past.
-        write_line(&path, &whole_moved_line(id, 3));
-        assert!(!rebound(check()).from_retired);
     }
 
     #[test]

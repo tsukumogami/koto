@@ -40,6 +40,7 @@ pub(super) fn classify(command: &Command) -> Guard {
     match command {
         Command::RunAction { session, .. } => w(session),
         Command::Version { .. } => ReadOnly,
+        Command::OldForms { .. } => ReadOnly,
         // Creating a session writes no existing one; attaching keeps its own
         // `origin_mismatch` check. A child writes into its parent.
         Command::Init { parent, .. } => match parent {
@@ -70,7 +71,6 @@ pub(super) fn classify(command: &Command) -> Guard {
             SessionCommand::Unpin { name, .. } => w(name),
             SessionCommand::Hierarchy { .. }
             | SessionCommand::Chain { .. }
-            | SessionCommand::Identity { .. }
             | SessionCommand::Origin { .. }
             | SessionCommand::Reports { .. }
             | SessionCommand::Workflows { .. }
@@ -96,7 +96,6 @@ pub(super) fn classify(command: &Command) -> Guard {
             },
             SessionCommand::Index { .. } => Unguarded,
             SessionCommand::Rebind { name, .. } => w(name),
-            SessionCommand::Replace { old, .. } => w(old),
             SessionCommand::Import { .. } | SessionCommand::Recover { .. } => Unguarded,
         },
         Command::Context { subcommand } => match subcommand {
@@ -355,12 +354,12 @@ mod tests {
     /// ([`UNGUARDED`]).
     const READ_ONLY: &[&str] = &[
         "version",
+        "old-forms",
         "workflows",
         "session dir",
         "session list",
         "session hierarchy",
         "session chain",
-        "session identity",
         "session origin",
         "session reports",
         "session workflows",

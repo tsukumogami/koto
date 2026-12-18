@@ -148,6 +148,18 @@ to `0.9.x`).
 
 ### Added
 
+- **`koto old-forms [--json]`.** Some forms still work but are due to go
+  once nothing runs them: `koto init --supersede`, `--expect-state` and
+  `--carry`, `koto session import` (with `--as` and `--trust-template`),
+  `koto session link --adopted-by`, `koto session anchor correct` and `koto
+  session chain`. Each run of one appends a line to
+  `<koto root>/_old_forms.jsonl` (mode 0600, best effort, never failing the
+  command) with the forms, the time, the koto version, the directory and
+  what ran koto: the parent process's command line, whether it looks like a
+  script, an agent's command or a person's, and `KOTO_ANCHOR` when set.
+  `koto old-forms` prints each form with its count, its last run and its
+  callers.
+
 - **`koto session list --execution-dir <dir> --steps` lists the states each
   session entered, with times
   ([koto#943](https://github.com/tsukumogami/koto/issues/943)).** Each row
@@ -835,7 +847,35 @@ to `0.9.x`).
   line it rings the requester's wake file, through a new `SignalWaker`.
   `LoggingWaker` is removed.
 
+### Removed
+
+- **Unused lineage commands.** No known caller runs these,
+  so they are gone: `koto init --continues PRED` without `--supersede` (the
+  flag now requires it), `koto init --continues-from`, `--replaces`,
+  `--abandon-tick` and `--wait`; `koto session replace`; `koto session link
+  --continues`, `--continues-from` and `--adopter-prefix`; `koto session
+  identity`; `koto session rebind --whole` and its `--wait` (plain `koto
+  session rebind NAME --to DIR` stays); `koto session recover --apply` and
+  `--session` (`koto session recover` now only reports what the old-layout
+  migration set aside); `koto session start` without `--needs-agent` (a plain
+  child session is opened with `koto init --parent`); and `koto session prune
+  --source-retired`. Logs those commands wrote still read as before: the
+  whole-move events, `origin.whole_epoch` and `whole_parts_owed`, and fences
+  marked `replaced` keep their meaning, and the `whole_epoch` fence still
+  applies. With `--whole` gone, the race in
+  [koto#818](https://github.com/tsukumogami/koto/issues/818) between a
+  supersede and a whole move's later parts can no longer start.
+
 ### Fixed
+
+- **A takeover from another workspace records its back-reference beside the
+  old run.** Under the cloud backend, `koto init <new> --continues <old>
+  --supersede` run from a workspace other than the old run's fenced the old
+  run in its own workspace but wrote the old run's back-reference to its
+  successor under the new run's workspace, beside a copy of the old run that
+  doesn't exist. `koto session prune` and `koto session needed` then missed
+  the successor from the old run's side. The back-reference now goes under
+  the workspace the old run's copy on this host names, next to the fence.
 
 - **A lane's successor lists the lane's questions
   ([koto#1006](https://github.com/tsukumogami/koto/issues/1006)).** After a

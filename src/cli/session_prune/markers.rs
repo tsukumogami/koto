@@ -17,9 +17,9 @@
 //! other target status keeps the marker, and so does a marker that can't be
 //! read.
 //!
-//! `session.cloud.marker_retain_days` and `--source-retired` no longer
-//! decide removal. Both are still accepted; a run that sets either lists it
-//! under `ignored` in its output and says so on stderr.
+//! `session.cloud.marker_retain_days` no longer decides removal. It is
+//! still accepted; a run that sets it lists it under `ignored` in its
+//! output and says so on stderr.
 //!
 //! Removal deletes everything under `<source prefix>/<name>/`, the marker
 //! last, so a removal that stops part way leaves the marker refusing. The
@@ -131,9 +131,9 @@ impl MarkerEntry {
 }
 
 /// A stored marker plan. It lives at `markers-<source prefix>-<token>.json`,
-/// a name no session plan can have. `source_retired` records the flag the
-/// preview was given; it no longer decides anything, and is kept so a plan
-/// file reads the same across releases.
+/// a name no session plan can have. `source_retired` records a flag older
+/// releases took; it decides nothing, is always written false, and is kept so
+/// a plan file reads the same across releases.
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredMarkerPlan {
     mode: String,
@@ -415,7 +415,7 @@ pub(super) fn handle(backend: &Backend, args: &PruneArgs<'_>) -> Result<()> {
             created_at: crate::engine::types::now_iso8601(),
             migrated_from: migrated_from.to_string(),
             source_prefix: source_prefix.clone(),
-            source_retired: args.source_retired,
+            source_retired: false,
             remove: verdict.remove.clone(),
         };
         write_plan_file(
@@ -430,7 +430,6 @@ pub(super) fn handle(backend: &Backend, args: &PruneArgs<'_>) -> Result<()> {
             "marker_retain_days": args
                 .marker_retain_days
                 .unwrap_or(crate::config::DEFAULT_MARKER_RETAIN_DAYS),
-            "source_retired": args.source_retired,
             "plan": verdict.token,
             "remove": verdict.remove,
             "kept": verdict.kept,
@@ -507,15 +506,11 @@ pub(super) fn handle(backend: &Backend, args: &PruneArgs<'_>) -> Result<()> {
 
 /// The settings this run sets that no longer decide removal:
 /// `marker_retain_days` when a config file sets
-/// `session.cloud.marker_retain_days`, and `source_retired` when
-/// `--source-retired` was passed.
+/// `session.cloud.marker_retain_days`.
 fn ignored_settings(args: &PruneArgs<'_>) -> Vec<&'static str> {
     let mut ignored = Vec::new();
     if args.marker_retain_days.is_some() {
         ignored.push("marker_retain_days");
-    }
-    if args.source_retired {
-        ignored.push("source_retired");
     }
     ignored
 }
@@ -702,7 +697,7 @@ mod tests {
 
     #[test]
     fn the_settings_that_no_longer_decide_are_reported_ignored() {
-        let args = |days: Option<u64>, retired: bool| PruneArgs {
+        let args = |days: Option<u64>| PruneArgs {
             execution_dir: None,
             older_than: None,
             all: false,
@@ -710,19 +705,11 @@ mod tests {
             plan: None,
             confirm_short_retention: false,
             migrated_from: Some("/w"),
-            source_retired: retired,
             marker_retain_days: days,
         };
-        assert!(ignored_settings(&args(None, false)).is_empty());
-        assert_eq!(
-            ignored_settings(&args(Some(0), false)),
-            ["marker_retain_days"]
-        );
-        assert_eq!(ignored_settings(&args(None, true)), ["source_retired"]);
-        assert_eq!(
-            ignored_settings(&args(Some(30), true)),
-            ["marker_retain_days", "source_retired"]
-        );
+        assert!(ignored_settings(&args(None)).is_empty());
+        assert_eq!(ignored_settings(&args(Some(0))), ["marker_retain_days"]);
+        assert_eq!(ignored_settings(&args(Some(30))), ["marker_retain_days"]);
     }
 
     #[test]

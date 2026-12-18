@@ -487,6 +487,7 @@ fn detail_leaves_the_feed_and_the_verb_list_untouched() {
         verbs,
         vec![
             "version",
+            "old-forms",
             "init",
             "next",
             "cancel",

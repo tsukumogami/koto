@@ -585,8 +585,7 @@ pub fn handle_link(backend: &Backend, session: &str, dispatched_by: &str) -> Res
     Ok(())
 }
 
-/// `koto session link <anchor> --adopted-by <adopter> [--adopter-prefix
-/// <prefix>]`: record that `adopter` adopted `anchor`, and make it the
+/// `koto session link <anchor> --adopted-by <adopter>`: record that `adopter` adopted `anchor`, and make it the
 /// anchor's dispatcher ([`crate::session::fleet::record::adopt`]).
 ///
 /// A refusal exits 2 with `{"error", "command"}` and writes nothing; a
@@ -594,16 +593,11 @@ pub fn handle_link(backend: &Backend, session: &str, dispatched_by: &str) -> Res
 /// "adopted-by", "peer", "written", "dispatcher_changed"}`. A pointer
 /// under the adopter that couldn't be written warns on stderr; it is owed,
 /// and the next koto command writes it.
-pub fn handle_link_adopted(
-    backend: &Backend,
-    anchor: &str,
-    adopter: &str,
-    prefix: Option<&str>,
-) -> Result<()> {
+pub fn handle_link_adopted(backend: &Backend, anchor: &str, adopter: &str) -> Result<()> {
     use crate::session::fleet::record::{self, Change, RecordError};
     use crate::session::links::LinkKind;
 
-    let adoption = record::adopt(backend, anchor, adopter, prefix).unwrap_or_else(|e| {
+    let adoption = record::adopt(backend, anchor, adopter, None).unwrap_or_else(|e| {
         let code = match e {
             RecordError::Infrastructure(_) => super::EXIT_INFRASTRUCTURE,
             _ => super::EXIT_CALLER_ERROR,
@@ -664,11 +658,9 @@ impl ContinuesError {
     }
 }
 
-/// Check `--continues <pred> [--continues-from <workspace>]` for session
-/// `successor` before anything is written (R1, R3): `pred` passes the
-/// session-name rule and isn't `successor`; `--continues-from` names a
-/// workspace (an absolute path or a 16-hex workspace id, as `koto
-/// --workspace` takes it); `pred` is a session in the local store, and not
+/// Check `--continues <pred>` for session `successor` before anything is
+/// written (R1, R3): `pred` passes the session-name rule and isn't
+/// `successor`; `pred` is a session in the local store, and not
 /// an anchor or an anchor's close record. A running, finished or pinned
 /// predecessor may be named. Nothing here reads `KOTO_ANCHOR`,
 /// `KOTO_AUTHORITY`, a request leg or a dispatcher (R20): a coordinator's
@@ -676,51 +668,31 @@ impl ContinuesError {
 /// relation the same way.
 ///
 /// Under the cloud backend the predecessor is looked up in this host's copy
-/// when it is in the successor's own workspace and held here, and
-/// otherwise in the bucket, under the workspace `--continues-from` names
-/// (the successor's own by default): a bucket that can't be listed exits 3,
-/// a session the bucket doesn't hold exits 2. A predecessor with the
-/// successor's own name is accepted only from another workspace (an
-/// import's copy naming its source). On the local backend there is one
-/// store, so `--continues-from` is checked and the predecessor is looked up
-/// there.
+/// when it is held here, under the home that copy records (so a predecessor
+/// pulled from another workspace keeps the relation beside it), and
+/// otherwise in the bucket under the successor's own workspace: a bucket
+/// that can't be listed exits 3, a session the bucket doesn't hold exits 2. On the local backend there is one store,
+/// and the predecessor is looked up there.
 pub(crate) fn resolve_continues(
     backend: &Backend,
     successor: &str,
     pred: &str,
-    from: Option<&str>,
 ) -> std::result::Result<ContinuesTarget, ContinuesError> {
     use crate::engine::types::SessionKind;
     use crate::session::links::{self, LinkHints, LinkKind};
 
     links::validate_peer(LinkKind::Continues, pred)
         .map_err(|e| ContinuesError::caller(format!("--continues: {e}")))?;
-    let from_prefix = match from {
-        Some(from) => Some(
-            crate::session::cloud::workspace_read::WorkspaceId::parse(from)
-                .map_err(|e| ContinuesError::caller(format!("--continues-from: {}", e.message)))?
-                .prefix()
-                .to_string(),
-        ),
-        None => None,
-    };
     let cloud = backend.as_cloud();
     let own_prefix = cloud.map(|c| c.workspace_prefix().to_string());
-    let elsewhere = matches!(
-        (&from_prefix, &own_prefix),
-        (Some(f), Some(own)) if f != own
-    );
-    if pred == successor && !elsewhere {
+    if pred == successor {
         return Err(ContinuesError::caller(format!(
             "--continues: session '{successor}' can't continue itself"
         )));
     }
     let (header, hints, prefix) = match cloud {
-        Some(cloud) if elsewhere || !backend.session_dir(pred).is_dir() => {
-            let pred_prefix = from_prefix
-                .clone()
-                .or(own_prefix.clone())
-                .unwrap_or_default();
+        Some(cloud) if !backend.session_dir(pred).is_dir() => {
+            let pred_prefix = own_prefix.clone().unwrap_or_default();
             let header = cloud
                 .remote_header_at(&pred_prefix, pred)
                 .map_err(|e| ContinuesError {
@@ -754,7 +726,12 @@ pub(crate) fn resolve_continues(
             (
                 backend.read_header(pred).ok(),
                 LinkHints::for_peer(backend, pred),
-                own_prefix.clone(),
+                // The predecessor's own home, which a copy this host pulled
+                // from another workspace records, so the relation and its
+                // back-reference land beside it, where the fence goes.
+                cloud
+                    .and_then(|c| c.home_prefix(pred).ok().map(|h| h.prefix))
+                    .or_else(|| own_prefix.clone()),
             )
         }
     };
@@ -858,14 +835,14 @@ pub(crate) fn record_continues(
 /// command reports it: the session never exists without its relation
 /// unless this write fails, and then the command fails (exit 3, or 2 when
 /// an attached session already continues another one) naming the
-/// `koto session link` that records it.
+/// rerun of `koto init --supersede` that records it.
 pub(crate) fn record_continues_at_init(backend: &Backend, name: &str, target: &ContinuesTarget) {
     if let Err(e) = record_continues(backend, name, target) {
         super::exit_with_error_code(
             serde_json::json!({
                 "error": format!(
-                    "{}; session '{name}' was opened without it: run `koto session link {name} \
-                     --continues {}` to record it",
+                    "{}; session '{name}' was opened without it: run the same `koto init \
+                     {name} --continues {} --supersede` again to record it",
                     e.message, target.pred
                 ),
                 "command": "init",
@@ -901,9 +878,9 @@ fn follow_continues(
             Err(e) => {
                 eprintln!(
                     "warning: the dispatcher of '{}' couldn't be read, so the anchors holding \
-                 '{successor}' weren't moved under it: {e}; run `koto session link {successor} \
-                 --continues {}` again to move them",
-                    target.pred, target.pred
+                 '{successor}' weren't moved under it: {e}; move each with `koto session anchor \
+                 correct --anchor <anchor> --old <recorded> --new <dispatcher>`",
+                    target.pred
                 );
                 return;
             }
@@ -918,84 +895,12 @@ fn follow_continues(
             Ok(Change::Unchanged { .. }) => {}
             Err(e) => eprintln!(
                 "warning: anchor '{anchor}' couldn't be moved under the dispatcher of \
-                 '{}': {e:#}; run `koto session link {successor} --continues {}` again to \
-                 move it",
-                target.pred, target.pred
+                 '{}': {e:#}; move it with `koto session anchor correct --anchor \
+                 {anchor} --old <recorded> --new <dispatcher>`",
+                target.pred
             ),
         }
     }
-}
-
-/// `koto session link <session> --continues <pred> [--continues-from
-/// <workspace>]`: record that `session` continues `pred`, in `session` only.
-///
-/// Every check runs before anything is written: the session name, that the
-/// session exists and wasn't imported elsewhere, and
-/// [`resolve_continues`]'s checks of the predecessor. A refusal exits 2
-/// with `{"error", "command"}`; a write that fails exits 3, and so does a
-/// bucket lookup of the session that couldn't finish
-/// (`session_lookup_failed`). Prints
-/// `{"name", "kind": "continues", "peer", "written"}`, `written: false`
-/// when the session already held this relation and nothing changed.
-pub fn handle_link_continues(
-    backend: &Backend,
-    session: &str,
-    pred: &str,
-    from: Option<&str>,
-) -> Result<()> {
-    let refuse = |error: String, code: i32| -> ! {
-        super::exit_with_error_code(
-            serde_json::json!({ "error": error, "command": "session link" }),
-            code,
-        )
-    };
-    if let Err(e) = ValidatedSessionId::new(session) {
-        refuse(e.to_string(), super::EXIT_CALLER_ERROR);
-    }
-    let target = resolve_continues(backend, session, pred, from)
-        .unwrap_or_else(|e| refuse(e.message, e.exit));
-    if !backend.exists(session) {
-        refuse(
-            format!("session '{session}' does not exist"),
-            super::EXIT_CALLER_ERROR,
-        );
-    }
-    if let Err(e) = backend.check_not_migrated(session) {
-        refuse(e.to_string(), super::EXIT_CALLER_ERROR);
-    }
-    // Under the cloud backend the back-reference names this directory's
-    // workspace as the successor's: a session whose own copy is under
-    // another prefix refuses.
-    if let Err(e) = backend.check_located(session) {
-        super::refuse_if_lookup_failed(&e, "session link");
-        refuse(e.to_string(), super::EXIT_CALLER_ERROR);
-    }
-    if !backend
-        .home_of(session)
-        .is_ok_and(|home| home.own_workspace)
-    {
-        refuse(
-            format!(
-                "session '{session}' keeps its own copy under another directory's prefix, and \
-                 a continues relation is recorded only from the session's own workspace; run \
-                 the command from the directory the session was started in"
-            ),
-            super::EXIT_CALLER_ERROR,
-        );
-    }
-    let outcome =
-        record_continues(backend, session, &target).unwrap_or_else(|e| refuse(e.message, e.exit));
-    follow_continues(backend, session, &target, None);
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "name": session,
-            "kind": crate::session::links::LinkKind::Continues.as_str(),
-            "peer": pred,
-            "written": outcome.written(),
-        }))?
-    );
-    Ok(())
 }
 
 /// `koto session pin <name> --reason <reason>`: record a pin in `name`.
@@ -1155,59 +1060,6 @@ pub fn handle_origin(backend: &Backend, name: &str) -> Result<()> {
             )
         }
     }
-}
-
-/// Handle `koto session identity <name> [--json]`: print the session's id,
-/// its run id and its run's template name and hash, each under the
-/// attribute name its records use. A value that didn't resolve is left out.
-///
-/// Reads this host's store only, as the lookup behind the records does,
-/// and writes nothing: no cache is filled, so the command can be run
-/// against a session another process is ticking.
-pub fn handle_identity(backend: &Backend, name: &str, json: bool) -> Result<()> {
-    use crate::session::lineage::{identity, IdentityError};
-
-    let found = match identity(backend, name) {
-        Ok(found) => found,
-        Err(e) => {
-            let (error, code) = match e {
-                IdentityError::InvalidName(reason) => (reason, super::EXIT_CALLER_ERROR),
-                IdentityError::NoSuchSession => (
-                    format!("session '{name}' does not exist"),
-                    super::EXIT_CALLER_ERROR,
-                ),
-                IdentityError::Unreadable(reason) => (
-                    format!("the header of session '{name}' can't be read: {reason}"),
-                    super::EXIT_INFRASTRUCTURE,
-                ),
-            };
-            super::exit_with_error_code(
-                serde_json::json!({ "error": error, "command": "session identity" }),
-                code,
-            )
-        }
-    };
-    let pairs: Vec<(&str, String)> = [
-        ("koto.session.id", found.session_id),
-        ("koto.run.id", found.run_id),
-        ("koto.run.template.name", found.run_template.name),
-        ("koto.run.template.hash", found.run_template.hash),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| Some((key, value?)))
-    .collect();
-    if json {
-        let object: serde_json::Map<String, serde_json::Value> = pairs
-            .into_iter()
-            .map(|(key, value)| (key.to_string(), serde_json::Value::String(value)))
-            .collect();
-        println!("{}", serde_json::Value::Object(object));
-    } else {
-        for (key, value) in pairs {
-            println!("{key}={value}");
-        }
-    }
-    Ok(())
 }
 
 /// Handle `koto session hierarchy <name> [--json]`: judge the hierarchy
@@ -2396,45 +2248,18 @@ pub(super) fn refuse_list_steps_usage(err: &clap::Error) -> ! {
     refuse_list_steps(&message, super::EXIT_CALLER_ERROR)
 }
 
-/// Report, and with `apply` restore, the sessions the old-layout migration
-/// moved into quarantine because their name was already taken at the flat
-/// level.
+/// Report the sessions the old-layout migration moved into quarantine
+/// because their name was already taken at the flat level.
 ///
-/// Reporting is the default because this moves real user data. `--apply`
-/// commits, and it commits in bulk: an install that accumulated a thousand
-/// collisions is not one anybody should resolve a session at a time.
-/// `--session` narrows the set by original name for the case where somebody
-/// wants one workflow back and not the rest.
-///
-/// Idempotent by construction. A name that matches nothing in the quarantine
-/// is reported under `unmatched` rather than failing, so re-running after a
-/// successful recovery is a no-op instead of an error. The command exits
-/// non-zero only when a move was attempted and failed, which leaves that
-/// session in quarantine and the run repeatable.
-pub fn handle_recover(backend: &Backend, apply: bool, sessions: &[String]) -> Result<()> {
+/// Reads the quarantine and writes nothing. Each row names the directory,
+/// the session it held and the name it would come back under
+/// (`recovered_as`), or why it can't (`skipped`).
+pub fn handle_recover(backend: &Backend) -> Result<()> {
     let base = backend.local_base_dir().to_path_buf();
-    let mut entries = recover::scan(&base);
-
-    let mut unmatched: Vec<&String> = Vec::new();
-    if !sessions.is_empty() {
-        for wanted in sessions {
-            let matched = entries
-                .iter()
-                .any(|e| e.session_id.as_deref() == Some(wanted.as_str()));
-            if !matched {
-                unmatched.push(wanted);
-            }
-        }
-        entries.retain(|e| {
-            e.session_id
-                .as_deref()
-                .is_some_and(|id| sessions.iter().any(|s| s == id))
-        });
-    }
+    let entries = recover::scan(&base);
 
     let mut rows = Vec::with_capacity(entries.len());
-    let (mut recovered, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-
+    let mut skipped = 0usize;
     for entry in &entries {
         let mut row = serde_json::json!({
             "repo_id": entry.repo_id,
@@ -2442,85 +2267,28 @@ pub fn handle_recover(backend: &Backend, apply: bool, sessions: &[String]) -> Re
             "path": entry.path.display().to_string(),
             "recovered_as": entry.proposed_id(),
         });
-
-        if !apply {
-            match entry.proposed_id() {
-                Some(_) => {
-                    row["status"] = serde_json::json!("pending");
-                }
-                None => {
-                    skipped += 1;
-                    row["status"] = serde_json::json!("skipped");
-                    row["reason"] = serde_json::json!(
-                        "no state file, or a name that would not be a valid session id"
-                    );
-                }
-            }
-            rows.push(row);
-            continue;
-        }
-
-        match recover::recover_one(&base, entry) {
-            recover::Outcome::Recovered { id, header_error } => {
-                recovered += 1;
-                row["status"] = serde_json::json!("recovered");
-                row["recovered_as"] = serde_json::json!(id);
-                row["header_rewritten"] = serde_json::json!(header_error.is_none());
-                if let Some(e) = header_error {
-                    row["reason"] = serde_json::json!(format!(
-                        "the session is back in place, but its state file header still \
-                         names the old id: {e}"
-                    ));
-                }
-            }
-            recover::Outcome::Skipped(reason) => {
+        match entry.proposed_id() {
+            Some(_) => row["status"] = serde_json::json!("pending"),
+            None => {
                 skipped += 1;
                 row["status"] = serde_json::json!("skipped");
-                row["reason"] = serde_json::json!(reason);
-            }
-            recover::Outcome::Failed(reason) => {
-                failed += 1;
-                row["status"] = serde_json::json!("failed");
-                row["reason"] = serde_json::json!(reason);
+                row["reason"] = serde_json::json!(
+                    "no state file, or a name that would not be a valid session id"
+                );
             }
         }
         rows.push(row);
     }
 
-    let mut report = serde_json::json!({
+    let report = serde_json::json!({
         "quarantine_dir": recover::quarantine_root(&base).display().to_string(),
-        "applied": apply,
         "sessions": rows,
         "summary": {
             "total": entries.len(),
-            "recovered": recovered,
             "skipped": skipped,
-            "failed": failed,
         },
-        "unmatched": unmatched,
     });
-
-    if !apply && entries.len() > skipped {
-        report["hint"] = serde_json::json!(
-            "run `koto session recover --apply` to move these back into the session list"
-        );
-    }
-    if backend.is_cloud() {
-        report["note"] = serde_json::json!(
-            "recovery works on the local session store; recovered sessions are not \
-             pushed to the configured bucket by this command"
-        );
-    }
-
     println!("{}", serde_json::to_string_pretty(&report)?);
-
-    if failed > 0 {
-        anyhow::bail!(
-            "{} session(s) could not be recovered and are still in {}",
-            failed,
-            recover::quarantine_root(&base).display()
-        );
-    }
     Ok(())
 }
 

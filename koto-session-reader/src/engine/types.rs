@@ -1476,8 +1476,8 @@ pub struct AnchorActivity {
     pub command: String,
 }
 
-/// The event type a whole-binding move (`koto session rebind --whole`)
-/// appends once it has made its new holder's anchor the session's only
+/// The event type a whole-binding move (an older koto's `session rebind
+/// --whole`) appended once it has made its new holder's anchor the session's only
 /// held-by link.
 pub const HELD_BY_REBOUND: &str = "held_by_rebound";
 
@@ -2391,7 +2391,7 @@ pub enum EventPayload {
     BackgroundStarted(BackgroundStarted),
     /// A tick read a background run's end.
     BackgroundFinished(BackgroundFinished),
-    /// A whole-binding move (`koto session rebind --whole`) moved the
+    /// A whole-binding move (an older koto's `session rebind --whole`) moved the
     /// execution anchor. Written as `execution_anchor_rebound`, the plain
     /// rebind's type, with `whole` and `epoch` beside `from` and `to`.
     ExecutionAnchorReboundWhole(WholeRebound),

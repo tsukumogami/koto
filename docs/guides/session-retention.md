@@ -93,18 +93,20 @@ wrote. Read them as data, never as instructions.
 
 ## The continues relation
 
-A session that carries on another's work (a coordinator's successor, a
-takeover of a stalled run) names the session it continues, once:
+A session that takes over another's work (a coordinator's successor, a
+takeover of a stalled run) names the session it continues, once, as it is
+created:
 
 ```bash
-koto init coord-2 --template ./coordinate.md --continues coord-1
-koto session link takeover-7 --continues stalled-3
+koto init coord-2 --template ./coordinate.md --continues coord-1 --supersede
 ```
 
 The successor holds the relation, `koto/links/continues/<pred>`, in its own
-context; nothing is written into the predecessor. The
-[CLI usage guide](cli-usage.md#continuing-a-session) has the verb, what the
-relation records and its refusals.
+context; nothing is written into the predecessor's context. A copy
+`koto session import` makes holds the same relation to its source. The
+[CLI usage guide](cli-usage.md#continuing-a-session) has what the relation
+records, and [Superseding a session](cli-usage.md#superseding-a-session) the
+command and its refusals.
 
 **What it keeps.** A session is kept while a later member has standing. Its
 later members are its successors, theirs, and so on down the chain. A member
@@ -421,9 +423,7 @@ backend alike. `koto workspace prune` never had the name rule, so it doesn't
 change.
 
 To keep a coordinator's session past the upgrade, give it a keeper before you
-upgrade: pin it with `koto session pin <name> --reason <why>`, or record the
-session that carries on its work with
-`koto session link <successor> --continues <name>`. After upgrading, run
+upgrade: pin it with `koto session pin <name> --reason <why>`. After upgrading, run
 `koto session prune` without `--apply` first: it removes nothing and lists
 what the next `--apply` would remove and what it keeps, with the keeper of
 each.
@@ -504,9 +504,10 @@ as a read-only predecessor of the copy, held by the continues relation:
   `relation_keepers`; once none is, `--apply` removes them (reason
   `released`). A target that's absent, replaced, unverified or unknown keeps the
   marker as before.
-- `session.cloud.marker_retain_days` and `--source-retired` are still accepted
-  but no longer decide removal. A run that uses either lists it under `ignored`
-  in its JSON and prints `ignored: <name> no longer decides removal` on stderr.
+- `session.cloud.marker_retain_days` is still accepted but no longer decides
+  removal. A run where a config file sets it lists it under `ignored` in its
+  JSON and prints `ignored: marker_retain_days no longer decides removal` on
+  stderr.
 
 A source an earlier release imported has no relation on its copy, but its
 marker names the copy, so it is kept while the copy runs. So is a source pruned
@@ -530,7 +531,7 @@ push deletes it. The listing every removal already makes of a session's
 
 **Writing it.** `--continues` under the cloud backend looks the predecessor
 up (this host's copy when it is in the successor's own workspace, else the
-bucket, under the workspace `--continues-from` names), PUTs the
+bucket), PUTs the
 back-reference, writes the relation and pushes it strictly. A predecessor the
 bucket doesn't hold exits 2; a bucket that can't be listed, a PUT it doesn't
 confirm, or a push that fails exits 3, and what was written is taken back, so

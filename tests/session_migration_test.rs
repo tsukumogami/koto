@@ -712,8 +712,16 @@ fn import_refusals() {
     assert_eq!(writes_under(&s3, &a.prefix()), vec![]);
 
     // A child session isn't imported on its own.
-    let run = a.koto(&["session", "start", "wf.child", "--parent", "wf"]);
-    assert!(run.ok(), "session start: {}", run.describe());
+    let template = a.ws.join(migration_carrier::TEMPLATE_FILE);
+    let run = a.koto(&[
+        "init",
+        "wf.child",
+        "--parent",
+        "wf",
+        "--template",
+        template.to_str().unwrap(),
+    ]);
+    assert!(run.ok(), "init --parent: {}", run.describe());
     s3.clear_requests();
     let run = c.koto(&["session", "import", "wf.child", "--from", &a.ws_str()]);
     let msg = refused(&run, "import_source_is_child", 2);

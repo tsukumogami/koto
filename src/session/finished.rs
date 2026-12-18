@@ -65,8 +65,8 @@ pub struct FinishedRecord {
     pub finished_at: String,
     /// `terminal` or `parent`.
     pub removed_by: String,
-    /// The run that replaced the session (`koto init --replaces` or `koto
-    /// session replace`), from the `by` of its log's fence marked
+    /// The run that replaced the session (an older koto's replace close),
+    /// from the `by` of its log's fence marked
     /// `replaced`. Absent for a session nothing replaced, so its record
     /// reads and writes as it always has, and a record written before the
     /// field existed parses with `None`.

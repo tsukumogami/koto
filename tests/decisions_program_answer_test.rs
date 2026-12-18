@@ -705,7 +705,21 @@ fn a_program_answers_an_ask_raised_by_a_session_with_a_workflow() {
 #[test]
 fn a_program_answers_an_action_need_of_a_session_with_no_workflow() {
     let env = Env::new();
-    env.ok(&["session", "start", "bare", "--parent", RAISER]);
+    // A child awaiting dispatch: it has a header but no workflow.
+    env.ok(&[
+        "session",
+        "start",
+        "bare",
+        "--parent",
+        RAISER,
+        "--needs-agent",
+        "--role",
+        "worker",
+        "--template",
+        "work-on",
+        "--inputs",
+        "{}",
+    ]);
     let attempt = env.attempt("bare");
     let q = env.raise_kind(
         "bare",

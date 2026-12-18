@@ -173,7 +173,7 @@ impl ImportRelation<'_> {
         link_key(LinkKind::Continues, self.source)
     }
 
-    /// The relation's body, as `koto session link --continues` writes one
+    /// The relation's body, as `koto init --continues --supersede` writes one
     /// under the cloud backend.
     pub fn body(&self) -> Vec<u8> {
         let body = LinkBody {
