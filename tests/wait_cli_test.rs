@@ -10,6 +10,11 @@
 //! Step 3: `set` accepts each item kind with a well-formed target and
 //! refuses the rest before writing anything, and the read computes `met`
 //! for `session`, `need` and `time` items and gives every armed reason.
+//!
+//! Step 4: the read lists the session's open typed needs, each marked
+//! blocking while the wait in effect names it, binds a dialog's
+//! `[need <identity>]` tag to its blocking need, and reads a session cleaned
+//! up after the wait was recorded as met, `note: "gone"`.
 
 #![cfg(unix)]
 
@@ -1424,4 +1429,398 @@ fn the_step_3_check_reads_as_the_step_says() {
     let s = show(dir.path());
     assert_eq!(first_item(&s)["met"], true);
     assert_eq!(s["reason"], "all-met");
+}
+
+// -------------------------------------------------------------------------
+// Step 4: the read marks each open need blocking or not, and binds a tagged
+// dialog to its need; a cleaned-up session reads met
+// -------------------------------------------------------------------------
+
+/// Raise a typed `ask` need in `name`, to the owner, citing an undecided
+/// attempt recorded first; its identity.
+fn raise_typed(dir: &Path, name: &str) -> String {
+    let attempt = run(
+        dir,
+        &[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide which queue",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ],
+        0,
+    );
+    let basis = format!("{name}:{}", attempt["id"].as_str().unwrap());
+    let need = dir.join("need.json");
+    std::fs::write(
+        &need,
+        serde_json::json!({"need_kind": "ask", "context": "c", "problem": "p", "options": [
+            {"label": "yes", "meaning": "confirmed", "reason": "r"},
+            {"label": "no", "meaning": "declined", "reason": "r"},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let v = run(
+        dir,
+        &[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=Which queue?",
+            "--subject",
+            "text=the default ships unless the owner says otherwise",
+            "--subject",
+            "recipient=person:owner",
+            "--need-file",
+            need.to_str().unwrap(),
+            "--basis",
+            &basis,
+            "--by",
+            "session",
+        ],
+        0,
+    );
+    let id = v["id"].as_str().unwrap();
+    let sid = v["decision"]["session"]["id"].as_str().unwrap();
+    format!("{sid}/{id}")
+}
+
+fn need_items(ids: &[&str]) -> Value {
+    serde_json::json!([{"kind": "need", "needs": ids}])
+}
+
+/// `(identity, blocking)` for each listed need.
+fn marks(r: &Value) -> Vec<(String, bool)> {
+    r["needs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("needs is not an array: {r}"))
+        .iter()
+        .map(|n| {
+            (
+                n["identity"].as_str().unwrap().to_string(),
+                n["blocking"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn show_dialog(dir: &Path, text: &str) -> Value {
+    run(
+        dir,
+        &[
+            "wait",
+            "show",
+            "wf",
+            "--format",
+            "v1",
+            "--dialog-text",
+            text,
+        ],
+        0,
+    )
+}
+
+#[test]
+fn needs_is_an_empty_array_when_the_session_raised_none() {
+    let dir = session();
+    let r = show(dir.path());
+    assert_eq!(r["needs"], serde_json::json!([]), "{r}");
+    assert!(r.get("dialog_need").is_none(), "{r}");
+}
+
+#[test]
+fn needs_lists_each_open_typed_need_with_its_tag() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    let r = show(dir.path());
+    assert_eq!(
+        r["needs"],
+        serde_json::json!([{
+            "identity": identity,
+            "need_kind": "ask",
+            "blocking": false,
+            "dialog_tag": format!("[need {identity}]"),
+        }]),
+        "{r}"
+    );
+}
+
+#[test]
+fn needs_leaves_out_untyped_and_closed_needs() {
+    let dir = session();
+    init(dir.path(), "other");
+    // An escalation to a session carries no need kind.
+    raise_need(dir.path(), "wf", "other");
+    assert_eq!(marks(&show(dir.path())), vec![]);
+    let identity = raise_typed(dir.path(), "wf");
+    let id = identity.rsplit('/').next().unwrap().to_string();
+    assert_eq!(marks(&show(dir.path())), vec![(identity, false)]);
+    close_need(dir.path(), "wf", &id, "withdrawn");
+    assert_eq!(marks(&show(dir.path())), vec![]);
+}
+
+#[test]
+fn a_need_the_wait_names_is_blocking_and_one_it_doesnt_is_not() {
+    let dir = session();
+    let named = raise_typed(dir.path(), "wf");
+    let other = raise_typed(dir.path(), "wf");
+    let r = set_items(dir.path(), &need_items(&[&named]));
+    let expected = vec![(named, true), (other, false)];
+    assert_eq!(marks(&r), expected);
+    assert_eq!(marks(&show(dir.path())), expected);
+}
+
+#[test]
+fn blocking_turns_off_when_a_replacing_wait_no_longer_names_the_need() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    set(dir.path(), "b7");
+    assert_eq!(marks(&show(dir.path())), vec![(identity.clone(), false)]);
+    set_items(dir.path(), &need_items(&[&identity]));
+    assert_eq!(marks(&show(dir.path())), vec![(identity, true)]);
+}
+
+#[test]
+fn blocking_turns_off_on_clear_and_back_on_with_a_new_set() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    let r = run(dir.path(), &["wait", "clear", "wf"], 0);
+    assert_eq!(marks(&r), vec![(identity.clone(), false)]);
+    assert_eq!(marks(&show(dir.path())), vec![(identity.clone(), false)]);
+    set_items(dir.path(), &need_items(&[&identity]));
+    assert_eq!(marks(&show(dir.path())), vec![(identity, true)]);
+}
+
+#[test]
+fn blocking_turns_off_at_the_sessions_next_evidence() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    evidence(dir.path());
+    let r = show(dir.path());
+    assert_eq!(r["wait"]["ended_reason"], "activity");
+    assert_eq!(marks(&r), vec![(identity.clone(), false)]);
+    set_items(dir.path(), &need_items(&[&identity]));
+    assert_eq!(marks(&show(dir.path())), vec![(identity, true)]);
+}
+
+#[test]
+fn dialog_text_carrying_the_blocking_needs_tag_binds_it() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    let r = show_dialog(dir.path(), &format!("please answer [need {identity}]"));
+    assert_eq!(r["dialog_need"], identity.as_str(), "{r}");
+}
+
+#[test]
+fn dialog_text_with_no_tag_binds_nothing() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    let r = show_dialog(dir.path(), "please answer the question");
+    assert_eq!(r["dialog_need"], Value::Null, "{r}");
+    assert!(r.get("dialog_need").is_some(), "{r}");
+}
+
+#[test]
+fn dialog_text_with_a_non_blocking_needs_tag_binds_nothing() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    let r = show_dialog(dir.path(), &format!("please answer [need {identity}]"));
+    assert_eq!(marks(&r), vec![(identity, false)]);
+    assert_eq!(r["dialog_need"], Value::Null, "{r}");
+}
+
+#[test]
+fn dialog_text_with_another_sessions_needs_tag_binds_nothing() {
+    let dir = session();
+    init(dir.path(), "other");
+    let mine = raise_typed(dir.path(), "wf");
+    let theirs = raise_typed(dir.path(), "other");
+    set_items(dir.path(), &need_items(&[&mine]));
+    let r = show_dialog(dir.path(), &format!("please answer [need {theirs}]"));
+    assert_eq!(r["dialog_need"], Value::Null, "{r}");
+    assert_eq!(marks(&r), vec![(mine, true)]);
+}
+
+#[test]
+fn dialog_text_is_read_from_a_file() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    let file = dir.path().join("dialog.txt");
+    std::fs::write(&file, format!("a question\n[need {identity}]\n")).unwrap();
+    let r = show_dialog(dir.path(), &format!("@{}", file.display()));
+    assert_eq!(r["dialog_need"], identity.as_str(), "{r}");
+}
+
+#[test]
+fn dialog_text_over_64_kib_is_refused_without_echoing_it() {
+    let dir = session();
+    let marker = "SECRETDIALOGMARKER";
+    let big = marker.repeat(64 * 1024 / marker.len() + 1);
+    assert!(big.len() > 64 * 1024);
+    let file = dir.path().join("big.txt");
+    std::fs::write(&file, &big).unwrap();
+    let at = format!("@{}", file.display());
+    for arg in [big.as_str(), at.as_str()] {
+        let out = koto(dir.path())
+            .args(["wait", "show", "wf", "--format", "v1", "--dialog-text", arg])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains("SECRET") && !stderr.contains("SECRET"));
+        let r: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(r["error"]["code"], "invalid_dialog_text", "{r}");
+    }
+    // Exactly the cap is taken.
+    std::fs::write(&file, "x".repeat(64 * 1024)).unwrap();
+    let r = show_dialog(dir.path(), &at);
+    assert_eq!(r["dialog_need"], Value::Null, "{r}");
+}
+
+#[test]
+fn show_by_harness_session_prints_the_same_needs_and_dialog_need() {
+    let dir = session();
+    open_anchor(dir.path(), "demo-4");
+    let identity = raise_typed(dir.path(), "wf");
+    let out = koto(dir.path())
+        .env("KOTO_ANCHOR", "anchor-demo-4")
+        .args([
+            "wait",
+            "set",
+            "wf",
+            "--items",
+            &need_items(&[&identity]).to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = format!("please answer [need {identity}]");
+    let by_name = show_dialog(dir.path(), &text);
+    let by_harness = run(
+        dir.path(),
+        &[
+            "wait",
+            "show",
+            "--harness-session",
+            "demo-4",
+            "--format",
+            "v1",
+            "--dialog-text",
+            &text,
+        ],
+        0,
+    );
+    assert_eq!(by_harness["needs"], by_name["needs"]);
+    assert_eq!(by_harness["dialog_need"], identity.as_str());
+    assert_eq!(marks(&by_harness), vec![(identity, true)]);
+}
+
+#[test]
+fn a_read_that_cannot_list_the_needs_is_store_unreadable() {
+    let dir = session();
+    raise_typed(dir.path(), "wf");
+    let decisions = dir
+        .path()
+        .join("sessions")
+        .join("wf")
+        .join("ctx")
+        .join("koto")
+        .join("decisions");
+    assert!(
+        decisions.is_dir(),
+        "decisions live at {}",
+        decisions.display()
+    );
+    std::fs::write(decisions.join("not-a-decision-id"), "junk").unwrap();
+    let r = run(dir.path(), &["wait", "show", "wf", "--format", "v1"], 3);
+    assert_refusal(&r, "store_unreadable");
+    assert!(r.get("needs").is_none(), "{r}");
+}
+
+#[test]
+fn a_session_cleaned_up_after_the_wait_reads_met_gone_and_unarms_koto() {
+    let dir = session();
+    init(dir.path(), "other");
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"session","sessions":["other"]}]),
+    );
+    assert_eq!(
+        (r["armed"].clone(), r["reason"].clone()),
+        (true.into(), "koto".into())
+    );
+    // Finishing without --no-cleanup removes the session.
+    run(
+        dir.path(),
+        &["next", "other", "--with-data", r#"{"verdict":"finish"}"#],
+        0,
+    );
+    assert!(!dir.path().join("sessions").join("other").exists());
+    let r = show(dir.path());
+    assert_eq!(first_item(&r)["met"], true, "{r}");
+    assert_eq!(first_item(&r)["note"], "gone", "{r}");
+    assert_eq!(r["armed"], false);
+    assert_eq!(r["reason"], "all-met");
+}
+
+#[test]
+fn a_session_whose_standing_cannot_be_read_reads_unknown_and_does_not_arm_koto() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = session();
+    init(dir.path(), "other");
+    set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"session","sessions":["other"]}]),
+    );
+    let other = dir.path().join("sessions").join("other");
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&other).is_ok();
+    let r = if readable {
+        None // running as root: permissions don't stop the read
+    } else {
+        Some(show(dir.path()))
+    };
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Some(r) = r else { return };
+    assert_eq!(first_item(&r)["met"], "unknown", "{r}");
+    assert!(first_item(&r).get("note").is_none(), "{r}");
+    assert_eq!(r["armed"], false);
+    assert_eq!(r["reason"], "no-signal");
+}
+
+/// The step's check by hand, as a test.
+#[test]
+fn the_step_4_check_reads_as_the_step_says() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    let text = format!("please answer [need {identity}]");
+    let r = show_dialog(dir.path(), &text);
+    assert_eq!(marks(&r), vec![(identity.clone(), true)]);
+    assert_eq!(r["dialog_need"], identity.as_str());
+    run(dir.path(), &["wait", "clear", "wf"], 0);
+    let r = show_dialog(dir.path(), &text);
+    assert_eq!(marks(&r), vec![(identity, false)]);
+    assert_eq!(r["dialog_need"], Value::Null);
 }

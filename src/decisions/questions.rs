@@ -884,6 +884,51 @@ pub fn raised(backend: &Backend, session: &str) -> Value {
     })
 }
 
+/// The open typed needs raised in `session` or an earlier member of its run,
+/// as `(identity, need kind)` in the order the run recorded them, for the
+/// wait read's `needs` (PRD R12). A need is typed when it carries a
+/// `need_kind`; its kind is [`need_kind_of`]'s reading. Open is
+/// [`raised`]'s `open`: in effect, with no closing entry. Settled,
+/// withdrawn, moot and reversed needs aren't listed.
+///
+/// `Err` names why the run's decisions couldn't all be read: an entry koto
+/// can't read might be an open need, so the list would be incomplete. Like
+/// [`raised`], it reads the local store only.
+pub fn open_typed_needs(backend: &Backend, session: &str) -> Result<Vec<(String, String)>, String> {
+    let mut run = vec![session.to_string()];
+    run.extend(chain::run_predecessors(backend, session));
+    let entries: Vec<Entry> = run
+        .iter()
+        .flat_map(|s| read::read_session_with(backend, s, false))
+        .collect();
+    let mut typed = Vec::new();
+    for entry in &entries {
+        match entry {
+            Entry::Unreadable {
+                session, reason, ..
+            } => {
+                return Err(format!(
+                    "the decisions of '{session}' could not be read: {reason}"
+                ))
+            }
+            Entry::Decision(b) if is_question(b) && b.subject.contains_key("need_kind") => {
+                typed.push(&**b)
+            }
+            Entry::Decision(_) => {}
+        }
+    }
+    if typed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let index = Index::scan(backend, false);
+    let runs = Runs::new(backend);
+    Ok(typed
+        .into_iter()
+        .filter(|q| index.status(q) == "in-effect" && answer_in_effect(&index, &runs, q).is_none())
+        .map(|q| (identity(q), need_kind_of(q).to_string()))
+        .collect())
+}
+
 /// What the local store says of a need a wait names, for the session that
 /// declared the wait (PRD R6).
 #[derive(Debug, Clone, PartialEq, Eq)]

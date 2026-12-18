@@ -33,7 +33,18 @@
 //!
 //! Every read computes `met` for `session`, `need` and `time` items through
 //! [`StoreLookups`], koto's answers to the read's questions about the
-//! sessions and needs a wait names.
+//! sessions and needs a wait names. A named session the store no longer
+//! holds reads met with `note: "gone"`; one whose standing can't be read
+//! reads `unknown`.
+//!
+//! Every read also lists, under `needs`, the open typed needs the session's
+//! run raised, each marked `blocking` while the wait in effect names it
+//! (PRD R12). `show --dialog-text <text | @file>` adds `dialog_need`: the
+//! blocking need whose `[need <identity>]` tag the text carries, or `null`.
+//! The text is capped at [`DIALOG_TEXT_CAP`] bytes, searched only for the
+//! tags, and neither stored nor echoed. A read on a wait whose
+//! `activity_hook` is `unseen` still prints the marks; a reader treats them
+//! as "can't tell", as it does `armed`.
 //!
 //! A read that can't answer prints a [`ReadRefusal`] instead of an answer.
 
@@ -45,7 +56,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use crate::decisions::chain::{session_presence, Presence};
-use crate::decisions::questions::{needs_standing, NeedStanding};
+use crate::decisions::questions::{needs_standing, open_typed_needs, NeedStanding};
 use crate::engine::types::{now_iso8601, Event, EventPayload, WaitEnded, WaitRecorded};
 use crate::session::anchor;
 use crate::session::context::ContextStore;
@@ -53,7 +64,8 @@ use crate::session::context_log::{added_event, append_to_session_best_effort, WR
 use crate::session::SessionBackend;
 use crate::waits::validate;
 use koto_session_reader::waits::{
-    self, ActivityHook, Lookups, WaitEndReason, WaitItem, WaitItemKind, WaitSource,
+    self, ActivityHook, Lookups, OpenNeed, SessionStanding, WaitEndReason, WaitItem, WaitItemKind,
+    WaitSource,
 };
 
 use super::read_error::ReadRefusal;
@@ -104,6 +116,12 @@ pub enum WaitCommand {
         /// Output format
         #[arg(long, value_enum, default_value = "v1")]
         format: ReadFormat,
+
+        /// A dialog's text, inline or as `@<file>` (at most 64 KiB): adds
+        /// `dialog_need`, the session's blocking need whose `[need <identity>]`
+        /// tag the text carries, or null. The text is not stored or printed
+        #[arg(long = "dialog-text", value_name = "TEXT")]
+        dialog_text: Option<String>,
     },
 
     /// End, as activity, the wait the harness session recorded, and remove
@@ -122,14 +140,65 @@ pub fn handle(backend: &crate::session::Backend, command: WaitCommand) -> anyhow
         WaitCommand::Clear { name } => handle_clear(backend, &name),
         WaitCommand::Show {
             harness_session: Some(id),
+            dialog_text,
             ..
-        } => handle_show_harness(backend, &id),
-        WaitCommand::Show { name, .. } => handle_show(backend, name.as_deref().unwrap_or("")),
+        } => handle_show_harness(backend, &id, dialog_text.as_deref().map(read_dialog_text)),
+        WaitCommand::Show {
+            name, dialog_text, ..
+        } => handle_show(
+            backend,
+            name.as_deref().unwrap_or(""),
+            dialog_text.as_deref().map(read_dialog_text),
+        ),
         WaitCommand::Touch { harness_session } => {
             handle_touch(backend, &harness_session);
             Ok(())
         }
     }
+}
+
+/// The most bytes of dialog text `show --dialog-text` takes.
+pub const DIALOG_TEXT_CAP: usize = 64 * 1024;
+
+/// A caller error in `--dialog-text`: exit 2. The message never holds the
+/// text.
+fn refuse_dialog_text(message: &str) -> ! {
+    exit_with_error_code(
+        serde_json::json!({
+            "v": waits::READ_VERSION,
+            "error": {"code": "invalid_dialog_text", "message": message},
+        }),
+        EXIT_CALLER_ERROR,
+    );
+}
+
+/// `--dialog-text`'s text: the value itself, or the file `@<path>` names,
+/// refused over [`DIALOG_TEXT_CAP`] bytes. A file is read no further than
+/// one byte past the cap.
+fn read_dialog_text(raw: &str) -> String {
+    use std::io::Read;
+    let bytes = match raw.strip_prefix('@') {
+        None => raw.as_bytes().to_vec(),
+        Some(path) => {
+            let file = std::fs::File::open(path).unwrap_or_else(|e| {
+                refuse_dialog_text(&format!("--dialog-text: the file could not be read: {e}"))
+            });
+            let mut bytes = Vec::new();
+            if let Err(e) = file
+                .take(DIALOG_TEXT_CAP as u64 + 1)
+                .read_to_end(&mut bytes)
+            {
+                refuse_dialog_text(&format!("--dialog-text: the file could not be read: {e}"));
+            }
+            bytes
+        }
+    };
+    if bytes.len() > DIALOG_TEXT_CAP {
+        refuse_dialog_text(&format!(
+            "--dialog-text: the text is over the {DIALOG_TEXT_CAP}-byte cap"
+        ));
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The context key on a root anchor naming the wait its harness session
@@ -358,12 +427,14 @@ fn read_log(backend: &dyn SessionBackend, name: &str) -> Vec<Event> {
     }
 }
 
-/// koto's answers to the read's questions: a session's terminal state from
-/// its log and template, and a need's standing for the waiting session,
-/// read from the local store once for every need the current wait names.
+/// koto's answers to the read's questions: a session's standing from the
+/// store and its log and template, a need's standing for the waiting
+/// session, read from the local store once for every need the current wait
+/// names, and the open typed needs the waiting session's run raised.
 struct StoreLookups<'b> {
     backend: &'b crate::session::Backend,
     needs: BTreeMap<String, NeedStanding>,
+    open: Result<Vec<(String, String)>, String>,
 }
 
 impl<'b> StoreLookups<'b> {
@@ -385,16 +456,43 @@ impl<'b> StoreLookups<'b> {
         } else {
             needs_standing(backend, session, &identities)
         };
-        StoreLookups { backend, needs }
+        StoreLookups {
+            backend,
+            needs,
+            open: open_typed_needs(backend, session),
+        }
     }
 }
 
 impl Lookups for StoreLookups<'_> {
-    fn session_terminal(&self, name: &str) -> Option<bool> {
-        if crate::discover::validate_workflow_name(name).is_err() || !self.backend.exists(name) {
-            return None;
+    /// A session the store was read and no longer holds is gone: `set`
+    /// recorded the wait only after checking the session existed, and koto
+    /// removes only sessions that ended. A store that can't be read, or a
+    /// log or template that can't, reads unknown.
+    fn session_standing(&self, name: &str) -> SessionStanding {
+        if crate::discover::validate_workflow_name(name).is_err() {
+            return SessionStanding::Unknown;
         }
-        super::workspace::terminal_session(self.backend, name)
+        match session_presence(self.backend, name) {
+            Presence::Absent => SessionStanding::Gone,
+            Presence::Unreadable => SessionStanding::Unknown,
+            Presence::Present => match super::workspace::terminal_session(self.backend, name) {
+                Some(true) => SessionStanding::Terminal,
+                Some(false) => SessionStanding::Live,
+                None => SessionStanding::Unknown,
+            },
+        }
+    }
+
+    fn open_needs(&self) -> Option<Vec<OpenNeed>> {
+        self.open.as_ref().ok().map(|open| {
+            open.iter()
+                .map(|(identity, need_kind)| OpenNeed {
+                    identity: identity.clone(),
+                    need_kind: need_kind.clone(),
+                })
+                .collect()
+        })
     }
 
     fn need_open(&self, identity: &str) -> Option<bool> {
@@ -422,13 +520,26 @@ impl validate::Targets for StoreTargets<'_> {
     }
 }
 
+/// Print `name`'s read, with `dialog_need` for `dialog` when one is given.
+/// A read whose needs can't be listed refuses with `store_unreadable`
+/// instead, after `set` or `clear` has written too: the read can't be
+/// given whole.
 fn print_read(
     backend: &crate::session::Backend,
     name: &str,
     events: &[Event],
+    dialog: Option<&str>,
 ) -> anyhow::Result<()> {
     let lookups = StoreLookups::new(backend, name, events);
-    let read = waits::read(name, events, &lookups, SystemTime::now());
+    let Ok(mut read) = waits::read(name, events, &lookups, SystemTime::now()) else {
+        let why = lookups.open.err().unwrap_or_default();
+        ReadRefusal::StoreUnreadable.emit(&format!(
+            "the session's open needs could not be listed: {why}"
+        ));
+    };
+    if let Some(text) = dialog {
+        read.dialog_need = Some(waits::dialog_need(&read.needs, text));
+    }
     println!("{}", serde_json::to_string(&read)?);
     Ok(())
 }
@@ -544,13 +655,13 @@ fn handle_set(
             None => {}
         }
     }
-    print_read(backend, name, &events)
+    print_read(backend, name, &events, None)
 }
 
 fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result<()> {
     let events = read_log(backend, name);
     let Some(current) = waits::current_wait(&events).filter(|c| c.in_effect()) else {
-        return print_read(backend, name, &events);
+        return print_read(backend, name, &events, None);
     };
     append(
         backend,
@@ -568,16 +679,24 @@ fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result
     {
         remove_flag(id);
     }
-    print_read(backend, name, &read_log(backend, name))
+    print_read(backend, name, &read_log(backend, name), None)
 }
 
-fn handle_show(backend: &crate::session::Backend, name: &str) -> anyhow::Result<()> {
-    print_read(backend, name, &read_log(backend, name))
+fn handle_show(
+    backend: &crate::session::Backend,
+    name: &str,
+    dialog: Option<String>,
+) -> anyhow::Result<()> {
+    print_read(backend, name, &read_log(backend, name), dialog.as_deref())
 }
 
 /// `show --harness-session <id>`: the read of the session the pointer on
 /// `anchor-<id>` names, checked against the record it points at.
-fn handle_show_harness(backend: &crate::session::Backend, id: &str) -> anyhow::Result<()> {
+fn handle_show_harness(
+    backend: &crate::session::Backend,
+    id: &str,
+    dialog: Option<String>,
+) -> anyhow::Result<()> {
     if !anchor::valid_token(id) {
         ReadRefusal::NoAnchor.emit(&format!(
             "no anchor for harness session '{}': the id must match ^[A-Za-z0-9_-]{{1,128}}$",
@@ -591,9 +710,13 @@ fn handle_show_harness(backend: &crate::session::Backend, id: &str) -> anyhow::R
         )),
         PointerRead::Unreadable(message) => ReadRefusal::StoreUnreadable.emit(&message),
         PointerRead::None => {
-            let mut read =
-                serde_json::to_value(waits::read("", &[], &waits::NoLookups, SystemTime::now()))?;
+            let none = waits::read("", &[], &waits::NoLookups, SystemTime::now())
+                .expect("NoLookups lists its needs");
+            let mut read = serde_json::to_value(none)?;
             read["session"] = serde_json::Value::Null;
+            if dialog.is_some() {
+                read["dialog_need"] = serde_json::Value::Null;
+            }
             println!("{}", serde_json::to_string(&read)?);
             return Ok(());
         }
@@ -613,7 +736,7 @@ fn handle_show_harness(backend: &crate::session::Backend, id: &str) -> anyhow::R
             pointer.seq, pointer.session
         ));
     }
-    print_read(backend, &pointer.session, &events)
+    print_read(backend, &pointer.session, &events, dialog.as_deref())
 }
 
 /// `touch --harness-session <id>`: end the pointed wait as `activity` when

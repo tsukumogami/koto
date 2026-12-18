@@ -235,12 +235,55 @@ impl ArmedReason {
     }
 }
 
-/// One item as the read shows it: the item as declared, plus `met`.
+/// Why an item reads `met` as it does, when the value alone would mislead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MetNote {
+    /// A `session` item reads met because a session it names is gone from
+    /// the store: koto cleans up only sessions that ended, so a session the
+    /// wait named and the store no longer holds has ended.
+    Gone,
+}
+
+/// One item as the read shows it: the item as declared, plus `met`, and a
+/// `note` when one applies.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReadItem {
     #[serde(flatten)]
     pub item: WaitItem,
     pub met: Met,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<MetNote>,
+}
+
+/// An open typed need the read session raised, as the store reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenNeed {
+    pub identity: String,
+    pub need_kind: String,
+}
+
+/// One open typed need as the read shows it (PRD R12).
+///
+/// `blocking` is computed, never stored (PRD R10, R11): a need blocks
+/// exactly while the wait in effect names it in a `need` item. A wait that
+/// stops naming it, or ends for any reason, `activity` included, leaves it
+/// non-blocking. On a wait whose `activity_hook` is `unseen`, a reader
+/// treats `blocking` as "can't tell" (R32), as it does `armed`: nothing is
+/// known to end the wait when the session goes back to work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadNeed {
+    pub identity: String,
+    pub need_kind: String,
+    pub blocking: bool,
+    /// `[need <identity>]`, the string a dialog carries to say which need
+    /// it asks about.
+    pub dialog_tag: String,
+}
+
+/// The tag a dialog carries for need `identity`.
+pub fn dialog_tag(identity: &str) -> String {
+    format!("[need {identity}]")
 }
 
 /// The wait as the read shows it. It stays in the read after it ends, with
@@ -275,6 +318,24 @@ pub struct WaitRead {
     pub armed: bool,
     pub reason: ArmedReason,
     pub wait: Option<ReadWait>,
+    /// Every open typed need the session raised, each marked blocking or
+    /// not; empty when it raised none.
+    pub needs: Vec<ReadNeed>,
+    /// Set only when the caller gave dialog text ([`dialog_need`]): the
+    /// identity of the blocking need whose tag the text carries, or `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialog_need: Option<Option<String>>,
+}
+
+/// The need a dialog's `text` is about: the first of `needs` that is
+/// blocking and whose [`dialog_tag`] appears in the text. A non-blocking
+/// need's tag, or a tag of a need not in `needs` (another session's), binds
+/// nothing. The text is only searched for the tags.
+pub fn dialog_need(needs: &[ReadNeed], text: &str) -> Option<String> {
+    needs
+        .iter()
+        .find(|n| n.blocking && text.contains(&n.dialog_tag))
+        .map(|n| n.identity.clone())
 }
 
 /// The armed reason of a wait in effect whose items read `met` as given,
@@ -296,7 +357,10 @@ pub fn armed_reason(items: &[ReadItem]) -> ArmedReason {
             continue;
         }
         match item.kind {
-            WaitItemKind::Session | WaitItemKind::Need => consider(ArmedReason::Koto),
+            // A session whose standing can't be read arms nothing: koto
+            // can't be counted on to see it end.
+            WaitItemKind::Session if read.met == Met::No => consider(ArmedReason::Koto),
+            WaitItemKind::Need => consider(ArmedReason::Koto),
             WaitItemKind::Task => consider(ArmedReason::Task),
             _ => {}
         }
@@ -314,31 +378,58 @@ pub fn armed_reason(items: &[ReadItem]) -> ArmedReason {
     }
 }
 
-/// What the read asks the caller about the sessions and needs a wait names.
-/// The caller implements it over its store, so this crate stays read-only
-/// and the read stays a pure function of the log, these answers and the
-/// time it is given.
+/// Where a session a wait names stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStanding {
+    /// It reached a terminal state.
+    Terminal,
+    /// It is in the store and hasn't ended.
+    Live,
+    /// The store was read and no longer holds it. A wait only names a
+    /// session that existed when it was recorded, and koto removes only
+    /// sessions that ended, so a gone session has ended.
+    Gone,
+    /// The caller can't tell: the store couldn't be read, or it can't tell
+    /// gone from unreadable.
+    Unknown,
+}
+
+/// What the read asks the caller about the sessions and needs a wait names
+/// and the needs the session raised. The caller implements it over its
+/// store, so this crate stays read-only and the read stays a pure function
+/// of the log, these answers and the time it is given.
 pub trait Lookups {
-    /// Whether session `name` has reached a terminal state; `None` when the
-    /// caller can't tell (no such session, a log it can't read).
-    fn session_terminal(&self, name: &str) -> Option<bool>;
+    /// Where session `name` stands.
+    fn session_standing(&self, name: &str) -> SessionStanding;
     /// Whether need `identity` is still open; `None` when the caller can't
     /// resolve it.
     fn need_open(&self, identity: &str) -> Option<bool>;
+    /// The open typed needs the read session raised; `None` when the caller
+    /// can't resolve them, which makes the read refuse ([`NeedsUnresolved`]).
+    fn open_needs(&self) -> Option<Vec<OpenNeed>>;
 }
 
-/// Lookups that can't tell anything: every `session` and `need` item reads
-/// `unknown`.
+/// Lookups that can't tell anything about a session or need a wait names:
+/// every `session` and `need` item reads `unknown`. It reports no open
+/// needs, so it suits only a read with no session behind it.
 pub struct NoLookups;
 
 impl Lookups for NoLookups {
-    fn session_terminal(&self, _name: &str) -> Option<bool> {
-        None
+    fn session_standing(&self, _name: &str) -> SessionStanding {
+        SessionStanding::Unknown
     }
     fn need_open(&self, _identity: &str) -> Option<bool> {
         None
     }
+    fn open_needs(&self) -> Option<Vec<OpenNeed>> {
+        Some(Vec::new())
+    }
 }
+
+/// The read couldn't list the session's open needs, so it gives no answer
+/// rather than an empty `needs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeedsUnresolved;
 
 /// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`)
 /// to milliseconds since the Unix epoch. `None` for anything else, a date
@@ -449,16 +540,31 @@ fn names<'i>(item: &'i WaitItem, field: &str) -> Vec<Option<&'i str>> {
 }
 
 /// Whether `item` is met, by R5: a `session` item when every session it
-/// names is terminal, a `need` item when every need it names is no longer
-/// open, a `time` item when its `at` has passed `now_ms`. Every other kind
-/// reads `unknown`.
+/// names is terminal or gone, a `need` item when every need it names is no
+/// longer open, a `time` item when its `at` has passed `now_ms`. Every
+/// other kind reads `unknown`.
 pub fn item_met(item: &WaitItem, lookups: &dyn Lookups, now_ms: i64) -> Met {
-    match item.kind {
-        WaitItemKind::Session => all_of(
-            names(item, "sessions")
-                .into_iter()
-                .map(|n| n.and_then(|n| lookups.session_terminal(n))),
-        ),
+    item_read(item, lookups, now_ms).0
+}
+
+/// [`item_met`], with the note the read shows beside it: `gone` when a
+/// `session` item is met and a session it names is gone.
+pub fn item_read(item: &WaitItem, lookups: &dyn Lookups, now_ms: i64) -> (Met, Option<MetNote>) {
+    if item.kind == WaitItemKind::Session {
+        let standings: Vec<SessionStanding> = names(item, "sessions")
+            .into_iter()
+            .map(|n| n.map_or(SessionStanding::Unknown, |n| lookups.session_standing(n)))
+            .collect();
+        let met = all_of(standings.iter().map(|s| match s {
+            SessionStanding::Terminal | SessionStanding::Gone => Some(true),
+            SessionStanding::Live => Some(false),
+            SessionStanding::Unknown => None,
+        }));
+        let gone = met == Met::Yes && standings.contains(&SessionStanding::Gone);
+        return (met, gone.then_some(MetNote::Gone));
+    }
+    let met = match item.kind {
+        WaitItemKind::Session => unreachable!("handled above"),
         WaitItemKind::Need => all_of(
             names(item, "needs")
                 .into_iter()
@@ -475,7 +581,36 @@ pub fn item_met(item: &WaitItem, lookups: &dyn Lookups, now_ms: i64) -> Met {
             None => Met::Unknown,
         },
         _ => Met::Unknown,
-    }
+    };
+    (met, None)
+}
+
+/// The identities the `need` items of `wait` name.
+fn named_needs<'e>(wait: &CurrentWait<'e>) -> Vec<&'e str> {
+    wait.record
+        .items
+        .iter()
+        .filter(|it| it.kind == WaitItemKind::Need)
+        .flat_map(|it| names(it, "needs"))
+        .flatten()
+        .collect()
+}
+
+/// `open`, each marked blocking when `current` is in effect and names it in
+/// a `need` item.
+pub fn mark_needs(current: Option<&CurrentWait<'_>>, open: Vec<OpenNeed>) -> Vec<ReadNeed> {
+    let named = current
+        .filter(|c| c.in_effect())
+        .map(named_needs)
+        .unwrap_or_default();
+    open.into_iter()
+        .map(|n| ReadNeed {
+            blocking: named.contains(&n.identity.as_str()),
+            dialog_tag: dialog_tag(&n.identity),
+            identity: n.identity,
+            need_kind: n.need_kind,
+        })
+        .collect()
 }
 
 /// `now` as milliseconds since the Unix epoch; a time before it reads as
@@ -487,30 +622,40 @@ fn millis_since_epoch(now: std::time::SystemTime) -> i64 {
 }
 
 /// Read `session`'s wait from its whole log, asking `lookups` about the
-/// sessions and needs its items name and comparing `time` items to `now`.
+/// sessions and needs its items name and the needs the session raised, and
+/// comparing `time` items to `now`. `dialog_need` is left unset.
 pub fn read(
     session: &str,
     events: &[Event],
     lookups: &dyn Lookups,
     now: std::time::SystemTime,
-) -> WaitRead {
-    let Some(current) = current_wait(events) else {
-        return WaitRead {
+) -> Result<WaitRead, NeedsUnresolved> {
+    let open = lookups.open_needs().ok_or(NeedsUnresolved)?;
+    let current = current_wait(events);
+    let needs = mark_needs(current.as_ref(), open);
+    let Some(current) = current else {
+        return Ok(WaitRead {
             v: READ_VERSION,
             session: session.to_string(),
             armed: false,
             reason: ArmedReason::NoneDeclared,
             wait: None,
-        };
+            needs,
+            dialog_need: None,
+        });
     };
     let now_ms = millis_since_epoch(now);
     let items: Vec<ReadItem> = current
         .record
         .items
         .iter()
-        .map(|item| ReadItem {
-            item: item.clone(),
-            met: item_met(item, lookups, now_ms),
+        .map(|item| {
+            let (met, note) = item_read(item, lookups, now_ms);
+            ReadItem {
+                item: item.clone(),
+                met,
+                note,
+            }
         })
         .collect();
     let reason = if current.in_effect() {
@@ -522,11 +667,13 @@ pub fn read(
         Some(end) => (Some(end.at.clone()), Some(end.reason)),
         None => (None, None),
     };
-    WaitRead {
+    Ok(WaitRead {
         v: READ_VERSION,
         session: session.to_string(),
         armed: reason.armed(),
         reason,
+        needs,
+        dialog_need: None,
         wait: Some(ReadWait {
             id: current.record.wait_id.clone(),
             source: current.record.source.clone(),
@@ -537,7 +684,7 @@ pub fn read(
             ended_at,
             ended_reason,
         }),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -610,7 +757,8 @@ mod tests {
             &[event(1, evidence())],
             &NoLookups,
             std::time::SystemTime::now(),
-        );
+        )
+        .unwrap();
         assert!(!r.armed);
         assert_eq!(r.reason, ArmedReason::NoneDeclared);
         assert!(r.wait.is_none());
@@ -626,7 +774,7 @@ mod tests {
             event(1, evidence()),
             event(2, recorded("w-1", vec![checks_item()])),
         ];
-        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now());
+        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now()).unwrap();
         assert!(r.armed);
         assert_eq!(r.reason, ArmedReason::Task);
         let json = serde_json::to_value(&r).unwrap();
@@ -655,7 +803,7 @@ mod tests {
             event(3, evidence()),
             event(4, ended("w-1", WaitEndReason::Cleared)),
         ];
-        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now());
+        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now()).unwrap();
         assert!(!r.armed);
         assert_eq!(r.reason, ArmedReason::NoneDeclared);
         let wait = r.wait.unwrap();
@@ -672,6 +820,7 @@ mod tests {
             event(3, evidence()),
         ];
         let wait = read("wf", &events, &NoLookups, std::time::SystemTime::now())
+            .unwrap()
             .wait
             .unwrap();
         assert_eq!(wait.ended_reason, Some(WaitEndReason::Cleared));
@@ -686,7 +835,7 @@ mod tests {
             event(3, recorded("w-2", vec![checks_item()])),
             event(4, ended("w-1", WaitEndReason::Cleared)),
         ];
-        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now());
+        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now()).unwrap();
         assert!(r.armed);
         let wait = r.wait.unwrap();
         assert_eq!(wait.id, "w-2");
@@ -724,6 +873,7 @@ mod tests {
         ReadItem {
             item: serde_json::from_value(v).unwrap(),
             met,
+            note: None,
         }
     }
 
@@ -764,9 +914,17 @@ mod tests {
         assert_eq!(
             armed_reason(&[
                 item("task", None, Met::Unknown),
-                item("session", None, Met::Unknown)
+                item("session", None, Met::No)
             ]),
             Koto
+        );
+        // A session whose standing can't be read doesn't arm koto.
+        assert_eq!(
+            armed_reason(&[
+                item("task", None, Met::Unknown),
+                item("session", None, Met::Unknown)
+            ]),
+            Task
         );
         assert_eq!(
             armed_reason(&[item("next-instruction", None, Met::Unknown)]),
@@ -844,29 +1002,46 @@ mod tests {
         ));
         // A log whose only wait lines can't be read reads as none declared.
         assert_eq!(
-            read("wf", &events, &NoLookups, std::time::SystemTime::now()).reason,
+            read("wf", &events, &NoLookups, std::time::SystemTime::now())
+                .unwrap()
+                .reason,
             ArmedReason::NoneDeclared
         );
     }
     /// Lookups answering from fixed lists: sessions in `terminal` are
-    /// terminal, in `live` are not; needs in `open` are open, in `closed`
-    /// are not; anything else can't be told.
+    /// terminal, in `live` are not, in `gone` are gone; needs in `open` are
+    /// open, in `closed` are not; anything else can't be told. The session
+    /// raised the open need, an `ask`.
     struct Fixed {
         terminal: &'static [&'static str],
         live: &'static [&'static str],
+        gone: &'static [&'static str],
         open: &'static [&'static str],
         closed: &'static [&'static str],
     }
 
     impl Lookups for Fixed {
-        fn session_terminal(&self, name: &str) -> Option<bool> {
+        fn session_standing(&self, name: &str) -> SessionStanding {
             if self.terminal.contains(&name) {
-                Some(true)
+                SessionStanding::Terminal
             } else if self.live.contains(&name) {
-                Some(false)
+                SessionStanding::Live
+            } else if self.gone.contains(&name) {
+                SessionStanding::Gone
             } else {
-                None
+                SessionStanding::Unknown
             }
+        }
+        fn open_needs(&self) -> Option<Vec<OpenNeed>> {
+            Some(
+                self.open
+                    .iter()
+                    .map(|i| OpenNeed {
+                        identity: i.to_string(),
+                        need_kind: "ask".into(),
+                    })
+                    .collect(),
+            )
         }
         fn need_open(&self, identity: &str) -> Option<bool> {
             if self.open.contains(&identity) {
@@ -882,6 +1057,7 @@ mod tests {
     const FIXED: Fixed = Fixed {
         terminal: &["done-a", "done-b"],
         live: &["live"],
+        gone: &["cleaned"],
         open: &["s1/000000000001"],
         closed: &["s1/000000000002"],
     };
@@ -903,8 +1079,138 @@ mod tests {
         let s = |names: serde_json::Value| met(json!({"kind": "session", "sessions": names}));
         assert_eq!(s(json!(["done-a", "done-b"])), Met::Yes);
         assert_eq!(s(json!(["done-a", "live"])), Met::No);
-        assert_eq!(s(json!(["done-a", "gone"])), Met::Unknown);
-        assert_eq!(s(json!(["gone", "live"])), Met::No);
+        assert_eq!(s(json!(["done-a", "unreadable"])), Met::Unknown);
+        assert_eq!(s(json!(["unreadable", "live"])), Met::No);
+    }
+
+    #[test]
+    fn waits_a_session_gone_from_the_store_reads_met_with_note_gone() {
+        use serde_json::json;
+        let r = read_items(json!([{"kind": "session", "sessions": ["done-a", "cleaned"]}]));
+        let item = &r.wait.as_ref().unwrap().items[0];
+        assert_eq!((item.met, item.note), (Met::Yes, Some(MetNote::Gone)));
+        assert_eq!((r.armed, r.reason), (false, ArmedReason::AllMet));
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["wait"]["items"][0]["note"], "gone");
+        // A live session beside it still holds the item unmet, with no note.
+        let r = read_items(json!([{"kind": "session", "sessions": ["cleaned", "live"]}]));
+        let item = &r.wait.as_ref().unwrap().items[0];
+        assert_eq!((item.met, item.note), (Met::No, None));
+        // A terminal session's met item carries no note.
+        let r = read_items(json!([{"kind": "session", "sessions": ["done-a"]}]));
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json["wait"]["items"][0].get("note").is_none());
+    }
+
+    #[test]
+    fn waits_a_session_whose_standing_cant_be_read_doesnt_arm_koto() {
+        use serde_json::json;
+        let r = read_items(json!([{"kind": "session", "sessions": ["unreadable"]}]));
+        assert_eq!(r.wait.as_ref().unwrap().items[0].met, Met::Unknown);
+        assert_eq!((r.armed, r.reason), (false, ArmedReason::NoSignal));
+        let r = read_items(json!([
+            {"kind": "session", "sessions": ["unreadable"], "signal": {"kind": "schedule"}}
+        ]));
+        assert_eq!((r.armed, r.reason), (true, ArmedReason::Schedule));
+    }
+
+    fn need_item(ids: &[&str]) -> WaitItem {
+        wait_item(serde_json::json!({"kind": "need", "needs": ids}))
+    }
+
+    fn blocking_of(events: &[Event]) -> Vec<(String, bool)> {
+        read("wf", events, &FIXED, std::time::SystemTime::now())
+            .unwrap()
+            .needs
+            .into_iter()
+            .map(|n| (n.identity, n.blocking))
+            .collect()
+    }
+
+    const OPEN: &str = "s1/000000000001";
+
+    #[test]
+    fn waits_needs_list_every_open_need_with_its_tag() {
+        let r = read("wf", &[], &FIXED, std::time::SystemTime::now()).unwrap();
+        assert_eq!(
+            r.needs,
+            vec![ReadNeed {
+                identity: OPEN.into(),
+                need_kind: "ask".into(),
+                blocking: false,
+                dialog_tag: format!("[need {OPEN}]"),
+            }]
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("dialog_need").is_none(), "{json}");
+    }
+
+    #[test]
+    fn waits_a_need_blocks_only_while_the_wait_in_effect_names_it() {
+        let named = event(1, recorded("w-1", vec![need_item(&[OPEN])]));
+        assert_eq!(blocking_of(&[named.clone()]), vec![(OPEN.into(), true)]);
+        // A wait naming another need leaves it non-blocking.
+        let other = event(1, recorded("w-1", vec![need_item(&["s1/000000000002"])]));
+        assert_eq!(blocking_of(&[other]), vec![(OPEN.into(), false)]);
+        // Replaced by a wait that no longer names it.
+        let replaced = [
+            named.clone(),
+            event(2, ended("w-1", WaitEndReason::Replaced)),
+            event(3, recorded("w-2", vec![checks_item()])),
+        ];
+        assert_eq!(blocking_of(&replaced), vec![(OPEN.into(), false)]);
+        // Cleared, and ended by activity.
+        let cleared = [
+            named.clone(),
+            event(2, ended("w-1", WaitEndReason::Cleared)),
+        ];
+        assert_eq!(blocking_of(&cleared), vec![(OPEN.into(), false)]);
+        let worked = [named.clone(), event(2, evidence())];
+        assert_eq!(blocking_of(&worked), vec![(OPEN.into(), false)]);
+        // A new wait naming it again blocks again.
+        let again = [
+            named,
+            event(2, evidence()),
+            event(3, recorded("w-2", vec![need_item(&[OPEN])])),
+        ];
+        assert_eq!(blocking_of(&again), vec![(OPEN.into(), true)]);
+    }
+
+    #[test]
+    fn waits_dialog_need_binds_only_a_blocking_needs_tag() {
+        let need = |blocking| ReadNeed {
+            identity: OPEN.into(),
+            need_kind: "ask".into(),
+            blocking,
+            dialog_tag: dialog_tag(OPEN),
+        };
+        let text = format!("please answer [need {OPEN}] soon");
+        assert_eq!(dialog_need(&[need(true)], &text), Some(OPEN.to_string()));
+        assert_eq!(dialog_need(&[need(false)], &text), None);
+        assert_eq!(dialog_need(&[need(true)], "no tag here"), None);
+        assert_eq!(dialog_need(&[need(true)], "[need s9/000000000009]"), None);
+    }
+
+    struct Unresolvable;
+
+    impl Lookups for Unresolvable {
+        fn session_standing(&self, _name: &str) -> SessionStanding {
+            SessionStanding::Unknown
+        }
+        fn need_open(&self, _identity: &str) -> Option<bool> {
+            None
+        }
+        fn open_needs(&self) -> Option<Vec<OpenNeed>> {
+            None
+        }
+    }
+
+    #[test]
+    fn waits_a_read_that_cant_list_the_needs_gives_no_answer() {
+        assert_eq!(
+            read("wf", &[], &Unresolvable, std::time::SystemTime::now()),
+            Err(NeedsUnresolved)
+        );
     }
 
     #[test]
@@ -972,7 +1278,7 @@ mod tests {
     fn read_items(items: serde_json::Value) -> WaitRead {
         let items: Vec<WaitItem> = serde_json::from_value(items).unwrap();
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(NOW_MS as u64);
-        read("wf", &[event(1, recorded("w-1", items))], &FIXED, now)
+        read("wf", &[event(1, recorded("w-1", items))], &FIXED, now).unwrap()
     }
 
     fn reason_of(items: serde_json::Value) -> (bool, ArmedReason) {
@@ -982,7 +1288,7 @@ mod tests {
 
     #[test]
     fn waits_reason_none_declared() {
-        let r = read("wf", &[], &FIXED, std::time::SystemTime::now());
+        let r = read("wf", &[], &FIXED, std::time::SystemTime::now()).unwrap();
         assert_eq!((r.armed, r.reason), (false, ArmedReason::NoneDeclared));
     }
 
