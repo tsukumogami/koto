@@ -35,7 +35,7 @@ Walking skeleton. Step 1 crosses the whole path the design opens on a three-sess
 
 - [ ] After `rebuild`, `needed` on the instance directory prints the same stdout line and exits with the same code as it does after the index file is deleted.
 - [ ] With the index deleted, `needed` prints exactly one notice line on stderr and the answer line is the last line of stdout; with the index present it prints no notice.
-- [ ] `needed` on a directory with no session under it exits 1 with the index and without it.
+- [ ] `needed` on a directory with no session under it exits 0 ("not needed") with the index and without it.
 - [ ] After `needed` runs, the index file and the sessions directory are byte-identical to before.
 
 **Check**: In a scratch store (`KOTO_SESSIONS_BASE` and `KOTO_HOME` under a temporary directory) run `koto session path-index rebuild`, then `koto session needed <instance dir>; echo $?`, delete `.path-index.jsonl`, run the same `needed` again, and compare: same line, same exit code, one stderr notice only on the second run.
