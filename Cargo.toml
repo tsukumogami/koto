@@ -107,6 +107,13 @@ harness = false
 name = "recursion_caps"
 harness = false
 
+# The session-mode read: one read on a store of 5,000 anchors opens only the
+# asked session's chain and finishes in under two seconds. A plain main that
+# exits non-zero on a breach.
+[[bench]]
+name = "session_mode_read"
+harness = false
+
 [features]
 cloud-integration-tests = []
 

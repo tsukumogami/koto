@@ -47,3 +47,36 @@ pub(crate) fn set_host_env_for_test(name: &str, value: Option<&str>) {
         };
     });
 }
+
+use crate::session::mode::SessionScope;
+
+/// The scope this process runs in, read from `CLAUDE_CODE_SESSION_ID`
+/// (through [`host_env`]) and `KOTO_ANCHOR`.
+pub(crate) fn session_scope() -> SessionScope {
+    let anchor = std::env::var(crate::session::anchor::ANCHOR_ENV).ok();
+    session_scope_from(
+        host_env(CLAUDE_SESSION_ID_ENV).as_deref(),
+        anchor.as_deref(),
+    )
+}
+
+/// [`session_scope`] from the two values. A `KOTO_ANCHOR` names the
+/// runner id of the anchor family it names: `anchor-<id>` or a successor
+/// `anchor-<id>-s<n>`.
+pub(crate) fn session_scope_from(claude: Option<&str>, koto_anchor: Option<&str>) -> SessionScope {
+    use crate::session::anchor::{family_base, valid_token, ANCHOR_PREFIX};
+    let claude = claude.map(str::trim).filter(|v| valid_token(v));
+    let koto_anchor = koto_anchor.map(str::trim).filter(|v| !v.is_empty());
+    if claude.is_none() && koto_anchor.is_none() {
+        return SessionScope::Outside;
+    }
+    let named = koto_anchor
+        .and_then(|a| family_base(a).strip_prefix(ANCHOR_PREFIX))
+        .filter(|id| valid_token(id));
+    match (claude, named) {
+        (Some(c), Some(a)) if c != a => SessionScope::Conflict,
+        (c, a) => SessionScope::Inside {
+            own: c.or(a).map(str::to_string),
+        },
+    }
+}

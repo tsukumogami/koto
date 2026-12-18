@@ -500,7 +500,7 @@ fn walkthrough_an_owner_settles_a_typed_ask_by_option_and_the_raiser_reads_the_m
         .collect();
     assert_eq!(
         keys,
-        BTreeSet::from(["v", "items", "unread", "limits"]),
+        BTreeSet::from(["v", "covered", "items", "unread", "limits"]),
         "{read}"
     );
     assert_eq!(read["limits"], json!([]), "{read}");

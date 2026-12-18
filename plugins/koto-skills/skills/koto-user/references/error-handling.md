@@ -397,6 +397,20 @@ None of these is something an agent fixes by editing files or setting variables 
 
 ---
 
+## koto session mode errors
+
+Every `koto session mode` verb prints its error on **stdout** in the nested shape, `{"error":{"code":"…","message":"…"}}`, and changes nothing:
+
+| Code | Exit | Meaning | Agent response |
+|---|---|---|---|
+| `no_anchor` | 2 | koto holds no anchor for the runner id (a `get` with `--caller-*` values answers from them instead) | Check the id; a session with the koto-skills start hook has `anchor-<id>` |
+| `invalid_value` | 2 | a value outside its range or grammar: a mode, setter, origin, label, time, `--window`, `--for`, a seventeenth lease holder, `--release` with `--for`, or caller flags given only in part | Fix the value; don't retry the same one |
+| `other_session` | 2 | from inside an agent session: a `set` aimed off the session's own chain, any `launch`, `lease` or `activity`, or a `get` with `--caller-*` flags; also any write when `CLAUDE_CODE_SESSION_ID` and `KOTO_ANCHOR` name different sessions | Don't work around it. These writes belong to a launcher, a program or a person outside the session; an agent may only `set --by agent --mode auto` on its own session |
+| `person_turn_required` | 2 | a `set --by person` from inside the session when its latest input isn't the person's own fresh typing; the message names the failed check (`record`, `unreadable`, `size`, `format`, `no_input`, `sidechain`, `meta`, `compact`, `session`, `time`, `stale`, `not_person`) | Never retry as the agent. Ask the person to type the command themselves as their next input, or to run it from a shell outside the session |
+| `store_unreadable` | 3 | the mode file or the anchor chain can't be read or written, or the anchor's lock wasn't taken within 5 seconds | Report to the user; a lock timeout may clear on a later try |
+
+---
+
 ## Nested tick refusals
 
 `koto next` runs a state's `default_action` and its command gates as child processes, and

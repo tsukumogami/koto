@@ -37,6 +37,7 @@ pub mod session_anchor;
 pub mod session_chain;
 pub mod session_index;
 pub(crate) mod session_inventory;
+pub mod session_mode;
 #[cfg(unix)]
 pub(crate) mod session_prune;
 pub(crate) mod session_reports;
@@ -1268,6 +1269,17 @@ pub enum SessionCommand {
     Anchor {
         #[command(subcommand)]
         action: session_anchor::AnchorCommand,
+    },
+
+    /// Set and read whether an agent session is interactive now.
+    ///
+    /// Each anchor keeps, on this host only, a mode record (`auto` or
+    /// `interactive`, its origin, who set it, a label and the time). `get`
+    /// walks the session's chain and answers whether it is interactive now
+    /// and why. Each verb prints one JSON object.
+    Mode {
+        #[command(subcommand)]
+        action: session_mode::ModeCommand,
     },
 
     /// Whether a workflow session still needs a directory.
@@ -3033,7 +3045,8 @@ fn run_command(app: App) -> Result<()> {
                 SessionCommand::Chain { .. }
                 | SessionCommand::Identity { .. }
                 | SessionCommand::Origin { .. }
-                | SessionCommand::Anchor { .. },
+                | SessionCommand::Anchor { .. }
+                | SessionCommand::Mode { .. },
         } => true,
         Command::Context {
             subcommand:
@@ -3887,6 +3900,7 @@ fn run_command(app: App) -> Result<()> {
                     _ => unreachable!("clap requires exactly one of the three"),
                 },
                 SessionCommand::Anchor { action } => session_anchor::handle(&backend, action),
+                SessionCommand::Mode { action } => session_mode::handle(&backend, action),
                 SessionCommand::Pin { name, reason } => {
                     session::handle_pin(&backend, &name, &reason)
                 }

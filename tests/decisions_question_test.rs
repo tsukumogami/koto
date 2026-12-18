@@ -1020,7 +1020,11 @@ fn every_read_form_lists_the_need_its_recipient_kind_and_options() {
         .collect();
     let mut keys = keys;
     keys.sort();
-    assert_eq!(keys, vec!["items", "limits", "unread", "v"], "{read}");
+    assert_eq!(
+        keys,
+        vec!["covered", "items", "limits", "unread", "v"],
+        "{read}"
+    );
     assert_eq!(read["limits"], json!([]));
     let out = env.run(&[
         "decisions",

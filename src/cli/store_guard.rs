@@ -16,8 +16,8 @@
 //! read only.
 
 use super::{
-    request, review, session_anchor, Command, ContextCommand, DecisionsSubcommand, SessionCommand,
-    EXIT_INFRASTRUCTURE,
+    request, review, session_anchor, session_mode, Command, ContextCommand, DecisionsSubcommand,
+    SessionCommand, EXIT_INFRASTRUCTURE,
 };
 use crate::session::store_context::{self, StoreMismatch, StoreRef};
 
@@ -84,6 +84,15 @@ pub(super) fn classify(command: &Command) -> Guard {
                 } => Writes(format!("anchor-{harness_session}")),
                 session_anchor::AnchorCommand::Observe { anchor, .. }
                 | session_anchor::AnchorCommand::Correct { anchor, .. } => w(anchor),
+            },
+            // The mode file is a bare host-local file beside the store's
+            // records, never a write the store makes.
+            SessionCommand::Mode { action } => match action {
+                session_mode::ModeCommand::Get { .. } => ReadOnly,
+                session_mode::ModeCommand::Set { .. }
+                | session_mode::ModeCommand::Launch { .. }
+                | session_mode::ModeCommand::Lease { .. }
+                | session_mode::ModeCommand::Activity { .. } => Unguarded,
             },
             SessionCommand::Index { .. } => Unguarded,
             SessionCommand::Rebind { name, .. } => w(name),
@@ -346,6 +355,7 @@ mod tests {
         "session reports",
         "session workflows",
         "session needed",
+        "session mode get",
         "context get",
         "context exists",
         "context list",
@@ -386,6 +396,10 @@ mod tests {
         "session index revoke",
         "session import",
         "session recover",
+        "session mode set",
+        "session mode launch",
+        "session mode lease",
+        "session mode activity",
         "decisions backfill-aimed-index",
         "owner trust",
         "config get",

@@ -33,13 +33,14 @@
 //!
 //! No refusal message carries text from the record.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
 use super::prompt::{find_record, open_plain, MAX_RECORD_BYTES, MAX_RECORD_LINE_BYTES};
+use crate::transcript::{BoundedLines, LineError};
 
 /// How long before the answering command the typed turn may have started.
 pub const TURN_WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -413,8 +414,7 @@ pub fn verify(
     if recorded.is_some_and(|r| r != pointer.harness) {
         return Err(Check::Session);
     }
-    let record =
-        find_record(root.ok_or(Check::Record)?, &pointer.harness).map_err(|_| Check::Record)?;
+    let record = find_record(root.ok_or(Check::Record)?, &pointer.harness).ok_or(Check::Record)?;
     let scan = scan(&record, &pointer.turn)?;
     if scan.entries.is_empty() {
         return Err(if scan.sidechain {
@@ -503,7 +503,7 @@ fn scan(path: &Path, turn: &str) -> Result<Scan, Check> {
     if file.metadata().map_err(|_| Check::Record)?.len() > MAX_RECORD_BYTES {
         return Err(Check::Shape);
     }
-    let mut reader = BufReader::new(file.take(MAX_RECORD_BYTES + 1));
+    let mut reader = BoundedLines::new(file.take(MAX_RECORD_BYTES + 1), MAX_RECORD_LINE_BYTES);
     let mut line = Vec::new();
     let mut out = Scan {
         entries: Vec::new(),
@@ -514,16 +514,13 @@ fn scan(path: &Path, turn: &str) -> Result<Scan, Check> {
     let spoke: &[u8] = br#""type":"assistant""#;
     let mut since: Vec<String> = Vec::new();
     loop {
-        line.clear();
-        let n = (&mut reader)
-            .take(MAX_RECORD_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .map_err(|_| Check::Record)?;
+        let n = match reader.next_into(&mut line) {
+            Ok(n) => n,
+            Err(LineError::Io) => return Err(Check::Record),
+            Err(LineError::TooLong) => return Err(Check::Shape),
+        };
         if n == 0 {
             break;
-        }
-        if line.len() > MAX_RECORD_LINE_BYTES && line.last() != Some(&b'\n') {
-            return Err(Check::Shape);
         }
         let user = line.windows(needle.len()).any(|w| w == needle);
         if !user && !line.windows(spoke.len()).any(|w| w == spoke) {

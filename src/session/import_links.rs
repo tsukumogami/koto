@@ -59,6 +59,9 @@ pub fn dropped_on_import(key: &str) -> bool {
         // The authority an agent session's start handed its anchor belongs
         // to that start on that host; a moved copy holds none (R25).
         || key == crate::session::anchor::AUTHORITY_KEY
+        // The mode record, leases and activity are this host's presence
+        // facts; another host's copy never replaces them.
+        || key == crate::session::anchor::MODE_KEY
         || key == CLOSE_RECORD_KEY
         || key == IMPORTED_FROM_KEY
         || key.starts_with(&link_key(LinkKind::Closes, ""))

@@ -695,6 +695,18 @@ pub fn lane(
     taken: &BTreeMap<String, String>,
     position: &str,
 ) -> Lane {
+    let children = crate::session::origin::Children::read(local, sessions);
+    lane_in(local, &children, taken, position)
+}
+
+/// [`lane`] over `children`, the store's parent links already read, so a
+/// caller working out several positions' lanes reads them once.
+pub fn lane_in(
+    local: &crate::session::local::LocalBackend,
+    children: &crate::session::origin::Children,
+    taken: &BTreeMap<String, String>,
+    position: &str,
+) -> Lane {
     use crate::session::origin;
     // The anchors and sessions above the position: never taken into it.
     let mut above: BTreeSet<String> = BTreeSet::new();
@@ -709,7 +721,6 @@ pub fn lane(
             }
         }
     }
-    let children = origin::Children::read(local, sessions);
     let mut at: BTreeSet<String> = BTreeSet::new();
     at.insert(position.to_string());
     let mut below = children.below(&at);

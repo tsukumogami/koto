@@ -3727,7 +3727,9 @@ pub fn check_open_format(format: Option<&str>) {
 /// `koto decisions open --person <handle> --at <session-or-anchor>`: the
 /// questions waiting on the person that were raised at or below the
 /// position in the fleet tree, with every part of it the read couldn't
-/// take ([`crate::decisions::fleet::open_fleet`]).
+/// take. An anchor position is read with its whole family
+/// ([`crate::decisions::fleet::open_family`]); `--gate` still reads the
+/// position alone.
 ///
 /// With `--format v1` a position the read can't take refuses in the v1
 /// read-error shape ([`super::read_error::ReadRefusal`]): exit 1 when the
@@ -3738,8 +3740,9 @@ pub fn handle_open_fleet(backend: &Backend, person: &str, at: &str, v1: bool) ->
         check_position_v1(backend, at);
     }
     check_position(backend, at);
-    let out =
-        serde_json::to_string(&crate::decisions::fleet::open_fleet(backend, person, at).to_json())?;
+    let out = serde_json::to_string(
+        &crate::decisions::fleet::open_family(backend, person, at).to_json(),
+    )?;
     crate::read_deadline::settle();
     println!("{out}");
     Ok(())

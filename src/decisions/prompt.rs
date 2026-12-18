@@ -26,7 +26,6 @@
 //! at. No refusal message carries text from the record: each names the one
 //! check that failed and the pointer the caller handed in.
 
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -35,6 +34,12 @@ use super::body::DecisionBody;
 use super::decider::Sourced;
 
 pub use koto_session_reader::decisions::prompt::{note_line, seal, Prompt, TypedTurn, VERIFIED};
+
+// The transcript helpers live in `crate::transcript`, shared with the
+// person-turn check, and are imported back so this module reads as before.
+pub use crate::transcript::{account_home, projects_root};
+pub(crate) use crate::transcript::{find_record, open_plain};
+use crate::transcript::{BoundedLines, LineError};
 
 /// The harness's question-prompt tool.
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
@@ -313,20 +318,6 @@ pub const MAX_RECORD_LINE_BYTES: usize = 16 << 20;
 /// The most bytes of a record koto reads in all. A longer record fails the
 /// `shape` check.
 pub const MAX_RECORD_BYTES: u64 = 1 << 30;
-
-/// Open `path` for reading without following a final symlink, and only
-/// when it is a regular file.
-pub(crate) fn open_plain(path: &Path) -> Option<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
-    file.metadata().is_ok_and(|m| m.is_file()).then_some(file)
-}
 
 /// This host's identity under `koto_home`, or `None` when it doesn't exist
 /// yet, isn't what koto writes, or its group or others may write it (anyone
@@ -607,75 +598,6 @@ pub fn wait_marker(
     }
 }
 
-/// The effective user's home directory from the account database, never
-/// from `$HOME`. `None` when there is no entry or it names no absolute
-/// directory.
-///
-/// A debug build reads `KOTO_TEST_ACCOUNT_HOME` first. It exists so the
-/// test suites (koto's and shirabe's) put the harness records they make in a
-/// temporary directory instead of the real `~/.claude/projects`, which other
-/// tools read. It counts only when it names an existing absolute directory,
-/// and is ignored otherwise; nothing falls back to `$HOME`. Release builds
-/// compile it out, so an installed koto trusts only the account database.
-/// No other code reads the variable.
-pub fn account_home() -> Option<PathBuf> {
-    #[cfg(debug_assertions)]
-    if let Some(dir) = std::env::var_os("KOTO_TEST_ACCOUNT_HOME").map(PathBuf::from) {
-        if dir.is_absolute() && std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            return Some(dir);
-        }
-    }
-    account_database_home()
-}
-
-#[cfg(unix)]
-fn account_database_home() -> Option<PathBuf> {
-    use std::ffi::{CStr, OsStr};
-    use std::os::unix::ffi::OsStrExt;
-    // SAFETY: geteuid has no preconditions and can't fail.
-    let uid = unsafe { libc::geteuid() };
-    let mut buf = vec![0u8; 4096];
-    loop {
-        // SAFETY: getpwuid_r writes only `pwd`, `result` and `buf`, which
-        // is live for the length passed; every pointer read from `pwd`
-        // afterwards points into `buf`.
-        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                &mut pwd,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE && buf.len() < 1 << 20 {
-            buf.resize(buf.len() * 2, 0);
-            continue;
-        }
-        if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
-            return None;
-        }
-        // SAFETY: pw_dir is a NUL-terminated string inside `buf`.
-        let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
-        let path = PathBuf::from(OsStr::from_bytes(dir.to_bytes()));
-        return path.is_absolute().then_some(path);
-    }
-}
-
-/// Without an account database there is no home koto trusts.
-#[cfg(not(unix))]
-fn account_database_home() -> Option<PathBuf> {
-    None
-}
-
-/// Where Claude Code keeps each project's session records:
-/// `<account home>/.claude/projects`.
-pub fn projects_root() -> Option<PathBuf> {
-    Some(account_home()?.join(".claude").join("projects"))
-}
-
 /// Check `pointer` for a person's answer recorded by a command running in
 /// harness session `observed`, against the record under `root`, and return
 /// the answer text the call's result holds for the pointer's position.
@@ -694,7 +616,7 @@ pub fn verify(
     if recorded.is_some_and(|r| r != pointer.harness) {
         return Err(Check::Session);
     }
-    let record = find_record(root.ok_or(Check::Record)?, &pointer.harness)?;
+    let record = find_record(root.ok_or(Check::Record)?, &pointer.harness).ok_or(Check::Record)?;
     let (call, result) = read_call(&record, &pointer.call)?;
     let call = call.ok_or(Check::Call)?;
     if call.get("sessionId").and_then(Value::as_str) != Some(pointer.harness.as_str()) {
@@ -822,37 +744,6 @@ fn main_line(line: &Value) -> Result<(), Check> {
     }
 }
 
-/// The one record `<root>/<project>/<harness>.jsonl`: a regular file, not
-/// a symlink, in a project directory that isn't one either, whose real
-/// path lies under `root`'s. None, or more than one, fails the `record`
-/// check.
-pub(crate) fn find_record(root: &Path, harness: &str) -> Result<PathBuf, Check> {
-    let real_root = std::fs::canonicalize(root).map_err(|_| Check::Record)?;
-    let name = format!("{harness}.jsonl");
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(&real_root)
-        .map_err(|_| Check::Record)?
-        .flatten()
-    {
-        let dir = entry.path();
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            continue;
-        }
-        let candidate = dir.join(&name);
-        if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
-            found.push(candidate);
-        }
-    }
-    if found.len() != 1 {
-        return Err(Check::Record);
-    }
-    let record = std::fs::canonicalize(found.remove(0)).map_err(|_| Check::Record)?;
-    if !record.starts_with(&real_root) {
-        return Err(Check::Record);
-    }
-    Ok(record)
-}
-
 /// Stream the record line by line and return the line holding the call
 /// and the line holding its result. Only lines that mention the call id
 /// are parsed. The `shape` check fails on such a line that isn't valid
@@ -867,23 +758,21 @@ fn read_call(path: &Path, call: &str) -> Result<(Option<Value>, Option<Value>), 
     }
     let needle = format!("\"{call}\"");
     let needle = needle.as_bytes();
-    let mut reader = BufReader::new(file.take(MAX_RECORD_BYTES + 1));
+    let mut reader = BoundedLines::new(file.take(MAX_RECORD_BYTES + 1), MAX_RECORD_LINE_BYTES);
     let mut line = Vec::new();
     let mut total: u64 = 0;
     let (mut found_call, mut found_result) = (None, None);
     loop {
-        line.clear();
-        let n = (&mut reader)
-            .take(MAX_RECORD_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .map_err(|_| Check::Record)?;
+        let n = match reader.next_into(&mut line) {
+            Ok(n) => n,
+            Err(LineError::Io) => return Err(Check::Record),
+            Err(LineError::TooLong) => return Err(Check::Shape),
+        };
         if n == 0 {
             break;
         }
         total += n as u64;
-        if total > MAX_RECORD_BYTES
-            || (line.len() > MAX_RECORD_LINE_BYTES && line.last() != Some(&b'\n'))
-        {
+        if total > MAX_RECORD_BYTES {
             return Err(Check::Shape);
         }
         if !line.windows(needle.len()).any(|w| w == needle) {
