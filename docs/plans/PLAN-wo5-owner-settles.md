@@ -187,6 +187,12 @@ It builds on Issue 3's option check, meaning copy, `typed-question` marker handl
 
 It measures the program route (Issue 3) and the settle by option (Issue 4).
 
+**Landed by Issues 3 and 4 (on the shared branch)**: the settle by option is `koto decisions answer <raiser> <id> --in <raiser> --outcome settled --basis <session>:<id> --option <label>`; its text is the label, so it takes no `--text`, and it prints one JSON object (the earlier settle shape plus `option` and `meaning`). The program route is `koto decisions answer <raiser> <id> --by person:<handle> --program <name> --option <label>` and is refused for a caller carrying `CLAUDE_CODE_SESSION_ID` or `KOTO_ANCHOR`, so the timed runs clear both; the file's `CLEARED_ENV` list already does. A settle's basis must be a counted person answer to a need of the same kind: a program-route answer recorded in the same store is the simplest basis to build per run. `tests/questions_cost.rs` already builds the 1,000-session store (`HIERARCHIES`, `build`) and times commands through `Store::run` and `timed`; reuse them and add the 100-session store beside it rather than a new harness. Needs with options are raised through the typed-needs flags the file's existing `escalate` helper doesn't pass, so add a helper for one. The debug-only `KOTO_TEST_MARKER_ARRIVED` seam is not set here.
+
+**Check**: CI's `retention-cost` entry runs `cargo test --release --test questions_cost` and holds the time bounds; the debug suite runs the same cases for results and size. With this run's verification deferred to hosted CI, the pull request's CI is the build of record; locally only `cargo check --all-targets` runs.
+
+**Files**: `tests/questions_cost.rs`, and the comment above the `retention-cost` entry in `scripts/ci/release-suites.list`.
+
 ### Issue 6: docs(decisions): document the program route and update the koto skills
 
 **Complexity**: simple
