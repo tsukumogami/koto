@@ -210,7 +210,7 @@ fn last_input(path: &Path) -> Result<Option<Input>, Refusal> {
             break;
         }
         let entry: Line = serde_json::from_slice(&line).map_err(|_| Refusal::Format)?;
-        if let Some(input) = entry.input()? {
+        if let Some(input) = entry.input() {
             last = Some(input);
         }
     }
@@ -220,6 +220,9 @@ fn last_input(path: &Path) -> Result<Option<Input>, Refusal> {
 /// Refuse `input` unless it is a person's own typing in session `id`, made
 /// no more than [`MAX_AGE_SECS`] before `now`.
 fn decide(input: &Input, id: &str, now: SystemTime) -> Result<(), Refusal> {
+    // The runner writes `isSidechain` on every line of a conversation, so a
+    // missing flag means a line koto can't place and refuses; `isMeta` and
+    // `isCompactSummary` appear only when set, so their absence means false.
     if input.sidechain != Flag::False {
         return Err(Refusal::Sidechain);
     }
@@ -323,7 +326,7 @@ struct Attachment {
 
 impl Line {
     /// The line as an input, or `None` when it isn't one.
-    fn input(self) -> Result<Option<Input>, Refusal> {
+    fn input(self) -> Option<Input> {
         let labelled = !self.origin.is_unset()
             || !self.turn_origin.is_unset()
             || !self.prompt_source.is_unset()
@@ -340,7 +343,7 @@ impl Line {
                 .is_some_and(|m| m.content == Content::ToolResults)
             && self.companion != Flag::True;
         if !(labelled || queued || user_input) {
-            return Ok(None);
+            return None;
         }
         let (mut origin, mut meta) = (self.origin, self.meta);
         if queued {
@@ -359,14 +362,10 @@ impl Line {
             OriginTag::Kind(kind) => kind,
             OriginTag::Other => Tag::Other,
         };
-        let sidechain = self.sidechain;
-        let compact = self.compact;
-        // A user line that isn't one of the person's own carries the shape
-        // it has; `decide` refuses anything but the person's.
         let input = Input {
-            sidechain,
+            sidechain: self.sidechain,
             meta,
-            compact,
+            compact: self.compact,
             session: self.session,
             timestamp: self.timestamp,
             origin_kind,
@@ -377,14 +376,22 @@ impl Line {
         if !(self.kind == "user" || queued) {
             // An origin on a line of any other kind is never a person's
             // typing.
-            return Ok(Some(Input {
+            return Some(Input {
                 origin_kind: Tag::Other,
                 ..input
-            }));
+            });
         }
-        Ok(Some(input))
+        Some(input)
     }
 }
+
+// The field types below decode with hand-written visitors rather than
+// `#[derive(Deserialize)]` on plain types or `#[serde(untagged)]`: a plain
+// `String` or `bool` fails the whole line on a value of another type, which
+// would refuse a transcript over a field the check never decides on, and
+// `untagged` buffers the value, message text included, before choosing a
+// variant. Each visitor maps an unexpected type to `Other` and skips nested
+// values with `IgnoredAny`, so nothing is kept but what `decide` reads.
 
 /// A string field: absent, `null`, a string, or something else.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
