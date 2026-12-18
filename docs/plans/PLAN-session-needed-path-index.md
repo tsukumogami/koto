@@ -145,7 +145,20 @@ Walking skeleton. Step 1 crosses the whole path the design opens on a three-sess
 
 ### Step 7: the removal gate's timeout is stated against the measured worst time
 
-The pull request states the gate's ten-second timeout against the measured worst time with a three-times margin, and a change to the workspace configuration is made, in its own repository, only if the rule fails.
+**Goal**: The design records what was measured and what it means for the removal gate's `before_remove` timeout, by the design's own rule (the timeout holds when the worst `needed` time is at most a third of it). The measured worst fallback time on a 9,500-session store under load is 5.19 to 5.75 s, above the ten-second timeout's 3.33 s bar, so the rule fails for the fallback: the design says the timeout moves to at least three times that figure, 18 s, in a change to the workspace configuration in its own repository, and that a call that overruns the timeout keeps the instance.
+
+**Acceptance Criteria**:
+
+- [ ] `docs/designs/DESIGN-session-needed-path-index.md` gains a measured-results section with: the worst and median index-route time over at least twenty paths on the generated store, the worst fallback time on the same store, the index rebuild time, the cloud probe's concurrent and one-after-another figures, and the before and after figures for a cloud-backend instance's paths, each with its load average and session count. No figure names a host, a person or a workspace path.
+- [ ] Decision 8 states the verdict for each figure against the 3.33 s bar: the index route and the cloud walks hold; the fallback doesn't, so the workspace configuration's timeout goes to 18 s, and the design says why 18 s (three times the 5.75 s worst, rounded up) and that a timed-out call keeps the instance, so the change trades only waiting time.
+- [ ] The design's status line and its references to step 5's figures stay consistent with what was measured; nothing else in the design changes.
+- [ ] `cargo test --test doc_names` passes.
+
+**Check**: Read the design's results section and Decision 8 and see each figure with its verdict; run `cargo test --test doc_names`.
+
+**Dependencies**: Step 6
+
+**Files**: `docs/designs/DESIGN-session-needed-path-index.md`
 
 ## Implementation Sequence
 
