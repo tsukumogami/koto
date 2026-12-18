@@ -663,6 +663,29 @@ pub fn taken_over(
     out
 }
 
+/// Who stands for each anchor taken over ([`taken_over`]) when a question
+/// waits on it (koto#1007): the newest run that took it over, and the
+/// anchor holding that run, which is the writer koto stamps on an entry
+/// the run records. Only these may answer, pass up or carry a question
+/// waiting on the old anchor; the rule that decides an anchor was taken
+/// over is the read's own, so the read and the writers agree on it.
+/// Reads only.
+pub fn taken_over_by(
+    local: &crate::session::local::LocalBackend,
+    sessions: &[String],
+) -> BTreeMap<String, BTreeSet<String>> {
+    taken_over(local, sessions)
+        .into_iter()
+        .map(|(anchor, newest)| {
+            let mut names: BTreeSet<String> = peers(local, &newest, LinkKind::HeldBy)
+                .map(|p| p.into_iter().map(|(name, _)| name).collect())
+                .unwrap_or_default();
+            names.insert(newest);
+            (anchor, names)
+        })
+        .collect()
+}
+
 /// What a read at `position` covers in this host's store: the names it
 /// stands for (`at`) and the sessions below them (`below`).
 #[derive(Debug, Default, PartialEq, Eq)]

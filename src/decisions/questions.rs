@@ -72,6 +72,14 @@ impl QuestionHost for Backend {
         chain::run_predecessors(self, session)
     }
 
+    fn anchors_taken_over(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let local = match self {
+            Backend::Local(l) => l,
+            Backend::Cloud(c) => c.local(),
+        };
+        chain::taken_over_by(local, &read::local_sessions(self))
+    }
+
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
         standing::verified_in(self, holder, body)
     }
@@ -109,6 +117,10 @@ pub struct Placed<'a> {
 impl QuestionHost for Placed<'_> {
     fn run_predecessors(&self, session: &str) -> Vec<String> {
         self.backend.run_predecessors(session)
+    }
+
+    fn anchors_taken_over(&self) -> BTreeMap<String, BTreeSet<String>> {
+        self.backend.anchors_taken_over()
     }
 
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {

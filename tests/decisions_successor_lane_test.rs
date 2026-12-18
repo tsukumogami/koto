@@ -583,3 +583,229 @@ fn a_side_run_at_a_terminal_state_no_longer_holds_the_anchor() {
         assert_eq!(read[&worker_q]["waiting_on_now"], "session:lanerun2");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Acting on a question waiting on a taken-over anchor (issue 1007).
+//
+// The successor that took over the old anchor may answer, pass up and carry
+// a question waiting on it, as it may one waiting on its predecessor run.
+// Nobody else gains that right.
+
+/// What a koto command printed and how it exited.
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Out {
+    fn json(&self) -> Value {
+        serde_json::from_str(self.stdout.trim())
+            .unwrap_or_else(|e| panic!("{e}: {}\n{}", self.stdout, self.stderr))
+    }
+}
+
+impl Env {
+    /// Run koto with `args`, whatever it exits with.
+    fn try_run(&self, args: &[&str]) -> Out {
+        let mut cmd = koto_command::koto_std();
+        for name in CLEARED_ENV {
+            cmd.env_remove(name);
+        }
+        cmd.current_dir(self.root.join("ws"));
+        cmd.env("HOME", self.root.join("home"));
+        cmd.env("KOTO_HOME", self.root.join("home"));
+        cmd.env("KOTO_SESSIONS_BASE", self.root.join("sessions"));
+        let out = cmd.args(args).output().unwrap();
+        Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    /// A session's answer to `question` (`<session id>/<decision id>`,
+    /// raised in `raiser`), given in `in_session`.
+    fn answer(&self, raiser: &str, question: &str, in_session: &str) -> Out {
+        let id = decision_id(question);
+        self.try_run(&[
+            "decisions",
+            "answer",
+            raiser,
+            id,
+            "--in",
+            in_session,
+            "--by",
+            "session",
+            "--text",
+            "yes, it is final",
+        ])
+    }
+
+    /// A pass-up of `question` recorded in `in_session`, to `to`.
+    fn pass_up(&self, raiser: &str, question: &str, in_session: &str, to: &str) -> Out {
+        let id = decision_id(question);
+        self.try_run(&[
+            "decisions",
+            "readdress",
+            raiser,
+            id,
+            "--in",
+            in_session,
+            "--to",
+            to,
+            "--by",
+            "session",
+        ])
+    }
+
+    /// A carry of `question` recorded in `in_session`, to `to`.
+    fn carry(&self, raiser: &str, question: &str, in_session: &str, to: &str) -> Out {
+        let id = decision_id(question);
+        self.try_run(&[
+            "decisions",
+            "carry",
+            "--in",
+            in_session,
+            "--by",
+            "session",
+            "--to",
+            to,
+            "--reason",
+            "the lane was handed over",
+            "--",
+            raiser,
+            id,
+        ])
+    }
+
+    /// The question `question` as `koto decisions open --at <at>` lists
+    /// it, if it does.
+    fn listed_at(&self, at: &str, question: &str) -> Option<Value> {
+        self.plain_read(at).remove(question)
+    }
+}
+
+/// The decision id of an identity `<session id>/<decision id>`.
+fn decision_id(identity: &str) -> &str {
+    identity.rsplit_once('/').unwrap().1
+}
+
+/// Written, and counted toward its question.
+fn counted(out: &Out) {
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["counts"], true, "{}", out.stdout);
+}
+
+/// Refused by the writer: nothing written.
+fn refused(out: &Out) {
+    assert_ne!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+}
+
+/// Written, but not counted, because its writer may not carry the question.
+fn not_allowed(out: &Out) {
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let v = out.json();
+    assert_eq!(v["counts"], false, "{v}");
+    assert_eq!(v["anomaly"]["reason"], "writer_not_allowed", "{v}");
+}
+
+#[test]
+fn the_successor_answers_a_question_waiting_on_the_anchor_it_took_over() {
+    let l = handed_over_lane();
+    let out = l.env.answer("workrun", &l.worker_manager_q, "lanerun2");
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    for at in ["lanerun2", l.new_anchor.as_str(), l.top.as_str()] {
+        assert!(
+            l.env.listed_at(at, &l.worker_manager_q).is_none(),
+            "still open at {at}"
+        );
+    }
+    assert!(!l.env.owner_read(&l.top).contains_key(&l.worker_manager_q));
+}
+
+#[test]
+fn the_successor_passes_up_a_question_waiting_on_the_anchor_it_took_over() {
+    let l = handed_over_lane();
+    let to_top = format!("anchor:{}", l.top);
+    let out = l
+        .env
+        .pass_up("workrun", &l.worker_manager_q, "lanerun2", &to_top);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let v = out.json();
+    assert_eq!(v["addressee"]["kind"], "anchor", "{v}");
+    assert_eq!(v["addressee"]["name"], l.top.as_str(), "{v}");
+    let top = l.env.owner_read(&l.top);
+    assert_eq!(top[&l.worker_manager_q]["waiting_on"], to_top, "{top:?}");
+}
+
+#[test]
+fn the_successor_carries_a_question_waiting_on_the_anchor_it_took_over() {
+    let l = handed_over_lane();
+    let out = l.env.carry(
+        "workrun",
+        &l.worker_manager_q,
+        "lanerun2",
+        "session:lanerun2",
+    );
+    counted(&out);
+    let top = l.env.owner_read(&l.top);
+    assert_eq!(
+        top[&l.worker_manager_q]["waiting_on"], "session:lanerun2",
+        "{top:?}"
+    );
+    let at = l.env.listed_at("lanerun2", &l.worker_manager_q).unwrap();
+    assert_eq!(at["relation"], "addressee", "{at}");
+}
+
+#[test]
+fn a_sibling_lane_may_not_act_on_a_question_waiting_on_the_old_anchor() {
+    let l = handed_over_lane();
+    let other = l.env.anchor("other", Some(&l.top));
+    l.env.held("otherrun", &other, &[]);
+    let q = &l.worker_manager_q;
+    refused(&l.env.answer("workrun", q, "otherrun"));
+    refused(
+        &l.env
+            .pass_up("workrun", q, "otherrun", &format!("anchor:{}", l.top)),
+    );
+    not_allowed(&l.env.carry("workrun", q, "otherrun", "session:otherrun"));
+    let top = l.env.owner_read(&l.top);
+    assert_eq!(
+        top[q]["waiting_on"],
+        format!("anchor:{}", l.old_anchor),
+        "{top:?}"
+    );
+}
+
+#[test]
+fn a_plain_continues_may_not_act_on_a_question_waiting_on_the_old_anchor() {
+    let env = Env::new();
+    let top = env.anchor("top", None);
+    let old_anchor = env.anchor("lane", Some(&top));
+    env.held("lanerun", &old_anchor, &[]);
+    let worker_anchor = env.anchor("worker", Some(&old_anchor));
+    env.held("workrun", &worker_anchor, &[]);
+    let to_manager = format!("anchor:{old_anchor}");
+    let q = env.raise("workrun", "is the schema final?", &to_manager);
+    let new_anchor = env.anchor("lane2", Some(&top));
+    env.held("lanerun2", &new_anchor, &["--continues", "lanerun"]);
+    refused(&env.answer("workrun", &q, "lanerun2"));
+    refused(&env.pass_up("workrun", &q, "lanerun2", &format!("anchor:{top}")));
+    not_allowed(&env.carry("workrun", &q, "lanerun2", "session:lanerun2"));
+    assert_eq!(env.owner_read(&top)[&q]["waiting_on"], to_manager);
+}
+
+#[test]
+fn an_anchor_still_holding_a_live_run_keeps_its_questions_from_the_successor() {
+    let (env, top, old_anchor, _side_q, worker_q) = lane_with_side_run();
+    refused(&env.answer("workrun", &worker_q, "lanerun2"));
+    not_allowed(&env.carry("workrun", &worker_q, "lanerun2", "session:lanerun2"));
+    assert_eq!(
+        env.owner_read(&top)[&worker_q]["waiting_on"],
+        format!("anchor:{old_anchor}")
+    );
+    // The old anchor wasn't taken over, so it still answers for itself.
+    let out = env.answer("workrun", &worker_q, &old_anchor);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+}

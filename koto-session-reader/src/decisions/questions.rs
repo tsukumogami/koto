@@ -56,6 +56,17 @@ pub trait QuestionHost {
         let _ = (raiser, name);
         false
     }
+
+    /// The anchors a superseding run took over, each with the names that
+    /// stand for it: the newest run that took it over and the anchor
+    /// holding that run. Such a name may answer, pass up and carry a
+    /// question waiting on the anchor, as a run may one waiting on a run it
+    /// continues. A host that can't tell keeps the default, no anchor
+    /// taken over, so only the anchor itself acts for it: the conservative
+    /// reading.
+    fn anchors_taken_over(&self) -> BTreeMap<String, BTreeSet<String>> {
+        BTreeMap::new()
+    }
 }
 
 /// A raiser's place on the fleet tree, as the lifecycle writer rules read
@@ -327,6 +338,7 @@ pub struct Runs<'a> {
     cache: RefCell<BTreeMap<String, Vec<String>>>,
     trees: RefCell<BTreeMap<String, Option<RaiserTree>>>,
     in_tree: RefCell<BTreeMap<(String, String), bool>>,
+    taken: RefCell<Option<BTreeMap<String, BTreeSet<String>>>>,
 }
 
 impl<'a> Runs<'a> {
@@ -336,6 +348,7 @@ impl<'a> Runs<'a> {
             cache: RefCell::new(BTreeMap::new()),
             trees: RefCell::new(BTreeMap::new()),
             in_tree: RefCell::new(BTreeMap::new()),
+            taken: RefCell::new(None),
         }
     }
 
@@ -368,6 +381,21 @@ impl<'a> Runs<'a> {
         self.backend
     }
 
+    /// Whether `name` stands for `anchor` because its run took the anchor
+    /// over ([`QuestionHost::anchors_taken_over`]). The host's map is read
+    /// once, the first time a read needs it, and kept for the rest of it.
+    pub fn took_over(&self, name: &str, anchor: &str) -> bool {
+        if self.taken.borrow().is_none() {
+            let map = self.backend.anchors_taken_over();
+            *self.taken.borrow_mut() = Some(map);
+        }
+        self.taken
+            .borrow()
+            .as_ref()
+            .and_then(|m| m.get(anchor))
+            .is_some_and(|names| names.contains(name))
+    }
+
     /// `name` and every session it continues.
     pub fn stands_for(&self, name: &str) -> Vec<String> {
         if let Some(hit) = self.cache.borrow().get(name) {
@@ -392,11 +420,13 @@ pub fn raised_by(runs: &Runs, question: &DecisionBody, recorder: &str, recorder_
 }
 
 /// Whether the session `recorder` is, or continues, the session or anchor
-/// `current` names.
+/// `current` names, or stands for an anchor `current` names because its
+/// run took that anchor over ([`Runs::took_over`]).
 pub fn addressed_to(runs: &Runs, current: &Recipient, recorder: &str) -> bool {
     runs.stands_for(recorder)
         .iter()
         .any(|s| waits_on_session(current, s))
+        || matches!(current, Recipient::Anchor(a) if runs.took_over(recorder, a))
 }
 
 /// Whether the session `recorder` (whose header id is `recorder_id`) may
@@ -466,8 +496,10 @@ pub fn is_lifecycle(kind: &str) -> bool {
 ///
 /// - `carried` from the raiser (or a session continuing it, which is how a
 ///   replacement run's open step writes), a session at the raiser's place,
-///   or one above it on its dispatcher chain, and only to a session or
-///   anchor in the raiser's tree.
+///   one above it on its dispatcher chain, or one standing for an anchor
+///   at that place or on that chain because its run took the anchor over
+///   ([`Runs::took_over`]), and only to a session or anchor in the
+///   raiser's tree.
 /// - `moot` from the raiser, a session continuing it, or its dispatcher
 ///   chain.
 /// - `settled-on-intent` only from a root of the question's own tree.
@@ -499,9 +531,16 @@ pub fn lifecycle_rule(
             .iter()
             .any(|w| &t.position == w || t.above.contains(w))
     });
+    // A writer standing for an anchor on the chain because its run took
+    // that anchor over holds the anchor's place for a carry (koto#1007).
+    let took_over_chain = tree.as_ref().is_some_and(|t| {
+        std::iter::once(&t.position)
+            .chain(t.above.iter())
+            .any(|p| runs.took_over(writer, p))
+    });
     match e.kind.as_str() {
         "carried" => {
-            if !(by_raiser || on_chain) {
+            if !(by_raiser || on_chain || took_over_chain) {
                 return Some(reasons::WRITER);
             }
             match subject_str(e, "to").map(Recipient::parse) {
