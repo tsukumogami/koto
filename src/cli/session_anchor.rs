@@ -432,6 +432,19 @@ pub(crate) fn hold_from_env(backend: &Backend, session: &str, command: &str) {
     if !backend.exists(session) {
         return;
     }
+    if anchor::is_anchor(backend, &name) && name != session {
+        if let Some((workspace, dir)) = anchor::outside_workspace(backend, session, &name) {
+            eprintln!(
+                "warning: '{session}' runs in {}, outside the workspace {} that anchor \
+                 '{name}' was opened in, so it was not linked as held by that anchor and \
+                 its questions won't reach that agent's tree; to link it, run it from \
+                 inside the workspace, or name its dispatcher with --dispatched-by",
+                dir.display(),
+                workspace.display()
+            );
+            return;
+        }
+    }
     if let Err(e) = anchor::hold(backend, session, &name, command) {
         eprintln!("warning: could not record that '{session}' is held by anchor '{name}': {e:#}");
     }

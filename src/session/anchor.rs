@@ -1935,6 +1935,43 @@ pub fn anchor_from_env() -> Option<String> {
         .then(|| value.to_string())
 }
 
+/// Where a session's commands run, from its local header: its execution
+/// directory, else the directory its origin recorded.
+fn recorded_dir(header: &StateFileHeader) -> Option<PathBuf> {
+    header
+        .execution_dir
+        .clone()
+        .or_else(|| header.origin.as_ref().map(|o| o.anchor.clone()))
+}
+
+/// When `session` lies outside the workspace `anchor` recorded, that
+/// workspace and the session's directory; `None` when it lies inside, or
+/// when either can't be told.
+///
+/// An anchor records its agent session's workspace when it opens. A
+/// session made somewhere else, a scratch directory most often, inherits
+/// the agent's `KOTO_ANCHOR` all the same, and a held-by link would put
+/// it, and every question it raises, in that agent's tree (koto#1036). The
+/// session's directory is its recorded execution directory, else the one
+/// this process runs in. Both are compared canonicalized, by whole path
+/// components.
+pub fn outside_workspace<S: SessionBackend + ?Sized>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    let workspace = recorded_dir(&local_header(store, anchor)?)?;
+    let dir = local_header(store, session)
+        .and_then(|h| recorded_dir(&h))
+        .or_else(|| std::env::current_dir().ok())?;
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canonical(&dir).starts_with(canonical(&workspace)) {
+        None
+    } else {
+        Some((workspace, dir))
+    }
+}
+
 /// Record that the agent session whose anchor is `anchor` opened or ticked
 /// `session` (`command` is `init` or `next`): a held-by link in `session`
 /// when it has none, and, when `anchor` reads closed by an observed close

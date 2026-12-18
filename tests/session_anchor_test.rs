@@ -580,6 +580,144 @@ fn init_with_no_anchor_named_succeeds_silently() {
     }
 }
 
+// ===== Sessions outside the anchor's workspace (koto#1036) =====
+
+/// `args` run from `cwd`, with the store and HOME still under `dir`.
+fn run_in(dir: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
+    let mut cmd = koto_cmd(dir);
+    cmd.current_dir(cwd);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let output = cmd.args(args).output().unwrap();
+    Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+    }
+}
+
+/// An anchor opened for the workspace `dir/ws`, and a scratch directory
+/// beside it, outside that workspace.
+fn workspace_and_scratch(dir: &Path) -> (PathBuf, PathBuf) {
+    let ws = dir.join("ws");
+    let scratch = dir.join("scratch");
+    std::fs::create_dir_all(ws.join("repo/sub")).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    open(dir, "w1", &["--workspace", ws.to_str().unwrap()]);
+    (ws, scratch)
+}
+
+fn init_in(dir: &Path, cwd: &Path, name: &str, env: &[(&str, &str)]) -> Out {
+    let template = dir.join("scope.md");
+    run_in(
+        dir,
+        cwd,
+        &["init", name, "--template", template.to_str().unwrap()],
+        env,
+    )
+}
+
+fn holds_pointers(dir: &Path, anchor: &str) -> Vec<String> {
+    let root = sessions(dir).join(anchor).join("ctx/koto/holds");
+    let mut out = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if !p.to_string_lossy().ends_with(".lock") {
+                out.push(p.strip_prefix(&root).unwrap().display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn init_outside_the_anchors_workspace_writes_no_link_and_says_so() {
+    let tmp = setup();
+    let dir = tmp.path();
+    let (_ws, scratch) = workspace_and_scratch(dir);
+    let anchor = hashes(dir, "anchor-w1");
+
+    let out = ok(
+        init_in(dir, &scratch, "co", &[("KOTO_ANCHOR", "anchor-w1")]),
+        "init outside",
+    );
+    assert!(held_by(dir, "co").is_empty(), "{:?}", held_by(dir, "co"));
+    assert!(holds_pointers(dir, "anchor-w1").is_empty());
+    assert_eq!(hashes(dir, "anchor-w1"), anchor);
+    assert!(
+        out.stderr.contains("'co'")
+            && out.stderr.contains("anchor-w1")
+            && out.stderr.contains("not linked")
+            && out.stderr.contains("--dispatched-by"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn init_inside_the_anchors_workspace_still_links_silently() {
+    let tmp = setup();
+    let dir = tmp.path();
+    let (ws, _scratch) = workspace_and_scratch(dir);
+    for (name, cwd) in [("at-root", ws.clone()), ("below", ws.join("repo/sub"))] {
+        let out = ok(
+            init_in(dir, &cwd, name, &[("KOTO_ANCHOR", "anchor-w1")]),
+            "init inside",
+        );
+        assert!(out.stderr.is_empty(), "{name}: {}", out.stderr);
+        assert_eq!(held_by(dir, name), vec!["anchor-w1"], "{name}");
+    }
+    assert_eq!(holds_pointers(dir, "anchor-w1").len(), 2);
+}
+
+#[test]
+fn a_symlink_into_the_workspace_counts_as_inside() {
+    let tmp = setup();
+    let dir = tmp.path();
+    let (ws, _scratch) = workspace_and_scratch(dir);
+    let link = dir.join("ws-link");
+    std::os::unix::fs::symlink(&ws, &link).unwrap();
+    let out = ok(
+        init_in(dir, &link, "via-link", &[("KOTO_ANCHOR", "anchor-w1")]),
+        "init via link",
+    );
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+    assert_eq!(held_by(dir, "via-link"), vec!["anchor-w1"]);
+}
+
+#[test]
+fn next_on_a_session_outside_the_workspace_writes_no_link() {
+    let tmp = setup();
+    let dir = tmp.path();
+    let (_ws, scratch) = workspace_and_scratch(dir);
+    ok(init_in(dir, &scratch, "stray", &[]), "init stray");
+    let anchor = hashes(dir, "anchor-w1");
+
+    // A session made with no anchor named, ticked later by an agent whose
+    // anchor names another workspace.
+    let out = ok(
+        run_in(
+            dir,
+            &scratch,
+            &["next", "stray"],
+            &[("KOTO_ANCHOR", "anchor-w1")],
+        ),
+        "next",
+    );
+    assert!(held_by(dir, "stray").is_empty());
+    assert_eq!(hashes(dir, "anchor-w1"), anchor);
+    assert!(out.stderr.contains("not linked"), "{}", out.stderr);
+}
+
 // ===== Refusals and views =====
 
 #[test]
