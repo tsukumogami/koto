@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Proposed
+status: Accepted
 problem: |
   The merged design `docs/designs/DESIGN-session-needed-cost.md` settles a
   path index so `koto session needed PATH` stops scanning the whole store, but
@@ -38,7 +38,7 @@ upstream: docs/prds/PRD-session-needed-path-index.md
 
 ## Status
 
-Proposed
+Accepted
 
 This design builds on `docs/designs/DESIGN-session-needed-cost.md` (status
 Proposed). It doesn't reopen that design's choices: the path index, its
