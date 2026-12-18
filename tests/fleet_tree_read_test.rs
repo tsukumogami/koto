@@ -795,7 +795,14 @@ fn the_family_read_of_a_thousand_sessions_takes_under_half_a_second() {
         }
     }
     let args = [
-        "decisions", "open", "--person", "owner", "--at", &base, "--format", "v1",
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        &base,
+        "--format",
+        "v1",
     ];
     let mut best = std::time::Duration::MAX;
     for _ in 0..3 {
