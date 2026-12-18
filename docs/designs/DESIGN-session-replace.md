@@ -337,8 +337,8 @@ looping (read: `links.rs:803-806`).
 
 - Writes that append an event ride the probe they already make. The seal
   moves the log's ETag, the existing pull GETs the new log, and the append
-  refuses on the local fence. A successful `koto next` stays at nine
-  requests. A seal that lands mid-tick is caught by the flush's conditional
+  refuses on the local fence. The pinned nine-request `koto next` is
+  unchanged. A seal that lands mid-tick is caught by the flush's conditional
   PUT, which then refuses with `superseded_refusal` (read:
   `cloud_supersede.rs:744-761`). The context objects that writer already
   sent land in the dead source at its own place, never at P' (reproduced).
@@ -488,7 +488,8 @@ Both sit in the one state-log object, so they can't come apart in the store.
 pair in `absorbed`. These readers change:
 
 - `entry.rs`, `read.rs` and `validate_stored`, which repair calls, accept any
-  own pair.
+  own pair. A header id always beats an absorbed claim, under the rule in
+  Security Considerations.
 - The question index maps each absorbed id to its holder, so looking up an
   old id needs no full scan.
 - `Runs::stands_for` counts absorbed names.
@@ -575,9 +576,9 @@ which commit differently. These code facts shape the answer, all read:
 
 Key assumptions:
 
-- A single-part S3 ETag is the MD5 of the body, so restoring the exact bytes
-  at E brings ETag E back (inferred). The design is safe whether or not this
-  holds.
+- A single-part S3 ETag is the MD5 of the body, so restoring a log's bytes
+  would bring its ETag back (inferred). The import undo appends a
+  revocation line instead, so nothing depends on this.
 - The version floor is in effect before replace ships, so the import and
   supersede changes below reach every build that writes.
 - Nothing was reproduced for this decision. Its request counts are read from
@@ -593,8 +594,7 @@ record names:
 - `sid`, P' and the target name
 - an options digest (restart, template hash, `--as`, execution directory)
 - the cut: `through_seq` and the SHA-256 of the source's event lines. It
-  isn't the ETag: the local backend has none, and the undo below can bring
-  an ETag back.
+  isn't the ETag, because the local backend has none.
 - the machine id, the actor and the start time
 
 Replace refuses to mint an id when `/dev/urandom` can't be read. Locally, the
@@ -671,9 +671,13 @@ so after a power loss either side can surface, and each maps to a row above.
   - a `.takeover-<N>` directory
 
   Replace LISTs `migrated.json` just before the seal, and again after it,
-  before release. If an import committed in between, replace restores the
-  exact bytes at E with If-Match on the sealed ETag, deletes its successor,
-  and refuses.
+  before release. If an import committed in between, replace appends a
+  `seal_revoked` line naming its attempt, with If-Match on the sealed ETag,
+  deletes its successor, and refuses. It doesn't restore the bytes at E: that
+  would bring ETag E back and let another attempt cut at E seal the source
+  again. The revoked log reads as migrated, which it is, and older builds
+  keep refusing writes on the fence, which is also right for a migrated
+  source.
 
   Import learns three refusals:
   - a log with any `session_superseded` line (free, since it already parses
@@ -719,7 +723,7 @@ A clean cloud run costs four requests on top of Decision 1's order:
 - two LISTs of `migrated.json`
 - one DELETE at release
 
-A tick stays at nine, because no writer reads the record.
+No tick pays for the record, because no writer reads it.
 
 #### Alternatives Considered
 
@@ -845,7 +849,9 @@ It always prints one JSON object, as `import` and `init` do. Exit codes:
 **Retention.** `status_of` reads a log that holds a replaced seal as closed,
 with a new close kind, `Replaced`, stopped at the seal's `at`. The source
 then gets a stop instead of living forever, which fixes koto#583 for replace.
-Prune removes everything but its tombstone once `retention.keep` has passed.
+Prune removes everything but its tombstone once `retention.keep` has passed
+and the successor is released; while the successor is pending, the source's
+bulk is kept (Decision 3).
 No `continues` relation is written. Nothing keeps the source for the
 successor's sake, and nothing keeps the successor for the source's.
 
@@ -919,7 +925,8 @@ names that release. Replace's writes ship later, behind
 
 ## Decision Outcome
 
-The four decisions make one operation. `koto session replace N` checks that
+Decisions 1 to 4 make one operation, and Decisions 5 and 6 settle the chain
+verb and the rollout order. `koto session replace N` checks that
 N stands alone (Decision 4). It writes an attempt record beside N
 (Decision 3). It copies N's past into a fresh session under a new id, at a
 place worked out from that id (Decision 1). Before committing, it checks
@@ -938,8 +945,10 @@ After the seal, these steps finish the job:
 - the release, which clears the successor's pending sentinel
 
 The name stays N. Hosts that hold the successor's header go straight to it.
-Hosts that hold the old copy, or no copy, meet the fence and follow it, at
-most four extra requests once. A successful `koto next` still makes nine.
+Hosts that hold the old copy, or no copy, meet the fence and follow it,
+paying two extra requests once in most cases and at most four. Ticks at the
+new place cost what they cost at any other place, and the pinned
+nine-request `koto next` after `init` is unchanged.
 
 These parts lean on each other:
 
@@ -1027,7 +1036,10 @@ answered:
 **New code:**
 
 - `src/cli/session_replace.rs` holds the command, its flags, the JSON
-  output, the stderr progress lines and the exit codes.
+  output, the stderr progress lines and the exit codes. It reads the version
+  floor once per run and refuses `replace_floor_unmet` before anything else.
+  It handles `--wait` on the tick lock and the per-name lock, `--expect-state`
+  against the cut, and `--trust-template` for the template's source.
 - `src/session/replace/package.rs` holds the package index (`package.json`,
   versioned), the cut, and checks 1 to 6. It also folds the log's context
   keys, with `context_cleared` added. Its `cut` and `verify` take a store
@@ -1041,7 +1053,8 @@ answered:
   - the packs marker
   - the late-record carry
   - the root forward
-  - the `migrated.json` checks before and after the seal, and the undo
+  - the `migrated.json` checks before and after the seal, and the
+    revocation line
   - the release
 
   The seal and the forward call `put_state_if` directly, never
@@ -1058,7 +1071,8 @@ answered:
   - `StateFileHeader` gains `absorbed` and `root`.
   - `SessionSuperseded` gains `place`, `root`, `attempt` and `package`, all
     optional.
-  - Two new events: `session_absorbed` and `name_forwarded`.
+  - Three new events: `session_absorbed`, `name_forwarded` and
+    `seal_revoked`, the line the import undo appends.
   - The `schema_version = u32::MAX` pending sentinel gets its own message:
     "replace in progress; run replace again".
 - **Decisions.** `koto-session-reader/src/decisions/entry.rs`,
@@ -1163,7 +1177,7 @@ LIST migrated.json ── SEAL: If-Match E on N's log ── 412: re-read, own f
   │
 packs marker ── re-list decision areas, carry late records ── root forward (k >= 2)
   │
-LIST migrated.json (undo if an import landed) ── release (If-Match header PUT) ── delete record
+LIST migrated.json (revoke if an import landed) ── release (If-Match header PUT) ── delete record
 ```
 
 A writer on another host meets the seal like this:
@@ -1177,7 +1191,9 @@ koto next on a stale host ── probe sees a moved ETag ── pull GETs the se
 ## Implementation Approach
 
 The version floor (koto#669) comes first, from outside this design. It has
-to name a release at or above the one that ships the reader changes below.
+to name a release at or above the one that ships Phase 1. Phase 3 starts
+only once that floor is released and the release it names is out; the
+command's floor check makes that hold in each store, not just in the plan.
 
 ### Phase 1: Readers that understand a replace
 
@@ -1187,8 +1203,8 @@ Phase 3, and the floor names that release.
 
 Deliverables:
 
-- the header fields, the additive fence fields, `session_absorbed` and
-  `name_forwarded` in koto-session-reader
+- the header fields, the additive fence fields, `session_absorbed`,
+  `name_forwarded` and `seal_revoked` in koto-session-reader
 - the pending-sentinel message
 - the decision readers' own-id set, the `koto/copies/` area, the question
   index's absorbed map and `Runs::stands_for`
@@ -1210,7 +1226,8 @@ effect.
 ### Phase 3: Local replace
 
 The command and its refusals, the attempt staging directory, the swap and
-the per-name lock, on the local backend only. Tests:
+the per-name lock, on the local backend only. Local fault seams, like
+import's `KOTO_TEST_IMPORT_FAULT`, drive the crash tests. Tests:
 
 - a kill at each local crash point
 - a waiting process refused by session id
@@ -1220,16 +1237,17 @@ the per-name lock, on the local backend only. Tests:
 ### Phase 4: Cloud replace
 
 The attempt records, the target claim, placing parts, the seal, the carry,
-the `migrated.json` checks and the undo, and the release. Fault seams like
+the `migrated.json` checks and the revocation line, and the release. Fault seams like
 import's `KOTO_TEST_IMPORT_FAULT` drive the tests:
 
 - a kill at each cloud crash point
 - two hosts at an equal cut and at different cuts
 - replace against supersede, both ways
-- an import marker landing between the seal and release, including the
-  restored-ETag re-seal
+- an import marker landing between the seal and release, and the
+  revocation line that answers it
 - a re-run after stdout was lost
-- the nine-request tick at P'
+- a steady tick at P' with the same requests as at an own prefix, and the
+  pinned nine after `init`
 
 ### Phase 5: Name resolution
 
@@ -1243,8 +1261,15 @@ resolution. Tests:
 
 ### Phase 6: Retention and cleanup
 
-The deletion rule in prune and cleanup, keeping the bulk while a successor
-is pending, and removing the bulk at absorbed places.
+The deletion rule in prune and cleanup, for attempt records, `--as` claims
+and local staging directories; keeping the bulk while a successor is
+pending; and removing the bulk at absorbed places.
+
+Phases 4 to 6 ship in one release. Until resolution and cleanup are in, a
+host with no copy couldn't follow a replace and attempts would have no
+cleanup, so the cloud verb stays behind `replace_floor_unmet` until all
+three land. Phase 4's tests that need a second host to follow the replace
+run once Phase 5 is in.
 
 ### Phase 7: Skills and docs
 
@@ -1293,75 +1318,132 @@ evals run per the repo's skill rules.
 
 ## Security Considerations
 
-Replace keeps koto's trust model as it is. Anyone who can write to the
-bucket can already rewrite a session's log, and the owner attestations
-remain the only signed claims. What's new are four reads of bucket objects
-whose contents drive deletion, routing and identity. Each of them needs a
-check, so that a planted object can't reach a session its planter couldn't
-already name.
+**Trust model.** koto treats a bucket as one trust domain. Anyone who can
+write to it can already rewrite any session's log, context and decisions,
+and the owner attestations are the only signed claims. Replace keeps that
+model. What it adds are bucket reads whose contents drive deletion, routing
+and identity, and the rules below stop a planted object from reaching
+further than its planter could already reach by writing directly. They
+check origin where koto has a way to: a successor's place is bound to its
+id by a hash, and an old session's own seal vouches for its successor.
+Where it has none, the claim stays inside the trust domain, and the design
+says so.
 
 **Cleanup steered by a planted attempt record.** Cleanup deletes the place
-an attempt record names, so a record naming another session's prefix would
-delete that session. To prevent that:
+an attempt names, so a record naming another session's prefix could delete
+that session. The rules:
 
-- P' is never read from the record. It's recomputed from the record's `sid`.
-- A record whose name isn't `<uuid>.json` is ignored.
-- Objects at P' are deleted only when P' holds no log, or holds a pending log
-  whose header names that `sid` and `root = (P, N)`.
+- A record is read only if its name parses as `<uuid>.json`.
+- P' is recomputed from the `sid` and never read from the body.
+- Objects at P' are deleted only when P' holds no log, or a pending log
+  whose header names that `sid` and `root = (P, N)`. That's on top of
+  Decision 3's rule that the attempt's cut is behind the source.
 
-`--as` target claims follow the same rules.
+`--as` claims and local `.replace-<N>-<sid>/` staging directories follow
+the same rule, keyed by the same `sid`. Cleanup and prune remove them when
+their attempt goes, so an abandoned copy doesn't keep copied secrets around
+indefinitely.
 
-**Resolution redirected by a forged fence `place` or forward.** A host
-adopts a new place only when all of these hold:
+**Resolution redirected by a forged fence or forward.** A host adopts a new
+place only when all of these hold:
 
-- the prefix is 16 lowercase hex
-- the header's `session_id` equals the fence's or forward's `by_session_id`
-- its `root` is `(P, N)`
-- its last absorbed entry names the session the fence or forward was read
-  from
-- it isn't pending
+- For a synthetic place, the prefix equals `H(by_session_id)`, the hash
+  that P' is built from. A planter can't choose the prefix without also
+  choosing the id it's bound to.
+- The header's `session_id` equals the fence's or forward's
+  `by_session_id`.
+- The header's `root` is `(P, N)`.
+- Its last absorbed entry names the session the fence or forward was read
+  from, with the same package digest the fence carries.
+- It isn't pending.
 
-#1035's pointer needs the same check, and the two should share it.
+A planter who writes a matching fence and a matching successor is writing
+sessions directly, which the trust model already allows. #1035's pointer
+needs the same check, and the two should share it.
 
-**Absorbed ids claimed by a forged header.** Readers accept a body under an
-absorbed id only from the claimant's own areas. When two sessions claim the
-same id, the question index reports both and resolves neither. Attestations
-still verify against the raiser id they sign, so a claim can't forge an
-owner's signature.
+**Absorbed ids claimed by a forged header.** The rules for who may claim an
+id:
+
+- A session's header id always beats an absorbed claim to the same id.
+- An absorbed claim is used only when the original session is gone, or when
+  its log holds a replaced seal whose `by_session_id` is the claimant and
+  whose package digest matches the claim's entry.
+- When two claims to an id whose original is gone can't be told apart, the
+  question index reports both and maps neither.
+
+Copied bodies are read from the claimant's own areas, and attestations still
+verify against the raiser id they sign. A forged claim can therefore show a
+victim's decisions inside the forger's session, which a bucket writer could
+do anyway. It can't make answers aimed at a live session go elsewhere, and
+it can't forge a signature.
+
+**Names read from the bucket.** Every name replace takes from a listing or
+an index is validated before it's used as a key or a path:
+
+- aimed-index entries and recorder ids must be UUIDs
+- decision ids must match their validator
+- context keys must pass the existing key rules
+- object keys must lie under the listed prefix
+
+An entry that fails is skipped and named in the output, never copied.
 
 **Integrity of parts.** Each part is hashed against the log and the package
-index, and rust-s3's Content-MD5 catches transit corruption. That gives
+index, and rust-s3's Content-MD5 catches corruption in transit. That gives
 integrity, not authenticity. The template comes from this machine's cache,
 or from the bucket only under `--trust-template`, as import does today.
 
-**Permissions.** Replace uses the same operations as import, on the source's
-and the successor's prefixes and on `koto-names/`. It adds no new principal
-and no dependency. DELETE reaches only:
+**Local files.** The new `atomic_fs` file-replace helper creates its temp
+files with the target's mode, 0600 for context and decision files, and
+staging directories with 0700, the modes the local store uses today. Staging
+names come from a validated session name and a UUID.
 
-- the run's own attempt record and claim
-- its own place when it loses a race
-- in cleanup, places that pass the checks above
+**Unsigned person answers.** The "verified here" note is a host-local
+sidecar, not part of a copied entry. Replace re-seals it on the replacing
+host for each note that still verifies there, and copies none, so no other
+host gains trust it never checked.
 
-The store guard keeps replace inside the store the session records.
+**Permissions.** Under cloud, replace needs:
 
-**Data exposure.** The successor copies every context key into a new place
-in the same store, secrets included. Answers other sessions aimed at the
-source are copied too. The data stays under the same access control.
+- GET and LIST on the source's prefix and on `koto-aimed/` for the source's
+  ids
+- PUT on the target prefix
+- conditional PUT (If-Match and If-None-Match) on the source log, the root
+  log and the successor log
+- PUT under `koto-names/`
+- DELETE on its own attempt record and claim, and on its own place when it
+  loses
+- in cleanup, DELETE on places that pass the checks above
 
-- The kept command-environment record holds variable names and the fixed
-  `PATH`, `HOME` and `XDG_CONFIG_HOME` values, not secret values.
-- Unsigned person answers read as verified only on the replacing host, so
-  trust doesn't spread to hosts that never checked them.
+That's more than import needs, which has no conditional PUT on the source
+and no DELETE on other places. A bucket policy that allows import may refuse
+replace, and replace reports the refused request by name. Locally it works
+only on the user's own files under the koto home. The store guard keeps
+replace inside the store the session records.
+
+**Data exposure.** The successor copies every context key, secrets
+included, plus answers other sessions aimed at the source, into a new place
+in the same store under the same access control. The kept
+command-environment record holds variable names and the fixed `PATH`,
+`HOME` and `XDG_CONFIG_HOME` values, not secret values.
 
 **Residual risk.**
 
-- A planted attempt record at the source's current cut makes import refuse
-  until the source moves on. Import names the record so it can be removed.
-  That's a denial of service a bucket writer could cause in worse ways
-  already.
-- A secret lives in two places until prune removes the source's bulk after
-  `retention.keep`. People who keep secrets in context keys should know that
-  replace copies them.
+- **The floor is unauthenticated.** Anyone with write access can lower it
+  in the store. Its integrity belongs to koto#669.
+- **Import overlap.** Until import commits conditionally, one round trip
+  remains in which a dead replace's seal can land on a source an import has
+  just marked. Nothing is lost, and the revocation line keeps it from
+  becoming two live successors.
+- **Copied secrets linger.** A secret lives at both places until prune
+  removes the source's bulk after `retention.keep`. Copies that are never
+  sealed are removed only when cleanup or prune reaches them through the
+  source.
+- **Some fields are records, not proof.** The `actor` and the machine id in
+  the seal and the absorbed entries are unauthenticated. They aren't used
+  for any decision.
+- **Planted records can block import.** A planted attempt record at the
+  source's current cut makes import refuse until the source moves on.
+  Import names the record so it can be removed.
 
 ## Consequences
 
@@ -1375,7 +1457,7 @@ source are copied too. The data stays under the same access control.
   lock spans hosts, and no lease or clock is involved.
 - **The name keeps reaching the live session after any number of
   replaces.** That holds inside one workspace and on the local backend, and
-  a successful tick costs nine requests as it does today.
+  a tick at the new place costs what it costs today.
 - **A stale or older writer can't reach the successor.** It lands in the
   dead source or is refused there.
 - **Re-runs are cheap.** One after a dropped connection moves only what's
