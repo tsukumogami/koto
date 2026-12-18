@@ -378,7 +378,7 @@ fn the_single_forms_keep_their_shapes_and_neither_refuses() {
 }
 
 #[test]
-fn an_unknown_position_refuses_with_the_existing_message() {
+fn without_v1_an_unknown_position_refuses_with_the_existing_message() {
     let p = pair();
     let out = p.a.run(&[
         "decisions",
@@ -387,10 +387,8 @@ fn an_unknown_position_refuses_with_the_existing_message() {
         "owner",
         "--at",
         "anchor-nowhere",
-        "--format",
-        "v1",
     ]);
-    assert_ne!(out.code, Some(0));
+    assert_eq!(out.code, Some(2), "{}\n{}", out.stdout, out.stderr);
     assert!(
         out.stdout
             .contains("no session or anchor named 'anchor-nowhere' in the local store"),
@@ -398,6 +396,75 @@ fn an_unknown_position_refuses_with_the_existing_message() {
         out.stdout,
         out.stderr
     );
+}
+
+/// The v1 refusal: one object with `v` and `error`, exit `code`.
+fn assert_v1_refusal(out: &Out, code: &str, exit: i32) {
+    assert_eq!(out.code, Some(exit), "{}\n{}", out.stdout, out.stderr);
+    let body: Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(body["v"], 1, "{body}");
+    assert_eq!(body["error"]["code"], code, "{body}");
+    assert!(body["error"]["message"].is_string(), "{body}");
+    assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+}
+
+fn open_v1(home: &Home, at: &str) -> Out {
+    home.run(&[
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        at,
+        "--format",
+        "v1",
+    ])
+}
+
+#[test]
+fn with_v1_a_missing_anchor_refuses_as_no_anchor() {
+    let p = pair();
+    assert_v1_refusal(&open_v1(&p.a, "anchor-nowhere"), "no_anchor", 1);
+}
+
+#[test]
+fn with_v1_an_unknown_session_refuses_as_unknown_session() {
+    let p = pair();
+    assert_v1_refusal(&open_v1(&p.a, "nowhere"), "unknown_session", 1);
+}
+
+/// The directory under `root` named `name`, found by walking it.
+fn find_dir(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if !entry.file_type().ok()?.is_dir() {
+            continue;
+        }
+        if entry.file_name() == name {
+            return Some(path);
+        }
+        if let Some(found) = find_dir(&path, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn with_v1_a_store_that_cant_be_read_refuses_as_store_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = pair();
+    let session = find_dir(&p.a.home, &p.top).expect("the top session's directory");
+    let sessions = session.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // A user who reads past permissions (root) can't see the store fail.
+    let still_readable = std::fs::read_dir(&sessions).is_ok();
+    let out = open_v1(&p.a, &p.top);
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if still_readable {
+        return;
+    }
+    assert_v1_refusal(&out, "store_unreadable", 3);
 }
 
 #[test]
@@ -601,4 +668,156 @@ fn a_stalled_child_is_named_unread_while_the_reachable_needs_still_list() {
         .unwrap_or_else(|| panic!("{part} isn't named unread: {read}"));
     assert_eq!(u["machine"], "machine-b", "{u}");
     assert!(u["reason"].as_str().unwrap().contains("3 s"), "{u}");
+}
+
+/// Opens `harness`'s anchor on `home`, observes it under `key` and closes
+/// it, so the next open of `harness` starts the family's next successor.
+fn close_anchor(home: &Home, anchor: &str, harness: &str, key: &str) {
+    let key_arg = format!("--key={key}");
+    let harness_arg = format!("--harness-session={harness}");
+    for args in [
+        vec!["session", "anchor", "observe", "--anchor", anchor, &key_arg],
+        vec!["session", "anchor", "close", &key_arg, &harness_arg],
+    ] {
+        let out = home.run(&args);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    }
+}
+
+#[test]
+fn a_read_at_any_anchor_of_a_family_covers_the_whole_family() {
+    let p = pair();
+    let base = p.a.anchor("fam", &[]);
+    p.a.held("before-clear", &base);
+    let old = p.a.ask("before-clear", "old-q", "person:owner");
+    close_anchor(&p.a, &base, "fam", "k1");
+    let next = p.a.anchor("fam", &[]);
+    assert_eq!(next, format!("{base}-s2"));
+    p.a.held("after-clear", &next);
+    let new = p.a.ask("after-clear", "new-q", "person:owner");
+
+    for at in [&base, &next] {
+        let read = p.a.fleet_read(at);
+        let mut ids = identities(&read);
+        ids.sort();
+        let mut want = vec![old.clone(), new.clone()];
+        want.sort();
+        assert_eq!(ids, want, "read at {at}: {read}");
+        assert_eq!(read["covered"], serde_json::json!([base, next]), "{read}");
+    }
+}
+
+#[test]
+fn a_read_at_a_plain_session_covers_only_that_session() {
+    let p = pair();
+    p.a.held("plain", &p.top);
+    let read = p.a.fleet_read("plain");
+    assert_eq!(read["covered"], serde_json::json!(["plain"]), "{read}");
+}
+
+/// Every file under `root` with its contents, by path.
+fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                out.insert(path, bytes);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_child_dispatched_from_a_successor_is_read_from_the_first_anchor() {
+    let p = pair();
+    let base = p.a.anchor("fam", &[]);
+    close_anchor(&p.a, &base, "fam", "k1");
+    let next = p.a.anchor("fam", &[]);
+    let child = p.b.child_of("from-next", &next, &p.a, &p.s3);
+    let id = p.b.ask(&child, "child-q", "person:owner");
+    let read = p.a.fleet_read(&base);
+    assert_eq!(identities(&read), vec![id], "{read}");
+}
+
+#[test]
+fn an_anchor_that_only_shares_the_prefix_is_not_in_the_family() {
+    let p = pair();
+    let base = p.a.anchor("fam", &[]);
+    let lookalike = p.a.anchor("famx", &[]);
+    p.a.held("lookalike-run", &lookalike);
+    p.a.ask("lookalike-run", "not-mine", "person:owner");
+    let read = p.a.fleet_read(&base);
+    assert!(identities(&read).is_empty(), "{read}");
+    assert_eq!(read["covered"], serde_json::json!([base]), "{read}");
+}
+
+#[test]
+fn the_family_read_leaves_the_store_byte_identical() {
+    let p = pair();
+    let base = p.a.anchor("fam", &[]);
+    p.a.held("before-clear", &base);
+    p.a.ask("before-clear", "old-q", "person:owner");
+    close_anchor(&p.a, &base, "fam", "k1");
+    let next = p.a.anchor("fam", &[]);
+    let before = snapshot(&p.a.home);
+    p.a.fleet_read(&next);
+    p.a.fleet_read(&base);
+    assert!(before == snapshot(&p.a.home), "the read changed the store");
+}
+
+/// The read's speed bound: 1,000 sessions in the store, 200 of them with
+/// an open need to the owner, read at the first anchor of a two-anchor
+/// family within 0.5 seconds under the local backend, the read a desktop
+/// client makes against this host's store. The bound is for a release
+/// build, and building the store takes a while, so the test is ignored by
+/// default: run it with `cargo test --release --test fleet_tree_read_test
+/// -- --ignored`. The time is the best of three reads.
+#[test]
+#[ignore]
+fn the_family_read_of_a_thousand_sessions_takes_under_half_a_second() {
+    let p = pair();
+    let base = p.a.anchor("fam", &[]);
+    close_anchor(&p.a, &base, "fam", "k1");
+    let next = p.a.anchor("fam", &[]);
+    for n in 0..1000 {
+        let name = format!("run-{n}");
+        p.a.held(&name, if n % 2 == 0 { &base } else { &next });
+        if n % 5 == 0 {
+            p.a.ask(&name, &format!("q-{n}"), "person:owner");
+        }
+    }
+    let args = [
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        &base,
+        "--format",
+        "v1",
+    ];
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let out = p.a.run_env(&[("KOTO_SESSION_BACKEND", "local")], &args);
+        let took = start.elapsed();
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        let read = out.json();
+        assert_eq!(identities(&read).len(), 200, "{read}");
+        assert_eq!(read["covered"], serde_json::json!([base, next]), "{read}");
+        best = best.min(took);
+    }
+    eprintln!("family read of 1,000 sessions took {best:?}");
+    assert!(
+        best < std::time::Duration::from_millis(500),
+        "took {best:?}"
+    );
 }

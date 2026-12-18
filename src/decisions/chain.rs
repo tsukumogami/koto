@@ -93,14 +93,48 @@ fn read_small(path: &Path) -> Option<Vec<u8>> {
     (bytes.len() <= MAX_LINK_BODY_BYTES).then_some(bytes)
 }
 
+/// Whether `name` is a session in the local store, and whether the store
+/// could be read to tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// The session's state file is there.
+    Present,
+    /// The store was read and holds no state file for the session, or the
+    /// name isn't a session name.
+    Absent,
+    /// The store couldn't be read: looking for the state file failed with
+    /// an error other than not-found.
+    Unreadable,
+}
+
+/// Whether `name` is a session in the local store, telling a store that
+/// holds no such session from one that couldn't be read. Read without a
+/// lock or a pull.
+pub fn session_presence(store: &dyn SessionBackend, name: &str) -> Presence {
+    if crate::discover::validate_workflow_name(name).is_err() {
+        return Presence::Absent;
+    }
+    let path = store
+        .session_dir(name)
+        .join(crate::session::state_file_name(name));
+    match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() => Presence::Present,
+        Ok(_) => Presence::Absent,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
+            Presence::Absent
+        }
+        Err(_) => Presence::Unreadable,
+    }
+}
+
 /// Whether `name` is a session in the local store: its state file is
-/// there. Read without a lock or a pull.
+/// there. A store that couldn't be read counts as not holding it. Read
+/// without a lock or a pull.
 pub fn session_present(store: &dyn SessionBackend, name: &str) -> bool {
-    crate::discover::validate_workflow_name(name).is_ok()
-        && store
-            .session_dir(name)
-            .join(crate::session::state_file_name(name))
-            .is_file()
+    session_presence(store, name) == Presence::Present
 }
 
 /// How a dispatched-by link was written: its recorded `via`, `import` for
@@ -661,6 +695,18 @@ pub fn lane(
     taken: &BTreeMap<String, String>,
     position: &str,
 ) -> Lane {
+    let children = crate::session::origin::Children::read(local, sessions);
+    lane_in(local, &children, taken, position)
+}
+
+/// [`lane`] over `children`, the store's parent links already read, so a
+/// caller working out several positions' lanes reads them once.
+pub fn lane_in(
+    local: &crate::session::local::LocalBackend,
+    children: &crate::session::origin::Children,
+    taken: &BTreeMap<String, String>,
+    position: &str,
+) -> Lane {
     use crate::session::origin;
     // The anchors and sessions above the position: never taken into it.
     let mut above: BTreeSet<String> = BTreeSet::new();
@@ -675,7 +721,6 @@ pub fn lane(
             }
         }
     }
-    let children = origin::Children::read(local, sessions);
     let mut at: BTreeSet<String> = BTreeSet::new();
     at.insert(position.to_string());
     let mut below = children.below(&at);
