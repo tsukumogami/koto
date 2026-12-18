@@ -42,6 +42,7 @@ rationale: |
   child's write into the parent removes the cases where a finishing child
   can't reach its parent, at the price of one rule: a child must be
   collected before it is made unreadable.
+upstream: docs/briefs/BRIEF-parent-child-list.md
 ---
 
 # DESIGN: A parent holds the list of its children
