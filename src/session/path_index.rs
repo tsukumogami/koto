@@ -1201,6 +1201,22 @@ pub struct LineageGuard {
     unrecorded: Vec<std::path::PathBuf>,
 }
 
+/// Make the index read session `name` again: touch its state log, which
+/// moves the log's ctime past its witness. For a write that brings a
+/// lineage key into a session without a row, such as a single key pulled
+/// from the bucket. A store with no index and no lock file needs nothing.
+/// Best effort, as the guard's touch is.
+pub fn unvouch(base: &Path, name: &str) {
+    let indexed = fs::symlink_metadata(base.join(INDEX_FILE)).is_ok()
+        || fs::symlink_metadata(base.join(LOCK_FILE)).is_ok();
+    if indexed {
+        drop(LineageGuard {
+            _lock: None,
+            unrecorded: vec![base.join(name).join(state_file_name(name))],
+        });
+    }
+}
+
 impl LineageGuard {
     /// A guard that holds nothing.
     pub fn none() -> Self {
@@ -1440,6 +1456,37 @@ mod tests {
             (before.ctime(), before.ctime_nsec())
         );
         assert!(read_index(base).unwrap().continues.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unvouch_moves_the_ctime_only_where_an_index_exists() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        fs::create_dir(base.join("h")).unwrap();
+        let log = base.join("h").join(state_file_name("h"));
+        fs::write(&log, "{}\n").unwrap();
+        let ctime = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec());
+
+        // No index and no lock file: nothing to unvouch, nothing touched.
+        let before = fs::metadata(&log).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        unvouch(base, "h");
+        assert_eq!(ctime(&fs::metadata(&log).unwrap()), ctime(&before));
+
+        fs::write(
+            base.join(INDEX_FILE),
+            row("built", json!({"koto": "x", "at": "y"})),
+        )
+        .unwrap();
+        let before = fs::metadata(&log).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        unvouch(base, "h");
+        let after = fs::metadata(&log).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_ne!(ctime(&after), ctime(&before));
     }
 
     #[cfg(unix)]
