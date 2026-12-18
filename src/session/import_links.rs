@@ -354,6 +354,28 @@ impl Settlement<'_> {
             }
         }
 
+        // The path index learns of the copy's two lineage facts before they
+        // are written, under the shared index lock. The guard drops here,
+        // before the copy is visible, so a row that wasn't written leaves no
+        // log to touch; that is safe because a new copy has no witness, and
+        // the refresh that first witnesses it writes its lineage rows first.
+        let _index = crate::session::path_index::record_lineage(
+            self.local_base,
+            &[
+                crate::session::path_index::LineageRow::Import {
+                    copy: self.target.to_string(),
+                    from: self.from_session.to_string(),
+                    from_id: self.from_session_id.to_string(),
+                },
+                crate::session::path_index::LineageRow::Continues {
+                    holder: self.target.to_string(),
+                    peer: self.relation.source.to_string(),
+                    peer_id: Some(self.relation.source_session_id.to_string())
+                        .filter(|id| !id.is_empty()),
+                },
+            ],
+        );
+
         // Every import records what it copied, replacing anything the
         // source carried under the key.
         let record = serde_json::json!({

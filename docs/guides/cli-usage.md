@@ -669,7 +669,7 @@ It still carries the `directive` and `expects` of the state it was cancelled in,
 Declared waits: what a stopped session is waiting for, and whether something is armed to wake it. A wait is two kinds of event on the session's own log, `wait_recorded` and `wait_ended`, so it travels with the session and an older koto skips them.
 
 ```bash
-koto wait set <name> --items <json | @file>
+koto wait set <name> --items <json | @file> [--ended-by-host <program>]
 koto wait clear <name>
 koto wait show <name> [--format v1] [--dialog-text <text | @file>]
 koto wait show --harness-session <id> [--format v1] [--dialog-text <text | @file>]
@@ -695,6 +695,10 @@ A wait in effect is ended first with `wait_ended{replaced}`. Under `KOTO_ANCHOR`
 
 **Declare last.** The plugin's tool-call hook ends the wait (`activity`) on the session's next tool call, unless that call is a single inert koto command (`koto wait`, `koto status`, `koto context get`/`exists`/`list`, the `koto decisions` and `koto session` reads) or the harness's question tool. So an agent runs `koto wait set` as the last command before it stops. A session's own koto writes (evidence, a transition, a context write outside `koto/`) end the wait too, with nothing extra written: the read derives the end from the log.
 
+**A host program ending the wait itself.** A session that runs no koto hook, such as one a host program starts and resumes in a container, records `activity_hook: unseen`, which readers treat as "can't tell". When the program that starts and resumes the session takes over ending its wait, it records the wait from the host with `--ended-by-host <program>`. The record carries `activity_hook: host` and `ended_by: <program>`, and readers trust its `armed` and `blocking` as they do a `seen` wait's. In return the program must end the wait (`koto wait clear`, or a new `koto wait set`) before or as it sends the session back to work. The session's own koto writes still end it as `activity`. `<program>` is 1 to 64 ASCII letters, digits, `.`, `_` or `-` (else exit 2, `invalid_ended_by`). The flag is refused whenever `KOTO_ANCHOR` is set, exit 2 with `ended_by_host_under_anchor` and nothing written, because a session with its own hook records `seen` the normal way.
+
+The program can only end the wait before turns it sends itself. If a person types into the session directly, the wait stays in effect until the program's next pass sees the session working and clears it, so a host wait can read armed while the session works, for up to that program's pass interval. The record doesn't carry the interval: koto can't check it, a reader trusts the wait the same way whatever it is, and the program's documentation is where its bound belongs. `ended_by` names the program, so a reader can say whose promise it trusted.
+
 #### wait clear
 
 Ends the wait in effect with `wait_ended{cleared}` and removes its flag file. With no wait in effect it writes nothing and exits 0.
@@ -713,12 +717,14 @@ Prints the read. `set` and `clear` print it too, after their write.
 
 `armed` and `reason` sit at the top level whether or not a wait exists. Armed reasons, in the order that breaks a tie: `koto` (an unmet `session` or `need` item koto will ring for), `task`, `schedule`, `watcher` (an unmet item with that signal; a `task` item counts as `task`), `owner` (a `next-instruction` item). Unarmed: `none-declared` (no wait in effect), `no-signal` (unmet items, nothing armed), `all-met`. `wait` is `null` only when nothing was ever recorded; after an end it stays, with `ended_at` and `ended_reason` (`replaced`, `cleared`, `transition`, `session-ended`, `activity`). `source` is `declared`, or `{"state": "<state>"}` for a template state's `wait:` marker. A `session` item whose session was cleaned up reads `met: true` with `note: "gone"`; one whose standing can't be read reads `"unknown"` and arms nothing.
 
-`activity_hook` is `seen` when the hook stamped this harness session within the last 60 seconds of the record, else `unseen`. A reader treats an `unseen` wait as "can't tell" for `armed` and for every `blocking`.
+`activity_hook` is `seen` when the hook stamped this harness session within the last 60 seconds of the record, `host` when a host program recorded the wait with `--ended-by-host`, else `unseen`. A `host` wait also carries `ended_by`, the program's name; no other wait has the field. A reader trusts `armed` and every `blocking` on a `seen` or `host` wait, and treats an `unseen` wait, or any value it doesn't know, as "can't tell".
 
 `needs` lists the open typed needs the session's run raised, each `blocking` while the wait in effect names it in a `need` item, with its `dialog_tag`.
 
 - `--harness-session <id>` reads the wait the harness session with that id recorded last, through the pointer on `anchor-<id>`. A root anchor with no pointer reads `none-declared` with `session: null`.
 - `--dialog-text <text | @file>` adds `dialog_need`: the identity of the first blocking need whose `dialog_tag` the text carries, else `null`. The text is capped at 64 KiB (over it: exit 2, `invalid_dialog_text`), searched only for the tags, and neither stored nor printed.
+
+The read stays at `"v": 1` with host waits: `host` is a new value of `activity_hook` and `ended_by` a new field that appears only beside it, so a reader that trusts only the values it knows (`seen`) stays correct, and a log with no host wait reads exactly as before.
 
 A read that can't answer prints `{"v":1,"error":{"code":"<code>","message":"..."}}` and exits non-zero: `unknown_session` or `no_anchor` (1), `store_unreadable` (3). A `set` or `clear` that couldn't append exits 3 with `write_failed`. When the append landed and only the read after it failed, `set` and `clear` exit 0 and print `{"v":1,"written":"recorded"|"ended","error":{"code":"store_unreadable","message":"..."}}`. A reader treats any error object, any non-zero exit and any `v` it doesn't know as "can't tell".
 
@@ -855,6 +861,28 @@ A running session is named as one that `has an unfinished run`. koto can't tell 
 The verb reads this host's sessions directory: the local store, or under the cloud backend the local copies it keeps. Under the cloud backend it also asks the bucket about each running session under the path that nothing on this host releases, because the later member that releases it may be one this host never pulled: a successor started on another host, or a copy imported into another workspace. It lists the session's prefix in the bucket once and follows the back-references its successors keep there (see [Continuing a session](#continuing-a-session)) and the migration marker an import leaves, counting a successor only when its own continues relation names the session by its session id, and a copy only when the marker's target checks out. For each later member it reads the execution directory from the first line of that member's state file in the bucket, and goes on through that member's own back-references and marker. The walk stops at the limits the continues relation's bucket walk uses: a listing with more than 64 back-references isn't followed, and a walk reaches at most 16 later members and makes at most 50 requests. A prefix it can't list, a member it can't read, a session whose header doesn't record its bucket prefix, or a walk that runs past those limits keeps the path.
 
 The verb builds no backend, since constructing one can migrate an old store layout. Under the cloud backend it opens a read-only reader of the configured bucket instead, which only lists and reads: it never pulls, spools or restores a session, writes nothing, here or in the bucket, and logs no context read. Each running session under the path that nothing on this host releases costs at least one listing; a path holding no such session costs no request at all.
+
+**The path index.** `needed` answers from `.path-index.jsonl` in the sessions directory while that file is trusted, reading only the sessions that could be anchored under the path plus the sessions their lineage reaches, and from a scan of every session when it isn't, with one line on stderr before the answer, `koto: the path index can't be used (<cause>), so this answer comes from a full scan ...`. The answer, its line and its exit code are the same either way. `koto next` builds a missing index and refreshes it at most every ten minutes; `koto session path-index rebuild` builds it on demand and `koto session path-index status` says what it holds (see below).
+
+#### session path-index
+
+The verbs for the index `koto session needed` reads. Both work on the sessions directory `needed` reads, under either backend.
+
+```bash
+koto session path-index rebuild
+koto session path-index status [--json]
+```
+
+`rebuild` reads every session's state log and header, writes the index under an exclusive lock by temporary file and rename, prints one line saying what it wrote and exits 0. It exits 3 when the index can't be written.
+
+`status` writes nothing: it takes no lock, and the index and the lock file keep their bytes and mtimes, whether the index is trusted or not. It reports the number of rows per row type (`built`, `session`, `unreadable`, `long`, `continues`, `import`, `witness`), the sessions the store lists, and how many of them `needed` would read whatever the path, because the index has no witness for them, the witness differs from the state log, or a fact row follows the newest witness. It also reports the last rebuild (the `built` row's koto version and time) and the age of the refresh clock, which is the lock file's mtime.
+
+The verdict is `trusted` exactly when `needed` would answer from the index, and is computed by the code `needed` runs. Otherwise it is `untrusted` and names the cause the notice on `needed`'s stderr names: no index, a damaged one (an unknown format version, an unknown row type, a line that doesn't parse), a filesystem whose change time isn't trusted, a session entry that isn't a real directory, or a session the index can't vouch for whose header can't be read. A session the index does vouch for but whose anchor falls under the path asked about is read when `needed` is asked, so it isn't part of the verdict. Two more facts sit beside the verdict and never make it untrusted: an oversized index (more than twice as many fact rows as sessions, which the next refresh rebuilds) and an expired refresh clock (the next `koto next` refreshes). With `--json`, `status` prints one object: `verdict` (`trusted` or `untrusted`), `cause` (`null` when trusted), `rows` (count per type), `sessions` (`listed`, `no_witness`, `witness_differs`, `fact_after_witness`; the last three are `null` when the index can't be read), `built` (`koto` and `at`, or `null`), `clock` (`age_seconds`, `null` when there is no lock file or its mtime is in the future, and `expired`) and `oversized`.
+
+| Exit | Meaning |
+|------|---------|
+| 0 | The store could be read, whatever the verdict |
+| 2 | The sessions directory can't be found or listed |
 
 #### session index
 

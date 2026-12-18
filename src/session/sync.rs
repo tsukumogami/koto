@@ -873,6 +873,15 @@ pub fn pull_context_if_newer(
                 e
             )
         })?;
+    // A lineage key pulled on its own brings no path index row, so the
+    // index reads the holder again rather than trusting its old witness.
+    if key.starts_with(&crate::session::links::continues_prefix())
+        || key == crate::session::hierarchy::IMPORTED_FROM_KEY
+    {
+        if let Some(base) = dir.parent() {
+            crate::session::path_index::unvouch(base, session);
+        }
+    }
     crate::session::sync_stamp::note_synced(
         &dir,
         prefix,

@@ -16,8 +16,8 @@
 //! read only.
 
 use super::{
-    request, review, session_anchor, session_mode, Command, ContextCommand, DecisionsSubcommand,
-    SessionCommand, EXIT_INFRASTRUCTURE,
+    request, review, session_anchor, session_mode, session_path_index::PathIndexCommand, Command,
+    ContextCommand, DecisionsSubcommand, SessionCommand, EXIT_INFRASTRUCTURE,
 };
 use crate::session::store_context::{self, StoreMismatch, StoreRef};
 
@@ -95,6 +95,10 @@ pub(super) fn classify(command: &Command) -> Guard {
                 | session_mode::ModeCommand::Activity { .. } => Unguarded,
             },
             SessionCommand::Index { .. } => Unguarded,
+            SessionCommand::PathIndex { action } => match action {
+                PathIndexCommand::Status { .. } => ReadOnly,
+                PathIndexCommand::Rebuild => Unguarded,
+            },
             SessionCommand::Rebind { name, .. } => w(name),
             SessionCommand::Import { .. } | SessionCommand::Recover { .. } => Unguarded,
         },
@@ -364,6 +368,7 @@ mod tests {
         "session reports",
         "session workflows",
         "session needed",
+        "session path-index status",
         "session mode get",
         "context get",
         "context exists",
@@ -404,6 +409,7 @@ mod tests {
         "session index audit",
         "session index declare",
         "session index revoke",
+        "session path-index rebuild",
         "session import",
         "session recover",
         "session mode set",

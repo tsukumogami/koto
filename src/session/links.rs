@@ -572,9 +572,38 @@ where
     };
     let key = link_key(kind, pred);
     let content = serde_json::to_vec(&body)?;
+    // The path index learns of the relation before the link exists, under
+    // the shared index lock held across the write, so a rebuild can't slip
+    // between the row and the link.
+    let _index = record_continues_row(&store.session_dir(session), session, pred, &body);
     store.add_with_writer(session, &key, &content, WRITER_KOTO)?;
     append_to_session_best_effort(store, session, &added_event(&key, &content, WRITER_KOTO));
     Ok(LinkWrite::Written)
+}
+
+/// Append the path index's continues row for `holder`, whose session
+/// directory is `holder_dir`, naming `pred`, and return the shared index
+/// lock to hold across the write the row describes. The sessions directory
+/// is the holder directory's parent. Best effort (see
+/// [`crate::session::path_index::record_lineage`]).
+pub(crate) fn record_continues_row(
+    holder_dir: &Path,
+    holder: &str,
+    pred: &str,
+    body: &LinkBody,
+) -> crate::session::path_index::LineageGuard {
+    use crate::session::path_index::{record_lineage, LineageRow};
+    let Some(base) = holder_dir.parent() else {
+        return crate::session::path_index::LineageGuard::none();
+    };
+    record_lineage(
+        base,
+        &[LineageRow::Continues {
+            holder: holder.to_string(),
+            peer: pred.to_string(),
+            peer_id: body.session_id.clone(),
+        }],
+    )
 }
 
 /// The standalone reserved records [`write_reserved_record`] and

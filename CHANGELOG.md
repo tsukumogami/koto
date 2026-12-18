@@ -148,6 +148,29 @@ to `0.9.x`).
 
 ### Added
 
+- **A host program can attest that it ends a wait
+  ([koto#1028](https://github.com/tsukumogami/koto/issues/1028)).**
+  `koto wait set <name> --items <json> --ended-by-host <program>` records
+  `activity_hook: host` and `ended_by: <program>` on the `wait_recorded`
+  event. It is for a session that runs no koto hook, started and resumed by
+  a host program that promises to end the wait before it sends the session
+  back to work. Readers trust a `host` wait's `armed` and `blocking` as they
+  do a `seen` wait's, and the read shows `ended_by`. `unseen` still means
+  "can't tell", the session's own koto writes still end the wait as
+  `activity`, and a `host` record naming no program reads `unseen`. The flag
+  is refused whenever `KOTO_ANCHOR` is set (`ended_by_host_under_anchor`),
+  and a program name outside 1 to 64 ASCII letters, digits, `.`, `_` or `-`
+  is refused (`invalid_ended_by`); both exit 2 and write nothing. A host
+  wait can read armed while a person types into the session directly, until
+  the program's next pass clears it. The read stays at `"v": 1`: `ended_by`
+  appears only on a `host` wait, so a log with no host wait reads exactly as
+  before. `koto_session_reader::waits::ActivityHook::trusted` says which
+  values a reader may trust. A reader must be on this release or later to
+  trust a host wait: an older one can't parse the `wait_recorded` event and
+  reads the session as having no wait in effect (`none-declared`, not
+  armed). A writer can't record one from an older koto either, since
+  `--ended-by-host` is an unknown argument there.
+
 - **`koto old-forms [--json]`.** Some forms still work but are due to go
   once nothing runs them: `koto init --supersede`, `--expect-state` and
   `--carry`, `koto session import` (with `--as` and `--trust-template`),

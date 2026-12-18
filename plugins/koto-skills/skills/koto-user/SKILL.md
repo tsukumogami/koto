@@ -35,7 +35,7 @@ This skill is for koto-backed workflows only -- a session koto is already runnin
 
 ## Prerequisites
 
-- koto >= 0.55.1 must be installed and on PATH (`koto version` to verify)
+- koto >= 0.56.1 must be installed and on PATH (`koto version` to verify)
 - You need a compiled koto template (`.md` file with YAML frontmatter)
 
 If koto is not installed or the version is too old, install the latest release:
@@ -625,7 +625,7 @@ A new `koto wait set` replaces the wait in effect (`ended_reason: "replaced"`). 
 | `no-signal` | false | Items are unmet and nothing is armed to say when they change. |
 | `all-met` | false | Every item is met: the session should look again. |
 
-Each item reads `met` as `true`, `false` or `"unknown"` (koto can't tell, which counts as unmet). A `session` item whose session was cleaned up reads `met: true` with `note: "gone"`. A wait whose `activity_hook` is `unseen` was recorded where the tool-call hook wasn't seen running, so nothing is known to end it when the session works: treat its `armed` and every `blocking` as "can't tell", never as a trusted stop.
+Each item reads `met` as `true`, `false` or `"unknown"` (koto can't tell, which counts as unmet). A `session` item whose session was cleaned up reads `met: true` with `note: "gone"`. A wait whose `activity_hook` is `unseen` was recorded where the tool-call hook wasn't seen running, so nothing is known to end it when the session works: treat its `armed` and every `blocking` as "can't tell", never as a trusted stop. A wait whose `activity_hook` is `host` was recorded by the host program named in `ended_by`, which promised to end it before sending the session back to work: trust it as you would `seen`, bearing in mind it can read armed while a person types into the session directly, until that program's next pass. Treat any other value as "can't tell". `--ended-by-host` is for such host programs only, and koto refuses it under `KOTO_ANCHOR`; an agent declaring its own wait never passes it.
 
 `needs` lists every open typed need your run raised, each with `blocking: true` while the wait in effect names it in a `need` item. Put a need's `dialog_tag` (`[need <identity>]`) in the text of the question you put to the owner, so a reader holding that dialog can bind it to the need with `--dialog-text`.
 

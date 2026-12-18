@@ -14,6 +14,43 @@
 
 use std::fs::File;
 use std::path::Path;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+/// How often [`flock_within`] asks for the lock again.
+#[cfg(unix)]
+const POLL: Duration = Duration::from_millis(50);
+
+/// Ask for `file`'s exclusive `flock` every 50 ms until `wait` has passed
+/// since `started`: `Some(waited)` once held, where `waited` says whether
+/// the first ask failed, and `None` when it was still held elsewhere then.
+/// A `wait` of zero asks once.
+#[cfg(unix)]
+pub(crate) fn flock_within(
+    file: &File,
+    wait: Duration,
+    started: Instant,
+) -> anyhow::Result<Option<bool>> {
+    use std::os::unix::io::AsRawFd;
+    let mut waited = false;
+    loop {
+        // SAFETY: flock on a descriptor `file` owns, for the duration of the
+        // call; it neither closes nor keeps the descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(waited));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(anyhow::anyhow!("failed to lock: {err}"));
+        }
+        waited = true;
+        let elapsed = started.elapsed();
+        if elapsed >= wait {
+            return Ok(None);
+        }
+        std::thread::sleep(POLL.min(wait - elapsed));
+    }
+}
 
 /// Open `dir`'s `tick.lock` for reading and writing, creating the file when
 /// it is missing. `Ok(None)` when `dir` doesn't exist, with nothing created;
