@@ -1035,7 +1035,16 @@ fn maintain_inner(base: &Path) -> Result<()> {
     match fs::symlink_metadata(base.join(INDEX_FILE)) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // A missing index ignores the clock.
+            // The clock is claimed before the build, so a build that keeps
+            // failing is tried again at the next window, not on every tick.
+            // A first build finds no lock file, so it is never held back.
+            if clock_is_young(base, SystemTime::now()) {
+                return Ok(());
+            }
+            let Some(claimed) = claim(base, SystemTime::now())? else {
+                return Ok(());
+            };
+            drop(claimed);
             rebuild_within(base, HOUSEKEEPING_LOCK_WAIT)?;
             return Ok(());
         }
@@ -1426,6 +1435,53 @@ mod tests {
             (before.ctime(), before.ctime_nsec())
         );
         assert!(read_index(base).unwrap().continues.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_build_of_a_missing_index_claims_the_clock() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("sessions");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(base.join("s")).unwrap();
+        // A lock file whose clock has expired.
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(base.join(LOCK_FILE))
+            .unwrap();
+        lock.set_modified(SystemTime::now() - REFRESH_INTERVAL - Duration::from_secs(60))
+            .unwrap();
+        drop(lock);
+        assert!(!clock_is_young(&base, SystemTime::now()));
+
+        // The build can't write the index into a read-only directory.
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(base.join("probe"), "").is_ok() {
+            // Running as a user the mode doesn't bind: nothing to show.
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let _ = maintain_inner(&base);
+        assert!(!base.join(INDEX_FILE).exists());
+        assert!(clock_is_young(&base, SystemTime::now()));
+
+        // Writable again, but the next tick is inside the window: no build.
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        maintain_inner(&base).unwrap();
+        assert!(!base.join(INDEX_FILE).exists());
+
+        // The window passes: the build runs.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(base.join(LOCK_FILE))
+            .unwrap()
+            .set_modified(SystemTime::now() - REFRESH_INTERVAL - Duration::from_secs(60))
+            .unwrap();
+        maintain_inner(&base).unwrap();
+        assert!(base.join(INDEX_FILE).exists());
     }
 
     #[cfg(unix)]
