@@ -106,7 +106,23 @@ Walking skeleton. Step 1 crosses the whole path the design opens on a three-sess
 
 ### Step 5: bucket walks of one call run concurrently, at most 8, with the same answer
 
-The walks of the running sessions under PATH overlap on scoped threads and fold in name order, so a fake bucket with 100 ms reads answers sixteen sessions in under 400 ms with exactly 8 reads in flight, and the line, exit code and request count equal the serial walk's.
+**Goal**: The bucket walks `needed` makes for the running sessions under PATH overlap on scoped threads, at most 8 in flight, and fold back in name order, as the design's concurrency decision says, so the answer equals the serial walk's and a path with many running sessions no longer waits for them one after another. The index route, `path-index status` and the survey stay as they are; only the walk loop in `src/session/needed.rs` (the `Bucket::Reads` arm that calls `bucket::walk`) changes.
+
+**Acceptance Criteria**:
+
+- [ ] `needed()` collects one ordered record per session under PATH (a finished entry, or a pending walk), runs the pending walks on `std::thread::scope` with at most `MAX_CONCURRENT_WALKS = 8` workers, a constant that isn't configurable, and folds the records in their original order.
+- [ ] With a fake reader that sleeps 100 ms per read and sixteen running sessions under PATH, the walks finish in under 400 ms and the reader sees a peak of exactly 8 reads in flight, never more.
+- [ ] On a fixture where the first-sorted walk finishes last, the printed line, the exit code and the total request count equal the serial walk's.
+- [ ] A walk that panics, a thread that can't be spawned, and a read that fails or times out each count as `Unchecked` for that session: the path stays needed, as serially.
+- [ ] koto#501's per-walk limits (64 pointers, 16 members, 50 requests) still apply to each walk on its own.
+- [ ] `--owner-ended`, `Bucket::None` and `Bucket::Unavailable` answer exactly as before.
+- [ ] The existing cases in `tests/session_needed_test.rs`, `tests/session_needed_cloud_test.rs` and `tests/session_needed_index_test.rs` still pass.
+
+**Check**: Run the new unit tests in `src/session/needed.rs` (or its test module): the sixteen-session timing and peak case, the first-sorted-finishes-last case, and the panic case. Then run `cargo test --test session_needed_cloud_test` and `cargo clippy --all-targets -- -D warnings`.
+
+**Dependencies**: Step 4
+
+**Files**: `src/session/needed.rs`, `src/session/needed/bucket.rs`, `src/session/continues_bucket.rs` (only if `BucketReads` needs `Sync`), `tests/session_needed_cloud_test.rs`
 
 ### Step 6: needed answers twenty paths in under 2 s on a generated 9,500-session store, and a cloud instance with more than six running sessions in under 2 s
 
