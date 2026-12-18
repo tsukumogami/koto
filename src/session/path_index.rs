@@ -46,8 +46,8 @@ use crate::session::validate::validate_session_id;
 /// The index file, in the sessions directory.
 pub const INDEX_FILE: &str = ".path-index.jsonl";
 
-/// The lock file a rebuild takes exclusively. The writers and the refresh
-/// that take it shared arrive in later steps.
+/// The lock file a rebuild takes exclusively. The lineage writers and the
+/// refresh take it shared, and its mtime is the refresh clock.
 pub const LOCK_FILE: &str = ".path-index.lock";
 
 /// The one format version this build reads and writes.
@@ -63,6 +63,17 @@ const RACY_MARGIN_NS: i128 = 2_000_000_000;
 
 /// How long a rebuild waits for the index lock before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the housekeeping pass of `koto next` waits for the index lock:
+/// a tick never stalls on the index, it tries again at the next window.
+const HOUSEKEEPING_LOCK_WAIT: Duration = Duration::from_millis(250);
+
+/// How long a writer waits for the shared lock before it goes on without
+/// appending its row (a missing row only keeps a path needed).
+const WRITER_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// The refresh runs at most this often: the lock file's mtime is the clock.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(600);
 
 /// What a rebuild wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,18 +564,9 @@ fn close_over_lineage(
 
 /// Take the index lock exclusively within [`LOCK_WAIT`].
 #[cfg(unix)]
-fn lock_exclusive(base: &Path) -> Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = base.join(LOCK_FILE);
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
-    match crate::session::tick_lock::flock_within(&file, LOCK_WAIT, Instant::now())? {
+fn lock_exclusive(base: &Path, wait: Duration) -> Result<fs::File> {
+    let file = open_lock(base)?;
+    match crate::session::tick_lock::flock_within(&file, wait, Instant::now())? {
         Some(_) => Ok(file),
         None => {
             anyhow::bail!("the path index is locked by another koto process; try again in a moment")
@@ -573,8 +575,48 @@ fn lock_exclusive(base: &Path) -> Result<fs::File> {
 }
 
 #[cfg(not(unix))]
-fn lock_exclusive(_base: &Path) -> Result<fs::File> {
+fn lock_exclusive(_base: &Path, _wait: Duration) -> Result<fs::File> {
     anyhow::bail!("the path index needs flock, which this platform lacks")
+}
+
+/// Open (creating) the lock file without following a symlink.
+#[cfg(unix)]
+fn open_lock(base: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = base.join(LOCK_FILE);
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))
+}
+
+/// `flock(LOCK_SH)` on `file`, asking every 50 ms until `wait` has passed.
+/// `Ok(true)` once held, `Ok(false)` when it was still held exclusively.
+/// Also converts a lock `file` already holds exclusively to a shared one.
+#[cfg(unix)]
+fn flock_shared_within(file: &fs::File, wait: Duration) -> Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    let started = Instant::now();
+    loop {
+        // SAFETY: flock on a descriptor `file` owns, for the duration of the
+        // call; it neither closes nor keeps the descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            anyhow::bail!("failed to lock: {err}");
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= wait {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50).min(wait - elapsed));
+    }
 }
 
 fn row(t: &str, mut fields: Value) -> String {
@@ -595,13 +637,78 @@ fn fact_row(name: &str, session_row: String) -> String {
     }
 }
 
+/// What one session contributes to the index: its fact row, and its witness
+/// row when the log is old enough to vouch for.
+struct Vouched {
+    fact: String,
+    witness: Option<String>,
+}
+
+/// Read session `name` for the index. The lstat comes first: a write between
+/// it and the header read leaves a witness that no longer matches, never a
+/// wrong answer.
+fn vouch(base: &Path, name: &str) -> Vouched {
+    let log = base.join(name).join(state_file_name(name));
+    let observed_at = SystemTime::now();
+    let witness = fs::symlink_metadata(&log)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| witness_of(&m));
+    let fact = match read_header(base, name) {
+        Err(_) => row("unreadable", json!({ "name": name })),
+        Ok(header) => {
+            let anchor = match header.get("execution_dir") {
+                None | Some(Value::Null) => Some(Value::Null),
+                Some(Value::String(dir)) => Some(Value::String(dir.clone())),
+                Some(_) => None,
+            };
+            match anchor {
+                // An anchor that isn't a path reads as unreadable.
+                None => row("unreadable", json!({ "name": name })),
+                Some(anchor) => {
+                    let kind = match header.get("kind").and_then(Value::as_str) {
+                        Some("anchor") => "anchor",
+                        Some("anchor-close") => "anchor-close",
+                        _ => "ordinary",
+                    };
+                    let id = header.get("session_id").and_then(Value::as_str);
+                    fact_row(
+                        name,
+                        row(
+                            "session",
+                            json!({ "name": name, "id": id, "kind": kind, "anchor": anchor }),
+                        ),
+                    )
+                }
+            }
+        }
+    };
+    let witness = witness
+        .filter(|w| witness_is_settled(w, observed_at))
+        .map(|w| {
+            row(
+                "witness",
+                json!({
+                    "name": name, "dev": w.dev, "ino": w.ino, "born": w.born,
+                    "ctime": w.ctime, "size": w.size,
+                }),
+            )
+        });
+    Vouched { fact, witness }
+}
+
 /// Rebuild the index of the sessions directory `base` from scratch and
 /// rename it into place. Every session's state log is lstatted before its
 /// header is read, and the witness follows its fact rows, as the read path
 /// requires.
 pub fn rebuild(base: &Path) -> Result<RebuildReport> {
+    rebuild_within(base, LOCK_WAIT)
+}
+
+/// [`rebuild`], waiting at most `wait` for the index lock.
+fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
     fs::create_dir_all(base).with_context(|| format!("failed to create {}", base.display()))?;
-    let _lock = lock_exclusive(base)?;
+    let lock = lock_exclusive(base, wait)?;
     let names = crate::session::hierarchy::session_names(base)?;
 
     let mut out = row(
@@ -615,51 +722,10 @@ pub fn rebuild(base: &Path) -> Result<RebuildReport> {
     };
     let mut lineage = String::new();
     for name in &names {
-        let log = base.join(name).join(state_file_name(name));
-        // The lstat comes first: a write between it and the header read
-        // leaves a witness that no longer matches, never a wrong answer.
-        let observed_at = SystemTime::now();
-        let witness = fs::symlink_metadata(&log)
-            .ok()
-            .filter(|m| m.file_type().is_file())
-            .map(|m| witness_of(&m));
-        match read_header(base, name) {
-            Err(_) => out.push_str(&row("unreadable", json!({ "name": name }))),
-            Ok(header) => {
-                let anchor = match header.get("execution_dir") {
-                    None | Some(Value::Null) => Some(Value::Null),
-                    Some(Value::String(dir)) => Some(Value::String(dir.clone())),
-                    Some(_) => None,
-                };
-                match anchor {
-                    // An anchor that isn't a path reads as unreadable.
-                    None => out.push_str(&row("unreadable", json!({ "name": name }))),
-                    Some(anchor) => {
-                        let kind = match header.get("kind").and_then(Value::as_str) {
-                            Some("anchor") => "anchor",
-                            Some("anchor-close") => "anchor-close",
-                            _ => "ordinary",
-                        };
-                        let id = header.get("session_id").and_then(Value::as_str);
-                        out.push_str(&fact_row(
-                            name,
-                            row(
-                                "session",
-                                json!({ "name": name, "id": id, "kind": kind, "anchor": anchor }),
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
-        if let Some(w) = witness.filter(|w| witness_is_settled(w, observed_at)) {
-            out.push_str(&row(
-                "witness",
-                json!({
-                    "name": name, "dev": w.dev, "ino": w.ino, "born": w.born,
-                    "ctime": w.ctime, "size": w.size,
-                }),
-            ));
+        let vouched = vouch(base, name);
+        out.push_str(&vouched.fact);
+        if let Some(witness) = vouched.witness {
+            out.push_str(&witness);
             report.witnessed += 1;
         }
 
@@ -700,7 +766,257 @@ pub fn rebuild(base: &Path) -> Result<RebuildReport> {
         let _ = fs::remove_file(&tmp);
     }
     written?;
+    // The rebuild is a refresh: the next one is a full interval away.
+    let _ = lock.set_modified(SystemTime::now());
     Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Housekeeping: the refresh
+// ---------------------------------------------------------------------------
+
+/// What `koto next` does for the index, best effort: build it when it is
+/// missing, and otherwise at most every [`REFRESH_INTERVAL`] rebuild it when
+/// it is damaged or oversized and refresh it when it is only behind. Never
+/// fails and prints nothing: a tick answers as it would without the index.
+pub fn maintain(base: &Path) {
+    if cfg!(not(unix)) {
+        return;
+    }
+    let _ = maintain_inner(base);
+}
+
+fn maintain_inner(base: &Path) -> Result<()> {
+    if !base.is_dir() {
+        return Ok(());
+    }
+    // The common case costs two stats: the index is there and the clock
+    // is young.
+    match fs::symlink_metadata(base.join(INDEX_FILE)) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A missing index ignores the clock.
+            rebuild_within(base, HOUSEKEEPING_LOCK_WAIT)?;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    }
+    if clock_is_young(base, SystemTime::now()) {
+        return Ok(());
+    }
+    let Some(claimed) = claim(base, SystemTime::now())? else {
+        return Ok(());
+    };
+    let index = read_index(base);
+    let names = crate::session::hierarchy::session_names(base)?;
+    let oversized = |index: &Index| {
+        let facts: usize = index.sessions.values().map(|e| e.facts.len()).sum();
+        facts > 2 * names.len()
+    };
+    match index {
+        Ok(index) if !oversized(&index) => {
+            // Downgrade to shared with no gap in which a rebuild could slip
+            // in, then append what the sweep finds.
+            if flock_shared_within(&claimed, Duration::ZERO)? {
+                refresh_rows(base, &index, &names)?;
+            }
+            Ok(())
+        }
+        // Damaged or oversized: a rebuild takes the lock itself.
+        _ => {
+            drop(claimed);
+            rebuild_within(base, HOUSEKEEPING_LOCK_WAIT)?;
+            Ok(())
+        }
+    }
+}
+
+/// Whether the lock file's mtime says a refresh ran within the interval. A
+/// lock file that is missing or has an mtime in the future is not young, so
+/// a bad clock can't switch the refresh off.
+fn clock_is_young(base: &Path, now: SystemTime) -> bool {
+    fs::symlink_metadata(base.join(LOCK_FILE))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_some_and(|age| age < REFRESH_INTERVAL)
+}
+
+/// Claim the refresh slot: take the lock exclusively without waiting, and,
+/// when the clock is expired under it, set the clock to `now` and return the
+/// held lock. `None` when another process holds the lock or already claimed
+/// the interval, so two ticks racing on one expired clock refresh once.
+#[cfg(unix)]
+fn claim(base: &Path, now: SystemTime) -> Result<Option<fs::File>> {
+    let existed = fs::symlink_metadata(base.join(LOCK_FILE)).is_ok();
+    let file = open_lock(base)?;
+    if crate::session::tick_lock::flock_within(&file, Duration::ZERO, Instant::now())?.is_none() {
+        return Ok(None);
+    }
+    if existed && clock_is_young(base, now) {
+        return Ok(None);
+    }
+    file.set_modified(now)
+        .context("failed to set the path index clock")?;
+    Ok(Some(file))
+}
+
+#[cfg(not(unix))]
+fn claim(_base: &Path, _now: SystemTime) -> Result<Option<fs::File>> {
+    Ok(None)
+}
+
+/// Append rows for every session the index can't vouch for: no witness, a
+/// witness that differs from the log, or a fact row after the newest
+/// witness. Each session's lstat comes before its header read, its fact row
+/// before its witness, and the witness only once the log's ctime is old
+/// enough. The caller holds the lock shared.
+fn refresh_rows(base: &Path, index: &Index, names: &[String]) -> Result<()> {
+    let path = base.join(INDEX_FILE);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    let mut wrote = false;
+    for name in names {
+        let log = base.join(name).join(state_file_name(name));
+        // A log that isn't a plain file can't be vouched for; reading it
+        // again each interval would only grow the index.
+        let Some(meta) = fs::symlink_metadata(&log)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+        else {
+            continue;
+        };
+        let current = witness_of(&meta);
+        let vouched = index
+            .sessions
+            .get(name)
+            .is_some_and(|e| e.witness.as_ref() == Some(&current) && !e.fact_after_witness);
+        if vouched {
+            continue;
+        }
+        let rows = vouch(base, name);
+        file.write_all(rows.fact.as_bytes())?;
+        if let Some(witness) = rows.witness {
+            file.write_all(witness.as_bytes())?;
+        }
+        wrote = true;
+    }
+    if wrote {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Writers: lineage rows
+// ---------------------------------------------------------------------------
+
+/// A lineage fact a writer records before the write it describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineageRow {
+    /// `holder` continues `peer`, whose id the link body recorded.
+    Continues {
+        holder: String,
+        peer: String,
+        peer_id: Option<String>,
+    },
+    /// `copy` is an import of `from`.
+    Import {
+        copy: String,
+        from: String,
+        from_id: String,
+    },
+}
+
+/// The index lock, held shared. Dropping it releases the lock. A guard that
+/// holds nothing is the best-effort outcome when there is no index or the
+/// lock can't be had in time.
+#[derive(Debug)]
+pub struct LineageGuard {
+    _lock: Option<fs::File>,
+}
+
+impl LineageGuard {
+    /// A guard that holds nothing.
+    pub fn none() -> Self {
+        LineageGuard { _lock: None }
+    }
+}
+
+/// Take the index lock shared for a write into the sessions directory
+/// `base`, and append `rows` to the index under it, before the caller makes
+/// the write the rows describe. The caller keeps the guard until that write
+/// is done, so a rebuild can't replace the index between the row and the
+/// write.
+///
+/// Best effort, and never an error: a store with no index has nothing to
+/// append to (the next rebuild reads the link from the store), and a row that
+/// can't be written only leaves a successor out of the closure, which keeps
+/// a path needed.
+pub fn record_lineage(base: &Path, rows: &[LineageRow]) -> LineageGuard {
+    let guard = hold_shared(base);
+    if guard._lock.is_some() {
+        let _ = append_lineage(base, rows);
+    }
+    guard
+}
+
+/// Take the index lock shared, appending nothing. See [`record_lineage`].
+pub fn hold_shared(base: &Path) -> LineageGuard {
+    LineageGuard {
+        _lock: shared_lock(base),
+    }
+}
+
+#[cfg(unix)]
+fn shared_lock(base: &Path) -> Option<fs::File> {
+    // Neither file is created for a store that has no index.
+    if fs::symlink_metadata(base.join(INDEX_FILE)).is_err()
+        && fs::symlink_metadata(base.join(LOCK_FILE)).is_err()
+    {
+        return None;
+    }
+    let file = open_lock(base).ok()?;
+    match flock_shared_within(&file, WRITER_LOCK_WAIT) {
+        Ok(true) => Some(file),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn shared_lock(_base: &Path) -> Option<fs::File> {
+    None
+}
+
+fn append_lineage(base: &Path, rows: &[LineageRow]) -> Result<()> {
+    let path = base.join(INDEX_FILE);
+    // No `create`: an index that isn't there isn't started by a writer.
+    let mut file = fs::OpenOptions::new().append(true).open(&path)?;
+    for r in rows {
+        let line = match r {
+            LineageRow::Continues {
+                holder,
+                peer,
+                peer_id,
+            } => row(
+                "continues",
+                json!({ "holder": holder, "peer": peer, "peer_id": peer_id }),
+            ),
+            LineageRow::Import {
+                copy,
+                from,
+                from_id,
+            } => row(
+                "import",
+                json!({ "copy": copy, "from": from, "from_id": from_id }),
+            ),
+        };
+        file.write_all(line.as_bytes())?;
+    }
+    file.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -754,5 +1070,61 @@ mod tests {
         assert!(!anchor_under("/w/instance-two", target));
         assert!(!anchor_under("/w", target));
         assert!(!anchor_under("", target));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_ticks_on_one_expired_clock_claim_the_slot_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        let now = SystemTime::now();
+        // No lock file yet: expired, and the claim sets the clock.
+        let first = claim(base, now).unwrap();
+        assert!(first.is_some());
+        // The first still holds the lock: the second can't claim.
+        assert!(claim(base, now).unwrap().is_none());
+        drop(first);
+        // The lock is free but the clock is young: still nothing to claim.
+        assert!(claim(base, now).unwrap().is_none());
+        // Past the interval, or an mtime in the future, it is expired again.
+        let later = now + REFRESH_INTERVAL + Duration::from_secs(1);
+        assert!(claim(base, later).unwrap().is_some());
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .open(base.join(LOCK_FILE))
+            .unwrap();
+        lock.set_modified(now + Duration::from_secs(3600)).unwrap();
+        drop(lock);
+        assert!(claim(base, now).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_appends_under_the_shared_lock_only_to_an_index_that_exists() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        let rows = [LineageRow::Continues {
+            holder: "b".into(),
+            peer: "a".into(),
+            peer_id: Some("id-a".into()),
+        }];
+        // No index, no lock file: nothing is created.
+        drop(record_lineage(base, &rows));
+        assert!(!base.join(INDEX_FILE).exists() && !base.join(LOCK_FILE).exists());
+        fs::write(
+            base.join(INDEX_FILE),
+            row("built", json!({"koto": "x", "at": "y"})),
+        )
+        .unwrap();
+        let guard = record_lineage(base, &rows);
+        // A rebuild can't take the lock while the writer holds it.
+        assert!(lock_exclusive(base, Duration::ZERO).is_err());
+        drop(guard);
+        assert!(lock_exclusive(base, Duration::ZERO).is_ok());
+        let index = read_index(base).unwrap();
+        assert_eq!(
+            index.continues,
+            vec![("b".to_string(), "a".to_string(), Some("id-a".to_string()))]
+        );
     }
 }

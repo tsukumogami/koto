@@ -7700,6 +7700,16 @@ fn handle_next(
         }
     }
 
+    // The path index `koto session needed` reads: built when missing and
+    // refreshed at most every ten minutes. The sessions directory is the one
+    // `needed` resolves, which `KOTO_SESSIONS_BASE` can place away from the
+    // koto home the passes above key off. Best effort and silent: a store or
+    // config that can't be resolved, or an index that can't be written,
+    // leaves this tick's answer as it would be without it.
+    if let Ok((sessions_base, _)) = session::needed_store() {
+        crate::session::path_index::maintain(&sessions_base);
+    }
+
     // 1. Mutual exclusivity check
     if with_data.is_some() && to.is_some() {
         let err = NextError {

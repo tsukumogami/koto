@@ -332,7 +332,8 @@ fn needed_from_the_index_matches_the_scan_and_prints_no_notice() {
 fn a_missing_index_prints_one_notice_and_the_answer_is_last() {
     let env = Env::new();
     let (instance, _) = three_sessions(&env);
-    assert!(!env.index().exists());
+    // `koto next` builds the index; take it away again.
+    std::fs::remove_file(env.index()).unwrap();
     let run = env.needed(&instance);
     assert_eq!(run.code, 1);
     assert_eq!(run.notices().len(), 1, "{:?}", run.stderr);
@@ -752,4 +753,313 @@ fn an_unreadable_header_and_an_unfinished_session_keep_the_path_with_equal_lines
         assert_eq!(with_index.code, 1);
         assert!(with_index.line().contains("unfinished run"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Step 3: `koto next` keeps the index current, writers record lineage rows.
+// ---------------------------------------------------------------------------
+
+use std::time::{Duration, SystemTime};
+
+impl Env {
+    fn lock(&self) -> PathBuf {
+        self.sessions().join(".path-index.lock")
+    }
+
+    /// The index's rows, parsed.
+    fn rows(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.index())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn rows_of(&self, t: &str) -> Vec<serde_json::Value> {
+        self.rows().into_iter().filter(|r| r["t"] == t).collect()
+    }
+
+    /// Set the refresh clock (the lock file's mtime) `ago` into the past, or
+    /// into the future with `future`.
+    fn set_clock(&self, ago: Duration, future: bool) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.lock())
+            .unwrap();
+        let when = if future {
+            SystemTime::now() + ago
+        } else {
+            SystemTime::now() - ago
+        };
+        file.set_modified(when).unwrap();
+    }
+
+    fn clock(&self) -> SystemTime {
+        std::fs::metadata(self.lock()).unwrap().modified().unwrap()
+    }
+
+    /// One `koto next` on the running session `name`: its answer, with the
+    /// exit code and stderr.
+    fn tick(&self, name: &str, at: &Path) -> Run {
+        let out = self
+            .cmd(at)
+            .args(["next", name, "--no-cleanup"])
+            .output()
+            .unwrap();
+        Run {
+            code: out.status.code().expect("exit code"),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
+    }
+}
+
+#[test]
+fn a_first_next_builds_an_index_and_needed_then_prints_no_notice() {
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    env.init("running", &instance);
+    assert!(!env.index().exists());
+    let tick = env.tick("running", &instance);
+    assert_eq!(tick.code, 0, "{}", tick.stderr);
+    assert!(tick.stderr.is_empty(), "{:?}", tick.stderr);
+    assert!(env.index().exists());
+    assert_eq!(env.rows_of("built").len(), 1);
+    assert_eq!(env.rows_of("session").len(), 1);
+    let run = env.needed(&instance);
+    assert_eq!(run.code, 1, "{}", run.line());
+    assert!(run.notices().is_empty(), "{:?}", run.stderr);
+}
+
+#[test]
+fn a_second_next_inside_ten_minutes_leaves_the_index_alone_and_an_expired_clock_refreshes() {
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    env.init("old", &instance);
+    env.tick("old", &instance);
+    let bytes = std::fs::read(env.index()).unwrap();
+    let mtime = std::fs::metadata(env.index()).unwrap().modified().unwrap();
+    let clock = env.clock();
+
+    // A session created now, with the clock young: the index stays as it is.
+    env.init("fresh", &instance);
+    env.tick("old", &instance);
+    assert_eq!(std::fs::read(env.index()).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(env.index()).unwrap().modified().unwrap(),
+        mtime
+    );
+    assert_eq!(env.clock(), clock);
+
+    // The clock expires and the session's log is old enough to vouch for.
+    settle();
+    env.set_clock(Duration::from_secs(660), false);
+    env.tick("old", &instance);
+    assert!(env.clock() > SystemTime::now() - Duration::from_secs(60));
+    let facts: Vec<_> = env
+        .rows_of("session")
+        .into_iter()
+        .filter(|r| r["name"] == "fresh")
+        .collect();
+    assert_eq!(facts.len(), 1, "{:?}", env.rows());
+    let witnesses = env.rows_of("witness");
+    assert!(
+        witnesses.iter().any(|r| r["name"] == "fresh"),
+        "{witnesses:?}"
+    );
+    // Facts come before the witness in the file.
+    let names: Vec<(String, String)> = env
+        .rows()
+        .iter()
+        .filter(|r| r["name"] == "fresh")
+        .map(|r| (r["t"].as_str().unwrap().to_string(), String::new()))
+        .collect();
+    assert_eq!(names[0].0, "session");
+    assert_eq!(names[1].0, "witness");
+    // The session is no longer a candidate, so needed reads it from the index
+    // and still answers as the scan does.
+    let (run, _) = env.same_as_scan(&instance);
+    assert!(run.notices().is_empty(), "{:?}", run.stderr);
+
+    // A clock in the future counts as expired.
+    std::fs::remove_file(env.index()).unwrap();
+    env.tick("old", &instance);
+    env.init("later", &instance);
+    settle();
+    env.set_clock(Duration::from_secs(3600), true);
+    env.tick("old", &instance);
+    assert!(env.rows_of("session").iter().any(|r| r["name"] == "later"));
+}
+
+#[test]
+fn a_refresh_vouches_again_for_a_session_whose_facts_follow_its_witness() {
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    env.init("s", &instance);
+    settle();
+    // The first tick builds the index, with a witness for the old log.
+    env.tick("s", &instance);
+    assert!(env.rows_of("witness").iter().any(|r| r["name"] == "s"));
+    // A session row lands after the witness: the session is unvouched.
+    let mut text = std::fs::read_to_string(env.index()).unwrap();
+    text.push_str(
+        "{\"v\":1,\"t\":\"session\",\"name\":\"s\",\"id\":\"x\",\"kind\":\"ordinary\",\"anchor\":null}\n",
+    );
+    std::fs::write(env.index(), text).unwrap();
+    let before = env.rows().len();
+    // The tick above wrote the log; wait out the margin again.
+    settle();
+    env.set_clock(Duration::from_secs(660), false);
+    env.tick("s", &instance);
+    let rows = env.rows();
+    assert_eq!(rows.len(), before + 2, "{rows:?}");
+    assert_eq!(rows[before]["t"], "session");
+    assert_eq!(rows[before + 1]["t"], "witness");
+    assert_ne!(rows[before]["id"], "x");
+}
+
+#[test]
+fn an_oversized_damaged_or_missing_index_is_rebuilt_by_next() {
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    env.init("s", &instance);
+    env.tick("s", &instance);
+    let rebuilt = |env: &Env| {
+        let rows = env.rows();
+        assert_eq!(rows[0]["t"], "built", "{rows:?}");
+        assert_eq!(rows.iter().filter(|r| r["t"] == "built").count(), 1);
+        assert_eq!(env.rows_of("session").len(), 1, "{rows:?}");
+    };
+    // More session rows than twice the sessions.
+    let mut text = std::fs::read_to_string(env.index()).unwrap();
+    for _ in 0..3 {
+        text.push_str(
+            "{\"v\":1,\"t\":\"session\",\"name\":\"s\",\"id\":\"x\",\"kind\":\"ordinary\",\"anchor\":null}\n",
+        );
+    }
+    std::fs::write(env.index(), text).unwrap();
+    env.set_clock(Duration::from_secs(660), false);
+    env.tick("s", &instance);
+    rebuilt(&env);
+    // Damaged.
+    std::fs::write(env.index(), "not json\n").unwrap();
+    env.set_clock(Duration::from_secs(660), false);
+    env.tick("s", &instance);
+    rebuilt(&env);
+    // Missing: no clock needed.
+    std::fs::remove_file(env.index()).unwrap();
+    env.tick("s", &instance);
+    rebuilt(&env);
+}
+
+#[test]
+fn next_refreshes_the_store_under_sessions_base_not_the_koto_home() {
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    let base = env.dir("elsewhere/sessions");
+    let with_base = |cmd: &mut Command| {
+        cmd.env("KOTO_SESSIONS_BASE", &base);
+    };
+    let mut init = env.cmd(&instance);
+    with_base(&mut init);
+    init.args([
+        "init",
+        "based",
+        "--template",
+        env.template.to_str().unwrap(),
+    ])
+    .assert()
+    .success();
+    let mut next = env.cmd(&instance);
+    with_base(&mut next);
+    next.args(["next", "based", "--no-cleanup"])
+        .assert()
+        .success();
+    assert!(base.join(".path-index.jsonl").exists());
+    assert!(!env.index().exists());
+}
+
+#[test]
+fn a_failed_refresh_or_a_held_lock_leaves_the_tick_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    env.init("s", &instance);
+    let baseline = env.tick("s", &instance);
+    assert_eq!(baseline.code, 0);
+    env.init("other", &instance);
+
+    // The index can't be appended to.
+    settle();
+    std::fs::set_permissions(env.index(), std::fs::Permissions::from_mode(0o444)).unwrap();
+    env.set_clock(Duration::from_secs(660), false);
+    let tick = env.tick("s", &instance);
+    assert_eq!(tick.code, baseline.code);
+    assert_eq!(tick.stdout, baseline.stdout);
+    assert!(tick.stderr.is_empty(), "{:?}", tick.stderr);
+    assert!(!env.rows_of("session").iter().any(|r| r["name"] == "other"));
+    std::fs::set_permissions(env.index(), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Another process holds the lock: the tick doesn't wait and doesn't refresh.
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(env.lock())
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let started = std::time::Instant::now();
+    env.set_clock(Duration::from_secs(660), false);
+    let tick = env.tick("s", &instance);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(tick.code, baseline.code);
+    assert_eq!(tick.stdout, baseline.stdout);
+    assert!(!env.rows_of("session").iter().any(|r| r["name"] == "other"));
+    drop(held);
+}
+
+#[test]
+fn a_continues_link_appends_its_row_and_releases_the_path_without_a_rebuild() {
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    let elsewhere = env.dir("ws/other");
+    env.init("pred", &instance);
+    env.init("succ", &elsewhere);
+    settle();
+    env.rebuild();
+    assert!(env.rows_of("continues").is_empty());
+    let held = env.needed(&instance);
+    assert_eq!(held.code, 1);
+
+    env.ok(
+        &elsewhere,
+        &["session", "link", "succ", "--continues", "pred"],
+    );
+    let rows = env.rows_of("continues");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["holder"], "succ");
+    assert_eq!(rows[0]["peer"], "pred");
+
+    let run = env.needed(&instance);
+    assert!(run.notices().is_empty(), "{:?}", run.stderr);
+    assert_eq!(run.code, 0, "{}", run.line());
+    std::fs::remove_file(env.index()).unwrap();
+    assert_eq!(env.needed(&instance).code, 0);
+}
+
+#[test]
+fn a_store_with_no_index_gets_none_from_a_writer() {
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    let elsewhere = env.dir("ws/other");
+    env.init("pred", &instance);
+    env.init("succ", &elsewhere);
+    env.ok(
+        &elsewhere,
+        &["session", "link", "succ", "--continues", "pred"],
+    );
+    assert!(!env.index().exists());
+    assert!(!env.lock().exists());
 }
