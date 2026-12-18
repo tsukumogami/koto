@@ -1245,7 +1245,12 @@ impl Drop for LineageGuard {
 pub fn record_lineage(base: &Path, rows: &[LineageRow]) -> LineageGuard {
     let mut guard = hold_shared(base);
     let recorded = guard._lock.is_some() && append_lineage(base, rows).is_ok();
-    if !recorded && !rows.is_empty() && fs::symlink_metadata(base.join(INDEX_FILE)).is_ok() {
+    // A lock file with no index is a first build in progress, which may have
+    // read the holder before this write: it needs the touch as much as a
+    // present index does.
+    let indexed = fs::symlink_metadata(base.join(INDEX_FILE)).is_ok()
+        || fs::symlink_metadata(base.join(LOCK_FILE)).is_ok();
+    if !recorded && !rows.is_empty() && indexed {
         guard.unrecorded = rows
             .iter()
             .map(|r| match r {
