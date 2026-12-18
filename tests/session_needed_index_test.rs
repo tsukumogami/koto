@@ -947,8 +947,12 @@ fn an_oversized_damaged_or_missing_index_is_rebuilt_by_next() {
     env.set_clock(Duration::from_secs(660), false);
     env.tick("s", &instance);
     rebuilt(&env);
-    // Missing: no clock needed.
+    // Missing: a young clock holds the build back, as it does after a
+    // failed one; once the clock is expired the build runs.
     std::fs::remove_file(env.index()).unwrap();
+    env.tick("s", &instance);
+    assert!(!env.index().exists());
+    env.set_clock(Duration::from_secs(660), false);
     env.tick("s", &instance);
     rebuilt(&env);
 }
