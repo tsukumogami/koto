@@ -563,9 +563,13 @@ impl Probe {
         let probe = Probe { _dir: dir, root };
 
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        // The child's test-home guard keeps a preset HOME only when the
+        // marker names that same directory, so mark the probe's home as the
+        // one this run made.
         koto_command::scrub(&mut cmd)
             .current_dir(&probe.root)
             .env("HOME", probe.root.join("home"))
+            .env("KOTO_TEST_HOME", probe.root.join("home"))
             .env(PROBE, &probe.root)
             .env("CLAUDE_CODE_SESSION_ID", SESSION_ID)
             .env("KOTO_WORKFLOWS_DIR", probe.handoff())
