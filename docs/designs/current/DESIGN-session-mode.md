@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Planned
+status: Current
 problem: |
   koto keeps an anchor for every agent session but no mode, no record of a
   program's report that the owner is present, and no read that answers
@@ -38,7 +38,7 @@ decision_provenance: inline-resolved
 
 ## Status
 
-Planned
+Current
 
 ## Context and Problem Statement
 
