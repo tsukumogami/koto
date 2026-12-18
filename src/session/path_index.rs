@@ -46,7 +46,8 @@ use crate::session::validate::validate_session_id;
 /// The index file, in the sessions directory.
 pub const INDEX_FILE: &str = ".path-index.jsonl";
 
-/// The lock file coordinating the index's writers, refresh and rebuild.
+/// The lock file a rebuild takes exclusively. The writers and the refresh
+/// that take it shared arrive in later steps.
 pub const LOCK_FILE: &str = ".path-index.lock";
 
 /// The one format version this build reads and writes.
@@ -290,7 +291,9 @@ fn read_index(base: &Path) -> Result<Index, String> {
 
 /// Whether the filesystem holding `path` keeps ctime in the kernel: APFS,
 /// HFS+, ext2/3/4, XFS and Btrfs. Any other type, and a `statfs` that
-/// fails, is not trusted.
+/// fails, is not trusted. A debug build reads `KOTO_TEST_PATH_INDEX_FSTYPE`
+/// as the type name, so tests don't depend on what the temporary directory
+/// sits on; a release build compiles it out.
 #[cfg(unix)]
 fn fs_trusted(path: &Path) -> bool {
     #[cfg(debug_assertions)]

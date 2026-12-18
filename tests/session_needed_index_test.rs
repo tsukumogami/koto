@@ -167,10 +167,13 @@ impl Env {
     }
 
     fn init(&self, name: &str, at: &Path) {
-        self.ok(
-            at,
-            &["init", name, "--template", self.template.to_str().unwrap()],
-        );
+        self.init_with(name, at, &[]);
+    }
+
+    fn init_with(&self, name: &str, at: &Path, extra: &[&str]) {
+        let mut args = vec!["init", name, "--template", self.template.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        self.ok(at, &args);
     }
 
     fn finish(&self, name: &str, at: &Path) {
@@ -312,4 +315,25 @@ fn needed_leaves_the_index_and_the_sessions_directory_byte_identical() {
     let before = env.snapshot();
     env.needed(&instance);
     assert_eq!(before, env.snapshot());
+}
+
+/// A successor anchored outside the path releases it. The successor isn't a
+/// candidate (it is anchored elsewhere), so only the lineage closure over the
+/// index's continues rows brings it into the judged set.
+#[test]
+fn a_successor_outside_the_path_releases_it_through_the_index_too() {
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    let elsewhere = env.dir("ws/other");
+    env.init("v1", &instance);
+    env.init_with("v2", &elsewhere, &["--continues", "v1"]);
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+    env.rebuild();
+    let with_index = env.needed(&instance);
+    assert!(with_index.notices().is_empty(), "{:?}", with_index.stderr);
+    std::fs::remove_file(env.index()).unwrap();
+    let without = env.needed(&instance);
+    assert_eq!(without.code, 0, "{}", without.line());
+    assert_eq!(with_index.code, without.code);
+    assert_eq!(with_index.line(), without.line());
 }

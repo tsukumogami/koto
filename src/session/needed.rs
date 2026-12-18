@@ -164,6 +164,8 @@ pub fn needed_noted(
             )
         }
     };
+    // Anchors read for the index route are real header reads, so they stay
+    // valid if the call falls back to the full scan.
     let mut anchors: BTreeMap<String, Anchor> = BTreeMap::new();
     let (graph, notice) = match indexed_graph(base, &target, &mut anchors) {
         Ok(graph) => (graph, None),
