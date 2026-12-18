@@ -231,7 +231,27 @@ cost and parity checks, and the skills that teach agents to use it.
 
 ### Step 9: an agent guided by the koto skills declares its wait before it stops, and a template author marks waiting states
 
-With the koto-user, koto-author and koto-adhoc skills loaded, an agent ending its turn on a PR, a child or a need runs `koto wait set` last, an author writes a `wait:` marker, and the skill evals and the CLI guide show it.
+**Goal**: Close the docs-and-skills phase of DESIGN-declared-waits.md. Steps 1 to 8 landed the whole surface: `koto wait set|clear|show` (with `--harness-session <id>` and `--dialog-text <text | @file>`), the hidden `koto wait touch` the plugin's every-tool hook runs, item kinds `checks`, `session`, `need`, `event`, `time`, `task` and `next-instruction`, the read's `armed`/`reason`, `needs` with `blocking` and `dialog_tag`, `dialog_need`, the template `wait:` marker (`children: true`, `{{VAR}}`, `context:<key>`), the waited-by ring on a named session's terminal, and step 8's checks that the read stays local and fast (about 90 ms median on a 10,000-event debug session), that `koto_session_reader::waits::read` gives the command's JSON, and that a v0.55.0 log reads `none-declared` and v0.55.0 reads a log with wait events. koto-user documents some of this (it has the wake paragraph); koto-author documents the `wait:` marker; koto-adhoc says nothing about waits. This step makes the three skills, their evals and the CLI guide teach the whole surface, and fixes the documentation and naming drift the earlier steps left.
+
+**Acceptance Criteria**:
+
+- [ ] koto-user's SKILL.md (and references) tells an agent ending its turn on a PR, a child session or a need to run `koto wait set` as its LAST command before stopping (the declare-last rule: any later tool call ends the wait as activity), gives an item example for each of those three cases, and documents `koto wait clear`, `koto wait show` (with `--harness-session` and `--dialog-text`), the `armed`/`reason` values, `needs` with `blocking`, and `dialog_need`.
+- [ ] koto-author's SKILL.md and `references/template-format.md` document the `wait:` marker, including `children: true`, `{{VAR}}` and `context:<key>` targets, and that leaving the state ends the wait.
+- [ ] koto-adhoc's SKILL.md tells an agent running an ad-hoc decomposition to declare its wait last when it stops on children or a need.
+- [ ] Each of the three skills' `evals/evals.json` gains at least one eval whose assertion checks that the agent runs `koto wait set` as its last command (or writes a `wait:` marker, for koto-author); `scripts/run-evals.sh` results go in the PR description.
+- [ ] `docs/guides/cli-usage.md` has a `koto wait` section covering `set`, `clear` and `show` with both flags.
+- [ ] DESIGN-declared-waits.md is corrected where it drifted: the hook runs `koto wait touch` in the foreground, not the background; and it records that retention ignores `koto/links/waited-by/` links (waiting on a session doesn't keep it).
+- [ ] The hook's stamp write in `plugins/koto-skills/hooks/pre-tool-use-wait.sh` no longer follows a symlink planted at `<koto home>/waits/<id>.hook`, with a hook-suite case for it.
+- [ ] `scripts/ci/hook-smoke-test.sh` and `.claude/shirabe-extensions/work-on.md` no longer say the hook suite needs no build, where it does.
+- [ ] The stale test name `plugin_hook_file_registers_only_the_anchor_and_agent_hooks` in `tests/plugin_hooks_shape.rs` is renamed to say what it checks now.
+- [ ] `koto wait set` and `koto wait clear` no longer exit 3 after their write has landed: a failure after the write is reported without saying the write failed, with a test (carried from step 4).
+- [ ] `cargo test --test doc_names` passes: every `koto <verb>` and path the skills and guide name resolves.
+
+**Check**: `cargo test --test doc_names` and `cargo test --test plugin_hooks_shape` pass; `bash plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh` passes with the new symlink case; `scripts/run-evals.sh koto-user`, `koto-author` and `koto-adhoc` grade every eval, and the with-skill runs pass the new wait assertions.
+
+**Dependencies**: Step 8
+
+**Files**: `plugins/koto-skills/skills/koto-user/SKILL.md` and references, `plugins/koto-skills/skills/koto-author/SKILL.md`, `plugins/koto-skills/skills/koto-author/references/template-format.md`, `plugins/koto-skills/skills/koto-adhoc/SKILL.md`, each skill's `evals/evals.json`, `docs/guides/cli-usage.md`, `docs/designs/DESIGN-declared-waits.md`, `plugins/koto-skills/hooks/pre-tool-use-wait.sh`, `plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh`, `scripts/ci/hook-smoke-test.sh`, `.claude/shirabe-extensions/work-on.md`, `tests/plugin_hooks_shape.rs`, `src/cli/wait.rs` (set/clear exit path)
 
 ## Implementation Sequence
 
