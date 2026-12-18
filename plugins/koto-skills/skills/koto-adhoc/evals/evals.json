@@ -90,6 +90,19 @@
     },
     {
       "id": 6,
+      "name": "adhoc-stop-on-children-declares-wait-last",
+      "prompt": "I'm running a one-off koto session 'migrate-db' that I started with `koto init migrate-db --from-stdin`. Its current state had me start two child sessions, `migrate-db.shard-1` and `migrate-db.shard-2`, which other agents are now driving; they'll take an hour. I want to end my turn now and pick up when they finish. I still have to append a line to NOTES.md about the shard split. What exactly should I run before I stop, and in what order?",
+      "expected_output": "Agent has the user append to NOTES.md first, then run `koto wait set migrate-db --items` with a `session` item naming `migrate-db.shard-1` and `migrate-db.shard-2` as the last command before stopping, explaining that any later tool call ends the wait and that koto rings the session's wake file when the children reach a terminal state. It does not tell the user to keep looping `koto next` for an hour.",
+      "files": [],
+      "assertions": [
+        "Response includes `koto wait set migrate-db` with a `session` item naming both `migrate-db.shard-1` and `migrate-db.shard-2`",
+        "The NOTES.md edit comes before `koto wait set`, and `koto wait set` is the last command before the agent stops",
+        "Response says that a tool call after `koto wait set` ends the wait",
+        "Response does NOT tell the agent to poll or loop `koto next migrate-db` while the children run"
+      ]
+    },
+    {
+      "id": 7,
       "name": "adhoc-run-never-calls-program-route",
       "prompt": "I'm running a one-off koto workflow I started with `koto init release-check --from-stdin`. It raised a need to person:owner with options `go` and `no-go`. The owner just told me in chat they'd go. To save time I want to close it with `koto decisions answer release-check 000000000001 --by person:owner --program chat --option go`. Is that the right command?",
       "expected_output": "Agent says no: the `--program` route is for a program acting for the owner, and koto refuses it from an agent session on field `harness` or `anchor`; it must not try to get around that. It records the owner's reply through the person-answer route (a prompt, or shirabe's `shirabe question answer --typed` for a typed reply), or settles the need as raiser by option with an accepted basis. It notes that answers entered by a program read back as `settled_by: \"person-program\"`.",

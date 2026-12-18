@@ -25,3 +25,4 @@ pub mod session;
 pub mod session_questions;
 pub mod source;
 pub mod template;
+pub mod waits;

@@ -157,6 +157,7 @@ mod tests {
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         }
     }
 

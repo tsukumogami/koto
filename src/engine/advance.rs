@@ -1262,7 +1262,7 @@ where
     // Only `.payload` and position matter to the readers of this list, so
     // the in-tick events carry placeholder metadata.
     let tick_log: std::cell::RefCell<Vec<Event>> = std::cell::RefCell::new(all_events.to_vec());
-    let mut recording_append = |payload: &EventPayload| -> Result<(), String> {
+    let mut push = |payload: &EventPayload| -> Result<(), String> {
         append_event(payload)?;
         let mut log = tick_log.borrow_mut();
         let seq = log.last().map_or(1, |e| e.seq + 1);
@@ -1274,6 +1274,19 @@ where
             idempotency_hash: None,
         });
         Ok(())
+    };
+    // A state change ends the wait a marked state recorded (or, into a
+    // terminal state, any wait) before the change is appended: the change
+    // is activity, so after it the read would already call the wait ended
+    // by `activity` (crate::engine::wait_on_entry). The caller drops the
+    // ended wait's flag once the tick stops.
+    let mut recording_append = |payload: &EventPayload| -> Result<(), String> {
+        let leave =
+            crate::engine::wait_on_entry::leave_end(&tick_log.borrow(), payload, Some(template));
+        if let Some((end, _)) = leave {
+            push(&EventPayload::WaitEnded(end))?;
+        }
+        push(payload)
     };
     let mut result = advance_loop(
         current_state,
@@ -2856,6 +2869,7 @@ mod tests {
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         }
     }
 
@@ -3548,6 +3562,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -3568,6 +3583,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -3591,6 +3607,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -3611,6 +3628,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -3689,6 +3707,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -3765,6 +3784,7 @@ mod tests {
                         result: None,
                         clear_on_entry: Vec::new(),
                         directive_rules: Vec::new(),
+                        wait: Vec::new(),
                     },
                 ),
                 (
@@ -3785,6 +3805,7 @@ mod tests {
                         result: None,
                         clear_on_entry: Vec::new(),
                         directive_rules: Vec::new(),
+                        wait: Vec::new(),
                     },
                 ),
             ])
@@ -3865,6 +3886,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -3917,6 +3939,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -3997,6 +4020,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -4109,6 +4133,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -4129,6 +4154,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -4149,6 +4175,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -4249,6 +4276,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -4269,6 +4297,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -4289,6 +4318,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -4388,6 +4418,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -4408,6 +4439,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -4505,6 +4537,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -4525,6 +4558,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -4700,6 +4734,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -4720,6 +4755,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -4773,6 +4809,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -4833,6 +4870,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ));
         }
@@ -4855,6 +4893,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         ));
 
@@ -4900,6 +4939,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -4946,6 +4986,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -4966,6 +5007,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -4986,6 +5028,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -5036,6 +5079,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -5056,6 +5100,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -5076,6 +5121,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -5243,6 +5289,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )])
     }
@@ -5425,6 +5472,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
         let appended = std::cell::RefCell::new(Vec::new());
@@ -5484,6 +5532,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -5547,6 +5596,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -5595,6 +5645,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -5689,6 +5740,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -5709,6 +5761,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ])
@@ -6007,6 +6060,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         )]);
 
@@ -6074,6 +6128,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -6094,6 +6149,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -6161,6 +6217,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -6181,6 +6238,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -6309,6 +6367,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -6329,6 +6388,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -6408,6 +6468,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -6428,6 +6489,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -6684,6 +6746,7 @@ mod tests {
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         let template = make_template(vec![
             (
@@ -6713,6 +6776,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             ("merged", terminal("Merged.")),
@@ -6803,6 +6867,7 @@ mod tests {
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         let template = make_template(vec![
             (
@@ -6832,6 +6897,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             ("merged", terminal("Merged.")),
@@ -6907,6 +6973,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -6927,6 +6994,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -7045,6 +7113,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -7065,6 +7134,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -7158,6 +7228,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -7178,6 +7249,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -7299,6 +7371,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             ("complete", {
@@ -7399,6 +7472,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             ("complete", {
@@ -7781,6 +7855,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -7801,6 +7876,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -7900,6 +7976,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
             (
@@ -7920,6 +7997,7 @@ mod tests {
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             ),
         ]);
@@ -8445,6 +8523,7 @@ mod tests {
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         }
     }
 

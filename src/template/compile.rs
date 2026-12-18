@@ -107,6 +107,108 @@ struct SourceState {
     /// get their own coded error rather than serde's.
     #[serde(default)]
     directive_rules: Option<serde_yaml_ng::Value>,
+    /// What a session in this state waits for, recorded by the engine on
+    /// entry (DESIGN-declared-waits.md, Decision 3). An `Option` so an
+    /// explicit empty list can be refused rather than read as "not
+    /// declared".
+    #[serde(default)]
+    wait: Option<Vec<SourceWaitItem>>,
+}
+
+/// YAML front-matter view of one `wait:` item: its kind, every target field
+/// any kind takes, and the signal. Which fields a kind takes is checked in
+/// `compile` ([`crate::waits::validate::check_template_items`]); a field no
+/// kind takes is refused here.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceWaitItem {
+    #[serde(default)]
+    kind: Option<serde_json::Value>,
+    #[serde(default, rename = "ref")]
+    reference: Option<serde_json::Value>,
+    #[serde(default)]
+    checks: Option<serde_json::Value>,
+    #[serde(default)]
+    sessions: Option<serde_json::Value>,
+    #[serde(default)]
+    children: Option<serde_json::Value>,
+    #[serde(default)]
+    needs: Option<serde_json::Value>,
+    #[serde(default)]
+    event: Option<serde_json::Value>,
+    #[serde(default)]
+    at: Option<serde_json::Value>,
+    #[serde(default)]
+    task: Option<serde_json::Value>,
+    #[serde(default)]
+    signal: Option<serde_json::Value>,
+}
+
+impl SourceWaitItem {
+    /// The item as JSON, holding only the fields the source gave, in a fixed
+    /// order.
+    fn to_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        for (field, value) in [
+            ("kind", &self.kind),
+            ("ref", &self.reference),
+            ("checks", &self.checks),
+            ("sessions", &self.sessions),
+            ("children", &self.children),
+            ("needs", &self.needs),
+            ("event", &self.event),
+            ("at", &self.at),
+            ("task", &self.task),
+            ("signal", &self.signal),
+        ] {
+            if let Some(value) = value {
+                obj.insert(field.to_string(), value.clone());
+            }
+        }
+        serde_json::Value::Object(obj)
+    }
+}
+
+/// Lower a state's `wait:` items, refusing an empty list, a wait on a
+/// terminal state, and any item [`crate::waits::validate::check_template_items`]
+/// refuses. Every error names the state.
+fn compile_wait(
+    state_name: &str,
+    terminal: bool,
+    items: &Option<Vec<SourceWaitItem>>,
+) -> anyhow::Result<Vec<super::types::WaitItemSpec>> {
+    let Some(items) = items else {
+        return Ok(Vec::new());
+    };
+    let refuse = |what: String, remedy: &str| {
+        anyhow!(
+            "state {:?}: wait: {}\n  remedy: {}",
+            state_name,
+            what,
+            remedy
+        )
+    };
+    if items.is_empty() {
+        return Err(refuse(
+            "the list is empty".to_string(),
+            "list what the state waits for, or remove the field",
+        ));
+    }
+    if terminal {
+        return Err(refuse(
+            "a terminal state can't wait; reaching it ends the session's wait".to_string(),
+            "move the wait to the state before the terminal one",
+        ));
+    }
+    let value = serde_json::Value::Array(items.iter().map(SourceWaitItem::to_json).collect());
+    crate::waits::validate::check_template_items(&value).map_err(|e| {
+        refuse(
+            e,
+            "give each item a known kind and that kind's target fields \
+             (see the koto-author skill's template format)",
+        )
+    })?;
+    serde_json::from_value(value).map_err(|e| refuse(e.to_string(), "fix the item"))
 }
 
 /// YAML front-matter view of a `materialize_children` hook.
@@ -807,6 +909,8 @@ pub fn compile(source_path: &Path, strict: bool) -> anyhow::Result<CompiledTempl
             None => Vec::new(),
         };
 
+        let wait = compile_wait(state_name, source_state.terminal, &source_state.wait)?;
+
         compiled_states.insert(
             state_name.clone(),
             TemplateState {
@@ -825,6 +929,7 @@ pub fn compile(source_path: &Path, strict: bool) -> anyhow::Result<CompiledTempl
                 result: compiled_result,
                 clear_on_entry: source_state.clear_on_entry.clone().unwrap_or_default(),
                 directive_rules,
+                wait,
             },
         );
     }
@@ -3755,6 +3860,131 @@ Done.
     fn compile_src(src: &str) -> anyhow::Result<CompiledTemplate> {
         let f = write_temp(src);
         compile(f.path(), true)
+    }
+
+    // -----------------------------------------------------------------
+    // wait
+    // -----------------------------------------------------------------
+
+    /// A template whose `hold` state carries `wait` (YAML under `wait:`)
+    /// and whose terminal `done` carries `done_extra`.
+    fn wait_template(wait: &str, done_extra: &str) -> String {
+        format!(
+            r#"---
+name: waits
+version: "1.0"
+initial_state: hold
+states:
+  hold:
+    wait:
+{wait}    transitions:
+      - target: done
+  done:
+    terminal: true
+{done_extra}---
+
+## hold
+
+Hold.
+
+## done
+
+Done.
+"#
+        )
+    }
+
+    #[test]
+    fn wait_compiles_into_the_state_as_written() {
+        let t = compile_src(&wait_template(
+            "      - kind: session\n        children: true\n      \
+             - kind: checks\n        ref: \"{{PR}}\"\n        checks: [build]\n        \
+             signal: { kind: watcher, name: ci }\n",
+            "",
+        ))
+        .unwrap();
+        let wait = serde_json::to_value(&t.states["hold"].wait).unwrap();
+        assert_eq!(
+            wait,
+            serde_json::json!([
+                {"kind": "session", "children": true},
+                {"kind": "checks", "signal": {"kind": "watcher", "name": "ci"},
+                 "ref": "{{PR}}", "checks": ["build"]},
+            ])
+        );
+        assert!(t.states["done"].wait.is_empty());
+    }
+
+    #[test]
+    fn a_state_without_wait_serializes_no_wait_field() {
+        let t = compile_src(&wait_template("      - kind: next-instruction\n", "")).unwrap();
+        let json = serde_json::to_value(&t).unwrap();
+        assert!(json["states"]["done"].get("wait").is_none());
+        assert!(json["states"]["hold"].get("wait").is_some());
+    }
+
+    #[test]
+    fn a_bad_wait_item_fails_compile_naming_the_state() {
+        for (wait, says) in [
+            (
+                "      - kind: sesion\n        sessions: [a]\n",
+                "unknown kind",
+            ),
+            (
+                "      - kind: checks\n        checks: [build]\n",
+                "`ref` is missing",
+            ),
+            ("      - kind: event\n", "`event` is missing"),
+            (
+                "      - kind: event\n        event: e\n        at: x\n",
+                "`at` is not a field",
+            ),
+            ("      - checks: [build]\n", "`kind` is missing"),
+            ("      - kind: time\n        at: tomorrow\n", "RFC 3339"),
+            (
+                "      - kind: next-instruction\n      - kind: event\n        event: e\n",
+                "can't be combined",
+            ),
+        ] {
+            let err = compile_src(&wait_template(wait, ""))
+                .expect_err(wait)
+                .to_string();
+            assert!(err.contains("state \"hold\": wait:"), "{wait}: {err}");
+            assert!(err.contains(says), "{wait}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_wait_field_fails_compile_naming_the_state() {
+        let err = compile_src(&wait_template(
+            "      - kind: event\n        event: e\n        bogus: 1\n",
+            "",
+        ))
+        .expect_err("unknown field")
+        .to_string();
+        assert!(err.contains("states.hold.wait[0]"), "{err}");
+        assert!(err.contains("unknown field `bogus`"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_wait_or_one_on_a_terminal_state_is_refused() {
+        let err = compile_src(&wait_template("      []\n", ""))
+            .expect_err("empty")
+            .to_string();
+        assert!(
+            err.contains("state \"hold\": wait: the list is empty"),
+            "{err}"
+        );
+        let err = compile_src(&wait_template(
+            "      - kind: next-instruction\n",
+            "    wait:\n      - kind: next-instruction\n",
+        ))
+        .expect_err("terminal")
+        .to_string();
+        assert!(
+            err.contains("state \"done\": wait: a terminal state"),
+            "{err}"
+        );
     }
 
     // -----------------------------------------------------------------

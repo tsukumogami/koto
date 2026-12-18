@@ -557,16 +557,28 @@ fn write_rewound_event(
         to: target,
         rationale: None,
     };
+    // A wait the state being left recorded ends `transition` before the
+    // rewind is recorded, as for every other rewind
+    // (crate::engine::wait_on_entry).
+    crate::engine::wait_on_entry::end_before_leaving(
+        backend,
+        &snapshot.composed,
+        &payload,
+        child_template(snapshot.template_path.as_deref()).as_ref(),
+    )?;
     backend.append_event(&snapshot.composed, &payload, &now_iso8601())?;
     Ok(())
 }
 
+/// The child's compiled template on disk.
+fn child_template(template_path: Option<&str>) -> Option<CompiledTemplate> {
+    let bytes = std::fs::read(template_path?).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// Return the `initial_state` from the child's compiled template on disk.
 fn child_initial_state(template_path: Option<&str>) -> Option<String> {
-    let path = template_path?;
-    let bytes = std::fs::read(path).ok()?;
-    let compiled: CompiledTemplate = serde_json::from_slice(&bytes).ok()?;
-    Some(compiled.initial_state.clone())
+    child_template(template_path).map(|t| t.initial_state)
 }
 
 /// Delete-and-respawn a skip-marker child. Uses the CURRENT submission

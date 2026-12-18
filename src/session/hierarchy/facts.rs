@@ -38,7 +38,8 @@ const MAX_KOTO_DEPTH: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkFact {
     /// The kind's key component: `dispatched-by`, `held-by`, `closes`, or
-    /// one this build doesn't know, which still counts as an edge.
+    /// one this build doesn't know, which still counts as an edge. Never
+    /// `waited-by`, which joins no hierarchy.
     pub kind: String,
     /// The session the link names.
     pub peer: String,
@@ -309,6 +310,14 @@ pub(crate) fn link_file_names(
         .map(|b| (b.session, b.session_id)))
 }
 
+/// Whether `key` is a waited-by link, `koto/links/waited-by/<peer>`, which
+/// is never an edge.
+fn is_waited_by(key: &str) -> bool {
+    key.strip_prefix(LINKS_PREFIX)
+        .and_then(|rest| rest.strip_prefix(LinkKind::WaitedBy.as_str()))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// The predecessor a continues key names, when the key is
 /// `koto/links/continues/<peer>` with a session-name peer. A key of any
 /// other shape under the kind is read as an ordinary link key, whose
@@ -547,6 +556,12 @@ impl SessionFacts {
             }
         }
         for key in keys {
+            // A waited-by link only routes a wake (DESIGN-declared-waits.md,
+            // Decision 5): waiting on a session doesn't keep it, nor it the
+            // waiter, so it joins no hierarchy.
+            if is_waited_by(&key) {
+                continue;
+            }
             match continues_peer(&key) {
                 Some(peer) => {
                     let body = if unreadable.contains(&key) {

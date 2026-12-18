@@ -1433,6 +1433,40 @@ pub struct DispatcherCorrected {
     pub cause: String,
 }
 
+/// The event type `koto wait set` appends to the waiting session's own log
+/// when it records a wait (DESIGN-declared-waits.md, Decision 1).
+pub const WAIT_RECORDED: &str = "wait_recorded";
+
+/// The event type appended when koto or the engine ends a wait it knows
+/// about. An end caused by the session going back to work is never
+/// written: the read derives it (`crate::waits::is_activity`).
+pub const WAIT_ENDED: &str = "wait_ended";
+
+/// The payload of a [`WAIT_RECORDED`] event: one wait, in effect from this
+/// event until a [`WAIT_ENDED`] naming it or the session's next activity.
+/// Additive: an older build lands it in `Unknown`, and a payload this build
+/// can't parse does the same rather than failing the read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitRecorded {
+    /// The wait's identity, unique within the session.
+    pub wait_id: String,
+    pub source: crate::waits::WaitSource,
+    pub items: Vec<crate::waits::WaitItem>,
+    /// The harness session the waiting agent runs in, when koto knew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_session: Option<String>,
+    pub activity_hook: crate::waits::ActivityHook,
+}
+
+/// The payload of a [`WAIT_ENDED`] event. Additive, and degrades like
+/// [`WaitRecorded`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitEnded {
+    /// The wait this ends.
+    pub wait_id: String,
+    pub reason: crate::waits::WaitEndReason,
+}
+
 /// The payload of an [`ANCHOR_ACTIVITY`] event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorActivity {
@@ -2377,6 +2411,12 @@ pub enum EventPayload {
     /// an older build lands it in `Unknown`, and a payload this build can't
     /// parse does the same.
     StoreExceptionRecorded(StoreExceptionRecorded),
+    /// A wait recorded for this session. Additive: an older build lands it
+    /// in `Unknown`, and a payload this build can't parse does the same.
+    WaitRecorded(WaitRecorded),
+    /// A wait ended by koto or the engine. Additive, and degrades like
+    /// `wait_recorded`.
+    WaitEnded(WaitEnded),
     /// A `koto next` response printed a non-terminal state's directive.
     /// Appended after the response prints, on every such response.
     InstructionsDelivered {
@@ -2808,6 +2848,8 @@ impl EventPayload {
             EventPayload::EnvironmentRerecorded(_) => ENVIRONMENT_RERECORDED,
             EventPayload::CommandEnvOverride(_) => COMMAND_ENV_OVERRIDE,
             EventPayload::StoreExceptionRecorded(_) => STORE_EXCEPTION_RECORDED,
+            EventPayload::WaitRecorded(_) => WAIT_RECORDED,
+            EventPayload::WaitEnded(_) => WAIT_ENDED,
             EventPayload::InstructionsDelivered { .. } => "instructions_delivered",
             EventPayload::Unknown { .. } => "unknown",
         }
@@ -3557,6 +3599,20 @@ impl<'de> Deserialize<'de> for Event {
                     },
                 }
             }
+            WAIT_RECORDED => match serde_json::from_value::<WaitRecorded>(payload_val.clone()) {
+                Ok(w) => EventPayload::WaitRecorded(w),
+                Err(_) => EventPayload::Unknown {
+                    type_name: event_type.clone(),
+                    raw_payload: payload_val.clone(),
+                },
+            },
+            WAIT_ENDED => match serde_json::from_value::<WaitEnded>(payload_val.clone()) {
+                Ok(w) => EventPayload::WaitEnded(w),
+                Err(_) => EventPayload::Unknown {
+                    type_name: event_type.clone(),
+                    raw_payload: payload_val.clone(),
+                },
+            },
             "instructions_delivered" => {
                 let p: InstructionsDeliveredPayload = serde_json::from_value(payload_val.clone())
                     .map_err(serde::de::Error::custom)?;

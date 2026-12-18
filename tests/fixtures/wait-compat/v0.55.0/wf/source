@@ -1,0 +1,29 @@
+---
+name: wf
+version: "1.0"
+initial_state: work
+states:
+  work:
+    accepts:
+      verdict:
+        type: enum
+        values: [again, finish]
+        required: true
+    transitions:
+      - target: work
+        when:
+          verdict: again
+      - target: done
+        when:
+          verdict: finish
+  done:
+    terminal: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.

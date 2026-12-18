@@ -49,6 +49,7 @@ pub mod validate_feed;
 pub mod vars;
 #[cfg(test)]
 mod verb_walk;
+pub mod wait;
 pub mod workspace;
 pub mod workspace_read;
 mod write_contract;
@@ -489,6 +490,13 @@ pub enum Command {
     Owner {
         #[command(subcommand)]
         subcommand: OwnerSubcommand,
+    },
+
+    /// Declared waits: what a session is waiting for, and whether something
+    /// is armed to wake it
+    Wait {
+        #[command(subcommand)]
+        subcommand: wait::WaitCommand,
     },
 
     /// Finding dispute recording (moves nothing)
@@ -2965,6 +2973,18 @@ fn mark_write_target(command: &Command) {
 }
 
 fn run_command(app: App) -> Result<()> {
+    // `koto wait touch` takes its flag before anything can refuse it, the
+    // store guard below included, so a refused touch leaves no flag. With
+    // no flag there is nothing to end, and it returns before reading any
+    // store: the hook runs it on every koto call that isn't inert.
+    if let Command::Wait {
+        subcommand: wait::WaitCommand::Touch { harness_session },
+    } = &app.command
+    {
+        if !wait::take_touch_flag(harness_session) {
+            return Ok(());
+        }
+    }
     // Armed before anything else the command does, so the bound covers
     // all of it: connecting and name resolution, the sync pull, the locate
     // lookup and every bucket read, with or without `--workspace`.
@@ -4549,6 +4569,10 @@ fn run_command(app: App) -> Result<()> {
             let backend = build_backend()?;
             disputes::handle(&backend, subcommand)
         }
+        Command::Wait { subcommand } => {
+            let backend = build_backend()?;
+            wait::handle(&backend, subcommand)
+        }
         Command::Owner {
             subcommand: OwnerSubcommand::Trust(args),
         } => owner::handle(args),
@@ -5295,6 +5319,26 @@ fn handle_rewind(
         to: prev_state.clone(),
         rationale,
     };
+
+    // A wait the state being rewound out of recorded ends `transition`
+    // before the rewind is recorded (crate::engine::wait_on_entry).
+    let rewind_template = crate::engine::persistence::derive_machine_state(
+        &header,
+        &events,
+        &backend.session_dir(name),
+    )
+    .and_then(|m| load_compiled_template(&m.template_path).ok());
+    if let Err(e) = crate::engine::wait_on_entry::end_before_leaving(
+        backend,
+        name,
+        &rewind_payload,
+        rewind_template.as_ref(),
+    ) {
+        exit_with_error(serde_json::json!({
+            "error": e.to_string(),
+            "command": "rewind"
+        }));
+    }
 
     if let Err(e) = backend.append_event(name, &rewind_payload, &now_iso8601()) {
         exit_with_error(serde_json::json!({
@@ -6236,6 +6280,13 @@ fn finish_terminal_tick(
             failure_reason,
         );
         defer_for_parent = matches!(append_result, ChildCompletedAppend::AppendFailed);
+    }
+
+    // Once per arrival, after the parent's notice: ring every session whose
+    // wait still names this one (DESIGN-declared-waits.md, Decision 5). A
+    // ring never fails the tick.
+    if arrival {
+        wait::ring_waiters(backend, context_store, name);
     }
 
     // The terminal record and the parent's notice are journaled. Send the
@@ -8574,6 +8625,22 @@ fn handle_next(
         // Captured so the in-memory event built below (for the delivery
         // predicate) carries the same timestamp actually persisted,
         // rather than a second, slightly later `now_iso8601()` call.
+        // A wait the state being left recorded ends before the move is
+        // recorded (crate::engine::wait_on_entry).
+        if let Err(e) = crate::engine::wait_on_entry::end_before_leaving(
+            backend,
+            &name,
+            &payload(None),
+            Some(&compiled),
+        ) {
+            let ne = NextError {
+                code: NextErrorCode::PersistenceError,
+                message: e.to_string(),
+                details: vec![],
+            };
+            let json = serde_json::json!({"error": ne});
+            exit_with_error_code(json, ne.code.exit_code());
+        }
         let directed_ts = now_iso8601();
         let appended = match &gate_pass {
             None => backend
@@ -8870,6 +8937,16 @@ fn handle_next(
                 // uses. No gate ran on this path, so there are no check
                 // deliveries to put ahead of them. Recorded before the
                 // print, as the natural path explains.
+                settle_wait(
+                    backend,
+                    context_store,
+                    &name,
+                    &compiled,
+                    target,
+                    events.last().map(|e| e.seq).unwrap_or(0),
+                    &variables,
+                    &overlay,
+                );
                 append_rule_deliveries(
                     backend,
                     &name,
@@ -10726,6 +10803,19 @@ fn handle_next(
                 crate::decisions::questions::report(backend, &name),
             );
 
+            // The session's wait where the tick stopped: a marked state's
+            // wait recorded, or any wait ended at a terminal state. After
+            // the batch scheduler, so `children: true` sees what it spawned.
+            settle_wait(
+                backend,
+                context_store,
+                &name,
+                &compiled,
+                final_state,
+                pre_advance_seq,
+                &variables,
+                &overlay,
+            );
             let printed = serde_json::to_string(&serde_json::Value::Object(envelope))?;
             // Each rule handed back is recorded before the print, as the
             // delivery below is. The record holds no text. A command
@@ -10820,6 +10910,34 @@ fn handle_next(
             let json = serde_json::json!({"error": err});
             exit_with_error_code(json, err.code.exit_code());
         }
+    }
+}
+
+/// Settle the session's wait where a `koto next` stopped, in `state`
+/// ([`crate::engine::wait_on_entry::settle`]), resolving `{{VAR}}` as the
+/// directive does. A failure is a warning: the tick has already happened.
+#[allow(clippy::too_many_arguments)]
+fn settle_wait(
+    backend: &Backend,
+    context_store: &dyn ContextStore,
+    name: &str,
+    compiled: &CompiledTemplate,
+    state: &str,
+    since_seq: u64,
+    variables: &crate::engine::substitute::Variables,
+    overlay: &crate::engine::substitute::VariableOverlay,
+) {
+    let substitute = |s: &str| variables.substitute_with(s, overlay);
+    if let Err(e) = crate::engine::wait_on_entry::settle(
+        backend,
+        context_store,
+        name,
+        compiled,
+        state,
+        since_seq,
+        &substitute,
+    ) {
+        eprintln!("warning: the session's wait was not settled: {e}");
     }
 }
 

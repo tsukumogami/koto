@@ -2440,6 +2440,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         states.insert(
@@ -2460,6 +2461,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         CompiledTemplate {
@@ -2840,6 +2842,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         assert!(
@@ -3007,6 +3010,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         let state = t.states.get_mut("start").unwrap();
@@ -3076,6 +3080,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         let state = t.states.get_mut("start").unwrap();
@@ -3135,6 +3140,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         let state = t.states.get_mut("start").unwrap();
@@ -3192,6 +3198,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         let state = t.states.get_mut("start").unwrap();
@@ -4832,6 +4839,7 @@ command: "./check.sh"
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         t
@@ -5012,6 +5020,7 @@ command: "./check.sh"
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         let err = t.validate(true).unwrap_err();
@@ -5147,6 +5156,7 @@ command: "./check.sh"
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         let err = t.validate(true).unwrap_err();
@@ -5541,6 +5551,7 @@ command: "./check.sh"
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         let done = TemplateState {
             directive: "Done.".to_string(),
@@ -5558,6 +5569,7 @@ command: "./check.sh"
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         let mut states = BTreeMap::new();
         states.insert("plan".to_string(), plan);
@@ -5737,6 +5749,7 @@ command: "./check.sh"
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         t.states.insert("plan2".to_string(), plan2);
         let err = t.validate(true).unwrap_err();
@@ -5866,6 +5879,7 @@ command: "./check.sh"
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         t.states.insert("blocked".to_string(), blocked);
         let warnings = t.collect_materialize_children_warnings();
@@ -5897,6 +5911,7 @@ command: "./check.sh"
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         t.states.insert("failed".to_string(), failed);
         let warnings = t.collect_materialize_children_warnings();
@@ -5972,6 +5987,7 @@ command: "./check.sh"
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         t.states.insert("failed".to_string(), failed);
         let warnings = t.collect_materialize_children_warnings();
@@ -6012,6 +6028,7 @@ command: "./check.sh"
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         t.states.insert("failed".to_string(), failed);
         let warnings = t.collect_materialize_children_warnings();
@@ -6045,6 +6062,7 @@ command: "./check.sh"
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         t.states.insert("failed".to_string(), failed);
         for (name, assign) in ["a", "b"].iter().zip(assigns) {
@@ -6074,6 +6092,7 @@ command: "./check.sh"
                     result: None,
                     clear_on_entry: Vec::new(),
                     directive_rules: Vec::new(),
+                    wait: Vec::new(),
                 },
             );
         }

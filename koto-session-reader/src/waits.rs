@@ -1,0 +1,1400 @@
+//! Declared waits: what a session is waiting on, read from its own log
+//! (DESIGN-declared-waits.md, Decision 1).
+//!
+//! A wait is recorded as a `wait_recorded` event on the waiting session's
+//! log. Ends koto or the engine knows about are `wait_ended` events with a
+//! reason. An end caused by the session going back to work is never
+//! written: the read derives it, reason `activity`, at the first
+//! activity-class event after the record ([`is_activity`]). Deriving it
+//! means no write path in koto has to remember to end a wait, and the end
+//! can't disagree with the log.
+//!
+//! Everything here is a pure function of the events it is given, so the
+//! read gives the same answer in koto, in a dashboard and in any other
+//! reader of the store.
+//!
+//! A reader that can't get an answer (no such session, a log it can't
+//! parse) must say so rather than print an answer-shaped document; a
+//! [`WaitRead`] is only ever built from a log that was read whole.
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::types::{Event, EventPayload};
+
+/// The version of the read's JSON shape, printed as `v`.
+pub const READ_VERSION: u32 = 1;
+
+/// The context namespace koto keeps for its own bookkeeping. A write under
+/// it is not the session working, so it ends no wait.
+const KOTO_CONTEXT_PREFIX: &str = "koto/";
+
+/// What one item of a wait waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaitItemKind {
+    /// A pull request's or commit's checks.
+    Checks,
+    /// Other koto sessions reaching their end.
+    Session,
+    /// Typed needs this session raised being answered.
+    Need,
+    /// An event outside koto, named in one line.
+    Event,
+    /// A point in time.
+    Time,
+    /// A harness task finishing.
+    Task,
+    /// The owner's next instruction; alone in its wait.
+    NextInstruction,
+}
+
+/// What is armed to wake the session when an item is met.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum WaitSignal {
+    /// A harness background task, by its id.
+    Task { id: String },
+    /// A scheduled wake-up.
+    Schedule,
+    /// A named watcher.
+    Watcher { name: String },
+}
+
+/// One item of a wait: its kind, the fields naming its target (`ref` and
+/// `checks` for a `checks` item, and so on), and the signal armed for it.
+///
+/// The target fields are kept as given, so an item reads back exactly as it
+/// was declared.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitItem {
+    pub kind: WaitItemKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<WaitSignal>,
+    #[serde(flatten)]
+    pub target: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Where a wait came from: declared by the agent with `koto wait set`, or
+/// recorded by the engine for a template state carrying a `wait:` marker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaitSource {
+    Declared,
+    State(String),
+}
+
+/// Whether the harness's tool-call hook was seen running for the session
+/// that recorded the wait. A reader treats an `unseen` wait as "can't tell"
+/// for `armed`: nothing is known to end it when the session works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActivityHook {
+    Seen,
+    Unseen,
+}
+
+/// Why a wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaitEndReason {
+    /// A new wait was recorded while this one was in effect.
+    Replaced,
+    /// `koto wait clear`.
+    Cleared,
+    /// The session left the marked state the wait came from.
+    Transition,
+    /// The session reached a terminal state.
+    SessionEnded,
+    /// The session went back to work.
+    Activity,
+}
+
+/// Whether `event` is the session working: an event a session appends to
+/// its own log when it does something, which ends any wait in effect.
+///
+/// An allowlist, so it fails closed: a new event type ends no wait until it
+/// is added here. Not activity: events others write into this log (a
+/// child's completion, request-leg and audit events), reads and directive
+/// deliveries (what a `koto next` that only looks writes), the wait events
+/// themselves, and context writes under koto's own `koto/` namespace.
+pub fn is_activity(event: &Event) -> bool {
+    match &event.payload {
+        EventPayload::EvidenceSubmitted { .. }
+        | EventPayload::Transitioned { .. }
+        | EventPayload::DirectedTransition { .. } => true,
+        EventPayload::ContextAdded { key, .. } => !key.starts_with(KOTO_CONTEXT_PREFIX),
+        _ => false,
+    }
+}
+
+/// How a wait ended, as the read reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitEnd {
+    /// The timestamp of the event that ended it: the `wait_ended` event, or
+    /// the activity-class event the end was derived from.
+    pub at: String,
+    pub reason: WaitEndReason,
+}
+
+/// The most recent wait a session recorded, and its end if it has one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurrentWait<'e> {
+    /// The `wait_recorded` event's sequence number.
+    pub seq: u64,
+    /// The `wait_recorded` event's timestamp.
+    pub recorded_at: &'e str,
+    pub record: &'e crate::engine::types::WaitRecorded,
+    /// `None` while the wait is in effect.
+    pub ended: Option<WaitEnd>,
+}
+
+impl CurrentWait<'_> {
+    /// Whether the wait is still in effect.
+    pub fn in_effect(&self) -> bool {
+        self.ended.is_none()
+    }
+}
+
+/// The most recent wait in `events`, with its end: the first `wait_ended`
+/// naming it or the first activity-class event after its record, whichever
+/// comes first in the log. `None` when the session never recorded one.
+pub fn current_wait(events: &[Event]) -> Option<CurrentWait<'_>> {
+    let (index, event, record) = events.iter().enumerate().rev().find_map(|(i, e)| {
+        if let EventPayload::WaitRecorded(r) = &e.payload {
+            Some((i, e, r))
+        } else {
+            None
+        }
+    })?;
+    let ended = events[index + 1..].iter().find_map(|e| match &e.payload {
+        EventPayload::WaitEnded(end) if end.wait_id == record.wait_id => Some(WaitEnd {
+            at: e.timestamp.clone(),
+            reason: end.reason,
+        }),
+        _ if is_activity(e) => Some(WaitEnd {
+            at: e.timestamp.clone(),
+            reason: WaitEndReason::Activity,
+        }),
+        _ => None,
+    });
+    Some(CurrentWait {
+        seq: event.seq,
+        recorded_at: &event.timestamp,
+        record,
+        ended,
+    })
+}
+
+/// Whether an item is met (PRD R5). `session`, `need` and `time` items read
+/// `true` or `false` from koto's records and clock; every other kind, and
+/// any item koto can't settle from what it can read, reads `unknown`, which
+/// counts as unmet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Met {
+    Yes,
+    No,
+    Unknown,
+}
+
+impl Serialize for Met {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Met::Yes => s.serialize_bool(true),
+            Met::No => s.serialize_bool(false),
+            Met::Unknown => s.serialize_str("unknown"),
+        }
+    }
+}
+
+/// Why the read says the session is armed or not (PRD R9). Armed reasons
+/// come first, in the order that breaks a tie between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArmedReason {
+    Koto,
+    Task,
+    Schedule,
+    Watcher,
+    Owner,
+    NoneDeclared,
+    NoSignal,
+    AllMet,
+}
+
+impl ArmedReason {
+    /// Whether this reason means something is armed to wake the session.
+    pub fn armed(self) -> bool {
+        matches!(
+            self,
+            ArmedReason::Koto
+                | ArmedReason::Task
+                | ArmedReason::Schedule
+                | ArmedReason::Watcher
+                | ArmedReason::Owner
+        )
+    }
+}
+
+/// Why an item reads `met` as it does, when the value alone would mislead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MetNote {
+    /// A `session` item reads met because a session it names is gone from
+    /// the store: koto cleans up only sessions that ended, so a session the
+    /// wait named and the store no longer holds has ended.
+    Gone,
+}
+
+/// One item as the read shows it: the item as declared, plus `met`, and a
+/// `note` when one applies.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReadItem {
+    #[serde(flatten)]
+    pub item: WaitItem,
+    pub met: Met,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<MetNote>,
+}
+
+/// An open typed need the read session raised, as the store reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenNeed {
+    pub identity: String,
+    pub need_kind: String,
+}
+
+/// One open typed need as the read shows it (PRD R12).
+///
+/// `blocking` is computed, never stored (PRD R10, R11): a need blocks
+/// exactly while the wait in effect names it in a `need` item. A wait that
+/// stops naming it, or ends for any reason, `activity` included, leaves it
+/// non-blocking. On a wait whose `activity_hook` is `unseen`, a reader
+/// treats `blocking` as "can't tell" (R32), as it does `armed`: nothing is
+/// known to end the wait when the session goes back to work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadNeed {
+    pub identity: String,
+    pub need_kind: String,
+    pub blocking: bool,
+    /// `[need <identity>]`, the string a dialog carries to say which need
+    /// it asks about.
+    pub dialog_tag: String,
+}
+
+/// The tag a dialog carries for need `identity`.
+pub fn dialog_tag(identity: &str) -> String {
+    format!("[need {identity}]")
+}
+
+/// The wait as the read shows it. It stays in the read after it ends, with
+/// `ended_at` and `ended_reason` set, so a reader can tell a wait that is
+/// over from one never declared.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReadWait {
+    pub id: String,
+    pub source: WaitSource,
+    pub recorded_at: String,
+    /// The harness session the wait was recorded in, `null` when koto
+    /// didn't know it.
+    pub harness_session: Option<String>,
+    pub activity_hook: ActivityHook,
+    pub items: Vec<ReadItem>,
+    pub ended_at: Option<String>,
+    pub ended_reason: Option<WaitEndReason>,
+}
+
+/// The read of one session's wait, printed by `koto wait show --format v1`.
+///
+/// `armed` and `reason` are at the top level so they sit in the same place
+/// whether a wait exists or not. `wait` is `null` only when the session
+/// never recorded one.
+///
+/// A reader treats a wait whose `activity_hook` is `unseen` as "can't tell"
+/// for `armed`, never as a trusted armed stop.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WaitRead {
+    pub v: u32,
+    pub session: String,
+    pub armed: bool,
+    pub reason: ArmedReason,
+    pub wait: Option<ReadWait>,
+    /// Every open typed need the session raised, each marked blocking or
+    /// not; empty when it raised none.
+    pub needs: Vec<ReadNeed>,
+    /// Set only when the caller gave dialog text ([`dialog_need`]): the
+    /// identity of the blocking need whose tag the text carries, or `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialog_need: Option<Option<String>>,
+}
+
+/// The need a dialog's `text` is about: the first of `needs` that is
+/// blocking and whose [`dialog_tag`] appears in the text. A non-blocking
+/// need's tag, or a tag of a need not in `needs` (another session's), binds
+/// nothing. The text is only searched for the tags.
+pub fn dialog_need(needs: &[ReadNeed], text: &str) -> Option<String> {
+    needs
+        .iter()
+        .find(|n| n.blocking && text.contains(&n.dialog_tag))
+        .map(|n| n.identity.clone())
+}
+
+/// The armed reason of a wait in effect whose items read `met` as given,
+/// by PRD R9's table: the first armed reason in table order that an unmet
+/// item gives, else `all-met` when every item is met, else `no-signal`.
+pub fn armed_reason(items: &[ReadItem]) -> ArmedReason {
+    let mut best: Option<ArmedReason> = None;
+    let mut consider = |r: ArmedReason| {
+        if best.is_none_or(|b| r < b) {
+            best = Some(r);
+        }
+    };
+    for read in items {
+        let item = &read.item;
+        if item.kind == WaitItemKind::NextInstruction {
+            consider(ArmedReason::Owner);
+        }
+        if read.met == Met::Yes {
+            continue;
+        }
+        match item.kind {
+            // A session or need whose standing can't be read arms nothing:
+            // koto can't be counted on to see it end or be answered.
+            WaitItemKind::Session | WaitItemKind::Need if read.met == Met::No => {
+                consider(ArmedReason::Koto)
+            }
+            WaitItemKind::Task => consider(ArmedReason::Task),
+            _ => {}
+        }
+        match &item.signal {
+            Some(WaitSignal::Task { .. }) => consider(ArmedReason::Task),
+            Some(WaitSignal::Schedule) => consider(ArmedReason::Schedule),
+            Some(WaitSignal::Watcher { .. }) => consider(ArmedReason::Watcher),
+            None => {}
+        }
+    }
+    match best {
+        Some(reason) => reason,
+        None if items.iter().all(|i| i.met == Met::Yes) => ArmedReason::AllMet,
+        None => ArmedReason::NoSignal,
+    }
+}
+
+/// Where a session a wait names stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStanding {
+    /// It reached a terminal state.
+    Terminal,
+    /// It is in the store and hasn't ended.
+    Live,
+    /// The store was read and no longer holds it. A wait only names a
+    /// session that existed when it was recorded, and koto removes only
+    /// sessions that ended, so a gone session has ended.
+    Gone,
+    /// The caller can't tell: the store couldn't be read, or it can't tell
+    /// gone from unreadable.
+    Unknown,
+}
+
+/// What the read asks the caller about the sessions and needs a wait names
+/// and the needs the session raised. The caller implements it over its
+/// store, so this crate stays read-only and the read stays a pure function
+/// of the log, these answers and the time it is given.
+pub trait Lookups {
+    /// Where session `name` stands.
+    fn session_standing(&self, name: &str) -> SessionStanding;
+    /// Whether need `identity` is still open; `None` when the caller can't
+    /// resolve it.
+    fn need_open(&self, identity: &str) -> Option<bool>;
+    /// The open typed needs the read session raised; `None` when the caller
+    /// can't resolve them, which makes the read refuse ([`NeedsUnresolved`]).
+    fn open_needs(&self) -> Option<Vec<OpenNeed>>;
+}
+
+/// Lookups that can't tell anything about a session or need a wait names:
+/// every `session` and `need` item reads `unknown`. It reports no open
+/// needs, so it suits only a read with no session behind it.
+pub struct NoLookups;
+
+impl Lookups for NoLookups {
+    fn session_standing(&self, _name: &str) -> SessionStanding {
+        SessionStanding::Unknown
+    }
+    fn need_open(&self, _identity: &str) -> Option<bool> {
+        None
+    }
+    fn open_needs(&self) -> Option<Vec<OpenNeed>> {
+        Some(Vec::new())
+    }
+}
+
+/// The read couldn't list the session's open needs, so it gives no answer
+/// rather than an empty `needs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeedsUnresolved;
+
+/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`)
+/// to milliseconds since the Unix epoch. `None` for anything else, a date
+/// that doesn't exist included.
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    let num = |from: usize, len: usize| -> Option<i64> {
+        let digits = b.get(from..from + len)?;
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(
+            digits
+                .iter()
+                .fold(0i64, |n, d| n * 10 + i64::from(d - b'0')),
+        )
+    };
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    if !(at(4, b'-')
+        && at(7, b'-')
+        && (at(10, b'T') || at(10, b't'))
+        && at(13, b':')
+        && at(16, b':'))
+    {
+        return None;
+    }
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let mut i = 19;
+    let mut millis = 0i64;
+    if at(i, b'.') {
+        i += 1;
+        let start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let frac = &s[start..i.min(start + 3)];
+        millis = frac.parse::<i64>().ok()? * 10i64.pow(3 - frac.len() as u32);
+    }
+    let offset_minutes = match b.get(i) {
+        Some(b'Z' | b'z') if i + 1 == b.len() => 0,
+        Some(sign @ (b'+' | b'-')) if i + 6 == b.len() && at(i + 3, b':') => {
+            let (h, m) = (num(i + 1, 2)?, num(i + 4, 2)?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            if *sign == b'+' {
+                h * 60 + m
+            } else {
+                -(h * 60 + m)
+            }
+        }
+        _ => return None,
+    };
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
+    Some(secs * 1_000 + millis)
+}
+
+/// `true` when every answer is `true`, `false` when any is `false`, and
+/// `unknown` when none is `false` but one can't be told or there are none.
+fn all_of(answers: impl Iterator<Item = Option<bool>>) -> Met {
+    let mut met = Met::Yes;
+    let mut any = false;
+    for answer in answers {
+        any = true;
+        match answer {
+            Some(true) => {}
+            Some(false) => return Met::No,
+            None => met = Met::Unknown,
+        }
+    }
+    if any {
+        met
+    } else {
+        Met::Unknown
+    }
+}
+
+/// The strings of the array field `field` of `item`'s target; a value that
+/// isn't a string reads as one that can't be told.
+fn names<'i>(item: &'i WaitItem, field: &str) -> Vec<Option<&'i str>> {
+    match item.target.get(field) {
+        Some(serde_json::Value::Array(values)) => values.iter().map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `item` is met, by R5: a `session` item when every session it
+/// names is terminal or gone, a `need` item when every need it names is no
+/// longer open, a `time` item when its `at` has passed `now_ms`. Every
+/// other kind reads `unknown`.
+pub fn item_met(item: &WaitItem, lookups: &dyn Lookups, now_ms: i64) -> Met {
+    item_read(item, lookups, now_ms).0
+}
+
+/// [`item_met`], with the note the read shows beside it: `gone` when a
+/// `session` item is met and a session it names is gone.
+pub fn item_read(item: &WaitItem, lookups: &dyn Lookups, now_ms: i64) -> (Met, Option<MetNote>) {
+    match item.kind {
+        WaitItemKind::Session => session_item_read(item, lookups),
+        WaitItemKind::Need => (
+            all_of(
+                names(item, "needs")
+                    .into_iter()
+                    .map(|n| n.and_then(|n| lookups.need_open(n)).map(|open| !open)),
+            ),
+            None,
+        ),
+        WaitItemKind::Time => match item
+            .target
+            .get("at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_rfc3339)
+        {
+            Some(at) if at <= now_ms => (Met::Yes, None),
+            Some(_) => (Met::No, None),
+            None => (Met::Unknown, None),
+        },
+        _ => (Met::Unknown, None),
+    }
+}
+
+/// A `session` item's `met` and note: met when every named session is
+/// terminal or gone, noted `gone` when one of them is gone.
+fn session_item_read(item: &WaitItem, lookups: &dyn Lookups) -> (Met, Option<MetNote>) {
+    let standings: Vec<SessionStanding> = names(item, "sessions")
+        .into_iter()
+        .map(|n| n.map_or(SessionStanding::Unknown, |n| lookups.session_standing(n)))
+        .collect();
+    let met = all_of(standings.iter().map(|s| match s {
+        SessionStanding::Terminal | SessionStanding::Gone => Some(true),
+        SessionStanding::Live => Some(false),
+        SessionStanding::Unknown => None,
+    }));
+    let gone = met == Met::Yes && standings.contains(&SessionStanding::Gone);
+    (met, gone.then_some(MetNote::Gone))
+}
+
+/// The identities the `need` items of `wait` name.
+fn named_needs<'e>(wait: &CurrentWait<'e>) -> Vec<&'e str> {
+    wait.record
+        .items
+        .iter()
+        .filter(|it| it.kind == WaitItemKind::Need)
+        .flat_map(|it| names(it, "needs"))
+        .flatten()
+        .collect()
+}
+
+/// `open`, each marked blocking when `current` is in effect and names it in
+/// a `need` item.
+pub fn mark_needs(current: Option<&CurrentWait<'_>>, open: Vec<OpenNeed>) -> Vec<ReadNeed> {
+    let named = current
+        .filter(|c| c.in_effect())
+        .map(named_needs)
+        .unwrap_or_default();
+    open.into_iter()
+        .map(|n| ReadNeed {
+            blocking: named.contains(&n.identity.as_str()),
+            dialog_tag: dialog_tag(&n.identity),
+            identity: n.identity,
+            need_kind: n.need_kind,
+        })
+        .collect()
+}
+
+/// `now` as milliseconds since the Unix epoch; a time before it reads as
+/// the epoch.
+fn millis_since_epoch(now: std::time::SystemTime) -> i64 {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Read `session`'s wait from its whole log, asking `lookups` about the
+/// sessions and needs its items name and the needs the session raised, and
+/// comparing `time` items to `now`. `dialog_need` is left unset.
+pub fn read(
+    session: &str,
+    events: &[Event],
+    lookups: &dyn Lookups,
+    now: std::time::SystemTime,
+) -> Result<WaitRead, NeedsUnresolved> {
+    let open = lookups.open_needs().ok_or(NeedsUnresolved)?;
+    let current = current_wait(events);
+    let needs = mark_needs(current.as_ref(), open);
+    let Some(current) = current else {
+        return Ok(WaitRead {
+            v: READ_VERSION,
+            session: session.to_string(),
+            armed: false,
+            reason: ArmedReason::NoneDeclared,
+            wait: None,
+            needs,
+            dialog_need: None,
+        });
+    };
+    let now_ms = millis_since_epoch(now);
+    let items: Vec<ReadItem> = current
+        .record
+        .items
+        .iter()
+        .map(|item| {
+            let (met, note) = item_read(item, lookups, now_ms);
+            ReadItem {
+                item: item.clone(),
+                met,
+                note,
+            }
+        })
+        .collect();
+    let reason = if current.in_effect() {
+        armed_reason(&items)
+    } else {
+        ArmedReason::NoneDeclared
+    };
+    let (ended_at, ended_reason) = match &current.ended {
+        Some(end) => (Some(end.at.clone()), Some(end.reason)),
+        None => (None, None),
+    };
+    Ok(WaitRead {
+        v: READ_VERSION,
+        session: session.to_string(),
+        armed: reason.armed(),
+        reason,
+        needs,
+        dialog_need: None,
+        wait: Some(ReadWait {
+            id: current.record.wait_id.clone(),
+            source: current.record.source.clone(),
+            recorded_at: current.recorded_at.to_string(),
+            harness_session: current.record.harness_session.clone(),
+            activity_hook: current.record.activity_hook,
+            items,
+            ended_at,
+            ended_reason,
+        }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::types::{WaitEnded, WaitRecorded, WAIT_ENDED, WAIT_RECORDED};
+
+    fn event(seq: u64, payload: EventPayload) -> Event {
+        Event {
+            seq,
+            timestamp: format!("2026-12-17T20:40:{seq:02}Z"),
+            event_type: payload.type_name().to_string(),
+            payload,
+            idempotency_hash: None,
+        }
+    }
+
+    fn checks_item() -> WaitItem {
+        serde_json::from_value(serde_json::json!({
+            "kind": "checks", "ref": "0123abc", "checks": ["build"],
+            "signal": {"kind": "task", "id": "b7"}
+        }))
+        .unwrap()
+    }
+
+    fn recorded(id: &str, items: Vec<WaitItem>) -> EventPayload {
+        EventPayload::WaitRecorded(WaitRecorded {
+            wait_id: id.to_string(),
+            source: WaitSource::Declared,
+            items,
+            harness_session: None,
+            activity_hook: ActivityHook::Unseen,
+        })
+    }
+
+    fn ended(id: &str, reason: WaitEndReason) -> EventPayload {
+        EventPayload::WaitEnded(WaitEnded {
+            wait_id: id.to_string(),
+            reason,
+        })
+    }
+
+    /// A payload parsed from its log form, so a test names only the
+    /// fields it cares about.
+    fn parsed(ty: &str, payload: serde_json::Value) -> EventPayload {
+        let line = serde_json::json!({"seq": 1, "timestamp": "t", "type": ty, "payload": payload});
+        serde_json::from_value::<Event>(line).unwrap().payload
+    }
+
+    fn evidence() -> EventPayload {
+        parsed(
+            "evidence_submitted",
+            serde_json::json!({"state": "work", "fields": {"verdict": "again"}}),
+        )
+    }
+
+    fn context(key: &str) -> EventPayload {
+        EventPayload::ContextAdded {
+            key: key.into(),
+            hash: "h".into(),
+            size: 1,
+            writer: None,
+        }
+    }
+
+    #[test]
+    fn a_log_with_no_wait_reads_none_declared() {
+        let r = read(
+            "wf",
+            &[event(1, evidence())],
+            &NoLookups,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        assert!(!r.armed);
+        assert_eq!(r.reason, ArmedReason::NoneDeclared);
+        assert!(r.wait.is_none());
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["v"], 1);
+        assert_eq!(json["reason"], "none-declared");
+        assert!(json["wait"].is_null());
+    }
+
+    #[test]
+    fn a_wait_with_a_task_signal_reads_armed_by_task() {
+        let events = vec![
+            event(1, evidence()),
+            event(2, recorded("w-1", vec![checks_item()])),
+        ];
+        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now()).unwrap();
+        assert!(r.armed);
+        assert_eq!(r.reason, ArmedReason::Task);
+        let json = serde_json::to_value(&r).unwrap();
+        let wait = &json["wait"];
+        assert_eq!(wait["id"], "w-1");
+        assert_eq!(wait["source"], "declared");
+        assert_eq!(wait["recorded_at"], "2026-12-17T20:40:02Z");
+        assert!(wait["ended_at"].is_null());
+        assert!(wait["ended_reason"].is_null());
+        let item = &wait["items"][0];
+        assert_eq!(item["kind"], "checks");
+        assert_eq!(item["ref"], "0123abc");
+        assert_eq!(item["checks"], serde_json::json!(["build"]));
+        assert_eq!(item["met"], "unknown");
+        assert_eq!(
+            item["signal"],
+            serde_json::json!({"kind": "task", "id": "b7"})
+        );
+    }
+
+    #[test]
+    fn the_first_activity_after_the_record_ends_it_at_that_events_time() {
+        let events = vec![
+            event(1, recorded("w-1", vec![checks_item()])),
+            event(2, context("koto/links/x")),
+            event(3, evidence()),
+            event(4, ended("w-1", WaitEndReason::Cleared)),
+        ];
+        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now()).unwrap();
+        assert!(!r.armed);
+        assert_eq!(r.reason, ArmedReason::NoneDeclared);
+        let wait = r.wait.unwrap();
+        assert_eq!(wait.ended_reason, Some(WaitEndReason::Activity));
+        assert_eq!(wait.ended_at.as_deref(), Some("2026-12-17T20:40:03Z"));
+        assert_eq!(wait.id, "w-1");
+    }
+
+    #[test]
+    fn an_explicit_end_before_any_activity_is_the_end() {
+        let events = vec![
+            event(1, recorded("w-1", vec![checks_item()])),
+            event(2, ended("w-1", WaitEndReason::Cleared)),
+            event(3, evidence()),
+        ];
+        let wait = read("wf", &events, &NoLookups, std::time::SystemTime::now())
+            .unwrap()
+            .wait
+            .unwrap();
+        assert_eq!(wait.ended_reason, Some(WaitEndReason::Cleared));
+        assert_eq!(wait.ended_at.as_deref(), Some("2026-12-17T20:40:02Z"));
+    }
+
+    #[test]
+    fn the_latest_record_is_the_wait_and_an_end_for_another_id_is_not_its_end() {
+        let events = vec![
+            event(1, recorded("w-1", vec![checks_item()])),
+            event(2, ended("w-1", WaitEndReason::Replaced)),
+            event(3, recorded("w-2", vec![checks_item()])),
+            event(4, ended("w-1", WaitEndReason::Cleared)),
+        ];
+        let r = read("wf", &events, &NoLookups, std::time::SystemTime::now()).unwrap();
+        assert!(r.armed);
+        let wait = r.wait.unwrap();
+        assert_eq!(wait.id, "w-2");
+        assert_eq!(wait.ended_reason, None);
+    }
+
+    #[test]
+    fn activity_is_an_allowlist() {
+        assert!(is_activity(&event(1, evidence())));
+        assert!(is_activity(&event(1, context("plan.md"))));
+        assert!(!is_activity(&event(1, context("koto/wait/pointer"))));
+        assert!(!is_activity(&event(1, recorded("w", vec![]))));
+        assert!(!is_activity(&event(1, ended("w", WaitEndReason::Cleared))));
+        assert!(!is_activity(&event(
+            1,
+            EventPayload::InstructionsDelivered {
+                state: "work".into(),
+                details_included: None,
+            }
+        )));
+        assert!(!is_activity(&event(
+            1,
+            parsed(
+                "context_read",
+                serde_json::json!({"key": "plan.md", "reader": "x", "state": "work", "present": true}),
+            )
+        )));
+    }
+
+    fn item(kind: &str, signal: Option<serde_json::Value>, met: Met) -> ReadItem {
+        let mut v = serde_json::json!({"kind": kind});
+        if let Some(s) = signal {
+            v["signal"] = s;
+        }
+        ReadItem {
+            item: serde_json::from_value(v).unwrap(),
+            met,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn armed_reasons_follow_the_table_order() {
+        use ArmedReason::*;
+        let task = Some(serde_json::json!({"kind": "task", "id": "t"}));
+        let sched = Some(serde_json::json!({"kind": "schedule"}));
+        let watch = Some(serde_json::json!({"kind": "watcher", "name": "n"}));
+        assert_eq!(
+            armed_reason(&[item("checks", None, Met::Unknown)]),
+            NoSignal
+        );
+        assert_eq!(armed_reason(&[item("checks", None, Met::Yes)]), AllMet);
+        assert_eq!(
+            armed_reason(&[item("checks", task.clone(), Met::Yes)]),
+            AllMet
+        );
+        assert_eq!(
+            armed_reason(&[item("checks", watch.clone(), Met::No)]),
+            Watcher
+        );
+        assert_eq!(
+            armed_reason(&[
+                item("checks", watch, Met::No),
+                item("event", sched.clone(), Met::Unknown)
+            ]),
+            Schedule
+        );
+        assert_eq!(
+            armed_reason(&[
+                item("event", sched, Met::Unknown),
+                item("checks", task, Met::Unknown)
+            ]),
+            Task
+        );
+        assert_eq!(armed_reason(&[item("task", None, Met::Unknown)]), Task);
+        assert_eq!(
+            armed_reason(&[
+                item("task", None, Met::Unknown),
+                item("session", None, Met::No)
+            ]),
+            Koto
+        );
+        // A session whose standing can't be read doesn't arm koto.
+        assert_eq!(
+            armed_reason(&[
+                item("task", None, Met::Unknown),
+                item("session", None, Met::Unknown)
+            ]),
+            Task
+        );
+        assert_eq!(armed_reason(&[item("need", None, Met::No)]), Koto);
+        // Nor does a need whose standing can't be read.
+        assert_eq!(armed_reason(&[item("need", None, Met::Unknown)]), NoSignal);
+        assert_eq!(
+            armed_reason(&[
+                item("need", None, Met::Unknown),
+                item(
+                    "checks",
+                    Some(serde_json::json!({"kind": "task", "id": "t2"})),
+                    Met::Unknown
+                )
+            ]),
+            Task
+        );
+        assert_eq!(
+            armed_reason(&[item("next-instruction", None, Met::Unknown)]),
+            Owner
+        );
+        assert!(Owner.armed() && Koto.armed() && !NoSignal.armed() && !AllMet.armed());
+    }
+
+    #[test]
+    fn wait_events_round_trip_through_the_log_line() {
+        let lines = [
+            r#"{"seq":5,"timestamp":"2026-12-17T20:40:00Z","type":"wait_recorded","payload":{"wait_id":"w-1","source":"declared","items":[{"kind":"checks","ref":"0123abc","checks":["build"],"signal":{"kind":"task","id":"b7"}}],"activity_hook":"unseen"}}"#,
+            r#"{"seq":6,"timestamp":"2026-12-17T20:40:01Z","type":"wait_ended","payload":{"wait_id":"w-1","reason":"session-ended"}}"#,
+        ];
+        let first: Event = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first.event_type, WAIT_RECORDED);
+        assert_eq!(first.payload.type_name(), WAIT_RECORDED);
+        let EventPayload::WaitRecorded(r) = &first.payload else {
+            panic!("not a wait record: {:?}", first.payload);
+        };
+        assert_eq!(r.wait_id, "w-1");
+        assert_eq!(r.items, vec![checks_item()]);
+        assert_eq!(r.harness_session, None);
+        let second: Event = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second.payload.type_name(), WAIT_ENDED);
+        assert_eq!(second.payload, ended("w-1", WaitEndReason::SessionEnded));
+        for line in lines {
+            let event: Event = serde_json::from_str(line).unwrap();
+            let back = serde_json::to_value(&event).unwrap();
+            let orig: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(back, orig);
+        }
+        let state = event(
+            1,
+            EventPayload::WaitRecorded(WaitRecorded {
+                wait_id: "w-2".into(),
+                source: WaitSource::State("await".into()),
+                items: vec![],
+                harness_session: Some("h1".into()),
+                activity_hook: ActivityHook::Seen,
+            }),
+        );
+        let line = serde_json::to_string(&state).unwrap();
+        let back: Event = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.payload, state.payload);
+    }
+
+    /// The previous release has no wait variants: its dispatch on the event
+    /// type sends `wait_recorded` and `wait_ended` to its catch-all arm,
+    /// which keeps any JSON payload as `Unknown`. This build sends a wait
+    /// line whose payload it can't parse to the same place, which is the
+    /// path exercised here; either way the lines after it still parse.
+    #[test]
+    fn a_wait_line_a_reader_cant_parse_lands_in_unknown_and_the_log_reads_on() {
+        let log = [
+            r#"{"seq":5,"timestamp":"2026-12-17T20:40:00Z","type":"wait_recorded","payload":{"wait_id":"w-1","source":"from-the-future","items":[]}}"#,
+            r#"{"seq":6,"timestamp":"2026-12-17T20:40:01Z","type":"wait_ended","payload":{"wait_id":"w-1","reason":"a-reason-from-the-future"}}"#,
+            r#"{"seq":7,"timestamp":"2026-12-17T20:40:02Z","type":"evidence_submitted","payload":{"state":"work","fields":{"verdict":"again"}}}"#,
+        ];
+        let events: Vec<Event> = log
+            .iter()
+            .map(|l| serde_json::from_str(l).expect("every line parses"))
+            .collect();
+        for (e, ty) in events.iter().zip([WAIT_RECORDED, WAIT_ENDED]) {
+            match &e.payload {
+                EventPayload::Unknown { type_name, .. } => assert_eq!(type_name, ty),
+                other => panic!("expected Unknown, got {other:?}"),
+            }
+            // The original type string is kept, so the line writes back as read.
+            assert_eq!(e.event_type, ty);
+        }
+        assert!(matches!(
+            events[2].payload,
+            EventPayload::EvidenceSubmitted { .. }
+        ));
+        // A log whose only wait lines can't be read reads as none declared.
+        assert_eq!(
+            read("wf", &events, &NoLookups, std::time::SystemTime::now())
+                .unwrap()
+                .reason,
+            ArmedReason::NoneDeclared
+        );
+    }
+    /// Lookups answering from fixed lists: sessions in `terminal` are
+    /// terminal, in `live` are not, in `gone` are gone; needs in `open` are
+    /// open, in `closed` are not; anything else can't be told. The session
+    /// raised the open need, an `ask`.
+    struct Fixed {
+        terminal: &'static [&'static str],
+        live: &'static [&'static str],
+        gone: &'static [&'static str],
+        open: &'static [&'static str],
+        closed: &'static [&'static str],
+    }
+
+    impl Lookups for Fixed {
+        fn session_standing(&self, name: &str) -> SessionStanding {
+            if self.terminal.contains(&name) {
+                SessionStanding::Terminal
+            } else if self.live.contains(&name) {
+                SessionStanding::Live
+            } else if self.gone.contains(&name) {
+                SessionStanding::Gone
+            } else {
+                SessionStanding::Unknown
+            }
+        }
+        fn open_needs(&self) -> Option<Vec<OpenNeed>> {
+            Some(
+                self.open
+                    .iter()
+                    .map(|i| OpenNeed {
+                        identity: i.to_string(),
+                        need_kind: "ask".into(),
+                    })
+                    .collect(),
+            )
+        }
+        fn need_open(&self, identity: &str) -> Option<bool> {
+            if self.open.contains(&identity) {
+                Some(true)
+            } else if self.closed.contains(&identity) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+
+    const FIXED: Fixed = Fixed {
+        terminal: &["done-a", "done-b"],
+        live: &["live"],
+        gone: &["cleaned"],
+        open: &["s1/000000000001"],
+        closed: &["s1/000000000002"],
+    };
+
+    fn wait_item(v: serde_json::Value) -> WaitItem {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// 2026-12-17T20:40:00Z in milliseconds.
+    const NOW_MS: i64 = 1_797_540_000_000;
+
+    fn met(v: serde_json::Value) -> Met {
+        item_met(&wait_item(v), &FIXED, NOW_MS)
+    }
+
+    #[test]
+    fn waits_session_items_are_met_when_every_named_session_is_terminal() {
+        use serde_json::json;
+        let s = |names: serde_json::Value| met(json!({"kind": "session", "sessions": names}));
+        assert_eq!(s(json!(["done-a", "done-b"])), Met::Yes);
+        assert_eq!(s(json!(["done-a", "live"])), Met::No);
+        assert_eq!(s(json!(["done-a", "unreadable"])), Met::Unknown);
+        assert_eq!(s(json!(["unreadable", "live"])), Met::No);
+    }
+
+    #[test]
+    fn waits_a_session_gone_from_the_store_reads_met_with_note_gone() {
+        use serde_json::json;
+        let r = read_items(json!([{"kind": "session", "sessions": ["done-a", "cleaned"]}]));
+        let item = &r.wait.as_ref().unwrap().items[0];
+        assert_eq!((item.met, item.note), (Met::Yes, Some(MetNote::Gone)));
+        assert_eq!((r.armed, r.reason), (false, ArmedReason::AllMet));
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["wait"]["items"][0]["note"], "gone");
+        // A live session beside it still holds the item unmet, with no note.
+        let r = read_items(json!([{"kind": "session", "sessions": ["cleaned", "live"]}]));
+        let item = &r.wait.as_ref().unwrap().items[0];
+        assert_eq!((item.met, item.note), (Met::No, None));
+        // A terminal session's met item carries no note.
+        let r = read_items(json!([{"kind": "session", "sessions": ["done-a"]}]));
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json["wait"]["items"][0].get("note").is_none());
+    }
+
+    #[test]
+    fn waits_a_session_whose_standing_cant_be_read_doesnt_arm_koto() {
+        use serde_json::json;
+        let r = read_items(json!([{"kind": "session", "sessions": ["unreadable"]}]));
+        assert_eq!(r.wait.as_ref().unwrap().items[0].met, Met::Unknown);
+        assert_eq!((r.armed, r.reason), (false, ArmedReason::NoSignal));
+        let r = read_items(json!([
+            {"kind": "session", "sessions": ["unreadable"], "signal": {"kind": "schedule"}}
+        ]));
+        assert_eq!((r.armed, r.reason), (true, ArmedReason::Schedule));
+    }
+
+    fn need_item(ids: &[&str]) -> WaitItem {
+        wait_item(serde_json::json!({"kind": "need", "needs": ids}))
+    }
+
+    fn blocking_of(events: &[Event]) -> Vec<(String, bool)> {
+        read("wf", events, &FIXED, std::time::SystemTime::now())
+            .unwrap()
+            .needs
+            .into_iter()
+            .map(|n| (n.identity, n.blocking))
+            .collect()
+    }
+
+    const OPEN: &str = "s1/000000000001";
+
+    #[test]
+    fn waits_needs_list_every_open_need_with_its_tag() {
+        let r = read("wf", &[], &FIXED, std::time::SystemTime::now()).unwrap();
+        assert_eq!(
+            r.needs,
+            vec![ReadNeed {
+                identity: OPEN.into(),
+                need_kind: "ask".into(),
+                blocking: false,
+                dialog_tag: format!("[need {OPEN}]"),
+            }]
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("dialog_need").is_none(), "{json}");
+    }
+
+    #[test]
+    fn waits_a_need_blocks_only_while_the_wait_in_effect_names_it() {
+        let named = event(1, recorded("w-1", vec![need_item(&[OPEN])]));
+        assert_eq!(
+            blocking_of(std::slice::from_ref(&named)),
+            vec![(OPEN.into(), true)]
+        );
+        // A wait naming another need leaves it non-blocking.
+        let other = event(1, recorded("w-1", vec![need_item(&["s1/000000000002"])]));
+        assert_eq!(blocking_of(&[other]), vec![(OPEN.into(), false)]);
+        // Replaced by a wait that no longer names it.
+        let replaced = [
+            named.clone(),
+            event(2, ended("w-1", WaitEndReason::Replaced)),
+            event(3, recorded("w-2", vec![checks_item()])),
+        ];
+        assert_eq!(blocking_of(&replaced), vec![(OPEN.into(), false)]);
+        // Cleared, and ended by activity.
+        let cleared = [
+            named.clone(),
+            event(2, ended("w-1", WaitEndReason::Cleared)),
+        ];
+        assert_eq!(blocking_of(&cleared), vec![(OPEN.into(), false)]);
+        let worked = [named.clone(), event(2, evidence())];
+        assert_eq!(blocking_of(&worked), vec![(OPEN.into(), false)]);
+        // A new wait naming it again blocks again.
+        let again = [
+            named,
+            event(2, evidence()),
+            event(3, recorded("w-2", vec![need_item(&[OPEN])])),
+        ];
+        assert_eq!(blocking_of(&again), vec![(OPEN.into(), true)]);
+    }
+
+    #[test]
+    fn waits_dialog_need_binds_only_a_blocking_needs_tag() {
+        let need = |blocking| ReadNeed {
+            identity: OPEN.into(),
+            need_kind: "ask".into(),
+            blocking,
+            dialog_tag: dialog_tag(OPEN),
+        };
+        let text = format!("please answer [need {OPEN}] soon");
+        assert_eq!(dialog_need(&[need(true)], &text), Some(OPEN.to_string()));
+        assert_eq!(dialog_need(&[need(false)], &text), None);
+        assert_eq!(dialog_need(&[need(true)], "no tag here"), None);
+        assert_eq!(dialog_need(&[need(true)], "[need s9/000000000009]"), None);
+    }
+
+    struct Unresolvable;
+
+    impl Lookups for Unresolvable {
+        fn session_standing(&self, _name: &str) -> SessionStanding {
+            SessionStanding::Unknown
+        }
+        fn need_open(&self, _identity: &str) -> Option<bool> {
+            None
+        }
+        fn open_needs(&self) -> Option<Vec<OpenNeed>> {
+            None
+        }
+    }
+
+    #[test]
+    fn waits_a_read_that_cant_list_the_needs_gives_no_answer() {
+        assert_eq!(
+            read("wf", &[], &Unresolvable, std::time::SystemTime::now()),
+            Err(NeedsUnresolved)
+        );
+    }
+
+    #[test]
+    fn waits_need_items_are_met_when_every_named_need_is_closed() {
+        use serde_json::json;
+        let n = |ids: serde_json::Value| met(json!({"kind": "need", "needs": ids}));
+        assert_eq!(n(json!(["s1/000000000002"])), Met::Yes);
+        assert_eq!(n(json!(["s1/000000000001"])), Met::No);
+        assert_eq!(
+            n(json!(["s1/000000000002", "s9/000000000009"])),
+            Met::Unknown
+        );
+    }
+
+    #[test]
+    fn waits_time_items_are_met_once_their_time_passes() {
+        use serde_json::json;
+        let t = |at: &str| met(json!({"kind": "time", "at": at}));
+        assert_eq!(t("2000-01-01T00:00:00Z"), Met::Yes);
+        assert_eq!(t("2026-12-17T20:40:00Z"), Met::Yes);
+        assert_eq!(t("2026-12-17T20:40:00.001Z"), Met::No);
+        assert_eq!(t("2026-12-17T21:40:00+01:00"), Met::Yes);
+        assert_eq!(t("2999-01-01T00:00:00Z"), Met::No);
+        assert_eq!(t("tomorrow"), Met::Unknown);
+    }
+
+    #[test]
+    fn waits_other_kinds_read_unknown() {
+        use serde_json::json;
+        for v in [
+            json!({"kind": "checks", "ref": "abc", "checks": ["build"]}),
+            json!({"kind": "event", "event": "the release ships"}),
+            json!({"kind": "task", "task": "b7"}),
+            json!({"kind": "next-instruction"}),
+        ] {
+            assert_eq!(met(v.clone()), Met::Unknown, "{v}");
+        }
+    }
+
+    #[test]
+    fn waits_rfc3339_parses_the_forms_it_should_and_nothing_else() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:01.5Z"), Some(1_500));
+        assert_eq!(parse_rfc3339("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(parse_rfc3339("1969-12-31T23:59:59Z"), Some(-1_000));
+        assert_eq!(parse_rfc3339("2026-12-17T20:40:00Z"), Some(NOW_MS));
+        assert!(parse_rfc3339("2024-02-29T00:00:00Z").is_some());
+        for bad in [
+            "2023-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-17 20:40:00Z",
+            "2026-12-17T20:40:00",
+            "2026-12-17T24:00:00Z",
+            "2026-12-17T20:40:00.Z",
+            "2026-12-17T20:40:00+0100",
+            "2026-12-17T20:40:00Zjunk",
+            "tomorrow",
+            "",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    /// The read of a log holding one wait of `items`, at [`NOW_MS`].
+    fn read_items(items: serde_json::Value) -> WaitRead {
+        let items: Vec<WaitItem> = serde_json::from_value(items).unwrap();
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(NOW_MS as u64);
+        read("wf", &[event(1, recorded("w-1", items))], &FIXED, now).unwrap()
+    }
+
+    fn reason_of(items: serde_json::Value) -> (bool, ArmedReason) {
+        let r = read_items(items);
+        (r.armed, r.reason)
+    }
+
+    #[test]
+    fn waits_reason_none_declared() {
+        let r = read("wf", &[], &FIXED, std::time::SystemTime::now()).unwrap();
+        assert_eq!((r.armed, r.reason), (false, ArmedReason::NoneDeclared));
+    }
+
+    #[test]
+    fn waits_reason_no_signal() {
+        let items = serde_json::json!([{"kind": "event", "event": "the release ships"}]);
+        assert_eq!(reason_of(items), (false, ArmedReason::NoSignal));
+    }
+
+    #[test]
+    fn waits_reason_all_met() {
+        let items = serde_json::json!([
+            {"kind": "time", "at": "2000-01-01T00:00:00Z", "signal": {"kind": "schedule"}},
+            {"kind": "session", "sessions": ["done-a"]},
+            {"kind": "need", "needs": ["s1/000000000002"]}
+        ]);
+        let r = read_items(items);
+        assert_eq!((r.armed, r.reason), (false, ArmedReason::AllMet));
+        let json = serde_json::to_value(&r).unwrap();
+        for item in json["wait"]["items"].as_array().unwrap() {
+            assert_eq!(item["met"], true, "{item}");
+        }
+    }
+
+    #[test]
+    fn waits_reason_koto_for_an_unmet_session_or_need() {
+        let session = serde_json::json!([{"kind": "session", "sessions": ["live"]}]);
+        assert_eq!(reason_of(session), (true, ArmedReason::Koto));
+        let need = serde_json::json!([{"kind": "need", "needs": ["s1/000000000001"]}]);
+        assert_eq!(reason_of(need), (true, ArmedReason::Koto));
+    }
+
+    #[test]
+    fn waits_reason_task() {
+        let items = serde_json::json!([{"kind": "task", "task": "b7"}]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Task));
+        let signalled = serde_json::json!([
+            {"kind": "event", "event": "e", "signal": {"kind": "task", "id": "b7"}}
+        ]);
+        assert_eq!(reason_of(signalled), (true, ArmedReason::Task));
+    }
+
+    #[test]
+    fn waits_reason_schedule() {
+        let items = serde_json::json!([
+            {"kind": "time", "at": "2999-01-01T00:00:00Z", "signal": {"kind": "schedule"}}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Schedule));
+    }
+
+    #[test]
+    fn waits_reason_watcher() {
+        let items = serde_json::json!([
+            {"kind": "event", "event": "e", "signal": {"kind": "watcher", "name": "w"}}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Watcher));
+    }
+
+    #[test]
+    fn waits_reason_owner() {
+        let items = serde_json::json!([{"kind": "next-instruction"}]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Owner));
+    }
+
+    #[test]
+    fn waits_a_met_item_arms_nothing_and_the_first_armed_row_wins() {
+        // The schedule's item is met, so only the watcher arms.
+        let items = serde_json::json!([
+            {"kind": "time", "at": "2000-01-01T00:00:00Z", "signal": {"kind": "schedule"}},
+            {"kind": "event", "event": "e", "signal": {"kind": "watcher", "name": "w"}}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Watcher));
+        // An unmet session outranks a task signal.
+        let items = serde_json::json!([
+            {"kind": "event", "event": "e", "signal": {"kind": "task", "id": "t"}},
+            {"kind": "session", "sessions": ["live"]}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Koto));
+        // A met session no longer arms koto.
+        let items = serde_json::json!([
+            {"kind": "session", "sessions": ["done-a"]},
+            {"kind": "event", "event": "e", "signal": {"kind": "task", "id": "t"}}
+        ]);
+        assert_eq!(reason_of(items), (true, ArmedReason::Task));
+    }
+}

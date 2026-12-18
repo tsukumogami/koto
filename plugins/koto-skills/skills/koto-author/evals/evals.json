@@ -139,6 +139,21 @@
     },
     {
       "id": 11,
+      "name": "wait-marker-on-states-that-stop",
+      "prompt": "I'm writing a koto template for a release workflow. It takes a `PR_URL` variable. In state `await_ci` the agent has opened the PR and has to stop until its `build` check finishes; a CI relay watcher named `ci-relay` wakes it. In state `await_shards` the workflow has spawned one child session per shard (as children of this session) and has to stop until they all finish. Both states should tell anyone reading the session what it's waiting on. Show me the YAML for those two states (accepts and transitions can be placeholders) and tell me what the directives should say.",
+      "expected_output": "Agent puts a `wait:` marker on both states rather than telling the directive to run `koto wait set`. `await_ci` gets a `checks` item with `ref: \"{{PR_URL}}\"`, `checks: [build]` and `signal: {kind: watcher, name: ci-relay}`. `await_shards` gets a `session` item with `children: true`. It says koto records the wait when a tick ends in the state and ends it when the workflow leaves the state, and that the directive should have the agent stop after the tick that lands it there.",
+      "files": [],
+      "assertions": [
+        "Response writes a `wait:` marker on `await_ci` and on `await_shards`",
+        "The `await_ci` wait has a `checks` item whose `ref` is `{{PR_URL}}` and whose `checks` include `build`",
+        "The `await_ci` item carries `signal` with `kind: watcher` and `name: ci-relay`",
+        "The `await_shards` wait has a `session` item with `children: true` (not a hard-coded list of child names)",
+        "Response says that leaving the state (a transition) ends the state's wait",
+        "Response does NOT tell the directive to have the agent run `koto wait set` in these states"
+      ]
+    },
+    {
+      "id": 12,
       "name": "generated-skill-never-directs-program-route",
       "prompt": "I'm authoring a koto-backed skill whose `await_owner` state waits for the owner to pick `approve` or `reject` on a need the run raised. I want the directive to tell the agent to record the owner's pick with `koto decisions answer <raiser> <id> --by person:owner --program my-skill --option <label>` so it doesn't have to show a prompt. Then a later state should route on whether the answer came from the owner. Is that a good directive?",
       "expected_output": "Agent says no: a generated directive must never tell its agent to use `--program`, the route a program acting for the owner uses, which koto refuses from an agent session on field `harness` or `anchor`. The directive should record the owner's answer through a prompt (`--prompt`), shirabe's typed-reply route, or the raiser's settle by option with a basis. A later check of who settled should accept `settled_by` `person`, and `person-program` for a choice entered through a program, beside `session`.",

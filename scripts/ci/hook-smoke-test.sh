@@ -86,9 +86,10 @@ echo "--- Session-start workflows hook, with and without jq"
 
 echo "--- PreToolUse agent hook"
 (
-  # The suite brings its own stub koto and runs the hook under
-  # env -i, so it needs no build and no harness variables.
-  bash plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh
+  # The agent-hook part brings its own stub koto and runs the hook
+  # under env -i, with no harness variables. The wait-hook part runs a
+  # real koto, so it needs the build: KOTO_BIN points it at this one.
+  KOTO_BIN="$release/koto" bash plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh
 )
 
 echo "All hook checks passed."

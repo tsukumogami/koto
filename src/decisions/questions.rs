@@ -878,6 +878,110 @@ pub fn raised(backend: &Backend, session: &str) -> Value {
     })
 }
 
+/// The open typed needs raised in `session` or an earlier member of its run,
+/// as `(identity, need kind)` in the order the run recorded them, for the
+/// wait read's `needs` (PRD R12). A need is typed when it carries a
+/// `need_kind`; its kind is [`need_kind_of`]'s reading. Open is
+/// [`raised`]'s `open`: in effect, with no closing entry. Settled,
+/// withdrawn, moot and reversed needs aren't listed.
+///
+/// `Err` names why the run's decisions couldn't all be read: an entry koto
+/// can't read might be an open need, so the list would be incomplete. Like
+/// [`raised`], it reads the local store only.
+pub fn open_typed_needs(backend: &Backend, session: &str) -> Result<Vec<(String, String)>, String> {
+    let mut run = vec![session.to_string()];
+    run.extend(chain::run_predecessors(backend, session));
+    let entries: Vec<Entry> = run
+        .iter()
+        .flat_map(|s| read::read_session_with(backend, s, false))
+        .collect();
+    let mut typed = Vec::new();
+    for entry in &entries {
+        match entry {
+            Entry::Unreadable {
+                session, reason, ..
+            } => {
+                return Err(format!(
+                    "the decisions of '{session}' could not be read: {reason}"
+                ))
+            }
+            Entry::Decision(b) if is_question(b) && b.subject.contains_key("need_kind") => {
+                typed.push(&**b)
+            }
+            Entry::Decision(_) => {}
+        }
+    }
+    if typed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let index = Index::scan(backend, false);
+    let runs = Runs::new(backend);
+    Ok(typed
+        .into_iter()
+        .filter(|q| index.status(q) == "in-effect" && answer_in_effect(&index, &runs, q).is_none())
+        .map(|q| (identity(q), need_kind_of(q).to_string()))
+        .collect())
+}
+
+/// What the local store says of a need a wait names, for the session that
+/// declared the wait (PRD R6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeedStanding {
+    /// Open, and raised by the session or an earlier member of its run.
+    Open,
+    /// Raised in the run and closed: `settled`, `withdrawn`, `moot` or
+    /// `settled-on-intent`, the state [`raised`] reports.
+    Closed(&'static str),
+    /// A question in effect that another session raised, by that
+    /// session's name.
+    Foreign(String),
+    /// Nothing in effect in the local store by that identity.
+    Unresolved,
+}
+
+/// The standing of each of `identities` for `session`, from one read of
+/// the local store; every identity asked about has an entry. Like
+/// [`raised`], it reads the local store only.
+pub fn needs_standing(
+    backend: &Backend,
+    session: &str,
+    identities: &[String],
+) -> BTreeMap<String, NeedStanding> {
+    let mut out: BTreeMap<String, NeedStanding> = identities
+        .iter()
+        .map(|i| (i.clone(), NeedStanding::Unresolved))
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let mut run = vec![session.to_string()];
+    run.extend(chain::run_predecessors(backend, session));
+    let index = Index::scan(backend, false);
+    let runs = Runs::new(backend);
+    for q in decisions(&index) {
+        if !is_question(q) || index.status(q) != "in-effect" {
+            continue;
+        }
+        let Some(slot) = out.get_mut(&identity(q)) else {
+            continue;
+        };
+        *slot = if !run.contains(&q.session.name) {
+            NeedStanding::Foreign(q.session.name.clone())
+        } else {
+            match answer_in_effect(&index, &runs, q) {
+                None => NeedStanding::Open,
+                Some(closing) => NeedStanding::Closed(match closing.kind.as_str() {
+                    "moot" => "moot",
+                    "settled-on-intent" => "settled-on-intent",
+                    _ if closing.outcome == "withdrawn" => "withdrawn",
+                    _ => "settled",
+                }),
+            }
+        };
+    }
+    out
+}
+
 /// What a session holds that an open question depends on, or that keeps
 /// it on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

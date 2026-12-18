@@ -106,6 +106,15 @@ A few properties of this path matter while you author:
 
 Once the session starts, the run loop is exactly the same as for any koto workflow — this skill does not re-teach it. Follow **koto-user**: call `koto next <name>` in a loop, dispatch on the `action` field, submit evidence with `--with-data`, and stop at `action: "done"`. `koto rewind <name>` walks back a state if you need to redo one.
 
+**Stopping before the workflow is done.** When your ad-hoc run stops on something outside your session (child sessions you spawned and are waiting on, or a need you raised for the owner to answer), declare what you're waiting on, and do it last: `koto wait set <name> --items '<json>'` is the final command before you end your turn. Any tool call after it, even a file read or a `koto next`, ends the wait as activity, so finish everything else first.
+
+```bash
+koto wait set <name> --items '[{"kind":"session","sessions":["<name>.child-a","<name>.child-b"]}]'   # waiting on children
+koto wait set <name> --items '[{"kind":"need","needs":["<need identity>"]}]'                       # waiting on an answer
+```
+
+koto rings your wake file when a named child reaches a terminal state or the need is answered. If a state of your definition is where you always stop, you can put the same items on it as `wait:` instead, and koto records the wait for you; koto-user's "Declaring what you're waiting on" has the item kinds and the read.
+
 If your ad-hoc run raises a need to the owner, its answer comes back the same way it does for any workflow. Two things about it differ from what you might guess:
 
 - **Never call `koto decisions answer ... --program`.** That route (`--by person:<handle> --program <name> --option <label>`) is how a program acting for the owner answers a need with options. koto refuses it from an agent session, on field `harness` (your call carries a harness session id) or `anchor` (it runs under an anchor), and writes nothing. Don't retry it or unset variables to get past it. Record the owner's answer through a prompt (`--prompt`) or shirabe's `shirabe question answer --typed`, or, as the need's raiser, settle it yourself by option with an accepted basis: `koto decisions answer <raiser> <id> --in <raiser> --outcome settled --option <label> --basis <session>:<id> --by session` (a need with options takes no `--text` settle).

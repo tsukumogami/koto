@@ -720,6 +720,66 @@ It still carries the `directive` and `expects` of the state it was cancelled in,
 
 `current_state`, `is_terminal` and `result` mean what they mean for a kept terminal session, so the same run kept with `--no-cleanup` answers the same three. The answer isn't a superset of a kept session's, though: with no session left to read, it has no `template_path`, `template_hash`, `batch` or `leg`. A child that had been cancelled before its parent removed it answers with its cancel state, a null `result` and `"status": "cancelled"`. A child another run replaced keeps `replaced_by` in its record and answers with it, so the name still says where the work went; the field is absent from records written before it existed, and from every record of a run that wasn't replaced. A result too large for the record (over 64 KiB) keeps its `status` and `summary`, and the answer carries `"result_truncated": true`. A session removed by a person (`koto session cleanup`, `koto cancel --cleanup`) leaves no record. When those verbs remove a session, they also delete a record a crash left beside it, written just before a removal that never happened. A session whose removal failed keeps no record either, since koto deletes it again. So a name that never existed, a name a person removed, and a name whose record was pruned all answer `not found`, exit 2. Creating a session under the name deletes its record. The record keeps the session's whole result, including any payload its terminal state's result map carries, in a file only the user can read (mode 0600), until the name is reused or `koto session prune` removes it.
 
+### wait
+
+Declared waits: what a stopped session is waiting for, and whether something is armed to wake it. A wait is two kinds of event on the session's own log, `wait_recorded` and `wait_ended`, so it travels with the session and an older koto skips them.
+
+```bash
+koto wait set <name> --items <json | @file>
+koto wait clear <name>
+koto wait show <name> [--format v1] [--dialog-text <text | @file>]
+koto wait show --harness-session <id> [--format v1] [--dialog-text <text | @file>]
+```
+
+#### wait set
+
+Records a wait. `--items` is a JSON array, inline or `@<file>`, of `{kind, <target fields>, signal?}` objects:
+
+| `kind` | Target fields | Met when |
+|--------|---------------|----------|
+| `checks` | `ref` (a PR URL or a commit), `checks` (names) | koto can't see CI: always `"unknown"` |
+| `session` | `sessions` (names) | every named session is terminal, or gone from the store |
+| `need` | `needs` (identities your run raised) | every named need is closed |
+| `event` | `event` (text, at most 200 characters) | koto can't tell: `"unknown"` |
+| `time` | `at` (RFC 3339) | the time has passed |
+| `task` | `task` (a harness background task id) | koto can't tell: `"unknown"` |
+| `next-instruction` | none | koto can't tell: `"unknown"`; the owner's next instruction wakes the session |
+
+A `signal` says what will wake the session: `{"kind":"task","id":...}`, `{"kind":"schedule"}` or `{"kind":"watcher","name":...}`. A wait holds at most 64 items. koto checks the shape (kinds, fields, no unknown field, control characters, no credentials in a `ref`), then that each named session exists and each named need is open and was raised by the session's run. Any failure exits 2 with `invalid_items` and writes nothing.
+
+A wait in effect is ended first with `wait_ended{replaced}`. Under `KOTO_ANCHOR`, the record carries the harness session's id, and koto writes `koto/wait/pointer` on the root anchor and the flag file `<koto home>/waits/<id>` that the koto plugin's tool-call hook tests. A `session` item writes `koto/links/waited-by/<name>` on each named session; that session's terminal tick rings the waiter's wake file while the waiter's wait in effect still names it. Retention ignores those links: waiting on a session doesn't keep it.
+
+**Declare last.** The plugin's tool-call hook ends the wait (`activity`) on the session's next tool call, unless that call is a single inert koto command (`koto wait`, `koto status`, `koto context get`/`exists`/`list`, the `koto decisions` and `koto session` reads) or the harness's question tool. So an agent runs `koto wait set` as the last command before it stops. A session's own koto writes (evidence, a transition, a context write outside `koto/`) end the wait too, with nothing extra written: the read derives the end from the log.
+
+#### wait clear
+
+Ends the wait in effect with `wait_ended{cleared}` and removes its flag file. With no wait in effect it writes nothing and exits 0.
+
+#### wait show
+
+Prints the read. `set` and `clear` print it too, after their write.
+
+```json
+{"v":1,"session":"work-x","armed":true,"reason":"task",
+ "wait":{"id":"w-3f9a1c2b7d4e","source":"declared","recorded_at":"2026-12-17T20:40:00Z","harness_session":"h1",
+         "activity_hook":"seen","items":[{"kind":"checks","ref":"https://github.com/o/r/pull/12","checks":["build"],
+         "signal":{"kind":"task","id":"b7"},"met":"unknown"}],"ended_at":null,"ended_reason":null},
+ "needs":[{"identity":"a1b2/000000000007","need_kind":"ask","blocking":false,"dialog_tag":"[need a1b2/000000000007]"}]}
+```
+
+`armed` and `reason` sit at the top level whether or not a wait exists. Armed reasons, in the order that breaks a tie: `koto` (an unmet `session` or `need` item koto will ring for), `task`, `schedule`, `watcher` (an unmet item with that signal; a `task` item counts as `task`), `owner` (a `next-instruction` item). Unarmed: `none-declared` (no wait in effect), `no-signal` (unmet items, nothing armed), `all-met`. `wait` is `null` only when nothing was ever recorded; after an end it stays, with `ended_at` and `ended_reason` (`replaced`, `cleared`, `transition`, `session-ended`, `activity`). `source` is `declared`, or `{"state": "<state>"}` for a template state's `wait:` marker. A `session` item whose session was cleaned up reads `met: true` with `note: "gone"`; one whose standing can't be read reads `"unknown"` and arms nothing.
+
+`activity_hook` is `seen` when the hook stamped this harness session within the last 60 seconds of the record, else `unseen`. A reader treats an `unseen` wait as "can't tell" for `armed` and for every `blocking`.
+
+`needs` lists the open typed needs the session's run raised, each `blocking` while the wait in effect names it in a `need` item, with its `dialog_tag`.
+
+- `--harness-session <id>` reads the wait the harness session with that id recorded last, through the pointer on `anchor-<id>`. A root anchor with no pointer reads `none-declared` with `session: null`.
+- `--dialog-text <text | @file>` adds `dialog_need`: the identity of the first blocking need whose `dialog_tag` the text carries, else `null`. The text is capped at 64 KiB (over it: exit 2, `invalid_dialog_text`), searched only for the tags, and neither stored nor printed.
+
+A read that can't answer prints `{"v":1,"error":{"code":"<code>","message":"..."}}` and exits non-zero: `unknown_session` or `no_anchor` (1), `store_unreadable` (3). A `set` or `clear` that couldn't append exits 3 with `write_failed`. When the append landed and only the read after it failed, `set` and `clear` exit 0 and print `{"v":1,"written":"recorded"|"ended","error":{"code":"store_unreadable","message":"..."}}`. A reader treats any error object, any non-zero exit and any `v` it doesn't know as "can't tell".
+
+The read is `koto_session_reader::waits::read`, so a program that links the reader crate computes the same answer from the log.
+
 ### session
 
 The `session` subcommand group provides direct access to session directories. These are useful for skills that need to read or write session-local artifacts, and for manual cleanup during development.
