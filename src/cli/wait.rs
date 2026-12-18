@@ -22,7 +22,11 @@
 //! (DESIGN-declared-waits.md, Decision 2). An id failing
 //! [`anchor::valid_token`] writes neither the pointer nor the flag.
 //!
-//! `set` and `clear` print the read as it stands after their write. Neither
+//! `set` and `clear` print the read as it stands after their write. When
+//! that read can't be given, the write has still landed: they exit 0 and
+//! print `written` (`recorded` or `ended`) beside a `store_unreadable` error
+//! object, never `write_failed`, which is kept for a write that didn't
+//! land. Neither
 //! counts as the session working: the read ends a wait, reason `activity`,
 //! at the session's next activity-class event (evidence, a transition, a
 //! context write outside `koto/`), and koto writes nothing to record that
@@ -537,10 +541,72 @@ impl validate::Targets for StoreTargets<'_> {
     }
 }
 
+/// What `set` or `clear` wrote before the read it prints.
+#[derive(Debug, Clone, Copy)]
+enum Written {
+    /// `set` appended the wait's record.
+    Recorded,
+    /// `clear` appended the wait's end.
+    Ended,
+}
+
+impl Written {
+    fn as_str(self) -> &'static str {
+        match self {
+            Written::Recorded => "recorded",
+            Written::Ended => "ended",
+        }
+    }
+}
+
+/// Print `name`'s read after `set` or `clear` wrote `written`. The write
+/// has landed, so a read that can't be given now is no refusal: it prints
+/// `{"v":1,"written":"<recorded|ended>","error":{"code":"store_unreadable",...}}`
+/// and exits 0, and the message says the write landed. The caller runs
+/// `koto wait show` for the read once the store answers.
+fn print_read_after_write(
+    backend: &crate::session::Backend,
+    name: &str,
+    written: Written,
+) -> anyhow::Result<()> {
+    let unreadable = |why: String| -> anyhow::Result<()> {
+        let what = match written {
+            Written::Recorded => "the wait was recorded",
+            Written::Ended => "the wait was ended",
+        };
+        let out = serde_json::json!({
+            "v": waits::READ_VERSION,
+            "written": written.as_str(),
+            "error": {
+                "code": ReadRefusal::StoreUnreadable.code(),
+                "message": format!("{what}, but the read after it could not be given: {why}"),
+            },
+        });
+        println!("{}", serde_json::to_string(&out)?);
+        Ok(())
+    };
+    let events = match backend.read_events(name) {
+        Ok((_, events)) => events,
+        Err(e) => return unreadable(format!("the session's log could not be read: {e}")),
+    };
+    let lookups = StoreLookups::new(backend, name, &events);
+    match waits::read(name, &events, &lookups, SystemTime::now()) {
+        Ok(read) => {
+            println!("{}", serde_json::to_string(&read)?);
+            Ok(())
+        }
+        Err(_) => {
+            let why = lookups.open.err().unwrap_or_default();
+            unreadable(format!(
+                "the session's open needs could not be listed: {why}"
+            ))
+        }
+    }
+}
+
 /// Print `name`'s read, with `dialog_need` for `dialog` when one is given.
 /// A read whose needs can't be listed refuses with `store_unreadable`
-/// instead, after `set` or `clear` has written too: the read can't be
-/// given whole.
+/// instead: the read can't be given whole.
 fn print_read(
     backend: &crate::session::Backend,
     name: &str,
@@ -607,7 +673,7 @@ fn handle_set(
     if let Err(e) = record(backend, name, &events, items, WaitSource::Declared) {
         write_failed(&e.to_string());
     }
-    print_read(backend, name, &read_log(backend, name), None)
+    print_read_after_write(backend, name, Written::Recorded)
 }
 
 /// A write that failed: exit 3 with the store's error.
@@ -861,7 +927,7 @@ fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result
     ) {
         write_failed(&e.to_string());
     }
-    print_read(backend, name, &read_log(backend, name), None)
+    print_read_after_write(backend, name, Written::Ended)
 }
 
 fn handle_show(

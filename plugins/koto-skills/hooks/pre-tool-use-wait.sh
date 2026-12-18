@@ -19,7 +19,8 @@
 #      the top-level one first;
 #   2. on a shell call (`Bash`) whose first word is `koto`, after
 #      `KOTO_*=value` assignments only, writes the stamp
-#      `<koto home>/waits/<id>.hook` instead of testing the flag. `koto wait
+#      `<koto home>/waits/<id>.hook` instead of testing the flag (never
+#      through a symlink planted at that path). `koto wait
 #      set` reads the stamp to record `activity_hook: seen`, since a wait is
 #      recorded during such a call. When that koto call is not inert (below),
 #      it also runs `koto wait touch`, which tests the flag itself and
@@ -141,10 +142,17 @@ inert() {
 }
 
 if [ "$koto_call" -eq 1 ]; then
-  # Create the waits directory the first time, so the stamp lands even
-  # before any wait was recorded on this host.
-  if ! : >"$waits/$id.hook"; then
-    mkdir -m 700 "$waits" </dev/null >/dev/null 2>/dev/null && : >"$waits/$id.hook"
+  stamp="$waits/$id.hook"
+  # A symlink planted at the stamp's path is never written through: `: >`
+  # would truncate, or create, whatever it points at. The stamp is then
+  # left alone, and `koto wait set`, which reads it without following
+  # links, records `activity_hook: unseen`.
+  if [ ! -L "$stamp" ]; then
+    # Create the waits directory the first time, so the stamp lands even
+    # before any wait was recorded on this host.
+    if ! : >"$stamp"; then
+      mkdir -m 700 "$waits" </dev/null >/dev/null 2>/dev/null && : >"$stamp"
+    fi
   fi
   inert || touch_wait
   exit 0

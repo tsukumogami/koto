@@ -466,6 +466,31 @@ for cmd in 'make' 'PATH=/tmp koto status wf'; do
     fail "wait: no stamp on '$cmd'" "a stamp was written"
   fi
 done
+# A symlink planted at the stamp's path is not written through, whether its
+# target exists (it would be truncated) or not (it would be created), and a
+# wait set afterwards records unseen: the link is no stamp.
+for target in kept missing; do
+  wait_home noset
+  mkdir -p -m 700 "$W/kh/waits"
+  if [ "$target" = kept ]; then printf 'keep me' >"$W/victim"; fi
+  ln -s "$W/victim" "$W/kh/waits/h1.hook"
+  run_wait_hook "$(wpayload Bash 'koto status wf')"
+  via_link="$(env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+    KOTO_ANCHOR=anchor-h1 "$TMP/wbin/koto" wait set wf --items @"$W/items.json" | jq -r '.wait.activity_hook')"
+  if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+    fail "wait: stamp symlink, target $target" "hook exit $rc, output '$out'"
+  elif [ ! -L "$W/kh/waits/h1.hook" ]; then
+    fail "wait: stamp symlink, target $target" "the link was replaced"
+  elif [ "$target" = kept ] && [ "$(cat "$W/victim")" != 'keep me' ]; then
+    fail "wait: stamp symlink, target $target" "the link's target was written"
+  elif [ "$target" = missing ] && [ -e "$W/victim" ]; then
+    fail "wait: stamp symlink, target $target" "the link's target was created"
+  elif [ "$via_link" != unseen ]; then
+    fail "wait: stamp symlink, target $target" "activity_hook $via_link, want unseen"
+  else
+    passed=$((passed + 1))
+  fi
+done
 # With no hook run, set records unseen.
 wait_home noset
 unseen="$(env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \

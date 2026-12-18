@@ -107,7 +107,7 @@ fn plugin_hook_file_is_matcher_group_shaped_and_keeps_old_hooks_off() {
 }
 
 #[test]
-fn plugin_hook_file_registers_only_the_anchor_and_agent_hooks() {
+fn plugin_hook_file_registers_only_pre_tool_use_and_the_session_start_hook() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(root.join(HOOKS_FILE)).unwrap();
     let doc: Value = serde_json::from_str(&text).unwrap();

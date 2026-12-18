@@ -1798,6 +1798,66 @@ fn a_read_that_cannot_list_the_needs_is_store_unreadable() {
     assert!(r.get("needs").is_none(), "{r}");
 }
 
+/// Plant an entry the decision store can't parse, so listing `wf`'s open
+/// needs fails from here on.
+fn break_decisions(dir: &Path) {
+    raise_typed(dir, "wf");
+    let decisions = dir
+        .join("sessions")
+        .join("wf")
+        .join("ctx")
+        .join("koto")
+        .join("decisions");
+    std::fs::write(decisions.join("not-a-decision-id"), "junk").unwrap();
+}
+
+/// Whether the log's last `wait_recorded` has a `wait_ended` after it,
+/// read from the log itself, since the command's own read can't be given.
+fn last_wait_ended(dir: &Path) -> bool {
+    let log = lines(dir);
+    let recorded = of_type(&log, "wait_recorded");
+    let id = &recorded.last().expect("the log holds a wait")["payload"]["wait_id"];
+    of_type(&log, "wait_ended")
+        .iter()
+        .any(|e| &e["payload"]["wait_id"] == id)
+}
+
+#[test]
+fn set_whose_read_after_the_write_fails_exits_0_and_says_it_recorded() {
+    let dir = session();
+    break_decisions(dir.path());
+    let r = set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"checks","ref":SHA,"checks":["build"]}]),
+    );
+    assert_eq!(r["v"], 1, "{r}");
+    assert_eq!(r["written"], "recorded", "{r}");
+    assert_eq!(r["error"]["code"], "store_unreadable", "{r}");
+    let message = r["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("the wait was recorded"), "{message}");
+    assert!(r.get("armed").is_none(), "{r}");
+    assert!(
+        !last_wait_ended(dir.path()),
+        "the recorded wait is in effect"
+    );
+}
+
+#[test]
+fn clear_whose_read_after_the_write_fails_exits_0_and_says_it_ended() {
+    let dir = session();
+    set_items(
+        dir.path(),
+        &serde_json::json!([{"kind":"checks","ref":SHA,"checks":["build"]}]),
+    );
+    break_decisions(dir.path());
+    let r = run(dir.path(), &["wait", "clear", "wf"], 0);
+    assert_eq!(r["written"], "ended", "{r}");
+    assert_eq!(r["error"]["code"], "store_unreadable", "{r}");
+    let message = r["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("the wait was ended"), "{message}");
+    assert!(last_wait_ended(dir.path()), "the wait was ended in the log");
+}
+
 #[test]
 fn a_session_cleaned_up_after_the_wait_reads_met_gone_and_unarms_koto() {
     let dir = session();
