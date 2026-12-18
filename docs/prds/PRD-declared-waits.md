@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: In Progress
+status: Done
 problem: |
   A stopped agent session looks the same from outside whatever it waits for,
   and koto records no wait at all: not what the session stopped on, not
@@ -20,7 +20,7 @@ absorbed: docs/briefs/BRIEF-declared-waits.md
 
 ## Status
 
-In Progress
+Done
 
 Absorbed [BRIEF](docs/briefs/BRIEF-declared-waits.md); carried in Absorbed Brief.
 
