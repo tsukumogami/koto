@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   koto has no way to continue a session in a new one that holds everything
   the old one held. `koto session import` copies a whole session under a new
@@ -14,13 +14,42 @@ problem: |
   that stands alone into a new session with its own id, seal the old one
   with one conditional write that every writing command on every host
   honours, and do it the same way on one host and between two.
+decision: |
+  `koto session replace N` checks that N stands alone, writes an attempt
+  record beside it, and copies its whole past (log, keys, decisions, answers
+  aimed at it, template) into a successor with a new id. By default the
+  successor keeps the name N and lives at a bucket prefix hashed from its own
+  id and recorded in its header; on the local backend it's swapped into N's
+  directory. The copy is checked against a package index in the receiving
+  store, and the successor's header carries a cumulative list of every id it
+  absorbed, so signed answers stay valid without walking back. The commit is
+  one If-Match PUT that appends a `replaced` fence to N's log at the version
+  the package was cut from; a packs marker, a late-record carry, a forward on
+  the name's first log and a release follow, and running the command again
+  on any host finishes them. Writers meet the seal through reads they
+  already make, and the sealed source keeps a small tombstone with an
+  ordinary retention clock.
+rationale: |
+  Stale hosts PUT context objects without a condition and write over a log
+  with another session id under their own prefix, so a successor that shares
+  the source's keys can be overwritten; a place hashed from the successor's
+  id keeps every stale or older writer in the dead source while the name
+  still resolves. Reusing the existing supersede fence as the seal means
+  every build since v0.28 already honours it, and the pinned nine-request
+  tick is unchanged. A random id per run with resume on the same machine and
+  cut, and the seal's If-Match as the only arbiter, avoids leases and clocks
+  so one host and two behave the same. In-place commits, move-aside,
+  segment-named places, derived ids and exclusive intents were each rejected
+  because a stale writer, an older build or a second host could lose data
+  under them. The version floor (koto#669) is a precondition, and import's
+  conditional commit is a follow-up.
 ---
 
 # DESIGN: Session replace
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
