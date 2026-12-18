@@ -878,6 +878,45 @@ successor's sake, and nothing keeps the successor for the source's.
   repeat every refusal, flag and recovery path for a difference of one
   choice.
 
+### Decision 5: The chain read keeps its name
+
+Decision 2 swaps `koto session chain`'s walk for a read of the header, and
+left the command's name open. shirabe and scripts already call
+`koto session chain --json`.
+
+#### Chosen: Keep `koto session chain`, reading the absorbed list first
+
+The verb keeps its name and JSON shape. It prints the header's absorbed
+entries in order and then the session. It walks continues links only for a
+supersede chain, while supersede exists. Callers see a longer, correct
+chain and need no change.
+
+#### Alternatives Considered
+
+- **A new verb, such as `koto session lineage`.** Rejected because every
+  caller would have to move, and the old verb would keep the 64-hop,
+  local-only walk for the cases it gets wrong.
+
+### Decision 6: Readers ship a release before writers
+
+A seal, an absorbed header or a pending sentinel written today would be
+misread by every build that predates them. The floor can only refuse builds
+older than a release that already exists.
+
+#### Chosen: The reader changes ship in a release of their own, and the floor names it
+
+Implementation Phase 1 writes nothing new and ships first. The floor then
+names that release. Replace's writes ship later, behind
+`replace_floor_unmet`.
+
+#### Alternatives Considered
+
+- **Ship readers and writers in one release.** Rejected because a store
+  shared by mixed builds would hold seals and headers that builds a single
+  release older misread. The floor would then have to name the same release
+  that first writes them, with no release that reads them safely in
+  between.
+
 ## Decision Outcome
 
 The four decisions make one operation. `koto session replace N` checks that
@@ -938,11 +977,316 @@ required: replace never copies from a mirror.
 
 ## Solution Architecture
 
-Not written yet: a later /design phase replaces this line.
+### Overview
+
+`koto session replace N` runs as one command, in this order:
+
+1. Check that N stands alone, then take a per-name host lock.
+2. Write an attempt record beside N, then cut a package from N at the
+   version E it just read.
+3. Place the package at a new place, P' or `(P, NEW)`, check it against the
+   package index, and write the successor's log last, create-only and
+   pending.
+4. Seal N: one If-Match PUT on N's log at E, adding a `replaced` fence.
+5. Write the packs marker, carry late decision records, and write the root
+   forward when this isn't the name's first replace.
+6. Release the successor and delete the attempt record.
+
+On the local backend, steps 3 and 4 happen in a staging directory and end in
+a directory swap under N's locks. Every writing command already meets the
+seal through a read it already makes.
+
+### What this settles
+
+The open questions the design was asked to close, and where each is
+answered:
+
+- **The conditional commit write.** The seal is `put_state_if` with If-Match
+  on the ETag the package was cut from. It never falls back to an
+  unconditional write (Decision 1). The local backend's equivalent is the
+  same append, made under N's locks after a byte comparison.
+- **Torn pulls.** Replace never copies from a mirror under cloud. Every part
+  is hashed against the log and the index, and replace writes every file
+  atomically. The pull paths themselves stay koto#375's fix (Decision 3).
+- **The tombstone.** It's the sealed log plus `ctx/koto/packs/replaced`, at
+  every sealed place, and it's kept for good. Prune removes everything else
+  (Decision 1).
+- **Name reuse in the bucket's name index.** Each replace adds
+  `koto-names/N/<P'>`. The root's entry stays because the tombstone stays,
+  and no entry body is read (Decision 1).
+- **Cleanup of copies never sealed.** The attempt record beside N names
+  each copy. A copy is deleted once N's log has moved past its cut, or once
+  its own run has released, and never on age (Decision 3).
+- **The koto#818 lesson.** Nothing may seal a session another command has
+  half done. Replace refuses a source that is migrated, half imported, being
+  taken over, fenced or pending. Import and supersede learn to refuse a
+  sealed or pending source (Decision 3).
+
+### Components
+
+**New code:**
+
+- `src/cli/session_replace.rs` holds the command, its flags, the JSON
+  output, the stderr progress lines and the exit codes.
+- `src/session/replace/package.rs` holds the package index (`package.json`,
+  versioned), the cut, and checks 1 to 6. It also folds the log's context
+  keys, with `context_cleared` added. Its `cut` and `verify` take a store
+  trait, so the same code checks a local directory, a bucket place and,
+  later, an unpacked file.
+- `src/session/replace/cloud.rs` holds the cloud store work:
+  - attempt records
+  - the `--as` target claim
+  - placing parts and the pending log
+  - the seal
+  - the packs marker
+  - the late-record carry
+  - the root forward
+  - the `migrated.json` checks before and after the seal, and the undo
+  - the release
+
+  The seal and the forward call `put_state_if` directly, never
+  `put_state_stamped`.
+- `src/session/replace/local.rs` stages into `.replace-<N>-<sid>/`, appends
+  the seal under N's tick, state and manifest locks, swaps with
+  `exchange_dirs`, and renames the old copy to `N_r<k>`.
+- `src/engine/atomic_fs.rs` gains a file-replace helper: temp file, fsync,
+  rename.
+
+**Changed readers and writers:**
+
+- **koto-session-reader header and events.**
+  - `StateFileHeader` gains `absorbed` and `root`.
+  - `SessionSuperseded` gains `place`, `root`, `attempt` and `package`, all
+    optional.
+  - Two new events: `session_absorbed` and `name_forwarded`.
+  - The `schema_version = u32::MAX` pending sentinel gets its own message:
+    "replace in progress; run replace again".
+- **Decisions.** `koto-session-reader/src/decisions/entry.rs`,
+  `src/decisions/read.rs` and `validate_stored` take an own-id set (the
+  header id plus every absorbed pair). They gain the
+  `koto/copies/<recorder id>/<record id>` area and its validator. The
+  question index maps absorbed ids, and `Runs::stands_for` counts absorbed
+  names. `decisions raised` reads the session alone.
+- **`koto session chain`** keeps its name. It prints the header's absorbed
+  entries and then the session, and walks continues links only for
+  supersede chains (Decision 5).
+- **Writer checks.**
+  - Every local writer records the header's session id at first read and
+    refuses when the header under its lock names another. That follows the
+    first-read pattern in `src/session/fence_state.rs`, and includes
+    `fence_locally`.
+  - Decision verbs make one fresh listing after their create-only PUT, then
+    handle a seal they find there (Decision 1).
+- **Resolution.** The cloud pull path re-targets from a fence's `place`, or
+  the root's last `name_forwarded`, before a batch opens, and calls
+  `forget_probe`. Fleet walks from a seat and answer delivery follow it.
+- **Retention.**
+  - `status_of` (`src/session/inventory.rs`) reads a replaced seal as close
+    kind `Replaced`, stopped at the seal's `at`.
+  - `deletable_keys` keeps the tombstone.
+  - Prune and cleanup apply Decision 3's deletion rule to attempts. They
+    keep a sealed source's bulk while its successor is pending, and they
+    remove the bulk at each absorbed place once `retention.keep` has passed.
+- **Index audit and the dashboard** (`src/session/index_audit.rs`,
+  `src/session/remote_feed.rs`) recognise a synthetic prefix by the header's
+  or summary's `root`, and group by it instead of reading P' as a workspace.
+- **Decision listings** read the packs marker as "replaced; read the
+  successor" rather than a generic problem. That gives the sealed source's
+  `koto decisions` and local supersede's refusal a clear message.
+- **Import and supersede.**
+  - Import refuses a fenced log, an attempt record at the source's current
+    seq, and a fence found just before its marker.
+  - Supersede's cloud loser path reports `session_replaced`.
+
+### Key interfaces
+
+```
+koto session replace OLD [--as NEW] [--from WORKSPACE_PATH]
+    [--restart [--template PATH]] [--trust-template]
+    [--expect-state STATE] [--execution-dir DIR] [--wait SECS]
+```
+
+On success it prints `{"replaced": true, "successor": {"name", "id",
+"place"}, "source": {"name", "id"}, "restart", "template", "resumed",
+"swept", "unchecked"?, "winner"?}`, and exits 0. A refusal prints
+`{"error": {"code", "message", "sealed", "stage", "successor"?, "next"?,
+"ties"?}, "command": "session replace"}`. The new error codes are:
+
+- exit 2: `replace_not_alone`, `replace_source_sealed`,
+  `replace_source_superseded`, `replace_source_migrated`,
+  `replace_source_is_anchor`, `replace_name_taken`, `replace_floor_unmet`,
+  plus the existing `stale_state`
+- exit 1: `session_busy`, and `replace_unreadable` when the network is the
+  cause
+- exit 3: `replace_unreadable` when an object is corrupt
+
+All of them go in `docs/reference/error-codes.md`.
+
+The objects:
+
+| Object | Where | Written | Kept |
+|---|---|---|---|
+| Attempt record `replace/<sid>.json` | `<P>/N/` (local: the staging directory's name) | create-only, the run's first write | until the deletion rule or the run's release |
+| Target claim `replace-target.json` | `<P>/NEW/`, `--as` only | create-only | until release |
+| Successor log, pending | `<P'>/N/` or `<P>/NEW/` | create-only, last part | released by an If-Match header-only PUT |
+| Seal (`session_superseded`, `replaced: true`) | the source log | If-Match E | for good, as the tombstone |
+| `ctx/koto/packs/replaced` | the source | create-only | for good, as the tombstone |
+| `name_forwarded` line | the root log | If-Match on the root's ETag | for good |
+| `koto-names/N/<P'>` | the bucket | `ensure_indexed`, before the successor's log | while the place holds a log |
+
+The header field `absorbed` is a list of `{name, session_id, kind, store,
+from, until, through_seq, held_by, replaced_by, package}`. `root` is
+`{prefix, name}`. `session_absorbed` repeats the newest entry and records
+the old surroundings (`from_workspace`, `from_execution_dir`,
+`command_environment`) along with `restart`, plus the archived log's id and
+hash when `--restart` is used.
+
+### Data flow
+
+```
+check ties and states ── refuse with every tie named
+  │
+attempt record (create-only) ─── the only pointer to P' until the log lands
+  │
+cut at E: package index from N's log, ctx, decision areas, aimed index, template
+  │
+place parts at P' (hash before PUT; Content-MD5) ── resume skips good parts
+  │
+verify checks 1-6 against the receiving store
+  │
+successor log, create-only, schema_version = MAX (pending)
+  │
+LIST migrated.json ── SEAL: If-Match E on N's log ── 412: re-read, own fence? continue : refuse
+  │
+packs marker ── re-list decision areas, carry late records ── root forward (k >= 2)
+  │
+LIST migrated.json (undo if an import landed) ── release (If-Match header PUT) ── delete record
+```
+
+A writer on another host meets the seal like this:
+
+```
+koto next on a stale host ── probe sees a moved ETag ── pull GETs the sealed log
+  ── append refuses on the local fence, naming N at P'
+  ── the next command re-targets to P' (at most +4 requests once)
+```
 
 ## Implementation Approach
 
-Not written yet: a later /design phase replaces this line.
+The version floor (koto#669) comes first, from outside this design. It has
+to name a release at or above the one that ships the reader changes below.
+
+### Phase 1: Readers that understand a replace
+
+Every build has to understand a replace before any build can write one.
+This phase writes nothing new to any store. It ships in a release before
+Phase 3, and the floor names that release.
+
+Deliverables:
+
+- the header fields, the additive fence fields, `session_absorbed` and
+  `name_forwarded` in koto-session-reader
+- the pending-sentinel message
+- the decision readers' own-id set, the `koto/copies/` area, the question
+  index's absorbed map and `Runs::stands_for`
+- the `Replaced` close kind in `status_of` and the hierarchy judge, and
+  tombstone keys in `deletable_keys`
+- the session-id check under local locks, including `fence_locally`
+- the supersede loser-path fix and import's three refusals
+- packs-marker messages in the decision listings
+- `root`-aware index audit and dashboard grouping
+
+### Phase 2: The package
+
+The package builder and checker, with the context fold fix and the
+`atomic_fs` file-replace helper, in `src/session/replace/package.rs`. Unit
+tests cut and verify a local store and the in-process fake bucket. They show
+a torn key refusing by name, and the second-hop decision case reading in
+effect.
+
+### Phase 3: Local replace
+
+The command and its refusals, the attempt staging directory, the swap and
+the per-name lock, on the local backend only. Tests:
+
+- a kill at each local crash point
+- a waiting process refused by session id
+- `--restart` with the archived log
+- `koto session chain` reading the absorbed list
+
+### Phase 4: Cloud replace
+
+The attempt records, the target claim, placing parts, the seal, the carry,
+the `migrated.json` checks and the undo, and the release. Fault seams like
+import's `KOTO_TEST_IMPORT_FAULT` drive the tests:
+
+- a kill at each cloud crash point
+- two hosts at an equal cut and at different cuts
+- replace against supersede, both ways
+- an import marker landing between the seal and release, including the
+  restored-ETag re-seal
+- a re-run after stdout was lost
+- the nine-request tick at P'
+
+### Phase 5: Name resolution
+
+The pull-path re-target, the root forward, and fleet and answer-delivery
+resolution. Tests:
+
+- a host with no copy, after one replace and after many
+- a host several replaces behind
+- the index fallback with the root deleted by hand
+- a stale host re-PUTting the pending header after release
+
+### Phase 6: Retention and cleanup
+
+The deletion rule in prune and cleanup, keeping the bulk while a successor
+is pending, and removing the bulk at absorbed places.
+
+### Phase 7: Skills and docs
+
+These change:
+
+- `koto-user` and `koto-adhoc`: replace, its refusals and its JSON
+- the error-codes reference
+- the cloud sync guide's import section, which points new moves at replace
+
+`koto-author` is checked and probably unchanged. Docs name `koto session
+replace` only once the verb exists, so `tests/doc_names` keeps passing. The
+evals run per the repo's skill rules.
+
+### Related work
+
+- **koto#669, the version floor:** a precondition, as above.
+- **#1035, a session's working directory as a setting (open design PR):**
+  it uses the same `origin.store.prefix` field and adds a pointer under a
+  new directory's prefix so another host finds a run. Replace's resolution
+  (a fence `place` and the root forward) and that pointer both answer "where
+  does this name live now". They should share one reader in `located_probe`,
+  and one rule that a recorded place wins over the directory hash. Whichever
+  lands second adapts to the first.
+- **#1034, a parent holds the list of its children (merged design):** replace
+  refuses parents and children today. The later live-tree design builds on
+  that list.
+- **#1023, a successor acting on its taken-over anchor's questions (open
+  PR):** it works on the supersede path and stamps `stood_for`. Replace
+  refuses open questions, and absorbed ids cover the stand-alone case. The
+  two should agree on how a successor stands for an earlier id.
+- **#1039, holding a session made outside the anchor's workspace (open
+  PR):** replace settles held-by links by the caller's `KOTO_ANCHOR`, and
+  should follow #1039's workspace rule.
+- **#313, an import verb with a migrated marker:** replace takes over moves
+  between hosts. Import's conditional commit, or its removal, is a follow-up.
+- **#585, a same-name replace that doesn't say which close released a
+  session:** that concerns `init --replace-terminal`, which this design
+  doesn't change.
+- **Also related:** koto#375 (atomic pulls, recommended), koto#745 (cost and
+  progress), koto#664 (holder history), koto#583 (fixed for replace only),
+  koto#891 (the chain read no longer reads whole logs for replace),
+  koto#970 (requests opened on another host can't be checked, and are
+  reported as unchecked).
+- **New tests** use the isolated harness #1042 introduces. They avoid the
+  shared-home patterns behind the open flaky-test issues.
 
 ## Security Considerations
 
@@ -950,4 +1294,69 @@ Not written yet: a later /design phase replaces this line.
 
 ## Consequences
 
-Not written yet: a later /design phase replaces this line.
+### Positive
+
+- **A successor is whole and stands on its own.** It reads its own past,
+  signed answers included, with every earlier session removed. It needs no
+  walk back, no hop cap and no host-local chain.
+- **A replace commits at exactly one point.** Before the seal, the source
+  is untouched. After it, the same command on any host finishes the job. No
+  lock spans hosts, and no lease or clock is involved.
+- **The name keeps reaching the live session after any number of
+  replaces.** That holds inside one workspace and on the local backend, and
+  a successful tick costs nine requests as it does today.
+- **A stale or older writer can't reach the successor.** It lands in the
+  dead source or is refused there.
+- **Re-runs are cheap.** One after a dropped connection moves only what's
+  missing, and the stderr progress lines answer koto#745's "is it still
+  working".
+- **A sealed source gets an ordinary retention clock.** That fixes
+  koto#583 for replace.
+- **Imported sessions come out whole.** Running them through replace fixes
+  import's one-hop decision loss.
+
+### Negative
+
+- **Each replace leaves a tombstone, and a new 16-hex top-level prefix
+  under cloud.** Neither is ever removed. An undeclared bucket's sweeps fan
+  out over more prefixes.
+- **Replace is costly on purpose.** The tie scan reads every header in the
+  workspace, and the copy is a real copy: about two requests per key, as
+  with import. It's fine by hand and wrong in a loop.
+- **Older builds have limits.** Builds older than v0.31.0, on a host whose
+  mirror was swapped, would write over the root tombstone. Builds older
+  than the floor can't be refused at all. Both rest on koto#669.
+- **One round trip of exposure stays between replace and import** until
+  import commits conditionally.
+- **The sealed source stops answering for itself.** Its decision listing
+  reads "replaced" rather than its records, so anyone reading the old copy
+  has to go to the successor.
+- **A successor that's never finished blocks import at its cut** until
+  someone runs replace again or the source moves on.
+- **The first replace of a name doesn't write the root forward.** Hosts
+  catching up through an intermediate place take one more hop.
+- **Several readers change at once:** headers, decision readers, retention,
+  resolution, index audit and the dashboard. They have to ship together, a
+  release ahead of the writer.
+
+### Mitigations
+
+- **Tombstones are small.** A tombstone is a header, a seal and any
+  forwards, so it can be compacted once retention has passed. Declaring
+  the bucket keeps sweeps contained, and summaries carry `root` so the
+  dashboard groups a name's places together.
+- **The cost is documented.** The docs and the `koto-user` skill say
+  replace is a by-hand command with a full scan. Resume keeps re-runs from
+  paying twice.
+- **The floor is a hard precondition.** Replace refuses
+  `replace_floor_unmet` until koto#669 is in effect in the store.
+- **The import window loses nothing,** because the import's copy is the
+  live one. The follow-up that makes import commit by If-Match on the
+  source log closes the window.
+- **Pending successors stay visible.** The sentinel's message and the
+  `next` field tell the caller to run replace again. The attempt record
+  makes each pending successor findable through the source, and
+  `koto session cleanup` removes the ones that can never seal.
+- **The rollout order covers mixed builds.** The reader changes ship first
+  (Decision 6), so the floor can name a release that reads everything a
+  replace writes.
