@@ -24,6 +24,7 @@ mod koto_command;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use fake_s3::FakeS3;
 use sha2::{Digest, Sha256};
@@ -442,4 +443,104 @@ fn a_session_imported_away_releases_the_path() {
     assert_eq!(h.needed_read_only(&h.w1), (0, "not needed".to_string()));
     h.s3.fail("GET", &marker, 500);
     assert_eq!(h.needed_read_only(&h.w1).0, 1);
+}
+
+/// How many running sessions the concurrency cases put under one path: more
+/// than the six a serial walk answers in time, and more than one round of
+/// the eight walks a call runs at once.
+const MANY: usize = 12;
+
+/// The sessions of the concurrency cases that keep the path.
+const KEPT: [usize; 3] = [2, 5, 9];
+
+fn many_name(i: usize) -> String {
+    format!("s{i:02}")
+}
+
+impl Hosts {
+    /// `MANY` running sessions on host 1 under `w1`, every one but those in
+    /// `KEPT` continued from host 2 in a workspace outside it, so the bucket
+    /// knows the successors and host 1 doesn't. Returns the line the verb
+    /// answers: the one a walk in name order gives, naming the first kept
+    /// session.
+    fn many_running(&self) -> String {
+        let w1 = self.w1.to_str().unwrap().to_string();
+        for i in 0..MANY {
+            self.init(1, &self.w1, &many_name(i), &[]);
+        }
+        for i in (0..MANY).filter(|i| !KEPT.contains(i)) {
+            let pred = many_name(i);
+            let successor = format!("r{i:02}");
+            self.init(
+                2,
+                &self.w2,
+                &successor,
+                &["--continues", &pred, "--continues-from", &w1],
+            );
+        }
+        format!(
+            "needed ({} sessions): session {} has an unfinished run; release it with koto cancel {}",
+            KEPT.len(),
+            many_name(KEPT[0]),
+            many_name(KEPT[0])
+        )
+    }
+}
+
+/// More running sessions than one round of walks holds answer as a walk in
+/// name order does: the successors released, the kept ones counted, the
+/// first-sorted kept one named, and nothing written.
+#[test]
+fn more_than_eight_running_sessions_answer_in_name_order() {
+    let h = Hosts::new();
+    let line = h.many_running();
+    assert_eq!(h.needed_read_only(&h.w1), (1, line.clone()));
+    // Where the bucket is slow to answer the answer doesn't change.
+    h.s3.set_latency(Duration::from_millis(20));
+    assert_eq!(h.needed_read_only(&h.w1), (1, line));
+}
+
+/// A measurement, not a check: with `PROBE_LATENCY_MS` (default 100) added
+/// to every bucket reply, a path with more than six running sessions
+/// answers in under two seconds, where the same requests one after another
+/// would take longer, and with the same line and exit code as without the
+/// latency.
+///
+/// cargo test --release --test session_needed_cloud_test probe_cloud_walks -- --ignored --nocapture
+#[test]
+#[ignore = "a measurement: it depends on the host's load"]
+fn probe_cloud_walks() {
+    let latency = Duration::from_millis(
+        std::env::var("PROBE_LATENCY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100),
+    );
+    let h = Hosts::new();
+    let line = h.many_running();
+    let quick = h.needed_read_only(&h.w1);
+    assert_eq!(quick, (1, line.clone()));
+
+    h.s3.set_latency(latency);
+    h.s3.clear_requests();
+    let started = Instant::now();
+    let slow = h.needed_with(1, &h.w1, true, &[]);
+    let wall = started.elapsed();
+    let requests = h.s3.requests().len();
+    // What the same requests cost one after another.
+    let serial = latency * requests as u32;
+    println!(
+        "{MANY} running sessions, {requests} requests, latency {latency:?}: \
+         {wall:?} concurrent, {serial:?} one after another, exit {}, {}",
+        slow.0, slow.1
+    );
+    assert_eq!(slow, quick, "latency changed the answer");
+    assert!(
+        serial > Duration::from_secs(2),
+        "the requests would take {serial:?} even one at a time; raise PROBE_LATENCY_MS"
+    );
+    assert!(
+        wall < Duration::from_secs(2),
+        "the call took {wall:?} against a bucket {latency:?} away"
+    );
 }
