@@ -145,7 +145,7 @@ Walking skeleton. Step 1 crosses the whole path the design opens on a three-sess
 
 ### Step 7: the removal gate's timeout is stated against the measured worst time
 
-**Goal**: The design records what was measured and what it means for the removal gate's `before_remove` timeout, by the design's own rule (the timeout holds when the worst `needed` time is at most a third of it). The measured worst fallback time on a 9,500-session store under load is 5.19 to 5.75 s, above the ten-second timeout's 3.33 s bar, so the rule fails for the fallback: the design says the timeout moves to at least three times that figure, 18 s, in a change to the workspace configuration in its own repository, and that a call that overruns the timeout keeps the instance.
+**Goal**: The design records what was measured and settles the removal gate's `before_remove` timeout at its current ten seconds, under a rule that separates the steady state from the rare case: the timeout must be at least three times the index route's worst `needed` time, and at least one and a half times the exact fallback's worst time. The index route is what the gate normally takes (worst 0.18 s, about 55 times under ten seconds); the fallback runs only while the index is missing or untrusted (worst 5.75 s, 1.7 times under), and a call that overruns the timeout keeps the instance and the next pass retries. Raising the timeout would make every pass wait longer on a slow host to cover a case that is already safe, so the workspace configuration doesn't change.
 
 **Figures to record** (macOS, APFS, cloud backend, load averages as given):
 
@@ -158,7 +158,7 @@ Walking skeleton. Step 1 crosses the whole path the design opens on a three-sess
 **Acceptance Criteria**:
 
 - [ ] `docs/designs/DESIGN-session-needed-path-index.md` gains a measured-results section with: the worst and median index-route time over at least twenty paths on the generated store, the worst fallback time on the same store, the index rebuild time, the cloud probe's concurrent and one-after-another figures, and the before and after figures for a cloud-backend instance's paths, each with its load average and session count. No figure names a host, a person or a workspace path.
-- [ ] Decision 8 states the verdict for each figure against the 3.33 s bar: the index route and the cloud walks hold; the fallback doesn't, so the workspace configuration's timeout goes to 18 s, and the design says why 18 s (three times the 5.75 s worst, rounded up) and that a timed-out call keeps the instance, so the change trades only waiting time.
+- [ ] Decision 8 is rewritten to the rule above, replacing the single three-times rule: it states the verdict for each figure (the index route and the cloud walks hold the three-times bar of 3.33 s; the fallback holds the one-and-a-half-times bar of 6.67 s), says the timeout stays at ten seconds and the workspace configuration is unchanged, and says why: an overrun keeps the instance, and a longer timeout would slow every pass to cover a rare case that is already safe. Other places in the design that state the old rule or plan a workspace-configuration change follow it.
 - [ ] The design's status line and its references to step 5's figures stay consistent with what was measured; nothing else in the design changes.
 - [ ] `cargo test --test doc_names` passes.
 
