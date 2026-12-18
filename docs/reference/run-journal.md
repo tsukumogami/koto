@@ -1239,9 +1239,10 @@ Like the rotation settings below, the key is read from user config only.
 
 ### Rotation
 
-Rotation is off by default, and stays off by default until the journal's
-consumers list rotated files. Turn it on with a size bound in user config,
-for example 64 MiB:
+Rotation is on by default, with a size bound of 64 MiB a file, and a size
+cap (see [Size cap](#size-cap)) keeps the journal and its rotated files
+together within 256 MiB. A user who never opens a config file gets both.
+Change the bound in user config:
 
 ```bash
 koto config set run_journal.rotate_bytes 67108864 --user
@@ -1250,12 +1251,27 @@ koto config set run_journal.rotate_bytes 67108864 --user
 The settings are read from user config only; `koto config set` refuses
 them without `--user`, and a project's `.koto/config.toml` can't change them,
 since the journal belongs to the user's store rather than to any one
-repository. A bound of 0 turns rotation off again.
+repository.
 
-With a bound set, the write that finds the journal at or over the bound
-first moves the journal to the next rotated name, then writes its records to
-a fresh `_run_journal.jsonl`. The check runs once per write, under the
-journal's lock and before anything is written. A write is one commit's
+A bound of 0 turns rotation off, and the size cap with it: koto then never
+moves or removes a journal file, and the journal grows without limit, as it
+did before rotation was on by default. A reader that copies the live
+journal by name and doesn't yet follow rotated files (see
+[Reading across a rotation](#reading-across-a-rotation)) can keep rotation
+off this way until it does:
+
+```bash
+koto config set run_journal.rotate_bytes 0 --user
+```
+
+The write that would take a non-empty journal past the bound first moves
+the journal to the next rotated name, then writes its records to a fresh
+`_run_journal.jsonl`. So no journal file grows past the bound, unless one
+write alone is larger than it, in which case that write goes whole into an
+empty file. A journal already at or over the bound, as one written with
+rotation off is when rotation is turned on, is moved at the next write. The
+check runs once per write, under the journal's lock and before anything is
+written. A write is one commit's
 records (a check's `check_evaluated` and its `check_rule` records, say, or a
 visit's `context_reads` and the `state_entered` that ends the visit), so
 they always land together in one file; a rotation can fall between two
@@ -1321,8 +1337,9 @@ order.
 
 ### Retention
 
-Rotated files are removed only during a rotation, and only when two things
-hold: the file is older than the retention bound, measured from its rotation
+Rotated files are removed only during a rotation, by age as described
+here or by the [size cap](#size-cap). By age, a file is removed only when
+two things hold: the file is older than the retention bound, measured from its rotation
 (koto stamps the file's modification time when it rotates it), and no
 recorded reader position still needs it. The newest rotated file is never
 removed, so the numbering never restarts and name order stays rotation
@@ -1368,6 +1385,44 @@ koto config set run_journal.reader_stale_days 90 --user
 With no positions recorded, the retention bound alone decides. A reader that
 records no position and stays away longer than the bound misses the files
 removed in the meantime.
+
+### Size cap
+
+Retention by age keeps a file for as long as a reader needs it, so on its
+own it doesn't bound the disk the journal takes. The size cap does. It's on
+by default at 256 MiB, and set in user config:
+
+```bash
+koto config set run_journal.max_total_bytes 268435456 --user
+```
+
+At each rotation, after retention by age, koto adds up the rotated files'
+sizes. While that total plus the rotation bound (room for the fresh journal
+to fill) is more than the cap, it removes the oldest rotated file. So the
+journal and its rotated files together stay within the cap: with the
+defaults, the live journal and at most three rotated files of up to 64 MiB
+each.
+
+What the cap drops is always the oldest records. Every record newer than
+the start of the oldest file kept is still on disk, the newest included.
+
+The cap removes a file even when a recorded reader position still needs it.
+A reader that keeps refreshing its position without reading on would
+otherwise hold every rotated file, and the journal would have no bound. koto
+prints a warning on standard error for each such file, naming it. A reader
+that falls more than the cap behind loses the records in the files removed:
+it notices when the device and inode it kept match no journal file, and
+carries on from the oldest file that's left.
+
+Two limits on the bound. The newest rotated file is never removed, so
+numbering never restarts; with a cap smaller than twice the rotation bound,
+the total can reach twice the rotation bound. And a journal that was already
+larger than the cap when rotation first moved it (one that grew with
+rotation off) is that newest file until the next rotation, which removes
+it.
+
+A cap of 0 turns the size cap off and leaves only retention by age. With
+rotation off, the cap does nothing, since it runs only at a rotation.
 
 ## Sent copy
 

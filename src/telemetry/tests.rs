@@ -2182,6 +2182,7 @@ fn rotate_at_one_byte() {
         rotate_bytes: 1,
         retain_days: 30,
         reader_stale_days: 90,
+        max_total_bytes: 0,
     });
 }
 
