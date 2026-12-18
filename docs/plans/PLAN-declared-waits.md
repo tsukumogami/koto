@@ -125,7 +125,24 @@ cost and parity checks, and the skills that teach agents to use it.
 
 ### Step 4: the read marks each open need blocking or not, and binds a tagged dialog to its need
 
-`koto wait show` lists each open need with `blocking` and `dialog_tag`, and `--dialog-text` returns `dialog_need` only for the named session's own blocking need.
+**Goal**: `koto wait show` lists, under a top-level `needs` array, every open typed need the read session raised (PRD R12), each with `identity`, `need_kind`, `blocking` and `dialog_tag` (`[need <identity>]`), and `--dialog-text <text | @file>` adds a top-level `dialog_need`: the identity of the read session's own blocking need whose tag appears in the text, or `null`. Step 3 left the pieces this builds on: `needs_standing(backend, session, ids)` in `src/decisions/questions.rs` already resolves a need as open, closed, foreign or unresolved from one local-store scan, `StoreLookups` in `src/cli/wait.rs` already builds that map for the current wait's need items, and the reader's `Lookups` trait in `koto-session-reader/src/waits.rs` is how the pure read asks the store. Blocking is computed, never stored (PRD R10, R11): a need is blocking exactly when the wait in effect names it in a `need` item; a wait that stops naming it, or ends (any `ended_reason`, `activity` included), makes it non-blocking. The open-need list comes from the store (extend `Lookups` with a call returning the run's open needs and their kinds, e.g. built from `questions::raised`/`raised_open`, so the reader crate stays read-only), and the reader computes `blocking` from the wait. A read with `activity_hook: unseen` still prints the marks; the doc comment and skill say readers treat them as "can't tell" (R32). Dialog text is capped at 64 KiB, searched only for tag strings, and neither stored nor echoed. `show --harness-session` gets the same `needs` and `--dialog-text`. Nothing about step 3's `set` validation, `met` computation or reason table changes.
+
+**Acceptance Criteria**:
+
+- [ ] `koto wait show <s> --format v1` prints `needs` as an array (empty when the session raised no open need), each entry with `identity`, `need_kind`, `blocking` and `dialog_tag` equal to `[need <identity>]`. Settled, withdrawn, moot and reversed needs, and needs with no need kind, are not listed.
+- [ ] A need named in a `need` item of the wait in effect reads `blocking: true`; an open need the wait doesn't name reads `false`.
+- [ ] Replacing the wait with one that no longer names the need, `koto wait clear`, and the session's next evidence (activity end) each turn it back to `blocking: false`; a new `set` naming it turns it `true` again.
+- [ ] `--dialog-text` containing the tag of the session's blocking need returns `dialog_need` equal to its identity; text with no tag, the tag of a non-blocking need, or the tag of another session's need returns `dialog_need: null`. Without `--dialog-text` the field is absent.
+- [ ] `--dialog-text @<file>` reads the file; text over 64 KiB exits 2 with an error object, and no part of the text appears in the output.
+- [ ] `show --harness-session <id>` prints the same `needs` and `dialog_need` as the read by name.
+- [ ] A read that can't resolve the needs (store unreadable) refuses with `store_unreadable` rather than printing an empty `needs`.
+- [ ] Steps 1 to 3's cases still pass.
+
+**Check**: `cargo test --test wait_cli_test` passes with named cases for listing, blocking on and off across replace, clear and activity, each `dialog_need` case, the file and cap cases, and the harness-session read. `cargo test -p koto-session-reader waits` covers the blocking computation from the wait. By hand, in a scratch home: raise a need in `wf`, `koto wait set wf --items '[{"kind":"need","needs":["<identity>"]}]'`, then `koto wait show wf --format v1 --dialog-text "please answer [need <identity>]"` reads that need `blocking: true` and `dialog_need: "<identity>"`; after `koto wait clear wf` the same read gives `blocking: false` and `dialog_need: null`.
+
+**Dependencies**: Step 3
+
+**Files**: `koto-session-reader/src/waits.rs`, `src/cli/wait.rs`, `src/decisions/questions.rs`, `tests/wait_cli_test.rs`
 
 ### Step 5: any tool call that isn't exempt ends the wait through the plugin hook
 
