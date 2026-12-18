@@ -28,6 +28,12 @@
 //! context write outside `koto/`), and koto writes nothing to record that
 //! end.
 //!
+//! A wait whose items include `session` writes `koto/links/waited-by/<waiter>`
+//! on each named session, and that session's terminal tick rings the wake
+//! file of each waiter whose wait in effect still names it
+//! ([`ring_waiters`]; DESIGN-declared-waits.md, Decision 5). A `need` item's
+//! waiter is the need's raiser, which an answer already rings.
+//!
 //! `set` checks its items before anything is written
 //! ([`crate::waits::validate`]): their shape first, then, once the session
 //! is known to exist, what they name. A refused `set` exits 2 with
@@ -63,6 +69,7 @@ use crate::engine::types::{now_iso8601, Event, EventPayload, WaitEnded, WaitReco
 use crate::session::anchor;
 use crate::session::context::ContextStore;
 use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
+use crate::session::links::{self, LinkHints, LinkKind};
 use crate::session::SessionBackend;
 use crate::waits::validate;
 use koto_session_reader::waits::{
@@ -627,6 +634,11 @@ fn write_failed(message: &str) -> ! {
 /// the hook at a wait the pointer doesn't name. A pointer or flag that
 /// can't be written is a warning; an append that fails is the error, with
 /// nothing after it written.
+///
+/// Every session a `session` item names gets `koto/links/waited-by/<name>`
+/// right after the record ([`write_waited_by`]), so its terminal tick can
+/// ring this session ([`ring_waiters`]). The names are checked against the
+/// session-name rule before anything at all is written.
 pub(crate) fn record(
     backend: &crate::session::Backend,
     name: &str,
@@ -634,6 +646,8 @@ pub(crate) fn record(
     items: Vec<WaitItem>,
     source: WaitSource,
 ) -> anyhow::Result<()> {
+    let named = named_sessions(&items);
+    check_link_names(name, &named)?;
     let current = waits::current_wait(events).filter(|c| c.in_effect());
     if let Some(current) = &current {
         backend.append_event(
@@ -660,6 +674,7 @@ pub(crate) fn record(
             .unwrap_or(ActivityHook::Unseen),
     };
     backend.append_event(name, &EventPayload::WaitRecorded(record), &now)?;
+    write_waited_by(backend, name, &named);
     // A replaced wait recorded in another harness session no longer has
     // anything for that session's hook to end.
     if let Some(old) = previous_harness.filter(|old| Some(old) != harness.as_ref()) {
@@ -686,6 +701,116 @@ pub(crate) fn record(
         None => {}
     }
     Ok(())
+}
+
+/// The sessions `items`' `session` items name, each once, in the order
+/// they first appear.
+fn named_sessions(items: &[WaitItem]) -> Vec<String> {
+    let mut named: Vec<String> = Vec::new();
+    let listed = items
+        .iter()
+        .filter(|it| it.kind == WaitItemKind::Session)
+        .filter_map(|it| it.target.get("sessions").and_then(|v| v.as_array()))
+        .flatten()
+        .filter_map(|v| v.as_str());
+    for session in listed {
+        if !named.iter().any(|n| n == session) {
+            named.push(session.to_string());
+        }
+    }
+    named
+}
+
+/// Refuse, before any link key is built, a named session that fails koto's
+/// session-name rule, and a waiter whose name can't be a link's peer. Both
+/// end up in a context key: the link `koto/links/waited-by/<waiter>` on
+/// each named session.
+fn check_link_names(waiter: &str, named: &[String]) -> anyhow::Result<()> {
+    if named.is_empty() {
+        return Ok(());
+    }
+    for session in named {
+        crate::discover::validate_workflow_name(session).map_err(|e| {
+            anyhow::anyhow!(
+                "a `session` item names '{}', which is not a session name: {e}",
+                anchor::named_preview(session)
+            )
+        })?;
+    }
+    links::validate_peer(LinkKind::WaitedBy, waiter)?;
+    Ok(())
+}
+
+/// Write `koto/links/waited-by/<waiter>` on each of `named`, through koto's
+/// writer: the key is under `koto/`, so it is no activity of the named
+/// session's, and nothing is written to the waiter's own log. The waiter
+/// itself is skipped (a session never links to itself), and a link that
+/// can't be written, as for a session the store no longer holds, is a
+/// warning: the wait is already recorded, and a missing link costs only the
+/// ring. Links are never removed when the wait ends.
+fn write_waited_by(backend: &crate::session::Backend, waiter: &str, named: &[String]) {
+    if named.is_empty() {
+        return;
+    }
+    let hints = LinkHints::for_peer(backend, waiter);
+    for session in named.iter().filter(|s| s.as_str() != waiter) {
+        if let Err(e) = links::write_link(backend, session, LinkKind::WaitedBy, waiter, &hints) {
+            eprintln!("warning: the wait on '{session}' has no waited-by link, so its end won't ring this session: {e}");
+        }
+    }
+}
+
+/// Ring the wake file of every session that recorded a wait naming
+/// `name`, read from `name`'s `waited-by` links: for its terminal tick
+/// (DESIGN-declared-waits.md, Decision 5).
+///
+/// A waiter is rung when its wait in effect still names `name` in a
+/// `session` item, or when its log can't be read, since a ring only means
+/// "look again". A waiter whose wait ended, was replaced by one that no
+/// longer names `name`, or that the store no longer holds, is not. Never
+/// fails the caller: every refusal is one warning on stderr.
+pub(crate) fn ring_waiters(backend: &dyn SessionBackend, store: &dyn ContextStore, name: &str) {
+    let waiters: Vec<String> = match links::read_links(store, name) {
+        Ok(found) => found
+            .into_iter()
+            .filter(|l| l.kind == LinkKind::WaitedBy)
+            .map(|l| l.peer)
+            .collect(),
+        Err(e) => {
+            eprintln!("warning: no waiter of '{name}' was rung: its links could not be read: {e}");
+            return;
+        }
+    };
+    if waiters.is_empty() {
+        return;
+    }
+    let Some(root) = crate::koto_home::koto_home() else {
+        eprintln!("warning: no waiter of '{name}' was rung: the koto root can't be resolved");
+        return;
+    };
+    for waiter in waiters {
+        if crate::discover::validate_workflow_name(&waiter).is_err() || !backend.exists(&waiter) {
+            continue;
+        }
+        let still_waiting = match backend.read_events(&waiter) {
+            Ok((_, events)) => names_session(&events, name),
+            Err(_) => true,
+        };
+        if !still_waiting {
+            continue;
+        }
+        if let Err(e) = crate::engine::wake_signal::ring(&root, &waiter) {
+            eprintln!("warning: could not deliver a wake to {waiter:?}: {e}");
+        }
+    }
+}
+
+/// Whether the wait in effect in `events` names `session` in a `session`
+/// item.
+fn names_session(events: &[Event], session: &str) -> bool {
+    waits::current_wait(events)
+        .filter(|c| c.in_effect())
+        .is_some_and(|c| named_sessions(&c.record.items).iter().any(|n| n == session))
 }
 
 /// End `name`'s wait `wait_id`, recorded in harness session `harness`, with
@@ -848,4 +973,37 @@ fn end_pointed_wait(backend: &crate::session::Backend, id: &str) {
         }),
         &now_iso8601(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_item(names: &[&str]) -> WaitItem {
+        validate::check_items(&serde_json::json!([{"kind": "session", "sessions": names}]))
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn named_sessions_lists_each_session_item_name_once() {
+        let mut items = vec![session_item(&["a", "b"]), session_item(&["b", "c"])];
+        items.extend(
+            validate::check_items(
+                &serde_json::json!([{"kind": "time", "at": "2999-01-01T00:00:00Z"}]),
+            )
+            .unwrap(),
+        );
+        assert_eq!(named_sessions(&items), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_name_failing_the_session_name_rule_is_refused_before_any_link() {
+        let named = vec!["a".to_string(), "../x".to_string()];
+        let err = check_link_names("wf", &named).unwrap_err().to_string();
+        assert!(err.contains("not a session name"), "{err}");
+        assert!(check_link_names("../wf", &["a".to_string()]).is_err());
+        assert!(check_link_names("wf", &["a".to_string()]).is_ok());
+        assert!(check_link_names("../wf", &[]).is_ok());
+    }
 }

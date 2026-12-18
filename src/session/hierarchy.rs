@@ -29,6 +29,10 @@
 //! instant is the latest stop among its members, and it is released when the
 //! retention (`retention.keep`) has passed since then.
 //!
+//! A waited-by link (`koto/links/waited-by/<waiter>`) is no edge either and
+//! is not read at all: it only routes a wake, so a session someone waits on
+//! is released as if nobody did.
+//!
 //! A continues link (`koto/links/continues/<pred>`) is no edge. The scan
 //! keeps it out of every component and resolves it into a directed list
 //! that [`Judge::relation`] reads as an overlay beside the pin: a session

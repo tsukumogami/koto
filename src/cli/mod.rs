@@ -6261,6 +6261,13 @@ fn finish_terminal_tick(
         defer_for_parent = matches!(append_result, ChildCompletedAppend::AppendFailed);
     }
 
+    // Once per arrival, after the parent's notice: ring every session whose
+    // wait still names this one (DESIGN-declared-waits.md, Decision 5). A
+    // ring never fails the tick.
+    if arrival {
+        wait::ring_waiters(backend, context_store, name);
+    }
+
     // The terminal record and the parent's notice are journaled. Send the
     // queued session records now, while the session directory still
     // exists: what follows may remove it, and a record dropped after that

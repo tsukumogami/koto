@@ -67,16 +67,23 @@ pub enum LinkKind {
     /// ([`crate::session::fleet::record::adopt`]); the record, not the
     /// link, is what readers take as the dispatcher.
     AdoptedBy,
+    /// The peer recorded a wait naming the session holding the link in a
+    /// `session` item (DESIGN-declared-waits.md, Decision 5). The session's
+    /// terminal tick reads these to ring each waiter still waiting on it.
+    /// Never removed when the wait ends: a stale one rings nothing. Joins no
+    /// retention hierarchy (`crate::session::hierarchy`).
+    WaitedBy,
 }
 
 impl LinkKind {
     /// Every kind koto knows.
-    pub const ALL: [LinkKind; 5] = [
+    pub const ALL: [LinkKind; 6] = [
         LinkKind::DispatchedBy,
         LinkKind::HeldBy,
         LinkKind::Closes,
         LinkKind::Continues,
         LinkKind::AdoptedBy,
+        LinkKind::WaitedBy,
     ];
 
     /// The kind's key component, as it appears in `koto/links/<kind>/`.
@@ -87,6 +94,7 @@ impl LinkKind {
             LinkKind::Closes => "closes",
             LinkKind::Continues => "continues",
             LinkKind::AdoptedBy => "adopted-by",
+            LinkKind::WaitedBy => "waited-by",
         }
     }
 
