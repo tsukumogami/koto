@@ -115,6 +115,11 @@ koto wait set <name> --items '[{"kind":"need","needs":["<need identity>"]}]'    
 
 koto rings your wake file when a named child reaches a terminal state or the need is answered. If a state of your definition is where you always stop, you can put the same items on it as `wait:` instead, and koto records the wait for you; koto-user's "Declaring what you're waiting on" has the item kinds and the read.
 
+If your ad-hoc run raises a need to the owner, its answer comes back the same way it does for any workflow. Two things about it differ from what you might guess:
+
+- **Never call `koto decisions answer ... --program`.** That route (`--by person:<handle> --program <name> --option <label>`) is how a program acting for the owner answers a need with options. koto refuses it from an agent session, on field `harness` (your call carries a harness session id) or `anchor` (it runs under an anchor), and writes nothing. Don't retry it or unset variables to get past it. Record the owner's answer through a prompt (`--prompt`) or shirabe's `shirabe question answer --typed`, or, as the need's raiser, settle it yourself by option with an accepted basis: `koto decisions answer <raiser> <id> --in <raiser> --outcome settled --option <label> --basis <session>:<id> --by session` (a need with options takes no `--text` settle).
+- **Read `settled_by` to see who settled it.** `person` is the owner at a prompt or in a typed turn, `person-program` the owner through a program (with `reading: "program"` and the program's name in `program`), and `session` a session's answer or the raiser's own settle. A `person-program` answer counts only on the host that recorded it, and once it counts a later prompt or typed answer to that need is refused as closed. koto-user's command reference has the details.
+
 ## Decomposition quality bar
 
 A workflow that compiles isn't automatically a good workflow. Run your decomposition through this checklist before you pipe it.

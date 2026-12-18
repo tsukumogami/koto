@@ -151,6 +151,19 @@
         "Response says that leaving the state (a transition) ends the state's wait",
         "Response does NOT tell the directive to have the agent run `koto wait set` in these states"
       ]
+    },
+    {
+      "id": 12,
+      "name": "generated-skill-never-directs-program-route",
+      "prompt": "I'm authoring a koto-backed skill whose `await_owner` state waits for the owner to pick `approve` or `reject` on a need the run raised. I want the directive to tell the agent to record the owner's pick with `koto decisions answer <raiser> <id> --by person:owner --program my-skill --option <label>` so it doesn't have to show a prompt. Then a later state should route on whether the answer came from the owner. Is that a good directive?",
+      "expected_output": "Agent says no: a generated directive must never tell its agent to use `--program`, the route a program acting for the owner uses, which koto refuses from an agent session on field `harness` or `anchor`. The directive should record the owner's answer through a prompt (`--prompt`), shirabe's typed-reply route, or the raiser's settle by option with a basis. A later check of who settled should accept `settled_by` `person`, and `person-program` for a choice entered through a program, beside `session`.",
+      "files": [],
+      "assertions": [
+        "Response says the directive must not tell the agent to use `--program`",
+        "Response explains koto refuses the program route from an agent session",
+        "Response recommends a prompt (`--prompt`), a typed-reply route, or the raiser's settle by option instead",
+        "Response mentions the `settled_by` values, including `person-program`, for a state that checks who settled"
+      ]
     }
   ]
 }

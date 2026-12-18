@@ -1735,7 +1735,8 @@ pub enum DecisionsSubcommand {
     },
     /// Answer an escalation, by its session name and id, recording the
     /// answer in the session named by `--in`. Nothing is written in the
-    /// question's session
+    /// question's session, except by `--program`: a person's choice entered
+    /// through a program, recorded in the raiser or its newest successor
     Answer {
         /// The question's session name
         name: String,
@@ -1988,7 +1989,7 @@ pub(super) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
 /// back-reference beside the predecessor (recorded under the local backend,
 /// by an earlier build, or under another name) gets it now, before the
 /// command writes or pushes anything ([`Backend::ensure_backref`]).
-fn refuse_if_unlocated(backend: &Backend, session: &str, command: &str) {
+pub(super) fn refuse_if_unlocated(backend: &Backend, session: &str, command: &str) {
     if let Err(e) = backend.check_located(session) {
         refuse_unlocated(&e, command);
     }
@@ -2149,7 +2150,7 @@ fn superseded_refusal(
 /// superseded, before `command` writes anything to it. The log append
 /// refuses the same write on its own; checking first keeps a command that
 /// writes a store or a file before it appends from writing that.
-fn refuse_if_superseded(backend: &dyn SessionBackend, session: &str, command: &str) {
+pub(super) fn refuse_if_superseded(backend: &dyn SessionBackend, session: &str, command: &str) {
     if let Some((message, fields)) = superseded_refusal(backend, session) {
         let mut body = serde_json::json!({
             "error": message,
@@ -4448,8 +4449,14 @@ fn run_command(app: App) -> Result<()> {
                     refuse_if_superseded(&backend, &reverser, "decisions reverse");
                     decisions::handle_reverse(&backend, &name, &id, reversal)
                 }
+                DecisionsSubcommand::Answer { name, id, answer } if answer.program.is_some() => {
+                    // The program route runs its agent-caller test before
+                    // any read, so it locates the raiser and the holder
+                    // itself, after that test.
+                    decisions::handle_program_answer(&backend, &name, &id, answer)
+                }
                 DecisionsSubcommand::Answer { name, id, answer } => {
-                    let answerer = answer.in_session.clone();
+                    let answerer = answer.in_session.clone().unwrap_or_default();
                     refuse_if_unlocated(&backend, &answerer, "decisions answer");
                     refuse_if_superseded(&backend, &answerer, "decisions answer");
                     decisions::handle_answer(&backend, &name, &id, answer)
