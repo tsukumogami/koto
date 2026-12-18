@@ -2014,14 +2014,17 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             ),
         );
     }
+    // One read of the run chains and takeovers serves the checks and the
+    // stamp, so an answer for a taken-over anchor lists the store once.
+    let runs = crate::decisions::questions::Runs::new(backend);
     check_closing(
-        backend, &index, &question, &answerer, &outcome, person, &basis, &evidence,
+        backend, &runs, &index, &question, &answerer, &outcome, person, &basis, &evidence,
     );
     // A session's answer it may give because its run took over the anchor
     // the question waits on says so, so it keeps counting whatever the
     // lane does later (koto#1007).
     if !person && outcome == "answered" {
-        if let Some(stood) = stood_for(backend, &index, &question, &answerer) {
+        if let Some(stood) = stood_for(&runs, &index, &question, &answerer) {
             subject.insert(
                 crate::decisions::questions::STOOD_FOR.to_string(),
                 serde_json::Value::String(stood),
@@ -2601,15 +2604,14 @@ fn live_anchor(backend: &Backend, name: &str) -> Option<String> {
 /// ([`crate::decisions::questions::Runs::took_over`]), for the answer's
 /// `stood_for` field.
 fn stood_for(
-    backend: &Backend,
+    runs: &crate::decisions::questions::Runs,
     index: &Index,
     question: &DecisionBody,
     answerer: &str,
 ) -> Option<String> {
     use crate::decisions::body::Recipient;
     use crate::decisions::questions;
-    let runs = questions::Runs::new(backend);
-    let current = questions::resolve(index, &runs, question)
+    let current = questions::resolve(index, runs, question)
         .current()
         .cloned()?;
     let Recipient::Anchor(a) = &current else {
@@ -2634,6 +2636,7 @@ fn stood_for(
 #[allow(clippy::too_many_arguments)]
 fn check_closing(
     backend: &Backend,
+    runs: &crate::decisions::questions::Runs,
     index: &Index,
     question: &DecisionBody,
     answerer: &str,
@@ -2650,13 +2653,12 @@ fn check_closing(
     if !closing_own && person {
         return;
     }
-    let runs = questions::Runs::new(backend);
-    let resolution = questions::resolve(index, &runs, question);
+    let resolution = questions::resolve(index, runs, question);
     let current = resolution
         .current()
         .cloned()
         .expect("a question has a typed recipient");
-    let history = || questions::history_labels(index, &runs, question).join(" -> ");
+    let history = || questions::history_labels(index, runs, question).join(" -> ");
     if let Some(c) = resolution.in_effect {
         let what = if closing_own {
             format!("it isn't {outcome}")
@@ -2689,7 +2691,7 @@ fn check_closing(
                 ),
             );
         }
-        if !questions::addressed_to(&runs, &current, answerer) {
+        if !questions::addressed_to(runs, &current, answerer) {
             refuse(
                 COMMAND,
                 &DecisionError::invalid(
@@ -2709,7 +2711,7 @@ fn check_closing(
         .unwrap_or_else(|e| refuse(COMMAND, &e))
         .session
         .id;
-    if !questions::raised_by(&runs, question, answerer, &answerer_id) {
+    if !questions::raised_by(runs, question, answerer, &answerer_id) {
         refuse(
             COMMAND,
             &DecisionError::invalid(
@@ -3044,7 +3046,10 @@ pub fn handle_readdress(
             ),
         );
     }
-    let index = Index::scan(backend, false);
+    // One listing of the store serves the index and, should a rule need
+    // them, the takeovers (koto#1007).
+    let listed = crate::decisions::read::local_sessions(backend);
+    let index = Index::scan_listed(backend, false, listed.clone());
     let status = index.status(&question);
     if status != "in-effect" {
         refuse(
@@ -3058,7 +3063,11 @@ pub fn handle_readdress(
             ),
         );
     }
-    let runs = questions::Runs::new(backend);
+    let listed_host = questions::Listed {
+        backend,
+        sessions: &listed,
+    };
+    let runs = questions::Runs::new(&listed_host);
     let resolution = questions::resolve(&index, &runs, &question);
     if let Some(closing) = resolution.in_effect {
         refuse(

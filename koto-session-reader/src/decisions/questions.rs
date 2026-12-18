@@ -57,33 +57,42 @@ pub trait QuestionHost {
         false
     }
 
-    /// The anchors a superseding run took over, each with the names that
-    /// stand for it: the newest run that took it over and the anchor
-    /// holding that run. Such a name may answer, pass up and carry a
-    /// question waiting on the anchor, as a run may one waiting on a run it
-    /// continues. A host that can't tell keeps the default, no anchor
-    /// taken over, so only the anchor itself acts for it: the conservative
+    /// The anchors superseding runs took over, read once for a whole read
+    /// ([`Takeovers`]). A host that can't tell keeps the default, none, so
+    /// only an anchor itself acts for it, and a stamped entry counts only
+    /// from the anchor or a run continuing the addressee: the conservative
     /// reading.
-    fn anchors_taken_over(&self) -> BTreeMap<String, BTreeSet<String>> {
-        BTreeMap::new()
+    fn takeovers(&self) -> Takeovers {
+        Takeovers::default()
     }
+}
 
-    /// Whether `name` once took `anchor` over: the part of
-    /// [`QuestionHost::anchors_taken_over`]'s rule that never changes once
-    /// true. An entry koto stamped as written for the anchor
-    /// ([`STOOD_FOR`]) is judged by it. A host that can't tell keeps the
-    /// default, never, so such an entry counts only while the anchor is
-    /// still taken over.
-    fn took_over_once(&self, name: &str, anchor: &str) -> bool {
-        let _ = (name, anchor);
-        false
-    }
+/// Which names stand for an anchor a superseding run took over, as one
+/// read of the store gives them (koto#1007).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Takeovers {
+    /// Each anchor taken over now, with the names standing for it: every
+    /// later member of the run it handed over, from the first hop to the
+    /// newest, and the anchor holding each. Such a name may answer, pass up
+    /// and carry a question waiting on the anchor, as a run may one waiting
+    /// on a run it continues.
+    pub now: BTreeMap<String, BTreeSet<String>>,
+    /// Each anchor some run of which was ever handed, through confirmed
+    /// hops, to a run under another anchor, with the later members of that
+    /// run and the anchors holding them: the part of `now`'s rule that
+    /// never turns false, since it reads only supersede markers and links.
+    /// A [`STOOD_FOR`] stamp is honoured by it. It is looser than `now`: it
+    /// skips the single-newest and no-live-run checks, so a stamp written
+    /// by hand would count for either of two runs an anchor's runs were
+    /// split between. koto never writes one that way; it stamps only an
+    /// entry `now` allowed when it was written.
+    pub once: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The subject field koto stamps on an answer, pass-up or carry it
 /// accepted because its writer's run took over an anchor
 /// ([`Runs::took_over`]): `anchor:<name>`. The entry keeps counting while
-/// [`QuestionHost::took_over_once`] holds for the writer and that anchor,
+/// [`Takeovers::once`] holds for the writer and that anchor,
 /// whatever the lane did since: another hand-over, or a live run opened
 /// under the old anchor. koto refuses these kinds through `decisions
 /// record`, so only its own writers set the field.
@@ -358,8 +367,7 @@ pub struct Runs<'a> {
     cache: RefCell<BTreeMap<String, Vec<String>>>,
     trees: RefCell<BTreeMap<String, Option<RaiserTree>>>,
     in_tree: RefCell<BTreeMap<(String, String), bool>>,
-    taken: RefCell<Option<BTreeMap<String, BTreeSet<String>>>>,
-    once: RefCell<BTreeMap<(String, String), bool>>,
+    takeovers: RefCell<Option<Takeovers>>,
 }
 
 impl<'a> Runs<'a> {
@@ -369,9 +377,36 @@ impl<'a> Runs<'a> {
             cache: RefCell::new(BTreeMap::new()),
             trees: RefCell::new(BTreeMap::new()),
             in_tree: RefCell::new(BTreeMap::new()),
-            taken: RefCell::new(None),
-            once: RefCell::new(BTreeMap::new()),
+            takeovers: RefCell::new(None),
         }
+    }
+
+    /// [`Runs::new`], with the takeovers a caller already read from its own
+    /// listing of the store, so the read doesn't list it again.
+    pub fn with_takeovers(backend: &'a dyn QuestionHost, takeovers: Takeovers) -> Self {
+        let runs = Runs::new(backend);
+        *runs.takeovers.borrow_mut() = Some(takeovers);
+        runs
+    }
+
+    /// Whether `anchor`'s names in `pick` of the takeovers include `name`.
+    /// The host's takeovers are read once, the first time a read needs
+    /// them, unless the caller handed them in.
+    fn in_takeovers(
+        &self,
+        pick: fn(&Takeovers) -> &BTreeMap<String, BTreeSet<String>>,
+        name: &str,
+        anchor: &str,
+    ) -> bool {
+        if self.takeovers.borrow().is_none() {
+            let t = self.backend.takeovers();
+            *self.takeovers.borrow_mut() = Some(t);
+        }
+        self.takeovers
+            .borrow()
+            .as_ref()
+            .and_then(|t| pick(t).get(anchor))
+            .is_some_and(|names| names.contains(name))
     }
 
     /// The raiser's place on the tree ([`QuestionHost::raiser_tree`]),
@@ -404,34 +439,17 @@ impl<'a> Runs<'a> {
     }
 
     /// Whether `name` stands for `anchor` because its run took the anchor
-    /// over ([`QuestionHost::anchors_taken_over`]). The host's map is read
-    /// once, the first time a read needs it, and kept for the rest of it.
+    /// over ([`Takeovers::now`]).
     pub fn took_over(&self, name: &str, anchor: &str) -> bool {
-        if self.taken.borrow().is_none() {
-            let map = self.backend.anchors_taken_over();
-            *self.taken.borrow_mut() = Some(map);
-        }
-        self.taken
-            .borrow()
-            .as_ref()
-            .and_then(|m| m.get(anchor))
-            .is_some_and(|names| names.contains(name))
+        self.in_takeovers(|t| &t.now, name, anchor)
     }
 
     /// Whether entry `e`, recorded or written by `name`, carries koto's
     /// [`STOOD_FOR`] stamp for `anchor` and `name` once took that anchor
-    /// over ([`QuestionHost::took_over_once`], read once per pair).
+    /// over ([`Takeovers::once`]).
     pub fn stood_for(&self, e: &DecisionBody, name: &str, anchor: &str) -> bool {
-        if subject_str(e, STOOD_FOR) != Some(format!("anchor:{anchor}").as_str()) {
-            return false;
-        }
-        let key = (name.to_string(), anchor.to_string());
-        if let Some(hit) = self.once.borrow().get(&key) {
-            return *hit;
-        }
-        let once = self.backend.took_over_once(name, anchor);
-        self.once.borrow_mut().insert(key, once);
-        once
+        subject_str(e, STOOD_FOR) == Some(format!("anchor:{anchor}").as_str())
+            && self.in_takeovers(|t| &t.once, name, anchor)
     }
 
     /// `name` and every session it continues.

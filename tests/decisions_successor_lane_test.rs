@@ -898,3 +898,112 @@ fn the_old_anchor_still_answers_for_itself_once_taken_over() {
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert!(!l.env.owner_read(&l.top).contains_key(&l.worker_manager_q));
 }
+
+impl Env {
+    /// How many times koto listed every session in the store while running
+    /// `args` (the store-scan probe's lines on stderr), and the output.
+    fn listings(&self, args: &[&str]) -> (usize, Out) {
+        let mut cmd = koto_command::koto_std();
+        for name in CLEARED_ENV {
+            cmd.env_remove(name);
+        }
+        cmd.current_dir(self.root.join("ws"));
+        cmd.env("HOME", self.root.join("home"));
+        cmd.env("KOTO_HOME", self.root.join("home"));
+        cmd.env("KOTO_SESSIONS_BASE", self.root.join("sessions"));
+        cmd.env("KOTO_TEST_STORE_SCAN_PROBE", "1");
+        let out = cmd.args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let n = stderr
+            .lines()
+            .filter(|l| *l == "koto: store: every session enumerated")
+            .count();
+        (
+            n,
+            Out {
+                code: out.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr,
+            },
+        )
+    }
+}
+
+#[test]
+fn acting_for_a_taken_over_anchor_lists_the_store_no_more_than_the_read_does() {
+    let l = handed_over_lane();
+    let to_manager = format!("anchor:{}", l.old_anchor);
+    let carried = l.env.raise("workrun", "carry me", &to_manager);
+    let passed = l.env.raise("workrun", "pass me up", &to_manager);
+    let id = |q: &str| decision_id(q).to_string();
+    let (answer_id, pass_id) = (id(&l.worker_manager_q), id(&passed));
+
+    // The successor's answer and pass-up list the store at most once.
+    let (n, out) = l.env.listings(&[
+        "decisions",
+        "answer",
+        "workrun",
+        &answer_id,
+        "--in",
+        "lanerun2",
+        "--by",
+        "session",
+        "--text",
+        "yes",
+    ]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(n <= 1, "the answer listed the store {n} times");
+    let to_top = format!("anchor:{}", l.top);
+    let (n, out) = l.env.listings(&[
+        "decisions",
+        "readdress",
+        "workrun",
+        &pass_id,
+        "--in",
+        "lanerun2",
+        "--to",
+        &to_top,
+        "--by",
+        "session",
+    ]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(n <= 1, "the pass-up listed the store {n} times");
+    let carried_id = id(&carried);
+    let (n, out) = l.env.listings(&[
+        "decisions",
+        "carry",
+        "--in",
+        "lanerun2",
+        "--by",
+        "session",
+        "--to",
+        "session:lanerun2",
+        "--reason",
+        "handed over",
+        "--",
+        "workrun",
+        &carried_id,
+    ]);
+    counted(&out);
+    assert!(n <= 1, "the carry listed the store {n} times");
+
+    // Reads that judge the stamped entries list it once, as without them.
+    for args in [
+        vec![
+            "decisions",
+            "open",
+            "--person",
+            "owner",
+            "--at",
+            l.top.as_str(),
+            "--format",
+            "v1",
+        ],
+        vec!["decisions", "open", "--at", l.top.as_str()],
+        vec!["decisions", "open", "--at", "lanerun2"],
+    ] {
+        let (n, out) = l.env.listings(&args);
+        assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+        assert_eq!(n, 1, "{args:?} listed the store {n} times");
+    }
+}
