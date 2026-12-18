@@ -67,3 +67,19 @@ jobs:
 
       - name: Run recursion caps bench
         run: cargo bench --bench recursion_caps -- --save-baseline ci
+
+  session-mode-read-bench:
+    # One `koto session mode get` on a store of 5,000 anchors must open only
+    # the asked session's chain and finish in under two seconds. A single
+    # read, not a distribution, so the bench gates on its own exit code.
+    name: Session Mode Read Bench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run session mode read bench
+        run: cargo bench --bench session_mode_read

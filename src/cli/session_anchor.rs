@@ -128,8 +128,8 @@ pub enum AnchorCommand {
 
     /// Correct an anchor's dispatcher from OLD to NEW.
     ///
-    /// For a launcher that knows which session dispatched an agent session
-    /// (niwa's start hook, from its launch record): when OLD is the
+    /// For a launcher that knows, from its own launch record, which session
+    /// dispatched an agent session: when OLD is the
     /// dispatcher ANCHOR's record names now (`koto session origin`
     /// reports it), appends a `dispatcher_corrected` event naming both,
     /// with cause `correction`, and writes ANCHOR's dispatched pointer

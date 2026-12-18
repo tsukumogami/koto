@@ -24,6 +24,7 @@ pub mod session;
 pub mod session_view;
 pub(crate) mod telemetry;
 pub mod template;
+pub mod transcript;
 pub mod waits;
 pub mod workflows_surface;
 

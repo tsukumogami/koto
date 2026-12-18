@@ -222,6 +222,7 @@ fn the_reserved_keys_an_import_leaves_behind() {
     for key in [
         "koto/anchor/observed",
         "koto/anchor/authority",
+        "koto/anchor/mode",
         "koto/anchor-close",
         "koto/links/closes/anchor-x",
         "koto/links/continues/v1",
