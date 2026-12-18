@@ -788,6 +788,34 @@ fn vouch(base: &Path, name: &str) -> Vouched {
     Vouched { fact, witness }
 }
 
+/// The `continues` and `import` rows session `name`'s own files give. The
+/// rebuild writes them for every session, and the refresh for every session
+/// it witnesses again, so a holder whose row a writer couldn't record gets
+/// it back before the index trusts the holder again.
+fn lineage_rows_of(base: &Path, name: &str) -> Vec<String> {
+    let facts = SessionFacts::read(base, name);
+    let mut rows = Vec::new();
+    for c in &facts.continues {
+        let peer_id = match &c.body {
+            Ok(id) => id.clone(),
+            Err(_) => None,
+        };
+        rows.push(row(
+            "continues",
+            json!({ "holder": name, "peer": c.peer, "peer_id": peer_id }),
+        ));
+    }
+    if let Some(from) = &facts.imported_from {
+        rows.push(row(
+            "import",
+            json!({
+                "copy": name, "from": from.from_session, "from_id": from.from_session_id,
+            }),
+        ));
+    }
+    rows
+}
+
 /// Rebuild the index of the sessions directory `base` from scratch and
 /// rename it into place. Every session's state log is lstatted before its
 /// header is read, and the witness follows its fact rows, as the read path
@@ -820,25 +848,8 @@ fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
             report.witnessed += 1;
         }
 
-        let facts = SessionFacts::read(base, name);
-        for c in &facts.continues {
-            let peer_id = match &c.body {
-                Ok(id) => id.clone(),
-                Err(_) => None,
-            };
-            lineage.push_str(&row(
-                "continues",
-                json!({ "holder": name, "peer": c.peer, "peer_id": peer_id }),
-            ));
-            report.lineage_rows += 1;
-        }
-        if let Some(from) = &facts.imported_from {
-            lineage.push_str(&row(
-                "import",
-                json!({
-                    "copy": name, "from": from.from_session, "from_id": from.from_session_id,
-                }),
-            ));
+        for r in lineage_rows_of(base, name) {
+            lineage.push_str(&r);
             report.lineage_rows += 1;
         }
     }
@@ -1123,7 +1134,8 @@ fn claim(_base: &Path, _now: SystemTime) -> Result<Option<fs::File>> {
 
 /// Append rows for every session the index can't vouch for: no witness, a
 /// witness that differs from the log, or a fact row after the newest
-/// witness. Each session's lstat comes before its header read, its fact row
+/// witness. A session it witnesses again gets its lineage rows too, read
+/// from its own files. Each session's lstat comes before its header read, its fact row
 /// before its witness, and the witness only once the log's ctime is old
 /// enough. The caller holds the lock shared.
 fn refresh_rows(base: &Path, index: &Index, names: &[String]) -> Result<()> {
@@ -1154,6 +1166,12 @@ fn refresh_rows(base: &Path, index: &Index, names: &[String]) -> Result<()> {
         let rows = vouch(base, name);
         file.write_all(rows.fact.as_bytes())?;
         if let Some(witness) = rows.witness {
+            // The session's lineage goes in before the witness that trusts
+            // it, read after the witness's lstat: a link written since then
+            // moves the log, so that witness won't match.
+            for lineage in lineage_rows_of(base, name) {
+                file.write_all(lineage.as_bytes())?;
+            }
             file.write_all(witness.as_bytes())?;
         }
         wrote = true;
@@ -1257,7 +1275,9 @@ impl Drop for LineageGuard {
 /// index exists but the lock wasn't taken in time or the append failed, no
 /// row is written; a vouched holder would then be left out of the closure
 /// `needed` follows, so the guard touches the holder's state log when it is
-/// dropped and the holder is read as a candidate from then on.
+/// dropped and the holder is read as a candidate until the next refresh,
+/// which writes its lineage rows from its own files before witnessing it
+/// again.
 pub fn record_lineage(base: &Path, rows: &[LineageRow]) -> LineageGuard {
     let mut guard = hold_shared(base);
     let recorded = guard._lock.is_some() && append_lineage(base, rows).is_ok();

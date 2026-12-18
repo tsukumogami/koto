@@ -355,8 +355,10 @@ impl Settlement<'_> {
         }
 
         // The path index learns of the copy's two lineage facts before they
-        // are written, under the shared index lock. The caller holds that
-        // lock across the move that makes the copy visible, when it can.
+        // are written, under the shared index lock. The guard drops here,
+        // before the copy is visible, so a row that wasn't written leaves no
+        // log to touch; that is safe because a new copy has no witness, and
+        // the refresh that first witnesses it writes its lineage rows first.
         let _index = crate::session::path_index::record_lineage(
             self.local_base,
             &[

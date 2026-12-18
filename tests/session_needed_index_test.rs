@@ -1356,6 +1356,7 @@ fn a_link_whose_row_was_not_written_leaves_the_holder_read_not_vouched() {
     let elsewhere = env.dir("ws/other");
     env.init("pred", &instance);
     env.init("succ", &elsewhere);
+    env.init("bystander", &env.dir("ws/third"));
     settle();
     env.rebuild();
     let status = env.status();
@@ -1376,6 +1377,27 @@ fn a_link_whose_row_was_not_written_leaves_the_holder_read_not_vouched() {
     // the relation, as the exact scan does.
     let status = env.status();
     assert_eq!(status["sessions"]["witness_differs"], 1, "{status}");
+    let (with_index, _) = env.same_as_scan(&instance);
+    assert_eq!(with_index.code, 0, "{}", with_index.line());
+
+    // A refresh that witnesses the holder again writes its row from the
+    // holder's own files first, so trusting it again loses nothing.
+    settle();
+    env.set_clock(Duration::from_secs(660), false);
+    env.tick("bystander", &env.dir("ws/third"));
+    // The holder is witnessed again (the tick moved only the bystander).
+    let witnesses = env.rows_of("witness");
+    assert_eq!(
+        witnesses.iter().filter(|r| r["name"] == "succ").count(),
+        2,
+        "{witnesses:?}"
+    );
+    let rows = env.rows_of("continues");
+    assert!(
+        rows.iter()
+            .any(|r| r["holder"] == "succ" && r["peer"] == "pred"),
+        "{rows:?}"
+    );
     let (with_index, _) = env.same_as_scan(&instance);
     assert_eq!(with_index.code, 0, "{}", with_index.line());
 }
