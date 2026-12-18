@@ -581,15 +581,18 @@ pub fn lifecycle_rule(
     // A writer standing for an anchor on the chain because its run took
     // that anchor over holds the anchor's place for a carry (koto#1007).
     // So does one whose carry koto stamped as written for such an anchor
-    // when it took it over, whatever the lane did since.
-    let took_over_chain = tree.as_ref().is_some_and(|t| {
-        std::iter::once(&t.position)
-            .chain(t.above.iter())
-            .any(|p| runs.took_over(writer, p) || runs.stood_for(e, writer, p))
-    });
+    // when it took it over, whatever the lane did since. Read only when
+    // nothing else lets the writer carry, since it reads the whole store.
+    let took_over_chain = || {
+        tree.as_ref().is_some_and(|t| {
+            std::iter::once(&t.position)
+                .chain(t.above.iter())
+                .any(|p| runs.took_over(writer, p) || runs.stood_for(e, writer, p))
+        })
+    };
     match e.kind.as_str() {
         "carried" => {
-            if !(by_raiser || on_chain || took_over_chain) {
+            if !(by_raiser || on_chain || took_over_chain()) {
                 return Some(reasons::WRITER);
             }
             match subject_str(e, "to").map(Recipient::parse) {

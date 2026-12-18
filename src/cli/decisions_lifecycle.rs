@@ -456,7 +456,21 @@ fn write(backend: &Backend, name: &str, id: &str, l: Lifecycle) -> Result<()> {
     // A carry its writer may make because its run took over an anchor on
     // the raiser's chain says so, so it keeps counting whatever the lane
     // does later (koto#1007).
-    if l.kind == "carried" {
+    // Looked for only when neither the recorder nor the writer is the
+    // raiser, continues it, or holds a place on its chain: the takeover
+    // read lists the whole store.
+    let standing_already = || {
+        let mut stands = runs.stands_for(&recorder);
+        stands.extend(runs.stands_for(&written_by));
+        let tree = runs.raiser_tree(name);
+        stands.iter().any(|w| {
+            w == name
+                || tree
+                    .as_ref()
+                    .is_some_and(|t| &t.position == w || t.above.contains(w))
+        })
+    };
+    if l.kind == "carried" && !standing_already() {
         let took = runs.raiser_tree(name).and_then(|t| {
             std::iter::once(t.position.clone())
                 .chain(t.above.iter().cloned())
