@@ -213,6 +213,12 @@ It measures the program route (Issue 3) and the settle by option (Issue 4).
 
 **Dependencies**: Blocked by <<ISSUE:3>>, <<ISSUE:4>>
 
+**Landed by Issues 3 to 5 (on the shared branch)**: the program route's messages say it answers a need; `settled` belongs to the raiser's own outcome. The raiser's settle takes `--option <label>` with `--outcome settled` (never with `--text`, since the settle's text is the label), and a free-text settle of a need that has options is refused on field `option`. A withdrawal and a typed answer now wait on the need's `typed-question` marker like a settle and a program answer, and whichever writer loses a race is refused as closed on field `id`. `koto decisions raised` reports `settled_by`, `option` and `meaning` for a need settled by option. `tests/questions_cost.rs` holds the settle and program-route cost cases. Read the flags' help in `src/cli/decisions.rs` (`AnswerArgs`) and the refusal fields in `handle_program_answer` and `handle_answer` rather than this plan's wording, which predates the code. The guide and the three skills describe that surface, the new `raised` fields included.
+
+**Check**: `cargo test --test doc_names` runs in the pull request's CI, the build of record while this run's verification is deferred, and locally only `cargo check --all-targets` runs. The evals run with `scripts/run-evals.sh` (it builds nothing), and their results table goes into the step's summary for the PR description.
+
+**Files**: `docs/guides/cli-usage.md`, `plugins/koto-skills/skills/koto-user/`, `koto-adhoc/` and `koto-author/` (their `SKILL.md`, references and `evals/evals.json`).
+
 ## Implementation Sequence
 
 **Critical path:** Issue 1, then Issue 2, then Issue 3, then Issue 4, then
