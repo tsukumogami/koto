@@ -580,6 +580,73 @@ fn init_with_no_anchor_named_succeeds_silently() {
     }
 }
 
+// ===== A close that leaves the anchor open (koto#1037) =====
+
+fn close_with(dir: &Path, key: &str, harness: &str) -> Out {
+    run(
+        dir,
+        &[
+            "session",
+            "anchor",
+            "close",
+            &format!("--key={key}"),
+            &format!("--harness-session={harness}"),
+        ],
+    )
+}
+
+#[test]
+fn a_close_with_another_key_exits_non_zero_and_names_the_anchor() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "m1", &["--observed-key", "k1"]);
+    let before = hashes(dir, "anchor-m1");
+
+    let out = close_with(dir, "k2", "m1");
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    let err: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(err["anchor"], "anchor-m1", "{err}");
+    assert_eq!(err["reason"], "marker_mismatch", "{err}");
+    assert_eq!(err["closed"], 0, "{err}");
+    assert_eq!(err["command"], "session anchor close", "{err}");
+    assert!(!sessions(dir).join("anchor-m1-closed").exists());
+    assert_eq!(hashes(dir, "anchor-m1"), before);
+
+    // The right key still closes it, and a repeat after that exits 0.
+    assert_eq!(
+        ok(close_with(dir, "k1", "m1"), "close").stdout.trim(),
+        "closed=1"
+    );
+    assert_eq!(
+        ok(close_with(dir, "k2", "m1"), "repeat").stdout.trim(),
+        "closed=0"
+    );
+}
+
+#[test]
+fn a_close_of_an_anchor_never_observed_exits_non_zero() {
+    let tmp = setup();
+    let dir = tmp.path();
+    open(dir, "m2", &[]);
+
+    let out = close_with(dir, "k1", "m2");
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    let err: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(err["anchor"], "anchor-m2", "{err}");
+    assert_eq!(err["reason"], "marker_missing", "{err}");
+    assert!(!sessions(dir).join("anchor-m2-closed").exists());
+}
+
+#[test]
+fn a_close_for_a_harness_session_with_no_anchor_here_still_exits_zero() {
+    let tmp = setup();
+    let dir = tmp.path();
+    assert_eq!(
+        ok(close_with(dir, "k1", "nobody"), "close").stdout.trim(),
+        "closed=0"
+    );
+}
+
 // ===== Refusals and views =====
 
 #[test]
