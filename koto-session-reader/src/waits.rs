@@ -1153,7 +1153,10 @@ mod tests {
     #[test]
     fn waits_a_need_blocks_only_while_the_wait_in_effect_names_it() {
         let named = event(1, recorded("w-1", vec![need_item(&[OPEN])]));
-        assert_eq!(blocking_of(&[named.clone()]), vec![(OPEN.into(), true)]);
+        assert_eq!(
+            blocking_of(std::slice::from_ref(&named)),
+            vec![(OPEN.into(), true)]
+        );
         // A wait naming another need leaves it non-blocking.
         let other = event(1, recorded("w-1", vec![need_item(&["s1/000000000002"])]));
         assert_eq!(blocking_of(&[other]), vec![(OPEN.into(), false)]);
