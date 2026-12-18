@@ -158,7 +158,7 @@ pub fn handle(backend: &crate::session::Backend, command: WaitCommand) -> anyhow
 }
 
 /// The most bytes of dialog text `show --dialog-text` takes.
-pub const DIALOG_TEXT_CAP: usize = 64 * 1024;
+const DIALOG_TEXT_CAP: usize = 64 * 1024;
 
 /// A caller error in `--dialog-text`: exit 2. The message never holds the
 /// text.
@@ -710,13 +710,13 @@ fn handle_show_harness(
         )),
         PointerRead::Unreadable(message) => ReadRefusal::StoreUnreadable.emit(&message),
         PointerRead::None => {
-            let none = waits::read("", &[], &waits::NoLookups, SystemTime::now())
+            let mut none = waits::read("", &[], &waits::NoLookups, SystemTime::now())
                 .expect("NoLookups lists its needs");
+            if let Some(text) = dialog.as_deref() {
+                none.dialog_need = Some(waits::dialog_need(&none.needs, text));
+            }
             let mut read = serde_json::to_value(none)?;
             read["session"] = serde_json::Value::Null;
-            if dialog.is_some() {
-                read["dialog_need"] = serde_json::Value::Null;
-            }
             println!("{}", serde_json::to_string(&read)?);
             return Ok(());
         }

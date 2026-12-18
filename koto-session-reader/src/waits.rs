@@ -550,25 +550,15 @@ pub fn item_met(item: &WaitItem, lookups: &dyn Lookups, now_ms: i64) -> Met {
 /// [`item_met`], with the note the read shows beside it: `gone` when a
 /// `session` item is met and a session it names is gone.
 pub fn item_read(item: &WaitItem, lookups: &dyn Lookups, now_ms: i64) -> (Met, Option<MetNote>) {
-    if item.kind == WaitItemKind::Session {
-        let standings: Vec<SessionStanding> = names(item, "sessions")
-            .into_iter()
-            .map(|n| n.map_or(SessionStanding::Unknown, |n| lookups.session_standing(n)))
-            .collect();
-        let met = all_of(standings.iter().map(|s| match s {
-            SessionStanding::Terminal | SessionStanding::Gone => Some(true),
-            SessionStanding::Live => Some(false),
-            SessionStanding::Unknown => None,
-        }));
-        let gone = met == Met::Yes && standings.contains(&SessionStanding::Gone);
-        return (met, gone.then_some(MetNote::Gone));
-    }
-    let met = match item.kind {
-        WaitItemKind::Session => unreachable!("handled above"),
-        WaitItemKind::Need => all_of(
-            names(item, "needs")
-                .into_iter()
-                .map(|n| n.and_then(|n| lookups.need_open(n)).map(|open| !open)),
+    match item.kind {
+        WaitItemKind::Session => session_item_read(item, lookups),
+        WaitItemKind::Need => (
+            all_of(
+                names(item, "needs")
+                    .into_iter()
+                    .map(|n| n.and_then(|n| lookups.need_open(n)).map(|open| !open)),
+            ),
+            None,
         ),
         WaitItemKind::Time => match item
             .target
@@ -576,13 +566,28 @@ pub fn item_read(item: &WaitItem, lookups: &dyn Lookups, now_ms: i64) -> (Met, O
             .and_then(|v| v.as_str())
             .and_then(parse_rfc3339)
         {
-            Some(at) if at <= now_ms => Met::Yes,
-            Some(_) => Met::No,
-            None => Met::Unknown,
+            Some(at) if at <= now_ms => (Met::Yes, None),
+            Some(_) => (Met::No, None),
+            None => (Met::Unknown, None),
         },
-        _ => Met::Unknown,
-    };
-    (met, None)
+        _ => (Met::Unknown, None),
+    }
+}
+
+/// A `session` item's `met` and note: met when every named session is
+/// terminal or gone, noted `gone` when one of them is gone.
+fn session_item_read(item: &WaitItem, lookups: &dyn Lookups) -> (Met, Option<MetNote>) {
+    let standings: Vec<SessionStanding> = names(item, "sessions")
+        .into_iter()
+        .map(|n| n.map_or(SessionStanding::Unknown, |n| lookups.session_standing(n)))
+        .collect();
+    let met = all_of(standings.iter().map(|s| match s {
+        SessionStanding::Terminal | SessionStanding::Gone => Some(true),
+        SessionStanding::Live => Some(false),
+        SessionStanding::Unknown => None,
+    }));
+    let gone = met == Met::Yes && standings.contains(&SessionStanding::Gone);
+    (met, gone.then_some(MetNote::Gone))
 }
 
 /// The identities the `need` items of `wait` name.
