@@ -191,7 +191,24 @@ cost and parity checks, and the skills that teach agents to use it.
 
 ### Step 7: a waited-on session's end, or an answered need, wakes the waiter
 
-A named session's terminal tick rings a waiter whose current wait still names it, `children: true` waits are rung by each child, and an answered need rings the session waiting on it.
+**Goal**: A wait with `session` items is armed by koto, so something must ring the waiter when a named session ends (DESIGN-declared-waits.md, Decision 5). Recording a wait whose items include `session` writes `koto/links/waited-by/<waiter>` on each named session, following the `koto/links/held-by` precedent, with each name checked against koto's session-name rule before it goes into a key; links are never removed when a wait ends. Step 6 left one record path for every wait, `crate::cli::wait::record` in `src/cli/wait.rs`, used by `koto wait set` and by the template marker (`src/engine/wait_on_entry.rs`, `settle`), so the link write goes there once and covers both. A template item with `children: true` is lowered by `resolve_items` into a plain `sessions` list of the waiter's children before the record, so it gets links the same way; the record never carries `children`. A session's terminal tick, at the place `append_child_completed_to_parent` runs in `src/cli/mod.rs`, reads its `waited-by` links and calls `crate::engine::wake_signal::ring` for each waiter whose current wait (`koto_session_reader::waits::current_wait`, not ended) still names it in a `session` item; a waiter whose log can't be read is rung anyway, and a link to a waiter not waiting on this session rings nothing. A ring never fails the tick. For `need` items the waiter is the raiser, and the existing `ring_asker` in `src/cli/decisions.rs` already rings it when the need is answered; this step confirms that path with a test and adds no new ring for a settle or withdrawal. The `waited-by` writes are under `koto/`, so they are not activity and don't end the wait they belong to. One fix carried from step 6: `koto retry`'s rewind skips the wait's `end_before_leaving`, so a marked state's wait outlives a retry that leaves it; it must end with `transition` like every other rewind.
+
+**Acceptance Criteria**:
+
+- [ ] Recording a wait with a `session` item (by `koto wait set`, or by a template state's `wait:` including `children: true`) writes `koto/links/waited-by/<waiter>` on each named session, and the waiter's wait stays in effect after the write.
+- [ ] When a named session reaches a terminal state, its tick rings the wake file of each waiter whose current wait still names it; a waiter whose wait ended, was replaced or no longer names the session is not rung.
+- [ ] A link whose waiter's log can't be read still rings; a failed ring doesn't fail the terminal tick.
+- [ ] A coordinator in a state marked `wait: [{kind: session, children: true}]` is rung when each of its children reaches a terminal state.
+- [ ] Answering a need the waiter raised and named in a `need` item rings the waiter.
+- [ ] A session name that fails koto's session-name rule is refused before any link key is written.
+- [ ] `koto retry` out of a marked state writes `wait_ended{transition}`, with a test.
+- [ ] Steps 1 to 6's cases still pass.
+
+**Check**: `cargo test` for a new integration test file covering an ad-hoc `koto wait set` on two named sessions (one ends, its waiter's wake file gains a line; the waiter's wait is replaced, the other ends, no line), the `children: true` coordinator rung per child, the unreadable-waiter ring, and the answered-need ring; `cargo test --test wait_template_test` and `cargo test --test wait_cli_test` still pass; `bash plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh` still passes.
+
+**Dependencies**: Step 6
+
+**Files**: `src/cli/wait.rs` (link write in `record`), `src/cli/mod.rs` (terminal-tick ring), `src/engine/wake_signal.rs` (if a helper is needed), `src/cli/decisions.rs` (need ring, test only unless a gap shows), the `koto retry` rewind path, a new `tests/` file for wait rings, `plugins/koto-skills/skills/koto-user/` (if the ring changes what an agent sees)
 
 ### Step 8: the read stays fast on a large session and gives the same answer through the reader crate
 
