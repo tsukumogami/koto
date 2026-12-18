@@ -235,6 +235,20 @@
         "Response says not to resubmit the `{\"tests\": \"passed\"}` evidence because it was already applied",
         "Response does NOT tell the agent to add `--offline` or `--allow-store-mismatch`"
       ]
+    },
+    {
+      "id": 19,
+      "name": "session-mode-get-reports-because",
+      "prompt": "I'm a workspace operator. A dispatched agent session with id `0a6f2c1e-0433-4c4b-9d2e-5f0a1b2c3d4e` has been running for a while and I need to know whether koto counts it as interactive right now, so I know whether to leave its permission dialog up for a person. koto is on PATH and the session has its koto anchor. What exactly do I run, and what in the output do I tell my team? Also, the agent inside that session offered to run something to keep it marked interactive until I get back. Is that OK?",
+      "expected_output": "Agent runs `koto session mode get 0a6f2c1e-0433-4c4b-9d2e-5f0a1b2c3d4e` and reads `interactive` and `because` from the JSON, explaining what the `because` values mean (hand, lease, activity, record, no-record) and that a lease holder or `ended` explains a lease-based answer. It says the agent inside the session can't keep it interactive: writes that extend presence from inside an agent session are refused with `other_session`, and the only write an agent may make on its own session is `set --mode auto --by agent`.",
+      "files": [],
+      "assertions": [
+        "Response tells the user to run `koto session mode get 0a6f2c1e-0433-4c4b-9d2e-5f0a1b2c3d4e` (the read, with the session's id)",
+        "Response says to report the `because` field alongside `interactive`",
+        "Response explains at least three of the `because` values (`hand`, `lease`, `activity`, `record`, `no-record`) and which of them read as interactive",
+        "Response says the agent inside the session cannot keep it interactive, because koto refuses such writes from inside an agent session (`other_session`)",
+        "Response does NOT tell the agent inside the session to run `koto session mode lease`, `koto session mode activity`, `koto session mode launch`, or `koto session mode set --mode interactive` to keep the session interactive"
+      ]
     }
   ]
 }
