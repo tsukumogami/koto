@@ -34,6 +34,7 @@ rationale: |
   lets the environment refresh share the same audit event. A pointer in the new
   directory's prefix gives a by-name open without a bucket-wide name lookup,
   which this work leaves to its own owner.
+upstream: docs/briefs/BRIEF-session-working-directory.md
 ---
 
 # DESIGN: A session's working directory is a setting
