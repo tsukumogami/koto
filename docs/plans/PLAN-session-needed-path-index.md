@@ -65,7 +65,24 @@ Walking skeleton. Step 1 crosses the whole path the design opens on a three-sess
 
 ### Step 3: koto next keeps the index current and the writers record lineage rows
 
-The housekeeping refresh runs at most every ten minutes on the lock file's mtime, a first `koto next` with no index builds it, and the continues, import and cloud-replay writers append their rows under the shared lock.
+**Goal**: `koto next` refreshes the path index at most every ten minutes (the lock file's mtime is the clock, claimed as the design's Decision 1 says), builds it when none exists, and the continues, import and cloud-replay writers append their lineage rows under the shared index lock, so `needed` stays on the index route without a manual rebuild.
+
+**Acceptance Criteria**:
+
+- [ ] A first `koto next` on a store with no index builds one; `needed` then prints no notice.
+- [ ] A second `koto next` within ten minutes leaves the index file untouched; once the lock file's mtime is older than ten minutes (or in the future) the next `koto next` refreshes it, and two ticks racing on the same expired clock refresh once.
+- [ ] A refresh re-reads every session with no witness, a witness that differs from its log, or a fact row after its newest witness: it takes the lstat first, rereads the header, appends the fact rows, then the witness (only when the ctime is at least 2 s old), so the session stops being a candidate.
+- [ ] An index with more than twice as many rows as the store has sessions, or one that is missing or damaged, is rebuilt by the housekeeping pass.
+- [ ] The refresh resolves the sessions directory the way `needed` does, so a store under `KOTO_SESSIONS_BASE` is refreshed, not the koto home's.
+- [ ] A refresh or build that fails, or can't get the lock, leaves the tick's own result unchanged: `koto next` answers as it would without the index.
+- [ ] A session continued with `--continues`, an import and a cloud-replay each append their `continues` or `import` row under the shared lock before the write it describes, and `needed` releases a path through a successor created after the last rebuild with no notice.
+- [ ] The step 1 and step 2 cases in `tests/session_needed_index_test.rs` still pass.
+
+**Check**: Run `cargo test --test session_needed_index_test` and see every case pass, including the refresh, oversized-index, failed-refresh and appended-row cases; then in a scratch store run `koto next` twice and compare the index's mtime and bytes.
+
+**Dependencies**: Step 2
+
+**Files**: `src/session/path_index.rs`, `src/session/needed.rs`, `src/session/links.rs`, `src/session/import_links.rs`, `src/session/cloud.rs`, `src/cli/mod.rs`, `tests/session_needed_index_test.rs`
 
 ### Step 4: path-index status says whether the index is trusted
 
