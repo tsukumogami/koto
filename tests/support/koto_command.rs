@@ -106,6 +106,15 @@ pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
     // The harness marks a background session with it, and a typed answer
     // is refused under that mark; a test sets it when it means to.
     cmd.env_remove("CLAUDE_CODE_SESSION_ATTENDED");
+    // The koto root and the agent's anchors, which `test_home.rs` removes
+    // from the test process; removed here too, so a command whose parent
+    // kept them can't reach that root or link into that agent's tree. The
+    // cloud credentials stay: the cloud suites run on them, and with no
+    // `KOTO_SESSION_*` and no `KOTO_HOME` nothing selects the backend.
+    cmd.env_remove("KOTO_HOME");
+    for name in test_home::ANCHOR_ENV_NAMES {
+        cmd.env_remove(name);
+    }
     cmd.env(TEST_ACCOUNT_HOME, test_account_home());
     cmd
 }
