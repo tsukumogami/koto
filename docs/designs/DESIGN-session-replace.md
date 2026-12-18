@@ -162,24 +162,30 @@ and names what it refuses.
    nothing lost.
 2. **A new identity every time.** The new session gets a new session id.
    The old ids stay as data, because signed answers name them.
-3. **One commit point.** A single conditional write seals the old session.
+3. **The name moves by default.** Callers rebuild a session's name on each
+   use (shirabe's `scope-<topic>`, `execute-<slug>`, an issue's run) and
+   expect it to reach the live session, so the successor takes the old name
+   unless the caller picks a new one, which it does when the old driver may
+   still be running. That holds inside one workspace and on the local
+   backend, not only across workspaces.
+4. **One commit point.** A single conditional write seals the old session.
    Before it, the old session is untouched and usable; after it, running the
    same command again finishes the job.
-4. **Every writer is refused.** Any writing command, on any host that can
+5. **Every writer is refused.** Any writing command, on any host that can
    reach the store, is refused at a sealed session and told the successor,
    at no extra request on a successful tick.
-5. **One package, any route.** What a package holds and how it's checked
+6. **One package, any route.** What a package holds and how it's checked
    don't depend on how it travels: inside one store, across a bucket, or as
    a file later.
-6. **Same command, same result** on one host and between two.
-7. **Refuse rather than lose.** A session with live ties is refused, with
+7. **Same command, same result** on one host and between two.
+8. **Refuse rather than lose.** A session with live ties is refused, with
    each tie named.
-8. **Cost follows what moves.** A copy that moves nothing shouldn't take
+9. **Cost follows what moves.** A copy that moves nothing shouldn't take
    thousands of requests (koto#745 reports 28 minutes for one 3 MB session).
-9. **Older binaries exist.** No backward compatibility is owed, but an older
+10. **Older binaries exist.** No backward compatibility is owed, but an older
    koto on some host's path may still write. A released version floor
    (koto#669) is a precondition, not something this design builds.
-10. **Coexistence.** `session import` and `init --supersede` stay until a
+11. **Coexistence.** `session import` and `init --supersede` stay until a
     later removal; while they exist, each refuses a session the others have
     half done, and replace refuses theirs (the hazard koto#818 named).
 
