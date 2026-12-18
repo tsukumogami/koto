@@ -42,8 +42,19 @@ pub const MAX_TRANSCRIPT_BYTES: u64 = 8 * 1024 * 1024;
 /// How long before koto's clock the person's input may have been made.
 pub const MAX_AGE_SECS: u64 = 600;
 
-/// How far ahead of koto's clock the input's time may sit.
-pub const AHEAD_SECS: u64 = 60;
+/// How far ahead of koto's clock the input's time may sit and still count.
+///
+/// The criteria bound only the input's age, so something has to decide a
+/// time ahead of the clock. Refusing every such time would refuse a person
+/// whose runner stamped the line a moment before koto read its own clock on
+/// another core or after a clock step; accepting any would let a future
+/// stamp stay "fresh" for longer than 600 seconds. koto already allows one
+/// minute of skew for the same reason wherever it takes a time it didn't
+/// make ([`crate::session::mode::CALLER_AHEAD_SECS`] for a caller's times,
+/// `crate::decisions::typed::CLOCK_SKEW` for a typed turn), so the
+/// person-turn check uses the same bound: at most 60 seconds ahead, which
+/// stretches the freshness window by at most a minute.
+pub const AHEAD_SECS: u64 = crate::session::mode::CALLER_AHEAD_SECS;
 
 /// The prompt sources a person's own entry carries: typed, typed while a
 /// turn ran, and an accepted suggestion.
