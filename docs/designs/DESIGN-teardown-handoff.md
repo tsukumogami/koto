@@ -835,7 +835,9 @@ person-outranks-session for that case. The list of write-once keys gains `koto/c
 The workspace's removal hook has to run `koto session ensure <PATH>` before
 `koto session needed <PATH>`, passing the owner-ended signal to both, and niwa has to quote koto's
 kept line unchanged. That hook lives in niwa and the workspace configuration, outside koto. This
-design depends on it and doesn't specify it. Without it, `needed` still keeps every path with an
+design depends on it and doesn't specify it; tsukumogami/niwa#1267 tracks it. Both commands run
+inside the removal gate's time budget, 10 s in today's declaration, so ensure's own deadline has to
+leave `needed` room, or the declaration's timeout grows; that issue settles which. Without it, `needed` still keeps every path with an
 open item or an owed copy, since it decides from its own reads, but redirects and carry-ups happen
 only at a session's own stop points.
 
