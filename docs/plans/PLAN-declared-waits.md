@@ -170,7 +170,24 @@ cost and parity checks, and the skills that teach agents to use it.
 
 ### Step 6: a template state marked with wait records the wait on entry and ends it on leaving
 
-A state carrying a `wait:` marker records its wait on entry and on staying ticks, keeps a declared wait on a tick that only looks, and ends with `transition` on leaving or `session-ended` at a terminal state, while unmarked templates compile byte-identical.
+**Goal**: A template state can carry a typed `wait:` list (DESIGN-declared-waits.md, Decision 3), and the advance loop records that wait on entry and on every staying tick, keeps a wait the agent declared since entry when a tick only looks, and ends the wait with `transition` on leaving or rewinding, or `session-ended` at a terminal state. Templates without the marker compile byte-identical. Steps 1 to 5 left the pieces this builds on: the wait record and its events (`wait_recorded`, `wait_ended` with reasons `cleared`, `activity`, `transition`, `session-ended`), `koto wait set|clear|show`, the flag `<koto home>/waits/<harness id>` and the pointer on the root anchor, the read's `armed`/`reason`, and the koto-skills every-tool hook `plugins/koto-skills/hooks/pre-tool-use-wait.sh`. What the hook does now matters here. It writes the stamp `<koto home>/waits/<id>.hook` before every koto shell call. `koto next` is not on its inert list, so when a flag is up, a `koto next` runs `koto wait touch` in the foreground first, ending the older wait before the tick runs. `koto wait touch` with no flag returns at once and opens no store. A wait the advance loop records on a `koto next` run through the hook therefore reads `activity_hook: seen`, and the touch never races the new record. The record must still write the pointer and raise the flag (with `harness_session` from `KOTO_ANCHOR`) exactly as `koto wait set` does, through the same code, so the hook ends a template-recorded wait the same way. `SourceState` gains a typed `wait` field (deny unknown fields), checked in `compile()` with step 3's `check_items` from `src/waits/validate.rs` (never `resolve`, which needs a store), with errors that name the state. The engine hook lives where the DESIGN puts it, `src/engine/wait_on_entry.rs` (`pending_wait(events, state)` and `apply`), called from `src/engine/advance.rs` next to `clear_on_entry`. `TemplateState` gains `wait: Vec<WaitItemSpec>`, skipped when empty. Target strings take `{{VAR}}` substitution and `context:<key>` at record time; `session` items take `children: true`, meaning the sessions this state dispatched.
+
+**Acceptance Criteria**:
+
+- [ ] A template with a bad `wait:` entry (an unknown kind, a missing target, an unknown field) fails compile with an error naming the state.
+- [ ] Every existing template, and a template with no `wait:` marker, compiles to the same bytes and the same hash as before.
+- [ ] Entering a marked state records its wait (`wait_recorded`, with `{{VAR}}` and `context:<key>` resolved), writes the pointer, and raises the flag when `KOTO_ANCHOR` names a harness session.
+- [ ] A tick that stays in the state and submits evidence ends the agent's declared wait and records the state's wait in its place; a tick that only looks keeps a wait the agent declared since entry.
+- [ ] Leaving or rewinding out of a marked state writes `wait_ended{transition}`; reaching a terminal state writes `wait_ended{session-ended}`; a tick that errors writes nothing.
+- [ ] A `koto next` run through `pre-tool-use-wait.sh` that enters a marked state leaves the new wait in effect with `activity_hook: seen` and the flag up, and a following Read payload ends it with `activity`.
+- [ ] `session` items with `children: true` resolve to the sessions the state dispatched.
+- [ ] Steps 1 to 5's cases still pass.
+
+**Check**: `cargo test` for the compiler cases and a new advance-loop wait test file (enter, stay with and without evidence, leave, rewind, terminal, error tick), the template hash check over the shipped templates, and `bash plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh` with a case that runs `koto next` through the hook into a marked state. `cargo test --test wait_cli_test` still passes.
+
+**Dependencies**: Step 5
+
+**Files**: `src/template/types.rs`, `src/template/compile.rs`, `src/waits/validate.rs`, `src/engine/wait_on_entry.rs`, `src/engine/advance.rs`, `src/cli/wait.rs` (shared record path), `src/cli/mod.rs`, a new `tests/` file for template waits, `plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh`, `plugins/koto-skills/skills/koto-author/` (the `wait:` marker)
 
 ### Step 7: a waited-on session's end, or an answered need, wakes the waiter
 
