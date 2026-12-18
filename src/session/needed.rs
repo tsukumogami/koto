@@ -52,6 +52,7 @@ use crate::engine::types::SessionKind;
 use crate::session::continues_bucket::{is_workspace_prefix, BucketReads};
 use crate::session::hierarchy::Graph;
 use crate::session::inventory::{self, under_dir, SessionStatus, TemplateCache};
+use crate::session::path_index;
 use crate::session::state_file_name;
 
 mod bucket;
@@ -142,22 +143,86 @@ type Anchor = Result<Option<PathBuf>, String>;
 /// readable and whose lineage was fully read doesn't need the path; every
 /// case that can't be judged answers as it does without it.
 pub fn needed(base: &Path, path: &Path, bucket: &Bucket<'_>, owner_ended: bool) -> Answer {
+    needed_noted(base, path, bucket, owner_ended).0
+}
+
+/// [`needed`], and the one line the caller should print on stderr when the
+/// call had to answer from the exact scan because the path index couldn't be
+/// trusted. The answer is the same either way.
+pub fn needed_noted(
+    base: &Path,
+    path: &Path,
+    bucket: &Bucket<'_>,
+    owner_ended: bool,
+) -> (Answer, Option<String>) {
     let target = match fs::canonicalize(path) {
         Ok(p) => p,
         Err(e) => {
-            return Answer::Undecided(format!("can't decide: the path can't be resolved: {e}"))
+            return (
+                Answer::Undecided(format!("can't decide: the path can't be resolved: {e}")),
+                None,
+            )
         }
     };
-    let graph = match Graph::scan(base) {
-        Ok(g) => g,
-        Err(e) => {
-            return Answer::Undecided(format!(
-                "can't decide: the sessions directory can't be listed: {e:#}"
-            ))
-        }
-    };
-
     let mut anchors: BTreeMap<String, Anchor> = BTreeMap::new();
+    let (graph, notice) = match indexed_graph(base, &target, &mut anchors) {
+        Ok(graph) => (graph, None),
+        Err(why) => {
+            let notice = format!(
+                "koto: the path index can't be used ({why}), so this answer comes from a full \
+                 scan of the sessions directory, which is slower; \
+                 `koto session path-index rebuild` builds it"
+            );
+            match Graph::scan(base) {
+                Ok(graph) => (graph, Some(notice)),
+                Err(e) => {
+                    return (
+                        Answer::Undecided(format!(
+                            "can't decide: the sessions directory can't be listed: {e:#}"
+                        )),
+                        Some(notice),
+                    )
+                }
+            }
+        }
+    };
+    (
+        judge(&graph, anchors, base, &target, bucket, owner_ended),
+        notice,
+    )
+}
+
+/// The graph over the sessions the path index can't rule out for `target`,
+/// and the sessions their lineage reaches, with each candidate's real
+/// anchor already read into `anchors`. `Err` is why the index can't answer:
+/// a candidate whose header can't be read sends the call to the exact scan,
+/// whose line counts every such session.
+fn indexed_graph(
+    base: &Path,
+    target: &Path,
+    anchors: &mut BTreeMap<String, Anchor>,
+) -> Result<Graph, String> {
+    let found = path_index::candidates(base, target)?;
+    for name in &found.candidates {
+        let anchor = read_anchor(base, name);
+        if anchor.is_err() {
+            return Err(format!("the header of session {name} can't be read"));
+        }
+        anchors.insert(name.clone(), anchor);
+    }
+    Ok(Graph::scan_names(base, found.closure))
+}
+
+/// Judge `target` over `graph`, whose sessions are every one that could
+/// need it.
+fn judge(
+    graph: &Graph,
+    mut anchors: BTreeMap<String, Anchor>,
+    base: &Path,
+    target: &Path,
+    bucket: &Bucket<'_>,
+    owner_ended: bool,
+) -> Answer {
     let mut cache = TemplateCache::new();
     let mut needing: Vec<(String, Why)> = Vec::new();
     let mut undecided: Vec<String> = Vec::new();
@@ -181,14 +246,14 @@ pub fn needed(base: &Path, path: &Path, bucket: &Bucket<'_>, owner_ended: bool) 
                 continue;
             }
         };
-        if !under_dir(&dir, &target) {
+        if !under_dir(&dir, target) {
             continue;
         }
         match inventory::inspect(base, name, &mut cache).status {
             SessionStatus::Terminal | SessionStatus::Cancelled => {}
             SessionStatus::Unreadable => needing.push((name.clone(), Why::Unreadable)),
             SessionStatus::Running => {
-                let Some(why) = held(&graph, &mut anchors, base, name, &target) else {
+                let Some(why) = held(graph, &mut anchors, base, name, target) else {
                     continue;
                 };
                 let found = match bucket {
@@ -200,7 +265,7 @@ pub fn needed(base: &Path, path: &Path, bucket: &Bucket<'_>, owner_ended: bool) 
                             &prefix,
                             name,
                             graph.facts(name).and_then(|f| f.session_id.as_deref()),
-                            &target,
+                            target,
                         ),
                         // Where the bucket keeps it is unknown.
                         None => bucket::Found::Unchecked,
@@ -327,7 +392,7 @@ fn read_prefix(base: &Path, name: &str) -> Option<String> {
 }
 
 /// The first line of session `name`'s state file, parsed.
-fn read_header(base: &Path, name: &str) -> Result<serde_json::Value, String> {
+pub(crate) fn read_header(base: &Path, name: &str) -> Result<serde_json::Value, String> {
     let dir = base.join(name);
     match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.file_type().is_dir() => {}

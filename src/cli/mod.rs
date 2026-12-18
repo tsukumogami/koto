@@ -38,6 +38,7 @@ pub mod session_chain;
 pub mod session_index;
 pub(crate) mod session_inventory;
 pub mod session_mode;
+pub mod session_path_index;
 #[cfg(unix)]
 pub(crate) mod session_prune;
 pub(crate) mod session_reports;
@@ -1327,6 +1328,15 @@ pub enum SessionCommand {
     Index {
         #[command(subcommand)]
         action: session_index::IndexCommand,
+    },
+
+    /// Build the index `koto session needed` reads.
+    ///
+    /// The path index lets `needed` read only the sessions that could be
+    /// anchored under a path, not every session in the store.
+    PathIndex {
+        #[command(subcommand)]
+        action: session_path_index::PathIndexCommand,
     },
 
     /// Move a session's execution anchor to another directory.
@@ -3580,6 +3590,9 @@ fn run_command(app: App) -> Result<()> {
         Command::Session {
             subcommand: SessionCommand::Index { action },
         } => session_index::handle(action),
+        Command::Session {
+            subcommand: SessionCommand::PathIndex { action },
+        } => session_path_index::handle(action),
         // Reads the store directly, so it needs no backend: refusing before
         // one is built keeps every exit on its own stderr object.
         Command::Session {
@@ -3715,6 +3728,7 @@ fn run_command(app: App) -> Result<()> {
                 }
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Index { .. } => unreachable!("handled before the backend"),
+                SessionCommand::PathIndex { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Workflows { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Reports { .. } => unreachable!("handled before the backend"),
                 SessionCommand::List {

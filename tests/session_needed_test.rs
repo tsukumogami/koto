@@ -179,7 +179,14 @@ impl Env {
         let code = out.status.code().expect("exit code");
         let text = if code == 2 { out.stderr } else { out.stdout };
         let text = String::from_utf8(text).unwrap();
-        let line = text.trim_end_matches('\n');
+        // With no path index the call also prints a notice on stderr, ahead
+        // of the answer, which is the last line.
+        let text = text.trim_end_matches('\n');
+        let line = if code == 2 {
+            text.lines().last().unwrap_or("")
+        } else {
+            text
+        };
         assert!(!line.contains('\n'), "more than one line: {text:?}");
         assert!(line.len() <= 200, "line longer than 200 bytes: {line:?}");
         (code, line.to_string())

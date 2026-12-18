@@ -94,7 +94,7 @@ pub(super) fn classify(command: &Command) -> Guard {
                 | session_mode::ModeCommand::Lease { .. }
                 | session_mode::ModeCommand::Activity { .. } => Unguarded,
             },
-            SessionCommand::Index { .. } => Unguarded,
+            SessionCommand::Index { .. } | SessionCommand::PathIndex { .. } => Unguarded,
             SessionCommand::Rebind { name, .. } => w(name),
             SessionCommand::Replace { old, .. } => w(old),
             SessionCommand::Import { .. } | SessionCommand::Recover { .. } => Unguarded,
@@ -394,6 +394,7 @@ mod tests {
         "session index audit",
         "session index declare",
         "session index revoke",
+        "session path-index rebuild",
         "session import",
         "session recover",
         "session mode set",
