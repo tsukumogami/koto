@@ -146,14 +146,23 @@ covers the whole serialized object.
 2. Resolve the receiving session through the route (the parent, or the responsible session when
    the parent isn't reachable), build the bundle and check the 64 KiB cap. A body or bundle over
    its cap refuses the record with an error naming the cap, before anything is written.
-3. Run the commit step (the event append) as today.
-4. Spool the exact bundle bytes, with the target key, as the owed mark at
-   `<koto root>/fleet/owed-copies/<D>/<record-id>`, then sync it.
+3. Spool the exact bundle bytes, with the target key, as the owed mark at
+   `<koto root>/fleet/owed-copies/<D>/<record-id>`, then sync it. `<D>` is the deciding
+   session's id, the same value as `<D-session-id>` in the copy key.
+4. Run the commit step (the event append) as today.
 5. Publish the record with `publish_both`.
 
+The spool comes before the event append, so every committed event, and so every record that
+repair can republish from one, already has its spool. A spool whose event never landed is
+discarded on retry, since its record doesn't exist.
+
 After the lock is released, koto puts the spooled bytes create-only. A 412 whose stored bytes
-equal the spool counts as written, as `put_decision_object` does for records. Then it removes the
-spool.
+equal the spool counts as written, as `put_decision_object` does for records. A 412 whose stored
+bytes differ means something else holds the key. The writer then puts the same bytes at
+`<record-id>~<first 16 hex of the bundle's sha256>`, also create-only, and counts that as written.
+The reader accepts a suffixed copy only when the suffix matches its bytes. When a plain copy and a
+suffixed one both pass the membership check and differ, it shows both as conflicting and counts the
+item as open. A squatted key never leaves the copy owed. Then it removes the spool.
 
 A retry, whether in the child's next command, in the record writer before a new record, or in the
 ensure step, takes the same lock and runs repair first, so a record that an embedded event will
@@ -1099,69 +1108,96 @@ Deliverables:
 ## Security Considerations
 
 This design moves decision content between sessions, often across workspace prefixes in one
-bucket, and adds a way for one session's write to change whether another session may be removed.
-Each risk below names what limits it.
+bucket, and it lets a write in one place change whether another session may be removed. Each risk
+below names what limits it. One assumption runs through all of them, and the requirements state and
+accept it: everything that links a child to its parent is written by the child, and anyone holding
+the bucket's credentials can write any prefix. koto's checks here are consistency checks, the same
+strength as the fleet tree's today. They aren't a security boundary; per-prefix bucket permissions
+are. A deployment that needs to keep fleet members apart has to scope bucket permissions per prefix,
+and under that scoping a worker's copy into its coordinator's prefix stays owed until a person
+grants the write or forces the removal.
 
 **Cross-prefix writes into another session.** koto now writes into a session it isn't running, from
 a different workspace prefix. The write is limited to one key family, `koto/children/`. It's
 create-only (`If-None-Match: *`, or the local create-rename), so it can't replace or remove what's
-there. It never touches the receiving session's decision areas or log. Every segment of the key is
-checked with `is_workspace_prefix` and `is_session_name` before the key is built, so a crafted name
-can't climb out of the area or reach another session. A user `koto context add` or `remove` there is
-refused at every store entry point, because the area is a write-once key in the reader crate.
+there, and it never touches the receiving session's decision areas or log. Every segment of the key
+is checked with `is_workspace_prefix` and `is_session_name` before the key is built, at first write
+and again when a spool is retried, along with the bundle's `position`, so a spool edited on disk
+can't aim elsewhere. A user `koto context add` or `remove` there is refused at every store entry
+point, because the area is a write-once key in the reader crate. An older koto binary doesn't know
+that rule, but it can only add objects, never remove them (a push deletes only keys its own manifest
+listed), and anything it adds goes through the same acceptance check as any other object.
 
-**Forged or misdirected copies.** Anyone with write access to the bucket can put an object under
-another session's `koto/children/`. The reader accepts a copy only when the receiving session's own
-children pointer for that child exists, its `holder_session_id` matches the bundle's position, and
-the key path agrees with the bundle. The pointer is create-only and written only when the child's
-anchor opens under that dispatcher. A copy failing the check is listed as unlinked. It's never
-counted as an item, never shown as the child's, and never deleted, so a stray write can't hide a
-real one or pose as one. A person's answer read from a copy shows as attested at most, never as
-verified, so a copy can't manufacture the owner's word.
+**Stray, forged or squatted objects.** A writer with bucket access can put any object under another
+session's `koto/children/`. The reader accepts a copy only when the receiving session's own children
+pointer for that child exists, its `holder_session_id` matches the bundle's position, and the key
+path agrees with the bundle. A copy failing the check is listed as unlinked: never counted as an
+item, never shown as the child's, never deleted. Unlinked objects don't count toward the area's
+fullness, which counts accepted copies only, so stray objects can't make the child's records refuse.
+A stray object at the key a copy needs doesn't block it: the writer moves to the hash-suffixed key
+described in Decision 1, and the copy is never left owed by a squat. A carried envelope's inner
+levels are the carrier's claim. The reader checks the outer level against its own pointer and shows
+the inner levels as vouched for by the carrier, never as checked by the reader. A person's answer
+read from any copy shows as attested at most, never as verified.
 
-**Holding a removal hostage.** An accepted copy of an undecided item keeps its holder, and an open
-item keeps a path. A writer who could forge an accepted copy could keep a session from being
-removed. Forging one needs the matching children pointer, which only that child's anchor open
-writes. The worst case is a kept session, never a deleted one, and a person's `--force` still
-removes it. The kept line names the item, so the cause is visible.
+**Forged pointers, markers and moots.** A writer that can forge a children pointer, a
+`superseded-by` marker or a `moot` in a session's own store can change what the removal check
+decides, in either direction: it can make a session look held, or make a live raiser look released
+or an item look closed, which could let a path be removed while it still holds an open item. These
+objects live in the sessions' own stores, which koto already trusts on the assumption above. The
+design adds no new kind of trust there, but it does make removal depend on them, so the assumption
+now protects removal too. That's accepted at the requirements level, with per-prefix permissions as
+the control.
 
-**Filling the area.** Each record is capped at 16 KiB and each bundle at 64 KiB, and a direct
-child's subarea can't hold more copies than the child's own 100,000-record cap. Carried envelopes
-are capped at 72 KiB, and a full area refuses the child's next record instead of overwriting
-anything. A child's reads of the area are bounded per object (the pointer's 3 s probe), and ensure
-runs under a deadline below 10 s, so a large or slow area makes a removal check come back undecided
-(exit 2), which keeps the path. It never comes back as "not needed".
+**Child-authored text in the parent.** The reader shows a child's question text, options and cited
+events to the parent's agent, and `inherit` re-records them as the parent's own item. That text was
+written by the child's agent and is data, not instructions. The reader prints each copy with its
+decider and the line `child-authored`, and an inherited item carries `adopted_from`, which the
+history and the question render show, so its origin is never lost. A person shown an inherited
+question sees the same packet the child would have shown.
 
 **The owner-ended signal.** `--owner-ended` lets `inherit`, `dismiss`, `needed` and `ensure` treat a
-still-running raiser as released. It's a flag the removal path passes, never read from the
-environment, so a child can't set it for its parent. It doesn't widen who may inherit or dismiss:
-the responsible-session check still runs, and the moot is judged on read against the owner chain
-like any other.
+still-running raiser as released. Any caller can type it; it isn't read from the environment, so a
+child can't set it for its parent by exporting a variable. It doesn't widen who may inherit or
+dismiss: the responsible-session check still runs, and the moot is judged on read against the owner
+chain like any other. Misused, it closes a live child's item early. The child still exists, reads
+the moot, and its next record goes on with the item closed, which is visible in its history.
 
-**Local spool files.** The spool under `<koto root>/fleet/owed-copies/` holds a copy of the bundle,
-the same content the child's own store holds. It's written with mode 0600 and `O_NOFOLLOW`, as
-koto's other local decision files are, and it's never followed through a symlink. A spool whose
-record never committed is discarded rather than sent.
+**Filling the area and slow reads.** Each record is capped at 16 KiB and each bundle at 64 KiB, and
+a direct child's accepted copies can't outnumber the child's own 100,000-record cap. Carried
+envelopes are capped at 72 KiB. A full area refuses the child's next record instead of overwriting
+anything. Reads are bounded per object (the pointer's 3 s probe) and ensure runs under a deadline
+below 10 s, so a large or slow area makes the removal check come back undecided (exit 2), which
+keeps the path. It never comes back as "not needed".
 
-**Data exposure.** A child's decision content, packets and cited events now exist twice: in the
-child's prefix and in the receiving session's. Both sit in the same bucket under the same
-credentials, so nobody who couldn't read the child's store gains anything, and a copy outlives the
-child only as long as its holder's retention allows. A bundle holds only what the child's store
-already holds, so a secret that reached a record would now sit in two places. koto checks for
-secret-shaped text only in a person's typed answers today (`typed::holds_secret`). The copy writer
-runs the same check over the whole bundle before it spools it, and refuses the record, naming the
-check, when it matches. A refused record isn't written or copied.
+**Local spool files.** The spool under `<koto root>/fleet/owed-copies/` holds the bundle, the same
+content the child's own store holds. It's written with mode 0600 and `O_NOFOLLOW`, as koto's other
+local decision files are. A spool whose record never committed is discarded rather than sent.
 
-**External inputs.** Bundles are parsed as untrusted data, within their cap and with the same
-integrity checks `read.rs` applies to decision files. Nothing in a bundle is executed, and nothing
-in it chooses a key: keys come from the reader's own listing and the validated segments.
+**Data exposure.** A child's decision content, packets and cited events now exist in the child's
+prefix and in the receiving session's. Where one set of credentials reads the whole bucket, nobody
+gains anything. Where read access is scoped per prefix, the copy reaches whoever can read the
+parent's prefix, which may be more people than can read the child's. That's the point of the
+feature, since the parent has to be able to read it, but a deployment with per-prefix read scoping
+should know that a dispatch widens a child's readers to its parent's. A copy outlives the child only
+as long as its holder's retention allows. A bundle holds only what the child's store holds, so a
+secret that reached a record would now sit in two places. koto checks for secret-shaped text only in
+a person's typed answers today (`typed::holds_secret`). The copy writer runs the same check over the
+bundle before it spools it and refuses the record when it matches, naming the check and the field.
+There's no override: a record holding a secret is already a defect, and the refusal keeps it from
+spreading. That's a change for a child that could write such a record before, listed under
+Consequences.
 
-**Residual risk.** The bucket doesn't enforce per-prefix permissions, so the membership check
-protects against a mistaken or stray writer, not against a hostile one holding the fleet's bucket
-credentials. Such a writer could already rewrite the child's own store. The design doesn't make that
-worse, but it doesn't close it either; per-prefix permissions are outside koto's control. A forced
-removal of a session with no reachable parent drops its open items by a person's choice. That's
-intended, and the copies already written stay as the record.
+**External inputs.** Bundles are parsed as untrusted data, within their cap and with the integrity
+checks `read.rs` applies to decision files. Nothing in a bundle is executed, and nothing in it
+chooses a key: keys come from the reader's own listing and validated segments.
+
+**Residual risk.** The trust assumption above isn't closed by this design, and it now covers
+removal safety as well as content. That's accepted in the requirements, with per-prefix bucket
+permissions as the control. A session with no reachable parent leaves only by a person's `--force`,
+which drops its open items. To keep that a deliberate act, the kept line names the item and the
+reason, `for no reachable session`, so the person sees what they're dropping, and the copies
+already written stay as the record.
 
 ## Consequences
 
