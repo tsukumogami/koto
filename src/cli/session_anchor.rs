@@ -171,8 +171,13 @@ pub enum AnchorCommand {
     /// `/clear` or a resume under a new id, each only when its observed
     /// marker is KEY, in a close session of its own, `<anchor>-closed`.
     /// Never writes into an anchor. Prints `closed=<n>`, the number of
-    /// anchors this call recorded; a repeat, or a key that matches no
-    /// anchor, prints `closed=0` and exits 0. When the store can't be
+    /// anchors this call recorded; a repeat, or a harness session with no
+    /// anchor on this host, prints `closed=0` and exits 0. A close that
+    /// leaves the harness session's own anchor open because that anchor
+    /// was observed with another key (`marker_mismatch`) records nothing
+    /// for it and exits 2 with an error naming the anchor and the reason;
+    /// an anchor with no marker closes by itself once idle, so a close of
+    /// one prints `closed=0` and exits 0. When the store can't be
     /// opened (no cloud credentials, say), a harness session with no anchor
     /// on this host still prints `closed=0` and exits 0, and one whose
     /// anchor is here exits 3, leaving it open. Under the cloud backend it
@@ -328,6 +333,23 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                          publish it"
                     );
                 }
+            }
+            if let Some((open, reason)) = anchor::close_left_open(backend, &key, &harness_session) {
+                let why = "was observed with a different reap key";
+                super::exit_with_error_code(
+                    serde_json::json!({
+                        "error": format!(
+                            "anchor '{open}' {why}, so this close left it open; close it \
+                             with the key it was observed with, or observe it with this key \
+                             first"
+                        ),
+                        "command": "session anchor close",
+                        "anchor": open,
+                        "reason": reason,
+                        "closed": outcome.recorded.len(),
+                    }),
+                    super::EXIT_CALLER_ERROR,
+                );
             }
             println!("closed={}", outcome.recorded.len());
             Ok(())

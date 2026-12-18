@@ -1710,6 +1710,34 @@ pub fn close_targets<S: ContextStore + SessionBackend>(
     out
 }
 
+/// Why a close with `key` for `harness` leaves that harness session's own
+/// anchor open: `marker_mismatch` when it was observed with another key.
+/// An observed anchor closes only through a close with its own key, so
+/// this one would stay open for good, and the caller can't report
+/// success (koto#1037). `None` when the anchor isn't on this host, wasn't
+/// started by `harness`, is closed already, carries `key`, or carries no
+/// marker at all: an unobserved anchor (a start hook cut off before it
+/// wrote the marker, say) closes by itself once the idle period passes.
+pub fn close_left_open<S: ContextStore + SessionBackend>(
+    store: &S,
+    key: &str,
+    harness: &str,
+) -> Option<(String, &'static str)> {
+    let root = anchor_name(harness);
+    if !is_anchor(store, &root)
+        || !started_events(store, &root)
+            .iter()
+            .any(|s| s.harness_session == harness)
+        || close_check(store, &root).is_closed()
+    {
+        return None;
+    }
+    match read_marker(store, &root) {
+        Some(m) if m.key != key => Some((root, "marker_mismatch")),
+        _ => None,
+    }
+}
+
 /// What `close` did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CloseOutcome {
