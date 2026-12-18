@@ -1330,10 +1330,12 @@ pub enum SessionCommand {
         action: session_index::IndexCommand,
     },
 
-    /// Build the index `koto session needed` reads.
+    /// Build, or check, the index `koto session needed` reads.
     ///
     /// The path index lets `needed` read only the sessions that could be
-    /// anchored under a path, not every session in the store.
+    /// anchored under a path, not every session in the store. `rebuild`
+    /// writes it; `status` says what it holds and whether `needed` would
+    /// trust it.
     PathIndex {
         #[command(subcommand)]
         action: session_path_index::PathIndexCommand,

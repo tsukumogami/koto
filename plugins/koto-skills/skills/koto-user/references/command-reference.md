@@ -42,6 +42,8 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session pin/unpin` | Runner and operator — keeping a finished session's record past every removal, and releasing it |
 | `koto session import` | Runner — cloud backend only, after a session moves to another host or workspace |
 | `koto session resolve` | Runner — cloud backend only |
+| `koto session needed` | Workspace tooling — whether any running session still needs a directory (exit 0 not needed, 1 needed, 2 can't decide); answers from the path index while it is trusted and from a full scan, with one stderr line, when it isn't |
+| `koto session path-index rebuild/status` | Operator — `rebuild` builds the index `koto session needed` reads; `status` (`--json`) says what it holds and whether `needed` would trust it, and writes nothing |
 | `koto session index audit/declare/revoke` | Operator — cloud backend only, backfilling and declaring the bucket's name index; not part of a workflow run |
 | `--workspace <id>` before `status` or `context get/exists/list` | Reader — cloud backend only, a session in another workspace, read in place |
 | `--offline`, `--allow-store-mismatch` before a writing verb | Operator only — a person's decision to write this host's copy without the bucket; never an agent's recovery step |

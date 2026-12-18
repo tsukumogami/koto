@@ -208,7 +208,7 @@ fn indexed_graph(
     for name in &found.candidates {
         let anchor = read_anchor(base, name);
         if anchor.is_err() {
-            return Err(format!("the header of session {name} can't be read"));
+            return Err(path_index::header_cause(name));
         }
         anchors.insert(name.clone(), anchor);
     }
@@ -373,7 +373,7 @@ fn anchor_of(anchors: &mut BTreeMap<String, Anchor>, base: &Path, name: &str) ->
 /// file. Only the header is read, so a log that doesn't parse past it still
 /// says where the session is anchored. `Ok(None)` is a header with no
 /// anchor recorded (a session from before anchoring, never ticked since).
-fn read_anchor(base: &Path, name: &str) -> Anchor {
+pub(crate) fn read_anchor(base: &Path, name: &str) -> Anchor {
     let header = read_header(base, name)?;
     match header.get("execution_dir") {
         None | Some(serde_json::Value::Null) => Ok(None),

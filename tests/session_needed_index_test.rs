@@ -603,7 +603,8 @@ fn a_fact_after_the_witness_a_changed_witness_and_a_missing_row_are_read() {
 /// needed.
 #[test]
 fn a_damaged_or_unknown_index_falls_back_with_one_notice() {
-    let damages: [(&str, fn(&Env)); 4] = [
+    type Damage = fn(&Env);
+    let damages: [(&str, Damage); 4] = [
         ("a line that doesn't parse", |env| {
             let text = std::fs::read_to_string(env.index()).unwrap();
             let (first, rest) = text.split_once('\n').unwrap();
@@ -1062,4 +1063,284 @@ fn a_store_with_no_index_gets_none_from_a_writer() {
     );
     assert!(!env.index().exists());
     assert!(!env.lock().exists());
+}
+
+// ---------------------------------------------------------------------------
+// Step 4: `koto session path-index status` says whether the index is trusted.
+// ---------------------------------------------------------------------------
+
+impl Env {
+    /// `koto session path-index status --json`, with extra environment.
+    fn status_with(&self, env: &[(&str, &str)]) -> (Run, serde_json::Value) {
+        let mut cmd = self.cmd(&self.root);
+        cmd.args(["session", "path-index", "status", "--json"]);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let run = Run {
+            code: out.status.code().expect("exit code"),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        };
+        let json = serde_json::from_str(&run.stdout).unwrap_or(serde_json::Value::Null);
+        (run, json)
+    }
+
+    fn status(&self) -> serde_json::Value {
+        let (run, json) = self.status_with(&[]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        json
+    }
+
+    /// Bytes and mtime of the index and the lock file, `None` when absent.
+    fn index_state(&self) -> Vec<Option<(Vec<u8>, SystemTime)>> {
+        [self.index(), self.lock()]
+            .iter()
+            .map(|p| {
+                std::fs::read(p)
+                    .ok()
+                    .map(|b| (b, std::fs::metadata(p).unwrap().modified().unwrap()))
+            })
+            .collect()
+    }
+}
+
+/// One session under the instance and one elsewhere, built and settled.
+fn trusted_store(env: &Env) -> PathBuf {
+    let instance = env.dir("ws/instance");
+    let elsewhere = env.dir("ws/other");
+    env.init("under", &instance);
+    env.init("away", &elsewhere);
+    settle();
+    env.rebuild();
+    instance
+}
+
+#[test]
+fn status_is_trusted_exactly_when_needed_takes_the_index_route() {
+    let env = Env::new();
+    let instance = trusted_store(&env);
+    let status = env.status();
+    assert_eq!(status["verdict"], "trusted", "{status}");
+    assert!(status["cause"].is_null());
+    assert!(env.needed(&instance).notices().is_empty());
+}
+
+#[test]
+fn status_names_the_cause_needed_names_for_each_way_the_index_is_untrusted() {
+    type Damage = fn(&Env) -> Vec<(&'static str, &'static str)>;
+    let cases: [(&str, &str, Damage); 8] = [
+        ("a missing index", "no path index", |env| {
+            std::fs::remove_file(env.index()).unwrap();
+            vec![]
+        }),
+        ("an unknown version", "format version", |env| {
+            env.edit_index(|mut rows| {
+                rows[0]["v"] = 2.into();
+                rows
+            });
+            vec![]
+        }),
+        ("an unknown row type", "row type", |env| {
+            let text = std::fs::read_to_string(env.index()).unwrap();
+            std::fs::write(
+                env.index(),
+                format!("{text}{{\"v\":1,\"t\":\"mystery\"}}\n"),
+            )
+            .unwrap();
+            vec![]
+        }),
+        ("a line that doesn't parse", "doesn't parse", |env| {
+            let text = std::fs::read_to_string(env.index()).unwrap();
+            let (first, rest) = text.split_once('\n').unwrap();
+            std::fs::write(env.index(), format!("{first}\nnot json at all\n{rest}")).unwrap();
+            vec![]
+        }),
+        ("an untrusted filesystem", "filesystem", |_| {
+            vec![("KOTO_TEST_PATH_INDEX_FSTYPE", "tmpfs")]
+        }),
+        (
+            "a symlinked session entry",
+            "symlink or not a directory",
+            |env| {
+                let real = env.dir("elsewhere/real-dir");
+                std::os::unix::fs::symlink(&real, env.sessions().join("linked")).unwrap();
+                vec![]
+            },
+        ),
+        (
+            "a file where a session directory should be",
+            "symlink or not a directory",
+            |env| {
+                std::fs::write(env.sessions().join("plainfile"), "x").unwrap();
+                vec![]
+            },
+        ),
+        (
+            "a candidate whose header can't be read",
+            "header of session",
+            |env| {
+                std::fs::write(env.log("under"), "garbage\n").unwrap();
+                vec![]
+            },
+        ),
+    ];
+    for (what, cause, damage) in cases {
+        let env = Env::new();
+        let instance = trusted_store(&env);
+        let extra = damage(&env);
+        let (run, status) = env.status_with(&extra);
+        assert_eq!(run.code, 0, "{what}: {}", run.stderr);
+        assert_eq!(status["verdict"], "untrusted", "{what}: {status}");
+        let named = status["cause"].as_str().unwrap();
+        assert!(named.contains(cause), "{what}: {named}");
+        // `needed` falls back with a notice that carries the same cause.
+        let needed = env.needed_with(&instance, &extra);
+        assert_eq!(needed.notices().len(), 1, "{what}: {:?}", needed.stderr);
+        assert!(
+            needed.notices()[0].contains(named),
+            "{what}: status says {named:?}, needed says {:?}",
+            needed.notices()
+        );
+    }
+}
+
+#[test]
+fn status_counts_rows_sessions_and_why_the_index_can_not_vouch_for_some() {
+    let env = Env::new();
+    let instance = trusted_store(&env);
+    let status = env.status();
+    let rows = env.rows();
+    for t in [
+        "built",
+        "session",
+        "witness",
+        "unreadable",
+        "long",
+        "continues",
+        "import",
+    ] {
+        assert_eq!(
+            status["rows"][t].as_u64().unwrap() as usize,
+            rows.iter().filter(|r| r["t"] == t).count(),
+            "{t}: {status}"
+        );
+    }
+    assert_eq!(status["sessions"]["listed"], 2);
+    assert_eq!(status["sessions"]["no_witness"], 0);
+    assert_eq!(status["sessions"]["witness_differs"], 0);
+    assert_eq!(status["sessions"]["fact_after_witness"], 0);
+    assert!(status["built"]["koto"].is_string(), "{status}");
+    assert!(status["built"]["at"].is_string(), "{status}");
+
+    // A session made after the rebuild has no witness.
+    env.init("fresh", &instance);
+    // A log that changed after its witness differs from it.
+    env.finish("away", &env.dir("ws/other"));
+    // A fact row after the newest witness.
+    let mut text = std::fs::read_to_string(env.index()).unwrap();
+    text.push_str("{\"v\":1,\"t\":\"session\",\"name\":\"under\",\"id\":\"x\",\"kind\":\"ordinary\",\"anchor\":null}\n");
+    std::fs::write(env.index(), text).unwrap();
+    let status = env.status();
+    assert_eq!(status["verdict"], "trusted", "{status}");
+    assert_eq!(status["sessions"]["listed"], 3, "{status}");
+    assert_eq!(status["sessions"]["no_witness"], 1, "{status}");
+    assert_eq!(status["sessions"]["witness_differs"], 1, "{status}");
+    assert_eq!(status["sessions"]["fact_after_witness"], 1, "{status}");
+    assert_eq!(status["rows"]["session"], 3, "{status}");
+}
+
+#[test]
+fn an_oversized_index_and_an_expired_clock_are_facts_not_causes() {
+    let env = Env::new();
+    trusted_store(&env);
+    let status = env.status();
+    assert_eq!(status["oversized"], false, "{status}");
+    assert_eq!(status["clock"]["expired"], false, "{status}");
+    assert!(status["clock"]["age_seconds"].as_u64().unwrap() < 60);
+
+    let mut text = std::fs::read_to_string(env.index()).unwrap();
+    for _ in 0..5 {
+        text.push_str("{\"v\":1,\"t\":\"session\",\"name\":\"under\",\"id\":\"x\",\"kind\":\"ordinary\",\"anchor\":null}\n");
+    }
+    std::fs::write(env.index(), text).unwrap();
+    env.set_clock(Duration::from_secs(660), false);
+    let status = env.status();
+    assert_eq!(status["oversized"], true, "{status}");
+    assert_eq!(status["clock"]["expired"], true, "{status}");
+    assert!(status["clock"]["age_seconds"].as_u64().unwrap() >= 660);
+    assert_eq!(status["verdict"], "trusted", "{status}");
+
+    // A clock in the future counts as expired, with no age to report.
+    env.set_clock(Duration::from_secs(3600), true);
+    let status = env.status();
+    assert_eq!(status["clock"]["expired"], true, "{status}");
+    assert!(status["clock"]["age_seconds"].is_null(), "{status}");
+    assert_eq!(status["verdict"], "trusted", "{status}");
+}
+
+#[test]
+fn status_leaves_the_index_and_the_lock_file_byte_identical_with_the_same_mtimes() {
+    // A trusted index, then an untrusted one, then none at all.
+    let env = Env::new();
+    trusted_store(&env);
+    env.set_clock(Duration::from_secs(660), false);
+    let before = env.index_state();
+    assert!(before[0].is_some() && before[1].is_some());
+    for (extra, text) in [
+        (&[][..], false),
+        (&[("KOTO_TEST_PATH_INDEX_FSTYPE", "tmpfs")][..], true),
+    ] {
+        let (run, status) = env.status_with(extra);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        assert_eq!(status["verdict"] == "untrusted", text);
+        assert_eq!(env.index_state(), before);
+    }
+    std::fs::write(env.index(), "not json\n").unwrap();
+    let damaged = env.index_state();
+    assert_eq!(env.status()["verdict"], "untrusted");
+    assert_eq!(env.index_state(), damaged);
+
+    let bare = Env::new();
+    bare.init("only", &bare.dir("ws/instance"));
+    let snapshot = bare.snapshot();
+    assert_eq!(bare.status()["verdict"], "untrusted");
+    assert_eq!(bare.snapshot(), snapshot);
+    assert!(!bare.index().exists() && !bare.lock().exists());
+}
+
+#[test]
+fn status_exits_2_when_the_sessions_directory_can_not_be_found() {
+    let env = Env::new();
+    let missing = env.root.join("no/such/sessions");
+    let (run, _) = env.status_with(&[("KOTO_SESSIONS_BASE", missing.to_str().unwrap())]);
+    assert_eq!(run.code, 2, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("sessions directory"),
+        "{:?}",
+        run.stderr
+    );
+    assert!(!missing.exists());
+}
+
+#[test]
+fn status_text_leads_with_the_verdict_and_names_the_numbers() {
+    let env = Env::new();
+    trusted_store(&env);
+    let text = env.ok(&env.root, &["session", "path-index", "status"]);
+    assert!(text.starts_with("verdict: trusted\n"), "{text}");
+    for needle in [
+        "rows:",
+        "sessions: 2 listed",
+        "last rebuild:",
+        "refresh clock:",
+        "oversized: no",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    std::fs::remove_file(env.index()).unwrap();
+    let text = env.ok(&env.root, &["session", "path-index", "status"]);
+    assert!(text.starts_with("verdict: untrusted ("), "{text}");
+    assert!(text.contains("2 with no witness"), "{text}");
 }

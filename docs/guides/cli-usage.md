@@ -852,6 +852,28 @@ The verb reads this host's sessions directory: the local store, or under the clo
 
 The verb builds no backend, since constructing one can migrate an old store layout. Under the cloud backend it opens a read-only reader of the configured bucket instead, which only lists and reads: it never pulls, spools or restores a session, writes nothing, here or in the bucket, and logs no context read. Each running session under the path that nothing on this host releases costs at least one listing; a path holding no such session costs no request at all.
 
+**The path index.** `needed` answers from `.path-index.jsonl` in the sessions directory while that file is trusted, reading only the sessions that could be anchored under the path plus the sessions their lineage reaches, and from a scan of every session when it isn't, with one line on stderr before the answer, `koto: the path index can't be used (<cause>), so this answer comes from a full scan ...`. The answer, its line and its exit code are the same either way. `koto next` builds a missing index and refreshes it at most every ten minutes; `koto session path-index rebuild` builds it on demand and `koto session path-index status` says what it holds (see below).
+
+#### session path-index
+
+The verbs for the index `koto session needed` reads. Both work on the sessions directory `needed` reads, under either backend.
+
+```bash
+koto session path-index rebuild
+koto session path-index status [--json]
+```
+
+`rebuild` reads every session's state log and header, writes the index under an exclusive lock by temporary file and rename, prints one line saying what it wrote and exits 0. It exits 3 when the index can't be written.
+
+`status` writes nothing: it takes no lock, and the index and the lock file keep their bytes and mtimes, whether the index is trusted or not. It reports the number of rows per row type (`built`, `session`, `unreadable`, `long`, `continues`, `import`, `witness`), the sessions the store lists, and how many of them `needed` would read whatever the path, because the index has no witness for them, the witness differs from the state log, or a fact row follows the newest witness. It also reports the last rebuild (the `built` row's koto version and time) and the age of the refresh clock, which is the lock file's mtime.
+
+The verdict is `trusted` exactly when `needed` would answer from the index, and is computed by the code `needed` runs. Otherwise it is `untrusted` and names the cause the notice on `needed`'s stderr names: no index, a damaged one (an unknown format version, an unknown row type, a line that doesn't parse), a filesystem whose change time isn't trusted, a session entry that isn't a real directory, or a session the index can't vouch for whose header can't be read. A session the index does vouch for but whose anchor falls under the path asked about is read when `needed` is asked, so it isn't part of the verdict. Two more facts sit beside the verdict and never make it untrusted: an oversized index (more than twice as many fact rows as sessions, which the next refresh rebuilds) and an expired refresh clock (the next `koto next` refreshes). With `--json`, `status` prints one object: `verdict` (`trusted` or `untrusted`), `cause` (`null` when trusted), `rows` (count per type), `sessions` (`listed`, `no_witness`, `witness_differs`, `fact_after_witness`; the last three are `null` when the index can't be read), `built` (`koto` and `at`, or `null`), `clock` (`age_seconds`, `null` when there is no lock file or its mtime is in the future, and `expired`) and `oversized`.
+
+| Exit | Meaning |
+|------|---------|
+| 0 | The store could be read, whatever the verdict |
+| 2 | The sessions directory can't be found or listed |
+
 #### session index
 
 Operator commands for the cloud bucket's name index, `koto-names/`: the empty entry `koto-names/<name>/<prefix>` koto keeps for each session copy, which lets a lookup find a name with one listing instead of one per workspace prefix.

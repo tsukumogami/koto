@@ -130,8 +130,17 @@ struct Entry {
     fact_after_witness: bool,
 }
 
+/// The newest `built` row: which koto rebuilt the index, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Built {
+    pub koto: Option<String>,
+    pub at: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct Index {
+    /// The last rebuild.
+    built: Option<Built>,
     sessions: BTreeMap<String, Entry>,
     /// `(holder, peer, peer_id)`
     continues: Vec<(String, String, Option<String>)>,
@@ -207,7 +216,12 @@ fn fold_row(index: &mut Index, row: &Value) -> Result<(), String> {
     }
     let bad = || "a row of the index is malformed".to_string();
     match str_field(row, "t") {
-        Some("built") => {}
+        Some("built") => {
+            index.built = Some(Built {
+                koto: str_field(row, "koto").map(str::to_string),
+                at: str_field(row, "at").map(str::to_string),
+            });
+        }
         Some("session") => {
             let name = str_field(row, "name").ok_or_else(bad)?;
             let anchor = match row.get("anchor") {
@@ -372,10 +386,85 @@ fn device_of(_meta: &fs::Metadata) -> u64 {
 // The read path
 // ---------------------------------------------------------------------------
 
-/// Pick the sessions `needed` must judge for `target`, from the index.
-/// `Err` is the reason the index can't be trusted, which sends the call to
-/// the exact scan.
-pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
+/// How the index stands on one session against its state log now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The newest witness equals the log and no fact row follows it.
+    Vouched,
+    /// The index has no witness for it, or the log is gone or not a file.
+    NoWitness,
+    /// The newest witness differs from the log.
+    Differs,
+    /// A fact row came after the newest witness.
+    FactAfterWitness,
+}
+
+/// The one test of whether the index vouches for a session: `entry` is what
+/// the index holds, `now` an lstat of the log taken now.
+fn standing(entry: Option<&Entry>, now: Option<&Witness>, base_dev: u64) -> Standing {
+    let (Some(entry), Some(now)) = (entry, now) else {
+        return Standing::NoWitness;
+    };
+    let Some(witness) = entry.witness.as_ref() else {
+        return Standing::NoWitness;
+    };
+    if witness != now || now.dev != base_dev {
+        Standing::Differs
+    } else if entry.fact_after_witness {
+        Standing::FactAfterWitness
+    } else {
+        Standing::Vouched
+    }
+}
+
+/// The sessions directory's listing for the index route: the names that
+/// could be sessions, sorted, and whether an entry among them isn't a plain
+/// directory (a symlinked session directory is today's answer 2, so the
+/// exact scan answers it).
+fn list_candidates(base: &Path) -> Result<(Vec<String>, bool), String> {
+    let mut listed: Vec<String> = Vec::new();
+    let mut not_plain = false;
+    let entries =
+        fs::read_dir(base).map_err(|e| format!("the sessions directory can't be listed: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("the sessions directory can't be listed: {e}"))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') || validate_session_id(&name).is_err() {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => listed.push(name),
+            _ => not_plain = true,
+        }
+    }
+    listed.sort();
+    Ok((listed, not_plain))
+}
+
+/// An lstat of session `name`'s state log: its witness and metadata, or
+/// `None` when it isn't a regular file.
+fn log_now(base: &Path, name: &str) -> Option<(Witness, fs::Metadata)> {
+    let meta = fs::symlink_metadata(base.join(name).join(state_file_name(name))).ok()?;
+    meta.file_type()
+        .is_file()
+        .then(|| (witness_of(&meta), meta))
+}
+
+/// What the index route reads before it picks candidates: the parsed index,
+/// the listing, and how the index stands on each listed session.
+struct Survey {
+    index: Index,
+    listed: Vec<String>,
+    standing: BTreeMap<String, Standing>,
+}
+
+/// The checks that decide whether `needed` takes the index route at all,
+/// and how the index stands on each session. `Err` is the reason the index
+/// can't be trusted, which sends the call to the exact scan. `needed` and
+/// `path-index status` both call this, so the verdict is one piece of code.
+fn survey(base: &Path) -> Result<Survey, String> {
     if cfg!(not(unix)) {
         return Err("this platform keeps no trusted change time".to_string());
     }
@@ -392,37 +481,20 @@ pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
 
     let index = read_index(base)?;
 
-    // One listing: only names that could be sessions, and only plain
-    // directories (a symlinked session directory is today's answer 2, so the
-    // exact scan answers it).
-    let mut listed: Vec<String> = Vec::new();
-    let entries =
-        fs::read_dir(base).map_err(|e| format!("the sessions directory can't be listed: {e}"))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("the sessions directory can't be listed: {e}"))?;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name.starts_with('.') || validate_session_id(&name).is_err() {
-            continue;
-        }
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => listed.push(name),
-            _ => return Err("a session entry is a symlink or not a directory".to_string()),
-        }
+    let (listed, not_plain) = list_candidates(base)?;
+    if not_plain {
+        return Err("a session entry is a symlink or not a directory".to_string());
     }
-    listed.sort();
 
-    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    let mut standings = BTreeMap::new();
     for name in &listed {
-        let log = base.join(name).join(state_file_name(name));
-        let witness_now = match fs::symlink_metadata(&log) {
-            Ok(meta) if meta.file_type().is_file() => {
+        let witness_now = match log_now(base, name) {
+            Some((witness, meta)) => {
                 let dev = device_of(&meta);
                 let trusted = match devices.get(&dev) {
                     Some(t) => *t,
                     None => {
-                        let t = fs_trusted(&log);
+                        let t = fs_trusted(&base.join(name).join(state_file_name(name)));
                         devices.insert(dev, t);
                         t
                     }
@@ -433,19 +505,35 @@ pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
                             .to_string(),
                     );
                 }
-                Some(witness_of(&meta))
+                Some(witness)
             }
-            _ => None,
+            None => None,
         };
-        let vouched = match (index.sessions.get(name), &witness_now) {
-            (Some(entry), Some(now)) => {
-                entry.witness.as_ref() == Some(now)
-                    && !entry.fact_after_witness
-                    && now.dev == base_dev
-            }
-            _ => false,
-        };
-        if !vouched {
+        standings.insert(
+            name.clone(),
+            standing(index.sessions.get(name), witness_now.as_ref(), base_dev),
+        );
+    }
+    Ok(Survey {
+        index,
+        listed,
+        standing: standings,
+    })
+}
+
+/// Pick the sessions `needed` must judge for `target`, from the index.
+/// `Err` is the reason the index can't be trusted, which sends the call to
+/// the exact scan.
+pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
+    let Survey {
+        index,
+        listed,
+        standing,
+    } = survey(base)?;
+
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for name in &listed {
+        if standing[name] != Standing::Vouched {
             candidates.insert(name.clone());
             continue;
         }
@@ -772,6 +860,145 @@ fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
 }
 
 // ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+/// The row types an index holds, in the order a report lists them.
+const ROW_TYPES: [&str; 7] = [
+    "built",
+    "session",
+    "unreadable",
+    "long",
+    "continues",
+    "import",
+    "witness",
+];
+
+/// The sessions `needed` would read as candidates whatever the path, by why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Unvouched {
+    /// The index has no witness for the session.
+    pub no_witness: usize,
+    /// The newest witness differs from the state log.
+    pub witness_differs: usize,
+    /// A fact row came after the newest witness.
+    pub fact_after_witness: usize,
+}
+
+/// What `koto session path-index status` reports. Reading it writes nothing.
+#[derive(Debug)]
+pub struct Status {
+    /// `None` when `needed` would take the index route; otherwise the cause
+    /// `needed`'s stderr notice gives.
+    pub cause: Option<String>,
+    /// Rows in the index by type, counting every line that parses.
+    pub rows: BTreeMap<&'static str, usize>,
+    /// Sessions the store lists.
+    pub sessions: usize,
+    /// Why sessions are candidates; `None` when the index can't be read, so
+    /// there is nothing to compare the logs with.
+    pub unvouched: Option<Unvouched>,
+    /// The last `built` row.
+    pub built: Option<Built>,
+    /// Age of the lock file's mtime, the refresh clock; `None` when there is
+    /// no lock file or its mtime is in the future.
+    pub clock_age: Option<Duration>,
+    /// The clock says the next `koto next` refreshes the index.
+    pub clock_expired: bool,
+    /// More than twice as many fact rows as sessions: the next refresh
+    /// rebuilds instead of appending.
+    pub oversized: bool,
+}
+
+/// The cause `needed`'s notice gives when a session's header can't be read.
+pub fn header_cause(name: &str) -> String {
+    format!("the header of session {name} can't be read")
+}
+
+/// Read the index's state for the sessions directory `base`, without
+/// writing anything: no lock is taken, and the lock file is only lstatted.
+/// `Err` only when the sessions directory can't be listed. The verdict comes
+/// from [`survey`], the code `needed` runs, plus the header read `needed`
+/// makes of every session the index can't vouch for. A session the index
+/// vouches for but whose anchor falls under the path asked about is read
+/// per call, so it is not part of this verdict.
+pub fn status(base: &Path) -> Result<Status> {
+    let (listed, _) = list_candidates(base).map_err(anyhow::Error::msg)?;
+    let sessions_listed = crate::session::hierarchy::session_names(base)?.len();
+
+    let cause = survey(base)
+        .and_then(|survey| {
+            for (name, standing) in &survey.standing {
+                if *standing != Standing::Vouched
+                    && crate::session::needed::read_anchor(base, name).is_err()
+                {
+                    return Err(header_cause(name));
+                }
+            }
+            Ok(())
+        })
+        .err();
+
+    let parsed = read_index(base);
+    let index_present = fs::symlink_metadata(base.join(INDEX_FILE)).is_ok();
+    let mut rows: BTreeMap<&'static str, usize> = ROW_TYPES.iter().map(|t| (*t, 0)).collect();
+    if let Ok(bytes) = fs::read(base.join(INDEX_FILE)) {
+        for line in bytes.split(|b| *b == b'\n') {
+            let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            if let Some(kind) = row.get("t").and_then(Value::as_str) {
+                if let Some(count) = rows.get_mut(kind) {
+                    *count += 1;
+                }
+            }
+        }
+    }
+
+    let base_dev = fs::metadata(base).map(|m| device_of(&m)).unwrap_or(0);
+    let unvouched = match (&parsed, index_present) {
+        (Ok(index), _) => Some(unvouched_of(base, base_dev, &listed, Some(index))),
+        (Err(_), false) => Some(unvouched_of(base, base_dev, &listed, None)),
+        (Err(_), true) => None,
+    };
+
+    let now = SystemTime::now();
+    let clock_age = fs::symlink_metadata(base.join(LOCK_FILE))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok());
+    Ok(Status {
+        cause,
+        rows,
+        sessions: sessions_listed,
+        unvouched,
+        built: parsed.as_ref().ok().and_then(|i| i.built.clone()),
+        clock_age,
+        clock_expired: !clock_is_young(base, now),
+        oversized: parsed
+            .as_ref()
+            .is_ok_and(|index| is_oversized(index, sessions_listed)),
+    })
+}
+
+/// Count the listed sessions by why the index can't vouch for them, with
+/// the same [`standing`] test `needed` uses.
+fn unvouched_of(base: &Path, base_dev: u64, listed: &[String], index: Option<&Index>) -> Unvouched {
+    let mut out = Unvouched::default();
+    for name in listed {
+        let now = log_now(base, name);
+        let entry = index.and_then(|i| i.sessions.get(name));
+        match standing(entry, now.as_ref().map(|(w, _)| w), base_dev) {
+            Standing::Vouched => {}
+            Standing::NoWitness => out.no_witness += 1,
+            Standing::Differs => out.witness_differs += 1,
+            Standing::FactAfterWitness => out.fact_after_witness += 1,
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Housekeeping: the refresh
 // ---------------------------------------------------------------------------
 
@@ -809,12 +1036,8 @@ fn maintain_inner(base: &Path) -> Result<()> {
     };
     let index = read_index(base);
     let names = crate::session::hierarchy::session_names(base)?;
-    let oversized = |index: &Index| {
-        let facts: usize = index.sessions.values().map(|e| e.facts.len()).sum();
-        facts > 2 * names.len()
-    };
     match index {
-        Ok(index) if !oversized(&index) => {
+        Ok(index) if !is_oversized(&index, names.len()) => {
             // Downgrade to shared with no gap in which a rebuild could slip
             // in, then append what the sweep finds.
             if flock_shared_within(&claimed, Duration::ZERO)? {
@@ -829,6 +1052,13 @@ fn maintain_inner(base: &Path) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Whether the index holds more than twice as many fact rows as there are
+/// sessions, which sends the next refresh to a rebuild.
+fn is_oversized(index: &Index, sessions: usize) -> bool {
+    let facts: usize = index.sessions.values().map(|e| e.facts.len()).sum();
+    facts > 2 * sessions
 }
 
 /// Whether the lock file's mtime says a refresh ran within the interval. A
