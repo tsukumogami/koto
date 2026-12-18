@@ -295,7 +295,7 @@ A pending successor is never adopted. The command refuses and says a replace
 is in progress. A host in another workspace still gets today's "run it from
 that directory" refusal, which now names the place. Only the entry points
 where a name has to reach the live session follow the fence: a fleet walk
-from a seat (read: `decisions/fleet.rs:692`) and answer delivery, which
+from a seat (read: the seat walk in `src/decisions/`, at line 692 of its fleet module) and answer delivery, which
 already resolves the newest member (read: `src/cli/decisions.rs:2729-2735`).
 Status reads, the tie scan and retention read the root as Replaced.
 
@@ -391,7 +391,7 @@ today.
   It keeps the successor inside the workspace's listings. Rejected because
   every released build ignores the segment, works out `<P>/N/` and writes
   over the root tombstone (read: `cloud.rs:2470-2482`). Older aimed-index
-  readers would also drop answers held at `N@` (read: `fleet.rs:1872`), and
+  readers would also drop answers held at `N@` (read: the fleet module in `src/decisions/`, line 1872), and
   about 45 key sites would change.
 - **A forward pointer in the name index (`koto-names/N/_current/<P>`).**
   It keeps the root log write-once and survives the root's removal. Rejected
