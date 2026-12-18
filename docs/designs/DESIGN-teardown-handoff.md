@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Proposed
+status: Accepted
 problem: |
   When a session is removed, its open questions and needs go with it or are
   left stranded. koto's removal check releases an unfinished run whatever it
@@ -42,7 +42,7 @@ rationale: |
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context and Problem Statement
 
