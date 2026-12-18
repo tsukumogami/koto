@@ -250,7 +250,9 @@ pub(crate) fn append(
             // and its unlink: finish it now rather than keep writing into a
             // rotated file.
             let interrupted = file.metadata().is_ok_and(|m| m.nlink() > 1);
-            // A partial last line gets a newline before the batch.
+            // A partial last line gets a newline before the batch: the
+            // writer in engine::jsonl_append adds it with the first line, and
+            // rotate_locked adds it before a move. Count it so the bound holds.
             let repair = u64::from(size > 0 && !ends_with_newline(file, size));
             let fits = size.saturating_add(repair + incoming) <= s.rotate_bytes;
             if (size == 0 || fits) && !interrupted {
