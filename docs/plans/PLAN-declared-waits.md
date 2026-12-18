@@ -147,7 +147,26 @@ cost and parity checks, and the skills that teach agents to use it.
 
 ### Step 5: any tool call that isn't exempt ends the wait through the plugin hook
 
-The every-tool hook ends a declared wait on an Edit, a Read or a non-koto shell call, leaves it standing on an inert koto call or the question tool, stamps every koto shell call so the read can report `activity_hook: seen`, and makes one file-system call per tool call when no wait is in effect.
+**Goal**: The koto-skills plugin's PreToolUse hook matches every tool, not only Bash (`plugins/koto-skills/hooks/hooks.json`), and ends a declared wait on any call that isn't exempt (DESIGN-declared-waits.md, Decisions 2 and 6). Steps 1 to 4 left the pieces this builds on: `koto wait set` records `harness_session` from `KOTO_ANCHOR`, writes the pointer `koto/wait/pointer` on the root anchor and the flag `<koto home>/waits/<harness id>` (0700 directory, 0600 file, no-follow); `set` reads the stamp `<koto home>/waits/<id>.hook` and records `activity_hook: seen` when it is under 60 s old; the hidden `koto wait touch --harness-session <id>` follows the pointer, appends `wait_ended{activity}` when the pointed wait is in effect and was recorded in that harness session, and removes the flag; `clear` removes the flag. The read already lists open needs with `blocking` and `dialog_tag`, so a wait the hook ends turns its needs non-blocking with no change to the read. The hook takes the harness id from the payload's `session_id`, checks it against `^[A-Za-z0-9_-]{1,128}$`, and then: on a shell call whose first word is `koto` (after `KOTO_*=value` assignments only) it writes the stamp instead of testing the flag, and when that call is not inert it also starts `koto wait touch` in the background; on any other call it makes one `[ -e ]` test of the flag and, when the flag is there and the call is not exempt, runs `koto wait touch`. Exempt: a shell call that is a single inert koto command (no `;`, `&&`, `||`, `|`, `&`, `<`, `>`, newline, `(`, backtick or `$(`; verb on the allowlist: the `koto wait` verbs, `koto status`, `koto context get|exists|list`, the read-only `koto decisions` and `koto session` verbs; `koto next` is not on it), and the harness's question tool. The hook always exits 0 and never blocks the call. Carry this edge from step 2: `koto wait touch` takes the write guard on `anchor-<id>`, so a store mismatch exits 3 and leaves the flag; the hook must ignore touch's exit status and still exit 0, and `touch` removes the flag before the guard can refuse, so a refused touch leaves no stale flag. One correction to the read, carried from step 4: a `need` item that reads `met: "unknown"` (its standing can't be read) must not arm the wait with reason `koto`, the same rule step 4 applied to an unreadable `session` item, so no unreadable target produces an armed stop nothing will wake.
+
+**Acceptance Criteria**:
+
+- [ ] With a wait set under `KOTO_ANCHOR=anchor-<h>`, the hook run with an Edit, a Read, or a non-koto Bash payload for session `<h>` ends the wait (`ended_reason: "activity"`) and removes the flag.
+- [ ] An inert koto call (`koto wait show ...`, `koto status x`, `koto context get ...`) and the question tool leave the wait in effect and the flag in place.
+- [ ] `koto status x && make`, `PATH=/tmp koto status x`, `koto next x`, and `KOTO_WAIT_KEEP=1 make` each end the wait.
+- [ ] Every koto shell call writes the stamp `<koto home>/waits/<h>.hook`; a `koto wait set` made through the hook records `activity_hook: seen`, and one made with no hook run records `unseen`.
+- [ ] With no flag present, the hook makes one file-system call and starts no koto process for a non-koto call (shown by a probe or by tracing in the test).
+- [ ] A harness id failing the pattern, or a payload with no `session_id`, does nothing and exits 0.
+- [ ] `koto wait touch` refused by the store guard (a store mismatch) still leaves the hook exiting 0, and the flag is gone afterwards, pinned by a test.
+- [ ] A wait whose only unmet item is a `need` reading `met: "unknown"` doesn't read `armed: true, reason: "koto"`, with a test.
+- [ ] The question tool's name appears only in the plugin's hook, never in koto core.
+- [ ] Steps 1 to 4's cases still pass.
+
+**Check**: `bash plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh` passes with a named case for each exempt and non-exempt call above, the stamp, the no-flag path, a bad harness id, and the touch-refused path; `cargo test --test wait_cli_test` still passes. By hand, in a scratch home: open an anchor for `demo`, `KOTO_ANCHOR=anchor-demo koto wait set wf --items ...`, feed the hook a Read payload with `session_id: demo`, and `koto wait show wf --format v1` reads `ended_reason: "activity"` with the flag gone; repeat with a `koto status wf` Bash payload and the wait stays in effect.
+
+**Dependencies**: Step 4
+
+**Files**: `plugins/koto-skills/hooks/hooks.json`, `plugins/koto-skills/hooks/pre-tool-use-agent.sh` (or a new every-tool hook script beside it), `plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh`, `src/cli/wait.rs`, `koto-session-reader/src/waits.rs`, `tests/wait_cli_test.rs`
 
 ### Step 6: a template state marked with wait records the wait on entry and ends it on leaving
 
