@@ -1,7 +1,10 @@
 //! `koto session needed` over the path index (`<sessions>/.path-index.jsonl`)
 //! through the real binary on the local backend: the index answers as the
 //! exact scan does, a missing index falls back with one stderr notice, and
-//! the verb writes nothing.
+//! the verb writes nothing. Then the cases where the index disagrees with
+//! the store (a write after the witness, a new session, a damaged or
+//! unknown-format index, an unlisted filesystem type): none of them may turn
+//! a needed path into a not-needed one.
 //!
 //! Every test builds its sessions in its own temporary directory under a
 //! scratch `HOME` and `KOTO_HOME`. The filesystem type is faked as a trusted
@@ -194,16 +197,71 @@ impl Env {
     }
 
     fn needed(&self, path: &Path) -> Run {
-        let out = self
-            .cmd(&self.root)
-            .args(["session", "needed", path.to_str().unwrap()])
-            .output()
-            .unwrap();
+        self.needed_with(path, &[])
+    }
+
+    fn needed_with(&self, path: &Path, env: &[(&str, &str)]) -> Run {
+        let mut cmd = self.cmd(&self.root);
+        cmd.args(["session", "needed", path.to_str().unwrap()]);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
         Run {
             code: out.status.code().expect("exit code"),
             stdout: String::from_utf8(out.stdout).unwrap(),
             stderr: String::from_utf8(out.stderr).unwrap(),
         }
+    }
+
+    fn log(&self, name: &str) -> PathBuf {
+        self.sessions()
+            .join(name)
+            .join(format!("koto-{name}.state.jsonl"))
+    }
+
+    /// Replace session `name`'s state log with one whose header `edit` has
+    /// changed, through a temporary file and a rename, as the real header
+    /// rewrites do: a new inode and a fresh ctime.
+    fn rewrite_header(&self, name: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+        let log = self.log(name);
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (first, rest) = text.split_once('\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_str(first).unwrap();
+        edit(&mut header);
+        let tmp = log.with_extension("tmp");
+        std::fs::write(&tmp, format!("{header}\n{rest}")).unwrap();
+        std::fs::rename(&tmp, &log).unwrap();
+    }
+
+    /// Replace the index's lines with `edit`'s result.
+    fn edit_index(&self, edit: impl FnOnce(Vec<serde_json::Value>) -> Vec<serde_json::Value>) {
+        let text = std::fs::read_to_string(self.index()).unwrap();
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let mut out = String::new();
+        for row in edit(rows) {
+            out.push_str(&format!("{row}\n"));
+        }
+        std::fs::write(self.index(), out).unwrap();
+    }
+
+    /// Run `needed` on `path` with the index and again with it set aside,
+    /// require the same exit code and line, and return the run that used
+    /// the index.
+    fn same_as_scan(&self, path: &Path) -> (Run, Run) {
+        let with_index = self.needed(path);
+        let aside = self.root.join("index.aside");
+        std::fs::rename(self.index(), &aside).ok();
+        let without = self.needed(path);
+        if aside.exists() {
+            std::fs::rename(&aside, self.index()).unwrap();
+        }
+        assert_eq!(with_index.code, without.code, "{path:?}");
+        assert_eq!(with_index.line(), without.line(), "{path:?}");
+        (with_index, without)
     }
 
     /// Every file and directory under the sessions directory, with its
@@ -336,4 +394,362 @@ fn a_successor_outside_the_path_releases_it_through_the_index_too() {
     assert_eq!(without.code, 0, "{}", without.line());
     assert_eq!(with_index.code, without.code);
     assert_eq!(with_index.line(), without.line());
+}
+
+/// Wait out the 2 second racy margin, so a rebuild writes witnesses.
+fn settle() {
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+}
+
+fn dir_str(p: &Path) -> serde_json::Value {
+    serde_json::Value::String(p.to_str().unwrap().to_string())
+}
+
+/// After each write that can change an anchor, the answer on every path is
+/// the scan's, and a session that moved under the path makes it needed.
+#[test]
+fn each_write_kind_that_can_move_an_anchor_answers_as_the_scan_does() {
+    // init: a session added after the rebuild.
+    {
+        let env = Env::new();
+        let (instance, elsewhere) = (env.dir("ws/instance"), env.dir("ws/other"));
+        env.init("stayer", &elsewhere);
+        settle();
+        env.rebuild();
+        assert_eq!(env.needed(&instance).code, 0);
+        env.init("newcomer", &instance);
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{}", with_index.line());
+        assert!(with_index.line().contains("session newcomer"));
+        assert!(with_index.notices().is_empty(), "{:?}", with_index.stderr);
+        env.same_as_scan(&elsewhere);
+    }
+    // adopt: a header with no anchor takes one.
+    {
+        let env = Env::new();
+        let (instance, elsewhere) = (env.dir("ws/instance"), env.dir("ws/other"));
+        env.init("adopter", &elsewhere);
+        env.rewrite_header("adopter", |h| {
+            h["execution_dir"] = serde_json::Value::Null;
+        });
+        settle();
+        env.rebuild();
+        env.rewrite_header("adopter", |h| h["execution_dir"] = dir_str(&instance));
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{}", with_index.line());
+        env.same_as_scan(&elsewhere);
+    }
+    // rebind: the real verb moves a session under the path.
+    {
+        let env = Env::new();
+        let (instance, elsewhere) = (env.dir("ws/instance"), env.dir("ws/other"));
+        env.init("mover", &elsewhere);
+        settle();
+        env.rebuild();
+        assert_eq!(env.needed(&instance).code, 0);
+        env.ok(
+            &instance,
+            &[
+                "session",
+                "rebind",
+                "mover",
+                "--to",
+                instance.to_str().unwrap(),
+            ],
+        );
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{}", with_index.line());
+        env.same_as_scan(&elsewhere);
+    }
+    // rename and relocate: the session directory, its log and its header
+    // name change, and its anchor stays under the path.
+    {
+        let env = Env::new();
+        let instance = env.dir("ws/instance");
+        env.init("before", &instance);
+        settle();
+        env.rebuild();
+        std::fs::rename(env.sessions().join("before"), env.sessions().join("after")).unwrap();
+        std::fs::rename(
+            env.log("after").with_file_name("koto-before.state.jsonl"),
+            env.log("after"),
+        )
+        .unwrap();
+        env.rewrite_header("after", |h| h["workflow"] = "after".into());
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{}", with_index.line());
+        assert!(with_index.line().contains("session after"));
+    }
+    // rewrite_header_identity and a pull that sets an anchor replace the
+    // log: a new inode, a fresh ctime, a different anchor.
+    for (name, new_id) in [("renamed", true), ("pulled", false)] {
+        let env = Env::new();
+        let (instance, elsewhere) = (env.dir("ws/instance"), env.dir("ws/other"));
+        env.init(name, &elsewhere);
+        settle();
+        env.rebuild();
+        env.rewrite_header(name, |h| {
+            if new_id {
+                h["session_id"] = "replacement-identity".into();
+            }
+            h["execution_dir"] = dir_str(&instance);
+        });
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{name}: {}", with_index.line());
+        assert!(with_index.notices().is_empty(), "{:?}", with_index.stderr);
+        env.same_as_scan(&elsewhere);
+    }
+    // A write that appends to the log, same inode, moves ctime and size.
+    {
+        let env = Env::new();
+        let instance = env.dir("ws/instance");
+        env.init("ticking", &instance);
+        settle();
+        env.rebuild();
+        env.finish("ticking", &instance);
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 0, "{}", with_index.line());
+    }
+}
+
+/// A session the index can't vouch for is read, whatever its rows claim.
+#[test]
+fn a_fact_after_the_witness_a_changed_witness_and_a_missing_row_are_read() {
+    let build = || {
+        let env = Env::new();
+        let (instance, elsewhere) = (env.dir("ws/instance"), env.dir("ws/other"));
+        env.init("liar", &instance);
+        env.init("honest", &elsewhere);
+        settle();
+        env.rebuild();
+        (env, instance)
+    };
+    let other = serde_json::Value::String("/nowhere/at/all".to_string());
+    let claim_elsewhere = |rows: &mut Vec<serde_json::Value>| {
+        for r in rows.iter_mut() {
+            if r["t"] == "session" && r["name"] == "liar" {
+                r["anchor"] = other.clone();
+            }
+        }
+    };
+    // With the lie and its witness, the index would answer not needed.
+    {
+        let (env, instance) = build();
+        env.edit_index(|mut rows| {
+            claim_elsewhere(&mut rows);
+            rows
+        });
+        assert_eq!(env.needed(&instance).code, 0, "the lie vouched is believed");
+    }
+    // A fact row after the newest witness: read, not trusted.
+    {
+        let (env, instance) = build();
+        env.edit_index(|mut rows| {
+            claim_elsewhere(&mut rows);
+            let extra = serde_json::json!({
+                "v": 1, "t": "session", "name": "liar", "id": "x", "kind": "ordinary",
+                "anchor": "/nowhere/at/all"
+            });
+            rows.push(extra);
+            rows
+        });
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{}", with_index.line());
+        assert!(with_index.notices().is_empty(), "{:?}", with_index.stderr);
+    }
+    // No witness row at all.
+    {
+        let (env, instance) = build();
+        env.edit_index(|mut rows| {
+            claim_elsewhere(&mut rows);
+            rows.retain(|r| !(r["t"] == "witness" && r["name"] == "liar"));
+            rows
+        });
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{}", with_index.line());
+    }
+    // A witness that no longer matches the log.
+    {
+        let (env, instance) = build();
+        env.edit_index(|mut rows| {
+            claim_elsewhere(&mut rows);
+            for r in rows.iter_mut() {
+                if r["t"] == "witness" && r["name"] == "liar" {
+                    r["size"] = (r["size"].as_u64().unwrap() + 1).into();
+                }
+            }
+            rows
+        });
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{}", with_index.line());
+    }
+    // A session with no row of any kind.
+    {
+        let (env, instance) = build();
+        env.edit_index(|rows| {
+            rows.into_iter()
+                .filter(|r| r["name"] != "liar" && r["holder"] != "liar" && r["copy"] != "liar")
+                .collect()
+        });
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{}", with_index.line());
+        assert!(with_index.notices().is_empty(), "{:?}", with_index.stderr);
+    }
+}
+
+/// Every damaged index falls back to the exact scan with one stderr notice
+/// and the scan's answer, even where the index, believed, would say not
+/// needed.
+#[test]
+fn a_damaged_or_unknown_index_falls_back_with_one_notice() {
+    let damages: [(&str, fn(&Env)); 4] = [
+        ("a line that doesn't parse", |env| {
+            let text = std::fs::read_to_string(env.index()).unwrap();
+            let (first, rest) = text.split_once('\n').unwrap();
+            std::fs::write(env.index(), format!("{first}\nnot json at all\n{rest}")).unwrap();
+        }),
+        ("an unknown row type", |env| {
+            let text = std::fs::read_to_string(env.index()).unwrap();
+            std::fs::write(
+                env.index(),
+                format!("{text}{{\"v\":1,\"t\":\"mystery\"}}\n"),
+            )
+            .unwrap();
+        }),
+        ("an unknown version", |env| {
+            env.edit_index(|mut rows| {
+                rows[0]["v"] = 2.into();
+                rows
+            });
+        }),
+        ("a torn final line with its newline", |env| {
+            let text = std::fs::read_to_string(env.index()).unwrap();
+            std::fs::write(env.index(), format!("{text}{{\"v\":1,\"t\":\"sess\n")).unwrap();
+        }),
+    ];
+    for (what, damage) in damages {
+        let env = Env::new();
+        let (instance, elsewhere) = (env.dir("ws/instance"), env.dir("ws/other"));
+        env.init("liar", &instance);
+        env.init("honest", &elsewhere);
+        settle();
+        env.rebuild();
+        // The index, believed, would say the instance isn't needed.
+        env.edit_index(|mut rows| {
+            for r in rows.iter_mut() {
+                if r["t"] == "session" && r["name"] == "liar" {
+                    r["anchor"] = "/nowhere/at/all".into();
+                }
+            }
+            rows
+        });
+        damage(&env);
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{what}: {}", with_index.line());
+        assert_eq!(
+            with_index.notices().len(),
+            1,
+            "{what}: {:?}",
+            with_index.stderr
+        );
+        assert!(
+            with_index.notices()[0].contains("path-index rebuild"),
+            "{what}"
+        );
+    }
+}
+
+/// A last line cut by a crashed append has no newline: it is skipped, as the
+/// terminal index skips one, and the answer is still the scan's.
+#[test]
+fn a_torn_final_line_from_a_crashed_append_is_skipped() {
+    let env = Env::new();
+    let (instance, elsewhere) = (env.dir("ws/instance"), env.dir("ws/other"));
+    env.init("liar", &instance);
+    env.init("honest", &elsewhere);
+    settle();
+    env.rebuild();
+    // The cut takes the last witness row's tail, so its session is unvouched.
+    let text = std::fs::read(env.index()).unwrap();
+    let cut = text.len() - 30;
+    assert!(!text[cut..].contains(&b'\n') || text[cut..text.len() - 1].iter().all(|b| *b != b'\n'));
+    std::fs::write(env.index(), &text[..cut]).unwrap();
+    for path in [&instance, &elsewhere, &env.root] {
+        let (with_index, _) = env.same_as_scan(path);
+        assert!(with_index.notices().is_empty(), "{:?}", with_index.stderr);
+    }
+    assert_eq!(env.needed(&instance).code, 1);
+}
+
+#[test]
+fn an_unlisted_filesystem_type_falls_back() {
+    let env = Env::new();
+    let (instance, _) = three_sessions(&env);
+    settle();
+    env.rebuild();
+    let trusted = env.needed(&instance);
+    assert!(trusted.notices().is_empty());
+    for fstype in ["tmpfs", "nfs", "zfs", "overlay"] {
+        let run = env.needed_with(&instance, &[("KOTO_TEST_PATH_INDEX_FSTYPE", fstype)]);
+        assert_eq!(run.code, trusted.code, "{fstype}");
+        assert_eq!(run.line(), trusted.line(), "{fstype}");
+        assert_eq!(run.notices().len(), 1, "{fstype}: {:?}", run.stderr);
+        assert!(
+            run.notices()[0].contains("filesystem"),
+            "{:?}",
+            run.notices()
+        );
+    }
+}
+
+/// A header that can't be read keeps the path needed (or undecided) exactly
+/// as the scan says, with and without the index.
+#[test]
+fn an_unreadable_header_and_an_unfinished_session_keep_the_path_with_equal_lines() {
+    // An unfinished session beside an unreadable header: needed.
+    {
+        let env = Env::new();
+        let instance = env.dir("ws/instance");
+        env.init("running", &instance);
+        env.init("broken", &instance);
+        std::fs::write(env.log("broken"), "garbage\n").unwrap();
+        settle();
+        env.rebuild();
+        let (with_index, without) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1, "{}", with_index.line());
+        assert_eq!(without.code, 1);
+    }
+    // An unreadable header alone: undecided.
+    {
+        let env = Env::new();
+        let instance = env.dir("ws/instance");
+        env.init("broken", &instance);
+        std::fs::write(env.log("broken"), "garbage\n").unwrap();
+        settle();
+        env.rebuild();
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 2, "{}", with_index.line());
+    }
+    // A header broken after the rebuild.
+    {
+        let env = Env::new();
+        let instance = env.dir("ws/instance");
+        env.init("late", &instance);
+        settle();
+        env.rebuild();
+        std::fs::write(env.log("late"), "garbage\n").unwrap();
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 2, "{}", with_index.line());
+    }
+    // An unfinished session whose template can't be read is still needed.
+    {
+        let env = Env::new();
+        let instance = env.dir("ws/instance");
+        env.init("running", &instance);
+        settle();
+        env.rebuild();
+        let (with_index, _) = env.same_as_scan(&instance);
+        assert_eq!(with_index.code, 1);
+        assert!(with_index.line().contains("unfinished run"));
+    }
 }
