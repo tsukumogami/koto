@@ -555,6 +555,87 @@ else
   passed=$((passed + 1))
 fi
 
+# --- A koto next through the hook into a marked state -------------------------
+
+# The hook runs before the call: with the flag up it ends the declared wait
+# by `touch`, then the `koto next` (run here as the harness would, under
+# KOTO_ANCHOR) enters a state carrying a `wait:` marker. The engine's record
+# reads activity_hook: seen from the stamp the hook just wrote and raises the
+# flag again, so the next call that isn't exempt ends it.
+MARKED_DEF='---
+name: wm
+version: "1.0"
+initial_state: start
+states:
+  start:
+    accepts:
+      go:
+        type: enum
+        values: [wait]
+        required: true
+    transitions:
+      - target: await_owner
+        when:
+          go: wait
+  await_owner:
+    wait:
+      - kind: event
+        event: the owner says go
+    accepts:
+      verdict:
+        type: enum
+        values: [finish]
+        required: true
+    transitions:
+      - target: done
+        when:
+          verdict: finish
+  done:
+    terminal: true
+---
+
+## start
+
+Start.
+
+## await_owner
+
+Wait for the owner.
+
+## done
+
+Done.
+'
+wait_home noset
+printf '%s' "$MARKED_DEF" | wk init wm --from-stdin >/dev/null
+env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+  KOTO_ANCHOR=anchor-h1 "$TMP/wbin/koto" wait set wm --items @"$W/items.json" >/dev/null
+NEXT_CMD="koto next wm --with-data '{\"go\":\"wait\"}'"
+run_wait_hook "$(wpayload Bash "$NEXT_CMD")"
+older="$(wk wait show wm --format v1 | jq -r '.wait.ended_reason')"
+env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+  KOTO_ANCHOR=anchor-h1 "$TMP/wbin/koto" next wm --with-data '{"go":"wait"}' >/dev/null
+marked="$(wk wait show --harness-session h1 --format v1 |
+  jq -c '[.session, .wait.source.state, .wait.activity_hook, .wait.ended_reason]')"
+if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+  fail "wait: koto next into a marked state" "hook exit $rc, output '$out'"
+elif [ "$older" != activity ]; then
+  fail "wait: koto next into a marked state" "the declared wait ended '$older', want activity"
+elif [ "$marked" != '["wm","await_owner","seen",null]' ]; then
+  fail "wait: koto next into a marked state" "the state's wait reads $marked"
+elif [ ! -e "$W/kh/waits/h1" ]; then
+  fail "wait: koto next into a marked state" "the flag is not up after the record"
+else
+  passed=$((passed + 1))
+fi
+run_wait_hook "$(wpayload Read)"
+reason="$(wk wait show wm --format v1 | jq -r '.wait.ended_reason')"
+if [ "$rc" -ne 0 ] || [ "$reason" != activity ] || [ -e "$W/kh/waits/h1" ]; then
+  fail "wait: a Read ends the marked state's wait" "exit $rc, ended_reason $reason"
+else
+  passed=$((passed + 1))
+fi
+
 # --- The question tool's name stays out of koto's wait code ------------------
 
 # koto's answer verification (src/decisions/prompt.rs) reads the question

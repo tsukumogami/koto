@@ -291,6 +291,35 @@ pub struct TemplateState {
     /// declare it keeps its template hash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directive_rules: Vec<DirectiveRule>,
+    /// The state's `wait:` marker: what a session in this state waits for.
+    /// The engine records it as a `wait_recorded` event (source
+    /// `state`) when the workflow enters the state and on every tick that
+    /// stays in it, unless a wait the agent declared since the entry is
+    /// still in effect (DESIGN-declared-waits.md, Decision 3).
+    ///
+    /// Omitted from the compiled JSON when empty, so a template that doesn't
+    /// declare it keeps its template hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait: Vec<WaitItemSpec>,
+}
+
+/// One item of a state's `wait:` marker, as compiled.
+///
+/// The same shape as a declared [`crate::waits::WaitItem`], plus
+/// `children`. Target strings are kept as written: a `{{VAR}}` reference is
+/// substituted, and a whole-string `context:<key>` read from the context
+/// store, when the engine records the wait. A `session` item with
+/// `children: true` names no sessions of its own; it stands for the
+/// session's children at record time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WaitItemSpec {
+    pub kind: crate::waits::WaitItemKind,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub children: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<crate::waits::WaitSignal>,
+    #[serde(flatten)]
+    pub target: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One `directive_rules` entry: a rule a state's directive hands the agent.

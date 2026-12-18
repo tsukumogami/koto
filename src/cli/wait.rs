@@ -323,6 +323,14 @@ fn remove_flag(id: &str) {
     }
 }
 
+/// Remove the flag file for harness id `id` when the id is valid: for the
+/// engine, which ends waits inside a tick and drops their flags after it.
+pub(crate) fn drop_flag(id: &str) {
+    if anchor::valid_token(id) {
+        remove_flag(id);
+    }
+}
+
 /// Write the pointer on `anchor-<id>` naming `session`'s wait record at
 /// `seq`, through koto's writer. Nothing is written when the root isn't an
 /// anchor in this store.
@@ -546,19 +554,6 @@ fn print_read(
     Ok(())
 }
 
-/// Append `payload`, or exit 3 with the store's error, nothing more written.
-fn append(backend: &dyn SessionBackend, name: &str, payload: &EventPayload) {
-    if let Err(e) = backend.append_event(name, payload, &now_iso8601()) {
-        exit_with_error_code(
-            serde_json::json!({
-                "v": waits::READ_VERSION,
-                "error": {"code": "write_failed", "message": e.to_string()},
-            }),
-            EXIT_INFRASTRUCTURE,
-        );
-    }
-}
-
 /// Parse `--items` and check its shape ([`validate::check_items`]).
 fn parse_items(raw: &str) -> Vec<WaitItem> {
     let text = match resolve_json_flag_source("--items", raw) {
@@ -602,27 +597,61 @@ fn handle_set(
     if let Err(e) = validate::resolve(&items, &targets) {
         refuse_items(format!("--items: {e}"));
     }
-    // A wait in effect ends before the new one is recorded, so the log
-    // never holds two waits in effect at once.
-    if let Some(current) = waits::current_wait(&events).filter(|c| c.in_effect()) {
-        append(
-            backend,
+    if let Err(e) = record(backend, name, &events, items, WaitSource::Declared) {
+        write_failed(&e.to_string());
+    }
+    print_read(backend, name, &read_log(backend, name), None)
+}
+
+/// A write that failed: exit 3 with the store's error.
+fn write_failed(message: &str) -> ! {
+    exit_with_error_code(
+        serde_json::json!({
+            "v": waits::READ_VERSION,
+            "error": {"code": "write_failed", "message": message},
+        }),
+        EXIT_INFRASTRUCTURE,
+    );
+}
+
+/// Record checked `items` as `name`'s wait from `source`: the one record
+/// path, shared by `koto wait set` and the engine's `wait:` marker
+/// ([`crate::engine::wait_on_entry`]). `events` is the session's log as the
+/// caller read it.
+///
+/// A wait in effect is ended first with `wait_ended{replaced}`, so the log
+/// never holds two waits in effect at once. The record carries the harness
+/// session `KOTO_ANCHOR` names, and `activity_hook: seen` when that
+/// session's hook stamp is fresh. Then, with a harness session, the pointer
+/// on its root anchor and the flag file, in that order: a flag never points
+/// the hook at a wait the pointer doesn't name. A pointer or flag that
+/// can't be written is a warning; an append that fails is the error, with
+/// nothing after it written.
+pub(crate) fn record(
+    backend: &crate::session::Backend,
+    name: &str,
+    events: &[Event],
+    items: Vec<WaitItem>,
+    source: WaitSource,
+) -> anyhow::Result<()> {
+    let current = waits::current_wait(events).filter(|c| c.in_effect());
+    if let Some(current) = &current {
+        backend.append_event(
             name,
             &EventPayload::WaitEnded(WaitEnded {
                 wait_id: current.record.wait_id.clone(),
                 reason: WaitEndReason::Replaced,
             }),
-        );
+            &now_iso8601(),
+        )?;
     }
     let harness = harness_from_env();
-    let previous_harness = waits::current_wait(&events)
-        .filter(|c| c.in_effect())
-        .and_then(|c| c.record.harness_session.clone());
+    let previous_harness = current.and_then(|c| c.record.harness_session.clone());
     let now = now_iso8601();
-    let wait_id = new_wait_id(name, &events, &now);
+    let wait_id = new_wait_id(name, events, &now);
     let record = WaitRecorded {
         wait_id: wait_id.clone(),
-        source: WaitSource::Declared,
+        source,
         items,
         harness_session: harness.clone(),
         activity_hook: harness
@@ -630,8 +659,7 @@ fn handle_set(
             .map(hook_seen)
             .unwrap_or(ActivityHook::Unseen),
     };
-    append(backend, name, &EventPayload::WaitRecorded(record));
-    let events = read_log(backend, name);
+    backend.append_event(name, &EventPayload::WaitRecorded(record), &now)?;
     // A replaced wait recorded in another harness session no longer has
     // anything for that session's hook to end.
     if let Some(old) = previous_harness.filter(|old| Some(old) != harness.as_ref()) {
@@ -639,25 +667,50 @@ fn handle_set(
             remove_flag(&old);
         }
     }
-    if let Some(id) = harness {
-        let seq = events.iter().rev().find_map(|e| match &e.payload {
+    let Some(id) = harness else {
+        return Ok(());
+    };
+    let seq = backend.read_events(name).ok().and_then(|(_, events)| {
+        events.iter().rev().find_map(|e| match &e.payload {
             EventPayload::WaitRecorded(r) if r.wait_id == wait_id => Some(e.seq),
             _ => None,
-        });
-        // The record, then the pointer, then the flag: a flag never points
-        // the hook at a wait the pointer doesn't name.
-        let pointed = seq.map(|seq| write_pointer(backend, &id, name, seq));
-        match pointed {
-            Some(Ok(())) => {
-                if let Err(e) = write_flag(&id) {
-                    eprintln!("warning: the wait's flag file was not written: {e}");
-                }
+        })
+    });
+    match seq.map(|seq| write_pointer(backend, &id, name, seq)) {
+        Some(Ok(())) => {
+            if let Err(e) = write_flag(&id) {
+                eprintln!("warning: the wait's flag file was not written: {e}");
             }
-            Some(Err(e)) => eprintln!("warning: the wait's pointer was not written: {e}"),
-            None => {}
         }
+        Some(Err(e)) => eprintln!("warning: the wait's pointer was not written: {e}"),
+        None => {}
     }
-    print_read(backend, name, &events, None)
+    Ok(())
+}
+
+/// End `name`'s wait `wait_id`, recorded in harness session `harness`, with
+/// `reason`: append `wait_ended` and remove the harness session's flag
+/// file. Shared by `koto wait clear` and the engine's transition and
+/// terminal ends.
+pub(crate) fn end(
+    backend: &dyn SessionBackend,
+    name: &str,
+    wait_id: &str,
+    harness: Option<&str>,
+    reason: WaitEndReason,
+) -> anyhow::Result<()> {
+    backend.append_event(
+        name,
+        &EventPayload::WaitEnded(WaitEnded {
+            wait_id: wait_id.to_string(),
+            reason,
+        }),
+        &now_iso8601(),
+    )?;
+    if let Some(id) = harness.filter(|id| anchor::valid_token(id)) {
+        remove_flag(id);
+    }
+    Ok(())
 }
 
 fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result<()> {
@@ -665,21 +718,14 @@ fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result
     let Some(current) = waits::current_wait(&events).filter(|c| c.in_effect()) else {
         return print_read(backend, name, &events, None);
     };
-    append(
+    if let Err(e) = end(
         backend,
         name,
-        &EventPayload::WaitEnded(WaitEnded {
-            wait_id: current.record.wait_id.clone(),
-            reason: WaitEndReason::Cleared,
-        }),
-    );
-    if let Some(id) = current
-        .record
-        .harness_session
-        .as_deref()
-        .filter(|id| anchor::valid_token(id))
-    {
-        remove_flag(id);
+        &current.record.wait_id,
+        current.record.harness_session.as_deref(),
+        WaitEndReason::Cleared,
+    ) {
+        write_failed(&e.to_string());
     }
     print_read(backend, name, &read_log(backend, name), None)
 }

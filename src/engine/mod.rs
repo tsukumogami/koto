@@ -15,6 +15,7 @@ pub mod context_assign;
 pub mod decider;
 pub mod discovery;
 pub mod epoch;
+pub mod wait_on_entry;
 pub use koto_session_reader::engine::errors;
 pub mod evidence;
 pub mod jsonl_append;

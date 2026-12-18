@@ -3718,6 +3718,7 @@ mod tests {
             result: None,
             clear_on_entry: Vec::new(),
             directive_rules: Vec::new(),
+            wait: Vec::new(),
         };
         compiled.states.insert("s".to_string(), state.clone());
         assert!(!state_has_materialize_children(&compiled, "s"));

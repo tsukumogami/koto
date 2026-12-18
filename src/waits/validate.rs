@@ -329,6 +329,84 @@ pub fn check_items(value: &Value) -> Result<Vec<WaitItem>, String> {
     Ok(items)
 }
 
+/// The prefix of a template target string that koto reads from a context
+/// key when it records the wait.
+pub const CONTEXT_REF_PREFIX: &str = "context:";
+
+/// Whether a template target string is only known at record time: it holds
+/// a `{{VAR}}` reference or is a whole-string `context:<key>`.
+pub fn is_deferred(s: &str) -> bool {
+    s.contains("{{") || s.starts_with(CONTEXT_REF_PREFIX)
+}
+
+/// A stand-in that passes `field`'s format check, for a deferred string.
+fn stand_in(field: &str) -> &'static str {
+    match field {
+        "at" => "2000-01-01T00:00:00Z",
+        "needs" => "a1b2/000000000001",
+        _ => "stand-in",
+    }
+}
+
+/// Replace every deferred string under `value` (a target field's value) with
+/// `field`'s stand-in.
+fn swap_deferred(value: &mut Value, field: &str) {
+    match value {
+        Value::String(s) if is_deferred(s) => *s = stand_in(field).to_string(),
+        Value::Array(values) => values.iter_mut().for_each(|v| swap_deferred(v, field)),
+        _ => {}
+    }
+}
+
+/// Check a template state's `wait:` items, as JSON, at compile time: the
+/// checks [`check_items`] makes, with two differences for what only the
+/// record can know. A target string holding a `{{VAR}}` reference, or a
+/// whole-string `context:<key>`, has only its shape checked (a string where
+/// a string goes, inside the caps, no control character); its format is
+/// checked again once it is resolved. And a `session` item may say
+/// `children: true` in place of `sessions`, standing for the session's
+/// children when the wait is recorded.
+pub fn check_template_items(value: &Value) -> Result<(), String> {
+    let Value::Array(raw) = value else {
+        return Err("the wait's items must be a list".to_string());
+    };
+    let mut swapped = Vec::with_capacity(raw.len());
+    for (i, item) in raw.iter().enumerate() {
+        let mut item = item.clone();
+        // An item of an unknown kind keeps its `children`, so the refusal
+        // names the kind rather than the field.
+        let kind = item.get("kind").and_then(Value::as_str).map(str::to_string);
+        let known = kind.as_deref().is_some_and(|k| KINDS.contains(&k));
+        if let (true, Value::Object(obj)) = (known, &mut item) {
+            if let Some(children) = obj.remove("children") {
+                if kind.as_deref() != Some("session") {
+                    return Err(format!(
+                        "item {i}: `children` is a field of a `session` item only"
+                    ));
+                }
+                if children != Value::Bool(true) {
+                    return Err(format!(
+                        "item {i}: `children` must be `true`; to name sessions, use `sessions`"
+                    ));
+                }
+                if obj.contains_key("sessions") {
+                    return Err(format!(
+                        "item {i}: a `session` item takes `children: true` or `sessions`, not both"
+                    ));
+                }
+                obj.insert("sessions".to_string(), serde_json::json!(["stand-in"]));
+            }
+            for (field, v) in obj.iter_mut() {
+                if field != "kind" && field != "signal" {
+                    swap_deferred(v, field);
+                }
+            }
+        }
+        swapped.push(item);
+    }
+    check_items(&Value::Array(swapped)).map(drop)
+}
+
 /// What [`resolve`] asks of the store.
 pub trait Targets {
     /// Whether a session named `name` exists.
@@ -430,6 +508,44 @@ mod tests {
             refused(json!([{"kind": "checks", "ref": "https://u:secret@h/x", "checks": ["b"]}]));
         assert!(msg.contains("item 0") && msg.contains("`ref`"), "{msg}");
         assert!(!msg.contains("secret"), "{msg}");
+    }
+
+    #[test]
+    fn template_items_defer_references_and_take_children() {
+        for item in [
+            json!({"kind": "checks", "ref": "{{PR_URL}}", "checks": ["build"]}),
+            json!({"kind": "checks", "ref": "context:pr.url", "checks": ["{{CHECK}}"]}),
+            json!({"kind": "session", "children": true}),
+            json!({"kind": "session", "sessions": ["{{CHILD}}", "context:child"]}),
+            json!({"kind": "need", "needs": ["{{NEED}}"]}),
+            json!({"kind": "time", "at": "{{DEADLINE}}"}),
+            json!({"kind": "task", "task": "context:task.id",
+                   "signal": {"kind": "watcher", "name": "{{WATCHER}}"}}),
+        ] {
+            let v = json!([item]);
+            assert!(
+                check_template_items(&v).is_ok(),
+                "{v}: {:?}",
+                check_template_items(&v)
+            );
+        }
+    }
+
+    #[test]
+    fn template_items_refuse_what_no_record_could_fix() {
+        let refused = |v: Value| check_template_items(&v).expect_err(&format!("accepted {v}"));
+        let msg = refused(json!([{"kind": "checks", "children": true}]));
+        assert!(msg.contains("`children`"), "{msg}");
+        let msg = refused(json!([{"kind": "session", "children": false}]));
+        assert!(msg.contains("must be `true`"), "{msg}");
+        let msg = refused(json!([{"kind": "session", "children": true, "sessions": ["a"]}]));
+        assert!(msg.contains("not both"), "{msg}");
+        let msg = refused(json!([{"kind": "time", "at": "tomorrow"}]));
+        assert!(msg.contains("`at`"), "{msg}");
+        let msg = refused(json!([{"kind": "checks", "ref": "{{PR}}"}]));
+        assert!(msg.contains("`checks` is missing"), "{msg}");
+        let msg = refused(json!([{"kind": "session", "sessions": ["{{A}}"], "extra": 1}]));
+        assert!(msg.contains("`extra`"), "{msg}");
     }
 
     #[test]
