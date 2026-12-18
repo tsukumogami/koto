@@ -453,6 +453,19 @@ fn write(backend: &Backend, name: &str, id: &str, l: Lifecycle) -> Result<()> {
     }
 
     let written_by = crate::decisions::route::writer_anchor(backend, &recorder);
+    // A carry its writer may make because its run took over an anchor on
+    // the raiser's chain says so, so it keeps counting whatever the lane
+    // does later (koto#1007).
+    if l.kind == "carried" {
+        let took = runs.raiser_tree(name).and_then(|t| {
+            std::iter::once(t.position.clone())
+                .chain(t.above.iter().cloned())
+                .find(|p| runs.took_over(&written_by, p))
+        });
+        if let Some(anchor) = took {
+            fields.push((questions::STOOD_FOR.to_string(), format!("anchor:{anchor}")));
+        }
+    }
     if l.kind == "settled-on-intent" {
         fields.push(("at".to_string(), crate::engine::types::now_iso8601()));
         fields.push(("relayed_by".to_string(), written_by.clone()));

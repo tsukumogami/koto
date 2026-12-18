@@ -809,3 +809,92 @@ fn an_anchor_still_holding_a_live_run_keeps_its_questions_from_the_successor() {
     let out = env.answer("workrun", &worker_q, &old_anchor);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
 }
+
+/// Hand the successor's lane on again: `lanerun3`, under a third anchor,
+/// supersedes `lanerun2`.
+fn hand_over_again(l: &Lane) {
+    let third = l.env.anchor("lane3", Some(&l.top));
+    l.env.held(
+        "lanerun3",
+        &third,
+        &["--continues", "lanerun2", "--supersede"],
+    );
+}
+
+#[test]
+fn an_answer_from_the_successor_keeps_counting_after_another_hand_over() {
+    let l = handed_over_lane();
+    let out = l.env.answer("workrun", &l.worker_manager_q, "lanerun2");
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    hand_over_again(&l);
+    for at in [l.top.as_str(), "lanerun3"] {
+        assert!(
+            l.env.listed_at(at, &l.worker_manager_q).is_none(),
+            "open again at {at}"
+        );
+        assert!(!l.env.owner_read(at).contains_key(&l.worker_manager_q));
+    }
+}
+
+#[test]
+fn a_carry_from_the_successor_keeps_counting_after_another_hand_over() {
+    let l = handed_over_lane();
+    counted(&l.env.carry(
+        "workrun",
+        &l.worker_manager_q,
+        "lanerun2",
+        "session:lanerun2",
+    ));
+    hand_over_again(&l);
+    let top = l.env.owner_read(&l.top);
+    assert_eq!(
+        top[&l.worker_manager_q]["waiting_on"], "session:lanerun2",
+        "{top:?}"
+    );
+    assert_eq!(
+        top[&l.worker_manager_q]["waiting_on_now"], "session:lanerun3",
+        "{top:?}"
+    );
+}
+
+#[test]
+fn a_live_run_opened_under_the_old_anchor_later_takes_back_nothing_that_counted() {
+    // An answer, a carry and a pass-up the successor recorded while the
+    // anchor was taken over count for good: a run opened under the old
+    // anchor afterwards stops later writes, never earlier ones.
+    let l = handed_over_lane();
+    let to_manager = format!("anchor:{}", l.old_anchor);
+    let carried = l.env.raise("workrun", "carry me", &to_manager);
+    let passed = l.env.raise("workrun", "pass me up", &to_manager);
+    let out = l.env.answer("workrun", &l.worker_manager_q, "lanerun2");
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    counted(
+        &l.env
+            .carry("workrun", &carried, "lanerun2", "session:lanerun2"),
+    );
+    let to_top = format!("anchor:{}", l.top);
+    let out = l.env.pass_up("workrun", &passed, "lanerun2", &to_top);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+
+    l.env.held("laterun", &l.old_anchor, &[]);
+    let later = l.env.raise("workrun", "after the late run", &to_manager);
+
+    let top = l.env.owner_read(&l.top);
+    assert!(!top.contains_key(&l.worker_manager_q), "{top:?}");
+    assert_eq!(top[&carried]["waiting_on"], "session:lanerun2", "{top:?}");
+    assert_eq!(top[&passed]["waiting_on"], to_top, "{top:?}");
+    // The anchor isn't taken over any more, so a new write is refused.
+    refused(&l.env.answer("workrun", &later, "lanerun2"));
+    not_allowed(
+        &l.env
+            .carry("workrun", &later, "lanerun2", "session:lanerun2"),
+    );
+}
+
+#[test]
+fn the_old_anchor_still_answers_for_itself_once_taken_over() {
+    let l = handed_over_lane();
+    let out = l.env.answer("workrun", &l.worker_manager_q, &l.old_anchor);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(!l.env.owner_read(&l.top).contains_key(&l.worker_manager_q));
+}

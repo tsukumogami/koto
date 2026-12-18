@@ -592,11 +592,20 @@ pub fn taken_over(
     local: &crate::session::local::LocalBackend,
     sessions: &[String],
 ) -> BTreeMap<String, String> {
-    let held = |s: &str| -> BTreeSet<String> {
-        peers(local, s, LinkKind::HeldBy)
-            .map(|p| p.into_iter().map(|(name, _)| name).collect())
-            .unwrap_or_default()
-    };
+    taken_over_chains(local, sessions)
+        .into_iter()
+        .map(|(anchor, (newest, _))| (anchor, newest))
+        .collect()
+}
+
+/// [`taken_over`], with every later member of the runs each anchor handed
+/// over: the anchor's newest run, and the members of the run from the
+/// first hop on, newest included.
+fn taken_over_chains(
+    local: &crate::session::local::LocalBackend,
+    sessions: &[String],
+) -> BTreeMap<String, (String, BTreeSet<String>)> {
+    let held = |s: &str| held_by(local, s);
     // Each anchor's held runs, and each superseded run's later members.
     let mut holds: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut handed: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -658,32 +667,78 @@ pub fn taken_over(
         if live && !crate::session::anchor::close_check(local, anchor).is_closed() {
             continue;
         }
-        out.insert(anchor.clone(), only.to_string());
+        let members: BTreeSet<String> = runs
+            .iter()
+            .filter_map(|s| handed.get(s))
+            .flatten()
+            .cloned()
+            .collect();
+        out.insert(anchor.clone(), (only.to_string(), members));
     }
     out
 }
 
 /// Who stands for each anchor taken over ([`taken_over`]) when a question
-/// waits on it (koto#1007): the newest run that took it over, and the
-/// anchor holding that run, which is the writer koto stamps on an entry
-/// the run records. Only these may answer, pass up or carry a question
-/// waiting on the old anchor; the rule that decides an anchor was taken
-/// over is the read's own, so the read and the writers agree on it.
-/// Reads only.
+/// waits on it (koto#1007): every later member of a run the anchor handed
+/// over, from the first hop to the newest, and the anchor holding each,
+/// which is the writer koto stamps on an entry that run records. A member
+/// a later hand-over superseded keeps standing for the anchor, so an
+/// answer or carry it recorded still counts after the lane moves on; a
+/// superseded run is refused at write, so this grants it nothing new. The
+/// anchor itself still answers for itself, as it does for any question
+/// waiting on it. The rule that decides an anchor was taken over is the
+/// read's own, so the read and the writers agree on it. Reads only.
 pub fn taken_over_by(
     local: &crate::session::local::LocalBackend,
     sessions: &[String],
 ) -> BTreeMap<String, BTreeSet<String>> {
-    taken_over(local, sessions)
+    taken_over_chains(local, sessions)
         .into_iter()
-        .map(|(anchor, newest)| {
-            let mut names: BTreeSet<String> = peers(local, &newest, LinkKind::HeldBy)
-                .map(|p| p.into_iter().map(|(name, _)| name).collect())
-                .unwrap_or_default();
-            names.insert(newest);
+        .map(|(anchor, (_, members))| {
+            let mut names = BTreeSet::new();
+            for m in members {
+                names.extend(held_by(local, &m));
+                names.insert(m);
+            }
             (anchor, names)
         })
         .collect()
+}
+
+/// The anchors holding `session`.
+fn held_by(local: &crate::session::local::LocalBackend, session: &str) -> BTreeSet<String> {
+    peers(local, session, LinkKind::HeldBy)
+        .map(|p| p.into_iter().map(|(name, _)| name).collect())
+        .unwrap_or_default()
+}
+
+/// Whether `name` once took `anchor` over (koto#1007): some run `anchor`
+/// holds was superseded through confirmed hops by a run held by another
+/// anchor, and `name` is a later member of that run, or an anchor holding
+/// one. This is the part of [`taken_over`] that never changes once true:
+/// it reads only supersede markers and links, which stay. An entry koto
+/// stamped as written for the anchor (`stood_for`) is judged by it, so a
+/// live run opened later under the old anchor, or another hand-over, takes
+/// back nothing that already counted. Reads only.
+pub fn took_over_once(
+    local: &crate::session::local::LocalBackend,
+    sessions: &[String],
+    name: &str,
+    anchor: &str,
+) -> bool {
+    sessions
+        .iter()
+        .filter(|s| held_by(local, s).contains(anchor))
+        .filter(|s| matches!(marker::read(&local.session_dir(s).join("ctx")), Ok(Some(_))))
+        .any(|s| {
+            let successors = run_successors(local, s);
+            let left = successors
+                .first()
+                .is_some_and(|first| !held_by(local, first).contains(anchor));
+            left && successors
+                .iter()
+                .any(|m| m == name || held_by(local, m).contains(name))
+        })
 }
 
 /// What a read at `position` covers in this host's store: the names it

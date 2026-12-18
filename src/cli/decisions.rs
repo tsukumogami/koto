@@ -2017,6 +2017,17 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     check_closing(
         backend, &index, &question, &answerer, &outcome, person, &basis, &evidence,
     );
+    // A session's answer it may give because its run took over the anchor
+    // the question waits on says so, so it keeps counting whatever the
+    // lane does later (koto#1007).
+    if !person && outcome == "answered" {
+        if let Some(stood) = stood_for(backend, &index, &question, &answerer) {
+            subject.insert(
+                crate::decisions::questions::STOOD_FOR.to_string(),
+                serde_json::Value::String(stood),
+            );
+        }
+    }
     if typed.is_some() {
         if let Err(e) = check_typed_open(
             backend,
@@ -2585,6 +2596,32 @@ fn live_anchor(backend: &Backend, name: &str) -> Option<String> {
     (current != name && !anchor::close_check(backend, &current).is_closed()).then_some(current)
 }
 
+/// `anchor:<name>` when `answerer` is the question's addressee only
+/// because its run took over the anchor the question waits on now
+/// ([`crate::decisions::questions::Runs::took_over`]), for the answer's
+/// `stood_for` field.
+fn stood_for(
+    backend: &Backend,
+    index: &Index,
+    question: &DecisionBody,
+    answerer: &str,
+) -> Option<String> {
+    use crate::decisions::body::Recipient;
+    use crate::decisions::questions;
+    let runs = questions::Runs::new(backend);
+    let current = questions::resolve(index, &runs, question)
+        .current()
+        .cloned()?;
+    let Recipient::Anchor(a) = &current else {
+        return None;
+    };
+    let own = runs
+        .stands_for(answerer)
+        .iter()
+        .any(|s| questions::waits_on_session(&current, s));
+    (!own && runs.took_over(answerer, a)).then(|| format!("anchor:{a}"))
+}
+
 /// The checks `answer` makes against the question's resolution before
 /// anything is written: the same rule every read applies, so nothing is
 /// written that would read as not counted. A person's `answered` answer is
@@ -3146,6 +3183,22 @@ pub fn handle_readdress(
         decision: id.to_string(),
     };
 
+    // A pass-up its recorder may make because its run took over the anchor
+    // the question waits on says so (koto#1007).
+    if let Recipient::Anchor(a) = &current {
+        if !questions::raised_by(&runs, &question, &recorder, &stamp.session.id)
+            && !runs
+                .stands_for(&recorder)
+                .iter()
+                .any(|s| questions::waits_on_session(&current, s))
+            && runs.took_over(&recorder, a)
+        {
+            subject.insert(
+                questions::STOOD_FOR.to_string(),
+                serde_json::Value::String(format!("anchor:{a}")),
+            );
+        }
+    }
     // The dispatcher the destination was judged against, so a later read
     // judges the entry from what it recorded.
     if let Some(d) = &dispatcher {
