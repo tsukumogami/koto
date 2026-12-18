@@ -147,6 +147,14 @@ Walking skeleton. Step 1 crosses the whole path the design opens on a three-sess
 
 **Goal**: The design records what was measured and what it means for the removal gate's `before_remove` timeout, by the design's own rule (the timeout holds when the worst `needed` time is at most a third of it). The measured worst fallback time on a 9,500-session store under load is 5.19 to 5.75 s, above the ten-second timeout's 3.33 s bar, so the rule fails for the fallback: the design says the timeout moves to at least three times that figure, 18 s, in a change to the workspace configuration in its own repository, and that a call that overruns the timeout keeps the instance.
 
+**Figures to record** (macOS, APFS, cloud backend, load averages as given):
+
+- Generated store of 9,600 sessions (813 real session logs replicated eleven times), 61 to 66 instance paths. Before the index (koto 0.55.0): median 3.01 s, worst 9.29 s, load about 20. Index route after step 5: median 0.09 s, worst 0.18 s, no notice, load about 18; rebuild 12.65 s. Fallback with the index removed: median 3.24 s, worst 5.75 s, load about 20.5. Answers equal path by path across the three runs.
+- Step 6's probe, 9,500 generated sessions, 24 paths, load 35 to 49: index route worst 0.49 s, fallback worst 5.19 s, rebuild 2.9 s, answers equal.
+- Cloud probe, 12 running sessions at 100 ms per reply, 30 requests: 0.64 s concurrent against 3 s one after another.
+- A cloud-backend store of 836 sessions with no index (so the fallback scan plus the walks), 66 instance paths plus one directory holding 45 sessions, load about 20: before, median 0.29 s, worst instance path 1.41 s, the 45-session directory 11.50 s; after, median 0.31 s, worst instance path 1.15 s, the 45-session directory 2.26 s.
+- The gate: `[session.before_remove]` has `timeout = "10s"`, and a koto slower than the timeout keeps the instance.
+
 **Acceptance Criteria**:
 
 - [ ] `docs/designs/DESIGN-session-needed-path-index.md` gains a measured-results section with: the worst and median index-route time over at least twenty paths on the generated store, the worst fallback time on the same store, the index rebuild time, the cloud probe's concurrent and one-after-another figures, and the before and after figures for a cloud-backend instance's paths, each with its load average and session count. No figure names a host, a person or a workspace path.
