@@ -28,10 +28,13 @@ pub enum ModeCommand {
     /// and printed as `agent_switch`. A person's set clears that switch.
     ///
     /// Inside an agent session (an id-shaped CLAUDE_CODE_SESSION_ID or a
-    /// KOTO_ANCHOR), a set is accepted only on the session's own chain and
-    /// only as `--by agent --mode auto`; anything else exits 2 with
-    /// `other_session` or `person_turn_required`. Set a mode as a person
-    /// from a shell outside the session.
+    /// KOTO_ANCHOR), a set is accepted only on the session's own chain;
+    /// anywhere else it exits 2 with `other_session`. There `--by agent
+    /// --mode auto` is always accepted, and `--by person` only when the
+    /// session's transcript shows its latest input was the person's own
+    /// typing, no more than 600 seconds old; otherwise it exits 2 with
+    /// `person_turn_required`, naming the check that failed. A person can
+    /// always set a mode from a shell outside the session.
     ///
     /// Prints what `koto session mode get` prints right after the set.
     Set {

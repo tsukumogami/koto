@@ -729,12 +729,16 @@ pub fn get<S: ContextStore + SessionBackend + ?Sized>(
 /// written: every write from a process whose two session variables
 /// disagree, and from inside an agent session any write aimed off its own
 /// chain. `person` marks a person's set, which inside an agent session
-/// needs a person's turn; until that check exists it is refused outright.
+/// counts only when the session's transcript shows its latest input was
+/// the person's own typing, made no more than 600 seconds before `now`
+/// ([`crate::session::person_turn`]); otherwise it is
+/// `person_turn_required`.
 fn check_scope<S: ContextStore + SessionBackend + ?Sized>(
     store: &S,
     scope: &SessionScope,
     runner_id: &str,
     person: bool,
+    now: SystemTime,
 ) -> Result<(), ModeError> {
     let own =
         match scope {
@@ -759,12 +763,13 @@ fn check_scope<S: ContextStore + SessionBackend + ?Sized>(
              session's mode from a shell outside any agent session"
         )));
     }
+    // Only now, with the target on the session's own chain, is the
+    // transcript opened. `own` is set: a chain was walked from it.
     if person {
-        return Err(ModeError::PersonTurnRequired(
-            "a set as person from inside an agent session needs a person's turn; run it from a \
-             shell outside the session"
-                .to_string(),
-        ));
+        let own = own.as_deref().unwrap_or_default();
+        let root = crate::session::person_turn::transcripts_root();
+        crate::session::person_turn::latest_input_is_person(root.as_deref(), own, now)
+            .map_err(|r| ModeError::PersonTurnRequired(r.message()))?;
     }
     Ok(())
 }
@@ -975,7 +980,7 @@ pub fn set<S: ContextStore + SessionBackend + ?Sized>(
     }
     // The scope first, so a process inside an agent session learns nothing
     // about ids off its own chain, not even whether they exist.
-    check_scope(store, scope, runner_id, by == Setter::Person)?;
+    check_scope(store, scope, runner_id, by == Setter::Person, now)?;
     anchor_chain::anchor_of(store, runner_id)?;
     let set_at = iso8601_at(now);
     write_locked(store, runner_id, now, |file, chain| {

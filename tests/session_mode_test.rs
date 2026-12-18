@@ -659,3 +659,157 @@ fn session_mode_seventeenth_holder_from_a_shell() {
     assert_eq!((out.code, error_code(&out)), (2, "invalid_value"));
     assert_eq!(env.get(ID_A)["leases"].as_array().unwrap().len(), 16);
 }
+
+/// Text a transcript carries that koto must never print or write.
+const SENTINEL: &str = "SENTINEL-4d1c-never-printed";
+
+/// A person's fresh typed input in session `id`.
+fn typed_input(id: &str, at: &str) -> Value {
+    serde_json::json!({
+        "type": "user", "isSidechain": false, "sessionId": id, "timestamp": at,
+        "turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": "typed",
+        "message": {"role": "user", "content": format!("make it interactive {SENTINEL}")},
+    })
+}
+
+/// A task notification entering session `id`.
+fn notification_input(id: &str, at: &str) -> Value {
+    serde_json::json!({
+        "type": "user", "isSidechain": false, "sessionId": id, "timestamp": at,
+        "turnOrigin": "task_notification", "origin": {"kind": "task-notification"},
+        "promptSource": "system", "rowSource": "recorded",
+        "message": {"role": "user", "content": SENTINEL},
+    })
+}
+
+impl Env {
+    /// An account home of this test's own whose transcript for `id` holds
+    /// `entries`, one per line.
+    fn transcript(&self, id: &str, entries: &[Value]) -> PathBuf {
+        let account = self.home.parent().unwrap().join("account");
+        let dir = account.join(".claude/projects/-home-project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: String = entries.iter().map(|e| format!("{e}\n")).collect();
+        std::fs::write(dir.join(format!("{id}.jsonl")), body).unwrap();
+        account
+    }
+
+    fn mode_file(&self, id: &str) -> Option<Vec<u8>> {
+        std::fs::read(
+            self.home
+                .join(".koto/sessions")
+                .join(format!("anchor-{id}"))
+                .join("ctx/koto/anchor/mode"),
+        )
+        .ok()
+    }
+}
+
+#[test]
+fn session_mode_person_set_inside_with_the_persons_turn() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let now = rfc3339_from_now(0);
+    let said = serde_json::json!({
+        "type": "assistant", "isSidechain": false, "sessionId": ID_A, "timestamp": now,
+        "message": {"role": "assistant", "content": [{"type": "text", "text": SENTINEL}]},
+    });
+    let account = env.transcript(ID_A, &[said, typed_input(ID_A, &now)]);
+    let account = account.to_str().unwrap();
+    let anchor_a = format!("anchor-{ID_A}");
+    for inside in [
+        vec![("CLAUDE_CODE_SESSION_ID", ID_A)],
+        vec![("KOTO_ANCHOR", anchor_a.as_str())],
+    ] {
+        let mut vars = inside.clone();
+        vars.push(("KOTO_TEST_ACCOUNT_HOME", account));
+        let out = env.mode(&set_args(ID_A, "interactive", "person", "tty"), &vars);
+        assert_eq!(out.code, 0, "{inside:?}: {}", out.json);
+        assert_eq!(out.json["because"], "hand");
+        assert_eq!(out.json["record"]["set_by"], "person");
+        assert!(!out.json.to_string().contains(SENTINEL));
+    }
+    assert_eq!(env.get(ID_A)["because"], "hand");
+    let file = env.mode_file(ID_A).unwrap();
+    assert!(!String::from_utf8_lossy(&file).contains(SENTINEL));
+}
+
+#[test]
+fn session_mode_person_set_inside_refused_without_the_persons_turn() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    env.open(ID_OTHER, "startup");
+    env.mode(&set_args(ID_A, "auto", "person", "shell"), &[]);
+    let before = env.mode_file(ID_A).unwrap();
+    let now = rfc3339_from_now(0);
+    let old = rfc3339_from_now(-601);
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "task notification",
+            vec![typed_input(ID_A, &now), notification_input(ID_A, &now)],
+        ),
+        ("stale", vec![typed_input(ID_A, &old)]),
+        ("other session", vec![typed_input(ID_OTHER, &now)]),
+    ];
+    for (what, entries) in cases {
+        let account = env.transcript(ID_A, &entries);
+        let vars = [
+            ("CLAUDE_CODE_SESSION_ID", ID_A),
+            ("KOTO_TEST_ACCOUNT_HOME", account.to_str().unwrap()),
+        ];
+        let out = env.mode(&set_args(ID_A, "interactive", "person", "tty"), &vars);
+        assert_eq!(
+            (out.code, error_code(&out)),
+            (2, "person_turn_required"),
+            "{what}"
+        );
+        assert!(!out.json.to_string().contains(SENTINEL), "{what}");
+        assert_eq!(env.mode_file(ID_A).unwrap(), before, "{what}");
+        // A person's set aimed off the session's own chain is other_session.
+        let out = env.mode(&set_args(ID_OTHER, "interactive", "person", "tty"), &vars);
+        assert_eq!((out.code, error_code(&out)), (2, "other_session"), "{what}");
+    }
+    // An agent's auto on its own chain is still accepted.
+    let account = env.transcript(ID_A, &[notification_input(ID_A, &now)]);
+    let vars = [
+        ("CLAUDE_CODE_SESSION_ID", ID_A),
+        ("KOTO_TEST_ACCOUNT_HOME", account.to_str().unwrap()),
+    ];
+    let out = env.mode(&set_args(ID_A, "auto", "agent", "x"), &vars);
+    assert_eq!(out.code, 0, "{}", out.json);
+}
+
+#[test]
+fn session_mode_presence_writes_refused_inside_whatever_the_transcript_says() {
+    let env = Env::new();
+    env.open(ID_A, "startup");
+    let now = rfc3339_from_now(0);
+    let account = env.transcript(ID_A, &[typed_input(ID_A, &now)]);
+    let vars = [
+        ("CLAUDE_CODE_SESSION_ID", ID_A),
+        ("KOTO_TEST_ACCOUNT_HOME", account.to_str().unwrap()),
+    ];
+    let launch = launch_args(ID_A, "interactive", &now);
+    for args in [
+        vec!["lease", ID_A, "--holder", "window:main"],
+        vec!["lease", ID_A, "--holder", "window:main", "--release"],
+        vec!["activity", ID_A, "--at", now.as_str(), "--label", "tty"],
+        launch,
+        vec![
+            "get",
+            ID_A,
+            "--caller-active-at",
+            now.as_str(),
+            "--caller-active-label",
+            "tty",
+        ],
+    ] {
+        let out = env.mode(&args, &vars);
+        assert_eq!(
+            (out.code, error_code(&out)),
+            (2, "other_session"),
+            "{args:?}"
+        );
+    }
+    assert!(env.mode_file(ID_A).is_none());
+}

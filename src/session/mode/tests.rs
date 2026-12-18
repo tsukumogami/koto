@@ -1354,3 +1354,148 @@ fn session_mode_presence_writes_refused_inside_a_session() {
     }
     assert!(file_bytes(&b, "s1").is_none());
 }
+
+/// A projects root holding a transcript for session `id` whose last line is
+/// `last`, set as this thread's transcript root while the guard lives.
+struct Transcript {
+    _tmp: tempfile::TempDir,
+}
+
+impl Transcript {
+    fn new(id: &str, last: serde_json::Value) -> Self {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("-project");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.jsonl")), format!("{last}\n")).unwrap();
+        crate::session::person_turn::set_transcripts_root_for_test(Some(tmp.path()));
+        Transcript { _tmp: tmp }
+    }
+}
+
+impl Drop for Transcript {
+    fn drop(&mut self) {
+        crate::session::person_turn::set_transcripts_root_for_test(None);
+    }
+}
+
+/// A person's typed input in session `id` at `when`.
+fn typed_input(id: &str, when: SystemTime) -> serde_json::Value {
+    serde_json::json!({
+        "type": "user", "isSidechain": false, "sessionId": id,
+        "timestamp": iso8601_at(when), "turnOrigin": "human",
+        "origin": {"kind": "human"}, "promptSource": "typed",
+        "message": {"role": "user", "content": "set my session interactive"},
+    })
+}
+
+#[test]
+fn session_mode_person_set_inside_needs_the_persons_turn() {
+    let (_t, b) = store();
+    seed(&b, "a", None);
+    seed(&b, "b", Some("a"));
+    let me = inside("b");
+
+    // The latest input is the person's, fresh: accepted, read as hand.
+    let _t1 = Transcript::new("b", typed_input("b", at(0)));
+    let r = set(
+        &b,
+        &me,
+        "b",
+        Mode::Interactive,
+        Setter::Person,
+        "tty",
+        at(30),
+    )
+    .unwrap();
+    assert!(r.answer.interactive);
+    assert_eq!(r.answer.because, Because::Hand);
+    assert_eq!(r.answer.record.as_ref().unwrap().set_by, Setter::Person);
+    // An older id on the session's own chain too.
+    set(&b, &me, "a", Mode::Auto, Setter::Person, "tty", at(30)).unwrap();
+    drop(_t1);
+
+    // Refused: the mode file is left byte for byte.
+    let before = std::fs::read(mode_path(&b, "b")).unwrap();
+    let notification = serde_json::json!({
+        "type": "user", "isSidechain": false, "sessionId": "b",
+        "timestamp": iso8601_at(at(100)), "turnOrigin": "task_notification",
+        "origin": {"kind": "task-notification"}, "promptSource": "system",
+        "message": {"role": "user", "content": "done"},
+    });
+    for (last, now) in [
+        (notification, at(110)),
+        (typed_input("b", at(0)), at(601)),
+        (typed_input("a", at(100)), at(110)),
+    ] {
+        let _t2 = Transcript::new("b", last);
+        let e = set(&b, &me, "b", Mode::Interactive, Setter::Person, "tty", now).unwrap_err();
+        assert_eq!(e.code(), "person_turn_required");
+        assert_eq!(std::fs::read(mode_path(&b, "b")).unwrap(), before);
+        // An agent's auto on its own chain is never refused.
+        set(&b, &me, "b", Mode::Auto, Setter::Agent, "x", now).unwrap();
+        std::fs::write(mode_path(&b, "b"), &before).unwrap();
+    }
+    // No transcript at all.
+    let e = set(
+        &b,
+        &me,
+        "b",
+        Mode::Interactive,
+        Setter::Person,
+        "tty",
+        at(0),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), "person_turn_required");
+}
+
+#[test]
+fn session_mode_person_set_off_chain_is_judged_before_the_transcript() {
+    let (_t, b) = store();
+    seed(&b, "b", None);
+    seed(&b, "other", None);
+    let _t1 = Transcript::new("b", typed_input("b", at(0)));
+    let e = set(
+        &b,
+        &inside("b"),
+        "other",
+        Mode::Interactive,
+        Setter::Person,
+        "tty",
+        at(10),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), "other_session");
+    assert!(!mode_path(&b, "other").exists());
+}
+
+#[test]
+fn session_mode_presence_writes_ignore_the_persons_turn() {
+    let (_t, b) = store();
+    seed(&b, "s1", None);
+    let _t1 = Transcript::new("s1", typed_input("s1", at(0)));
+    let me = inside("s1");
+    assert!(matches!(
+        lease(&b, &me, "s1", "w", 120, at(1)),
+        Err(ModeError::OtherSession(_))
+    ));
+    assert!(matches!(
+        release(&b, &me, "s1", "w", at(1)),
+        Err(ModeError::OtherSession(_))
+    ));
+    assert!(matches!(
+        report_activity(&b, &me, "s1", &report(at(0), "tty"), at(1)),
+        Err(ModeError::OtherSession(_))
+    ));
+    let launch_value = Launch {
+        mode: Mode::Interactive,
+        by: Setter::Person,
+        at: at(0),
+        label: "dispatch".into(),
+    };
+    assert!(matches!(
+        launch(&b, &me, "s1", &launch_value, at(1)),
+        Err(ModeError::OtherSession(_))
+    ));
+    assert!(file_bytes(&b, "s1").is_none());
+}
