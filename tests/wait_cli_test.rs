@@ -704,6 +704,46 @@ fn touch_removes_the_flag_when_the_session_cannot_be_read() {
     assert!(!waits_dir(dir.path()).join("h1").exists());
 }
 
+/// Rewrite `anchor-<h>`'s header to record a cloud store, so this local
+/// process's writes to it are refused as a store mismatch.
+fn move_anchor_to_cloud(dir: &Path, h: &str) {
+    let path = dir
+        .join("sessions")
+        .join(format!("anchor-{h}"))
+        .join(format!("koto-anchor-{h}.state.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(first).unwrap();
+    header["origin"]["store"] = serde_json::json!({"kind": "cloud", "base": "/h", "bucket": "b"});
+    std::fs::write(&path, format!("{header}\n{rest}")).unwrap();
+}
+
+#[test]
+fn touch_refused_by_the_store_guard_still_removes_the_flag() {
+    let dir = session();
+    open_anchor(dir.path(), "h1");
+    set_under(dir.path(), "anchor-h1", "b7");
+    let flag = waits_dir(dir.path()).join("h1");
+    assert!(flag.exists());
+    move_anchor_to_cloud(dir.path(), "h1");
+    let out = koto(dir.path())
+        .env_remove("KOTO_SESSION_BACKEND")
+        .args(["wait", "touch", "--harness-session", "h1"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout {} stderr {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("store_mismatch"));
+    assert!(!flag.exists(), "a refused touch left its flag");
+    // The refusal wrote nothing: the wait stands.
+    assert!(show(dir.path())["wait"]["ended_at"].is_null());
+}
+
 #[test]
 fn touch_with_a_malformed_id_changes_nothing() {
     let dir = session();

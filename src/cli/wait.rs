@@ -9,9 +9,11 @@
 //! - `show` prints the read, `koto_session_reader::waits::read`, by session
 //!   name or, with `--harness-session`, through the pointer on that harness
 //!   session's root anchor.
-//! - `touch` (hidden) is the tool-call hook's end: it follows the pointer,
-//!   ends the wait it names as `activity` when that wait is still in effect
-//!   and was recorded in the harness session given, and removes the flag.
+//! - `touch` (hidden) is the tool-call hook's end: it removes the flag
+//!   first, before the store guard can refuse it, then follows the pointer
+//!   and ends the wait it names as `activity` when that wait is still in
+//!   effect and was recorded in the harness session given. With no flag it
+//!   does nothing. `plugins/koto-skills/hooks/pre-tool-use-wait.sh` runs it.
 //!
 //! A wait recorded while `KOTO_ANCHOR` names an anchor carries that harness
 //! session's id. Recording then writes, in this order, the record, the
@@ -739,23 +741,41 @@ fn handle_show_harness(
     print_read(backend, &pointer.session, &events, dialog.as_deref())
 }
 
-/// `touch --harness-session <id>`: end the pointed wait as `activity` when
-/// it is the session's wait in effect and was recorded in harness session
-/// `id`, then remove the flag. Prints nothing and never fails: the hook
-/// runs it on every tool call while the flag is there, so the flag goes on
-/// every exit and a broken store can't keep the hook calling koto.
+/// Whether `touch` found its flag, as [`take_touch_flag`] recorded it.
+static TOUCH_FLAG_TAKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Remove `touch`'s flag for harness id `id` before anything can refuse the
+/// command, and remember whether it was there. The store guard refuses a
+/// `touch` whose anchor belongs to another store (exit 3) before
+/// [`handle_touch`] runs; taking the flag first means a refused `touch`
+/// leaves no flag behind, so a broken or foreign store can't make every
+/// later tool call start koto. `run_command` calls this first for `touch`,
+/// and returns at once when it answers `false`.
+pub(super) fn take_touch_flag(id: &str) -> bool {
+    let taken = anchor::valid_token(id)
+        && flag_path(id).is_some_and(|flag| {
+            std::fs::symlink_metadata(&flag).is_ok() && std::fs::remove_file(&flag).is_ok()
+        });
+    *TOUCH_FLAG_TAKEN.get_or_init(|| taken)
+}
+
+/// `touch --harness-session <id>`: when the flag was there, end the pointed
+/// wait as `activity` if it is the session's wait in effect and was
+/// recorded in harness session `id`. The flag is already gone
+/// ([`take_touch_flag`]). Prints nothing and never fails: the hook runs it
+/// on tool calls while the flag is there, so the flag goes on every exit
+/// and a broken store can't keep the hook calling koto.
 fn handle_touch(backend: &crate::session::Backend, id: &str) {
     if !anchor::valid_token(id) {
         return;
     }
-    let Some(flag) = flag_path(id) else {
-        return;
+    let taken = match TOUCH_FLAG_TAKEN.get() {
+        Some(taken) => *taken,
+        None => take_touch_flag(id),
     };
-    if std::fs::symlink_metadata(&flag).is_err() {
-        return;
+    if taken {
+        end_pointed_wait(backend, id);
     }
-    end_pointed_wait(backend, id);
-    let _ = std::fs::remove_file(&flag);
 }
 
 fn end_pointed_wait(backend: &crate::session::Backend, id: &str) {

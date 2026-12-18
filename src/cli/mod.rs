@@ -2960,6 +2960,18 @@ fn mark_write_target(command: &Command) {
 }
 
 fn run_command(app: App) -> Result<()> {
+    // `koto wait touch` takes its flag before anything can refuse it, the
+    // store guard below included, so a refused touch leaves no flag. With
+    // no flag there is nothing to end, and it returns before reading any
+    // store: the hook runs it on every koto call that isn't inert.
+    if let Command::Wait {
+        subcommand: wait::WaitCommand::Touch { harness_session },
+    } = &app.command
+    {
+        if !wait::take_touch_flag(harness_session) {
+            return Ok(());
+        }
+    }
     // Armed before anything else the command does, so the bound covers
     // all of it: connecting and name resolution, the sync pull, the locate
     // lookup and every bucket read, with or without `--workspace`.

@@ -23,6 +23,9 @@
 # Hostile payload values carry `$(...)` and backticks that would create a
 # sentinel file if anything evaluated them; no case may create it.
 #
+# A second part, at the end, tests hooks/pre-tool-use-wait.sh against a real
+# koto binary; its header says where the binary comes from.
+#
 # The suite exits 1 if any case fails.
 #
 # shellcheck disable=SC2016
@@ -266,6 +269,302 @@ expect_silent "jq not installed" "$(payload 'koto next wf' '"sub-1"')" "$NEW" 1 
 
 if [ -e "$SENT" ]; then
   fail "sentinel" "a payload value was evaluated: $SENT exists"
+fi
+
+# =============================================================================
+# hooks/pre-tool-use-wait.sh: a tool call that isn't exempt ends a declared
+# wait (DESIGN-declared-waits.md, Decisions 2 and 6).
+#
+# These cases run the hook against a real koto, since what they check is the
+# wait koto records and ends: KOTO_BIN when set, else the newer of the
+# repository's target/release/koto and target/debug/koto (CARGO_TARGET_DIR
+# honoured). Each case gets a scratch home holding the session `wf`, the
+# root anchor for harness session `h1`, and a wait recorded under
+# KOTO_ANCHOR=anchor-h1, so the flag `<koto home>/waits/h1` is there. The
+# hook runs under `env -i` with a PATH of bash, mkdir and koto only.
+# =============================================================================
+
+WAIT_HOOK="$HERE/../pre-tool-use-wait.sh"
+ROOT="$(cd "$HERE/../../../.." && pwd)"
+
+KOTO_REAL="${KOTO_BIN:-}"
+if [ -z "$KOTO_REAL" ]; then
+  tdir="${CARGO_TARGET_DIR:-$ROOT/target}"
+  case "$tdir" in /*) ;; *) tdir="$ROOT/$tdir" ;; esac
+  for k in "$tdir/release/koto" "$tdir/debug/koto"; do
+    if [ -x "$k" ] && { [ -z "$KOTO_REAL" ] || [ "$k" -nt "$KOTO_REAL" ]; }; then
+      KOTO_REAL="$k"
+    fi
+  done
+fi
+if [ -z "$KOTO_REAL" ] || [ ! -x "$KOTO_REAL" ]; then
+  echo "$NAME: no koto binary for the wait hook cases; build one (cargo build) or set KOTO_BIN" >&2
+  exit 2
+fi
+
+mkdir "$TMP/wbin" "$TMP/wstub"
+for c in bash mkdir; do ln -s "$(command -v "$c")" "$TMP/wbin/$c"; done
+ln -s "$KOTO_REAL" "$TMP/wbin/koto"
+# A stub koto that only records that it ran, for the no-flag cases.
+for c in bash mkdir; do ln -s "$(command -v "$c")" "$TMP/wstub/$c"; done
+printf '#!%s\necho ran >>"%s"\n' "$(command -v bash)" "$TMP/stub-ran" >"$TMP/wstub/koto"
+chmod +x "$TMP/wstub/koto"
+
+WAIT_DEF='---
+name: wf
+version: "1.0"
+initial_state: work
+states:
+  work:
+    accepts:
+      verdict:
+        type: enum
+        values: [again, finish]
+        required: true
+    transitions:
+      - target: work
+        when:
+          verdict: again
+      - target: done
+        when:
+          verdict: finish
+  done:
+    terminal: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.
+'
+WAIT_ITEMS='[{"kind":"checks","ref":"0123456789abcdef0123456789abcdef01234567","checks":["build"],"signal":{"kind":"task","id":"b7"}}]'
+
+# wk ARGS...: koto in the case's scratch home $W.
+wk() {
+  env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+    "$TMP/wbin/koto" "$@"
+}
+
+# wait_home [noset]: a fresh scratch home in $W with the session and the
+# anchor, and, unless `noset`, a wait recorded under anchor-h1.
+wait_home() {
+  W="$(mktemp -d "$TMP/w.XXXXXX")"
+  mkdir -p "$W/sessions" "$W/kh"
+  printf '%s' "$WAIT_DEF" | wk init wf --from-stdin >/dev/null
+  wk session anchor open --harness-session h1 --source startup >/dev/null
+  printf '%s' "$WAIT_ITEMS" >"$W/items.json"
+  if [ "${1:-}" != noset ]; then
+    env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+      KOTO_ANCHOR=anchor-h1 "$TMP/wbin/koto" wait set wf --items @"$W/items.json" >/dev/null
+  fi
+}
+
+# wpayload TOOL [COMMAND] [SESSION_ID_JSON]: a PreToolUse payload for TOOL.
+wpayload() {
+  jq -cn --arg tool "$1" --arg cmd "${2-}" --argjson sid "${3:-\"h1\"}" '
+    {session_id: $sid, transcript_path: "/tmp/t.jsonl", cwd: "/tmp",
+     hook_event_name: "PreToolUse", tool_name: $tool,
+     tool_input: (if $tool == "Bash" then {command: $cmd, description: "d"}
+                  else {file_path: "/tmp/x", old_string: "a", new_string: "b"} end),
+     tool_use_id: "toolu_1"}'
+}
+
+# run_wait_hook PAYLOAD [PATHDIR]: runs the hook in $W; sets $rc and $out.
+run_wait_hook() {
+  printf '%s' "$1" | env -i PATH="${2:-$TMP/wbin}" HOME="$W" KOTO_HOME="$W/kh" \
+    KOTO_SESSIONS_BASE="$W/sessions" "$TMP/wbin/bash" "$WAIT_HOOK" >"$TMP/wout"
+  rc=$?
+  out="$(cat "$TMP/wout")"
+}
+
+# ended_reason: the wait's ended_reason, `null` while it stands.
+ended_reason() {
+  wk wait show wf --format v1 | jq -r '.wait.ended_reason'
+}
+
+# expect_wait NAME PAYLOAD ends|stands
+expect_wait() {
+  wait_home
+  run_wait_hook "$2"
+  local reason
+  reason="$(ended_reason)"
+  if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+    fail "$1" "exit $rc, output '$out'; want exit 0 and no output"
+  elif [ "$3" = ends ] && [ "$reason" != activity ]; then
+    fail "$1" "ended_reason $reason, want activity"
+  elif [ "$3" = ends ] && [ -e "$W/kh/waits/h1" ]; then
+    fail "$1" "the wait ended but the flag is still there"
+  elif [ "$3" = stands ] && [ "$reason" != null ]; then
+    fail "$1" "ended_reason $reason, want the wait in effect"
+  elif [ "$3" = stands ] && [ ! -e "$W/kh/waits/h1" ]; then
+    fail "$1" "the wait stands but the flag is gone"
+  else
+    passed=$((passed + 1))
+  fi
+}
+
+# --- Calls that end the wait -------------------------------------------------
+
+expect_wait "wait: an Edit ends it" "$(wpayload Edit)" ends
+expect_wait "wait: a Read ends it" "$(wpayload Read)" ends
+expect_wait "wait: a non-koto Bash call ends it" "$(wpayload Bash 'make')" ends
+expect_wait "wait: koto status && make ends it" "$(wpayload Bash 'koto status wf && make')" ends
+expect_wait "wait: PATH=/tmp koto status ends it" "$(wpayload Bash 'PATH=/tmp koto status wf')" ends
+expect_wait "wait: koto next ends it" "$(wpayload Bash 'koto next wf')" ends
+expect_wait "wait: KOTO_WAIT_KEEP=1 make ends it" "$(wpayload Bash 'KOTO_WAIT_KEEP=1 make')" ends
+expect_wait "wait: koto status piped ends it" "$(wpayload Bash 'koto status wf | cat')" ends
+expect_wait "wait: koto status with a substitution ends it" "$(wpayload Bash 'koto status $(echo wf)')" ends
+expect_wait "wait: koto status redirected ends it" "$(wpayload Bash 'koto status wf >out')" ends
+expect_wait "wait: two lines end it" "$(wpayload Bash $'koto status wf\nmake')" ends
+expect_wait "wait: koto context add ends it" "$(wpayload Bash 'koto context add wf k --from-file f')" ends
+expect_wait "wait: a tool with no name ends it" '{"session_id":"h1","tool_input":{}}' ends
+
+# --- Calls that leave it in effect -------------------------------------------
+
+expect_wait "wait: koto wait show leaves it" "$(wpayload Bash 'koto wait show wf --format v1')" stands
+expect_wait "wait: koto status leaves it" "$(wpayload Bash 'koto status wf')" stands
+expect_wait "wait: koto context get leaves it" "$(wpayload Bash 'koto context get wf k')" stands
+expect_wait "wait: koto decisions list leaves it" "$(wpayload Bash 'koto decisions list wf')" stands
+expect_wait "wait: koto session list leaves it" "$(wpayload Bash 'koto session list')" stands
+expect_wait "wait: KOTO_ assignment then inert koto leaves it" \
+  "$(wpayload Bash 'KOTO_AGENT_ID=sub-1 koto status wf')" stands
+expect_wait "wait: koto wait set with JSON items leaves it" \
+  "$(wpayload Bash "koto wait set wf --items '$WAIT_ITEMS'")" stands
+expect_wait "wait: the question tool leaves it" "$(wpayload AskUserQuestion)" stands
+
+# --- The stamp ---------------------------------------------------------------
+
+# A koto call writes the stamp, even before the waits directory exists, and
+# a wait set through the hook records activity_hook: seen.
+wait_home noset
+run_wait_hook "$(wpayload Bash "koto wait set wf --items @$W/items.json")"
+if [ ! -f "$W/kh/waits/h1.hook" ]; then
+  fail "wait: stamp on a koto call" "no stamp at kh/waits/h1.hook"
+else
+  passed=$((passed + 1))
+fi
+seen="$(env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+  KOTO_ANCHOR=anchor-h1 "$TMP/wbin/koto" wait set wf --items @"$W/items.json" | jq -r '.wait.activity_hook')"
+if [ "$seen" = seen ]; then passed=$((passed + 1)); else
+  fail "wait: set through the hook" "activity_hook $seen, want seen"
+fi
+for cmd in 'koto status wf' 'koto next wf' 'KOTO_X=1 koto status wf && make'; do
+  wait_home
+  rm -f "$W/kh/waits/h1.hook"
+  run_wait_hook "$(wpayload Bash "$cmd")"
+  if [ -f "$W/kh/waits/h1.hook" ]; then passed=$((passed + 1)); else
+    fail "wait: stamp on '$cmd'" "no stamp"
+  fi
+done
+for cmd in 'make' 'PATH=/tmp koto status wf'; do
+  wait_home
+  run_wait_hook "$(wpayload Bash "$cmd")"
+  if [ ! -e "$W/kh/waits/h1.hook" ]; then passed=$((passed + 1)); else
+    fail "wait: no stamp on '$cmd'" "a stamp was written"
+  fi
+done
+# With no hook run, set records unseen.
+wait_home noset
+unseen="$(env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+  KOTO_ANCHOR=anchor-h1 "$TMP/wbin/koto" wait set wf --items @"$W/items.json" | jq -r '.wait.activity_hook')"
+if [ "$unseen" = unseen ]; then passed=$((passed + 1)); else
+  fail "wait: set with no hook run" "activity_hook $unseen, want unseen"
+fi
+
+# --- No flag: one file-system test, no koto ----------------------------------
+
+for tool in Read Edit; do
+  W="$(mktemp -d "$TMP/w.XXXXXX")"
+  rm -f "$TMP/stub-ran"
+  printf '%s' "$(wpayload "$tool")" | env -i PATH="$TMP/wstub" HOME="$W" KOTO_HOME="$W/kh" \
+    BASH_XTRACEFD=9 "$TMP/wbin/bash" -x "$WAIT_HOOK" >"$TMP/wout" 9>"$TMP/trace"
+  rc=$?
+  tests="$(grep -c -- '-e ' "$TMP/trace")"
+  if [ "$rc" -ne 0 ] || [ -s "$TMP/wout" ]; then
+    fail "wait: no flag, $tool" "exit $rc or output"
+  elif [ -e "$TMP/stub-ran" ]; then
+    fail "wait: no flag, $tool" "koto was started"
+  elif [ "$tests" -ne 1 ]; then
+    fail "wait: no flag, $tool" "$tests file tests in the trace, want 1"
+  elif grep -qE '(^|[^a-z])(mkdir|koto wait)|: >|>.*\.hook' "$TMP/trace"; then
+    fail "wait: no flag, $tool" "the trace shows another file-system step"
+  elif [ -e "$W/kh" ]; then
+    fail "wait: no flag, $tool" "the hook created files"
+  else
+    passed=$((passed + 1))
+  fi
+done
+# A non-koto shell call with no flag starts no koto either.
+W="$(mktemp -d "$TMP/w.XXXXXX")"
+rm -f "$TMP/stub-ran"
+run_wait_hook "$(wpayload Bash 'make')" "$TMP/wstub"
+if [ "$rc" -eq 0 ] && [ ! -e "$TMP/stub-ran" ]; then passed=$((passed + 1)); else
+  fail "wait: no flag, non-koto Bash" "exit $rc, or koto was started"
+fi
+
+# --- A harness id the hook won't use -----------------------------------------
+
+for sid in '"a/b"' '"a b"' '""' '"../h1"' "\"$(printf 'h%.0s' $(seq 129))\"" '7' 'null'; do
+  expect_wait "wait: bad harness id ${sid:0:20}" "$(wpayload Read '' "$sid")" stands
+done
+expect_wait "wait: no session_id" '{"tool_name":"Read","tool_input":{"file_path":"/x"}}' stands
+expect_wait "wait: session_id only nested in a string" \
+  "$(jq -cn '{tool_name:"Read",tool_input:{file_path:",\"session_id\":\"h1\""}}')" stands
+expect_wait "wait: malformed payload" '{"session_id":"h1"' ends
+expect_wait "wait: empty payload" '' stands
+# A bad id writes no stamp either.
+wait_home
+run_wait_hook "$(wpayload Bash 'koto status wf' '"a/b"')"
+others=0
+for f in "$W/kh/waits"/*; do
+  [ "$f" = "$W/kh/waits/h1" ] || others=$((others + 1))
+done
+if [ "$rc" -eq 0 ] && [ "$others" -eq 0 ]; then passed=$((passed + 1)); else
+  fail "wait: bad id writes no stamp" "exit $rc, or $others files appeared beside the flag"
+fi
+
+# --- touch refused by the store guard ----------------------------------------
+
+# The anchor's header is rewritten to record a cloud store, so this local
+# koto refuses the touch as a store mismatch (exit 3). The hook still exits
+# 0, and the flag is gone.
+wait_home
+st="$W/sessions/anchor-h1/koto-anchor-h1.state.jsonl"
+{
+  head -n 1 "$st" | jq -c '.origin.store = {kind: "cloud", base: "/h", bucket: "b"}'
+  tail -n +2 "$st"
+} >"$st.new" && mv "$st.new" "$st"
+direct="$(env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+  "$TMP/wbin/koto" wait touch --harness-session nobody >/dev/null 2>&1; echo $?)"
+: >"$W/kh/waits/h1"
+env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+  "$TMP/wbin/koto" wait touch --harness-session h1 >/dev/null 2>&1
+refused=$?
+: >"$W/kh/waits/h1"
+run_wait_hook "$(wpayload Read)"
+if [ "$direct" -ne 0 ] || [ "$refused" -ne 3 ]; then
+  fail "wait: touch refused" "touch exits $direct with no flag and $refused refused, want 0 and 3"
+elif [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+  fail "wait: touch refused" "hook exit $rc, output '$out'; want 0 and nothing"
+elif [ -e "$W/kh/waits/h1" ]; then
+  fail "wait: touch refused" "the flag is still there"
+else
+  passed=$((passed + 1))
+fi
+
+# --- The question tool's name stays out of koto's wait code ------------------
+
+# koto's answer verification (src/decisions/prompt.rs) reads the question
+# tool's prompts from a transcript and names it there; the wait exemption is
+# the hook's alone, so no wait code may name it.
+if grep -rq 'AskUserQuestion' "$ROOT/src/cli/wait.rs" "$ROOT/src/waits" \
+  "$ROOT/koto-session-reader/src/waits.rs" "$ROOT/src/cli/store_guard.rs"; then
+  fail "wait: question tool name" "AskUserQuestion appears in koto's wait code"
+else
+  passed=$((passed + 1))
 fi
 
 echo "$NAME: $passed passed, $failures failed"

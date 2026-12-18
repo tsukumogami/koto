@@ -357,10 +357,11 @@ pub fn armed_reason(items: &[ReadItem]) -> ArmedReason {
             continue;
         }
         match item.kind {
-            // A session whose standing can't be read arms nothing: koto
-            // can't be counted on to see it end.
-            WaitItemKind::Session if read.met == Met::No => consider(ArmedReason::Koto),
-            WaitItemKind::Need => consider(ArmedReason::Koto),
+            // A session or need whose standing can't be read arms nothing:
+            // koto can't be counted on to see it end or be answered.
+            WaitItemKind::Session | WaitItemKind::Need if read.met == Met::No => {
+                consider(ArmedReason::Koto)
+            }
             WaitItemKind::Task => consider(ArmedReason::Task),
             _ => {}
         }
@@ -928,6 +929,20 @@ mod tests {
             armed_reason(&[
                 item("task", None, Met::Unknown),
                 item("session", None, Met::Unknown)
+            ]),
+            Task
+        );
+        assert_eq!(armed_reason(&[item("need", None, Met::No)]), Koto);
+        // Nor does a need whose standing can't be read.
+        assert_eq!(armed_reason(&[item("need", None, Met::Unknown)]), NoSignal);
+        assert_eq!(
+            armed_reason(&[
+                item("need", None, Met::Unknown),
+                item(
+                    "checks",
+                    Some(serde_json::json!({"kind": "task", "id": "t2"})),
+                    Met::Unknown
+                )
             ]),
             Task
         );
