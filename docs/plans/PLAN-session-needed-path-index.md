@@ -124,9 +124,24 @@ Walking skeleton. Step 1 crosses the whole path the design opens on a three-sess
 
 **Files**: `src/session/needed.rs`, `src/session/needed/bucket.rs`, `src/session/continues_bucket.rs` (only if `BucketReads` needs `Sync`), `tests/session_needed_cloud_test.rs`
 
-### Step 6: needed answers twenty paths in under 2 s on a generated 9,500-session store, and a cloud instance with more than six running sessions in under 2 s
+### Step 6: a probe shows needed answering twenty paths in under 2 s on a 9,500-session store, and the cloud walk in under 2 s with more than six running sessions
 
-A seeded store generator and timing probe record the results, and the cloud before and after figures are measured read-only on a real instance.
+**Goal**: The measurement harness the design describes exists and is reproducible: an ignored-by-default probe builds a large store from a fixed seed and times `koto session needed` over twenty or more paths on the index route and on the exact fallback, and a cloud case on the fake S3 with a per-reply latency shows that the concurrent walks answer a path with more than six running sessions in under 2 s, with the same line and exit code as the serial walk. No production code changes.
+
+**Acceptance Criteria**:
+
+- [ ] `tests/needed_store_probe.rs`, `#[ignore]` like `tests/big_store_probe.rs`, builds a store of at least 9,500 sessions in a scratch directory through `KOTO_SESSIONS_BASE` and `KOTO_HOME` from a fixed seed, with terminal, cancelled and running sessions, anchors under a few hundred instance directories and some lineage links; the same seed builds the same store.
+- [ ] The probe runs `koto session needed` on at least twenty paths with the index (after `koto session path-index rebuild`) and without it (index removed), prints each wall time, exit code and answer line and the load average, and asserts that the answers match path by path and that no index-route call prints a notice.
+- [ ] On the index route the probe asserts every call answers in under 2 s.
+- [ ] A cloud case on `tests/support/fake_s3.rs` with `set_latency` per reply and more than six running sessions under one path answers in under 2 s and prints the same line and exit code as with the walks forced serial (a test-only bound of 1, or the serial figure computed from the latency and request count).
+- [ ] The probe's header says how to run it and what it measures; no figure from this host is hard-coded into the tests.
+- [ ] The step 1 to 5 cases still pass, and `cargo clippy --all-targets -- -D warnings` is clean.
+
+**Check**: Run `cargo test --release --test needed_store_probe -- --ignored --nocapture` and see twenty or more paths, matching answers and every index-route time under 2 s; run the cloud case and `cargo test --test session_needed_cloud_test`.
+
+**Dependencies**: Step 5
+
+**Files**: `tests/needed_store_probe.rs`, `tests/session_needed_cloud_test.rs`, `Cargo.toml` (only if the probe needs a `[[test]]` entry)
 
 ### Step 7: the removal gate's timeout is stated against the measured worst time
 
