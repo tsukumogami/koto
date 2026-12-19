@@ -549,6 +549,12 @@ struct Probes {
     /// pull rewrites the stamp to the located prefix, which changes the
     /// candidates but not where the copy is.
     located: Mutex<HashMap<String, Result<Home, Unlocated>>>,
+    /// [`CloudBackend::follow_home_pointer`]'s answers, by session id: the
+    /// home a pointer under this directory's prefix named, once the copy
+    /// there was confirmed to carry the pointer's `session_id`. Kept for the
+    /// process, so the reads that follow the lookup, before the session has
+    /// a local copy, go to that home.
+    pointed: Mutex<HashMap<String, Home>>,
     /// The session whose writes `koto init --supersede`'s carry holds for
     /// one push ([`CloudBackend::defer_writes_to`]). Kept here, in the box,
     /// for the same reason.
@@ -619,6 +625,7 @@ impl CloudBackend {
                 walk: Mutex::default(),
                 homes: Mutex::default(),
                 located: Mutex::default(),
+                pointed: Mutex::default(),
                 deferred_to: Mutex::default(),
                 entries_refused: Mutex::default(),
                 limits: LookupLimits::probe(),
@@ -1100,6 +1107,19 @@ impl CloudBackend {
             if probe.state_etag.is_some() {
                 return Ok(());
             }
+            // The session was set to run in a directory with this prefix:
+            // the pointer names its home, whose copy is then read as any
+            // home that isn't this directory's.
+            if probe.pointer {
+                if let Some(home) = self.follow_home_pointer(id, run, bucket)? {
+                    self.check_not_migrated(id)?;
+                    return if pull {
+                        self.sync_pull_state(id)
+                    } else {
+                        self.confirm_home_copy(id, &home)
+                    };
+                }
+            }
             let mut index = LookupIndex::Unknown;
             return match self.held_elsewhere(id, run, bucket, &mut index) {
                 Ok(true) => Err(anyhow::Error::new(Unlocated {
@@ -1517,11 +1537,25 @@ impl CloudBackend {
             own_workspace: true,
             via: HomeSource::Caller,
         };
+        let dir = self.local.session_dir(id);
+        let path = dir.join(state_file_name(id));
+        // A home a pointer led to holds until this host's copy records it:
+        // a read-only reader's scratch copy never does, and anyone else's
+        // first pull writes a header that records it.
+        if let Some(home) = self
+            .probes
+            .pointed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+        {
+            if self.probes.read_only || !path.exists() {
+                return Ok(home.clone());
+            }
+        }
         if self.probes.read_only {
             return Ok(caller());
         }
-        let dir = self.local.session_dir(id);
-        let path = dir.join(state_file_name(id));
         let identity = file_identity(&path);
         if let Some(identity) = identity {
             let homes = self.probes.homes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1785,6 +1819,172 @@ impl CloudBackend {
         }
     }
 
+    /// The home of session `id` and how it was found, confirmed against the
+    /// bucket before anything is read or written, as a command that names a
+    /// session does: [`CloudBackend::check_located_to_replace`], then
+    /// [`CloudBackend::home_prefix`]. A recorded prefix wins. With no local
+    /// copy, the session is found under this directory's prefix, or through
+    /// a home pointer there whose named copy carries the pointer's
+    /// `session_id` ([`CloudBackend::follow_home_pointer`]), or not at all.
+    /// A session that records no prefix is located among its candidates.
+    /// Nothing is pulled; every answer is kept for the process.
+    ///
+    /// Code that needs a session's one copy before it touches it, such as a
+    /// replacement of the session in its working tree, calls this rather
+    /// than repeat the steps.
+    pub fn lookup_home(&self, id: &str) -> anyhow::Result<Home> {
+        self.check_located_to_replace(id)?;
+        self.home_prefix(id).map_err(anyhow::Error::new)
+    }
+
+    /// Follow the home pointer under this directory's prefix for `id`, a
+    /// session with no local copy whose state this prefix doesn't hold,
+    /// within the lookup `run`, on the lookup's `bucket`.
+    ///
+    /// The pointer is read from the bucket, so it is checked before any key
+    /// is built from it: a pointer that doesn't parse, names no session id,
+    /// or names a home that isn't a workspace prefix, or this one, is
+    /// `Ok(None)`, and the lookup goes on as without one. The copy it names
+    /// is taken only when its header carries the pointer's `session_id`;
+    /// one that is missing or carries another is [`Unlocated`]
+    /// ([`UnlocatedReason::PointerMismatch`]), with nothing read. A read
+    /// that fails is `Err`. A home taken is kept for the process, and this
+    /// prefix's probe is dropped, so the reads that follow go to the home.
+    fn follow_home_pointer(
+        &self,
+        id: &str,
+        run: LookupRun,
+        bucket: &GatedBucket,
+    ) -> anyhow::Result<Option<Home>> {
+        let key = home_pointer_key(&self.prefix, id);
+        let Some(bytes) = lookup_get(run, bucket, &key, None)? else {
+            return Ok(None);
+        };
+        let Ok(pointer) = serde_json::from_slice::<HomePointer>(&bytes) else {
+            return Ok(None);
+        };
+        if !is_workspace_prefix(&pointer.home)
+            || pointer.home == self.prefix
+            || pointer.session_id.is_empty()
+        {
+            return Ok(None);
+        }
+        let state = format!("{}/{id}/{}", pointer.home, state_file_name(id));
+        let found = lookup_get(run, bucket, &state, Some(DELETE_HEADER_BYTES))?
+            .and_then(|header| header_session_id(&header))
+            .filter(|found| !found.is_empty());
+        if found.as_deref() != Some(pointer.session_id.as_str()) {
+            return Err(anyhow::Error::new(Unlocated {
+                session: id.to_string(),
+                reason: UnlocatedReason::PointerMismatch {
+                    prefix: pointer.home,
+                    expected: pointer.session_id,
+                    found,
+                },
+            }));
+        }
+        let home = Home {
+            prefix: pointer.home,
+            own_workspace: false,
+            via: HomeSource::Pointer,
+        };
+        self.probes
+            .pointed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), home.clone());
+        self.forget_probe(id);
+        Ok(Some(home))
+    }
+
+    /// PUT session `id`'s home pointer under `at`, the prefix of a directory
+    /// the session was set to run in, naming `home` and `session_id`
+    /// ([`HomePointer`]): a host running there with no copy of the session
+    /// finds it by name through it ([`CloudBackend::follow_home_pointer`]).
+    /// Fails unless the bucket confirms it. The key is built from checked
+    /// parts only.
+    pub(crate) fn put_home_pointer(
+        &self,
+        id: &str,
+        at: &str,
+        home: &str,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        use crate::session::validate::validate_session_id;
+
+        self.refuse_if_read_only("writing a home pointer")?;
+        anyhow::ensure!(
+            is_workspace_prefix(at)
+                && is_workspace_prefix(home)
+                && validate_session_id(id).is_ok()
+                && !session_id.is_empty(),
+            "the home pointer for '{id}' under '{at}' can't be built: a prefix or a name doesn't \
+             check out"
+        );
+        let body = serde_json::to_vec(&HomePointer {
+            home: home.to_string(),
+            session_id: session_id.to_string(),
+        })?;
+        let key = home_pointer_key(at, id);
+        self.bucket.put_object(&key, &body).map_err(|e| {
+            anyhow::anyhow!("PUT {key} failed: {}", without_url_userinfo(&e.to_string()))
+        })?;
+        Ok(())
+    }
+
+    /// Delete the home pointers this host's copy of `id` lists in its
+    /// header (`origin.pointers`), as [`CloudBackend::delete_home_pointers`]
+    /// does. A copy with no header, or a header listing none, deletes
+    /// nothing.
+    fn delete_local_header_pointers(&self, id: &str) -> Vec<String> {
+        let Some(header) = first_line(&self.local.session_dir(id).join(state_file_name(id)))
+            .and_then(|line| {
+                serde_json::from_str::<crate::engine::types::StateFileHeader>(line.trim()).ok()
+            })
+        else {
+            return Vec::new();
+        };
+        let pointers = header.origin.map(|o| o.pointers).unwrap_or_default();
+        if pointers.is_empty() || header.session_id.is_empty() {
+            return Vec::new();
+        }
+        self.delete_home_pointers(id, &pointers, &header.session_id)
+    }
+
+    /// Delete the home pointers of `id` under each of `prefixes` (its
+    /// header's `origin.pointers`) that name `session_id`, so a pointer to
+    /// a removed session doesn't outlive it. A pointer that is missing, or
+    /// names another session (one created later under the same name and
+    /// moved there), is left alone. Returns the keys whose read or delete
+    /// failed.
+    fn delete_home_pointers(&self, id: &str, prefixes: &[String], session_id: &str) -> Vec<String> {
+        let mut remaining = Vec::new();
+        for prefix in prefixes.iter().filter(|p| is_workspace_prefix(p)) {
+            let key = home_pointer_key(prefix, id);
+            let names_this = match self.get_object_if_present(&key) {
+                Ok(Some(bytes)) => serde_json::from_slice::<HomePointer>(&bytes)
+                    .is_ok_and(|pointer| pointer.session_id == session_id),
+                Ok(None) => false,
+                Err(e) => {
+                    eprintln!("koto: reading {key} failed: {e:#}");
+                    remaining.push(key);
+                    continue;
+                }
+            };
+            if names_this {
+                if let Err(e) = self.delete_object(&key) {
+                    eprintln!(
+                        "koto: deleting {} failed: {}",
+                        key,
+                        without_url_userinfo(&e.to_string())
+                    );
+                    remaining.push(key);
+                }
+            }
+        }
+        remaining
+    }
+
     /// The prefix every key of `id` is built under: its home
     /// ([`CloudBackend::home_prefix`]), or this directory's prefix for a
     /// session with none, as before. The commands that name a session
@@ -1964,6 +2164,7 @@ impl CloudBackend {
             self.state_key(id),
             self.manifest_key(id),
         );
+        let pointer = format!("{}{HOME_POINTER}", self.session_prefix(id));
         let mut probe = sync_stamp::Probe::default();
         for obj in results.iter().flat_map(|page| page.contents.iter()) {
             let etag = || {
@@ -1980,6 +2181,8 @@ impl CloudBackend {
                 probe.state_etag = etag();
             } else if obj.key == manifest {
                 probe.manifest_etag = etag();
+            } else if obj.key == pointer {
+                probe.pointer = true;
             }
         }
         if !self.probes.window.is_zero() {
@@ -3386,7 +3589,7 @@ impl CloudBackend {
             return Err(unconfirmed(RemovalReason::CopyUnreadable, Vec::new()));
         }
         self.drop_own_backref(id);
-        let mut remaining = Vec::new();
+        let mut remaining = self.delete_local_header_pointers(id);
         for key in deletable {
             if let Err(e) = self.delete_object(key) {
                 eprintln!(
@@ -9106,6 +9309,7 @@ impl CloudBackend {
         header.origin = self.store_identity().map(|store| SessionOrigin {
             anchor: req.anchor.to_path_buf(),
             store,
+            pointers: Vec::new(),
         });
         header.command_environment = Some(crate::engine::command_env::record_from_process(false).0);
 
@@ -10746,6 +10950,67 @@ fn first_line(path: &Path) -> Option<String> {
 /// (`Replaced`) or has no usable header (`Unknown`) from the right session
 /// with a damaged log (`Unverified`). Reading it with the strict parser
 /// would fold the first two into the third.
+/// Where a session's home pointer lives under a prefix it was set to run
+/// in: `<prefix>/<name>/koto/home`. Outside the session's manifest, so no
+/// sync copies it or counts it as context.
+pub(crate) const HOME_POINTER: &str = "koto/home";
+
+/// The bucket key of session `id`'s home pointer under `prefix`.
+fn home_pointer_key(prefix: &str, id: &str) -> String {
+    format!("{prefix}/{id}/{HOME_POINTER}")
+}
+
+/// What a home pointer holds: the prefix of the session's own copy and the
+/// session's id, which the copy there must carry to be taken.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct HomePointer {
+    home: String,
+    session_id: String,
+}
+
+/// One GET of a lookup's, of `key`, or of its first `upto` bytes: each ask
+/// bounded ([`bounded_ask`]) and asked again as [`asked_retrying_within`]
+/// asks. `Ok(None)` is a 404.
+fn lookup_get(
+    run: LookupRun,
+    bucket: &GatedBucket,
+    key: &str,
+    upto: Option<u64>,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let answer = asked_retrying_within(
+        run,
+        |wait| {
+            let bucket = bucket.clone();
+            let key = key.to_string();
+            bounded_ask(run, wait, move || {
+                let response = match upto {
+                    Some(upto) => bucket.get_object_range(&key, 0, Some(upto)),
+                    None => bucket.get_object(&key),
+                };
+                match response {
+                    Ok(response) => match response.status_code() {
+                        200 | 206 => Ok(Some(response.bytes().to_vec())),
+                        404 => Ok(None),
+                        status => Err(S3Error::HttpFailWithBody(
+                            status,
+                            String::from_utf8_lossy(response.bytes()).into_owned(),
+                        )),
+                    },
+                    Err(e) if is_not_found(&e) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            })
+        },
+        is_transient,
+    );
+    answer.map_err(|e| {
+        anyhow::anyhow!(
+            "GET {key} failed: {}",
+            without_url_userinfo(&e.into_error().to_string())
+        )
+    })
+}
+
 fn header_session_id(state: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(state);
     let line = text.lines().find(|l| !l.trim().is_empty())?;
@@ -11079,6 +11344,7 @@ pub(crate) mod test_support {
                     bucket: None,
                     prefix: Some(PREFIX.to_string()),
                 },
+                pointers: Vec::new(),
             }),
             execution_dir,
             session_id: String::new(),

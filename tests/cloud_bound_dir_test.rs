@@ -1121,8 +1121,9 @@ fn a_recorded_copy_that_is_missing_or_another_session_s_refuses() {
 }
 
 /// Setting the session's directory to C moves nothing in the bucket: the
-/// session's keys are the same before and after, and a write from C adds no
-/// object under C's prefix. The update runs from a third directory.
+/// session's keys are the same before and after, the one object added is the
+/// home pointer under C's prefix, and a write from C adds nothing else there.
+/// The update runs from a third directory.
 #[test]
 fn an_execution_dir_change_keeps_the_session_s_copy_where_it_is() {
     let s3 = FakeS3::start(BUCKET);
@@ -1144,7 +1145,11 @@ fn an_execution_dir_change_keeps_the_session_s_copy_where_it_is() {
             c.to_str().unwrap(),
         ],
     );
-    assert_eq!(s3.keys(), keys, "the update moved the copy");
+    let pointer = format!("{}/{WF}/koto/home", prefix_of(&c));
+    let mut with_pointer = keys.clone();
+    with_pointer.push(pointer.clone());
+    with_pointer.sort();
+    assert_eq!(s3.keys(), with_pointer, "the update moved the copy");
     let state = String::from_utf8(s3.object(&state_key(&a)).unwrap()).unwrap();
     assert!(
         state.contains(c.to_str().unwrap()),
@@ -1152,8 +1157,9 @@ fn an_execution_dir_change_keeps_the_session_s_copy_where_it_is() {
     );
 
     h.add(&c, "k2.md", b"from c");
-    assert!(
-        objects_under(&s3, &c).is_empty(),
+    assert_eq!(
+        objects_under(&s3, &c),
+        [pointer],
         "a write from C went under C"
     );
     assert!(objects_under(&s3, &b).is_empty());

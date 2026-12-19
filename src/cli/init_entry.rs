@@ -1348,6 +1348,7 @@ mod tests {
                 bucket: None,
                 prefix: None,
             },
+            pointers: Vec::new(),
         };
         let r = check_origin("s", None, Some(&caller)).err().unwrap();
         let msg = r.body["error"].as_str().unwrap();
@@ -1409,6 +1410,7 @@ mod tests {
                 bucket: bucket.map(str::to_string),
                 prefix: None,
             },
+            pointers: Vec::new(),
         }
     }
 

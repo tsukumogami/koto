@@ -96,11 +96,22 @@ fn state_key(home: &Path) -> String {
     format!("{}/{NAME}/koto-{NAME}.state.jsonl", prefix_of(home))
 }
 
+/// The key of `NAME`'s home pointer under `dir`'s prefix.
+fn pointer_key(dir: &Path) -> String {
+    format!("{}/{NAME}/koto/home", prefix_of(dir))
+}
+
 /// A cloud host on `s3` laid out under `root`.
 fn cloud_host(s3: &FakeS3, root: &Path) -> Host {
+    cloud_host_named(s3, root, "host")
+}
+
+/// A cloud host on `s3` laid out under `root/<label>`, with its own `HOME`
+/// and so its own local copies: a second machine on the same bucket.
+fn cloud_host_named(s3: &FakeS3, root: &Path, label: &str) -> Host {
     Host::new(
         root,
-        "host",
+        label,
         &Cloud {
             endpoint: s3.endpoint(),
             bucket: s3.bucket().to_string(),
@@ -224,23 +235,27 @@ fn a_session_moved_away_and_back_keeps_its_id_and_its_bucket_keys() {
     );
 
     // Nothing was removed, and the keys the context write added sit under
-    // the session's own prefix; nothing landed under the other directory's.
+    // the session's own prefix; under the other directory's there is only
+    // the home pointer.
     let keys_after: BTreeSet<String> = s3.keys().into_iter().collect();
     assert!(
         keys_before.is_subset(&keys_after),
         "{keys_before:?} -> {keys_after:?}"
     );
     let home = format!("{}/{NAME}/", prefix_of(&old));
+    let new_prefix = format!("{}/", prefix_of(&new));
     let added: Vec<&String> = keys_after.difference(&keys_before).collect();
     assert!(
-        added.iter().all(|k| k.starts_with(&home)),
-        "every added key is under the session's home: {added:?}"
+        added
+            .iter()
+            .all(|k| k.starts_with(&home) || **k == pointer_key(&new)),
+        "every added key is under the session's home, or is the pointer: {added:?}"
     );
-    let new_prefix = format!("{}/", prefix_of(&new));
-    assert!(
-        keys_after.iter().all(|k| !k.starts_with(&new_prefix)),
-        "{keys_after:?}"
-    );
+    let under_new: Vec<&String> = keys_after
+        .iter()
+        .filter(|k| k.starts_with(&new_prefix))
+        .collect();
+    assert_eq!(under_new, vec![&pointer_key(&new)], "{keys_after:?}");
 
     let changes = events_of(&host, "execution_dir_changed");
     assert_eq!(changes.len(), 2, "{changes:?}");
@@ -377,11 +392,12 @@ fn a_session_without_a_recorded_prefix_has_it_recorded_and_stays_put() {
     assert_eq!(remote["origin"]["store"]["prefix"], home.as_str());
     assert_eq!(remote["execution_dir"], s(&new));
     let new_prefix = format!("{}/", prefix_of(&new));
-    assert!(
-        s3.keys().iter().all(|k| !k.starts_with(&new_prefix)),
-        "{:?}",
-        s3.keys()
-    );
+    let under_new: Vec<String> = s3
+        .keys()
+        .into_iter()
+        .filter(|k| k.starts_with(&new_prefix))
+        .collect();
+    assert_eq!(under_new, vec![pointer_key(&new)], "only the pointer");
 
     tick_in(&host, &new);
     tick_in(&host, &new);
@@ -531,4 +547,184 @@ fn a_directory_change_waits_for_a_tick_in_progress() {
     let run = set_dir(&host, &new, &new);
     assert!(run.ok(), "update once the tick ended: {}", run.describe());
     assert_eq!(host.header(NAME)["execution_dir"], s(&new));
+}
+
+/// Host 1 creates the session in its workspace and sets it to run in `new`;
+/// host 2, a second machine on the same bucket with no copy of the session,
+/// trusts `new` too. Returns host 2 and the session id.
+fn moved_with_a_second_host(
+    s3: &FakeS3,
+    root: &Path,
+    host: &Host,
+    new: &Path,
+) -> (Host, serde_json::Value) {
+    init_in(host, root, &host.ws);
+    let id = host.header(NAME)["session_id"].clone();
+    let run = set_dir(host, new, new);
+    assert!(run.ok(), "update: {}", run.describe());
+    let other = cloud_host_named(s3, root, "other");
+    migration_carrier::project_trust::trust(&other.home.join(".koto"), new);
+    (other, id)
+}
+
+/// The keys under `dir`'s prefix.
+fn keys_under(s3: &FakeS3, dir: &Path) -> Vec<String> {
+    let prefix = format!("{}/", prefix_of(dir));
+    s3.keys()
+        .into_iter()
+        .filter(|k| k.starts_with(&prefix))
+        .collect()
+}
+
+/// A directory change writes a pointer under the new directory's prefix
+/// naming the session's home and id, and lists the prefix in the header. A
+/// second host with no copy of the session, running from a directory with
+/// that prefix, then reads and writes the session by name through it: its
+/// one copy, under the prefix it was created under.
+#[test]
+fn a_second_host_opens_a_moved_session_by_name_from_its_new_directory() {
+    let s3 = FakeS3::start(BUCKET);
+    let root = tempfile::TempDir::new().unwrap();
+    let host = cloud_host(&s3, root.path());
+    let old = host.ws.clone();
+    let new = sibling(&host, root.path(), "new");
+    let (other, id) = moved_with_a_second_host(&s3, root.path(), &host, &new);
+
+    let pointer: serde_json::Value =
+        serde_json::from_slice(&s3.object(&pointer_key(&new)).expect("the pointer")).unwrap();
+    assert_eq!(pointer["home"], prefix_of(&old).as_str());
+    assert_eq!(pointer["session_id"], id);
+    assert_eq!(
+        remote_header(&s3, &state_key(&old))["origin"]["pointers"],
+        serde_json::json!([prefix_of(&new)]),
+        "the header lists the pointer's prefix"
+    );
+
+    let file = new.join("value.txt");
+    std::fs::write(&file, "notes").unwrap();
+    let run = koto_in(
+        &host,
+        &new,
+        &["context", "add", NAME, "notes.md", "--from-file", s(&file)],
+    );
+    assert!(run.ok(), "{}", run.describe());
+
+    let run = koto_in(&other, &new, &["status", NAME]);
+    assert!(run.ok(), "status on the second host: {}", run.describe());
+    assert!(run.json["error"].is_null(), "{}", run.describe());
+    let run = koto_in(&other, &new, &["context", "get", NAME, "notes.md"]);
+    assert!(
+        run.ok(),
+        "context get on the second host: {}",
+        run.describe()
+    );
+    assert!(run.stdout.contains("notes"), "{}", run.describe());
+
+    // A write from there lands in the session's one copy.
+    let more = new.join("more.txt");
+    std::fs::write(&more, "more").unwrap();
+    let run = koto_in(
+        &other,
+        &new,
+        &["context", "add", NAME, "more.md", "--from-file", s(&more)],
+    );
+    assert!(
+        run.ok(),
+        "context add on the second host: {}",
+        run.describe()
+    );
+    let run = koto_in(&host, &old, &["context", "get", NAME, "more.md"]);
+    assert!(run.ok(), "{}", run.describe());
+    assert!(run.stdout.contains("more"), "{}", run.describe());
+    assert_eq!(keys_under(&s3, &new), vec![pointer_key(&new)]);
+    assert_eq!(other.header(NAME)["session_id"], id);
+
+    // `--workspace` follows the same pointer, from anywhere.
+    let third = cloud_host_named(&s3, root.path(), "third");
+    let run = koto_in(&third, &third.ws, &["--workspace", s(&new), "status", NAME]);
+    assert!(run.ok(), "--workspace status: {}", run.describe());
+    assert!(run.json["error"].is_null(), "{}", run.describe());
+
+    // A directory with neither prefix still doesn't find it.
+    let run = koto_in(&third, &third.ws, &["status", NAME]);
+    assert!(!run.ok(), "{}", run.describe());
+    assert!(
+        run.stdout.contains("no_local_copy") || run.stderr.contains("no_local_copy"),
+        "{}",
+        run.describe()
+    );
+}
+
+/// A pointer naming another session id than the copy at the home it names
+/// is refused, and nothing is read or written through it.
+#[test]
+fn a_pointer_whose_session_id_does_not_match_is_refused() {
+    let s3 = FakeS3::start(BUCKET);
+    let root = tempfile::TempDir::new().unwrap();
+    let host = cloud_host(&s3, root.path());
+    let old = host.ws.clone();
+    let new = sibling(&host, root.path(), "new");
+    let (other, _) = moved_with_a_second_host(&s3, root.path(), &host, &new);
+    let forged = serde_json::json!({ "home": prefix_of(&old), "session_id": "someone-else" });
+    s3.put(&pointer_key(&new), forged.to_string().as_bytes());
+    let keys = s3.keys();
+
+    let run = koto_in(&other, &new, &["status", NAME]);
+    assert!(!run.ok(), "{}", run.describe());
+    let out = format!("{}{}", run.stdout, run.stderr);
+    assert!(out.contains("session_unlocated"), "{}", run.describe());
+    assert!(out.contains("pointer_mismatch"), "{}", run.describe());
+    assert!(!other.state_path(NAME).exists(), "nothing was pulled");
+    assert_eq!(s3.keys(), keys, "nothing was written");
+}
+
+/// A session created under the new directory's prefix with the same name is
+/// that directory's own: the pointer doesn't stand in for it, and the moved
+/// session's copy is left alone.
+#[test]
+fn a_same_named_session_in_the_new_directory_is_not_mistaken_for_the_moved_one() {
+    let s3 = FakeS3::start(BUCKET);
+    let root = tempfile::TempDir::new().unwrap();
+    let host = cloud_host(&s3, root.path());
+    let old = host.ws.clone();
+    let new = sibling(&host, root.path(), "new");
+    let (other, id) = moved_with_a_second_host(&s3, root.path(), &host, &new);
+    let moved = s3.object(&state_key(&old)).unwrap();
+
+    init_in(&other, root.path(), &new);
+    let own = other.header(NAME)["session_id"].clone();
+    assert_ne!(own, id, "a new session, with its own id");
+
+    let reader = cloud_host_named(&s3, root.path(), "reader");
+    migration_carrier::project_trust::trust(&reader.home.join(".koto"), &new);
+    let run = koto_in(&reader, &new, &["status", NAME]);
+    assert!(run.ok(), "{}", run.describe());
+    assert_eq!(
+        reader.header(NAME)["session_id"],
+        own,
+        "the directory's own session is read"
+    );
+    assert_eq!(s3.object(&state_key(&old)).unwrap(), moved);
+}
+
+/// Removing the session removes the pointer under every prefix its header
+/// lists.
+#[test]
+fn cleanup_removes_the_session_s_pointers() {
+    let s3 = FakeS3::start(BUCKET);
+    let root = tempfile::TempDir::new().unwrap();
+    let host = cloud_host(&s3, root.path());
+    let old = host.ws.clone();
+    let new = sibling(&host, root.path(), "new");
+    let later = sibling(&host, root.path(), "later");
+    init_in(&host, root.path(), &old);
+    assert!(set_dir(&host, &new, &new).ok());
+    assert!(set_dir(&host, &later, &later).ok());
+    assert!(s3.object(&pointer_key(&new)).is_some());
+    assert!(s3.object(&pointer_key(&later)).is_some());
+
+    let run = koto_in(&host, &old, &["session", "cleanup", NAME]);
+    assert!(run.ok(), "cleanup: {}", run.describe());
+    assert!(keys_under(&s3, &new).is_empty(), "{:?}", s3.keys());
+    assert!(keys_under(&s3, &later).is_empty(), "{:?}", s3.keys());
 }

@@ -983,9 +983,12 @@ fn a_directory_change_whose_push_fails_is_owed_to_the_session_s_own_copy() {
         "the change records the prefix the session lives under"
     );
     let under_moved = format!("{}/{name}/", prefix_of(&moved));
+    let pointer = format!("{under_moved}koto/home");
     assert!(
-        s3.keys().iter().all(|k| !k.starts_with(&under_moved)),
-        "nothing goes under the new directory's prefix"
+        s3.keys()
+            .iter()
+            .all(|k| !k.starts_with(&under_moved) || *k == pointer),
+        "nothing but the home pointer goes under the new directory's prefix"
     );
 }
 
