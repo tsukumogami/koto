@@ -70,7 +70,7 @@ pub struct Verdict {
 }
 
 /// The sessions, spools and reserved areas a path's removal would lose,
-/// as the item rule reads them: what `koto session ensure` walks.
+/// as the item rule reads them: what the ensure command (#1050) will walk.
 #[derive(Debug, Default)]
 pub struct Enumeration {
     /// Every session anchored under the path, whatever its kind or status,
