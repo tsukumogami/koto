@@ -81,6 +81,19 @@ impl CopyStore for Counting<'_> {
         self.inner.list_area(receiver, area)
     }
 
+    fn admit(
+        &self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        self.inner.admit(aim, receiver, holder)
+    }
+
+    fn source<'s>(&'s self, receiver: &Place) -> Result<Box<dyn CopySource + 's>, String> {
+        self.inner.source(receiver)
+    }
+
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
         self.puts.borrow_mut().push(target.key().to_string());
         if self.fail_puts {
@@ -745,6 +758,19 @@ impl CopyStore for OnList<'_> {
     fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String> {
         (self.on_list)();
         self.inner.list_area(receiver, area)
+    }
+
+    fn admit(
+        &self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        self.inner.admit(aim, receiver, holder)
+    }
+
+    fn source<'s>(&'s self, receiver: &Place) -> Result<Box<dyn CopySource + 's>, String> {
+        self.inner.source(receiver)
     }
 
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {

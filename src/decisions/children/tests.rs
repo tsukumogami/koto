@@ -134,8 +134,16 @@ impl Tree {
 
     pub(crate) fn write(&self, session: &str, kind: &str) -> Result<DecisionBody, DecisionError> {
         store::write(&self.backend, session, |id| {
-            Ok(body(session, id, kind, "x"))
+            Ok(self.body(session, id, kind, "x"))
         })
+    }
+
+    /// [`body`], naming `session`'s own session id as a real record does: a
+    /// receiving session refuses a copy whose record names no session id.
+    pub(crate) fn body(&self, session: &str, id: &str, kind: &str, text: &str) -> DecisionBody {
+        let mut b = body(session, id, kind, text);
+        b.session.id = session_id_of(&self.backend, session).unwrap();
+        b
     }
 
     /// Tear `name` down: its whole session directory goes.
@@ -291,7 +299,7 @@ fn an_aimed_record_is_copied_with_its_area() {
     let c_sid = t.anchor("child", Some("parent"));
     let area = Area::Aimed("0f3c00000000000a".into());
     let written = store::write_in(&t.backend, "child", &area, |id| {
-        Ok(body("child", id, "answer", "x"))
+        Ok(t.body("child", id, "answer", "x"))
     })
     .unwrap();
     let bundle = read_bundle(&t.copy_path("parent", "child", &c_sid, &written.id));
@@ -305,7 +313,7 @@ fn the_question_content_aimed_entries_and_cited_events_are_carried() {
     t.anchor("parent", None);
     let c_sid = t.anchor("child", Some("parent"));
     let first = store::write_carrying(&t.backend, "child", Some(b"Which one?"), |id| {
-        let mut b = body("child", id, "escalate", "x");
+        let mut b = t.body("child", id, "escalate", "x");
         b.evidence = vec![json!({"kind": "event", "session": "child", "seq": 1})];
         Ok(b)
     })
@@ -319,7 +327,7 @@ fn the_question_content_aimed_entries_and_cited_events_are_carried() {
     // the next copy of that record's area.
     let own = Area::Aimed(c_sid.clone());
     store::write_in(&t.backend, "child", &own, |id| {
-        let mut b = body("child", id, "answer", "y");
+        let mut b = t.body("child", id, "answer", "y");
         b.target = Some(crate::decisions::body::Target {
             name: "child".into(),
             id: c_sid.clone(),
@@ -491,7 +499,7 @@ fn a_bundle_over_its_cap_refuses_before_any_write() {
     // Control characters grow six-fold once escaped in the bundle.
     let content = "\u{1}".repeat(12_000);
     let err = store::write_carrying(&t.backend, "child", Some(content.as_bytes()), |id| {
-        Ok(body("child", id, "escalate", "x"))
+        Ok(t.body("child", id, "escalate", "x"))
     })
     .unwrap_err();
     assert!(
@@ -509,7 +517,7 @@ fn a_body_over_its_cap_refuses_before_any_write() {
     t.anchor("parent", None);
     let c_sid = t.anchor("child", Some("parent"));
     let err = store::write(&t.backend, "child", |id| {
-        Ok(body("child", id, "raise", &"y".repeat(17_000)))
+        Ok(t.body("child", id, "raise", &"y".repeat(17_000)))
     })
     .unwrap_err();
     assert!(err.message.contains("16384"), "{}", err.message);
@@ -523,7 +531,7 @@ fn text_shaped_like_a_secret_refuses_naming_the_check_and_the_field() {
     let c_sid = t.anchor("child", Some("parent"));
     let secret = format!("gh{}_{}", "p", "A".repeat(30));
     let err = store::write_carrying(&t.backend, "child", Some(secret.as_bytes()), |id| {
-        Ok(body("child", id, "escalate", "x"))
+        Ok(t.body("child", id, "escalate", "x"))
     })
     .unwrap_err();
     assert!(err.message.contains("secret check"), "{}", err.message);
@@ -535,7 +543,7 @@ fn text_shaped_like_a_secret_refuses_naming_the_check_and_the_field() {
     nothing_written(&t, &c_sid);
 
     let err = store::write(&t.backend, "child", |id| {
-        Ok(body("child", id, "raise", &secret))
+        Ok(t.body("child", id, "raise", &secret))
     })
     .unwrap_err();
     assert!(err.message.contains("record.body"), "{}", err.message);
@@ -584,7 +592,7 @@ fn the_spool_is_written_before_the_commit_and_the_put_after_the_publish() {
         &t.backend,
         "child",
         &Area::Decisions,
-        |id| Ok(body("child", id, "raise", "x")),
+        |id| Ok(t.body("child", id, "raise", "x")),
         &mut commit,
     )
     .unwrap();
@@ -604,7 +612,7 @@ fn a_failed_commit_leaves_a_spool_the_next_command_discards() {
         &t.backend,
         "child",
         &Area::Decisions,
-        |id| Ok(body("child", id, "raise", "x")),
+        |id| Ok(t.body("child", id, "raise", "x")),
         &mut commit,
     )
     .unwrap_err();
@@ -655,7 +663,7 @@ fn a_crash_after_the_event_leaves_a_record_repair_republishes_and_its_spool() {
         "child",
         &Area::Decisions,
         |id| {
-            let mut b = body("child", id, "gate-pass", "x");
+            let mut b = t.body("child", id, "gate-pass", "x");
             b.outcome = "passed".into();
             b.session.id = c_sid.clone();
             b.subject = [
