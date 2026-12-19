@@ -1362,7 +1362,8 @@ pub struct Orphans {
     /// for them as it is for a hold.
     pub unreadable: Vec<String>,
     /// The undecided items of removed children the session holds the only
-    /// copies of and the copies it owes ([`orphaned::held`]), and what couldn't be read to tell.
+    /// copies of and the copies it owes ([`orphaned::held`]), and what
+    /// couldn't be read to tell.
     pub copies: HeldCopies,
 }
 

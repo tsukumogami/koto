@@ -67,7 +67,8 @@ pub fn holds_child_copies(ctx: &Path) -> bool {
 }
 
 /// Whether anything but empty directories sits at `path`, `depth` levels
-/// below the decisions area; [`holds_child_copies`] has the rules.
+/// below the children's area (`koto/children/`); [`holds_child_copies`] has
+/// the rules.
 pub(crate) fn holds_a_key(path: &Path, depth: usize) -> bool {
     let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
     if !is_dir || depth > MAX_KEY_DEPTH {
@@ -293,7 +294,8 @@ pub fn orphaned_text(copies: &[Orphaned]) -> String {
     format!("holds the only copy of {}", items.join(", "))
 }
 
-/// The children looked up so far, each once, and the HEADs that took.
+/// What the bucket answered about each child asked about so far, and the
+/// HEADs that took.
 #[derive(Debug, Default)]
 struct Children {
     seen: BTreeMap<Source, Result<bool, String>>,
@@ -305,21 +307,12 @@ impl Children {
     /// `host`, or in `bucket` when there is one, with one HEAD of its state
     /// file and, when that finds it, a read of the header line. `Err` when
     /// it can't be told.
+    ///
+    /// Only the bucket's answer is remembered. This host's is read each
+    /// time: the command asking may have removed the child since it last
+    /// asked, and an answer from before that would let the holder of its
+    /// last copy go.
     fn exists(
-        &mut self,
-        host: &Backend,
-        bucket: Option<&dyn FleetBucket>,
-        child: &Source,
-    ) -> Result<bool, String> {
-        if let Some(hit) = self.seen.get(child) {
-            return hit.clone();
-        }
-        let answer = self.look_up(host, bucket, child);
-        self.seen.insert(child.clone(), answer.clone());
-        answer
-    }
-
-    fn look_up(
         &mut self,
         host: &Backend,
         bucket: Option<&dyn FleetBucket>,
@@ -334,6 +327,16 @@ impl Children {
         let Some(bucket) = bucket else {
             return Ok(false);
         };
+        if let Some(hit) = self.seen.get(child) {
+            return hit.clone();
+        }
+        let answer = self.ask(bucket, child);
+        self.seen.insert(child.clone(), answer.clone());
+        answer
+    }
+
+    /// Whether `bucket` holds the session `child` names.
+    fn ask(&mut self, bucket: &dyn FleetBucket, child: &Source) -> Result<bool, String> {
         let name = shown(&child.name);
         if !is_workspace_prefix(&child.prefix) || !is_session_name(&child.name) {
             return Err(format!("child {name} can't name a bucket key"));
@@ -375,7 +378,8 @@ impl Children {
 }
 
 /// The reader of orphaned copies one command owns: each holder's area is
-/// read once and each child looked up once, however many sites ask.
+/// read once and the bucket asked about each child once, however many sites
+/// ask.
 pub struct OrphanedCopies {
     /// This host's store. Every read but the bucket's own is made of it.
     host: Backend,

@@ -1316,7 +1316,7 @@ fn copy_in(env: &Env, holder: &str, identity: &str) -> bool {
 fn ensure_pays_a_copy_a_stopped_writer_left_owed() {
     let env = Env::new();
     env.init("cp");
-    env.child("cp", "cpw");
+    let anchor = env.child("cp", "cpw");
     let fault = [("KOTO_TEST_DECISION_FAULT", "after-publish")];
     let q = "question=q1";
     let t = "text=what about q1?";
@@ -1351,7 +1351,9 @@ fn ensure_pays_a_copy_a_stopped_writer_left_owed() {
     let summary = out.json();
     // Every session under the path is visited, the child's anchor with it.
     let visited = summary["visited"].as_array().unwrap();
-    assert!(visited.contains(&serde_json::json!("cpw")), "{visited:?}");
+    for name in ["cpw", anchor.as_str()] {
+        assert!(visited.contains(&serde_json::json!(name)), "{visited:?}");
+    }
     assert_eq!(summary["written"].as_array().unwrap().len(), 1);
     assert!(env.spooled("cpw").is_empty());
     // Only the question is left.

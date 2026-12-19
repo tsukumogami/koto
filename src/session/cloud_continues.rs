@@ -383,8 +383,8 @@ impl CloudBackend {
 
     /// The open items of removed children `holder` has the only copies of
     /// in the bucket, under workspace prefix `prefix`, and what couldn't be
-    /// read to tell. The area is read afresh; each child is looked up once
-    /// in a pass.
+    /// read to tell. The area is read afresh; the bucket is asked about each
+    /// child once in a pass.
     fn orphaned_in_bucket(&self, prefix: &str, holder: &str) -> HeldCopies {
         // Taken out for the read, so no request is made under the lock.
         let mut copies = self
@@ -399,8 +399,9 @@ impl CloudBackend {
 
     /// What an explicit removal of `holder` would lose of its removed
     /// children's open items, as the bucket tells it: one listing of the
-    /// area, whatever this host's files say, with the copies it owes. `None` when this process sends
-    /// no request for the session (`--offline`, or another store's).
+    /// area, whatever this host's files say, with the copies it owes. `None`
+    /// when this process sends no request for the session (`--offline`, or
+    /// another store's).
     pub(crate) fn orphaned_at_removal(&self, holder: &str) -> Option<HeldCopies> {
         if crate::session::store_context::offline_for(holder) {
             return None;
@@ -844,7 +845,8 @@ impl CloudBackend {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        cloud_backend_at, cloud_backend_under, serve, Endpoint, PREFIX,
+        cloud_backend_at, cloud_backend_under, seed_session, serve, serve_failing_heads, Endpoint,
+        PREFIX,
     };
     use super::*;
     use crate::decisions::children::orphaned::tests::plant_copy;
@@ -991,7 +993,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let endpoint = serve(vec![(format!("/{PREFIX}/v1/ctx/koto/x"), b"{}".to_vec())]);
         let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
-        backend.local.create("v1").unwrap();
+        seed_session(tmp.path(), "v1", None);
         crate::decisions::children::unchecked::mark(&backend.local, "v1").unwrap();
         for guard in [false, true] {
             let verdict = backend.relation_walk("v1", &Clock::configured(), guard);
@@ -1018,6 +1020,32 @@ mod tests {
         let verdict = backend.relation_walk("v1", &Clock::configured(), false);
         assert!(!verdict.keeps(), "{verdict:?}");
         assert_eq!(heads(&endpoint), 1);
+    }
+
+    /// A HEAD the bucket fails (not a 404) tells nothing about the child, so
+    /// the session stays, at the judgment, right before a delete and at an
+    /// explicit removal.
+    #[test]
+    fn a_removal_check_keeps_a_session_when_its_child_cant_be_looked_up() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let endpoint = serve_failing_heads(copies_in_the_bucket(&["child"]));
+        let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
+        let clock = Clock::configured();
+        let unknown = |held: &HeldCopies| {
+            assert!(held.keeps() && held.orphaned.is_empty(), "{held:?}");
+            assert_eq!(held.unreadable.len(), 1, "{held:?}");
+            assert!(
+                held.unreadable[0].contains("can't be looked up in the bucket"),
+                "{held:?}"
+            );
+        };
+        for guard in [false, true] {
+            let verdict = backend.relation_walk("v1", &clock, guard);
+            assert!(verdict.keeps(), "{verdict:?}");
+            unknown(&verdict.copies);
+        }
+        unknown(&backend.orphaned_at_removal("v1").unwrap());
+        assert!(heads(&endpoint) >= 1);
     }
 
     /// A session without copies is asked about no child.

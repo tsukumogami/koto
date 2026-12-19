@@ -360,6 +360,38 @@ fn orphaned_open_in_the_bucket_heads_each_child_once_at_its_own_prefix() {
     assert_eq!(heads, vec![gone, there]);
 }
 
+/// One command's reader outlives its removals: a child it found on this
+/// host, removed here and from the bucket since, is looked up again, so the
+/// check right before its holder goes sees the copy is the only one left.
+#[test]
+fn orphaned_open_in_the_bucket_sees_a_child_removed_since_it_was_found() {
+    let (host, _) = parent();
+    let sid = host.anchor("child");
+    let mut body = question(ID, "q1");
+    body.session.id = sid.clone();
+    let (key, bytes) = copy_of("child", &body);
+    let mut bucket = Counting::default();
+    bucket
+        .objects
+        .insert(format!("{RP}/parent/ctx/{key}"), bytes);
+    bucket.objects.insert(
+        pointer_key(RP, "parent", CP, "child").unwrap(),
+        pointer_bytes(POS_SID),
+    );
+
+    let mut copies = reader(&host);
+    let held = copies.orphaned_open_in(&bucket, RP, "parent", true);
+    assert!(!held.keeps(), "{held:?}");
+    assert!(bucket.heads().is_empty(), "this host answered");
+
+    host.local().cleanup("child").unwrap();
+    for _ in 0..2 {
+        let held = copies.orphaned_open_in(&bucket, RP, "parent", true);
+        assert_eq!(held.identities(), vec![format!("{sid}/{ID}")]);
+    }
+    assert_eq!(bucket.heads().len(), 1, "the bucket is asked once");
+}
+
 #[test]
 fn orphaned_open_in_the_bucket_asks_nothing_without_the_flag() {
     let (host, _) = parent();
