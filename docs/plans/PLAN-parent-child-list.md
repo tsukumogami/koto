@@ -60,7 +60,15 @@ before creating it, and the scheduler and the `children-complete` gate read
 the parent's children from those registrations rather than from a listing of
 the store. A parent already running a batch with no registrations gets them
 from a one-time backfill. Crosses spawn, the parent's log, the scheduler and
-the gate, run on a three-task batch.
+the gate, run on a three-task batch. A log holding any `ChildRegistered` or
+`ChildListBegun` is read from its registrations; a log with neither (a parent
+from before the change, or a parent whose children were all made with
+`koto init --parent`) keeps today's header scan, so a parent that never ran a
+batch doesn't lose children it already has. Within an epoch the latest
+registration for a task wins, so a respawn (reclassification, or a retry of a
+skipped or spawn-failed child) registers again with its new id, and a retry
+that rewinds a failed child in place registers the same id again, which marks
+it uncollected.
 
 **Acceptance Criteria**:
 
