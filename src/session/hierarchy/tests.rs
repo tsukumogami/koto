@@ -912,6 +912,110 @@ fn symlinks_and_special_files_under_the_reserved_area_are_unreadable() {
     assert!(g.store_problems().iter().any(|(n, _)| n == "linked"));
 }
 
+// ===== Copies of removed children's decisions =====
+
+/// Write `bytes` under `name`'s `ctx/` at `key`, beside the manifest, as a
+/// copy arrives.
+fn put_copy_file(s: &Store, name: &str, key: &str, bytes: &[u8]) {
+    let path = s.dir(name).join("ctx").join(key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn holds_child_copies_is_set_without_reading_a_copy_or_changing_another_fact() {
+    let s = store();
+    s.finished("a", 10);
+    s.link("a", "dispatched-by", "x");
+    let before = SessionFacts::read(&s.base, "a");
+    assert!(!before.holds_child_copies);
+
+    // Neither a child's name nor a body is anything the walk accepts
+    // elsewhere, so reading one would leave a problem behind.
+    for i in 0..1000 {
+        put_copy_file(
+            &s,
+            "a",
+            &format!("koto/children/0123456789abcdef/child-{i}/s-dec/{i:012}"),
+            b"not a decision",
+        );
+    }
+    let mut after = SessionFacts::read(&s.base, "a");
+    assert!(after.holds_child_copies);
+    assert!(!after.holds_decisions, "a copy isn't the holder's decision");
+    after.holds_child_copies = false;
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+}
+
+#[test]
+fn holds_child_copies_is_false_for_empty_directories_and_true_for_a_carried_key() {
+    let s = store();
+    s.finished("a", 10);
+    std::fs::create_dir_all(s.dir("a").join("ctx/koto/children/0123456789abcdef/c")).unwrap();
+    assert!(!SessionFacts::read(&s.base, "a").holds_child_copies);
+    put_copy_file(
+        &s,
+        "a",
+        "koto/children/0123456789abcdef/mid/s-mid/carried/s-dec/000000000001",
+        b"x",
+    );
+    let f = SessionFacts::read(&s.base, "a");
+    assert!(f.holds_child_copies);
+    assert!(f.problems.is_empty(), "{f:?}");
+}
+
+#[test]
+fn a_stopped_member_is_kept_for_a_removed_childs_open_copy() {
+    use crate::decisions::children::orphaned::tests::plant_copy;
+    let s = store();
+    s.finished("a", 10);
+    let identity = plant_copy(&s.dir("a").join("ctx"), "child", "000000000001");
+    let j = s.judge("a", 5, 10, 100, 10 * DAY);
+    assert_eq!(keepers(&j), vec!["a"]);
+    let k = keeper(&j, "a");
+    assert!(!k.alive);
+    assert_eq!(k.copies.len(), 1);
+    assert_eq!(k.copies[0].identity, identity);
+
+    let v = keeper_json(k);
+    assert_eq!(v["alive"], false);
+    assert_eq!(
+        v["orphaned_copies"],
+        json!([{"identity": identity, "kind": "question", "child": "child"}])
+    );
+    for line in [keeper_line(k), reason_text(&j.verdict)] {
+        assert!(line.contains(&identity), "{line}");
+    }
+
+    // Once the copy is gone nothing keeps it.
+    std::fs::remove_dir_all(s.dir("a").join("ctx/koto/children")).unwrap();
+    assert!(released(&s.judge("a", 5, 10, 100, 10 * DAY)));
+}
+
+#[test]
+fn a_stopped_member_whose_copies_cant_be_read_is_kept_and_says_why() {
+    let s = store();
+    s.finished("a", 10);
+    std::fs::create_dir_all(s.dir("a").join("ctx/koto")).unwrap();
+    std::fs::write(s.dir("a").join("ctx/koto/children"), b"a file").unwrap();
+    let j = s.judge("a", 5, 10, 100, 10 * DAY);
+    let why = unreadable(&j);
+    assert!(
+        why.iter()
+            .any(|u| u.name == "a" && u.reason.contains("koto/children")),
+        "{why:?}"
+    );
+
+    // A live member is kept anyway, so its area isn't looked into.
+    let s = store();
+    s.running("b");
+    std::fs::create_dir_all(s.dir("b").join("ctx/koto")).unwrap();
+    std::fs::write(s.dir("b").join("ctx/koto/children"), b"a file").unwrap();
+    let j = s.judge("b", 5, 10, 100, 20);
+    assert_eq!(keepers(&j), vec!["b"]);
+    assert!(unreadable(&j).is_empty());
+}
+
 #[test]
 fn link_reading_rules() {
     let s = store();

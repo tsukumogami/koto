@@ -50,6 +50,7 @@ use crate::session::fleet::{is_session_name, is_workspace_prefix, FleetBucket, P
 use crate::session::local::LocalBackend;
 use crate::session::{Backend, SessionBackend};
 
+pub mod orphaned;
 pub mod read;
 pub mod spool;
 
@@ -59,7 +60,7 @@ mod tests;
 pub use read::{
     enumerate, enumerate_in, original_in, read_copy, read_copy_in, source_for, Accepted,
     BucketSource, Carried, Conflict, Copies, CopyKey, CopySource, Filters, Item, LocalSource,
-    MayBeMissing, PointerRead, Refusal, Refused, Standing,
+    MayBeMissing, PointerRead, Refusal, Refused, Standing, MAX_KEY_DEPTH,
 };
 
 /// The reserved area's root, under the receiving session's `ctx/`.

@@ -1,0 +1,493 @@
+//! What a session's reserved area still holds undecided, and which of it
+//! outlives the child it came from.
+//!
+//! When a child is removed, the copy in its receiving session
+//! (`ctx/koto/children/`) is the only record left of a question or need it
+//! was waiting on, so the session holding the copy must stay until the item
+//! is decided. Every site that decides whether a session may go takes its
+//! answer from here: the hierarchy judge, the terminal tick, a parent's
+//! sweep, `koto session cleanup` and the bucket check through
+//! [`OrphanedCopies`], and `koto session needed` through
+//! [`open_copies`], which also counts copies whose child is still there.
+//!
+//! An item is **open** when the reader says so: an accepted copy of a
+//! question or need nothing closed, or accepted copies of one that differ.
+//! A person's answer read from an accepted copy closes it, and so does an
+//! inherit or dismissal by the holder or by the session responsible for it.
+//!
+//! A child is **gone** when the session the live record sits in is neither
+//! in this host's store nor, when the bucket is asked, there at the
+//! prefix its copy records. For a direct copy that session is the decider;
+//! for a carried one it is the carrier, whose own area holds the item. A
+//! session is told apart from a later one under its name by its session id.
+//!
+//! Whatever can't be read keeps the holder, with the reason: a failed read
+//! is never taken for "nothing here".
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use super::read::{self, Accepted, BucketSource, CopySource, LocalSource, Standing, MAX_KEY_DEPTH};
+use super::{local_of, AREA};
+use crate::decisions::body::DecisionBody;
+use crate::decisions::questions;
+use crate::decisions::read::{read_session, Entry};
+use crate::decisions::route::REQUEST_WAIT;
+use crate::decisions::store::key_path;
+use crate::session::fleet::{is_session_name, is_workspace_prefix, shown, FleetBucket};
+use crate::session::local::LocalBackend;
+use crate::session::{state_file_name, Backend, SessionBackend};
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+/// The most children one command asks the bucket about. Past it
+/// the rest are reported as unread, which keeps the holder.
+pub const MAX_CHILD_HEADS: usize = 64;
+
+/// The most of a state file read to compare its header's session id.
+const MAX_HEADER_BYTES: usize = 256 * 1024;
+
+// ===== The flag =====
+
+/// Whether the session files at `ctx` hold any key under
+/// `koto/children/`, stopping at the first find and opening no file. What
+/// can't be listed, isn't a directory or is nested deeper than any copy key
+/// counts as a find, so the reader says why instead of this look losing it.
+pub fn holds_child_copies(ctx: &Path) -> bool {
+    let root = key_path(ctx, AREA);
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        _ => holds_a_key(&root, 1),
+    }
+}
+
+/// Whether anything but empty directories sits at `path`, `depth` levels
+/// below the decisions area; [`holds_child_copies`] has the rules.
+pub(crate) fn holds_a_key(path: &Path, depth: usize) -> bool {
+    let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if !is_dir || depth > MAX_KEY_DEPTH {
+        return true;
+    }
+    let Ok(mut entries) = std::fs::read_dir(path) else {
+        return true;
+    };
+    entries.any(|entry| entry.map_or(true, |e| holds_a_key(&e.path(), depth + 1)))
+}
+
+// ===== Open copies =====
+
+/// The kind of item `body` is, as the lines that keep a session name it.
+pub(crate) fn what_of(body: &DecisionBody) -> &'static str {
+    if questions::counts_as_question(body) {
+        "question"
+    } else {
+        "need"
+    }
+}
+
+/// Whether `entries` hold an inherit or dismissal aimed at `identity`.
+pub(crate) fn disposed(entries: &[Entry], identity: &str) -> bool {
+    entries.iter().any(|e| match e {
+        Entry::Decision(b) => {
+            koto_session_reader::decisions::questions::is_disposition_moot(b)
+                && b.target
+                    .as_ref()
+                    .is_some_and(|t| format!("{}/{}", t.id, t.decision) == identity)
+        }
+        Entry::Unreadable { .. } => false,
+    })
+}
+
+/// The session a copy's live record sits in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Source {
+    pub prefix: String,
+    pub name: String,
+    pub session_id: String,
+}
+
+impl Source {
+    fn of(copy: &Accepted) -> Source {
+        match &copy.carried {
+            Some(c) => Source {
+                prefix: c.carrier.prefix.clone(),
+                name: c.carrier.name.clone(),
+                session_id: c.carrier.session_id.clone(),
+            },
+            None => Source {
+                prefix: copy.bundle.decider.prefix.clone(),
+                name: copy.bundle.decider.name.clone(),
+                session_id: copy.bundle.decider.session_id.clone(),
+            },
+        }
+    }
+}
+
+/// One open item a reserved area holds a copy of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenCopy {
+    /// `<raiser's session id>/<decision id>`.
+    pub identity: String,
+    /// `question` or `need`.
+    pub what: &'static str,
+    /// Where its live record sits while that session exists.
+    pub source: Source,
+}
+
+/// The open items of a reserved area, and the copies it couldn't read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OpenCopies {
+    pub open: Vec<OpenCopy>,
+    /// `copy <key> <reason>`, one per copy or pointer that couldn't be read.
+    pub unread: Vec<String>,
+}
+
+/// The one open-copy rule: every accepted open copy `source` reads, every
+/// question or need whose accepted copies differ, and every copy that
+/// couldn't be read. A copy that fails the membership check, or whose key
+/// is invalid, is in neither list. `Err` when the area can't be listed.
+pub(crate) fn open_copies(
+    source: &dyn CopySource,
+    standing: &Standing<'_>,
+) -> Result<OpenCopies, String> {
+    let copies = read::enumerate(source, None, standing)?;
+    let of = |a: &Accepted, what| OpenCopy {
+        identity: a.identity.clone(),
+        what,
+        source: Source::of(a),
+    };
+    let mut open: Vec<OpenCopy> = copies
+        .accepted
+        .iter()
+        .filter(|i| i.open)
+        .map(|i| of(&i.copy, what_of(&i.copy.record)))
+        .collect();
+    for c in copies.conflicting.iter().filter(|c| c.question) {
+        open.extend(c.copies.first().map(|a| of(a, what_of(&a.record))));
+    }
+    let unread = copies
+        .unread
+        .iter()
+        .chain(&copies.unreadable)
+        .map(|r| format!("copy {} {}", r.key, r.reason))
+        .collect();
+    Ok(OpenCopies { open, unread })
+}
+
+// ===== Orphaned copies =====
+
+/// An open item whose child is gone: the copy is the only record left.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Orphaned {
+    /// `<raiser's session id>/<decision id>`.
+    pub identity: String,
+    /// `question` or `need`.
+    pub what: &'static str,
+    /// The removed session its live record sat in.
+    pub child: String,
+    /// That session's workspace prefix.
+    pub child_prefix: String,
+}
+
+/// What a session's reserved area keeps it for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldCopies {
+    /// The orphaned open items, by identity.
+    pub orphaned: Vec<Orphaned>,
+    /// What couldn't be read to tell, one line each.
+    pub unreadable: Vec<String>,
+}
+
+impl HeldCopies {
+    pub const EMPTY: HeldCopies = HeldCopies {
+        orphaned: Vec::new(),
+        unreadable: Vec::new(),
+    };
+
+    /// Whether the session is kept for them.
+    pub fn keeps(&self) -> bool {
+        !self.orphaned.is_empty() || !self.unreadable.is_empty()
+    }
+
+    /// The orphaned items' identities.
+    pub fn identities(&self) -> Vec<String> {
+        self.orphaned.iter().map(|o| o.identity.clone()).collect()
+    }
+
+    /// Add `other`'s, each once, in order.
+    pub fn merge(&mut self, other: HeldCopies) {
+        self.orphaned.extend(other.orphaned);
+        self.unreadable.extend(other.unreadable);
+        self.normalize();
+    }
+
+    /// Sort both lists, each entry once.
+    fn normalize(&mut self) {
+        self.orphaned.sort();
+        self.orphaned.dedup();
+        self.unreadable.sort();
+        self.unreadable.dedup();
+    }
+
+    /// Why the session is kept, as a clause that follows its name.
+    pub fn text(&self) -> String {
+        let mut each = Vec::new();
+        if !self.orphaned.is_empty() {
+            each.push(orphaned_text(&self.orphaned));
+        }
+        if !self.unreadable.is_empty() {
+            let lines: Vec<String> = self.unreadable.iter().map(|u| shown(u)).collect();
+            each.push(format!(
+                "may hold a removed child's undecided items, since {}",
+                lines.join("; ")
+            ));
+        }
+        each.join("; ")
+    }
+}
+
+/// `holds the only copy of open question <identity> from removed child
+/// <child>[, ...]`: the clause every report gives after the holder's name.
+pub fn orphaned_text(copies: &[Orphaned]) -> String {
+    let items: Vec<String> = copies
+        .iter()
+        .map(|o| {
+            format!(
+                "open {} {} from removed child {}",
+                o.what,
+                shown(&o.identity),
+                shown(&o.child)
+            )
+        })
+        .collect();
+    format!("holds the only copy of {}", items.join(", "))
+}
+
+/// The children looked up so far, each once, and the HEADs that took.
+#[derive(Debug, Default)]
+struct Children {
+    seen: BTreeMap<Source, Result<bool, String>>,
+    heads: usize,
+}
+
+impl Children {
+    /// Whether the session `child` names still exists: in the store of
+    /// `host`, or in `bucket` when there is one, with one HEAD of its state
+    /// file and, when that finds it, a read of the header line. `Err` when
+    /// it can't be told.
+    fn exists(
+        &mut self,
+        host: &Backend,
+        bucket: Option<&dyn FleetBucket>,
+        child: &Source,
+    ) -> Result<bool, String> {
+        if let Some(hit) = self.seen.get(child) {
+            return hit.clone();
+        }
+        let answer = self.look_up(host, bucket, child);
+        self.seen.insert(child.clone(), answer.clone());
+        answer
+    }
+
+    fn look_up(
+        &mut self,
+        host: &Backend,
+        bucket: Option<&dyn FleetBucket>,
+        child: &Source,
+    ) -> Result<bool, String> {
+        if is_session_name(&child.name)
+            && host.exists(&child.name)
+            && super::session_id_of(host, &child.name)? == child.session_id
+        {
+            return Ok(true);
+        }
+        let Some(bucket) = bucket else {
+            return Ok(false);
+        };
+        let name = shown(&child.name);
+        if !is_workspace_prefix(&child.prefix) || !is_session_name(&child.name) {
+            return Err(format!("child {name} can't name a bucket key"));
+        }
+        if self.heads >= MAX_CHILD_HEADS {
+            return Err(format!(
+                "child {name} wasn't looked up in the bucket: {MAX_CHILD_HEADS} others were, \
+                 the most one command asks about"
+            ));
+        }
+        self.heads += 1;
+        let key = format!(
+            "{}/{}/{}",
+            child.prefix,
+            child.name,
+            state_file_name(&child.name)
+        );
+        let failed = |e: String| format!("child {name} can't be looked up in the bucket: {e}");
+        let there = bucket
+            .fleet_head_within(&key, REQUEST_WAIT)
+            .map_err(failed)?;
+        if !there {
+            return Ok(false);
+        }
+        let Some(bytes) = bucket
+            .fleet_get_within(&key, MAX_HEADER_BYTES, REQUEST_WAIT)
+            .map_err(failed)?
+        else {
+            return Ok(false);
+        };
+        let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+        let header: Option<serde_json::Value> = serde_json::from_slice(line).ok();
+        header
+            .as_ref()
+            .and_then(|h| h.get("session_id")?.as_str())
+            .map(|id| id == child.session_id)
+            .ok_or_else(|| failed("its header names no session id".to_string()))
+    }
+}
+
+/// The reader of orphaned copies one command owns: each holder's area is
+/// read once and each child looked up once, however many sites ask.
+pub struct OrphanedCopies {
+    /// This host's store. Every read but the bucket's own is made of it.
+    host: Backend,
+    held: BTreeMap<String, HeldCopies>,
+    children: Children,
+    areas_read: usize,
+}
+
+impl OrphanedCopies {
+    /// A reader over the session store at `base`.
+    pub fn new(base: &Path) -> Self {
+        OrphanedCopies {
+            host: Backend::Local(LocalBackend::with_base_dir(base.to_path_buf())),
+            held: BTreeMap::new(),
+            children: Children::default(),
+            areas_read: 0,
+        }
+    }
+
+    /// How many reserved areas were read so far.
+    pub fn areas_read(&self) -> usize {
+        self.areas_read
+    }
+
+    /// The open items `holder`'s reserved area on this host holds whose
+    /// child is gone, and what couldn't be read to tell.
+    /// `holds_child_copies` is the flag the caller's own read of the
+    /// session gave ([`holds_child_copies`]): without it nothing is read.
+    /// Makes no request, so a child this host doesn't hold counts as gone.
+    pub fn orphaned_open(&mut self, holder: &str, holds_child_copies: bool) -> HeldCopies {
+        if !holds_child_copies {
+            return HeldCopies::EMPTY;
+        }
+        if let Some(hit) = self.held.get(holder) {
+            return hit.clone();
+        }
+        let source = LocalSource::new(local_of(&self.host).ctx_path(holder));
+        let found = self.judge(None, &source, holder);
+        self.held.insert(holder.to_string(), found.clone());
+        found
+    }
+
+    /// [`OrphanedCopies::orphaned_open`] of the area `holder` has in
+    /// `bucket` under workspace prefix `prefix`, with this host's own files
+    /// of it, where copies are written under the cloud backend. A child
+    /// this host doesn't hold is looked up at the prefix its copy records,
+    /// with one HEAD however many copies and holders name it. The area is
+    /// read again at each call, so a check right before a delete sees what
+    /// was written since the last one.
+    pub fn orphaned_open_in(
+        &mut self,
+        bucket: &dyn FleetBucket,
+        prefix: &str,
+        holder: &str,
+        holds_child_copies: bool,
+    ) -> HeldCopies {
+        if !holds_child_copies {
+            return HeldCopies::EMPTY;
+        }
+        let local = local_of(&self.host);
+        let ctx = local.exists(holder).then(|| local.ctx_path(holder));
+        match BucketSource::new(bucket, prefix, holder, ctx, REQUEST_WAIT) {
+            Some(source) => self.judge(Some(bucket), &source, holder),
+            None => unlisted("the session can't name a bucket key"),
+        }
+    }
+
+    /// The rule over `source`, asking `bucket` about a child this host
+    /// doesn't hold.
+    fn judge(
+        &mut self,
+        bucket: Option<&dyn FleetBucket>,
+        source: &dyn CopySource,
+        holder: &str,
+    ) -> HeldCopies {
+        self.areas_read += 1;
+        let standing = Standing {
+            receiver: holder.to_string(),
+            own: read_session(&self.host, holder),
+            host: &self.host,
+        };
+        let copies = match open_copies(source, &standing) {
+            Ok(copies) => copies,
+            Err(why) => return unlisted(&why),
+        };
+        let mut out = HeldCopies {
+            unreadable: copies.unread,
+            ..HeldCopies::EMPTY
+        };
+        // The entries of the session responsible for the holder, where an
+        // inherit or dismissal of what it holds is recorded once the holder
+        // has stopped. Read only when an item is left to ask about.
+        let mut responsible: Option<Vec<Entry>> = None;
+        for item in copies.open {
+            match self.children.exists(&self.host, bucket, &item.source) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(why) => {
+                    out.unreadable.push(why);
+                    continue;
+                }
+            }
+            let entries =
+                responsible.get_or_insert_with(|| responsible_entries(&self.host, holder));
+            if disposed(entries, &item.identity) {
+                continue;
+            }
+            out.orphaned.push(Orphaned {
+                identity: item.identity,
+                what: item.what,
+                child: item.source.name,
+                child_prefix: item.source.prefix,
+            });
+        }
+        out.normalize();
+        out
+    }
+}
+
+fn unlisted(why: &str) -> HeldCopies {
+    HeldCopies {
+        unreadable: vec![format!("its reserved area can't be read: {why}")],
+        ..HeldCopies::EMPTY
+    }
+}
+
+/// The decision entries of the session responsible for `holder`; none when
+/// no session is reachable or it can't be resolved, which closes nothing.
+fn responsible_entries(host: &Backend, holder: &str) -> Vec<Entry> {
+    match crate::session::needed::items::responsible_name(host, holder) {
+        Ok(Some(name)) => read_session(host, &name),
+        _ => Vec::new(),
+    }
+}
+
+/// [`OrphanedCopies::orphaned_open`] for one question about `holder`, with
+/// the flag read from its files on this host. Under the cloud backend
+/// copies are written to the bucket only, so the bucket check asks about
+/// those ([`OrphanedCopies::orphaned_open_in`]).
+pub fn orphaned_open(backend: &Backend, holder: &str) -> HeldCopies {
+    let local = local_of(backend);
+    let flag = holds_child_copies(&local.ctx_path(holder));
+    OrphanedCopies::new(local.base_dir()).orphaned_open(holder, flag)
+}

@@ -10,6 +10,7 @@ use super::judge::{Judgment, Keeper, Member, MemberKind, Retention, Unreadable, 
 use super::relation::{RelationKeeper, RelationVerdict};
 use super::settings::RetentionSettings;
 use crate::config::session_env::Origin;
+use crate::decisions::children::orphaned::{orphaned_text, Orphaned};
 use crate::session::anchor::{valid_token, AuthorityRecord};
 use crate::session::pin::{Pin, PinFact, ReleaseRecord};
 
@@ -323,7 +324,38 @@ pub fn keeper_json(k: &Keeper) -> Value {
         }
         v["answered_questions"] = json!(k.answered.iter().map(|q| sanitize(q)).collect::<Vec<_>>());
     }
+    // And one kept for a removed child's undecided items, whose copies are
+    // the only record left.
+    if !k.copies.is_empty() {
+        if !k.alive {
+            v["alive"] = json!(false);
+        }
+        v["orphaned_copies"] = orphaned_copies_json(&k.copies);
+    }
     v
+}
+
+/// The removed children's undecided items a session holds the only copies
+/// of, as every report lists them: each `identity`, its `kind` (`question`
+/// or `need`) and the `child` it came from.
+pub fn orphaned_copies_json(copies: &[Orphaned]) -> Value {
+    copies
+        .iter()
+        .map(|o| {
+            json!({
+                "identity": sanitize(&o.identity),
+                "kind": o.what,
+                "child": sanitize(&o.child),
+            })
+        })
+        .collect()
+}
+
+/// The removed children's undecided items a keeper holds, for a reason
+/// line: `<name> holds the only copy of open question <identity> from
+/// removed child <child>[, ...]`.
+fn copy_keeper_text(k: &Keeper) -> String {
+    format!("{} {}", sanitize(&k.name), orphaned_text(&k.copies))
 }
 
 /// The verified person's answers a keeper holds, for a reason line:
@@ -533,11 +565,16 @@ fn keeper_text(k: &Keeper) -> String {
     text
 }
 
-/// One line naming a live member, and for a stale anchor the command that
+/// One line naming a keeper, live or stopped, the removed children's items
+/// it holds the only copies of, and for a stale anchor the command that
 /// closes it by hand (or why there is none): the detail a prune gives a
 /// session that is itself alive.
 pub fn keeper_line(k: &Keeper) -> String {
-    let mut text = format!("alive: {}", keeper_text(k));
+    let standing = if k.alive { "alive" } else { "stopped" };
+    let mut text = format!("{standing}: {}", keeper_text(k));
+    if !k.copies.is_empty() {
+        text.push_str(&format!("; {}", orphaned_text(&k.copies)));
+    }
     if k.stale {
         match &k.close_command {
             Some(cmd) => text.push_str(&format!(
@@ -589,6 +626,11 @@ pub fn reason_text(verdict: &Verdict) -> String {
                     .filter(|k| !k.answered.is_empty())
                     .map(answer_keeper_text)
                     .collect();
+                let copied: Vec<String> = keepers
+                    .iter()
+                    .filter(|k| !k.copies.is_empty())
+                    .map(copy_keeper_text)
+                    .collect();
                 // The first part says "its hierarchy"; each later one is
                 // joined with "; and" and says "it".
                 let mut parts: Vec<(&str, String)> = Vec::new();
@@ -600,6 +642,12 @@ pub fn reason_text(verdict: &Verdict) -> String {
                 }
                 if !answered.is_empty() {
                     parts.push(("a verified person answer is held in", answered.join("; ")));
+                }
+                if !copied.is_empty() {
+                    parts.push((
+                        "a removed child's undecided item is held in",
+                        copied.join("; "),
+                    ));
                 }
                 let mut text = String::from("kept: ");
                 for (i, (what, list)) in parts.iter().enumerate() {

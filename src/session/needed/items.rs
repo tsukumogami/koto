@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::decisions::body::{DecisionBody, Recipient};
+use crate::decisions::children::orphaned::{disposed, open_copies, what_of};
 use crate::decisions::children::{self, spool};
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::Entry;
@@ -150,34 +151,12 @@ fn owed(backend: &Backend, session: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// The question or need kind of `body` as the line names it.
-fn what_of(body: &DecisionBody) -> &'static str {
-    if questions::counts_as_question(body) {
-        "question"
-    } else {
-        "need"
-    }
-}
-
 /// The session a question `body` waits on now, when it names one.
 fn waits_on(body: &DecisionBody) -> Option<String> {
     match questions::recipient_of(body)? {
         Recipient::Session(n) | Recipient::Anchor(n) => Some(n),
         _ => None,
     }
-}
-
-/// Whether `entries` hold an inherit or dismissal aimed at `identity`.
-fn disposed(entries: &[Entry], identity: &str) -> bool {
-    entries.iter().any(|e| match e {
-        Entry::Decision(b) => {
-            koto_session_reader::decisions::questions::is_disposition_moot(b)
-                && b.target
-                    .as_ref()
-                    .is_some_and(|t| format!("{}/{}", t.id, t.decision) == identity)
-        }
-        Entry::Unreadable { .. } => false,
-    })
 }
 
 /// The session responsible for `session`, as the line names it: the
@@ -259,25 +238,18 @@ pub fn judge_items(
                     own: own_entries,
                     host: backend,
                 };
-                match children::enumerate(source.as_ref(), None, &standing) {
+                match open_copies(source.as_ref(), &standing) {
                     Ok(copies) => {
-                        if let Some(r) = copies.unread.first().or(copies.unreadable.first()) {
+                        if let Some(why) = copies.unread.first() {
                             unread(
                                 &mut verdict,
-                                format!(
-                                    "session {s}'s reserved area can't be read: copy {} {}",
-                                    r.key, r.reason
-                                ),
+                                format!("session {s}'s reserved area can't be read: {why}"),
                             );
                         }
-                        let items = copy_items.entry(s.clone()).or_default();
-                        for item in copies.accepted.iter().filter(|i| i.open) {
-                            items.push((item.copy.identity.clone(), what_of(&item.copy.record)));
-                        }
-                        for c in copies.conflicting.iter().filter(|c| c.question) {
-                            let what = c.copies.first().map_or("question", |a| what_of(&a.record));
-                            items.push((c.identity.clone(), what));
-                        }
+                        copy_items
+                            .entry(s.clone())
+                            .or_default()
+                            .extend(copies.open.into_iter().map(|c| (c.identity, c.what)));
                     }
                     Err(why) => unread(
                         &mut verdict,
