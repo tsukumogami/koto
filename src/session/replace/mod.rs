@@ -9,6 +9,7 @@
 //! alone are found by the command (`src/cli/session_replace.rs`), which
 //! reads the other sessions of the store to find them.
 
+pub mod children;
 pub mod cloud;
 pub mod local;
 pub mod package;
@@ -127,6 +128,8 @@ pub enum ReplaceErrorCode {
     Unreadable,
     /// A flag or backend this build's replace doesn't take.
     Unsupported,
+    /// `--child-gone` names a child that isn't missing from the bucket.
+    ChildNotMissing,
     /// No session has the name.
     NotFound,
     /// The filesystem refused a step after the checks passed.
@@ -149,6 +152,7 @@ impl ReplaceErrorCode {
             Self::SessionBusy => "session_busy",
             Self::Unreadable => "replace_unreadable",
             Self::Unsupported => "replace_unsupported",
+            Self::ChildNotMissing => "replace_child_not_missing",
             Self::NotFound => "session_not_found",
             Self::Failed => "persistence_error",
             Self::FloorUnmet => "replace_floor_unmet",
@@ -180,8 +184,10 @@ pub struct ReplaceError {
     pub successor: Option<String>,
     /// What to run next, when there is one thing to run.
     pub next: Option<String>,
-    /// Every tie, for `replace_not_alone`.
-    pub ties: Vec<serde_json::Value>,
+    /// What the refusal lists: every tie, for `replace_not_alone`, reported
+    /// as `ties`; each name `--child-gone` can't take, with what it is
+    /// instead of missing, for any other code, reported as `children`.
+    pub listed: Vec<serde_json::Value>,
     /// For `replace_source_migrated`: an import of the source may still be
     /// under way, or has moved it. Reported as `"import": "unfinished"`.
     pub import_unfinished: bool,
@@ -199,7 +205,7 @@ impl ReplaceError {
             stage: "checking",
             successor: None,
             next: None,
-            ties: Vec::new(),
+            listed: Vec::new(),
             import_unfinished: false,
             network: false,
         }
@@ -259,8 +265,12 @@ impl ReplaceError {
         if let Some(n) = &self.next {
             error["next"] = n.clone().into();
         }
-        if !self.ties.is_empty() {
-            error["ties"] = serde_json::Value::Array(self.ties.clone());
+        if !self.listed.is_empty() {
+            let key = match self.code {
+                ReplaceErrorCode::NotAlone => "ties",
+                _ => "children",
+            };
+            error[key] = serde_json::Value::Array(self.listed.clone());
         }
         if self.import_unfinished {
             error["import"] = "unfinished".into();
@@ -322,6 +332,8 @@ pub struct ReplaceOutcome {
     /// Set when another run already replaced the same cut: this run wrote
     /// nothing and names that run's successor.
     pub winner: bool,
+    /// The missing children the caller said have stopped (`--child-gone`).
+    pub children_gone: Vec<String>,
 }
 
 impl ReplaceOutcome {
@@ -343,6 +355,9 @@ impl ReplaceOutcome {
             "resumed": self.resumed,
             "swept": self.swept,
         });
+        if !self.children_gone.is_empty() {
+            out["children_gone"] = serde_json::json!(self.children_gone);
+        }
         if self.winner {
             out["winner"] = serde_json::json!({
                 "name": self.successor_name,

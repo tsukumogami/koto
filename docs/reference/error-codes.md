@@ -373,18 +373,19 @@ Every refusal prints on stdout and writes nothing that a later run depends on:
 {"error":{"code":"replace_not_alone","message":"...","sealed":false,"stage":"checking","ties":[{"kind":"child","session":"n.c","detail":"..."}]},"command":"session replace"}
 ```
 
-`sealed` says whether the source carries a seal; `stage` is the stage the refusal came from. `successor` names the session to continue in, and `next` the command to run again, where they apply.
+`sealed` says whether the source carries a seal; `stage` is the stage the refusal came from. `successor` names the session to continue in, and `next` the command to run again, where they apply. `children` lists each name `--child-gone` couldn't take, as `{name, status, detail}`.
 
 | Code | Exit | When |
 |------|------|------|
-| `replace_not_alone` | 2 | the source has a tie; `ties` lists every one (`child`, `dispatched`, `parent`, `request_leg`, `question`, `waiter`, `background`) |
+| `replace_not_alone` | 2 | the source has a tie; `ties` lists every one (`child`, `child_missing`, `dispatched`, `parent`, `request_leg`, `question`, `waiter`, `background`). `child_missing`, under the cloud backend only, is a child the source's log registers that the bucket has no log for, so it may still be running on a host that couldn't upload it. Check that host; only a child known to have stopped is passed with `--child-gone` |
+| `replace_child_not_missing` | 2 | `--child-gone` named a child that isn't missing from the bucket: `children` gives each one's `status` (`running`, `finished`, `unreadable` or `not_registered`), and nothing was written. With `stage: "sealing"`, a named child reached the bucket during the copy; nothing was sealed and the attempt is gone |
 | `replace_source_sealed` | 2 | the source was already replaced; `successor` names its successor. Also when another run replaced it from a later point while this one waited |
 | `replace_source_superseded` | 2 | the source was superseded with `koto init --supersede`; `successor` names the session that took it over |
 | `replace_source_migrated` | 2 | the source was imported into another workspace, or an import's takeover of it is half done. Under the cloud backend, `import: "unfinished"` says an import may still be under way or has moved the source; an import that lands after the seal also refuses this way, after the seal is withdrawn and the successor deleted |
 | `replace_source_is_anchor` | 2 | the source is an anchor, which is never replaced |
 | `replace_name_taken` | 2 | the `--as` name is in use, or names a child or an epoch branch. Under the cloud backend, also when another replace holds the name's claim |
 | `stale_state` | 2 | `--expect-state` doesn't match the source's state |
-| `replace_unsupported` | 2 | `--from` or `--trust-template` under the local backend, `--template` without `--restart`, a bucket that doesn't support conditional writes, or a filesystem that can't swap two directories in one step (use `--as`) |
+| `replace_unsupported` | 2 | `--from`, `--trust-template` or `--child-gone` under the local backend, `--template` without `--restart`, a bucket that doesn't support conditional writes, or a filesystem that can't swap two directories in one step (use `--as`) |
 | `replace_floor_unmet` | 2 | under the cloud backend, the bucket's version floor is missing, can't be read, or is below the release whose readers honour a replace. Nothing was sealed and the attempt is kept; `next` is the command that finishes it once the floor is raised with `koto session floor raise` |
 | `session_not_found` | 2 | no session has that name |
 | `session_busy` | 1 | another replace of the name, a tick, or a command holding the source's state log or context manifest stayed busy past `--wait`; nothing was sealed. Run it again |

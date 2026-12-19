@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::children::Gone;
 use super::package::{self, Contents, Cut};
 use super::{
     fault, mint_session_id, pause, progress, ReplaceError, ReplaceErrorCode, ReplaceOutcome,
@@ -71,12 +72,13 @@ pub struct Context<'a> {
     pub actor: SupersedeActor,
     /// Called under the per-name lock once the source's own states pass,
     /// with the workspace prefix the source was read from under the cloud
-    /// backend; refuses with every tie it finds.
+    /// backend; refuses with every tie it finds, and returns the missing
+    /// children the caller said have stopped.
     pub check: &'a Check<'a>,
 }
 
 /// See [`Context::check`].
-pub type Check<'a> = dyn Fn(&Cut, Option<&str>) -> Result<(), ReplaceError> + 'a;
+pub type Check<'a> = dyn Fn(&Cut, Option<&str>) -> Result<Gone, ReplaceError> + 'a;
 
 pub(super) fn staging_name(name: &str, sid: &str) -> String {
     format!(".replace-{name}-{sid}")
@@ -318,6 +320,7 @@ pub fn replace(
                     resumed: false,
                     swept,
                     winner: true,
+                    children_gone: Vec::new(),
                 });
             }
             return Err(ReplaceError::new(
@@ -786,6 +789,7 @@ fn finish_sealed(
         resumed: false,
         swept: 0,
         winner: false,
+        children_gone: Vec::new(),
     })
 }
 
@@ -905,6 +909,9 @@ pub(super) struct BuildFrom {
     /// Whether the `during-copy` fault point fires inside the build. A
     /// cloud replace fires it during its upload instead.
     pub(super) copy_fault: bool,
+    /// The missing children the caller said have stopped, for the
+    /// successor's record of the replace.
+    pub(super) children_gone: Vec<String>,
 }
 
 /// The [`BuildFrom`] of a local replace of `name` into `target`.
@@ -919,6 +926,7 @@ fn local_from(local: &LocalBackend, name: &str, target: &str) -> BuildFrom {
         place: place(target),
         root: place_json(name),
         copy_fault: true,
+        children_gone: Vec::new(),
     }
 }
 
@@ -1062,6 +1070,7 @@ pub(super) fn build(
         restart: req.restart,
         archived_log: None,
         archived_log_sha256: None,
+        children_gone: from.children_gone.clone(),
     };
 
     let (log_bytes, template) = if req.restart {

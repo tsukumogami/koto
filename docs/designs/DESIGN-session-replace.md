@@ -805,8 +805,8 @@ Key assumptions:
 
 - Children of a session live under its own workspace prefix.
 - The request-leg pointer is a host-local file the cloud push never carries
-  (inferred). A replace from another host says so rather than claiming the
-  check passed.
+  (inferred). A replace on another host can't see it, so the command's guide
+  says which ties are read on this host alone.
 - Decision 1's seal sits on an object every write already reads. It does:
   the state log, and the packs marker in the decision areas.
 
@@ -824,8 +824,32 @@ array, so one run shows them all. The ties:
   the cloud backend a child can run on another host with no copy here, so
   replace also reads from the bucket each child the source's log registers,
   and each child those registered, one read each. A child it can't read
-  refuses; one that's gone from the bucket doesn't, as the parent's own
-  reads treat it.
+  refuses.
+- **A child the bucket has no log for** (`child_missing`, cloud backend
+  only). A child's registration is written before the child exists, and a
+  spawn counts as done even when the child's upload was refused. So a
+  registered child with no log in the bucket may have been removed, may never
+  have started, or may be running right now on a host that can't upload, and
+  the parent's log reads the same for all three. Replace refuses it unless
+  the parent recorded its result, whether or not the log says its task
+  started. `--child-gone NAME`, repeatable, is the caller's word that the
+  child has stopped. It takes the registered name of a child that is missing
+  and nothing else: a name that is running (here or in the bucket), finished,
+  unreadable or registered nowhere below the source refuses, and one refused
+  name refuses them all with nothing written. The refusal says to check the
+  host that ran the child first, and gives no command to paste.
+
+  The named children are read once more as the last reads before the seal, so
+  one that uploads during the copy refuses with nothing sealed. A window
+  remains: koto can't see an upload another host still owes, so for those the
+  flag is all there is. The names go on `session_absorbed` and in the output.
+  When a name was registered twice, only its latest registration can be
+  missing, since a parent gives a name out again only once nothing holds it.
+  The children of a child whose own log is missing can't be seen at all,
+  which is why the refusal also asks about anything it started. Replacing the
+  successor later asks about the same child again. The local backend has
+  none of this: its store is the whole truth, so a child it doesn't hold was
+  removed.
 - **A parent:** the source's header names one.
 - **An open request leg bound to the source** (`leg_keeps`, read:
   `session_prune.rs:486-532`), or an open request the source opened
@@ -870,7 +894,7 @@ record.
 
 ```
 koto session replace OLD [--as NEW] [--from WORKSPACE_PATH]
-    [--restart [--template PATH]] [--trust-template]
+    [--restart [--template PATH]] [--trust-template] [--child-gone NAME]...
     [--expect-state STATE] [--execution-dir DIR] [--wait SECS]
 ```
 
@@ -1154,20 +1178,21 @@ answered:
 
 ```
 koto session replace OLD [--as NEW] [--from WORKSPACE_PATH]
-    [--restart [--template PATH]] [--trust-template]
+    [--restart [--template PATH]] [--trust-template] [--child-gone NAME]...
     [--expect-state STATE] [--execution-dir DIR] [--wait SECS]
 ```
 
 On success it prints `{"replaced": true, "successor": {"name", "id",
 "place"}, "source": {"name", "id"}, "restart", "template", "resumed",
-"swept", "unchecked"?, "winner"?}`, and exits 0. A refusal prints
+"swept", "children_gone"?, "winner"?}`, and exits 0. A refusal prints
 `{"error": {"code", "message", "sealed", "stage", "successor"?, "next"?,
-"ties"?}, "command": "session replace"}`. The new error codes are:
+"ties"?, "children"?}, "command": "session replace"}`. The new error codes
+are:
 
 - exit 2: `replace_not_alone`, `replace_source_sealed`,
   `replace_source_superseded`, `replace_source_migrated`,
   `replace_source_is_anchor`, `replace_name_taken`, `replace_floor_unmet`,
-  plus the existing `stale_state`
+  `replace_child_not_missing`, plus the existing `stale_state`
 - exit 1: `session_busy`, and `replace_unreadable` when the network is the
   cause
 - exit 3: `replace_unreadable` when an object is corrupt
@@ -1191,7 +1216,8 @@ from, until, through_seq, held_by, replaced_by, package}`. `root` is
 `{prefix, name}`. `session_absorbed` repeats the newest entry and records
 the old surroundings (`from_workspace`, `from_execution_dir`,
 `command_environment`) along with `restart`, plus the archived log's id and
-hash when `--restart` is used.
+hash when `--restart` is used, and `children_gone`, the names given with
+`--child-gone`, left out when there are none.
 
 ### Data flow
 
@@ -1208,7 +1234,7 @@ verify checks 1-6 against the receiving store
   │
 successor log, create-only, schema_version = MAX (pending)
   │
-LIST migrated.json ── SEAL: If-Match E on N's log ── 412: re-read, own fence? continue : refuse
+LIST migrated.json ── read the --child-gone children again ── SEAL: If-Match E on N's log ── 412: re-read, own fence? continue : refuse
   │
 packs marker ── re-list decision areas, carry late records ── root forward (k >= 2)
   │

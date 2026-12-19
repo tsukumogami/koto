@@ -279,16 +279,25 @@ and arbitrating the seal there. A second host following the name is step 4.
   session is already there. `--trust-template` takes the compiled template
   from the bucket.
 - [ ] The run's last bucket read before the seal is the floor check
-  (`floor_effect`). A floor that is missing, below the first release that
-  reads a replace, not yet in effect, or unreadable refuses
+  (`floor_effect`), after which only the children `--child-gone` named are
+  read. A floor that is missing, below the first release that reads a
+  replace, not yet in effect, or unreadable refuses
   `replace_floor_unmet` with N unsealed. Once the floor is raised and in
   effect, running the command again resumes the same attempt.
 - [ ] A child N's log registers that the bucket shows running refuses
   `replace_not_alone` naming it, whether or not this host has a copy, and so
   does a child that child registered. A registered child that can't be read
   refuses `replace_unreadable` naming it, or is listed beside the other
-  ties. One that finished, was cancelled, or is gone from the bucket doesn't
-  refuse. Nothing is written by a refusal.
+  ties. One that finished or was cancelled doesn't refuse. Nothing is written
+  by a refusal.
+- [ ] A registered child the bucket has no log for, whose result the parent
+  never recorded, refuses `replace_not_alone` as `child_missing`, including
+  one whose upload was refused while it runs on another host and one removed
+  while running. `--child-gone NAME` lets the replace go on, and the name is
+  in the output and on `session_absorbed`. A name that is running, finished,
+  unreadable or not registered refuses and nothing is written, and a named
+  child that reaches the bucket before the seal refuses with nothing sealed.
+  The local backend refuses the flag and lets a removed child be.
 - [ ] Replace refuses `--offline` and `--allow-store-mismatch`.
 - [ ] A steady `koto next` tick on the successor at P' makes the same
   requests in the same order as one on a session at its own prefix, and the

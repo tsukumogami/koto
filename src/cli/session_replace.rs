@@ -9,7 +9,10 @@
 //! - `child`: a session below OLD that is running or waits to promote its
 //!   result to a request leg, by move-aside's live-descendant test; under
 //!   the cloud backend also one OLD's log registers that the bucket shows
-//!   running, on whichever host ([`super::session_replace_children`]);
+//!   running, on whichever host ([`crate::session::replace::children`]);
+//! - `child_missing`: under the cloud backend, a child OLD's log registers
+//!   that the bucket has no log for, so whether it still runs isn't known;
+//!   `--child-gone` says it has stopped;
 //! - `dispatched`: a live session whose `dispatched-by` link names OLD;
 //! - `parent`: OLD's header names a parent;
 //! - `request_leg`: OLD is bound to a request leg still waiting, or opened
@@ -25,10 +28,10 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use super::session_replace_children::{held, Held};
 use super::workspace::{DescendantVisitor, LineageTree, WalkLimit};
 use crate::session::cloud::CloudBackend;
 use crate::session::local::LocalBackend;
+use crate::session::replace::children::{refused_name, survey, Found, Gone, Unread};
 use crate::session::replace::cloud::synthetic_prefix;
 use crate::session::replace::local::{other_sessions, Context};
 use crate::session::replace::package::Cut;
@@ -43,6 +46,7 @@ pub struct Args {
     pub restart: bool,
     pub template: Option<PathBuf>,
     pub trust_template: bool,
+    pub child_gone: Vec<String>,
     pub expect_state: Option<String>,
     pub execution_dir: Option<PathBuf>,
     pub wait: u64,
@@ -82,6 +86,12 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         return Err(unsupported(
             "--trust-template takes the compiled template from the bucket, which needs the \
              cloud backend; a local replace checks this machine's cache",
+        ));
+    }
+    if cloud.is_none() && !args.child_gone.is_empty() {
+        return Err(unsupported(
+            "--child-gone is about a child the bucket has no log for, which needs the cloud \
+             backend; a local replace sees every child in this machine's store",
         ));
     }
     if args.template.is_some() && !args.restart {
@@ -127,37 +137,35 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         execution_dir,
         wait: std::time::Duration::from_secs(args.wait),
     };
-    let check = |cut: &Cut, prefix: Option<&str>| -> Result<(), ReplaceError> {
+    let mut child_gone = args.child_gone;
+    child_gone.sort();
+    child_gone.dedup();
+    let check = |cut: &Cut, prefix: Option<&str>| -> Result<Gone, ReplaceError> {
         // Under the cloud backend the engine reads the migration marker
         // and the import back-references from the listing it makes anyway.
         if cloud.is_none() {
             refuse_if_migrated(backend, local, &req.name)?;
         }
         let mut ties = ties(backend, local, &req.name, cut);
+        let mut gone = Gone::default();
         if let (Some(cloud), Some(prefix)) = (cloud, prefix) {
-            let children = held(cloud, &child_prefixes(cloud, cut, prefix), &cut.events);
+            gone.prefixes = child_prefixes(cloud, cut, prefix);
+            let mut found = survey(cloud, &gone.prefixes, &cut.events);
+            gone.children = accept_gone(&child_gone, &found, &ties, &req.name)?;
+            found.retain(|(name, found)| match found {
+                Found::Finished => false,
+                Found::Missing { .. } => !gone.children.iter().any(|(gone, _)| gone == name),
+                _ => true,
+            });
             // With nothing else in the way, a child that can't be read is a
             // check that couldn't be made, not a tie to settle.
-            if ties.is_empty()
-                && children
-                    .iter()
-                    .all(|c| matches!(c, Held::Unreadable { .. }))
-            {
-                if let Some(Held::Unreadable { name, why }) = children.first() {
-                    return Err(ReplaceError::new(
-                        ReplaceErrorCode::Unreadable,
-                        format!(
-                            "'{name}' is a child of '{}' and can't be read from the bucket, so \
-                             whether it's still running isn't known; nothing was written: {why}",
-                            req.name
-                        ),
-                    ));
-                }
+            if ties.is_empty() {
+                refuse_unread(&found, &req.name)?;
             }
-            add_children(&mut ties, children, &req.name);
+            add_children(&mut ties, found, &req.name);
         }
         if ties.is_empty() {
-            return Ok(());
+            return Ok(gone);
         }
         let mut e = ReplaceError::new(
             ReplaceErrorCode::NotAlone,
@@ -167,7 +175,7 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
                 req.name
             ),
         );
-        e.ties = ties;
+        e.listed = ties;
         Err(e)
     };
     let ctx = Context {
@@ -180,6 +188,7 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
             let opts = crate::session::replace::cloud::CloudOptions {
                 from: args.from.map(PathBuf::from),
                 trust_template: args.trust_template,
+                child_gone: child_gone.clone(),
             };
             crate::session::replace::cloud::replace(cloud, &req, &opts, &ctx)?
         }
@@ -240,26 +249,138 @@ fn child_prefixes(cloud: &CloudBackend, cut: &Cut, source: &str) -> Vec<String> 
     prefixes
 }
 
-/// Add the children the bucket shows holding `name` to `ties`, leaving out
-/// those this host's mirror already showed.
-fn add_children(ties: &mut Vec<Value>, children: Vec<Held>, name: &str) {
-    for child in children {
-        let (child, detail) = match child {
-            Held::Running { name: child, state } => {
-                let detail =
-                    format!("'{child}' runs below '{name}': the bucket has it at '{state}'");
-                (child, detail)
-            }
-            Held::Unreadable { name: child, why } => {
-                let detail = format!("'{child}' is below '{name}' and can't be read: {why}");
-                (child, detail)
-            }
+/// The registered id of each name `--child-gone` gave, or the refusal when
+/// any of them isn't missing from the bucket. `ties` are the ones this host
+/// sees, so a child its own store shows running counts as running.
+fn accept_gone(
+    names: &[String],
+    found: &[(String, Found)],
+    ties: &[Value],
+    source: &str,
+) -> Result<Vec<(String, String)>, ReplaceError> {
+    let mut accepted = Vec::new();
+    let mut refused = Vec::new();
+    let mut unread = Vec::new();
+    for name in names {
+        if let Some(tie) = ties
+            .iter()
+            .find(|t| t["kind"] == "child" && t["session"] == name.as_str())
+        {
+            refused.push(json!({"name": name, "status": "running", "detail": tie["detail"]}));
+            continue;
+        }
+        // Two registrations can share a name, the earlier one still in the
+        // bucket. Only an earlier one that has finished leaves the name free
+        // to mean the missing one.
+        let what = found
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, f)| f)
+            .min_by_key(|f| match f {
+                Found::Running { .. } => 0,
+                Found::Unreadable(_) => 1,
+                Found::Missing { .. } => 2,
+                Found::Finished => 3,
+            });
+        if let Some(Found::Missing { id }) = what {
+            accepted.push((name.clone(), id.clone()));
+            continue;
+        }
+        if let Some(Found::Unreadable(e)) = what {
+            unread.push(e);
+        }
+        refused.push(refused_name(name, what));
+    }
+    if refused.is_empty() {
+        return Ok(accepted);
+    }
+    let listed: Vec<String> = refused
+        .iter()
+        .map(|r| {
+            format!(
+                "'{}' is {}",
+                r["name"].as_str().unwrap_or_default(),
+                r["status"].as_str().unwrap_or_default().replace('_', " ")
+            )
+        })
+        .collect();
+    // Names that only couldn't be read may yet turn out to be missing.
+    let code = if unread.len() == refused.len() {
+        ReplaceErrorCode::Unreadable
+    } else {
+        ReplaceErrorCode::ChildNotMissing
+    };
+    let mut e = ReplaceError::new(
+        code,
+        format!(
+            "--child-gone takes a child of '{source}' that the bucket has no log for; {}; \
+             nothing was written",
+            listed.join(", ")
+        ),
+    );
+    e.network = unread.iter().all(|u| u.network);
+    e.listed = refused;
+    Err(e)
+}
+
+/// Refuse `replace_unreadable` when every child in `found` is one that can't
+/// be read.
+fn refuse_unread(found: &[(String, Found)], source: &str) -> Result<(), ReplaceError> {
+    let unread: Option<Vec<(&str, &Unread)>> = found
+        .iter()
+        .map(|(name, f)| match f {
+            Found::Unreadable(e) => Some((name.as_str(), e)),
+            _ => None,
+        })
+        .collect();
+    let Some(unread) = unread.filter(|u| !u.is_empty()) else {
+        return Ok(());
+    };
+    let each: Vec<String> = unread
+        .iter()
+        .map(|(name, e)| format!("'{name}': {}", e.why))
+        .collect();
+    let mut e = ReplaceError::new(
+        ReplaceErrorCode::Unreadable,
+        format!(
+            "'{source}' has children that can't be read from the bucket, so whether they're \
+             still running isn't known; nothing was written: {}",
+            each.join("; ")
+        ),
+    );
+    e.network = unread.iter().all(|(_, u)| u.network);
+    Err(e)
+}
+
+/// Add the children in `found` that hold `name` to `ties`, leaving out those
+/// this host's mirror already showed.
+fn add_children(ties: &mut Vec<Value>, found: Vec<(String, Found)>, name: &str) {
+    for (child, found) in found {
+        let (kind, detail) = match found {
+            Found::Finished => continue,
+            Found::Running { state } => (
+                "child",
+                format!("'{child}' runs below '{name}': the bucket has it at '{state}'"),
+            ),
+            Found::Unreadable(e) => (
+                "child",
+                format!("'{child}' is below '{name}' and can't be read: {}", e.why),
+            ),
+            Found::Missing { .. } => (
+                "child_missing",
+                format!(
+                    "'{child}' is registered below '{name}' and the bucket has no log for it: \
+                     it may have been removed, or may still be running on a host that couldn't \
+                     upload it. Check the host that ran it, and anything it started, first; \
+                     only once it's known to have stopped, name it with --child-gone"
+                ),
+            ),
         };
         if !ties
             .iter()
             .any(|t| t["kind"] == "child" && t["session"] == child.as_str())
         {
-            ties.push(tie("child", Some(&child), detail));
+            ties.push(tie(kind, Some(&child), detail));
         }
     }
 }

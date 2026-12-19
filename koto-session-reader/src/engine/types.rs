@@ -1044,6 +1044,11 @@ pub struct SessionAbsorbedEvent {
     /// Under `--restart`, the archived log's SHA-256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_log_sha256: Option<String>,
+    /// The registered children that were missing from the bucket and that
+    /// the caller said have stopped, by name. Additive: left out when empty,
+    /// and an older build ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children_gone: Vec<String>,
 }
 
 /// The payload of a `name_forwarded` line on a name's root log.

@@ -47,7 +47,6 @@ pub(crate) mod session_prune;
 #[cfg(unix)]
 pub(crate) mod session_replace;
 #[cfg(unix)]
-mod session_replace_children;
 pub(crate) mod session_reports;
 pub(crate) mod short_retention;
 mod sink_check;
@@ -1434,8 +1433,13 @@ pub enum SessionCommand {
     /// another run already replaced the same point exits 0 naming the
     /// `winner`.
     ///
-    /// Local backend only in this build: --from and --trust-template are
-    /// refused with `replace_unsupported`.
+    /// Under the cloud backend it also reads every child OLD's log registers
+    /// from the bucket. One with no log there refuses as `child_missing`,
+    /// since it may still be running on a host that couldn't upload it;
+    /// --child-gone says it has stopped.
+    ///
+    /// --from, --trust-template and --child-gone need the cloud backend, and
+    /// refuse `replace_unsupported` under the local one.
     Replace {
         /// The session to replace
         old: String,
@@ -1460,6 +1464,12 @@ pub enum SessionCommand {
         /// Take the compiled template from the bucket (cloud backend only)
         #[arg(long)]
         trust_template: bool,
+
+        /// Say that this child, registered by OLD but missing from the
+        /// bucket, has stopped. Check on the host that ran it first. Repeat
+        /// it for each one (cloud backend only)
+        #[arg(long, value_name = "NAME")]
+        child_gone: Vec<String>,
 
         /// Refuse with `stale_state` unless OLD is at this state
         #[arg(long, value_name = "STATE")]
@@ -3973,6 +3983,7 @@ fn run_command(app: App) -> Result<()> {
                     restart,
                     template,
                     trust_template,
+                    child_gone,
                     expect_state,
                     execution_dir,
                     wait,
@@ -3985,6 +3996,7 @@ fn run_command(app: App) -> Result<()> {
                         restart,
                         template,
                         trust_template,
+                        child_gone,
                         expect_state,
                         execution_dir,
                         wait,

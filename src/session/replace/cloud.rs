@@ -26,8 +26,8 @@
 //! 6. The successor goes up at its place: the name index entry first, then
 //!    every part a listing of the place doesn't already show, then its log,
 //!    create-only and pending.
-//! 7. One listing of N's migration marker, then the floor read, the last
-//!    read before the seal.
+//! 7. One listing of N's migration marker, then the floor read, then one read
+//!    of each child `--child-gone` named, the last reads before the seal.
 //! 8. The seal: N's log as read plus one `session_superseded` line, PUT
 //!    with If-Match E. A 412, or a PUT that failed with no clear answer, is
 //!    settled by reading the log again: this run's own fence means the seal
@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::children::{refused_name, Found, Gone};
 use super::local::{
     build, busy, io_failed, list_rel, lock_name, now, sealed_refusal, staging_name, write, Attempt,
     BuildFrom, Context,
@@ -86,6 +87,8 @@ pub struct CloudOptions {
     pub from: Option<PathBuf>,
     /// `--trust-template`: take the compiled template from the bucket.
     pub trust_template: bool,
+    /// `--child-gone`, sorted and without repeats.
+    pub child_gone: Vec<String>,
 }
 
 /// An attempt record, `<P>/N/replace/<sid>.json`.
@@ -107,6 +110,8 @@ struct Record {
     restart: bool,
     #[serde(default)]
     claim: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    children_gone: Vec<String>,
 }
 
 impl Record {
@@ -211,6 +216,7 @@ fn options_digest(req: &ReplaceRequest, opts: &CloudOptions) -> String {
         "as": req.as_name,
         "from": opts.from,
         "trust_template": opts.trust_template,
+        "child_gone": opts.child_gone,
         "execution_dir": exec,
     });
     crate::session::sync_stamp::sha256_hex(&serde_json::to_vec(&v).unwrap())
@@ -375,7 +381,7 @@ pub fn replace(
             ));
         }
     }
-    (ctx.check)(&cut, Some(&run.src_prefix))?;
+    let gone = (ctx.check)(&cut, Some(&run.src_prefix))?;
 
     // ---- the record, the first write ----
     let resumed_before_seal = resume.is_some();
@@ -403,6 +409,7 @@ pub fn replace(
                 options: run.options.clone(),
                 restart: req.restart,
                 claim: req.as_name.is_some(),
+                children_gone: gone.names(),
             };
             match cloud.replace_put_if(
                 &run.record_key(&sid),
@@ -457,7 +464,9 @@ pub fn replace(
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)
         .map_err(|e| io_failed("copying", false, "the staging directory can't be made", e))?;
-    let result = place_and_seal(&run, &rec, &cut, &listing, &pulled, opts, ctx, &staging);
+    let result = place_and_seal(
+        &run, &rec, &cut, &listing, &pulled, opts, ctx, &gone, &staging,
+    );
     match result {
         Ok(Sealed::Ours { etag, template }) => {
             let outcome = finish(&run, &rec, etag.as_deref(), &staging, Some(&template))?;
@@ -486,6 +495,7 @@ pub fn replace(
                 resumed: false,
                 swept,
                 winner: true,
+                children_gone: Vec::new(),
             })
         }
         Err(failed) => {
@@ -704,6 +714,7 @@ fn place_and_seal(
     pulled: &crate::session::cloud::PulledState,
     opts: &CloudOptions,
     ctx: &Context<'_>,
+    gone: &Gone,
     staging: &Path,
 ) -> Result<Sealed, Box<(ReplaceError, bool)>> {
     let cloud = run.cloud;
@@ -807,6 +818,7 @@ fn place_and_seal(
         place: rec.place.clone(),
         root: json!({"prefix": run.src_prefix, "name": run.name}),
         copy_fault: false,
+        children_gone: rec.children_gone.clone(),
     };
     let built = build(run.req, cut, &attempt, staging, ctx, &from).map_err(dead)?;
     let _ = std::fs::remove_dir_all(&source_dir);
@@ -1001,6 +1013,7 @@ fn place_and_seal(
     }
 
     pause("seal");
+    still_gone(run, gone)?;
     let mut sealed = pulled.bytes().to_vec();
     if !sealed.ends_with(b"\n") {
         sealed.push(b'\n');
@@ -1082,6 +1095,36 @@ fn place_and_seal(
             .stage("sealing"),
         )),
     }
+}
+
+/// Read the children the caller said have stopped once more, so one that
+/// uploaded its log since the check refuses. An upload another host still
+/// owes can't be seen, so this narrows the window and doesn't close it.
+fn still_gone(run: &Run<'_>, gone: &Gone) -> Result<(), Box<(ReplaceError, bool)>> {
+    let Some((name, found)) = gone.back(run.cloud) else {
+        return Ok(());
+    };
+    if let Found::Unreadable(e) = found {
+        let mut refusal = unreadable(format!(
+            "'{name}', which --child-gone names, can't be read from the bucket again, so \
+             whether it's still missing isn't known: {}; nothing was sealed",
+            e.why
+        ))
+        .stage("sealing");
+        refusal.network = e.network;
+        return Err(Box::new((refusal, true)));
+    }
+    let mut refusal = ReplaceError::new(
+        ReplaceErrorCode::ChildNotMissing,
+        format!(
+            "'{name}', which --child-gone names, reached the bucket while '{}' was being \
+             copied; nothing was sealed",
+            run.name
+        ),
+    )
+    .stage("sealing");
+    refusal.listed = vec![refused_name(&name, Some(&found))];
+    Err(Box::new((refusal, false)))
 }
 
 fn floor_unmet(run: &Run<'_>, why: String) -> ReplaceError {
@@ -1418,6 +1461,7 @@ fn finish(
         resumed: false,
         swept: 0,
         winner: false,
+        children_gone: rec.children_gone.clone(),
     })
 }
 
