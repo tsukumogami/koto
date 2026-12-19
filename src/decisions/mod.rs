@@ -36,6 +36,7 @@ pub mod attempts;
 pub mod attest;
 pub mod body;
 pub mod chain;
+pub mod children;
 pub mod decider;
 pub mod fleet;
 pub mod gate_pass;
@@ -251,6 +252,14 @@ mod tests {
         assert!(is_write_once_key("koto/decisions/000000000001"));
         assert!(!is_decision_area_key("koto/superseded-by"));
         assert!(!is_write_once_key("koto/superseded-carry-complete"));
+        assert!(!is_write_once_key("koto/links/held-by/a"));
+    }
+
+    #[test]
+    fn write_once_key_covers_children_area() {
+        assert!(is_write_once_key("koto/children/x/y/z/000000000001"));
+        assert!(is_write_once_key("Koto/CHILDREN/x/y/z/000000000001"));
+        assert!(!is_decision_area_key("koto/children/x/y/z/000000000001"));
         assert!(!is_write_once_key("koto/links/held-by/a"));
     }
 

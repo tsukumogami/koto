@@ -283,7 +283,7 @@ pub fn write(
     session: &str,
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, &Area::Decisions, build, None)
+    write_area(backend, session, &Area::Decisions, build, None, None)
 }
 
 /// [`write`] into `area`: `koto/decisions/`, or a reversal's
@@ -294,7 +294,7 @@ pub fn write_in(
     area: &Area,
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, area, build, None)
+    write_area(backend, session, area, build, None, None)
 }
 
 /// [`write_in`], with `commit` run once the body is built and size-checked,
@@ -306,7 +306,7 @@ pub fn write_in_with(
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
     commit: Commit<'_>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, area, build, Some(commit))
+    write_area(backend, session, area, build, Some(commit), None)
 }
 
 /// A step [`write_with`] runs inside the critical section once the body is
@@ -339,17 +339,40 @@ pub fn write_with(
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
     commit: Option<Commit<'_>>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, &Area::Decisions, build, commit)
+    write_area(backend, session, &Area::Decisions, build, commit, None)
+}
+
+/// [`write`], with `content`, the question content written with the record
+/// (an escalation's `koto/packets/<id>`), carried in the record's copy.
+pub fn write_carrying(
+    backend: &Backend,
+    session: &str,
+    content: Option<&[u8]>,
+    build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
+) -> Result<DecisionBody, DecisionError> {
+    write_area(backend, session, &Area::Decisions, build, None, content)
 }
 
 /// The one writer behind [`write`], [`write_in`] and [`write_with`].
+///
+/// When some live session is responsible for `session`, every record also
+/// gets a copy in that session's `ctx/koto/children/`
+/// (DESIGN-teardown-handoff.md, Decision 1), in this order: the copy is
+/// built and checked against its caps before anything is written, spooled
+/// and synced, then the commit step (the event append) runs, then the
+/// record is published, and once the lock is released the copy is put and
+/// its spool removed. A crash at any point after the spool leaves the copy
+/// owed, and the next write retries it, under the lock and after repair. A
+/// record that needs a copy while an earlier one is still owed is refused.
 fn write_area(
     backend: &Backend,
     session: &str,
     area: &Area,
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
     mut commit: Option<Commit<'_>>,
+    content: Option<&[u8]>,
 ) -> Result<DecisionBody, DecisionError> {
+    use super::children;
     if let Area::Aimed(target) = area {
         if !is_target_id(target) {
             return Err(DecisionError::invalid(
@@ -358,8 +381,27 @@ fn write_area(
             ));
         }
     }
-    under_session_lock(backend, session, || {
+    let (body, prepared) = under_session_lock(backend, session, || {
         repair_locked(backend, session)?;
+        let owed = match children::session_id_of(backend, session) {
+            Ok(sid) => children::retry_spooled(backend, session, &sid),
+            Err(_) => Vec::new(),
+        };
+        let receiving = match children::receiving_session(backend, session) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(Err(DecisionError::new(
+                    children::codes::COPY_UNRESOLVED,
+                    format!(
+                        "nothing was written in '{session}': the session responsible for it \
+                         can't be read, so its decision copy can't be placed: {e}"
+                    ),
+                )))
+            }
+        };
+        if receiving.is_some() && !owed.is_empty() {
+            return Ok(Err(children::owed_error(session, &owed)));
+        }
         let listing = list(backend, session);
         if let Some(problem) = &listing.problem {
             return Ok(Err(DecisionError::new(
@@ -392,6 +434,19 @@ fn write_area(
                 format!("the decision body is larger than {MAX_BODY_BYTES} bytes"),
             )));
         }
+        let prepared = match &receiving {
+            Some(r) => match children::prepare(backend, session, area, &body, &bytes, content, r) {
+                Ok(p) => Some(p),
+                Err(e) => return Ok(Err(e)),
+            },
+            None => None,
+        };
+        if let Some(p) = &prepared {
+            if let Err(e) = children::spool_prepared(backend, session, p) {
+                return Ok(Err(e));
+            }
+            crash_at("after-spool");
+        }
         if let Some(commit) = commit.as_mut() {
             if let Err(e) = commit(&body) {
                 return Ok(Err(e));
@@ -399,8 +454,20 @@ fn write_area(
             crash_at("after-event");
         }
         let key = area.key(&id);
-        Ok(publish_both(backend, session, &key, &bytes)?.map(|()| body))
-    })
+        Ok(publish_both(backend, session, &key, &bytes)?.map(|()| (body, prepared)))
+    })?;
+    if let Some(p) = prepared {
+        crash_at("after-publish");
+        if let Err(e) = children::send_after_lock(backend, &p) {
+            eprintln!(
+                "warning: decision {} is recorded, but its copy at {} isn't put yet ({e}); \
+                 the next decision command in '{session}' retries it",
+                body.id,
+                p.target.key()
+            );
+        }
+    }
+    Ok(body)
 }
 
 /// Run `f` under `session`'s manifest lock, the lock every decision and

@@ -383,7 +383,9 @@ pub enum PointerWrite {
     Written { key: String },
     /// A pointer was already at `key`; it was left unchanged.
     Present { key: String },
-    /// The backend keeps no bucket, so there is no tree to write to.
+    /// The backend keeps no bucket, so there is no tree to write to. No
+    /// backend returns it now: the local backend writes the pointer into the
+    /// dispatcher's local `ctx/` ([`local_store_prefix`]).
     NoBucket,
     /// The anchor's record names no dispatcher.
     NoDispatcher,
@@ -429,10 +431,97 @@ pub fn write_pointer(backend: &Backend, anchor: &str) -> PointerWrite {
     outcome
 }
 
+/// The workspace prefix every key of a session in the local store `local`
+/// is built under: the prefix of the store's sessions directory
+/// ([`crate::session::local::prefix_for_workspace`]), 16 lowercase hex.
+///
+/// Under the local backend every session lives in one store, so one prefix
+/// names them all. The children pointer and a child's decision copy are
+/// built with it, so a reader rebuilds the pointer key from a copy key's own
+/// segments. `None` when the directory's path isn't absolute.
+pub fn local_store_prefix(local: &crate::session::local::LocalBackend) -> Option<String> {
+    crate::session::local::prefix_for_workspace(local.base_dir())
+        .ok()
+        .filter(|p| is_workspace_prefix(p))
+}
+
+/// The children pointer body for the anchor whose session id is `sid`.
+fn pointer_bytes(sid: &str) -> Result<Vec<u8>, String> {
+    let body = PointerBody {
+        v: POINTER_VERSION,
+        holder_session_id: sid.to_string(),
+        machine: crate::session::version::machine_name(),
+        at: crate::engine::types::now_iso8601(),
+    };
+    serde_json::to_vec(&body).map_err(|e| e.to_string())
+}
+
+/// [`write_pointer`] under the local backend: the pointer goes into the
+/// dispatcher's own `ctx/` on this host, at the key the bucket would hold
+/// it under (`koto/dispatched/<prefix>/<anchor>`), create-only. Both
+/// prefixes are the store's ([`local_store_prefix`]).
+fn try_write_local_pointer(
+    local: &crate::session::local::LocalBackend,
+    anchor: &str,
+) -> PointerWrite {
+    let failed = |key: Option<String>, reason: String| PointerWrite::Failed { key, reason };
+    let (header, events) = match local.read_events_local(anchor) {
+        Ok(read) => read,
+        Err(e) => return failed(None, format!("reading '{anchor}' failed: {e:#}")),
+    };
+    let Some(record) = current(&events) else {
+        return PointerWrite::NoDispatcher;
+    };
+    let Some(own) = local_store_prefix(local) else {
+        return failed(
+            None,
+            "the pointer can't be built: the local store's prefix doesn't check out".to_string(),
+        );
+    };
+    let Some(key) = pointer_key(&own, &record.name, &own, anchor) else {
+        return failed(
+            None,
+            format!(
+                "the pointer for '{anchor}' can't be built: a prefix or a name doesn't check out"
+            ),
+        );
+    };
+    if !local.exists(&record.name) {
+        return failed(
+            Some(key),
+            format!(
+                "the dispatcher '{}' isn't in this host's store",
+                shown(&record.name)
+            ),
+        );
+    }
+    let bytes = match pointer_bytes(&header.session_id) {
+        Ok(b) => b,
+        Err(e) => return failed(Some(key), e),
+    };
+    let relative = format!("{DISPATCHED_AREA}/{own}/{anchor}");
+    let session_dir = SessionBackend::session_dir(local, &record.name);
+    let ctx = local.ctx_path(&record.name);
+    if let Err(e) = std::fs::create_dir(&ctx) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return failed(
+                Some(key),
+                format!("creating the dispatcher's context failed: {e}"),
+            );
+        }
+    }
+    match crate::decisions::store::publish_create_only(&session_dir, &ctx, &relative, &bytes) {
+        Ok(true) => PointerWrite::Written { key },
+        Ok(false) => PointerWrite::Present { key },
+        Err(e) => failed(Some(key), format!("{e:#}")),
+    }
+}
+
 /// [`write_pointer`] without the owed mark.
 fn try_write_pointer(backend: &Backend, anchor: &str) -> PointerWrite {
-    let Backend::Cloud(cloud) = backend else {
-        return PointerWrite::NoBucket;
+    let cloud = match backend {
+        Backend::Cloud(cloud) => cloud,
+        Backend::Local(local) => return try_write_local_pointer(local, anchor),
     };
     let failed = |key: Option<String>, reason: String| PointerWrite::Failed { key, reason };
     let (header, events) = match backend.read_events_local(anchor) {
@@ -451,15 +540,9 @@ fn try_write_pointer(backend: &Backend, anchor: &str) -> PointerWrite {
             ),
         );
     };
-    let body = PointerBody {
-        v: POINTER_VERSION,
-        holder_session_id: header.session_id.clone(),
-        machine: crate::session::version::machine_name(),
-        at: crate::engine::types::now_iso8601(),
-    };
-    let bytes = match serde_json::to_vec(&body) {
+    let bytes = match pointer_bytes(&header.session_id) {
         Ok(b) => b,
-        Err(e) => return failed(Some(key), e.to_string()),
+        Err(e) => return failed(Some(key), e),
     };
     match cloud.fleet_create_checked(&key, &bytes) {
         Ok(true) => PointerWrite::Written { key },

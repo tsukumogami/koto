@@ -815,7 +815,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
     // A reversal entered through this session may have lost since (R19).
     standing::settle(backend, name);
     let written_by = crate::decisions::route::writer_anchor(backend, name);
-    let written = store::write(backend, name, |id| {
+    let written = store::write_carrying(backend, name, need_content.as_deref(), |id| {
         Ok(DecisionBody {
             v: FORMAT_VERSION,
             id: id.to_string(),

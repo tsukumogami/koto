@@ -79,6 +79,9 @@ pub struct Seen {
     pub held_by: Vec<Place>,
     /// An anchor that closed, or a workflow that was cancelled.
     pub ended: bool,
+    /// The session id its state file's header carries; empty when a test's
+    /// reads give none.
+    pub session_id: String,
 }
 
 impl Seen {
@@ -461,6 +464,7 @@ impl<'a> StoreReads<'a> {
         let kind = header.session_kind();
         let mut seen = Seen {
             kind,
+            session_id: header.session_id.clone(),
             ..Seen::default()
         };
         if kind == SessionKind::Anchor {
@@ -519,6 +523,7 @@ impl<'a> StoreReads<'a> {
         let kind = header.session_kind();
         let mut seen = Seen {
             kind,
+            session_id: header.session_id.clone(),
             ..Seen::default()
         };
         if kind == SessionKind::Anchor {
