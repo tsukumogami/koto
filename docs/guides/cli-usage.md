@@ -1262,7 +1262,7 @@ Every refusal prints nothing on stdout and one JSON object on stderr, `{"error":
 Changes a session's settings: its intent, the directory its commands run in, or the environment they run with.
 
 ```bash
-koto session update <name> [--intent <text>] [--execution-dir <dir>] [--refresh-environment]
+koto session update <name> [--intent <text>] [--execution-dir <dir> [--children]] [--refresh-environment]
 ```
 
 Give at least one of the flags; with none, clap refuses the command with exit 2. `--intent` appends an `intent_updated` event, replacing the last description. `--execution-dir` is for a checkout that moved, or a session whose directory was deleted.
@@ -1270,10 +1270,12 @@ Give at least one of the flags; with none, clap refuses the command with exit 2.
 The directory change is a setting, not a move. The session keeps its id, its name and its place in the bucket, and no later write from any directory is refused because the directory changed. The new directory must exist and be a directory, and it's stored canonical; one that names nothing or names a file is refused on stderr, exit 1, with nothing written. The old directory needn't exist, so you can point a session at its new checkout from any directory. An `execution_dir_changed` event records `from` (absent when the session recorded none) and `to`, and it's written before the header's `execution_dir`, so a crash between the two leaves a visible record of the change; running the update again finishes it. `origin.anchor` doesn't change: it names where the session was created, not where it runs.
 
 ```json
-{"name":"deploy","updated":true,"execution_dir":{"from":"/home/dev/repo","to":"/home/dev/work/repo","changed":true}}
+{"name":"deploy","updated":true,"execution_dir":{"from":"/home/dev/repo","to":"/home/dev/work/repo","changed":true,"left":["deploy.build"]}}
 ```
 
 `execution_dir` appears only when `--execution-dir` was given. Setting the directory the session already has appends nothing and prints `"changed": false`.
+
+`left` names the session's live children (those not in a terminal state) whose directory isn't the new one, sorted: the ones the change leaves running where they were. It's an empty array when there are none. Pass `--children` to change theirs too. Each gets its own `execution_dir_changed` event, and under the cloud backend its own home pointer. They're listed under `children`, each as `{"name", "from", "to", "changed"}`, and `left` is then empty. Only direct children count: a grandchild is neither changed nor named, and a terminal child is left as it was. `--children` needs `--execution-dir` (exit 2 otherwise). A carried child with a `background: true` run in flight refuses the whole update, as the parent's own run does, before anything is written.
 
 A `background: true` run of the session still in flight refuses the directory change with `background_run_in_flight`, exit 2, and the body adds `run_id`; let the run finish, or cancel it, then run the update again. A tick in progress is waited for, within the same bound one tick waits for another; past it the update refuses with `concurrent_access`, exit 1, having written nothing. An unknown session name exits 1 on stderr.
 
