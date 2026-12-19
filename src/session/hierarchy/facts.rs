@@ -30,8 +30,9 @@ const MAX_HEADER_BYTES: u64 = 256 * 1024;
 /// The largest `chain/parent` value read; a session name is far shorter.
 const MAX_CHAIN_PARENT_BYTES: u64 = 1024;
 
-/// How deep the walk under `ctx/koto/` goes. The reserved area is
-/// `koto/links/<kind>/<peer>` at its deepest.
+/// How deep the walk under `ctx/koto/` goes. A delivery link
+/// (`koto/child-links/<child-prefix>/<child>/<child session id>`) is the
+/// deepest key it meets; the deeper `koto/children/` is never walked.
 const MAX_KOTO_DEPTH: usize = 4;
 
 /// One link a session holds, as the graph uses it.

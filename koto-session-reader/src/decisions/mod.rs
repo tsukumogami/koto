@@ -93,12 +93,14 @@ pub fn is_decision_area_key(key: &str) -> bool {
 /// Whether `key` is one no writer may change or remove through a context
 /// store, koto's own included: a key in a decision area
 /// ([`is_decision_area_key`]), the children area
-/// ([`is_children_area_key`]), the adopted-history area
+/// ([`is_children_area_key`]), the child-links area
+/// ([`is_child_links_key`]), the adopted-history area
 /// ([`is_adopted_area_key`]) or the supersede marker
 /// ([`marker::is_marker_key`]), each compared case-insensitively.
 pub fn is_write_once_key(key: &str) -> bool {
     is_decision_area_key(key)
         || is_children_area_key(key)
+        || is_child_links_key(key)
         || is_adopted_area_key(key)
         || marker::is_marker_key(key)
 }
@@ -119,6 +121,17 @@ pub fn is_children_area_key(key: &str) -> bool {
     let first = parts.next().unwrap_or("");
     let second = parts.next().unwrap_or("");
     first.eq_ignore_ascii_case("koto") && second.eq_ignore_ascii_case("children")
+}
+
+/// Whether `key` lies in the reserved area a child's delivery links land
+/// in, `koto/child-links/`, compared case-insensitively. A link is written
+/// once for one child session and never changed, so a pull may not replace
+/// one either.
+pub fn is_child_links_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    first.eq_ignore_ascii_case("koto") && second.eq_ignore_ascii_case("child-links")
 }
 
 /// Whether `id` is a decision id: exactly [`ID_WIDTH`] ASCII digits.
@@ -230,6 +243,15 @@ mod write_once_tests {
         assert!(!is_write_once_key("koto/links/held-by/a"));
         assert!(!is_write_once_key("koto/childrenx/a"));
         assert!(!is_write_once_key("notes/koto/children/a"));
+    }
+
+    #[test]
+    fn is_write_once_key_covers_child_links_area() {
+        assert!(is_child_links_key("koto/child-links/p/cp/s-1"));
+        assert!(is_write_once_key("koto/child-links/p/cp/s-1"));
+        assert!(is_write_once_key("KOTO/Child-Links/p/cp/s-1"));
+        assert!(!is_write_once_key("koto/child-linksx/a"));
+        assert!(!is_write_once_key("notes/koto/child-links/a"));
     }
 
     #[test]
