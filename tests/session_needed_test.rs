@@ -11,6 +11,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/continues_fixture.rs"]
+mod continues_fixture;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -113,6 +115,12 @@ impl Env {
         cmd
     }
 
+    /// Record that `succ` continues `pred` without fencing `pred`, as an
+    /// older koto's `--continues` alone did.
+    fn link(&self, succ: &str, pred: &str) {
+        continues_fixture::link_unfenced(&self.sessions(), succ, pred);
+    }
+
     fn sessions(&self) -> PathBuf {
         self.koto_home.join("sessions")
     }
@@ -179,7 +187,14 @@ impl Env {
         let code = out.status.code().expect("exit code");
         let text = if code == 2 { out.stderr } else { out.stdout };
         let text = String::from_utf8(text).unwrap();
-        let line = text.trim_end_matches('\n');
+        // With no path index the call also prints a notice on stderr, ahead
+        // of the answer, which is the last line.
+        let text = text.trim_end_matches('\n');
+        let line = if code == 2 {
+            text.lines().last().unwrap_or("")
+        } else {
+            text
+        };
         assert!(!line.contains('\n'), "more than one line: {text:?}");
         assert!(line.len() <= 200, "line longer than 200 bytes: {line:?}");
         (code, line.to_string())
@@ -276,7 +291,9 @@ fn a_running_session_needs_its_path_until_continued_elsewhere() {
     assert!(line.contains("v1"), "{line}");
     assert!(line.contains("unfinished"), "{line}");
 
-    env.init("v2", &other, &["--continues", "v1"]);
+    env.init("v2", &other, &[]);
+
+    env.link("v2", "v1");
     assert_eq!(env.needed(&repo).0, 0);
 }
 
@@ -303,8 +320,10 @@ fn a_later_member_outside_the_path_releases_the_whole_lineage_under_it() {
     let sub = env.dir("repo/sub");
     let elsewhere = env.dir("elsewhere");
     env.init("v1", &repo, &[]);
-    env.init("v2", &sub, &["--continues", "v1"]);
-    env.init("v3", &elsewhere, &["--continues", "v2"]);
+    env.init("v2", &sub, &[]);
+    env.link("v2", "v1");
+    env.init("v3", &elsewhere, &[]);
+    env.link("v3", "v2");
     assert_eq!(env.needed(&repo).0, 0);
 }
 
@@ -314,8 +333,10 @@ fn a_running_last_member_under_the_path_keeps_it() {
     let repo = env.dir("repo");
     let sub = env.dir("repo/sub");
     env.init("v1", &repo, &[]);
-    env.init("v2", &repo, &["--continues", "v1"]);
-    env.init("v3", &sub, &["--continues", "v2"]);
+    env.init("v2", &repo, &[]);
+    env.link("v2", "v1");
+    env.init("v3", &sub, &[]);
+    env.link("v3", "v2");
     let (code, line) = env.needed(&repo);
     assert_eq!(code, 1, "{line}");
     // The session whose name sorts first is named, with the count of others.
@@ -332,7 +353,8 @@ fn a_successor_with_no_recorded_anchor_releases_nothing() {
     let repo = env.dir("repo");
     let elsewhere = env.dir("elsewhere");
     env.init("v1", &repo, &[]);
-    env.init("v2", &elsewhere, &["--continues", "v1"]);
+    env.init("v2", &elsewhere, &[]);
+    env.link("v2", "v1");
     assert_eq!(env.needed(&repo).0, 0);
 
     env.drop_anchor("v2");
@@ -347,7 +369,8 @@ fn a_terminal_successor_outside_the_path_still_releases_it() {
     let repo = env.dir("repo");
     let elsewhere = env.dir("elsewhere");
     env.init("v1", &repo, &[]);
-    env.init("v2", &elsewhere, &["--continues", "v1"]);
+    env.init("v2", &elsewhere, &[]);
+    env.link("v2", "v1");
     env.finish("v2", &elsewhere);
     assert_eq!(env.needed(&repo).0, 0);
 }
@@ -445,7 +468,8 @@ fn the_verb_writes_nothing_even_over_an_unreadable_session() {
     let repo = env.dir("repo");
     let elsewhere = env.dir("elsewhere");
     env.init("v1", &repo, &[]);
-    env.init("v2", &elsewhere, &["--continues", "v1"]);
+    env.init("v2", &elsewhere, &[]);
+    env.link("v2", "v1");
     env.init("broken", &repo, &[]);
     env.init("done", &repo, &[]);
     env.finish("done", &repo);
@@ -486,7 +510,8 @@ fn an_unreadable_continues_relation_keeps_its_unreadable_half_and_drops_is_runni
     let repo = env.dir("repo");
     let elsewhere = env.dir("elsewhere");
     env.init("v1", &repo, &[]);
-    env.init("v2", &elsewhere, &["--continues", "v1"]);
+    env.init("v2", &elsewhere, &[]);
+    env.link("v2", "v1");
     assert_eq!(env.needed(&repo).0, 0);
 
     env.garble_link("v2", "v1");
@@ -537,7 +562,8 @@ fn every_unreadable_case_answers_the_same_under_owner_ended() {
     let env = Env::new();
     let repo = env.dir("repo");
     env.init("v1", &repo, &[]);
-    env.init("v2", &env.dir("elsewhere"), &["--continues", "v1"]);
+    env.init("v2", &env.dir("elsewhere"), &[]);
+    env.link("v2", "v1");
     env.garble_link("v2", "v1");
     same(&env, &repo, 1);
     assert!(env.needed(&repo).1.contains("is unreadable"));
@@ -588,7 +614,8 @@ fn terminal_and_continued_elsewhere_runs_answer_the_same_under_owner_ended() {
     env.init("cancelled", &gone, &[]);
     env.cancel("cancelled");
     env.init("v1", &moved, &[]);
-    env.init("v2", &elsewhere, &["--continues", "v1"]);
+    env.init("v2", &elsewhere, &[]);
+    env.link("v2", "v1");
 
     for path in [&done, &gone, &moved] {
         let plain = env.needed(path);
@@ -603,7 +630,8 @@ fn the_owner_ended_flag_writes_nothing() {
     let repo = env.dir("repo");
     let elsewhere = env.dir("elsewhere");
     env.init("v1", &repo, &[]);
-    env.init("v2", &elsewhere, &["--continues", "v1"]);
+    env.init("v2", &elsewhere, &[]);
+    env.link("v2", "v1");
     env.init("running", &repo, &[]);
     env.init("broken", &repo, &[]);
     env.init("done", &repo, &[]);

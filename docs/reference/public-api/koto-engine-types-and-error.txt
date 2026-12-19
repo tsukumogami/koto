@@ -356,6 +356,9 @@ koto::engine::types::EventPayload::DocSectionRecorded::0: field: DocSectionRecor
 koto::engine::types::EventPayload::EnvironmentAdopted: variant struct
 koto::engine::types::EventPayload::EnvironmentAdopted::dropped: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<String>
 koto::engine::types::EventPayload::EnvironmentAdopted::environment: field: CommandEnvironment
+koto::engine::types::EventPayload::EnvironmentRefreshed: variant struct
+koto::engine::types::EventPayload::EnvironmentRefreshed::changed: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<String>
+koto::engine::types::EventPayload::EnvironmentRefreshed::dropped: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<String>
 koto::engine::types::EventPayload::EnvironmentRerecorded: variant tuple
 koto::engine::types::EventPayload::EnvironmentRerecorded::0: field: EnvironmentRerecorded
 koto::engine::types::EventPayload::EvidenceSubmitted: variant struct
@@ -371,6 +374,9 @@ koto::engine::types::EventPayload::ExecutionAnchorRebound::from: #[serde(default
 koto::engine::types::EventPayload::ExecutionAnchorRebound::to: field: std::path::PathBuf
 koto::engine::types::EventPayload::ExecutionAnchorReboundWhole: variant tuple
 koto::engine::types::EventPayload::ExecutionAnchorReboundWhole::0: field: WholeRebound
+koto::engine::types::EventPayload::ExecutionDirChanged: variant struct
+koto::engine::types::EventPayload::ExecutionDirChanged::from: #[serde(default, skip_serializing_if = "Option::is_none")] field: Option<std::path::PathBuf>
+koto::engine::types::EventPayload::ExecutionDirChanged::to: field: std::path::PathBuf
 koto::engine::types::EventPayload::FindingDisputed: variant tuple
 koto::engine::types::EventPayload::FindingDisputed::0: field: FindingDispute
 koto::engine::types::EventPayload::GateEvaluated: variant struct
@@ -814,11 +820,8 @@ koto::engine::types::SessionOrigin: impl Serialize
 koto::engine::types::SessionOrigin: impl StructuralPartialEq
 koto::engine::types::SessionOrigin: struct plain
 koto::engine::types::SessionOrigin::anchor: field: std::path::PathBuf
-koto::engine::types::SessionOrigin::anchor_epoch: #[serde(default, skip_serializing_if = "is_zero_u64")] field: u64
-koto::engine::types::SessionOrigin::retired_anchors: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<std::path::PathBuf>
+koto::engine::types::SessionOrigin::pointers: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<String>
 koto::engine::types::SessionOrigin::store: field: SessionStoreIdentity
-koto::engine::types::SessionOrigin::whole_epoch: #[serde(default, skip_serializing_if = "is_zero_u64")] field: u64
-koto::engine::types::SessionOrigin::whole_parts_owed: #[serde(default, skip_serializing_if = "is_false")] field: bool
 koto::engine::types::SessionStoreIdentity: impl Clone
 koto::engine::types::SessionStoreIdentity: impl Debug
 koto::engine::types::SessionStoreIdentity: impl Deserialize<'de>

@@ -228,8 +228,24 @@ fn every_creation_form_records() {
     );
 
     assert!(
-        env.run(&[], &["session", "start", "started", "--parent", "plain"])
-            .success
+        env.run(
+            &[],
+            &[
+                "session",
+                "start",
+                "started",
+                "--parent",
+                "plain",
+                "--needs-agent",
+                "--role",
+                "worker",
+                "--template",
+                "work-on",
+                "--inputs",
+                "{}"
+            ]
+        )
+        .success
     );
 
     for name in ["plain", "varsfile", "replace", "inline", "started"] {
@@ -315,7 +331,23 @@ fn credential_markers_never_reach_the_session_directory() {
                 &markers,
                 &["init", &name, "--template", &tpl, "--replace-terminal"],
             ),
-            "started" => env.run(&markers, &["session", "start", &name, "--parent", "wf0"]),
+            "started" => env.run(
+                &markers,
+                &[
+                    "session",
+                    "start",
+                    &name,
+                    "--parent",
+                    "wf0",
+                    "--needs-agent",
+                    "--role",
+                    "worker",
+                    "--template",
+                    "work-on",
+                    "--inputs",
+                    "{}",
+                ],
+            ),
             _ => env.run(&markers, &["init", &name, "--template", &tpl]),
         };
         assert!(r.success, "{form}: {}", r.stderr);
@@ -445,7 +477,20 @@ fn a_parent_child_copies_the_parent_record_from_any_process() {
     );
     let r = env.run(
         &[("PATH", &other_path)],
-        &["session", "start", "p.started", "--parent", "p"],
+        &[
+            "session",
+            "start",
+            "p.started",
+            "--parent",
+            "p",
+            "--needs-agent",
+            "--role",
+            "worker",
+            "--template",
+            "work-on",
+            "--inputs",
+            "{}",
+        ],
     );
     assert!(r.success, "{}", r.stderr);
 
@@ -488,7 +533,20 @@ fn a_child_of_an_unrecorded_parent_records_from_its_own_process() {
     );
     let r = env.run(
         &[("PATH", &child_path_with_relative)],
-        &["session", "start", "old.started", "--parent", "old"],
+        &[
+            "session",
+            "start",
+            "old.started",
+            "--parent",
+            "old",
+            "--needs-agent",
+            "--role",
+            "worker",
+            "--template",
+            "work-on",
+            "--inputs",
+            "{}",
+        ],
     );
     assert!(r.success, "{}", r.stderr);
     for child in ["old.kid", "old.started"] {
@@ -499,7 +557,7 @@ fn a_child_of_an_unrecorded_parent_records_from_its_own_process() {
 }
 
 #[test]
-fn rebind_leaves_the_record_unchanged() {
+fn a_directory_change_leaves_the_record_unchanged() {
     let env = Env::new();
     let tpl = env.template("simple.md", SIMPLE);
     assert!(env.run(&[], &["init", "wf", "--template", &tpl]).success);
@@ -510,9 +568,9 @@ fn rebind_leaves_the_record_unchanged() {
         &[],
         &[
             "session",
-            "rebind",
+            "update",
             "wf",
-            "--to",
+            "--execution-dir",
             elsewhere.to_str().unwrap(),
         ],
     );

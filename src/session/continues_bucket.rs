@@ -228,6 +228,10 @@ pub struct CtxListing {
     pub continues: Vec<(String, u64)>,
     /// The session holds `koto/imported-from`: it is an import's copy.
     pub imported_from: bool,
+    /// An object lies under `koto/children/`: the session holds copies of
+    /// its children's decisions, as `SessionFacts::holds_child_copies` says
+    /// of the local files.
+    pub holds_child_copies: bool,
 }
 
 impl CtxListing {
@@ -236,6 +240,7 @@ impl CtxListing {
         let ctx = format!("{session_prefix}ctx/");
         let pin_under = format!("{PIN_KEY}/");
         let continues = crate::session::links::continues_prefix();
+        let children = format!("{}/", crate::decisions::children::AREA);
         let mut out = CtxListing::default();
         for obj in objects {
             let Some(key) = obj.key.strip_prefix(&ctx) else {
@@ -258,6 +263,8 @@ impl CtxListing {
                 }
             } else if key == crate::session::hierarchy::IMPORTED_FROM_KEY {
                 out.imported_from = true;
+            } else if key.starts_with(&children) {
+                out.holds_child_copies = true;
             }
         }
         out.pointers.sort();
@@ -1096,7 +1103,7 @@ fn standing_from_bytes(
     };
     let (status, stopped_at) = status_of(&events, terminal.contains(&state));
     match status {
-        SessionStatus::Terminal | SessionStatus::Cancelled => {
+        SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced => {
             match stopped_at
                 .as_deref()
                 .and_then(crate::engine::wake::parse_rfc3339_millis)
@@ -1163,6 +1170,8 @@ fn shown(name: &str) -> String {
 
 /// What the bucket says keeps `pred` through the continues relation:
 /// later members the bucket holds, which this host may never have pulled.
+/// When those don't keep it, also the open copies of removed children's
+/// items the bucket holds for it, each child looked up with one HEAD.
 /// Empty under the local backend, which makes no request.
 pub fn bucket_keepers(backend: &dyn SessionBackend, pred: &str, clock: &Clock) -> RelationVerdict {
     match backend.as_cloud() {

@@ -12,6 +12,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/continues_fixture.rs"]
+mod continues_fixture;
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
 #[path = "support/koto_command.rs"]
@@ -263,12 +265,13 @@ impl World {
         run(into, &args)
     }
 
-    /// v1 then v2 continuing it in W1 on host 1, both finished, the
+    /// v1 finished, then v2 continuing it (`koto init --continues
+    /// --supersede`, which fences v1) in W1 on host 1 and finished too, the
     /// retention waited out; host 2 has the template compiled.
     fn chain(&self) {
         self.init(&self.a, "v1", &[]);
-        self.init(&self.a, "v2", &["--continues", "v1"]);
         self.done(&self.a, "v1");
+        self.init(&self.a, "v2", &["--continues", "v1", "--supersede"]);
         self.done(&self.a, "v2");
         self.compile(&self.b);
         settle();
@@ -438,9 +441,13 @@ fn import_records_the_relation_with_its_back_reference_before_the_push_and_the_m
     w.s3.clear_requests();
     let r = w.import(&w.b, "v2", &w.a, &[]);
     assert!(r.ok(), "import: {}", r.describe());
-    // The source's relation naming v1 wasn't carried, so nothing came
-    // across but what the import wrote itself.
-    assert_eq!(r.json["keys"], 0, "{}", r.describe());
+    // The source's relation naming v1 wasn't carried: the one key that
+    // came across is the carry-complete marker its `init --supersede`
+    // wrote, and everything else is what the import wrote itself.
+    assert_eq!(r.json["keys"], 1, "{}", r.describe());
+    assert!(w.b.manifest("v2")["keys"]
+        .get("koto/superseded-carry-complete")
+        .is_some());
 
     // The copy's only relation names the source with every field.
     let copy_id = header_id(&w.b, "v2");
@@ -611,7 +618,8 @@ fn a_rerun_adds_a_missing_relation_and_refuses_one_naming_another_session() {
     // A copy whose relation names another session: exit 2, nothing changed.
     w.strip_relation(&w.b, "v2", "v2");
     w.init(&w.b, "other", &[]);
-    ok(&w.b, &["session", "link", "v2", "--continues", "other"]);
+    let store = w.b.session_dir("v2").parent().unwrap().to_path_buf();
+    continues_fixture::link_unfenced(&store, "v2", "other");
     let copy_prefix = format!("{}/v2/", w.b.prefix());
     let local_before = dir_files(&w.b.session_dir("v2"));
     let bucket_before = w.objects(&copy_prefix);
@@ -662,18 +670,8 @@ fn migrated_from_keeps_the_source_while_the_copy_runs_and_removes_it_once_releas
         assert!(names(&r.json, "remove").is_empty());
     }
 
-    // --source-retired is accepted, reported ignored, and changes nothing.
-    let r = w.migrated_from(&w.b, &["--source-retired"]);
-    assert!(r.ok(), "{}", r.describe());
-    assert_eq!(r.json["ignored"], json!(["source_retired"]));
-    assert!(
-        r.stderr
-            .contains("ignored: source_retired no longer decides removal"),
-        "{}",
-        r.stderr
-    );
-    assert_eq!(entry(&r.json, "kept", "v2")["reason"], "relation");
-    // So is the retain bound, set for the user, alone or with the flag.
+    // The retain bound, set for the user, is reported ignored and changes
+    // nothing.
     ok(
         &w.b,
         &[
@@ -693,12 +691,9 @@ fn migrated_from_keeps_the_source_while_the_copy_runs_and_removes_it_once_releas
         "{}",
         r.stderr
     );
-    let r = w.migrated_from(&w.b, &["--apply", "--source-retired"]);
+    let r = w.migrated_from(&w.b, &["--apply"]);
     assert!(r.ok(), "{}", r.describe());
-    assert_eq!(
-        r.json["ignored"],
-        json!(["marker_retain_days", "source_retired"])
-    );
+    assert_eq!(r.json["ignored"], json!(["marker_retain_days"]));
     assert!(names(&r.json, "removed").is_empty(), "{:#}", r.json);
     assert_eq!(entry(&r.json, "kept", "v2")["reason"], "relation");
     assert_eq!(w.objects(&source), before);
@@ -1203,9 +1198,7 @@ fn write_verbs(src: &str) -> Vec<Vec<String>> {
             "--rationale",
             "r",
         ],
-        vec!["session", "link", "v2", "--continues", "other"],
         vec!["session", "link", "v2", "--dispatched-by", "other"],
-        vec!["session", "rebind", "v2"],
         vec!["session", "resolve", "v2", "--keep", "local"],
         vec!["session", "resolve", "v2", "--keep", "remote"],
         vec!["session", "update", "v2", "--intent", "x"],
@@ -1302,116 +1295,6 @@ fn every_write_verb_still_refuses_on_a_same_host_migrated_source() {
     assert_writes_refused(&w, &w.a, &w.a2);
 }
 
-/// `read` with `KOTO_ANCHOR` naming `anchor`.
-fn read_with_anchor(host: &Host, anchor: &str, args: &[&str]) -> Run {
-    let tmp = reads_tmp(host);
-    let output = cmd(host)
-        .env("TMPDIR", &tmp)
-        .env("KOTO_ANCHOR", anchor)
-        .args(args)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let json = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
-        let last = stdout.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
-        serde_json::from_str(last).unwrap_or(Value::Null)
-    });
-    Run {
-        code: output.status.code(),
-        stdout,
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        json,
-    }
-}
-
-/// The source's workspace, `host` on it, holding a live anchor: a whole
-/// rebind of the source refuses with `session_migrated`, exit 2, naming
-/// the copy and its workspace, with and without `--wait 0`, and changes
-/// neither the source nor the copy in the bucket or on this host. The
-/// move's `tick.lock` and a tick's `cloud-tick.id` are host-local
-/// bookkeeping and are left out of the comparison.
-fn assert_whole_rebind_refused(w: &World, host: &Host, copy_host: &Host) {
-    let opened = ok(
-        host,
-        &[
-            "session",
-            "anchor",
-            "open",
-            "--harness-session",
-            "h-whole",
-            "--source",
-            "startup",
-        ],
-    );
-    let anchor = opened
-        .stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("anchor="))
-        .expect("anchor open printed no anchor line")
-        .to_string();
-    let comparable = |u: Untouched| -> Untouched {
-        Untouched {
-            bucket: u.bucket,
-            local: u
-                .local
-                .into_iter()
-                .map(|mut files| {
-                    files.remove("cloud-tick.id");
-                    files.remove("tick.lock");
-                    files
-                })
-                .collect(),
-        }
-    };
-    let before = comparable(w.untouched(copy_host, "v2"));
-    w.s3.clear_requests();
-    let mut wrong = Vec::new();
-    let cases: Vec<Vec<&str>> = vec![
-        vec!["session", "rebind", "v2", "--whole"],
-        vec!["session", "rebind", "v2", "--whole", "--wait", "0"],
-    ];
-    for argv in cases {
-        let r = read_with_anchor(host, &anchor, &argv);
-        let all = format!("{}{}", r.stdout, r.stderr);
-        let refused = r.code == Some(2)
-            && all.contains("session_migrated")
-            && all.contains("'v2'")
-            && all.contains(&copy_host.ws_str());
-        if !refused {
-            wrong.push(format!(
-                "{} (want exit 2): {}",
-                argv.join(" "),
-                r.describe()
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-    let after = comparable(w.untouched(copy_host, "v2"));
-    assert_eq!(after.bucket, before.bucket, "the bucket changed");
-    assert_eq!(after.local, before.local, "a local copy changed");
-    assert_no_bucket_writes(&w.s3, "a refused whole rebind");
-}
-
-#[test]
-fn a_whole_rebind_still_refuses_on_a_migrated_source() {
-    let w = World::new();
-    assert_scratch(&w.root, &w.a, &w.s3);
-    assert_scratch(&w.root, &w.b, &w.s3);
-    w.init(&w.a, "other", &[]);
-    w.source_and_moved_copy(&w.b);
-    assert_whole_rebind_refused(&w, &w.a, &w.b);
-}
-
-#[test]
-fn a_whole_rebind_still_refuses_on_a_same_host_migrated_source() {
-    let w = World::new();
-    assert_scratch(&w.root, &w.a, &w.s3);
-    assert_scratch(&w.root, &w.a2, &w.s3);
-    w.init(&w.a, "other", &[]);
-    w.source_and_moved_copy(&w.a2);
-    assert_whole_rebind_refused(&w, &w.a, &w.a2);
-}
-
 // ---------------------------------------------------------------------
 // A source whose own back-reference is owed
 // ---------------------------------------------------------------------
@@ -1458,7 +1341,7 @@ impl World {
     /// pointer's key.
     fn owed_source_imported(&self) -> String {
         self.init(&self.a, "v1", &[]);
-        self.init(&self.a, "v2", &["--continues", "v1"]);
+        self.init(&self.a, "v2", &["--continues", "v1", "--supersede"]);
         add_key(&self.a, "v2", "notes.md", b"source notes");
         let owed = self.pointer_key(&self.a, "v1", &self.a, "v2");
         let mark = self.a.session_dir("v2").join(".continues-pointer");
@@ -1729,4 +1612,89 @@ fn import_dirs(host: &Host) -> Vec<String> {
         .unwrap_or_default();
     names.sort();
     names
+}
+
+#[test]
+fn a_superseded_source_is_refused_naming_its_successor() {
+    let w = World::new();
+    assert_scratch(&w.root, &w.a, &w.s3);
+    assert_scratch(&w.root, &w.b, &w.s3);
+    w.chain();
+    let r = w.import(&w.b, "v1", &w.a, &[]);
+    assert_eq!(r.code, Some(2), "{}", r.describe());
+    assert_eq!(r.json["error"]["code"], "import_source_superseded");
+    let said = r.json["error"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains("'v2'"), "{said}");
+    assert!(!w.b.session_dir("v1").exists());
+    assert!(w.s3.object(&w.marker_key("v1")).is_none());
+}
+
+#[test]
+fn a_replace_attempt_at_the_sources_seq_is_refused_naming_it() {
+    let w = World::new();
+    assert_scratch(&w.root, &w.a, &w.s3);
+    assert_scratch(&w.root, &w.b, &w.s3);
+    w.chain();
+    let seq = w.a.state_lines("v2").len() as u64 - 1;
+    let record = format!(
+        "{}/v2/replace/5e5e5e5e-0000-4000-8000-000000000001.json",
+        w.a.prefix()
+    );
+    let stale = format!(
+        "{}/v2/replace/5e5e5e5e-0000-4000-8000-000000000002.json",
+        w.a.prefix()
+    );
+
+    // A record at an older cut is no attempt on the source as it stands.
+    w.s3.put(
+        &stale,
+        json!({"through_seq": seq - 1}).to_string().as_bytes(),
+    );
+    w.s3.put(&record, json!({"through_seq": seq}).to_string().as_bytes());
+    let r = w.import(&w.b, "v2", &w.a, &[]);
+    assert_eq!(r.code, Some(2), "{}", r.describe());
+    assert_eq!(r.json["error"]["code"], "import_source_replacing");
+    let said = r.json["error"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains(&record), "{said}");
+    assert!(!said.contains(&stale), "{said}");
+    assert!(!w.b.session_dir("v2").exists());
+
+    w.s3.remove(&record);
+    let r = w.import(&w.b, "v2", &w.a, &[]);
+    assert!(r.ok(), "{}", r.describe());
+}
+
+#[test]
+fn a_seal_written_while_the_import_ran_leaves_the_marker_unwritten() {
+    let w = World::new();
+    assert_scratch(&w.root, &w.a, &w.s3);
+    assert_scratch(&w.root, &w.b, &w.s3);
+    w.chain();
+    let source = format!("{}/v2/koto-v2.state.jsonl", w.a.prefix());
+    let mut text = String::from_utf8(w.s3.object(&source).unwrap()).unwrap();
+    let seq = text.lines().count();
+    text.push_str(
+        &json!({
+            "seq": seq,
+            "timestamp": "2026-12-19T08:00:00.000Z",
+            "type": "session_superseded",
+            "payload": {
+                "by": "v2",
+                "by_session_id": "5e5e5e5e-0000-4000-8000-000000000001",
+                "actor": {},
+                "at": "2026-12-19T08:00:00.000Z",
+                "replaced": true,
+                "place": {"prefix": "replaced/5e5e5e5e", "name": "v2"},
+            },
+        })
+        .to_string(),
+    );
+    text.push('\n');
+    // A replace seals the source once the copy's state file is pushed.
+    let copy = format!("{}/v2/koto-v2.state.jsonl", w.b.prefix());
+    w.s3.put_after("PUT", &copy, &source, text.as_bytes());
+    let r = w.import(&w.b, "v2", &w.a, &[]);
+    assert_eq!(r.code, Some(2), "{}", r.describe());
+    assert_eq!(r.json["error"]["code"], "import_source_superseded");
+    assert!(w.s3.object(&w.marker_key("v2")).is_none());
 }

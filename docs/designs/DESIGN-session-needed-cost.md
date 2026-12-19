@@ -182,9 +182,13 @@ removing a live instance.
 - **D6. The verb writes nothing.** `needed` is documented as read-only and
   niwa's design relies on that. It may read an index; it may not build or
   repair one.
-- **D7. The cloud bucket walk is untouched.** koto#501's walk runs for
-  running sessions under PATH that the local lineage doesn't release, and
-  keeps its limits.
+- **D7. The cloud bucket walk keeps its reads and limits.** koto#501's walk
+  runs for running sessions under PATH that the local lineage doesn't
+  release, and keeps its limits. Amended by
+  `docs/designs/current/DESIGN-session-needed-path-index.md`: the walks of one call
+  now run concurrently, at most 8 at a time, because a measured cloud walk
+  costs about 0.25 seconds per running session and an instance with more
+  than about six running sessions misses two seconds on that wait alone.
 - **D8. No dependency on pruning.** The store keeps growing until
   retention catches up, and store pruning is on hold for now.
 
@@ -904,8 +908,9 @@ themselves, so it adds no new boundary. It records names, ids, anchor paths
 and file identities that the store beside it already exposes, and it never
 leaves the host.
 
-**Cloud backend.** The bucket walk is unchanged: it runs for the same
-running sessions under PATH, with koto#501's limits of 64 pointers, 16
+**Cloud backend.** Each bucket walk is unchanged (the concurrency amendment
+to D7 is in `docs/designs/current/DESIGN-session-needed-path-index.md`): it runs for
+the same running sessions under PATH, with koto#501's limits of 64 pointers, 16
 members and 50 requests. The index covers only the local sessions
 directory, and the bucket's own name index (`src/session/name_index.rs`) is
 separate and untouched.

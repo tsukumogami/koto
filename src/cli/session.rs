@@ -350,6 +350,8 @@ pub fn handle_start(
         agent_config: None,
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id,
         parent_session_id,
         respawn_generation: None,
@@ -492,15 +494,29 @@ mod tests {
         // leaves alike count, so the deepest path is 5.
         assert_eq!(json_max_depth(&v), 5);
     }
+
+    /// Lives here, not beside `RUN_DEADLINE`, because the session layer
+    /// may not name the CLI.
+    #[test]
+    fn the_ensure_help_text_names_the_run_deadline_and_its_value() {
+        use crate::session::ensure::RUN_DEADLINE;
+        use clap::CommandFactory;
+        let mut app = crate::cli::App::command();
+        let session = app.find_subcommand_mut("session").unwrap();
+        let help = session
+            .find_subcommand_mut("ensure")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let named = format!("{} seconds (`RUN_DEADLINE`)", RUN_DEADLINE.as_secs());
+        assert!(help.contains(&named), "{help}");
+    }
 }
 
-/// Append an `IntentUpdated` event to the named session's log.
-///
-/// The event goes through `backend.append_event`, the store's commit
-/// funnel, like every other event. Only the event is appended: the
-/// session header is never written here, and a change to it would go
-/// through `SessionBackend::rewrite_header`.
-pub fn handle_update(backend: &dyn SessionBackend, name: &str, intent: &str) -> anyhow::Result<()> {
+/// Append an `IntentUpdated` event to the named session's log: the part of
+/// `koto session update --intent` that `koto init` also uses to name a new
+/// session. Only the event is appended; the header is never written here.
+pub fn record_intent(backend: &dyn SessionBackend, name: &str, intent: &str) -> anyhow::Result<()> {
     use crate::engine::types::{now_iso8601, EventPayload};
 
     if intent.len() > 1024 {
@@ -519,6 +535,440 @@ pub fn handle_update(backend: &dyn SessionBackend, name: &str, intent: &str) -> 
     };
     backend.append_event(name, &payload, &now_iso8601())?;
     Ok(())
+}
+
+/// What one `koto session update` changes. At least one field is set.
+#[derive(Debug, Default)]
+pub struct UpdateRequest<'a> {
+    /// `--intent`: the workflow's intent description.
+    pub intent: Option<&'a str>,
+    /// `--execution-dir`: the directory every tick runs its gates and
+    /// actions in.
+    pub execution_dir: Option<&'a str>,
+    /// `--refresh-environment`: record the command environment again from
+    /// this process.
+    pub refresh_environment: bool,
+    /// With `execution_dir`: change the directory of the session's live
+    /// children whose directory differs, each with its own event.
+    pub children: bool,
+}
+
+/// `koto session update NAME [--intent S] [--execution-dir DIR]
+/// [--refresh-environment]`: change session fields, each change an event in
+/// the log.
+///
+/// `--intent` appends an `intent_updated` event. `--execution-dir` sets the
+/// session's working directory: an `execution_dir_changed` event, then the
+/// header's `execution_dir`, rewritten through the backend so the cloud
+/// copy carries it (a local rewrite alone is undone by the next pull,
+/// koto#310). The directory change is a setting, not a move: the session
+/// keeps its id, name and place in the bucket, and no later write from any
+/// directory is refused because of it. A cloud session whose header doesn't
+/// record its bucket prefix (one created before koto recorded it) has the
+/// prefix it lives under now recorded first, so the change can't move it.
+///
+/// The directory must exist and be a directory; it is stored canonical, the
+/// way the per-tick check reads it. Nothing checks the old one, so a
+/// session whose directory was deleted is pointed at a new one from
+/// anywhere. A `background: true` run in flight refuses the change, and a
+/// tick in progress is waited for, within the bound a tick waits for
+/// another. Setting the directory the session already has appends nothing
+/// and reports `changed: false`.
+///
+/// `--refresh-environment` records this process's `PATH`, `HOME` and
+/// `XDG_CONFIG_HOME` as the session's command environment, through the same
+/// recording `koto init` uses, so a credential-carrying value is never
+/// recorded. The pass list stays as it was. An `environment_refreshed` event
+/// names the variables whose value changed and the dropped `PATH` entries,
+/// never a value; the header's `command_environment` holds the record. A
+/// session created with `--legacy-environment` records no environment and is
+/// refused before anything is written. A record that comes out the same
+/// appends nothing. Both changes in one call wait on the same tick lock and
+/// apply one after the other.
+///
+/// Returns the JSON object the command prints.
+pub fn handle_update(
+    backend: &Backend,
+    name: &str,
+    request: &UpdateRequest<'_>,
+) -> Result<serde_json::Value> {
+    if let Some(intent) = request.intent {
+        if intent.len() > 1024 {
+            anyhow::bail!(
+                "intent string too long: {} characters (max 1024)",
+                intent.len()
+            );
+        }
+    }
+    // `name` reaches a path join below, so it goes through the newtype
+    // before any filesystem call.
+    let name = ValidatedSessionId::new(name)?.into_inner();
+    let name = name.as_str();
+    if !backend.exists(name) {
+        anyhow::bail!("session '{}' does not exist", name);
+    }
+
+    let target = request
+        .execution_dir
+        .map(|dir| canonical_execution_dir(name, dir))
+        .transpose()?;
+
+    if request.refresh_environment {
+        refuse_if_legacy_environment(backend, name)?;
+    }
+
+    let mut out = serde_json::json!({ "name": name, "updated": true });
+
+    if let Some(intent) = request.intent {
+        record_intent(backend, name, intent)?;
+    }
+
+    // The live children whose directory differs from the new one: named in
+    // the output, or, with `--children`, changed too.
+    let behind = match &target {
+        Some(target) => children_behind(backend, name, target)?,
+        None => Vec::new(),
+    };
+
+    // A run in flight runs its command in the old directory and keeps its
+    // locks in the session's directory; a directory change waits until it
+    // has ended, the parent's and every carried child's, before anything is
+    // written.
+    #[cfg(unix)]
+    if target.is_some() {
+        let carried: &[String] = if request.children { &behind } else { &[] };
+        for session in std::iter::once(name).chain(carried.iter().map(String::as_str)) {
+            refuse_if_background_run(backend, session);
+        }
+    }
+    // A tick holds `tick.lock` shared for its whole run; taking it exclusive
+    // waits for one in progress, so a tick never runs half its commands in
+    // the old directory or environment and half in the new one.
+    #[cfg(unix)]
+    let _tick = (target.is_some() || request.refresh_environment)
+        .then(|| hold_tick_lock_exclusive(backend, name))
+        .flatten();
+
+    if let Some(target) = target {
+        let mut change = change_execution_dir(backend, name, &target)?;
+        if request.children {
+            let mut carried = Vec::new();
+            for child in &behind {
+                #[cfg(unix)]
+                let _child_tick = hold_tick_lock_exclusive(backend, child);
+                let mut one = change_execution_dir(backend, child, &target)?;
+                one["name"] = serde_json::json!(child);
+                carried.push(one);
+            }
+            change["children"] = serde_json::json!(carried);
+            change["left"] = serde_json::json!([]);
+        } else {
+            change["left"] = serde_json::json!(behind);
+        }
+        out["execution_dir"] = change;
+    }
+
+    if request.refresh_environment {
+        out["environment"] = refresh_environment(backend, name)?;
+    }
+    Ok(out)
+}
+
+/// Set session `name`'s working directory to `target` and return
+/// `{"from", "to", "changed"}`. Setting the directory it already has writes
+/// nothing. On the cloud backend a session that records no home prefix has
+/// it recorded first, and the home pointer under `target`'s prefix is
+/// written whether or not the directory changed now, so running the update
+/// again finishes one whose pointer write failed.
+fn change_execution_dir(
+    backend: &Backend,
+    name: &str,
+    target: &std::path::Path,
+) -> Result<serde_json::Value> {
+    use crate::engine::types::{now_iso8601, EventPayload};
+
+    let from = backend.read_header(name)?.execution_dir;
+    let changed = from.as_deref() != Some(target);
+    if changed {
+        if let Some(cloud) = backend.as_cloud() {
+            record_home_prefix(cloud, backend, name)?;
+        }
+        // Event first, header second: a crash between the two leaves a
+        // visible record of the change rather than a silent one, and
+        // running the update again finishes it.
+        let payload = EventPayload::ExecutionDirChanged {
+            from: from.clone(),
+            to: target.to_path_buf(),
+        };
+        backend.append_event(name, &payload, &now_iso8601())?;
+        backend.rewrite_header(name, &|mut h| {
+            h.execution_dir = Some(target.to_path_buf());
+            h
+        })?;
+    }
+    if let Some(cloud) = backend.as_cloud() {
+        record_home_pointer(cloud, backend, name, target)?;
+    }
+    Ok(serde_json::json!({
+        "from": from,
+        "to": target,
+        "changed": changed,
+    }))
+}
+
+/// The direct children of `name` that a change of its directory to `target`
+/// would leave behind: every session whose parent is `name`, isn't terminal
+/// and doesn't already run in `target`, sorted by name. A child that can't
+/// be read counts as live, so it is named rather than passed over.
+fn children_behind(backend: &Backend, name: &str, target: &std::path::Path) -> Result<Vec<String>> {
+    let mut behind: Vec<String> = backend
+        .list()?
+        .into_iter()
+        .filter(|info| info.parent_workflow.as_deref() == Some(name))
+        .map(|info| info.id)
+        .filter(|id| super::workspace::terminal_session(backend, id) != Some(true))
+        .filter(|id| {
+            backend
+                .read_header(id)
+                .map_or(true, |h| h.execution_dir.as_deref() != Some(target))
+        })
+        .collect();
+    behind.sort();
+    Ok(behind)
+}
+
+/// Refuse a directory change of `name` while a `background: true` run of
+/// it is in flight, exit 2, with nothing written.
+#[cfg(unix)]
+fn refuse_if_background_run(backend: &Backend, name: &str) {
+    if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
+        super::exit_with_error_code(
+            serde_json::json!({
+                "error": {
+                    "code": "background_run_in_flight",
+                    "message": crate::engine::background::in_flight_refusal(name, &run_id),
+                    "run_id": run_id,
+                },
+                "command": "session update",
+            }),
+            super::EXIT_CALLER_ERROR,
+        );
+    }
+}
+
+/// Refuse `--refresh-environment` for a session created with
+/// `--legacy-environment`: its commands run with the ticking process's whole
+/// environment, so there is no record to refresh. Exits 2 with nothing
+/// written.
+fn refuse_if_legacy_environment(backend: &Backend, name: &str) -> Result<()> {
+    let header = backend.read_header(name)?;
+    if header.command_environment.is_some_and(|env| env.legacy) {
+        super::exit_with_error_code(
+            serde_json::json!({
+                "error": format!(
+                    "session '{}' was created with --legacy-environment and records no command \
+                     environment: its commands run with the environment of whoever ticks it, so \
+                     there is nothing to refresh; nothing was written",
+                    name
+                ),
+                "command": "session update",
+            }),
+            super::EXIT_CALLER_ERROR,
+        );
+    }
+    Ok(())
+}
+
+/// Record session `name`'s command environment again from this process, keep
+/// its pass list, and return the `environment` object of the response. An
+/// `environment_refreshed` event goes first, then the header, so a crash
+/// between the two leaves a visible record; running the update again
+/// finishes it. A record that comes out the same as the one held writes
+/// nothing.
+fn refresh_environment(backend: &Backend, name: &str) -> Result<serde_json::Value> {
+    use crate::engine::types::{now_iso8601, EventPayload};
+
+    let old = backend.read_header(name)?.command_environment;
+    let (mut record, report) = crate::engine::command_env::record_from_process(false);
+    if let Some(old) = &old {
+        record.pass = old.pass.clone();
+    }
+    let changed: Vec<String> = match &old {
+        None => vec!["PATH", "HOME", "XDG_CONFIG_HOME"],
+        Some(old) => [
+            ("PATH", old.path != record.path),
+            ("HOME", old.home != record.home),
+            (
+                "XDG_CONFIG_HOME",
+                old.xdg_config_home != record.xdg_config_home,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(var, _)| var)
+        .collect(),
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    if old.as_ref() != Some(&record) {
+        let payload = EventPayload::EnvironmentRefreshed {
+            changed: changed.clone(),
+            dropped: report.dropped_path_entries.clone(),
+        };
+        backend.append_event(name, &payload, &now_iso8601())?;
+        backend.rewrite_header(name, &|mut h| {
+            h.command_environment = Some(record.clone());
+            h
+        })?;
+    }
+    let mut out = report.to_json();
+    out["changed"] = serde_json::json!(changed);
+    Ok(out)
+}
+
+/// `dir` as `--execution-dir` stores it: canonical, and a directory. The
+/// per-tick check compares canonical paths, so a directory that doesn't
+/// resolve is refused now rather than written and then refused on every
+/// tick afterwards.
+fn canonical_execution_dir(name: &str, dir: &str) -> Result<std::path::PathBuf> {
+    use anyhow::Context;
+    let requested = std::path::PathBuf::from(dir);
+    let target = std::fs::canonicalize(&requested).with_context(|| {
+        format!(
+            "cannot set the execution directory of '{}' to {}: no such directory on this machine",
+            name,
+            requested.display()
+        )
+    })?;
+    if !target.is_dir() {
+        anyhow::bail!(
+            "cannot set the execution directory of '{}' to {}: not a directory",
+            name,
+            target.display()
+        );
+    }
+    Ok(target)
+}
+
+/// Record, in the header of cloud session `name`, the bucket prefix it lives
+/// under now, when the header doesn't record one: a session created before
+/// koto recorded its prefix takes its home from its working directory, and
+/// a change of directory would otherwise move it. The home is the one the
+/// existing rule finds ([`CloudBackend::home_prefix`]) before anything
+/// changes, so the session's keys stay where they are. A session whose home
+/// can't be located is refused, with nothing written. A header with no
+/// origin record gets one: the creation directory it names is the one the
+/// session runs in now, and the store is this backend's.
+fn record_home_prefix(cloud: &CloudBackend, backend: &Backend, name: &str) -> Result<()> {
+    let header = backend.read_header(name)?;
+    if header
+        .origin
+        .as_ref()
+        .is_some_and(|o| o.store.prefix.is_some())
+    {
+        return Ok(());
+    }
+    let home = cloud.home_prefix(name).map_err(anyhow::Error::new)?.prefix;
+    let anchor = header.execution_dir.clone();
+    let store = backend.store_identity();
+    backend.rewrite_header(name, &|mut h| {
+        match h.origin.as_mut() {
+            Some(origin) => origin.store.prefix = Some(home.clone()),
+            None => {
+                if let (Some(anchor), Some(store)) = (anchor.clone(), store.clone()) {
+                    h.origin = Some(crate::engine::types::SessionOrigin {
+                        anchor,
+                        store: crate::engine::types::SessionStoreIdentity {
+                            prefix: Some(home.clone()),
+                            ..store
+                        },
+                        pointers: Vec::new(),
+                    });
+                }
+            }
+        }
+        h
+    })
+}
+
+/// Write cloud session `name`'s home pointer under the prefix of `dir`, the
+/// directory it was just set to run in, when that prefix isn't the
+/// session's home: a host running in `dir` with no copy of the session then
+/// finds it by name. The header lists the prefix in `origin.pointers` first,
+/// so removing the session removes the pointer, even one whose write failed
+/// after the list was pushed. A session whose header records no home prefix
+/// (the local store), or no session id for a reader to confirm the copy by,
+/// writes none.
+fn record_home_pointer(
+    cloud: &CloudBackend,
+    backend: &Backend,
+    name: &str,
+    dir: &std::path::Path,
+) -> Result<()> {
+    let header = backend.read_header(name)?;
+    let Some(home) = header
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.store.prefix.clone())
+    else {
+        return Ok(());
+    };
+    if header.session_id.is_empty() {
+        return Ok(());
+    }
+    let at = crate::session::local::repo_id(dir)?;
+    if at == home {
+        return Ok(());
+    }
+    let listed = header
+        .origin
+        .as_ref()
+        .is_some_and(|origin| origin.pointers.contains(&at));
+    if !listed {
+        backend.rewrite_header(name, &|mut h| {
+            if let Some(origin) = h.origin.as_mut() {
+                if !origin.pointers.contains(&at) {
+                    origin.pointers.push(at.clone());
+                }
+            }
+            h
+        })?;
+    }
+    cloud.put_home_pointer(name, &at, &home, &header.session_id)
+}
+
+/// Take `name`'s `tick.lock` exclusive, waiting for a tick in progress
+/// within the bound a tick waits for another, and hold it until the
+/// returned file is dropped. Past the bound the command refuses with
+/// `concurrent_access`, having written nothing. A session with no local
+/// directory, or a lock that can't be opened, takes no lock, as a tick
+/// does in the same case.
+#[cfg(unix)]
+fn hold_tick_lock_exclusive(backend: &Backend, name: &str) -> Option<std::fs::File> {
+    let dir = backend.session_dir(name);
+    let file = crate::session::tick_lock::open(&dir).ok().flatten()?;
+    let wait = super::tick_lock_wait();
+    match crate::session::tick_lock::flock_within(&file, wait, std::time::Instant::now()) {
+        Ok(Some(_)) => Some(file),
+        Ok(None) => super::exit_with_error_code(
+            serde_json::json!({
+                "error": {
+                    "code": "concurrent_access",
+                    "message": format!(
+                        "session '{}' has a tick in progress, which still held {} after {} ms; \
+                         nothing was written. Run the update again once it finishes",
+                        name,
+                        dir.join(crate::session::TICK_LOCK_FILE).display(),
+                        wait.as_millis(),
+                    ),
+                },
+                "command": "session update",
+            }),
+            1,
+        ),
+        Err(_) => None,
+    }
 }
 
 /// `koto session link <session> --dispatched-by <name>`: record a
@@ -585,8 +1035,7 @@ pub fn handle_link(backend: &Backend, session: &str, dispatched_by: &str) -> Res
     Ok(())
 }
 
-/// `koto session link <anchor> --adopted-by <adopter> [--adopter-prefix
-/// <prefix>]`: record that `adopter` adopted `anchor`, and make it the
+/// `koto session link <anchor> --adopted-by <adopter>`: record that `adopter` adopted `anchor`, and make it the
 /// anchor's dispatcher ([`crate::session::fleet::record::adopt`]).
 ///
 /// A refusal exits 2 with `{"error", "command"}` and writes nothing; a
@@ -594,16 +1043,11 @@ pub fn handle_link(backend: &Backend, session: &str, dispatched_by: &str) -> Res
 /// "adopted-by", "peer", "written", "dispatcher_changed"}`. A pointer
 /// under the adopter that couldn't be written warns on stderr; it is owed,
 /// and the next koto command writes it.
-pub fn handle_link_adopted(
-    backend: &Backend,
-    anchor: &str,
-    adopter: &str,
-    prefix: Option<&str>,
-) -> Result<()> {
+pub fn handle_link_adopted(backend: &Backend, anchor: &str, adopter: &str) -> Result<()> {
     use crate::session::fleet::record::{self, Change, RecordError};
     use crate::session::links::LinkKind;
 
-    let adoption = record::adopt(backend, anchor, adopter, prefix).unwrap_or_else(|e| {
+    let adoption = record::adopt(backend, anchor, adopter, None).unwrap_or_else(|e| {
         let code = match e {
             RecordError::Infrastructure(_) => super::EXIT_INFRASTRUCTURE,
             _ => super::EXIT_CALLER_ERROR,
@@ -664,11 +1108,9 @@ impl ContinuesError {
     }
 }
 
-/// Check `--continues <pred> [--continues-from <workspace>]` for session
-/// `successor` before anything is written (R1, R3): `pred` passes the
-/// session-name rule and isn't `successor`; `--continues-from` names a
-/// workspace (an absolute path or a 16-hex workspace id, as `koto
-/// --workspace` takes it); `pred` is a session in the local store, and not
+/// Check `--continues <pred>` for session `successor` before anything is
+/// written (R1, R3): `pred` passes the session-name rule and isn't
+/// `successor`; `pred` is a session in the local store, and not
 /// an anchor or an anchor's close record. A running, finished or pinned
 /// predecessor may be named. Nothing here reads `KOTO_ANCHOR`,
 /// `KOTO_AUTHORITY`, a request leg or a dispatcher (R20): a coordinator's
@@ -676,51 +1118,31 @@ impl ContinuesError {
 /// relation the same way.
 ///
 /// Under the cloud backend the predecessor is looked up in this host's copy
-/// when it is in the successor's own workspace and held here, and
-/// otherwise in the bucket, under the workspace `--continues-from` names
-/// (the successor's own by default): a bucket that can't be listed exits 3,
-/// a session the bucket doesn't hold exits 2. A predecessor with the
-/// successor's own name is accepted only from another workspace (an
-/// import's copy naming its source). On the local backend there is one
-/// store, so `--continues-from` is checked and the predecessor is looked up
-/// there.
+/// when it is held here, under the home that copy records (so a predecessor
+/// pulled from another workspace keeps the relation beside it), and
+/// otherwise in the bucket under the successor's own workspace: a bucket
+/// that can't be listed exits 3, a session the bucket doesn't hold exits 2. On the local backend there is one store,
+/// and the predecessor is looked up there.
 pub(crate) fn resolve_continues(
     backend: &Backend,
     successor: &str,
     pred: &str,
-    from: Option<&str>,
 ) -> std::result::Result<ContinuesTarget, ContinuesError> {
     use crate::engine::types::SessionKind;
     use crate::session::links::{self, LinkHints, LinkKind};
 
     links::validate_peer(LinkKind::Continues, pred)
         .map_err(|e| ContinuesError::caller(format!("--continues: {e}")))?;
-    let from_prefix = match from {
-        Some(from) => Some(
-            crate::session::cloud::workspace_read::WorkspaceId::parse(from)
-                .map_err(|e| ContinuesError::caller(format!("--continues-from: {}", e.message)))?
-                .prefix()
-                .to_string(),
-        ),
-        None => None,
-    };
     let cloud = backend.as_cloud();
     let own_prefix = cloud.map(|c| c.workspace_prefix().to_string());
-    let elsewhere = matches!(
-        (&from_prefix, &own_prefix),
-        (Some(f), Some(own)) if f != own
-    );
-    if pred == successor && !elsewhere {
+    if pred == successor {
         return Err(ContinuesError::caller(format!(
             "--continues: session '{successor}' can't continue itself"
         )));
     }
     let (header, hints, prefix) = match cloud {
-        Some(cloud) if elsewhere || !backend.session_dir(pred).is_dir() => {
-            let pred_prefix = from_prefix
-                .clone()
-                .or(own_prefix.clone())
-                .unwrap_or_default();
+        Some(cloud) if !backend.session_dir(pred).is_dir() => {
+            let pred_prefix = own_prefix.clone().unwrap_or_default();
             let header = cloud
                 .remote_header_at(&pred_prefix, pred)
                 .map_err(|e| ContinuesError {
@@ -754,7 +1176,12 @@ pub(crate) fn resolve_continues(
             (
                 backend.read_header(pred).ok(),
                 LinkHints::for_peer(backend, pred),
-                own_prefix.clone(),
+                // The predecessor's own home, which a copy this host pulled
+                // from another workspace records, so the relation and its
+                // back-reference land beside it, where the fence goes.
+                cloud
+                    .and_then(|c| c.home_prefix(pred).ok().map(|h| h.prefix))
+                    .or_else(|| own_prefix.clone()),
             )
         }
     };
@@ -858,14 +1285,14 @@ pub(crate) fn record_continues(
 /// command reports it: the session never exists without its relation
 /// unless this write fails, and then the command fails (exit 3, or 2 when
 /// an attached session already continues another one) naming the
-/// `koto session link` that records it.
+/// rerun of `koto init --supersede` that records it.
 pub(crate) fn record_continues_at_init(backend: &Backend, name: &str, target: &ContinuesTarget) {
     if let Err(e) = record_continues(backend, name, target) {
         super::exit_with_error_code(
             serde_json::json!({
                 "error": format!(
-                    "{}; session '{name}' was opened without it: run `koto session link {name} \
-                     --continues {}` to record it",
+                    "{}; session '{name}' was opened without it: run the same `koto init \
+                     {name} --continues {} --supersede` again to record it",
                     e.message, target.pred
                 ),
                 "command": "init",
@@ -901,9 +1328,9 @@ fn follow_continues(
             Err(e) => {
                 eprintln!(
                     "warning: the dispatcher of '{}' couldn't be read, so the anchors holding \
-                 '{successor}' weren't moved under it: {e}; run `koto session link {successor} \
-                 --continues {}` again to move them",
-                    target.pred, target.pred
+                 '{successor}' weren't moved under it: {e}; move each with `koto session anchor \
+                 correct --anchor <anchor> --old <recorded> --new <dispatcher>`",
+                    target.pred
                 );
                 return;
             }
@@ -918,84 +1345,12 @@ fn follow_continues(
             Ok(Change::Unchanged { .. }) => {}
             Err(e) => eprintln!(
                 "warning: anchor '{anchor}' couldn't be moved under the dispatcher of \
-                 '{}': {e:#}; run `koto session link {successor} --continues {}` again to \
-                 move it",
-                target.pred, target.pred
+                 '{}': {e:#}; move it with `koto session anchor correct --anchor \
+                 {anchor} --old <recorded> --new <dispatcher>`",
+                target.pred
             ),
         }
     }
-}
-
-/// `koto session link <session> --continues <pred> [--continues-from
-/// <workspace>]`: record that `session` continues `pred`, in `session` only.
-///
-/// Every check runs before anything is written: the session name, that the
-/// session exists and wasn't imported elsewhere, and
-/// [`resolve_continues`]'s checks of the predecessor. A refusal exits 2
-/// with `{"error", "command"}`; a write that fails exits 3, and so does a
-/// bucket lookup of the session that couldn't finish
-/// (`session_lookup_failed`). Prints
-/// `{"name", "kind": "continues", "peer", "written"}`, `written: false`
-/// when the session already held this relation and nothing changed.
-pub fn handle_link_continues(
-    backend: &Backend,
-    session: &str,
-    pred: &str,
-    from: Option<&str>,
-) -> Result<()> {
-    let refuse = |error: String, code: i32| -> ! {
-        super::exit_with_error_code(
-            serde_json::json!({ "error": error, "command": "session link" }),
-            code,
-        )
-    };
-    if let Err(e) = ValidatedSessionId::new(session) {
-        refuse(e.to_string(), super::EXIT_CALLER_ERROR);
-    }
-    let target = resolve_continues(backend, session, pred, from)
-        .unwrap_or_else(|e| refuse(e.message, e.exit));
-    if !backend.exists(session) {
-        refuse(
-            format!("session '{session}' does not exist"),
-            super::EXIT_CALLER_ERROR,
-        );
-    }
-    if let Err(e) = backend.check_not_migrated(session) {
-        refuse(e.to_string(), super::EXIT_CALLER_ERROR);
-    }
-    // Under the cloud backend the back-reference names this directory's
-    // workspace as the successor's: a session whose own copy is under
-    // another prefix refuses.
-    if let Err(e) = backend.check_located(session) {
-        super::refuse_if_lookup_failed(&e, "session link");
-        refuse(e.to_string(), super::EXIT_CALLER_ERROR);
-    }
-    if !backend
-        .home_of(session)
-        .is_ok_and(|home| home.own_workspace)
-    {
-        refuse(
-            format!(
-                "session '{session}' keeps its own copy under another directory's prefix, and \
-                 a continues relation is recorded only from the session's own workspace; run \
-                 the command from the directory the session was started in"
-            ),
-            super::EXIT_CALLER_ERROR,
-        );
-    }
-    let outcome =
-        record_continues(backend, session, &target).unwrap_or_else(|e| refuse(e.message, e.exit));
-    follow_continues(backend, session, &target, None);
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "name": session,
-            "kind": crate::session::links::LinkKind::Continues.as_str(),
-            "peer": pred,
-            "written": outcome.written(),
-        }))?
-    );
-    Ok(())
 }
 
 /// `koto session pin <name> --reason <reason>`: record a pin in `name`.
@@ -1074,38 +1429,92 @@ pub fn handle_unpin(backend: &Backend, name: &str, reason: Option<&str>) -> Resu
 /// [`CloudBackend::bucket_reader`]: crate::session::cloud::CloudBackend::bucket_reader
 pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
     use crate::session::cloud::CloudBackend;
-    use crate::session::needed::{needed, Answer, Bucket};
+    use crate::session::needed::{needed_noted, Answer, Bucket};
 
-    let answer = match needed_store() {
-        Ok((base, None)) => needed(
+    let (answer, notice) = match needed_store() {
+        Ok((base, None)) => needed_noted(
             &base,
             std::path::Path::new(path),
             &Bucket::None,
             owner_ended,
         ),
         Ok((base, Some(cloud))) => match CloudBackend::bucket_reader(base.clone(), &cloud) {
-            Ok(reader) => needed(
+            Ok(reader) => needed_noted(
                 &base,
                 std::path::Path::new(path),
                 &Bucket::Reads(&reader),
                 owner_ended,
             ),
-            Err(_) => needed(
+            Err(_) => needed_noted(
                 &base,
                 std::path::Path::new(path),
                 &Bucket::Unavailable,
                 owner_ended,
             ),
         },
-        Err(e) => Answer::Undecided(format!(
-            "can't decide: the sessions directory can't be found: {e:#}"
-        )),
+        Err(e) => (
+            Answer::Undecided(format!(
+                "can't decide: the sessions directory can't be found: {e:#}"
+            )),
+            None,
+        ),
     };
+    if let Some(notice) = notice {
+        eprintln!("{notice}");
+    }
     match &answer {
         Answer::Undecided(_) => eprintln!("{}", answer.line()),
         _ => println!("{}", answer.line()),
     }
     crate::exit::exit(answer.exit_code());
+}
+
+/// Handle `koto session ensure <PATH> [--owner-ended]`: land the copies the
+/// sessions under `path` owe ([`crate::session::ensure`]), print the run's
+/// summary as one JSON object, and exit 0 when everything landed, 1 when
+/// anything is left, 2 when the sessions under `path` can't be found, and 3
+/// (`store_mismatch`) when one of them belongs to another session store.
+pub fn handle_ensure(backend: &Backend, path: &str, owner_ended: bool) -> Result<()> {
+    use crate::session::ensure::{self, Deadline, SystemClock, RUN_DEADLINE};
+    use crate::session::needed::items;
+
+    let clock = SystemClock;
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let base = ensure::local_of(backend).base_dir().to_path_buf();
+    let sessions = match items::sessions_under(&base, std::path::Path::new(path)) {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            eprintln!("koto: session ensure: can't walk {path}: {e}");
+            crate::exit::exit(2);
+        }
+    };
+    // The store guard has no one session to check for this verb, so it
+    // checks each one here, as prune does: a session under the path whose
+    // header records another store refuses the whole run, exit 3, before
+    // anything is put. The sessions of this store are marked unchecked
+    // first, so `needed` keeps the path for them; the other store's are left
+    // as they are. A receiver outside the path is checked where its copies
+    // would be written ([`crate::session::ensure`]).
+    if let Some(resolved) = super::store_guard::resolved_store() {
+        let mut refused = None;
+        let mut ours = Vec::new();
+        for s in &sessions {
+            match super::store_guard::mismatch_for(&resolved, s) {
+                Some(mismatch) if refused.is_none() => refused = Some(mismatch),
+                Some(_) => {}
+                None => ours.push(s.clone()),
+            }
+        }
+        if let Some(mismatch) = refused {
+            ensure::mark_refused(backend, ours).complain("session ensure");
+            super::store_guard::exit_with_store_mismatch(&mismatch);
+        }
+    }
+    let enumeration = items::enumerate(backend, &sessions);
+    let report = ensure::ensure(backend, &enumeration, &deadline, owner_ended);
+    report.complain("session ensure");
+    println!("{}", report.summary());
+    crate::exit::exit(report.exit_code());
 }
 
 /// The sessions directory `koto session needed` reads, resolved the way
@@ -1155,59 +1564,6 @@ pub fn handle_origin(backend: &Backend, name: &str) -> Result<()> {
             )
         }
     }
-}
-
-/// Handle `koto session identity <name> [--json]`: print the session's id,
-/// its run id and its run's template name and hash, each under the
-/// attribute name its records use. A value that didn't resolve is left out.
-///
-/// Reads this host's store only, as the lookup behind the records does,
-/// and writes nothing: no cache is filled, so the command can be run
-/// against a session another process is ticking.
-pub fn handle_identity(backend: &Backend, name: &str, json: bool) -> Result<()> {
-    use crate::session::lineage::{identity, IdentityError};
-
-    let found = match identity(backend, name) {
-        Ok(found) => found,
-        Err(e) => {
-            let (error, code) = match e {
-                IdentityError::InvalidName(reason) => (reason, super::EXIT_CALLER_ERROR),
-                IdentityError::NoSuchSession => (
-                    format!("session '{name}' does not exist"),
-                    super::EXIT_CALLER_ERROR,
-                ),
-                IdentityError::Unreadable(reason) => (
-                    format!("the header of session '{name}' can't be read: {reason}"),
-                    super::EXIT_INFRASTRUCTURE,
-                ),
-            };
-            super::exit_with_error_code(
-                serde_json::json!({ "error": error, "command": "session identity" }),
-                code,
-            )
-        }
-    };
-    let pairs: Vec<(&str, String)> = [
-        ("koto.session.id", found.session_id),
-        ("koto.run.id", found.run_id),
-        ("koto.run.template.name", found.run_template.name),
-        ("koto.run.template.hash", found.run_template.hash),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| Some((key, value?)))
-    .collect();
-    if json {
-        let object: serde_json::Map<String, serde_json::Value> = pairs
-            .into_iter()
-            .map(|(key, value)| (key.to_string(), serde_json::Value::String(value)))
-            .collect();
-        println!("{}", serde_json::Value::Object(object));
-    } else {
-        for (key, value) in pairs {
-            println!("{key}={value}");
-        }
-    }
-    Ok(())
 }
 
 /// Handle `koto session hierarchy <name> [--json]`: judge the hierarchy
@@ -1483,7 +1839,9 @@ pub fn handle_list_pinned(backend: &Backend, json: bool) -> Result<()> {
         let state = match kind {
             Some(SessionKind::Ordinary) => match inspect(base, &name, &mut cache).status {
                 SessionStatus::Running => "running",
-                SessionStatus::Terminal | SessionStatus::Cancelled => "finished",
+                SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced => {
+                    "finished"
+                }
                 SessionStatus::Unreadable => "unreadable",
             },
             // An anchor or close record found pinned (it arrived by
@@ -1610,7 +1968,11 @@ pub(crate) fn live_members(
     let mut judge = Judge::new(&graph, settings, std::time::SystemTime::now());
     match judge.judge(name, &Scope::Whole) {
         Ok(j) => {
-            let related = crate::session::continues_bucket::relation_at_removal(backend, &j, name);
+            let mut related =
+                crate::session::continues_bucket::relation_at_removal(backend, &j, name);
+            // The copies it holds are the caller's to report, with what else
+            // the removal loses ([`question_holds`]).
+            related.copies = Default::default();
             let members = match &j.verdict {
                 Verdict::Keep { keepers, .. } => keepers
                     .iter()
@@ -1669,18 +2031,26 @@ pub(crate) fn warn_live_members(name: &str, live: &LiveMembers) {
 
 /// What an explicit removal of `name` would orphan: the questions it holds
 /// something of (`crate::decisions::questions::holds_of`), and whatever
-/// couldn't be read to tell, read from the local store under `base` only,
-/// so the cloud backend makes no request.
+/// couldn't be read to tell. The questions are read from the local store
+/// under `base` only. The copies of its children's items are too, except
+/// under the cloud backend, which puts them in the bucket alone: there the
+/// bucket is asked, in one listing, and its answer, which counts this
+/// host's files as well, stands in place of the local one.
 pub(crate) fn question_holds(
+    backend: &dyn SessionBackend,
     base: &std::path::Path,
     name: &str,
 ) -> crate::decisions::questions::Orphans {
-    crate::decisions::questions::orphans(
+    let mut orphans = crate::decisions::questions::orphans(
         &Backend::Local(crate::session::local::LocalBackend::with_base_dir(
             base.to_path_buf(),
         )),
         name,
-    )
+    );
+    if let Some(held) = backend.as_cloud().and_then(|c| c.orphaned_at_removal(name)) {
+        orphans.copies = held;
+    }
+    orphans
 }
 
 /// The `orphaned_questions` a forced removal prints: one object per
@@ -1735,17 +2105,22 @@ pub(crate) fn holds_reasons(orphans: &crate::decisions::questions::Orphans) -> S
             shown.join("; ")
         ));
     }
+    if orphans.copies.keeps() {
+        each.push(format!("it {}", orphans.copies.text()));
+    }
     each.join("; ")
 }
 
 /// What a `holds_question` refusal of `name` tells the caller to do, ending
 /// in `koto session cleanup <name> --force`. With holds: the way out
-/// [`crate::decisions::questions::way_out`] names, then `alternative` (how
+/// [`crate::decisions::questions::way_out`] names, and the inherit or
+/// dismissal that settles a removed child's item, and the command that
+/// delivers the copies it owes, then `alternative` (how
 /// the command is introduced) and the command, after a sentence that
 /// `--force` doesn't check what couldn't be read when something couldn't.
-/// With nothing but decisions that couldn't be read there is no question to
-/// answer, reverse or pass, so it says only that `--force` removes the
-/// session without the check, and gives the command.
+/// With nothing but decisions that couldn't be read there is nothing to
+/// settle first, so it says only that `--force` removes the session without
+/// the check, and gives the command.
 pub(crate) fn holds_way_out(
     name: &str,
     orphans: &crate::decisions::questions::Orphans,
@@ -1755,14 +2130,25 @@ pub(crate) fn holds_way_out(
         "koto session cleanup {} --force",
         crate::session::hierarchy::display_text(name)
     );
-    if orphans.holds.is_empty() {
+    let mut first = Vec::new();
+    if !orphans.holds.is_empty() {
+        first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
+    }
+    if !orphans.copies.orphaned.is_empty() {
+        first.push(
+            "Take each removed child's item over with koto decisions inherit or close it with \
+             koto decisions dismiss first"
+                .to_string(),
+        );
+    }
+    if let Some(command) = orphans.copies.owed.command() {
+        first.push(format!("Deliver the copies it owes with {command} first"));
+    }
+    if first.is_empty() {
         return format!("--force removes the session without checking what it holds: {command}");
     }
-    let holds = format!(
-        "{}, or {alternative} with: {command}",
-        crate::decisions::questions::way_out(&orphans.holds)
-    );
-    if orphans.unreadable.is_empty() {
+    let holds = format!("{}, or {alternative} with: {command}", first.join(". "));
+    if orphans.unreadable.is_empty() && orphans.copies.unreadable.is_empty() {
         holds
     } else {
         format!("--force removes the session without checking what couldn't be read. {holds}")
@@ -1785,6 +2171,7 @@ pub(crate) fn holds_error(
     if !orphans.unreadable.is_empty() {
         err.insert("decisions_unreadable".into(), unreadable_json(orphans));
     }
+    err.extend(crate::session::hierarchy::held_copies_json(&orphans.copies));
     err.insert(
         "force_command".into(),
         format!("koto session cleanup {} --force", display_text(name)).into(),
@@ -1832,6 +2219,20 @@ pub(crate) fn warn_orphaned(name: &str, orphans: &crate::decisions::questions::O
             h.held.loss()
         );
     }
+    if !orphans.copies.orphaned.is_empty() {
+        eprintln!(
+            "warning: removed '{}' with --force; it {}, and no record of them is left",
+            sanitize(name),
+            crate::decisions::children::orphaned::orphaned_text(&orphans.copies.orphaned)
+        );
+    }
+    if orphans.copies.owed.keeps() {
+        eprintln!(
+            "warning: removed '{}' with --force; it {}, and nothing was delivered",
+            sanitize(name),
+            orphans.copies.owed.clause()
+        );
+    }
 }
 
 /// Warn on stderr, before a forced removal of `name` starts, about each
@@ -1839,7 +2240,7 @@ pub(crate) fn warn_orphaned(name: &str, orphans: &crate::decisions::questions::O
 /// first, since a removal that fails partway never reaches the report.
 pub(crate) fn warn_unreadable(name: &str, orphans: &crate::decisions::questions::Orphans) {
     use crate::session::hierarchy::sanitize;
-    for u in &orphans.unreadable {
+    for u in orphans.unreadable.iter().chain(&orphans.copies.unreadable) {
         eprintln!(
             "warning: removing '{}' with --force without checking what it holds, since this \
              couldn't be read: {}",
@@ -1927,201 +2328,6 @@ pub(crate) fn record_requester_link(backend: &Backend, session: &str, requested_
         return;
     }
     record_dispatched_by_via(backend, session, requested_by, "leg");
-}
-
-/// Refuse `koto session rebind <name>` from a directory that is neither the
-/// session's own workspace nor the one the rebind moves it to, when koto
-/// can't tell which bucket copy is the session's own (koto#477).
-///
-/// A session that records the prefix it was created under is pushed there
-/// whatever directory the rebind runs in, so it rebinds from anywhere, and
-/// so does one recorded before koto named the prefix once its copy is
-/// located. One that can't be located would be pushed under the third
-/// directory's prefix, where neither the old workspace nor the new one reads
-/// it. Run from the target (the usual `koto session rebind <name>` stood in
-/// the new checkout) it is accepted even when every directory the session
-/// records is gone, as for a session whose instance was torn down; the
-/// rebind's fence makes any writer left at the old anchor refuse. The local
-/// backend never refuses.
-pub fn rebind_guard(backend: &Backend, name: &str, to: Option<&str>) -> Result<()> {
-    use crate::session::{Unlocated, UnlocatedReason};
-    use std::path::{Path, PathBuf};
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let here = canonical(&std::env::current_dir()?);
-    let target = to.map_or_else(|| here.clone(), |dir| canonical(&PathBuf::from(dir)));
-    if target == here {
-        return Ok(());
-    }
-    let Err(e) = backend.check_located(name) else {
-        return Ok(());
-    };
-    let Some(Unlocated {
-        reason: UnlocatedReason::NoRecordedPrefix { anchor, .. },
-        ..
-    }) = e.downcast_ref::<Unlocated>()
-    else {
-        return Err(e);
-    };
-    let at = anchor
-        .as_deref()
-        .unwrap_or("the directory the session was started in");
-    anyhow::bail!(
-        "{e}. A rebind of it runs from the directory it is bound to or from the directory it \
-         moves to: run `koto session rebind {name} --to {}` from {at}, or `koto session rebind \
-         {name}` from {}",
-        target.display(),
-        target.display()
-    )
-}
-
-/// Move a session's execution anchor to `to`, defaulting to the
-/// current working directory.
-///
-/// The anchor is the directory every tick runs its gates and actions
-/// in, and `koto next` refuses from anywhere outside it. This is the
-/// only verb that changes one (Decision 6 of
-/// `DESIGN-koto-runs-commands.md`), so a checkout that genuinely moved
-/// is repaired by one deliberate command and the move lands in the log
-/// as an `execution_anchor_rebound` event instead of happening
-/// silently. Nothing here cares how the session was created, so it
-/// works on a child exactly as on any other session.
-///
-/// Rebinding to the directory the session is already bound to appends
-/// nothing and reports `rebound: false`. The event means the anchor
-/// moved; a no-op invocation did not move it.
-pub fn handle_rebind(backend: &dyn SessionBackend, name: &str, to: Option<&str>) -> Result<()> {
-    use crate::engine::types::{now_iso8601, EventPayload};
-    use anyhow::Context;
-    use std::path::PathBuf;
-
-    // `name` reaches a path join below, so it goes through the
-    // newtype before any filesystem call, as every other
-    // caller-supplied session id in this module does.
-    let name = ValidatedSessionId::new(name)?.into_inner();
-    let name = name.as_str();
-
-    if !backend.exists(name) {
-        anyhow::bail!("session '{}' does not exist", name);
-    }
-
-    let requested = match to {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::current_dir()
-            .context("--to was omitted and the current directory could not be read")?,
-    };
-
-    // The per-tick check compares canonical paths, so the anchor is
-    // stored the way it will be read. Canonicalizing here also means a
-    // target that does not resolve is refused now, rather than written
-    // and then refused on every tick afterwards.
-    let target = std::fs::canonicalize(&requested).with_context(|| {
-        format!(
-            "cannot rebind '{}' to {}: no such directory on this machine",
-            name,
-            requested.display()
-        )
-    })?;
-    if !target.is_dir() {
-        anyhow::bail!(
-            "cannot rebind '{}' to {}: not a directory",
-            name,
-            target.display()
-        );
-    }
-
-    let from = backend.read_header(name)?.execution_dir;
-
-    if from.as_deref() == Some(target.as_path()) {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "name": name,
-                "rebound": false,
-                "from": from,
-                "to": target,
-            }))?
-        );
-        return Ok(());
-    }
-
-    // A run in flight runs its command in the old anchor and keeps its
-    // locks in the session's directory; the move waits until it has ended
-    // (PRD R24).
-    #[cfg(unix)]
-    if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
-        super::exit_with_error_code(
-            serde_json::json!({
-                "error": {
-                    "code": "background_run_in_flight",
-                    "message": crate::engine::background::in_flight_refusal(name, &run_id),
-                    "run_id": run_id,
-                },
-                "command": "session rebind",
-            }),
-            2,
-        );
-    }
-
-    // Under the cloud backend, the home before the move, when it has one:
-    // a session that takes its home from its anchor moves home with it.
-    let home_before = backend
-        .as_cloud()
-        .map(|cloud| cloud.home_prefix(name).ok().map(|home| home.prefix));
-
-    // Event first, header second, matching the adoption path in
-    // `handle_next`: a crash between the two leaves a visible record of
-    // the move rather than a silent one.
-    let payload = EventPayload::ExecutionAnchorRebound {
-        from: from.clone(),
-        to: target.clone(),
-    };
-    backend.append_event(name, &payload, &now_iso8601())?;
-
-    // Through the backend, which pushes the rewritten header: a local
-    // rewrite alone is undone by the next read's pull on the cloud
-    // backend (koto#310).
-    backend.rewrite_header(name, &|mut h| {
-        // The origin record moves with an explicit, audited rebind, so
-        // `koto init --attach-live` from the new checkout still finds
-        // its own session. A session with no origin record gets none:
-        // nothing backfills one.
-        //
-        // The rebind also fences the anchor it leaves (koto#477): the epoch
-        // goes up and the old anchor is retired, so a process still writing
-        // from there gets `session_rebound` instead of forking the log.
-        if let Some(origin) = h.origin.as_mut() {
-            let left = from.clone().unwrap_or_else(|| origin.anchor.clone());
-            origin.anchor = target.clone();
-            crate::session::rebind_fence::advance(origin, Some(&left), &target);
-        }
-        h.execution_dir = Some(target.clone());
-        h
-    })?;
-
-    // The rewrite pushed the state file to the new home; the context keys
-    // go there too, or stderr names the ones that didn't (koto#524).
-    // A key that didn't is marked owed at the new home, and the rebind,
-    // already done, exits 3 with `push_owed` naming it: `koto session flush`
-    // sends it.
-    if let (Some(cloud), Some(before)) = (backend.as_cloud(), home_before) {
-        if !cloud
-            .carry_context_after_rebind(name, before.as_deref())
-            .is_empty()
-        {
-            super::write_contract::exit_push_owed_for(cloud.local().base_dir(), name);
-        }
-    }
-
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "name": name,
-            "rebound": true,
-            "from": from,
-            "to": target,
-        }))?
-    );
-    Ok(())
 }
 
 /// Import session `name` from the workspace at `from` into the current
@@ -2396,45 +2602,18 @@ pub(super) fn refuse_list_steps_usage(err: &clap::Error) -> ! {
     refuse_list_steps(&message, super::EXIT_CALLER_ERROR)
 }
 
-/// Report, and with `apply` restore, the sessions the old-layout migration
-/// moved into quarantine because their name was already taken at the flat
-/// level.
+/// Report the sessions the old-layout migration moved into quarantine
+/// because their name was already taken at the flat level.
 ///
-/// Reporting is the default because this moves real user data. `--apply`
-/// commits, and it commits in bulk: an install that accumulated a thousand
-/// collisions is not one anybody should resolve a session at a time.
-/// `--session` narrows the set by original name for the case where somebody
-/// wants one workflow back and not the rest.
-///
-/// Idempotent by construction. A name that matches nothing in the quarantine
-/// is reported under `unmatched` rather than failing, so re-running after a
-/// successful recovery is a no-op instead of an error. The command exits
-/// non-zero only when a move was attempted and failed, which leaves that
-/// session in quarantine and the run repeatable.
-pub fn handle_recover(backend: &Backend, apply: bool, sessions: &[String]) -> Result<()> {
+/// Reads the quarantine and writes nothing. Each row names the directory,
+/// the session it held and the name it would come back under
+/// (`recovered_as`), or why it can't (`skipped`).
+pub fn handle_recover(backend: &Backend) -> Result<()> {
     let base = backend.local_base_dir().to_path_buf();
-    let mut entries = recover::scan(&base);
-
-    let mut unmatched: Vec<&String> = Vec::new();
-    if !sessions.is_empty() {
-        for wanted in sessions {
-            let matched = entries
-                .iter()
-                .any(|e| e.session_id.as_deref() == Some(wanted.as_str()));
-            if !matched {
-                unmatched.push(wanted);
-            }
-        }
-        entries.retain(|e| {
-            e.session_id
-                .as_deref()
-                .is_some_and(|id| sessions.iter().any(|s| s == id))
-        });
-    }
+    let entries = recover::scan(&base);
 
     let mut rows = Vec::with_capacity(entries.len());
-    let (mut recovered, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-
+    let mut skipped = 0usize;
     for entry in &entries {
         let mut row = serde_json::json!({
             "repo_id": entry.repo_id,
@@ -2442,85 +2621,28 @@ pub fn handle_recover(backend: &Backend, apply: bool, sessions: &[String]) -> Re
             "path": entry.path.display().to_string(),
             "recovered_as": entry.proposed_id(),
         });
-
-        if !apply {
-            match entry.proposed_id() {
-                Some(_) => {
-                    row["status"] = serde_json::json!("pending");
-                }
-                None => {
-                    skipped += 1;
-                    row["status"] = serde_json::json!("skipped");
-                    row["reason"] = serde_json::json!(
-                        "no state file, or a name that would not be a valid session id"
-                    );
-                }
-            }
-            rows.push(row);
-            continue;
-        }
-
-        match recover::recover_one(&base, entry) {
-            recover::Outcome::Recovered { id, header_error } => {
-                recovered += 1;
-                row["status"] = serde_json::json!("recovered");
-                row["recovered_as"] = serde_json::json!(id);
-                row["header_rewritten"] = serde_json::json!(header_error.is_none());
-                if let Some(e) = header_error {
-                    row["reason"] = serde_json::json!(format!(
-                        "the session is back in place, but its state file header still \
-                         names the old id: {e}"
-                    ));
-                }
-            }
-            recover::Outcome::Skipped(reason) => {
+        match entry.proposed_id() {
+            Some(_) => row["status"] = serde_json::json!("pending"),
+            None => {
                 skipped += 1;
                 row["status"] = serde_json::json!("skipped");
-                row["reason"] = serde_json::json!(reason);
-            }
-            recover::Outcome::Failed(reason) => {
-                failed += 1;
-                row["status"] = serde_json::json!("failed");
-                row["reason"] = serde_json::json!(reason);
+                row["reason"] = serde_json::json!(
+                    "no state file, or a name that would not be a valid session id"
+                );
             }
         }
         rows.push(row);
     }
 
-    let mut report = serde_json::json!({
+    let report = serde_json::json!({
         "quarantine_dir": recover::quarantine_root(&base).display().to_string(),
-        "applied": apply,
         "sessions": rows,
         "summary": {
             "total": entries.len(),
-            "recovered": recovered,
             "skipped": skipped,
-            "failed": failed,
         },
-        "unmatched": unmatched,
     });
-
-    if !apply && entries.len() > skipped {
-        report["hint"] = serde_json::json!(
-            "run `koto session recover --apply` to move these back into the session list"
-        );
-    }
-    if backend.is_cloud() {
-        report["note"] = serde_json::json!(
-            "recovery works on the local session store; recovered sessions are not \
-             pushed to the configured bucket by this command"
-        );
-    }
-
     println!("{}", serde_json::to_string_pretty(&report)?);
-
-    if failed > 0 {
-        anyhow::bail!(
-            "{} session(s) could not be recovered and are still in {}",
-            failed,
-            recover::quarantine_root(&base).display()
-        );
-    }
     Ok(())
 }
 
@@ -2757,7 +2879,7 @@ fn parent_remote_presence_label(cloud: &CloudBackend, name: &str) -> &'static st
 }
 
 #[cfg(test)]
-mod rebind_tests {
+mod update_tests {
     use super::*;
     use crate::engine::template_source_status::{check_execution_anchor, ExecutionAnchorCheck};
     use crate::engine::types::EventPayload;
@@ -2765,13 +2887,13 @@ mod rebind_tests {
         cloud_backend_at, header_of, seed_session, serve, state_key_suffix,
     };
 
-    /// koto#310: on the cloud backend a rebind reported success and the
-    /// next command's pull restored the old anchor, because the header
-    /// rewrite never left the machine. The remote copy has to carry the
-    /// new anchor, and the read `koto next` makes from the new directory
-    /// has to find it there.
+    /// koto#310: on the cloud backend a directory change reported success
+    /// and the next command's pull restored the old directory, because the
+    /// header rewrite never left the machine. The remote copy has to carry
+    /// the new directory, and the read `koto next` makes from there has to
+    /// find it.
     #[test]
-    fn a_cloud_rebind_pushes_the_new_anchor_and_next_from_there_proceeds() {
+    fn a_cloud_execution_dir_change_pushes_the_new_dir_and_next_from_there_proceeds() {
         let sessions = tempfile::TempDir::new().unwrap();
         let old = tempfile::TempDir::new().unwrap();
         let new = tempfile::TempDir::new().unwrap();
@@ -2784,11 +2906,15 @@ mod rebind_tests {
         let endpoint = serve(vec![(state_key_suffix("wf"), seeded)]);
         let backend = Backend::Cloud(cloud_backend_at(sessions.path(), endpoint.url.clone()));
 
-        handle_rebind(&backend, "wf", Some(new.path().to_str().unwrap())).unwrap();
+        let request = UpdateRequest {
+            execution_dir: Some(new.path().to_str().unwrap()),
+            ..Default::default()
+        };
+        handle_update(&backend, "wf", &request).unwrap();
 
         let pushed = endpoint
             .last_put(&state_key_suffix("wf"))
-            .expect("rebind pushed the state file");
+            .expect("the update pushed the state file");
         assert_eq!(
             header_of(&pushed).execution_dir,
             Some(new_anchor.clone()),
@@ -2801,7 +2927,7 @@ mod rebind_tests {
         assert_eq!(header.execution_dir, Some(new_anchor.clone()));
         assert!(events.iter().any(|e| matches!(
             &e.payload,
-            EventPayload::ExecutionAnchorRebound { from, to }
+            EventPayload::ExecutionDirChanged { from, to }
                 if from.as_deref() == Some(old_anchor.as_path()) && *to == new_anchor
         )));
         assert_eq!(

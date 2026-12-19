@@ -38,7 +38,8 @@ const MAX_KOTO_DEPTH: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkFact {
     /// The kind's key component: `dispatched-by`, `held-by`, `closes`, or
-    /// one this build doesn't know, which still counts as an edge.
+    /// one this build doesn't know, which still counts as an edge. Never
+    /// `waited-by`, which joins no hierarchy.
     pub kind: String,
     /// The session the link names.
     pub peer: String,
@@ -177,6 +178,13 @@ pub struct SessionFacts {
     /// Whether the session holds any file under `koto/decisions/`, so it
     /// may have raised a question the retention engine must ask about.
     pub holds_decisions: bool,
+    /// Whether the session's local files hold any key under
+    /// `koto/children/`, so it may hold a removed child's undecided copies
+    /// ([`crate::decisions::children`]). An area that can't be looked into
+    /// counts, so the copy reader says why instead of this walk losing it.
+    /// Under the cloud backend copies are written to the bucket only, so
+    /// `false` here says nothing about the bucket.
+    pub holds_child_copies: bool,
     /// What makes this session's own component unreadable: a malformed
     /// link or `chain/parent`, a symlink or special file under `ctx/koto/`.
     pub problems: Vec<String>,
@@ -307,6 +315,14 @@ pub(crate) fn link_file_names(
     Ok(serde_json::from_slice::<AnyLinkBody>(&body)
         .ok()
         .map(|b| (b.session, b.session_id)))
+}
+
+/// Whether `key` is a waited-by link, `koto/links/waited-by/<peer>`, which
+/// is never an edge.
+fn is_waited_by(key: &str) -> bool {
+    key.strip_prefix(LINKS_PREFIX)
+        .and_then(|rest| rest.strip_prefix(LinkKind::WaitedBy.as_str()))
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The predecessor a continues key names, when the key is
@@ -547,6 +563,12 @@ impl SessionFacts {
             }
         }
         for key in keys {
+            // A waited-by link only routes a wake (DESIGN-declared-waits.md,
+            // Decision 5): waiting on a session doesn't keep it, nor it the
+            // waiter, so it joins no hierarchy.
+            if is_waited_by(&key) {
+                continue;
+            }
             match continues_peer(&key) {
                 Some(peer) => {
                     let body = if unreadable.contains(&key) {
@@ -585,6 +607,14 @@ impl SessionFacts {
             let key = format!("{prefix}/{file_name}");
             // The pin is read on its own (`pin::read_at`), whatever its type.
             if key == PIN_KEY {
+                continue;
+            }
+            // The children area holds copies of other sessions' decisions,
+            // keyed deeper than any relation, and no relation: the graph
+            // reads nothing from it but whether it holds a key.
+            if key == crate::decisions::children::AREA {
+                self.holds_child_copies =
+                    crate::decisions::children::orphaned::holds_a_key(&entry.path(), 1);
                 continue;
             }
             let path = entry.path();

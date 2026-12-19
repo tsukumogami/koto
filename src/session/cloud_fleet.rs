@@ -15,13 +15,13 @@
 
 use std::time::Duration;
 
+use crate::session::gated::GatedBucket;
 use s3::error::S3Error;
-use s3::Bucket;
 
 use super::{is_not_found, is_precondition_failed, without_url_userinfo, CloudBackend};
 use crate::session::fleet::{shown_wait, FleetBucket, Listed};
 
-fn list(bucket: &Bucket, prefix: &str) -> Result<Vec<Listed>, String> {
+fn list(bucket: &GatedBucket, prefix: &str) -> Result<Vec<Listed>, String> {
     let pages = bucket
         .list(prefix.to_string(), None)
         .map_err(|e| format!("listing failed: {}", without_url_userinfo(&e.to_string())))?;
@@ -35,7 +35,7 @@ fn list(bucket: &Bucket, prefix: &str) -> Result<Vec<Listed>, String> {
         .collect())
 }
 
-fn get(bucket: &Bucket, key: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+fn get(bucket: &GatedBucket, key: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
     // A ranged GET, so no read takes more than one byte past `max`
     // whatever the object's size; the caller refuses what is over.
     match bucket.get_object_range(key, 0, Some(max as u64)) {
@@ -48,6 +48,16 @@ fn get(bucket: &Bucket, key: &str, max: usize) -> Result<Option<Vec<u8>>, String
         },
         Err(e) if is_not_found(&e) => Ok(None),
         Err(S3Error::HttpFailWithBody(416, _)) => Ok(Some(Vec::new())),
+        Err(e) => Err(without_url_userinfo(&e.to_string())),
+    }
+}
+
+fn head(bucket: &GatedBucket, key: &str) -> Result<bool, String> {
+    match bucket.head_object(key) {
+        Ok((_, code)) if (200..300).contains(&code) => Ok(true),
+        Ok((_, 404)) => Ok(false),
+        Ok((_, code)) => Err(format!("the bucket answered {code}")),
+        Err(e) if is_not_found(&e) => Ok(false),
         Err(e) => Err(without_url_userinfo(&e.to_string())),
     }
 }
@@ -104,6 +114,16 @@ impl FleetBucket for CloudBackend {
         }
     }
 
+    fn fleet_head(&self, key: &str) -> Result<bool, String> {
+        head(&self.bucket, key)
+    }
+
+    fn fleet_head_within(&self, key: &str, wait: Duration) -> Result<bool, String> {
+        let bucket = self.bucket_within(wait)?;
+        let key = key.to_string();
+        within(wait, move || head(&bucket, &key))
+    }
+
     fn fleet_list_within(&self, prefix: &str, wait: Duration) -> Result<Vec<Listed>, String> {
         let bucket = self.bucket_within(wait)?;
         let prefix = prefix.to_string();
@@ -134,7 +154,7 @@ impl CloudBackend {
 
     /// A copy of the bucket whose requests time out after `wait` (at
     /// least a millisecond), for a read asked on its own thread.
-    fn bucket_within(&self, wait: Duration) -> Result<Box<Bucket>, String> {
+    fn bucket_within(&self, wait: Duration) -> Result<GatedBucket, String> {
         self.bucket
             .with_request_timeout(wait.max(Duration::from_millis(1)))
             .map_err(|e| format!("the request couldn't be set up: {e}"))

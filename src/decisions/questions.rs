@@ -42,6 +42,7 @@ use serde_json::{json, Value};
 
 use super::body::{DecisionBody, Recipient, Target};
 use super::chain;
+use super::children::orphaned::{self, HeldCopies};
 use super::read::{self, Entry};
 use super::standing::{self, Index, QuestionIndex};
 use super::FORMAT_VERSION;
@@ -55,21 +56,30 @@ pub const SCAN_PROBE_ENV: &str = "KOTO_TEST_QUESTIONS_SCAN_PROBE";
 pub const PERSON_LIMIT: usize = 20;
 
 pub use koto_session_reader::decisions::questions::{
-    addressed_to, addressees, counts_as_question, destination_kept, destination_ok,
-    gone_question_answer, history_labels, identity, is_lifecycle, is_question, label, label_of,
-    lifecycle_rule, may_pass, meaning_of, need_kind_anomaly, need_kind_of, need_of, options_of,
-    person_handle, person_in_effect, question_of, raised_by, reasons, recipient_of, resolve,
-    sequence_of, settle_basis, standing_kind, unsettleable, verified_held, verified_person,
-    waits_on_session, writer_of, Anomaly, Judged, NeedOption, QuestionHost, RaiserTree, Resolution,
-    Runs, Takeovers, ROUTED_ON_TREE, STOOD_FOR,
+    addressed_to, addressees, counts_as_person, counts_as_person_in, counts_as_question,
+    destination_kept, destination_ok, gone_question_answer, history_labels, identity, is_lifecycle,
+    is_program_answer, is_question, label, label_of, lifecycle_rule, may_pass, meaning_of,
+    need_kind_anomaly, need_kind_of, need_of, options_of, person_handle, person_in_effect,
+    question_of, raised_by, reasons, recipient_of, resolve, sequence_of, settle_basis, settled,
+    settled_by, standing_kind, unsettleable, waits_on_session, writer_of, Anomaly, Judged,
+    NeedOption, QuestionHost, RaiserTree, Resolution, Runs, SettledBy, Takeovers, ROUTED_ON_TREE,
+    STOOD_FOR,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
 /// koto's host reads for the question rules: its run chain, its
 /// host-local verified notes, and the raiser's place on the fleet tree.
 impl QuestionHost for Backend {
+    /// The run chain, then every name the session's header absorbed: a
+    /// session a replace folded in is one the session stands for.
     fn run_predecessors(&self, session: &str) -> Vec<String> {
-        chain::run_predecessors(self, session)
+        let mut out = chain::run_predecessors(self, session);
+        for (name, _) in super::read::absorbed_pairs(self, session) {
+            if name != session && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
     }
 
     fn takeovers(&self) -> Takeovers {
@@ -330,7 +340,7 @@ pub fn judge_entry(index: &Index, backend: &Backend, body: &DecisionBody) -> Ent
             return lost;
         };
         let governs = same(w, body);
-        return if governs || verified_person(index, backend, body) {
+        return if governs || counts_as_person(index, backend, body) {
             EntryJudgment {
                 counted: true,
                 reason: Some(reasons::QUESTION_GONE),
@@ -759,8 +769,7 @@ pub(crate) fn cited(index: &Index, decisions: &[&DecisionBody]) -> BTreeSet<(Str
 /// and nothing more. The read never writes, never takes a lock and makes
 /// no network call, so it never blocks the tick it rides on.
 pub fn report(backend: &Backend, session: &str) -> Option<Value> {
-    let mut run = vec![session.to_string()];
-    run.extend(chain::run_predecessors(backend, session));
+    let run = run_of(backend, session);
     let entries: Vec<Entry> = run
         .iter()
         .flat_map(|s| read::read_session_with(backend, s, false))
@@ -802,16 +811,18 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
             "run_mode": answer.authority.run_mode,
             "time": answer.time,
         });
-        if let Some(p) = &answer.prompt {
+        if let Some(p) = answer
+            .prompt
+            .as_ref()
+            .filter(|_| !is_program_answer(answer))
+        {
             answer_json["evidence"] = json!(p.evidence());
             answer_json["attestation"] = super::attest::reading_json(
                 answer,
                 &super::attest::verdict_in(&index, backend, answer),
             );
         }
-        if let Some(reading) = reading_of(&index, backend, answer) {
-            answer_json["reading"] = json!(reading);
-        }
+        super::attest::add_settled(&mut answer_json, &index, backend, answer);
         let mut element = json!({
             "identity": identity(q),
             "session": q.session.name,
@@ -825,24 +836,6 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
         out.push(element);
     }
     (!out.is_empty()).then_some(Value::Array(out))
-}
-
-/// The `reading` a read gives a person's answer on this host, the same
-/// one `show` and `list` give: verified only where this host's note in a
-/// holder's directory lists the answer, or where a trusted key signed its
-/// attestation, and the remote reading otherwise. `None` for an answer
-/// with no prompt, which no person gave.
-fn reading_of(index: &Index, backend: &Backend, answer: &DecisionBody) -> Option<&'static str> {
-    answer.prompt.as_ref()?;
-    let here = index
-        .holders(answer)
-        .iter()
-        .any(|h| super::attest::person_verified(index, backend, h, answer));
-    Some(if here {
-        super::prompt::VERIFIED
-    } else {
-        super::prompt::REMOTE_READING
-    })
 }
 
 /// Add the option `answer` chose and the meaning question `q`'s need gives
@@ -873,14 +866,15 @@ fn add_choice(e: &mut Value, q: &DecisionBody, answer: &DecisionBody) {
 /// lifecycle entry in effect. A closed need adds `closed_at`, the closing
 /// entry's time. An `answered` entry adds its `decider` and, for a
 /// person's answer, the same `reading` [`report`] gives; one that chose an
-/// option adds `option` and `meaning` as [`report`] does. A need no longer
+/// option adds `option` and `meaning` as [`report`] does. The raiser's own
+/// settle by option adds `settled_by`, `option` and `meaning` the same
+/// way, and no `decider`. A need no longer
 /// in effect (reversed or superseded) isn't listed.
 ///
 /// Like [`report`], it reads the local store only: no write, no lock, no
 /// network call.
 pub fn raised(backend: &Backend, session: &str) -> Value {
-    let mut run = vec![session.to_string()];
-    run.extend(chain::run_predecessors(backend, session));
+    let run = run_of(backend, session);
     let entries: Vec<Entry> = run
         .iter()
         .flat_map(|s| read::read_session_with(backend, s, false))
@@ -919,9 +913,17 @@ pub fn raised(backend: &Backend, session: &str) -> Value {
                     e["closed_at"] = json!(closing.time);
                     if closing.kind == "answer" && closing.outcome == "answered" {
                         e["decider"] = json!(closing.decider);
-                        if let Some(reading) = reading_of(&index, backend, closing) {
-                            e["reading"] = json!(reading);
-                        }
+                        super::attest::add_settled(&mut e, &index, backend, closing);
+                        add_choice(&mut e, q, closing);
+                    } else if closing.kind == "answer"
+                        && closing.outcome == "settled"
+                        && subject_str(closing, "option").is_some()
+                    {
+                        // The raiser's own settle by option: who settled,
+                        // and the option and meaning, from the same fields
+                        // a person's answer gives. A free-text settle adds
+                        // neither.
+                        super::attest::add_settled(&mut e, &index, backend, closing);
                         add_choice(&mut e, q, closing);
                     }
                 }
@@ -934,6 +936,108 @@ pub fn raised(backend: &Backend, session: &str) -> Value {
         "session": session,
         "needs": needs,
     })
+}
+
+/// The open typed needs raised in `session` or an earlier member of its run,
+/// as `(identity, need kind)` in the order the run recorded them, for the
+/// wait read's `needs` (PRD R12). A need is typed when it carries a
+/// `need_kind`; its kind is [`need_kind_of`]'s reading. Open is
+/// [`raised`]'s `open`: in effect, with no closing entry. Settled,
+/// withdrawn, moot and reversed needs aren't listed.
+///
+/// `Err` names why the run's decisions couldn't all be read: an entry koto
+/// can't read might be an open need, so the list would be incomplete. Like
+/// [`raised`], it reads the local store only.
+pub fn open_typed_needs(backend: &Backend, session: &str) -> Result<Vec<(String, String)>, String> {
+    let run = run_of(backend, session);
+    let entries: Vec<Entry> = run
+        .iter()
+        .flat_map(|s| read::read_session_with(backend, s, false))
+        .collect();
+    let mut typed = Vec::new();
+    for entry in &entries {
+        match entry {
+            Entry::Unreadable {
+                session, reason, ..
+            } => {
+                return Err(format!(
+                    "the decisions of '{session}' could not be read: {reason}"
+                ))
+            }
+            Entry::Decision(b) if is_question(b) && b.subject.contains_key("need_kind") => {
+                typed.push(&**b)
+            }
+            Entry::Decision(_) => {}
+        }
+    }
+    if typed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let index = Index::scan(backend, false);
+    let runs = Runs::new(backend);
+    Ok(typed
+        .into_iter()
+        .filter(|q| index.status(q) == "in-effect" && answer_in_effect(&index, &runs, q).is_none())
+        .map(|q| (identity(q), need_kind_of(q).to_string()))
+        .collect())
+}
+
+/// What the local store says of a need a wait names, for the session that
+/// declared the wait (PRD R6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeedStanding {
+    /// Open, and raised by the session or an earlier member of its run.
+    Open,
+    /// Raised in the run and closed: `settled`, `withdrawn`, `moot` or
+    /// `settled-on-intent`, the state [`raised`] reports.
+    Closed(&'static str),
+    /// A question in effect that another session raised, by that
+    /// session's name.
+    Foreign(String),
+    /// Nothing in effect in the local store by that identity.
+    Unresolved,
+}
+
+/// The standing of each of `identities` for `session`, from one read of
+/// the local store; every identity asked about has an entry. Like
+/// [`raised`], it reads the local store only.
+pub fn needs_standing(
+    backend: &Backend,
+    session: &str,
+    identities: &[String],
+) -> BTreeMap<String, NeedStanding> {
+    let mut out: BTreeMap<String, NeedStanding> = identities
+        .iter()
+        .map(|i| (i.clone(), NeedStanding::Unresolved))
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let run = run_of(backend, session);
+    let index = Index::scan(backend, false);
+    let runs = Runs::new(backend);
+    for q in decisions(&index) {
+        if !is_question(q) || index.status(q) != "in-effect" {
+            continue;
+        }
+        let Some(slot) = out.get_mut(&identity(q)) else {
+            continue;
+        };
+        *slot = if !run.contains(&q.session.name) {
+            NeedStanding::Foreign(q.session.name.clone())
+        } else {
+            match answer_in_effect(&index, &runs, q) {
+                None => NeedStanding::Open,
+                Some(closing) => NeedStanding::Closed(match closing.kind.as_str() {
+                    "moot" => "moot",
+                    "settled-on-intent" => "settled-on-intent",
+                    _ if closing.outcome == "withdrawn" => "withdrawn",
+                    _ => "settled",
+                }),
+            }
+        };
+    }
+    out
 }
 
 /// What a session holds that an open question depends on, or that keeps
@@ -970,8 +1074,8 @@ impl Held {
             Held::Answer => "the answer in effect: the question reads open again",
             Held::PassUp => "a pass-up: the question waits on the addressee it had before it",
             Held::PersonAnswer => {
-                "a person's answer this host verified against its prompt: no other copy of it \
-                 reads verified here"
+                "a person's answer that counts on this host only (verified against its prompt, \
+                 or entered through a program and noted here): no other copy of it counts here"
             }
         }
     }
@@ -1006,12 +1110,30 @@ pub struct Hold {
 }
 
 impl Hold {
+    /// Whether this is a [`Held::PersonAnswer`] the question's own raiser
+    /// holds: the answer's session id is the question's. Only the program
+    /// route records a person's answer in the raiser itself; every other
+    /// answer sits in the session it was given in.
+    pub fn own_question(&self) -> bool {
+        let sid = |s: &str| s.split('/').next().map(str::to_string);
+        self.held == Held::PersonAnswer
+            && self
+                .answer
+                .as_deref()
+                .is_some_and(|a| sid(a) == sid(&self.identity))
+    }
+
     /// What the session holds, for a message: `it <describe>`, sanitized,
     /// naming the answer of a [`Held::PersonAnswer`].
     pub fn describe(&self) -> String {
         use crate::session::hierarchy::sanitize;
         let identity = sanitize(&self.identity);
         match &self.answer {
+            Some(a) if self.own_question() => format!(
+                "holds the person's answer {}, entered through a program, to its own question \
+                 {identity}",
+                sanitize(a)
+            ),
             Some(a) => format!(
                 "holds the verified person answer {} to the question {identity}",
                 sanitize(a)
@@ -1033,19 +1155,16 @@ pub fn way_out(holds: &[Hold]) -> &'static str {
 }
 
 /// Whether `b`, read from session directory `holder`, is a person's answer
-/// whose `reading` is `verified` here: an answer aimed at a question that
-/// carries a prompt (only a person's answer does), judged by
-/// its attestation when it carries one and otherwise by
-/// [`standing::verified_in`] for `holder`, the test `koto decisions show`
-/// prints `reading` from.
+/// that counts here: an answer aimed at a question that carries a prompt
+/// (only a person's answer does), judged by its attestation when it carries
+/// one and otherwise by [`standing::verified_in`] for `holder`, the test
+/// `koto decisions show` prints `reading` from; or a program answer this
+/// host's note in `holder` lists ([`counts_as_person_in`]).
 fn person_answer_held(backend: &dyn QuestionHost, holder: &str, b: &DecisionBody) -> bool {
     b.kind == "answer"
         && b.target.is_some()
-        && b.prompt.is_some()
-        && match &b.attestation {
-            Some(_) => backend.attestation_verified(b, None),
-            None => backend.verified_in(holder, b),
-        }
+        && (b.prompt.is_some() || is_program_answer(b))
+        && counts_as_person_in(None, backend, holder, b)
 }
 
 /// A person's answer a session holds whose reading is `verified` here.
@@ -1133,6 +1252,15 @@ pub fn raised_open(index: &Index, runs: &Runs, session: &str) -> Vec<String> {
 /// question reads and whether or not its raiser is in the store. Each is matched by identity,
 /// never by name, so an answer aimed at a removed session's id holds
 /// nothing once that session is gone, whatever now carries its name.
+///
+/// A person's answer a program entered is recorded in the raiser itself
+/// (or the newest session continuing it), the one entry aimed at a
+/// question that sits in the asker's own aimed area and isn't the raiser's
+/// settle or withdrawal. Counted, it holds the raiser as
+/// [`Held::PersonAnswer`] with the raiser as its own `raiser`
+/// ([`Hold::own_question`]): no hold of the holder on itself apart from
+/// that. Uncounted (no note line on this host), it holds nothing, as the
+/// raiser's own entries never do.
 pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
     let mut out: Vec<Hold> = raised_open(index, runs, session)
         .into_iter()
@@ -1172,7 +1300,9 @@ pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
             // effect: an entry that doesn't count, or one outranked by a
             // person's answer, holds nothing. A settle or a withdrawal the
             // raiser recorded in its own directory goes with the question,
-            // so it holds nothing apart from it.
+            // so it holds nothing apart from it. A counted program answer in
+            // the raiser held above as a person's answer; an uncounted one
+            // goes with the raiser like its settles.
             Held::Answer => {
                 b.session.id != q.session.id
                     && index.status(q) == "in-effect"
@@ -1214,19 +1344,30 @@ pub enum TickHold {
     Open(Vec<String>),
     /// The person's answers it holds whose reading is `verified` here.
     PersonAnswers(Vec<VerifiedAnswer>),
+    /// The undecided items of removed children it holds the only copies
+    /// of, the copies it owes, or what couldn't be read to tell.
+    Copies(HeldCopies),
 }
 
 /// What keeps session `session` at its terminal tick for its questions:
 /// the open questions it raised, else the person's answers it holds that
-/// read verified here, else nothing. One read of its own decisions: the
-/// store is scanned only when it raised a question, and a host-local note
-/// is read only when it holds an answer carrying a prompt, so a session
-/// with neither pays that read alone.
+/// read verified here, else the copies it holds of removed children's
+/// undecided items ([`orphaned::held`]), else nothing. One read of its own
+/// decisions: the store is scanned only when it raised a question, a
+/// host-local note is read only when it holds an answer carrying a prompt,
+/// and the copies only when it holds any, so a session with none of them
+/// pays that read and one look for the copies' directory.
+///
+/// A raiser holding a counted program answer to its own question keeps it
+/// as [`TickHold::PersonAnswers`] (retention `person_answer`), never as an
+/// open question: the need it answers is closed.
 ///
 /// Only the open asks it raised hold it ([`counts_as_question`]): an open
 /// `action`, `check` or `review` need leaves its raiser's terminal tick as
 /// though it weren't there. A parent's sweep of its finished children asks
-/// [`sweep_hold`] instead, which keeps a child for every open need.
+/// [`sweep_hold`] instead, which keeps a child for every open need. A copy
+/// of a removed child's item holds it whatever the item's kind, at both:
+/// no other record of it is left to settle.
 pub fn tick_hold(backend: &Backend, session: &str) -> Option<TickHold> {
     hold_for(backend, session, true)
 }
@@ -1254,7 +1395,11 @@ fn hold_for(backend: &Backend, session: &str, asks_only: bool) -> Option<TickHol
         }
     }
     let answers = verified_among(backend, session, own_decisions(&own));
-    (!answers.is_empty()).then_some(TickHold::PersonAnswers(answers))
+    if !answers.is_empty() {
+        return Some(TickHold::PersonAnswers(answers));
+    }
+    let copies = orphaned::held(backend, session);
+    copies.keeps().then_some(TickHold::Copies(copies))
 }
 
 /// What an explicit removal of a session would orphan, and what couldn't
@@ -1269,12 +1414,16 @@ pub struct Orphans {
     /// read. Either could hide a hold, so an explicit removal is refused
     /// for them as it is for a hold.
     pub unreadable: Vec<String>,
+    /// The undecided items of removed children the session holds the only
+    /// copies of and the copies it owes ([`orphaned::held`]), and what
+    /// couldn't be read to tell.
+    pub copies: HeldCopies,
 }
 
 impl Orphans {
     /// Whether an explicit removal is refused without `--force`.
     pub fn refuses(&self) -> bool {
-        !self.holds.is_empty() || !self.unreadable.is_empty()
+        !self.holds.is_empty() || !self.unreadable.is_empty() || self.copies.keeps()
     }
 }
 
@@ -1294,7 +1443,7 @@ fn session_with_id(
     session_id: &str,
     except: &str,
 ) -> Option<String> {
-    index.sessions().keys().find_map(|s| {
+    let by_header = index.sessions().keys().find_map(|s| {
         if s == except {
             return None;
         }
@@ -1302,14 +1451,24 @@ fn session_with_id(
             .join(crate::session::state_file_name(s));
         let id = crate::session::links::LinkHints::from_state_file(&path).session_id;
         (id.as_deref() == Some(session_id)).then(|| s.clone())
-    })
+    });
+    // A sealed source still carries the id in its header; the session
+    // holding it under the claim rules stands for it instead.
+    match index.maps().claims.get(session_id) {
+        Some(koto_session_reader::decisions::claims::IdClaim::Held(holder)) if holder != except => {
+            Some(holder.clone())
+        }
+        Some(_) => None,
+        None => by_header,
+    }
 }
 
 /// What an explicit removal of session `session` would orphan
 /// ([`holds_of`]) and what couldn't be read to tell, from the local store
-/// only: nothing, at the cost of a read of its own decisions, when every
-/// entry of its own reads and none is a question or an aimed answer or
-/// pass-up.
+/// only: nothing, at the cost of a read of its own decisions and a look
+/// for the copies' directory, when every entry of its own reads, none is a
+/// question or an aimed answer or pass-up, and it holds no copy of a
+/// child's record.
 pub fn orphans(backend: &Backend, session: &str) -> Orphans {
     let own = read::read_session_with(backend, session, false);
     let mut out = Orphans {
@@ -1322,6 +1481,7 @@ pub fn orphans(backend: &Backend, session: &str) -> Orphans {
                 Entry::Decision(_) => None,
             })
             .collect(),
+        copies: orphaned::held(backend, session),
         ..Orphans::default()
     };
     let counts = own.iter().any(|e| match e {
@@ -1419,6 +1579,13 @@ pub fn kept_for_raisers_text(holds: &[Hold]) -> String {
     let each: Vec<String> = holds
         .iter()
         .map(|h| match h.held {
+            // The raiser holding the person's answer to its own question:
+            // there is no other raiser to stay or go.
+            Held::PersonAnswer if h.own_question() => format!(
+                "it {}, which keeps it (removing it would lose {})",
+                h.describe(),
+                h.held.loss()
+            ),
             Held::PersonAnswer => format!(
                 "it {}, which keeps it whether or not its raiser {} stays (removing it would \
                  lose {})",
@@ -1652,6 +1819,107 @@ pub fn open_by_session(backend: &Backend) -> BTreeMap<String, Vec<String>> {
             (!open.is_empty()).then(|| (s.clone(), open))
         })
         .collect()
+}
+
+/// The sessions whose records stand for `session`'s run: itself, then its
+/// supersede predecessors. A session that absorbed earlier ones holds
+/// their records itself, so it is read alone, from its header
+/// (DESIGN-session-replace.md, Decision 2).
+fn run_of(backend: &Backend, session: &str) -> Vec<String> {
+    let mut run = vec![session.to_string()];
+    if read::absorbed_pairs(backend, session).is_empty() {
+        run.extend(chain::run_predecessors(backend, session));
+    }
+    run
+}
+
+#[cfg(test)]
+mod orphaned_copy_tests {
+    use super::*;
+    use crate::decisions::children::orphaned::tests::{dismiss, parent, plant_copy, plant_need};
+
+    const ID: &str = "000000000001";
+
+    fn copies_of(hold: Option<TickHold>) -> HeldCopies {
+        match hold {
+            Some(TickHold::Copies(held)) => held,
+            other => panic!("not held for its copies: {other:?}"),
+        }
+    }
+
+    /// A removed child's open question or need keeps a holder with no open
+    /// decision of its own at its tick and at a parent's sweep, and an
+    /// explicit removal names it, until the item is dismissed.
+    #[test]
+    fn a_removed_childs_open_item_holds_at_the_tick_the_sweep_and_cleanup() {
+        for plant in [plant_copy, plant_need] {
+            let (host, ctx) = parent();
+            assert!(tick_hold(&host.backend, "parent").is_none());
+            assert!(sweep_hold(&host.backend, "parent").is_none());
+            assert!(!orphans(&host.backend, "parent").refuses());
+
+            let identity = plant(&ctx, "child", ID);
+            let want = vec![identity];
+            let tick = copies_of(tick_hold(&host.backend, "parent"));
+            assert_eq!(tick.identities(), want);
+            let sweep = copies_of(sweep_hold(&host.backend, "parent"));
+            assert_eq!(sweep.identities(), want);
+            let removal = orphans(&host.backend, "parent");
+            assert!(removal.refuses());
+            assert_eq!(removal.copies.identities(), want);
+            assert!(removal.holds.is_empty() && removal.unreadable.is_empty());
+
+            dismiss(&host, &ctx, ID);
+            assert!(tick_hold(&host.backend, "parent").is_none());
+            assert!(sweep_hold(&host.backend, "parent").is_none());
+            assert!(!orphans(&host.backend, "parent").refuses());
+        }
+    }
+
+    /// A copy the session owes, and the mark of copies never checked, hold
+    /// it at all three, with no undecided item of its own or anyone's.
+    #[test]
+    fn what_a_session_owes_holds_at_the_tick_the_sweep_and_cleanup() {
+        use crate::decisions::children::owed::tests::plant_owed;
+        use crate::decisions::children::unchecked;
+        for mark in [false, true] {
+            let (host, _) = parent();
+            let want = if mark {
+                unchecked::mark(host.local(), "parent").unwrap();
+                Vec::new()
+            } else {
+                vec![plant_owed(host.local(), "parent", ID)]
+            };
+            let removal = orphans(&host.backend, "parent");
+            assert!(removal.refuses());
+            for held in [
+                copies_of(tick_hold(&host.backend, "parent")),
+                copies_of(sweep_hold(&host.backend, "parent")),
+                removal.copies,
+            ] {
+                assert!(held.orphaned.is_empty() && held.unreadable.is_empty());
+                assert_eq!(held.owed.copies, want);
+                assert_eq!(held.owed.unchecked, mark);
+            }
+        }
+    }
+
+    /// Copies that can't be read keep the holder at all three, saying why.
+    #[test]
+    fn copies_that_cant_be_read_hold_too() {
+        let (host, ctx) = parent();
+        let area = ctx.join(crate::decisions::children::AREA);
+        std::fs::create_dir_all(area.parent().unwrap()).unwrap();
+        std::fs::write(&area, b"a file").unwrap();
+        for held in [
+            copies_of(tick_hold(&host.backend, "parent")),
+            copies_of(sweep_hold(&host.backend, "parent")),
+            orphans(&host.backend, "parent").copies,
+        ] {
+            assert!(held.orphaned.is_empty(), "{held:?}");
+            assert!(held.unreadable[0].contains("can't be read"), "{held:?}");
+        }
+    }
 }
 
 #[cfg(test)]

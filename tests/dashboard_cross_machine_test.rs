@@ -379,7 +379,7 @@ use std::time::Instant;
 
 /// A client of the bucket at `endpoint`, as koto builds one from the
 /// machines' environment.
-fn bucket_at(endpoint: &str) -> Box<s3::Bucket> {
+fn bucket_at(endpoint: &str) -> koto::session::gated::GatedBucket {
     let region = s3::Region::Custom {
         region: "us-east-1".to_string(),
         endpoint: endpoint.to_string(),
@@ -395,6 +395,7 @@ fn bucket_at(endpoint: &str) -> Box<s3::Bucket> {
     s3::Bucket::new(BUCKET, region, credentials)
         .unwrap()
         .with_path_style()
+        .into()
 }
 
 /// Every row of `buffer`, as text.

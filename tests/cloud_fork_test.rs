@@ -7,7 +7,7 @@
 //! directories therefore has two bucket copies. A pull used to write the
 //! fetched copy over the local log without asking whether it held the local
 //! events, so the directory that ran the last command decided which history
-//! the host kept: a rebind run from a new anchor was undone by the next read
+//! the host kept: a directory change run from a new anchor was undone by the next read
 //! from the workspace root, along with every event the root's copy lacked.
 //! A push was a plain PUT, so it could overwrite a copy that moved
 //! underneath it.
@@ -219,19 +219,19 @@ fn has_key_event(log: &str, key: &str) -> bool {
         .any(|e| e["type"] == "context_added" && e["payload"]["key"] == key)
 }
 
-fn has_rebind(log: &str) -> bool {
+fn has_dir_change(log: &str) -> bool {
     events(log)
         .iter()
-        .any(|e| e["type"] == "execution_anchor_rebound")
+        .any(|e| e["type"] == "execution_dir_changed")
 }
 
 /// The report's shape: a hub started from its workspace root with its
-/// anchor elsewhere, written from both, then rebound from a third
+/// anchor elsewhere, written from both, then its directory changed from a third
 /// directory. A read from the root afterwards found the root's older copy
-/// in the bucket and wrote it over the local log, dropping the rebind and
+/// in the bucket and wrote it over the local log, dropping the directory change and
 /// every event the root's copy lacked.
 #[test]
-fn a_read_from_the_root_after_a_rebind_keeps_every_event() {
+fn a_read_from_the_root_after_a_directory_change_keeps_every_event() {
     let s3 = FakeS3::start(BUCKET);
     let host = Host::new(&s3);
     let root = host.dir("ws");
@@ -241,15 +241,24 @@ fn a_read_from_the_root_after_a_rebind_keeps_every_event() {
 
     host.add_ok(&root, "k1");
     host.add_ok(&anchor, "k2");
-    host.ok(&moved, &["session", "rebind", WF]);
+    host.ok(
+        &moved,
+        &[
+            "session",
+            "update",
+            WF,
+            "--execution-dir",
+            moved.to_str().unwrap(),
+        ],
+    );
 
-    // A read from the root: its bucket copy ends before k2 and the rebind.
+    // A read from the root: its bucket copy ends before k2 and the directory change.
     host.ok(&root, &["status", WF]);
 
     let log = host.local_log();
     assert!(
-        has_rebind(&log),
-        "the local log lost its execution_anchor_rebound event after a read from the \
+        has_dir_change(&log),
+        "the local log lost its execution_dir_changed event after a read from the \
          workspace root:\n{log}"
     );
     assert!(
@@ -269,7 +278,7 @@ fn a_read_from_the_root_after_a_rebind_keeps_every_event() {
     for key in ["k1", "k2", "k3"] {
         assert!(has_key_event(&log, key), "{key} missing:\n{log}");
     }
-    assert!(has_rebind(&log));
+    assert!(has_dir_change(&log));
     let remote = String::from_utf8(s3.object(&state_key(&root)).unwrap()).unwrap();
     assert_eq!(remote, log, "the session's bucket copy is the local log");
     for dir in [&anchor, &moved] {
@@ -369,12 +378,12 @@ fn a_push_over_a_copy_that_moved_refuses_and_keeps_the_copy() {
     );
 }
 
-/// `koto session rebind` from a directory that is neither the session's
+/// `koto session update --execution-dir` from a directory that is neither the session's
 /// own nor the one named by `--to` moves a session that records its prefix:
-/// the rebind's header goes up to the session's own copy, and nothing lands
+/// the directory change's header goes up to the session's own copy, and nothing lands
 /// under the third directory's prefix.
 #[test]
-fn a_rebind_from_a_third_directory_pushes_to_the_own_copy() {
+fn a_directory_change_from_a_third_directory_pushes_to_the_own_copy() {
     let s3 = FakeS3::start(BUCKET);
     let host = Host::new(&s3);
     let anchor = host.dir("anchor");
@@ -384,11 +393,20 @@ fn a_rebind_from_a_third_directory_pushes_to_the_own_copy() {
 
     host.ok(
         &elsewhere,
-        &["session", "rebind", WF, "--to", target.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            WF,
+            "--execution-dir",
+            target.to_str().unwrap(),
+        ],
     );
-    assert!(has_rebind(&host.local_log()));
+    assert!(has_dir_change(&host.local_log()));
     let remote = String::from_utf8(s3.object(&state_key(&anchor)).unwrap()).unwrap();
-    assert!(has_rebind(&remote), "the rebind went up to the own copy");
+    assert!(
+        has_dir_change(&remote),
+        "the directory change went up to the own copy"
+    );
     let third = format!("{}/", prefix_of(&elsewhere));
     assert!(
         s3.keys().iter().all(|k| !k.starts_with(&third)),
@@ -420,10 +438,10 @@ fn forget_recorded_prefix(host: &Host) {
 }
 
 /// A session recorded before koto named the prefix, whose copy is under
-/// its anchor's prefix, rebinds from a third directory: the rebind goes up
+/// its anchor's prefix, directory changes from a third directory: the directory change goes up
 /// to that copy, and nothing goes under the third directory's prefix.
 #[test]
-fn a_rebind_of_a_located_unrecorded_session_from_a_third_directory_goes_to_its_copy() {
+fn a_directory_change_of_a_located_unrecorded_session_from_a_third_directory_goes_to_its_copy() {
     let s3 = FakeS3::start(BUCKET);
     let host = Host::new(&s3);
     let anchor = host.dir("anchor");
@@ -434,13 +452,19 @@ fn a_rebind_of_a_located_unrecorded_session_from_a_third_directory_goes_to_its_c
 
     host.ok(
         &elsewhere,
-        &["session", "rebind", WF, "--to", target.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            WF,
+            "--execution-dir",
+            target.to_str().unwrap(),
+        ],
     );
-    assert!(has_rebind(&host.local_log()));
+    assert!(has_dir_change(&host.local_log()));
     let remote = String::from_utf8(s3.object(&state_key(&anchor)).unwrap()).unwrap();
     assert!(
-        has_rebind(&remote),
-        "the rebind went up to the located copy"
+        has_dir_change(&remote),
+        "the directory change went up to the located copy"
     );
     let third = format!("{}/", prefix_of(&elsewhere));
     assert!(
@@ -450,10 +474,10 @@ fn a_rebind_of_a_located_unrecorded_session_from_a_third_directory_goes_to_its_c
 }
 
 /// A session recorded before koto named the prefix, with no copy under
-/// any candidate prefix, refuses a rebind from a third directory, naming
+/// any candidate prefix, refuses a directory change from a third directory, naming
 /// where to run it.
 #[test]
-fn a_rebind_of_an_unrecorded_session_from_a_third_directory_refuses() {
+fn a_directory_change_of_an_unlocated_unrecorded_session_refuses() {
     let s3 = FakeS3::start(BUCKET);
     let host = Host::new(&s3);
     let anchor = host.dir("anchor");
@@ -466,28 +490,27 @@ fn a_rebind_of_an_unrecorded_session_from_a_third_directory_refuses() {
 
     let out = host.koto(
         &elsewhere,
-        &["session", "rebind", WF, "--to", target.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            WF,
+            "--execution-dir",
+            target.to_str().unwrap(),
+        ],
     );
     assert_eq!(out.code, Some(2), "{}", out.describe());
     let err: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
     let message = err["error"].as_str().unwrap();
     assert!(message.starts_with("session_unlocated"), "{message}");
     assert!(message.contains(anchor.to_str().unwrap()), "{message}");
-    assert!(
-        message.contains(&format!(
-            "koto session rebind {WF} --to {}",
-            target.display()
-        )),
-        "the message shows the exact command: {message}"
-    );
     assert_eq!(host.local_log(), before, "nothing was written");
 }
 
-/// A rebind run from the `--to` directory moves the session while its old
-/// anchor still exists; the old anchor's next write then errors on the
-/// rebind's fence instead of forking the log.
+/// A directory change made from the new directory while the old one still
+/// exists leaves the old directory's writes working: nothing is fenced, and
+/// a write from either directory lands in the one log, never a fork of it.
 #[test]
-fn the_old_anchors_next_write_errors_on_the_rebind_fence() {
+fn a_write_from_the_old_directory_still_lands_after_the_change() {
     let s3 = FakeS3::start(BUCKET);
     let host = Host::new(&s3);
     let old = host.dir("old");
@@ -497,38 +520,53 @@ fn the_old_anchors_next_write_errors_on_the_rebind_fence() {
 
     let out = host.ok(
         &new,
-        &["session", "rebind", WF, "--to", new.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            WF,
+            "--execution-dir",
+            new.to_str().unwrap(),
+        ],
     );
-    let rebound: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
-    assert_eq!(rebound["rebound"], serde_json::json!(true));
+    let changed: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(changed["execution_dir"]["changed"], serde_json::json!(true));
     let log = host.local_log();
-    assert_eq!(header(&log)["origin"]["anchor_epoch"], serde_json::json!(1));
+    assert!(
+        header(&log)["origin"].get("anchor_epoch").is_none(),
+        "{log}"
+    );
+    assert!(
+        header(&log)["origin"].get("retired_anchors").is_none(),
+        "{log}"
+    );
     assert_eq!(
-        header(&log)["origin"]["retired_anchors"],
-        serde_json::json!([old.to_str().unwrap()])
+        header(&log)["origin"]["anchor"],
+        serde_json::json!(old.to_str().unwrap()),
+        "origin.anchor keeps the creation directory"
     );
 
     let out = host.add(&old, "k2");
-    assert_ne!(out.code, Some(0), "{}", out.describe());
+    assert_eq!(out.code, Some(0), "{}", out.describe());
     assert!(
-        format!("{}{}", out.stdout, out.stderr).contains("session_rebound"),
+        !format!("{}{}", out.stdout, out.stderr).contains("session_rebound"),
         "{}",
         out.describe()
     );
-    assert_eq!(host.local_log(), log, "the old anchor wrote nothing");
+    assert!(has_key_event(&host.local_log(), "k2"));
     assert!(
-        !s3.keys().iter().any(|k| k.ends_with("/ctx/k2")),
-        "nothing of k2 reached the bucket"
+        s3.keys().iter().any(|k| k.ends_with("/ctx/k2")),
+        "k2 reached the bucket"
     );
 
-    host.add_ok(&new, "k2");
-    assert!(has_key_event(&host.local_log(), "k2"));
+    host.add_ok(&new, "k3");
+    let log = host.local_log();
+    assert!(has_key_event(&log, "k2") && has_key_event(&log, "k3"));
 }
 
 /// When every directory the session records is gone (its instance was torn
-/// down), a rebind run from the `--to` directory still works.
+/// down), a directory change run from the `--to` directory still works.
 #[test]
-fn a_rebind_from_the_target_works_when_every_recorded_directory_is_gone() {
+fn a_directory_change_works_when_every_recorded_directory_is_gone() {
     let s3 = FakeS3::start(BUCKET);
     let host = Host::new(&s3);
     let root = host.dir("ws");
@@ -541,12 +579,18 @@ fn a_rebind_from_the_target_works_when_every_recorded_directory_is_gone() {
 
     let out = host.ok(
         &target,
-        &["session", "rebind", WF, "--to", target.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            WF,
+            "--execution-dir",
+            target.to_str().unwrap(),
+        ],
     );
-    let rebound: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
-    assert_eq!(rebound["rebound"], serde_json::json!(true));
+    let changed: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    assert_eq!(changed["execution_dir"]["changed"], serde_json::json!(true));
     let log = host.local_log();
-    assert!(has_rebind(&log));
+    assert!(has_dir_change(&log));
     assert!(has_key_event(&log, "k1"));
     host.add_ok(&target, "k2");
     assert!(has_key_event(&host.local_log(), "k2"));

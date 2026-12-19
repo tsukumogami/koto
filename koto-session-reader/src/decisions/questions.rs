@@ -168,6 +168,10 @@ pub mod reasons {
     /// A need carrying a `need_kind` while raised to something other than
     /// a person: it reads as an `ask`.
     pub const NEED_KIND_NOT_PERSON: &str = "need_kind_not_person";
+    /// A closing entry a session made, ordered after an inherit or a
+    /// dismissal already in effect on its question: it counts toward
+    /// nothing. A verified person's answer is never late.
+    pub const LATE: &str = "late";
 }
 
 /// One lifecycle entry its writer rule refused: the question stays as it
@@ -727,11 +731,128 @@ pub fn waits_on_session(recipient: &Recipient, name: &str) -> bool {
     matches!(recipient, Recipient::Session(n) | Recipient::Anchor(n) if n == name)
 }
 
+/// The values [`settled_by`] reports.
+pub mod settled {
+    /// A person, at a prompt or in a typed turn.
+    pub const PERSON: &str = "person";
+    /// A person, through a program acting for them.
+    pub const PERSON_PROGRAM: &str = "person-program";
+    /// A session.
+    pub const SESSION: &str = "session";
+    /// The reading of a person's answer entered through a program.
+    pub const PROGRAM_READING: &str = "program";
+    /// The reading of a person's prompt or typed answer.
+    pub const VERIFIED_READING: &str = super::super::prompt::VERIFIED;
+}
+
+/// Whether `entry` was entered for a person by a program: a person decider
+/// with surface [`super::decider::PROGRAM_SURFACE`]. Its shape only; whether
+/// it counts is [`counts_as_person`]'s to say.
+pub fn is_program_answer(entry: &DecisionBody) -> bool {
+    matches!(
+        &entry.decider,
+        Decider::Person { surface, .. } if surface == super::decider::PROGRAM_SURFACE
+    )
+}
+
+/// What a read reports as having settled an entry ([`settled_by`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettledBy<'a> {
+    /// [`settled::PERSON`], [`settled::PERSON_PROGRAM`], or the decider's
+    /// kind otherwise ([`settled::SESSION`] for a session's answer or
+    /// settle).
+    pub settled_by: &'static str,
+    /// [`settled::VERIFIED_READING`] for a person's prompt or typed answer
+    /// (what it claims: a read that can't confirm it on this host prints the
+    /// remote reading instead), [`settled::PROGRAM_READING`] for a program
+    /// answer, and `None` for a session's entry.
+    pub reading: Option<&'static str>,
+    /// The program's name, for a program answer only.
+    pub program: Option<&'a str>,
+}
+
+/// Who a read reports as having settled `entry`, from the entry alone. A
+/// program answer always reads [`settled::PERSON_PROGRAM`] with reading
+/// [`settled::PROGRAM_READING`], whatever its program's name and whether or
+/// not it counts here: never `person` and never a verified reading.
+pub fn settled_by(entry: &DecisionBody) -> SettledBy<'_> {
+    match &entry.decider {
+        Decider::Person { program, .. } if is_program_answer(entry) => SettledBy {
+            settled_by: settled::PERSON_PROGRAM,
+            reading: Some(settled::PROGRAM_READING),
+            program: program.as_deref(),
+        },
+        Decider::Person { .. } => SettledBy {
+            settled_by: settled::PERSON,
+            reading: Some(settled::VERIFIED_READING),
+            program: None,
+        },
+        d => SettledBy {
+            settled_by: d.kind(),
+            reading: None,
+            program: None,
+        },
+    }
+}
+
+/// Whether `answer` has the shape of a program answer that can count: an
+/// `answered` answer by a person through a program, choosing an option,
+/// with no prompt and no attestation.
+fn program_shaped(answer: &DecisionBody) -> bool {
+    is_program_answer(answer)
+        && answer.kind == "answer"
+        && answer.outcome == "answered"
+        && answer.prompt.is_none()
+        && answer.attestation.is_none()
+        && person_handle(answer).is_some()
+        && subject_str(answer, "option").is_some()
+}
+
+/// Whether `answer` counts as the person's on this host: a person's prompt
+/// or typed answer this host verified ([`verified_person`]), or a program
+/// answer ([`is_program_answer`]) that chose an option, carries no prompt,
+/// and that this host's note in one of its holders' directories lists. A
+/// program answer never counts by the prompt rule, and one this host's note
+/// doesn't list (a copy synced from another machine) never counts.
+pub fn counts_as_person(index: &Index, backend: &dyn QuestionHost, answer: &DecisionBody) -> bool {
+    if is_program_answer(answer) {
+        return program_shaped(answer)
+            && index
+                .holders(answer)
+                .iter()
+                .any(|h| backend.verified_in(h, answer));
+    }
+    verified_person(index, backend, answer)
+}
+
+/// [`counts_as_person`] for the copy of `answer` read from session
+/// directory `holder`: a program answer by this host's note there; any other
+/// answer by its attestation when it carries one (checked against the
+/// question `index` holds, or with no question when there is no index),
+/// else by this host's note there. The caller has checked the rest of a
+/// person's answer's shape.
+pub fn counts_as_person_in(
+    index: Option<&Index>,
+    backend: &dyn QuestionHost,
+    holder: &str,
+    answer: &DecisionBody,
+) -> bool {
+    if is_program_answer(answer) {
+        return program_shaped(answer) && backend.verified_in(holder, answer);
+    }
+    match (&answer.attestation, index) {
+        (Some(_), Some(index)) => attested(index, backend, answer),
+        (Some(_), None) => backend.attestation_verified(answer, None),
+        (None, _) => backend.verified_in(holder, answer),
+    }
+}
+
 /// Whether `answer` is a person's answer this host verified: an
 /// `answered` answer by a person decider carrying a prompt that the
 /// host-local note of one of its holders lists. A copy that arrived by
 /// import or by a pull reads as a remote session's answer instead, and is
-/// judged as an answer of the session holding it.
+/// judged as an answer of the session holding it. Counting sites use
+/// [`counts_as_person`], which adds program answers.
 pub fn verified_person(index: &Index, backend: &dyn QuestionHost, answer: &DecisionBody) -> bool {
     answer.kind == "answer"
         && answer.outcome == "answered"
@@ -751,22 +872,6 @@ pub fn verified_person(index: &Index, backend: &dyn QuestionHost, answer: &Decis
 fn attested(index: &Index, backend: &dyn QuestionHost, answer: &DecisionBody) -> bool {
     let question = answer.target.as_ref().and_then(|t| question_of(index, t));
     backend.attestation_verified(answer, question)
-}
-
-/// Whether `answer`, read from session `holder`'s directory, reads as the
-/// person's on this host: by its attestation when it carries one, else by
-/// this host's note in `holder`'s directory (an answer written before
-/// attestations, or on a machine with no key).
-pub fn verified_held(
-    index: &Index,
-    backend: &dyn QuestionHost,
-    holder: &str,
-    answer: &DecisionBody,
-) -> bool {
-    match &answer.attestation {
-        Some(_) => attested(index, backend, answer),
-        None => backend.verified_in(holder, answer),
-    }
 }
 
 /// The `sequence` an answer's attestation carries: its position among the
@@ -809,9 +914,21 @@ pub fn person_in_effect<'i>(
     session_id: &str,
     id: &str,
 ) -> Option<&'i DecisionBody> {
+    person_in_effect_by(index, backend, session_id, id, |_| true)
+}
+
+/// [`person_in_effect`] among the answers `keep` admits.
+fn person_in_effect_by<'i>(
+    index: &'i Index,
+    backend: &dyn QuestionHost,
+    session_id: &str,
+    id: &str,
+    keep: impl Fn(&DecisionBody) -> bool,
+) -> Option<&'i DecisionBody> {
     let persons: Vec<&DecisionBody> = distinct(index.answers_of(session_id, id))
         .into_iter()
-        .filter(|a| verified_person(index, backend, a))
+        .filter(|a| keep(a))
+        .filter(|a| counts_as_person(index, backend, a))
         .collect();
     person_winner(&persons)
 }
@@ -833,6 +950,12 @@ pub fn person_in_effect<'i>(
 /// other kind, a session's answer, or a person answer that reads as a
 /// remote session's changes nothing.
 ///
+/// A program answer recorded in the raiser itself (its session id is the
+/// question's) went with the raiser, as the raiser's settles do, so no copy
+/// of one that survives (an imported or hand-copied directory) stands for
+/// the gone question. One recorded in a session continuing the raiser has
+/// another session id and still counts.
+///
 /// What this can't see: a reversal recorded in the raiser itself went with
 /// the raiser, and a replacing answer whose session was forced out (retention
 /// keeps a session holding a verified person answer otherwise) leaves the
@@ -846,7 +969,33 @@ pub fn gone_question_answer<'i>(
     if index.winner_of(session_id, id).is_some() {
         return None;
     }
-    person_in_effect(index, backend, session_id, id)
+    person_in_effect_by(index, backend, session_id, id, |a| {
+        !(is_program_answer(a) && a.session.id == session_id)
+    })
+}
+
+/// The original an adopted item was inherited from: its `adopted_from`
+/// identity, `<decider session id>/<record id>`, split.
+pub fn adopted_from(item: &DecisionBody) -> Option<(&str, &str)> {
+    subject_str(item, "adopted_from")?
+        .split_once('/')
+        .filter(|(sid, id)| !sid.is_empty() && !id.is_empty())
+}
+
+/// The verified person's answer that closes an adopted item through its
+/// original: the person answer in effect on the `adopted_from` question,
+/// wherever this store holds it. An owner who answers the child's question
+/// from the prompt they already had has answered the item the parent
+/// inherited, so every reader treats the adopted item as answered and
+/// nobody asks the owner again. `None` for an item not adopted, or whose
+/// original has no verified person answer.
+pub fn adopted_closed<'i>(
+    index: &'i Index,
+    backend: &dyn QuestionHost,
+    item: &DecisionBody,
+) -> Option<&'i DecisionBody> {
+    let (sid, id) = adopted_from(item)?;
+    person_in_effect(index, backend, sid, id)
 }
 
 /// Whether `by` names `p` in its `basis`.
@@ -865,6 +1014,18 @@ pub fn question_of<'i>(index: &'i Index, target: &Target) -> Option<&'i Decision
         if matches(b) {
             return Some(b);
         }
+    }
+    // An id a replace absorbed is read from the session holding it now,
+    // and from nowhere when two claims to it can't be told apart.
+    match index.maps().claims.get(&target.id) {
+        Some(super::claims::IdClaim::Held(holder)) => {
+            return match index.find(holder, &target.decision) {
+                Some(Entry::Decision(b)) if matches(b) => Some(&**b),
+                _ => None,
+            };
+        }
+        Some(super::claims::IdClaim::Ambiguous(_)) => return None,
+        None => {}
     }
     index.sessions().values().flatten().find_map(|e| match e {
         Entry::Decision(b) if matches(b) => Some(&**b),
@@ -958,7 +1119,8 @@ pub fn settle_basis(
             why.push(format!("{named} doesn't read back"));
             continue;
         };
-        if a.kind != "answer" || a.outcome != "answered" || a.prompt.is_none() {
+        let program = is_program_answer(a);
+        if a.kind != "answer" || a.outcome != "answered" || (a.prompt.is_none() && !program) {
             why.push(format!("{named} isn't a person's answer"));
             continue;
         }
@@ -975,8 +1137,12 @@ pub fn settle_basis(
                 continue;
             }
         }
-        if !verified_held(index, backend, &c.session, a) {
-            why.push(format!("{named} reads as a remote session's answer"));
+        if !counts_as_person_in(Some(index), backend, &c.session, a) {
+            why.push(if program {
+                format!("{named} is a program's answer this host's note doesn't list")
+            } else {
+                format!("{named} reads as a remote session's answer")
+            });
             continue;
         }
         let Some(t) = &a.target else {
@@ -1032,7 +1198,7 @@ pub struct Judged<'i> {
     pub entry: &'i DecisionBody,
     pub counted: bool,
     pub reason: Option<&'static str>,
-    /// A verified person answer.
+    /// An answer that counts as the person's ([`counts_as_person`]).
     pub person: bool,
 }
 
@@ -1052,6 +1218,34 @@ pub struct Resolution<'i> {
     pub in_effect: Option<&'i DecisionBody>,
     /// The lifecycle entries their writer rule refused.
     pub anomalies: Vec<Anomaly<'i>>,
+    /// The earliest counted inherit or dismissal (a `moot` carrying a
+    /// `disposition`). Session-made closing entries ordered after it are
+    /// late ([`reasons::LATE`]). When a verified person's answer is in
+    /// effect instead, this entry was overtaken by it.
+    pub final_close: Option<&'i DecisionBody>,
+    /// The earliest counted close a session made, of any kind: an inherit,
+    /// a dismissal or a plain moot. When a verified person's answer is in
+    /// effect instead, this entry was overtaken by it.
+    pub first_close: Option<&'i DecisionBody>,
+    /// For an adopted item: the verified person answer to its original
+    /// ([`adopted_closed`]), when that is what is in effect. It is aimed at
+    /// the original, not at this item.
+    pub through_original: Option<&'i DecisionBody>,
+}
+
+impl Resolution<'_> {
+    /// The verified person's answer that overtook a session's close: in
+    /// effect while [`Resolution::first_close`] counted too.
+    pub fn overtaken_by(&self) -> Option<&DecisionBody> {
+        let close = self.first_close?;
+        self.in_effect.filter(|e| !same(e, close))
+    }
+}
+
+/// Whether `e` is an inherit or a dismissal: a `moot` carrying a
+/// `disposition`. A plain `koto decisions moot` writes none.
+pub fn is_disposition_moot(e: &DecisionBody) -> bool {
+    e.kind == "moot" && subject_str(e, "disposition").is_some_and(|d| !d.trim().is_empty())
 }
 
 impl Resolution<'_> {
@@ -1075,11 +1269,16 @@ fn judge_closing(
     let holders = index.holders(e);
     match e.outcome.as_str() {
         "answered" => {
-            if verified_person(index, backend, e) {
+            if counts_as_person(index, backend, e) {
                 return (true, None, true);
             }
             if matches!(current, Recipient::Person(_)) {
                 return (false, Some(reasons::WAITS_ON_PERSON), false);
+            }
+            // A program answer this host doesn't count is the person's or
+            // nothing: it never counts as its holder session's answer.
+            if is_program_answer(e) {
+                return (false, Some(reasons::NOT_ADDRESSEE), false);
             }
             if holders.iter().any(|h| addressed_entry(runs, current, h, e)) {
                 (true, None, false)
@@ -1138,6 +1337,9 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
             closing: Vec::new(),
             in_effect: None,
             anomalies: Vec::new(),
+            final_close: None,
+            first_close: None,
+            through_original: None,
         };
     };
     let mut closing: Vec<Judged> = distinct(index.answers_of(&question.session.id, &question.id))
@@ -1172,12 +1374,41 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
             });
         }
     }
+    // An inherit or a dismissal in effect closes the question against every
+    // closing entry a session makes after it. It never closes it against a
+    // verified person's answer: the owner's word counts wherever it falls in
+    // order, and overtakes the inherit or dismissal. It is final only when
+    // it is the first session-made close: one ordered after an earlier
+    // counted close (a race the writers' checks lose) closes nothing.
+    let first_close = closing
+        .iter()
+        .filter(|j| j.counted && !j.person)
+        .map(|j| j.entry)
+        .min_by(|a, b| order_key(a).cmp(&order_key(b)));
+    let final_close = closing
+        .iter()
+        .filter(|j| j.counted && !j.person)
+        .map(|j| j.entry)
+        .min_by(|a, b| order_key(a).cmp(&order_key(b)))
+        .filter(|e| is_disposition_moot(e));
+    if let Some(f) = final_close {
+        for j in closing.iter_mut() {
+            if j.counted && !j.person && !same(j.entry, f) && order_key(j.entry) > order_key(f) {
+                j.counted = false;
+                j.reason = Some(reasons::LATE);
+            }
+        }
+    }
     let persons: Vec<&DecisionBody> = closing
         .iter()
         .filter(|j| j.counted && j.person)
         .map(|j| j.entry)
         .collect();
-    let in_effect = person_winner(&persons).or_else(|| {
+    // An adopted item is answered when a verified person answered its
+    // original: that answer stands over any session's close of the item,
+    // as it would on the original itself.
+    let through_original = adopted_closed(index, runs.backend(), question);
+    let in_effect = person_winner(&persons).or(through_original).or_else(|| {
         closing
             .iter()
             .filter(|j| j.counted)
@@ -1190,6 +1421,9 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
         closing,
         in_effect,
         anomalies,
+        final_close,
+        first_close,
+        through_original: through_original.filter(|t| in_effect.is_some_and(|e| same(e, t))),
     }
 }
 
@@ -1221,6 +1455,295 @@ mod tests {
     /// An answer to it carrying the option and meaning, and a field a later
     /// koto might add, which this reader must tolerate.
     const ANSWER: &str = r#"{"v":1,"id":"000000000001","session":{"name":"answerer","id":"0e0fd616-b639-42bb-8bba-2dc0379dffbe"},"time":"2026-12-17T04:10:00.000Z","state":"work","log_seq":3,"kind":"answer","outcome":"answered","subject":{"id":"000000000001","meaning":"declined","option":"no","session":"raiser","settled_by":"later-field","text":"no"},"decider":{"kind":"session","session":{"value":"answerer","source":"observed"},"harness":{"value":"","source":"observed"},"anchor":{"value":"","source":"observed"},"agent":{"value":"unknown","source":"observed"},"defaulted":false},"authority":{"kind":"dispatch","level":null,"grants":[],"source":"handed","dispatcher":"none","run_mode":{"value":"unknown","source":"observed"}},"chain":{"links":[],"incomplete":false},"basis":[],"evidence":[],"target":{"name":"raiser","id":"ec7edc9b-977e-4de4-8350-4be248384024","decision":"000000000001"},"written_by":"answerer"}"#;
+
+    /// A host whose note lists every answer: the most generous reading.
+    struct NotesEverything;
+
+    impl QuestionHost for NotesEverything {
+        fn run_predecessors(&self, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn verified_in(&self, _: &str, _: &DecisionBody) -> bool {
+            true
+        }
+    }
+
+    struct Held(super::super::index::Maps);
+
+    impl QuestionIndex for Held {
+        fn maps(&self) -> &super::super::index::Maps {
+            &self.0
+        }
+        fn need_session(&self, _: &str) {}
+        fn need_target(&self, _: &str) {}
+        fn need_all(&self) {}
+    }
+
+    /// [`ANSWER`] entered by a person through a program: surface
+    /// `program`, a program name, an option and no prompt.
+    fn program_answer() -> DecisionBody {
+        let mut v: Value = serde_json::from_str(ANSWER).unwrap();
+        v["decider"] = serde_json::json!({
+            "kind": "person",
+            "handle": {"value": "owner", "source": "handed"},
+            "surface": super::super::decider::PROGRAM_SURFACE,
+            "entering": {
+                "session": {"value": "answerer", "source": "observed"},
+                "harness": {"value": "", "source": "observed"},
+                "anchor": {"value": "", "source": "observed"}
+            },
+            "program": "owner-app"
+        });
+        DecisionBody::parse(v.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_program_answer_is_no_verified_person_answer() {
+        let answer = program_answer();
+        assert_eq!(person_handle(&answer), Some("owner"));
+        let mut sessions = BTreeMap::new();
+        sessions.insert(
+            "answerer".to_string(),
+            vec![Entry::Decision(Box::new(answer.clone()))],
+        );
+        let index = Held(super::super::index::Maps::new(sessions, BTreeMap::new()));
+        assert!(!verified_person(&index, &NotesEverything, &answer));
+    }
+
+    const HOST: [u8; 32] = [7; 32];
+    const OTHER_HOST: [u8; 32] = [9; 32];
+
+    /// A host whose note lines are `lines`, matched the way koto matches
+    /// its `koto-verified-here` note: the line koto would write for this
+    /// host ([`HOST`]), the holder's directory name and the stored body.
+    struct NoteHost {
+        lines: Vec<(String, String)>,
+    }
+
+    impl NoteHost {
+        /// A host whose note in `holder`'s directory holds `line`.
+        fn with(holder: &str, line: String) -> Self {
+            NoteHost {
+                lines: vec![(holder.to_string(), line)],
+            }
+        }
+
+        fn empty() -> Self {
+            NoteHost { lines: Vec::new() }
+        }
+    }
+
+    impl QuestionHost for NoteHost {
+        fn run_predecessors(&self, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
+            let want = super::super::prompt::note_line(&HOST, holder, body);
+            self.lines.iter().any(|(h, l)| h == holder && *l == want)
+        }
+    }
+
+    fn index_of(answer: &DecisionBody) -> Held {
+        let mut sessions = BTreeMap::new();
+        sessions.insert(
+            "answerer".to_string(),
+            vec![Entry::Decision(Box::new(answer.clone()))],
+        );
+        Held(super::super::index::Maps::new(sessions, BTreeMap::new()))
+    }
+
+    /// Whether `answer`, held in `answerer`, counts on `host`, judged both
+    /// over the index and for the one holder; the two must agree.
+    fn counts(answer: &DecisionBody, host: &NoteHost) -> bool {
+        let index = index_of(answer);
+        let all = counts_as_person(&index, host, answer);
+        let held = counts_as_person_in(Some(&index), host, "answerer", answer);
+        assert_eq!(all, held, "{answer:?}");
+        all
+    }
+
+    fn noted(answer: &DecisionBody) -> NoteHost {
+        NoteHost::with(
+            "answerer",
+            super::super::prompt::note_line(&HOST, "answerer", answer),
+        )
+    }
+
+    fn a_prompt() -> super::super::prompt::Prompt {
+        super::super::prompt::Prompt {
+            harness: "h".into(),
+            call: "c".into(),
+            position: 1,
+            mark: super::super::decider::Sourced::observed(super::super::prompt::VERIFIED),
+            typed: None,
+        }
+    }
+
+    /// A program answer to the gone raiser's need, held in `holder` with
+    /// session id `holder_id`, noted there, read with no raiser in the
+    /// store: whether it stands for the gone question.
+    fn stands_for_gone(holder: &str, holder_id: &str) -> bool {
+        let mut answer = program_answer();
+        answer.session.name = holder.to_string();
+        answer.session.id = holder_id.to_string();
+        let target = answer.target.clone().unwrap();
+        let mut sessions = BTreeMap::new();
+        sessions.insert(
+            holder.to_string(),
+            vec![Entry::Decision(Box::new(answer.clone()))],
+        );
+        let index = Held(super::super::index::Maps::new(sessions, BTreeMap::new()));
+        let host = NoteHost::with(
+            holder,
+            super::super::prompt::note_line(&HOST, holder, &answer),
+        );
+        assert!(counts_as_person_in(Some(&index), &host, holder, &answer));
+        gone_question_answer(&index, &host, &target.id, &target.decision).is_some()
+    }
+
+    #[test]
+    fn a_program_answer_recorded_in_the_gone_raiser_does_not_stand_for_it() {
+        // A copy of the raiser's own directory survives under its name: the
+        // answer's session id is the question's, so it went with the raiser.
+        assert!(!stands_for_gone(
+            "raiser",
+            "ec7edc9b-977e-4de4-8350-4be248384024"
+        ));
+        // Recorded in a session continuing the raiser: another session id,
+        // and it still stands.
+        assert!(stands_for_gone(
+            "successor",
+            "5b0f4c55-3c4e-4d5b-9b5e-6a3e0c7f9a21"
+        ));
+    }
+
+    #[test]
+    fn a_program_answer_counts_only_with_this_hosts_note_line() {
+        let answer = program_answer();
+        assert!(counts(&answer, &noted(&answer)));
+        assert!(!counts(&answer, &NoteHost::empty()));
+    }
+
+    #[test]
+    fn a_note_line_sealed_for_another_host_or_directory_does_not_count() {
+        let answer = program_answer();
+        let other_host = super::super::prompt::note_line(&OTHER_HOST, "answerer", &answer);
+        assert!(!counts(&answer, &NoteHost::with("answerer", other_host)));
+        // The line written for another session directory, copied here.
+        let copied = super::super::prompt::note_line(&HOST, "elsewhere", &answer);
+        assert!(!counts(&answer, &NoteHost::with("answerer", copied)));
+    }
+
+    #[test]
+    fn a_program_answer_of_the_wrong_shape_does_not_count_even_noted() {
+        let base = program_answer();
+
+        let mut with_prompt = base.clone();
+        with_prompt.prompt = Some(a_prompt());
+        assert!(!counts(&with_prompt, &noted(&with_prompt)));
+
+        let mut settled = base.clone();
+        settled.outcome = "settled".into();
+        assert!(!counts(&settled, &noted(&settled)));
+
+        let mut no_option = base.clone();
+        no_option.subject.remove("option");
+        assert!(!counts(&no_option, &noted(&no_option)));
+
+        // A session's answer is no person's, noted or not. (The holder test
+        // leaves the shape to its caller, so only the whole test applies.)
+        let session = DecisionBody::parse(ANSWER.as_bytes()).unwrap();
+        assert!(!counts_as_person(
+            &index_of(&session),
+            &noted(&session),
+            &session
+        ));
+    }
+
+    #[test]
+    fn a_prompt_answer_counts_exactly_as_a_verified_person_answer() {
+        let mut answer = program_answer();
+        if let Decider::Person {
+            surface, program, ..
+        } = &mut answer.decider
+        {
+            *surface = "terminal".into();
+            *program = None;
+        }
+        answer.prompt = Some(a_prompt());
+        let index = index_of(&answer);
+        for host in [noted(&answer), NoteHost::empty()] {
+            assert_eq!(
+                counts_as_person(&index, &host, &answer),
+                verified_person(&index, &host, &answer)
+            );
+        }
+        assert!(counts(&answer, &noted(&answer)));
+        assert!(!counts(&answer, &NoteHost::empty()));
+    }
+
+    #[test]
+    fn settled_by_reports_who_settled_from_the_entry() {
+        let program = program_answer();
+        assert_eq!(
+            settled_by(&program),
+            SettledBy {
+                settled_by: "person-program",
+                reading: Some("program"),
+                program: Some("owner-app"),
+            }
+        );
+
+        // Whatever the program calls itself, it reads as a program.
+        let mut terminal = program_answer();
+        if let Decider::Person { program, .. } = &mut terminal.decider {
+            *program = Some("terminal".into());
+        }
+        let by = settled_by(&terminal);
+        assert_eq!(by.settled_by, "person-program");
+        assert_eq!(by.reading, Some("program"));
+        assert_eq!(by.program, Some("terminal"));
+
+        // Even one carrying a prompt never reads as a person's.
+        let mut prompted = program_answer();
+        prompted.prompt = Some(a_prompt());
+        assert_eq!(settled_by(&prompted).settled_by, "person-program");
+
+        let mut person = program_answer();
+        if let Decider::Person {
+            surface, program, ..
+        } = &mut person.decider
+        {
+            *surface = "terminal".into();
+            *program = None;
+        }
+        person.prompt = Some(a_prompt());
+        let by = settled_by(&person);
+        assert_eq!(by.settled_by, "person");
+        assert_eq!(by.reading, Some("verified"));
+        assert_eq!(by.program, None);
+        let mut typed = person.clone();
+        if let Some(p) = typed.prompt.as_mut() {
+            p.typed = Some(super::super::prompt::TypedTurn {
+                at: "t".into(),
+                digest: "sha256:0".into(),
+                text: "no".into(),
+            });
+        }
+        assert_eq!(settled_by(&typed).settled_by, "person");
+        assert_eq!(settled_by(&typed).reading, Some("verified"));
+
+        let session = DecisionBody::parse(ANSWER.as_bytes()).unwrap();
+        let by = settled_by(&session);
+        assert_eq!(by.settled_by, "session");
+        assert_eq!(by.reading, None);
+        let mut settle = session.clone();
+        settle.outcome = "settled".into();
+        assert_eq!(settled_by(&settle).settled_by, "session");
+        assert_eq!(settled_by(&settle).reading, None);
+    }
 
     #[test]
     fn a_stored_need_reads_its_kind_options_and_meanings() {

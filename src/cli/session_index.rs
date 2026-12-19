@@ -14,9 +14,9 @@
 use std::io::{self, Write};
 use std::time::SystemTime;
 
+use crate::session::gated::GatedBucket;
 use anyhow::Result;
 use clap::Subcommand;
-use s3::Bucket;
 
 use crate::session::index_audit::{self, shown, AuditRefusal, DeclareRefusal, Walk};
 use crate::session::name_index::{AUDIT_KEY, DECLARATION_KEY};
@@ -127,7 +127,7 @@ fn fail(command: &str, error: String, code: i32) -> ! {
 /// The configured bucket, resolved as `koto session needed` resolves the
 /// store. The local backend refuses, exit 2, before any request; building
 /// the bucket makes none.
-fn configured_bucket(command: &str) -> Box<Bucket> {
+fn configured_bucket(command: &str) -> GatedBucket {
     use crate::session::cloud::CloudBackend;
 
     let (base, cloud) = super::session::needed_store()
@@ -153,7 +153,7 @@ fn configured_bucket(command: &str) -> Box<Bucket> {
 
 /// Walk the bucket, printing what the walk skipped and which listings got
 /// no answer.
-fn walk_bucket(command: &str, bucket: &Bucket) -> Walk {
+fn walk_bucket(command: &str, bucket: &GatedBucket) -> Walk {
     let walk = index_audit::walk(bucket).unwrap_or_else(|e| {
         fail(
             command,
@@ -163,10 +163,19 @@ fn walk_bucket(command: &str, bucket: &Bucket) -> Walk {
     });
     println!(
         "walked {} workspace prefixes, {} sessions, {} index entries",
-        walk.prefixes.len(),
+        walk.workspace_prefixes().len(),
         walk.states.len(),
         walk.entries.len()
     );
+    if !walk.places.is_empty() {
+        println!(
+            "{} prefixes are places of replaced sessions, counted under their root's prefix:",
+            walk.places.len()
+        );
+        for (place, root) in &walk.places {
+            println!("  {} (root {})", shown(place), shown(root));
+        }
+    }
     if !walk.skipped.is_empty() {
         println!(
             "skipped {} keys that fail the name or prefix rules:",
@@ -242,7 +251,7 @@ const GIVES_UP_DECLARATION: &str = "This gives up the declaration: every lookup 
 const GIVES_UP_PROBATION: &str = "This gives up the probation wait that would catch an older \
      koto release still writing to the bucket.";
 
-fn audit(command: &str, bucket: &Bucket, prune: bool, revoke: bool, yes: bool) -> Result<()> {
+fn audit(command: &str, bucket: &GatedBucket, prune: bool, revoke: bool, yes: bool) -> Result<()> {
     let started_at = SystemTime::now();
     let walk = walk_bucket(command, bucket);
     let plan = match index_audit::plan_audit(&walk, prune, revoke) {
@@ -361,7 +370,7 @@ fn audit(command: &str, bucket: &Bucket, prune: bool, revoke: bool, yes: bool) -
     }
     println!(
         "prefixes {}, sessions {}, entries written {}, entries pruned {}, stale entries {}, keys skipped {}",
-        walk.prefixes.len(),
+        walk.workspace_prefixes().len(),
         walk.states.len(),
         written,
         pruned,
@@ -453,7 +462,7 @@ fn refusal_text(refusal: &DeclareRefusal) -> String {
     }
 }
 
-fn declare(command: &str, bucket: &Bucket, no_probation: bool, yes: bool) -> Result<()> {
+fn declare(command: &str, bucket: &GatedBucket, no_probation: bool, yes: bool) -> Result<()> {
     let walk = walk_bucket(command, bucket);
     let record = match index_audit::plan_declare(&walk, no_probation) {
         Ok(record) => record,
@@ -497,7 +506,7 @@ fn declare(command: &str, bucket: &Bucket, no_probation: bool, yes: bool) -> Res
     Ok(())
 }
 
-fn revoke_declaration(command: &str, bucket: &Bucket, yes: bool) -> Result<()> {
+fn revoke_declaration(command: &str, bucket: &GatedBucket, yes: bool) -> Result<()> {
     println!("will DELETE {DECLARATION_KEY}");
     confirm(command, yes, None);
     write_once(

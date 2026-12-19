@@ -1,0 +1,39 @@
+{
+  "format_version": 1,
+  "name": "wf",
+  "version": "1.0",
+  "initial_state": "work",
+  "states": {
+    "done": {
+      "directive": "Done.",
+      "terminal": true
+    },
+    "work": {
+      "directive": "Work.",
+      "transitions": [
+        {
+          "target": "work",
+          "when": {
+            "verdict": "again"
+          }
+        },
+        {
+          "target": "done",
+          "when": {
+            "verdict": "finish"
+          }
+        }
+      ],
+      "accepts": {
+        "verdict": {
+          "field_type": "enum",
+          "required": true,
+          "values": [
+            "again",
+            "finish"
+          ]
+        }
+      }
+    }
+  }
+}

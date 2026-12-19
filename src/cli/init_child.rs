@@ -670,10 +670,7 @@ pub(crate) fn origin_record(
     Some(crate::engine::types::SessionOrigin {
         anchor: anchor?.to_path_buf(),
         store: backend.store_identity()?,
-        anchor_epoch: 0,
-        retired_anchors: Vec::new(),
-        whole_epoch: 0,
-        whole_parts_owed: false,
+        pointers: Vec::new(),
     })
 }
 
@@ -819,6 +816,8 @@ fn init_child_core(
         agent_config: None,
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id,
         parent_session_id,
         respawn_generation: None,
@@ -1014,6 +1013,8 @@ pub fn init_inline_into_session(
         agent_config: None,
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id: None,
         parent_session_id: None,
         respawn_generation: None,
@@ -1263,6 +1264,8 @@ Done.
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,

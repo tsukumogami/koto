@@ -38,7 +38,7 @@
 //! Under the cloud backend the predecessor usually lives under another
 //! workspace's prefix, and steps 1 and 2 work on the bucket's copy there,
 //! not on this host's: its state is pulled with its ETag (from the
-//! `--continues-from` prefix, else the one its local copy records), checked,
+//! prefix its local copy records), checked,
 //! its decision areas are listed for the marker's decision id, and it is
 //! pushed back with the fence appended, conditional on that ETag. A failed
 //! listing, a refused or failed conditional push, or a bucket that can't
@@ -328,7 +328,6 @@ pub(crate) struct SupersedeArgs<'a> {
     pub intent: Option<&'a str>,
     pub dispatched_by: Option<&'a str>,
     pub pred: &'a str,
-    pub continues_from: Option<&'a str>,
     pub execution_dir: Option<&'a Path>,
     pub legacy_environment: bool,
     pub carry: &'a [String],
@@ -351,6 +350,11 @@ fn refuse(code: &str, message: String, exit: i32, extra: serde_json::Value) -> !
 
 /// The refusal for a predecessor another session already superseded.
 fn refuse_superseded_by(backend: &Backend, pred: &str, fence: &SupersedeFence) -> ! {
+    // The loser of a race to fence PRED meets the winner's fence here: a
+    // replace's is reported as the replace it is.
+    if fence.replaced {
+        refuse_replaced_by(backend, pred, fence);
+    }
     let newest = links::newest_member(backend, pred)
         .map(|s| s.newest)
         .unwrap_or_else(|| fence.by.clone());
@@ -379,13 +383,19 @@ fn refuse_replaced_by(backend: &Backend, pred: &str, fence: &SupersedeFence) -> 
     refuse(
         "session_replaced",
         format!(
-            "--supersede: session '{pred}' was replaced by '{}', which closed it, so it can't \
+            "--supersede: session '{pred}' was replaced by '{}'{}, which closed it, so it can't \
              be superseded; nothing was written. Continue in '{newest}'",
-            fence.by
+            fence.by,
+            if fence.is_replace_seal() {
+                format!(" (session {})", fence.by_session_id)
+            } else {
+                String::new()
+            }
         ),
         super::EXIT_CALLER_ERROR,
         serde_json::json!({
             "replaced_by": fence.by,
+            "replaced_by_session_id": (!fence.by_session_id.is_empty()).then_some(&fence.by_session_id),
             "newest": newest,
             "actor": fence.actor,
         }),
@@ -476,19 +486,18 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
     }
     // The predecessor's name, existence and kind, checked before anything
     // is written, as plain `--continues` checks them.
-    let target = super::session::resolve_continues(backend, name, pred, args.continues_from)
-        .unwrap_or_else(|e| {
-            super::exit_with_error_code(
-                serde_json::json!({"error": e.message, "command": "init"}),
-                e.exit,
-            )
-        });
+    let target = super::session::resolve_continues(backend, name, pred).unwrap_or_else(|e| {
+        super::exit_with_error_code(
+            serde_json::json!({"error": e.message, "command": "init"}),
+            e.exit,
+        )
+    });
 
     // 1. Check: the bucket's copy under the cloud backend, else the log.
     let pred_log = backend.session_dir(pred).join(state_file_name(pred));
     let pulled = backend
         .as_cloud()
-        .map(|cloud| pull_pred(cloud, pred, args.continues_from, &target));
+        .map(|cloud| pull_pred(cloud, pred, &target));
     let pred_events = match &pulled {
         Some(pulled) => pulled.events.clone(),
         None => {
@@ -586,6 +595,10 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
                 actor: actor(),
                 at: now_iso8601(),
                 replaced: false,
+                place: None,
+                root: None,
+                attempt: None,
+                package: None,
             };
             let (fence, through) = match &pulled {
                 Some(pulled) => fence_in_bucket(backend, pred, pulled, &fence),
@@ -692,6 +705,10 @@ fn fence_locally(
 ) -> (SupersedeFence, Option<String>) {
     let local = local_of(backend);
     let locked = local.with_manifest_lock_within(pred, FENCE_LOCK_WAIT, || {
+        // The predecessor this command read must still be the one under
+        // the lock: a replace in between leaves another session's log at
+        // this path, and the fence would land in it.
+        crate::session::id_check::check_id_log(pred, pred_log)?;
         let through = match marker::decisions_through(&store::list_local(&local.ctx_path(pred))) {
             Ok(through) => through,
             Err(problem) => return Ok(Err(problem)),
@@ -783,9 +800,9 @@ fn fence_in_bucket(
         CloudFence::Taken(other)
             if other.by == fence.by && other.by_session_id == fence.by_session_id =>
         {
-            (trusted(pred, other), through)
+            (trusted(pred, *other), through)
         }
-        CloudFence::Taken(other) => refuse_superseded_by(backend, pred, &trusted(pred, other)),
+        CloudFence::Taken(other) => refuse_superseded_by(backend, pred, &trusted(pred, *other)),
         CloudFence::Unavailable(reason) => unavailable(reason),
     }
 }
@@ -1188,26 +1205,21 @@ fn trusted(pred: &str, fence: SupersedeFence) -> SupersedeFence {
     fence
 }
 
-/// Pull `pred`'s state from the bucket for the fence: from the
-/// `--continues-from` workspace when one was named, else from the prefix
-/// this host's copy records as its home, else from the prefix it was looked
-/// up under. A copy that can't be read exits 3, and a prefix holding none
+/// Pull `pred`'s state from the bucket for the fence: from the prefix this
+/// host's copy records as its home, else from the prefix it was looked up
+/// under. A copy that can't be read exits 3, and a prefix holding none
 /// exits 3 `fence_unavailable`; either way nothing is written.
 fn pull_pred(
     cloud: &CloudBackend,
     pred: &str,
-    continues_from: Option<&str>,
     target: &super::session::ContinuesTarget,
 ) -> PulledState {
-    let prefix = match (continues_from, target.prefix()) {
-        (Some(_), Some(prefix)) => prefix.to_string(),
-        (_, looked_up) => cloud
-            .home_prefix(pred)
-            .map(|home| home.prefix)
-            .ok()
-            .or_else(|| looked_up.map(str::to_string))
-            .unwrap_or_else(|| cloud.workspace_prefix().to_string()),
-    };
+    let prefix = cloud
+        .home_prefix(pred)
+        .map(|home| home.prefix)
+        .ok()
+        .or_else(|| target.prefix().map(str::to_string))
+        .unwrap_or_else(|| cloud.workspace_prefix().to_string());
     match cloud.pull_for_fence(&prefix, pred) {
         Ok(Some(pulled)) => pulled,
         Ok(None) => refuse(

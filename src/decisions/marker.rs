@@ -145,6 +145,10 @@ mod tests {
             },
             at: "2026-01-01T00:00:00Z".to_string(),
             replaced: false,
+            place: None,
+            root: None,
+            attempt: None,
+            package: None,
         }
     }
 

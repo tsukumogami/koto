@@ -31,6 +31,7 @@ of authority for this document).
 │   │   ├── run-journal.json                   # derived (run journal cache: run id, last driver)
 │   │   ├── claim.lock                         # derived (request-store sidecar)
 │   │   ├── .continued-by-owed                 # derived (a successor pointer still to write, see below)
+│   │   ├── .copies-unchecked                  # AUTHORITATIVE (decision copies not checked yet, see below)
 │   │   └── ctx/koto/continued-by/<prefix>/<successor>  # AUTHORITATIVE (successor pointer, see below)
 │   ├── .continued-by-since                    # AUTHORITATIVE (successor stamp, see below)
 │   ├── .migration-conflicts/                  # AUTHORITATIVE state (see below)
@@ -53,6 +54,7 @@ of authority for this document).
 ├── _run_journal.jsonl                         # host-local record for external readers (see below)
 ├── _run_journal.NNNNNNNNNN.jsonl              # rotated journal files, when rotation is on
 ├── _run_journal.readers/                      # reader positions, written by readers (see below)
+├── _old_forms.jsonl                           # host-local record of old command forms run (see below)
 ├── _terminal_index.jsonl                      # derived (request-store skip-list)
 └── _terminal_index.compact.lock               # derived (request-store compaction lease)
 ```
@@ -126,7 +128,7 @@ Kept sessions accumulate only under a root that is itself kept (a root
 at a failure terminal, or one driven with `--no-cleanup` on every
 tick), until that root is pruned.
 
-A session started or linked with `--continues <P>` under the local
+A session started with `--continues <P>` under the local
 backend leaves a pointer beside its predecessor,
 `<P>/ctx/koto/continued-by/<prefix>/<successor>`, where `<prefix>` is the
 successor's workspace prefix. Its body is
@@ -153,12 +155,24 @@ successor's next tick tries again. It is derived and safe to delete:
 without it a failed pointer is never retried, and the chain reads as it
 would with the pointer deleted.
 
+`<session dir>/.copies-unchecked` is an empty file, mode 0600, that
+`koto session ensure` leaves in a session holding decisions until it has
+checked that each one's copy is in its receiving session or spooled under
+`~/.koto/fleet/owed-copies/`. A run that stopped early leaves it, `koto
+session needed` keeps the path for it, and the next run that finishes
+removes it. If no session up the chain can be reached by then, no run
+removes it, and the path stays until a person forces the removal. The
+same goes for a path that also holds another store's session: `ensure`
+refuses it (exit 3) and leaves the mark in this store's sessions that
+hold decisions. Don't delete it by hand: without it the path can be
+removed while a settled decision has no copy.
+
 `sessions/.migration-conflicts/` is session state too, not a cache: it
 holds sessions the layout migration could not place because their name
 was already taken at the flat level. They are whole sessions with their
 event logs intact, and deleting the directory destroys them. Run `koto
-session recover` to see what is in there and `koto session recover
---apply` to move it back into the session list.
+session recover` to see what is in there; it reports only, and moves
+nothing.
 
 Request records under `~/.koto/requests/` are authoritative too and
 have no cleanup verb at all, and so is the decider ledger. The four
@@ -203,7 +217,8 @@ change in any release:
   `koto context get` or `koto context exists` read made outside the
   session's own tick, kept on this host;
 - finished records, `<sessions dir>/.finished/<name>.json`;
-- the owed mark, `<session dir>/.continued-by-owed`.
+- the owed mark, `<session dir>/.continued-by-owed`;
+- the unchecked mark, `<session dir>/.copies-unchecked`.
 
 ## Authoritative state: `~/.koto/requests/`
 
@@ -398,6 +413,26 @@ readers directory holds files readers write, which koto only reads.
 `docs/reference/run-journal.md` documents the record format, the rotation
 and reader rules, the settings and how to remove the journal by hand.
 
+## Old forms record: `~/.koto/_old_forms.jsonl`
+
+One JSON line for each run of a command form that still works but is due
+to be removed once nothing runs it (`koto init --continues --supersede`
+with its `--carry` and `--expect-state`, `koto session import`,
+`koto session link --adopted-by`, `koto session anchor correct` and
+`koto session chain`). A line names the forms, the time, the koto
+version, the directory, and what ran koto: the parent process's command
+line, a guess at whether that was a script, an agent or a person, and
+`KOTO_ANCHOR` when set. `koto old-forms` reads it back; the
+[CLI usage guide](guides/cli-usage.md#old-forms) gives the line format.
+
+- **Derivability:** none, but nothing koto does depends on it: no
+  command other than `koto old-forms` reads it, and deleting it only
+  forgets the runs recorded so far.
+- **Permissions:** koto creates it mode 0600.
+- **Failure:** the append is best effort. A file that can't be written
+  never fails the command it records.
+- **Cloud sync:** it stays on this host.
+
 ## Derived files introduced by the request-store
 
 ### 1. `~/.koto/_terminal_index.jsonl`
@@ -532,8 +567,7 @@ together with the old copy beside it, only when the session it points
 at is present at its target, with a log that reads cleanly and begins
 with every event of the old copy's log, and the copy (or any session
 continuing it) is no longer running, pinned or within retention.
-`session.cloud.marker_retain_days` and `--source-retired` are accepted
-but no longer decide. That mode works on the bucket only and never touches
+`session.cloud.marker_retain_days` is accepted but no longer decides. That mode works on the bucket only and never touches
 `$HOME/.koto/sessions/` beyond its stored plan; see
 `docs/guides/cloud-sync-setup.md` for the rule.
 

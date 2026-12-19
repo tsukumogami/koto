@@ -185,26 +185,28 @@ fn a_workflow_held_by_an_anchor_raises_to_the_anchors_dispatcher() {
     );
 }
 
-/// top on A dispatches mid on A, which holds workflow wm; worker on B is
-/// dispatched by mid. mid2, dispatched by top on `succ_home`, holds wm2,
-/// which continues wm; then mid closes.
-fn ended_with_successor(successor_on_a: bool) {
+/// top on A dispatches mid, which holds workflow wm; mid2, dispatched by
+/// top, holds wm2, which continues wm (`koto init --continues
+/// --supersede`, so in mid's own workspace); then mid closes. mid and mid2
+/// are on home A when `on_a` and on home B otherwise, and worker,
+/// dispatched by mid, is on the other home, so its raise reads the
+/// successor across homes.
+fn ended_with_successor(on_a: bool) {
     let s3 = FakeS3::start(BUCKET);
     let a = Home::new(&s3, "machine-a");
     let b = Home::new(&s3, "machine-b");
+    let (on, other) = if on_a { (&a, &b) } else { (&b, &a) };
     let top = root(&a, "top");
-    let mid = child(&a, "mid", &top, &a, &s3);
-    a.held("wm", &mid);
-    let worker = child(&b, "worker", &mid, &a, &s3);
-    let on = if successor_on_a { &a } else { &b };
+    let mid = child(on, "mid", &top, &a, &s3);
+    on.held("wm", &mid);
+    let worker = child(other, "worker", &mid, on, &s3);
     let mid2 = child(on, "mid2", &top, &a, &s3);
-    on.held("wm2", &mid2);
-    on.continues("wm2", "wm", &workspace_prefix(&a.ws));
-    a.close("mid", "k");
+    on.continues(&mid2, "wm2", "wm");
+    on.close("mid", "k");
 
-    let id = b.raise_to(&worker, "which-way", None);
+    let id = other.raise_to(&worker, "which-way", None);
     assert_eq!(
-        stored_recipient(&b, &worker, &id),
+        stored_recipient(other, &worker, &id),
         format!("session:{mid2}")
     );
 }

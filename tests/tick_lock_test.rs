@@ -1,19 +1,18 @@
 //! A top-level `koto next` holds its session's `tick.lock` shared until it
 //! exits, and writes nothing before the checks that can refuse it.
 //!
-//! The lock is what a whole-binding move takes exclusive, so a move either
-//! waits for a running tick or the tick waits for the move. Plain ticks
+//! The lock is what `koto session update --execution-dir` takes exclusive,
+//! so a directory change either waits for a running tick or the tick waits
+//! for the change. Plain ticks
 //! share it and never wait on each other. A tick that can't get it within
 //! its bound refuses `concurrent_access` and leaves the session as it was;
 //! `KOTO_TEST_TICK_WAIT_MS` shortens that bound here.
 //!
 //! A tick refused because it runs outside its session's anchor leaves no
-//! held-by link for `KOTO_ANCHOR`. A session whose header records a whole
-//! move (`origin.whole_epoch`) refuses writes from under an anchor the move
-//! retired, and when the directory is under both a retired and the current
-//! anchor, the deeper of the two decides. A session no whole move fenced
-//! keeps today's local behaviour after a plain rebind. Nothing in this
-//! build performs a whole move, so the tests write that header by hand.
+//! held-by link for `KOTO_ANCHOR`. A header an older koto's whole-binding
+//! move fenced (`origin.whole_epoch`, `origin.retired_anchors`) refuses
+//! nothing any more: the fields are ignored. The tests write that header by
+//! hand.
 //!
 //! The binary is driven directly, since the lock is held across processes.
 //! Every command runs under a timeout, so a regression fails here instead
@@ -505,25 +504,6 @@ fn assert_stored(host: &Host, name: &str, out: &Out, cwd: &Path) {
     assert!(indexed(&host.session_dir(name)), "{}", out.describe());
 }
 
-/// Assert that the context add `out` from `cwd` was refused by the fence
-/// and stored nothing in `name`.
-fn assert_fenced(host: &Host, name: &str, out: &Out, cwd: &Path) {
-    let dir = host.session_dir(name);
-    assert!(
-        out.code.is_some() && out.code != Some(0),
-        "context add from {} wasn't refused: {}",
-        cwd.display(),
-        out.describe()
-    );
-    assert!(out.all().contains("session_rebound"), "{}", out.describe());
-    assert_eq!(context_added(&host.log(name)), 0, "{}", out.describe());
-    assert!(!indexed(&dir), "the key is in the manifest");
-    assert!(
-        !dir.join("ctx").join(KEY).exists(),
-        "the key's content was written"
-    );
-}
-
 /// The names of the held-by links in `session`.
 fn held_by(host: &Host, session: &str) -> Vec<String> {
     let dir = host
@@ -757,91 +737,28 @@ fn a_tick_refused_outside_its_anchor_writes_no_held_by_link() {
     assert_eq!(held_by(&host, NAME), vec![anchor]);
 }
 
+/// A header an older koto's whole-binding move fenced refuses nothing: a
+/// tick and a context add from under the anchor that move retired both go
+/// ahead, since the fence's fields are ignored.
 #[test]
-fn a_tick_from_under_a_retired_anchor_is_refused_session_rebound_before_writing() {
-    // The move went to a parent: the tick's directory is under the current
-    // anchor, so it passes the anchor check, and under the retired one,
-    // which is deeper and decides.
+fn a_header_an_older_koto_fenced_refuses_nothing() {
     let host = Host::new();
     let parent = mk(host.ws.join("a"));
     let child = mk(parent.join("b"));
     host.init_at(&child, NAME);
     fence_whole_move(&host.log(NAME), &child, &parent);
-    let dir = host.session_dir(NAME);
-    let log_before = std::fs::read(host.log(NAME)).unwrap();
-    let files_before = files(&dir);
+
+    let out = host.add_at(&child, NAME);
+    assert_stored(&host, NAME, &out, &child);
 
     let out = run(host.koto_at(&child, &["next", NAME, "--with-data", GO]));
-
-    assert_eq!(out.code, Some(2), "next: {}", out.describe());
-    assert_eq!(
-        out.json()["error"]["code"],
-        "session_rebound",
-        "{}",
-        out.describe()
-    );
-    assert_eq!(
-        std::fs::read(host.log(NAME)).unwrap(),
-        log_before,
-        "the refused tick changed the state log"
-    );
-    assert_eq!(files(&dir), files_before, "the refused tick wrote a file");
-
-    // From the current anchor the tick goes ahead.
-    let out = run(host.koto_at(&parent, &["next", NAME, "--with-data", GO]));
-    assert_eq!(
-        out.code,
-        Some(0),
-        "next from the anchor: {}",
-        out.describe()
-    );
+    assert_eq!(out.code, Some(0), "next: {}", out.describe());
+    assert!(!out.all().contains("session_rebound"), "{}", out.describe());
     assert_eq!(out.json()["state"], "more", "{}", out.describe());
 }
 
 #[test]
-fn a_context_add_from_under_a_retired_anchor_stores_nothing() {
-    let host = Host::new();
-    let old = mk(host.ws.join("old"));
-    let new = mk(host.ws.join("new"));
-    host.init_at(&old, NAME);
-    fence_whole_move(&host.log(NAME), &old, &new);
-
-    let out = host.add_at(&old, NAME);
-    assert_fenced(&host, NAME, &out, &old);
-
-    let out = host.add_at(&new, NAME);
-    assert_stored(&host, NAME, &out, &new);
-}
-
-#[test]
-fn the_deeper_of_a_retired_and_the_current_anchor_decides() {
-    let host = Host::new();
-    let a = mk(host.ws.join("a"));
-    let b = mk(a.join("b"));
-
-    // Moved up from a/b to a: a/b is under both, and the retired anchor is
-    // the deeper one, so it refuses; a is under the current anchor only.
-    host.init_at(&b, "up");
-    fence_whole_move(&host.log("up"), &b, &a);
-    let out = host.add_at(&b, "up");
-    assert_fenced(&host, "up", &out, &b);
-    let out = host.add_at(&a, "up");
-    assert_stored(&host, "up", &out, &a);
-
-    // Moved down from a to a/b: a/b is under both, and the current anchor
-    // is the deeper one, so it writes; a is under the retired anchor only.
-    host.init_at(&a, "down");
-    fence_whole_move(&host.log("down"), &a, &b);
-    let out = host.add_at(&a, "down");
-    assert_fenced(&host, "down", &out, &a);
-    let out = host.add_at(&b, "down");
-    assert_stored(&host, "down", &out, &b);
-}
-
-#[test]
-fn a_session_no_whole_move_fenced_keeps_todays_local_behaviour_after_a_plain_rebind() {
-    // A pin: this holds before the tick lock and the whole-move fence
-    // exist, and must hold after.
+fn a_directory_change_leaves_the_old_directory_s_writes_working_on_the_local_backend() {
     let host = Host::new();
     let old = mk(host.ws.join("old"));
     let new = mk(host.ws.join("new"));
@@ -849,23 +766,28 @@ fn a_session_no_whole_move_fenced_keeps_todays_local_behaviour_after_a_plain_reb
 
     let out = run(host.koto_at(
         &new,
-        &["session", "rebind", NAME, "--to", new.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            NAME,
+            "--execution-dir",
+            new.to_str().unwrap(),
+        ],
     ));
-    assert_eq!(out.code, Some(0), "rebind: {}", out.describe());
-    assert_eq!(out.json()["rebound"], true, "{}", out.describe());
+    assert_eq!(out.code, Some(0), "session update: {}", out.describe());
+    assert_eq!(
+        out.json()["execution_dir"]["changed"],
+        true,
+        "{}",
+        out.describe()
+    );
     let h = header(&host.log(NAME));
     assert_eq!(h["execution_dir"], new.to_str().unwrap());
-    assert_eq!(h["origin"]["anchor_epoch"], 1);
-    assert_eq!(
-        h["origin"]["retired_anchors"],
-        serde_json::json!([old.to_str().unwrap()])
-    );
-    assert!(
-        h["origin"].get("whole_epoch").is_none(),
-        "a plain rebind recorded a whole move: {h}"
-    );
+    assert!(h["origin"].get("anchor_epoch").is_none(), "{h}");
+    assert!(h["origin"].get("retired_anchors").is_none(), "{h}");
+    assert_eq!(h["origin"]["anchor"], old.to_str().unwrap());
 
-    // The local backend doesn't fence a plain rebind's old anchor.
+    // Nothing fences the old directory.
     let out = host.add_at(&old, NAME);
     assert_stored(&host, NAME, &out, &old);
 

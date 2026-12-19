@@ -44,7 +44,7 @@ Don't reach for it when:
 
 ## Prerequisites
 
-- koto >= 0.55.1 must be installed and on PATH (`koto version` to verify).
+- koto >= 0.58.1 must be installed and on PATH (`koto version` to verify).
 
 If koto is not installed or the version is too old, install the latest release:
 
@@ -99,12 +99,26 @@ A few properties of this path matter while you author:
 
 - **It's strict.** The definition must meet koto's current template standard: every gate that a state declares must be routed with a `gates.<name>.<field>` `when` clause. Legacy boolean-only gates are rejected (no `--allow-legacy-gates` on this path). If compilation fails, koto exits non-zero and names the failing element — fix it and re-pipe.
 - **The source is persisted for audit.** koto writes your definition into the session directory. Don't embed secrets (tokens, keys) in `command` gate strings or variable defaults; reference `$VAR` or files read at gate-evaluation time instead. A command sees only koto's default list of variables (including `GH_TOKEN` and `GITHUB_TOKEN`, locale, `TMPDIR` and proxies), so **any other `$VAR` a gate or action reads must be declared** in a top-level `pass_env: [NAME, ...]` list in the definition, or it's unset when the command runs. Declared values are read live and never written to the session. Every declared value is treated as a credential and redacted from command output, so don't declare one a command needs to print back (see the koto-author skill's `pass_env:` section).
-- **Commands run in a fixed environment.** `koto init` records `PATH`, `HOME` and `XDG_CONFIG_HOME` from the shell you pipe from, and every gate and action uses those values, not whatever shell later runs `koto next`. `PATH` loses its relative entries, so write `./node_modules/.bin/tool`, not `tool` found through `node_modules/.bin`. The record stays as recorded unless another agent session takes the run over with `koto session rebind <name> --whole`, which records its own values. If a tool moves, koto's response says so and the remedy is `koto cancel --cleanup <name>` and a fresh `koto init`. For one tick's toolchain or job cap, pass `koto next --tick-env NAME=VALUE` (`CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN` only) or `--tick-path DIR` (a directory under the host's configured `command_env.tick_path_roots`); they reach only that tick's commands. The exact lists are in the koto-author skill's `pass_env:` section.
+- **Commands run in a fixed environment.** `koto init` records `PATH`, `HOME` and `XDG_CONFIG_HOME` from the shell you pipe from, and every gate and action uses those values, not whatever shell later runs `koto next`. `PATH` loses its relative entries, so write `./node_modules/.bin/tool`, not `tool` found through `node_modules/.bin`. The record stays until you refresh it. If a tool moves, koto's response says so and the remedy is `koto session update <name> --refresh-environment` from a shell that has the tool. For one tick's toolchain or job cap, pass `koto next --tick-env NAME=VALUE` (`CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN` only) or `--tick-path DIR` (a directory under the host's configured `command_env.tick_path_roots`); they reach only that tick's commands. The exact lists are in the koto-author skill's `pass_env:` section.
 - **The session is bound to the directory you piped it from.** koto records that directory as the session's execution anchor, and every later `koto next` must run there or beneath it — a tick from a different tree is refused with `execution_anchor_mismatch` before anything runs. Every gate and action of an accepted tick runs at the anchor, so `cd` to the tree the task is about before you pipe. Pass `--execution-dir <path>` to bind somewhere else. The anchor guarantees where a workflow's commands *start*; it is not containment and doesn't bound what a running command can reach.
 
 ### Running the workflow
 
 Once the session starts, the run loop is exactly the same as for any koto workflow — this skill does not re-teach it. Follow **koto-user**: call `koto next <name>` in a loop, dispatch on the `action` field, submit evidence with `--with-data`, and stop at `action: "done"`. `koto rewind <name>` walks back a state if you need to redo one.
+
+**Stopping before the workflow is done.** When your ad-hoc run stops on something outside your session (child sessions you spawned and are waiting on, or a need you raised for the owner to answer), declare what you're waiting on, and do it last: `koto wait set <name> --items '<json>'` is the final command before you end your turn. Any tool call after it, even a file read or a `koto next`, ends the wait as activity, so finish everything else first.
+
+```bash
+koto wait set <name> --items '[{"kind":"session","sessions":["<name>.child-a","<name>.child-b"]}]'   # waiting on children
+koto wait set <name> --items '[{"kind":"need","needs":["<need identity>"]}]'                       # waiting on an answer
+```
+
+koto rings your wake file when a named child reaches a terminal state or the need is answered. If a state of your definition is where you always stop, you can put the same items on it as `wait:` instead, and koto records the wait for you; koto-user's "Declaring what you're waiting on" has the item kinds and the read.
+
+If your ad-hoc run raises a need to the owner, its answer comes back the same way it does for any workflow. Two things about it differ from what you might guess:
+
+- **Never call `koto decisions answer ... --program`.** That route (`--by person:<handle> --program <name> --option <label>`) is how a program acting for the owner answers a need with options. koto refuses it from an agent session, on field `harness` (your call carries a harness session id) or `anchor` (it runs under an anchor), and writes nothing. Don't retry it or unset variables to get past it. Record the owner's answer through a prompt (`--prompt`) or shirabe's `shirabe question answer --typed`, or, as the need's raiser, settle it yourself by option with an accepted basis: `koto decisions answer <raiser> <id> --in <raiser> --outcome settled --option <label> --basis <session>:<id> --by session` (a need with options takes no `--text` settle).
+- **Read `settled_by` to see who settled it.** `person` is the owner at a prompt or in a typed turn, `person-program` the owner through a program (with `reading: "program"` and the program's name in `program`), and `session` a session's answer or the raiser's own settle. A `person-program` answer counts only on the host that recorded it, and once it counts a later prompt or typed answer to that need is refused as closed. koto-user's command reference has the details.
 
 ## Decomposition quality bar
 
@@ -363,6 +377,7 @@ Rule of thumb: first time, ad-hoc; second time you reach for the same shape, mak
 - `push_owed` — the bucket didn't confirm a write. With `"applied": true` the evidence was applied on this host: don't send it again, since koto would evaluate it against the state it already reached. Run `koto session flush <name>` once the bucket answers, then `koto next <name>` with no evidence to get the current directive. `"applied": false` means the tick changed nothing because an earlier write is still owed; flush, then repeat it. A writing command settles what is owed before it writes, so skipping the flush only moves the failure to the next tick.
 - `session_conflict` — another host wrote the session since this one read it. Don't flush or retry: stop and ask the user, who settles it with `koto session resolve <name> --keep local` or `--keep remote`.
 - `store_mismatch` — this process resolved another store than the one the session was created on (the cloud settings are missing, or point at another bucket). Nothing was written. Don't change backend settings yourself; tell the user the session needs the settings it was created with.
+- `version_floor_unmet` — the cloud bucket requires a newer koto than this one; nothing was written. Don't retry or touch the floor; tell the user koto needs upgrading (the reply's `upgrade` field). Its siblings `version_floor_unreadable` and `version_floor_denied` are the bucket operator's to fix.
 - `cloud_bucket_unset` — the cloud backend is selected but no bucket is set. Don't retry; tell the user to set `session.cloud.bucket` or `KOTO_SESSION_CLOUD_BUCKET`, or to select the local backend.
 - `session_lookup_failed` — koto couldn't finish checking whether the bucket already holds a session under the name, so `koto init` created nothing (`"applied": false`). Re-pipe the same definition once the bucket answers; don't switch to another name to get past it.
 - `removal_unconfirmed` — `koto session cleanup` or `koto session prune` couldn't confirm the removal in the bucket, so this host's copy was kept. With `"reason": "owed"` run `koto session flush <name>` first; otherwise run the removal again once the bucket answers.

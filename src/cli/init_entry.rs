@@ -528,8 +528,6 @@ pub(crate) struct InitArgs<'a> {
     pub intent: Option<&'a str>,
     /// `--dispatched-by`, already validated.
     pub dispatched_by: Option<&'a str>,
-    /// `--continues`, already checked.
-    pub continues: Option<&'a crate::cli::session::ContinuesTarget>,
     pub execution_dir: Option<&'a Path>,
     pub legacy_environment: bool,
 }
@@ -649,8 +647,8 @@ fn spawn_kind_code(kind: &SpawnErrorKind) -> String {
 }
 
 /// Refuse `--replace-terminal` over session `name` when its log holds a
-/// fence marked `replaced`: another run replaced it, with `koto init
-/// --replaces` or `koto session replace`. Code `session_replaced`, exit 2,
+/// fence marked `replaced`: another run replaced it, through an older koto's
+/// replace close. Code `session_replaced`, exit 2,
 /// nothing judged, moved or removed.
 fn refuse_replaced(backend: &Backend, entry: &EntryFlags, name: &str, events: &[Event]) {
     let fence = match crate::engine::persistence::superseded_by(events) {
@@ -673,15 +671,16 @@ fn refuse_replaced(backend: &Backend, entry: &EntryFlags, name: &str, events: &[
 
 /// Refuse `--replace-terminal` over finished session `name` when it holds
 /// what an open question depends on (the open question itself, the answer
-/// in effect for one, or a pass-up its current addressee rests on), or when
-/// its decisions can't be read to tell: code `holds_question`, exit 2,
-/// nothing judged, moved or removed. Either way the replace would lose it:
-/// moving the session aside renames it, and its decisions, which name the
-/// session, stop reading; removing it loses them outright. Read from the
-/// local store only, so the cloud backend makes no request for it.
+/// in effect for one, or a pass-up its current addressee rests on) or the
+/// only copy of a removed child's open item, or when its decisions can't be
+/// read to tell: code `holds_question`, exit 2, nothing judged, moved or
+/// removed. Either way the replace would lose it: moving the session aside
+/// renames it, and its decisions, which name the session, stop reading;
+/// removing it loses them outright. Under the cloud backend the copies cost
+/// one listing ([`super::session::question_holds`]).
 fn refuse_question_holder(backend: &Backend, entry: &EntryFlags, name: &str) {
     use crate::session::hierarchy::display_text;
-    let orphans = super::session::question_holds(backend.local_base_dir(), name);
+    let orphans = super::session::question_holds(backend, backend.local_base_dir(), name);
     if !orphans.refuses() {
         return;
     }
@@ -954,7 +953,7 @@ fn create(
     };
 
     if let Some(intent) = args.intent {
-        if let Err(e) = crate::cli::session::handle_update(backend, name, intent) {
+        if let Err(e) = crate::cli::session::record_intent(backend, name, intent) {
             eprintln!("warning: failed to record intent: {}", e);
         }
     } else {
@@ -992,9 +991,6 @@ fn create(
 
     // The links come last, into this session only: `--dispatched-by`, and a
     // leg-bound session's requester once the leg is its own.
-    if let Some(target) = args.continues {
-        crate::cli::session::record_continues_at_init(backend, name, target);
-    }
     if let Some(dispatcher) = args.dispatched_by {
         crate::cli::session::record_dispatched_by(backend, name, dispatcher);
     }
@@ -1242,9 +1238,6 @@ fn attach(
         );
     }
 
-    if let Some(target) = args.continues {
-        crate::cli::session::record_continues_at_init(backend, name, target);
-    }
     if let Some(dispatcher) = args.dispatched_by {
         crate::cli::session::record_dispatched_by(backend, name, dispatcher);
     }
@@ -1356,10 +1349,7 @@ mod tests {
                 bucket: None,
                 prefix: None,
             },
-            anchor_epoch: 0,
-            retired_anchors: Vec::new(),
-            whole_epoch: 0,
-            whole_parts_owed: false,
+            pointers: Vec::new(),
         };
         let r = check_origin("s", None, Some(&caller)).err().unwrap();
         let msg = r.body["error"].as_str().unwrap();
@@ -1421,10 +1411,7 @@ mod tests {
                 bucket: bucket.map(str::to_string),
                 prefix: None,
             },
-            anchor_epoch: 0,
-            retired_anchors: Vec::new(),
-            whole_epoch: 0,
-            whole_parts_owed: false,
+            pointers: Vec::new(),
         }
     }
 

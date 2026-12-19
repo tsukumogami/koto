@@ -525,7 +525,19 @@ fn the_walkthrough_passes_a_question_up_twice_and_answers_it() {
     );
     assert_eq!(env.aimed_files("manager", &q1.session_id).len(), 1);
     assert_eq!(env.snapshot("worker"), w0);
-    assert_eq!(env.snapshot("director"), d0);
+    // The director gains only the copy of manager's readdress record, in
+    // its children area; nothing else in its tree moves.
+    let (copies, d1): (BTreeMap<_, _>, BTreeMap<_, _>) = env
+        .snapshot("director")
+        .into_iter()
+        .partition(|(p, _)| p.starts_with("ctx/koto/children"));
+    assert_eq!(d1, d0);
+    assert_eq!(copies.len(), 1, "{:?}", copies.keys().collect::<Vec<_>>());
+    let copy = copies.keys().next().unwrap().to_string_lossy().into_owned();
+    assert!(
+        copy.contains("/manager/") && copy.ends_with(&format!("/{}", d["id"].as_str().unwrap())),
+        "{copy}"
+    );
     assert_eq!(
         env.ok(&["decisions", "show", "worker", &q1.id]).stdout,
         show0

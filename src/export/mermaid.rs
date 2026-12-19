@@ -114,6 +114,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         states.insert(
@@ -134,6 +135,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         CompiledTemplate {
@@ -196,6 +198,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         let t = CompiledTemplate {
@@ -261,6 +264,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         states.insert(
@@ -281,6 +285,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         states.insert(
@@ -301,6 +306,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
 
@@ -409,6 +415,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
 
@@ -446,6 +453,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         states.insert(
@@ -470,6 +478,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         states.insert(
@@ -494,6 +503,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
         states.insert(
@@ -514,6 +524,7 @@ mod tests {
                 result: None,
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
+                wait: Vec::new(),
             },
         );
 

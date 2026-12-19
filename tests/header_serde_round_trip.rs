@@ -43,6 +43,8 @@ fn full_header() -> StateFileHeader {
         agent_config: Some(serde_json::json!({"timeout": "1h"})),
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id: None,
         parent_session_id: None,
         respawn_generation: None,
@@ -107,6 +109,10 @@ fn pre_request_store_fixture_header_deserializes_with_defaults() {
     // written before `execution_dir` existed still loads, with no
     // anchor recorded. Its first tick adopts one (R14, R24).
     assert_eq!(parsed.execution_dir, None);
+    // A header written before replace existed reads as one that absorbed
+    // nothing and started where it stands.
+    assert!(parsed.absorbed.is_empty());
+    assert_eq!(parsed.root, None);
 }
 
 #[test]
@@ -178,6 +184,8 @@ fn none_valued_request_store_fields_produce_no_keys_on_the_wire() {
         agent_config: None,
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id: None,
         parent_session_id: None,
         respawn_generation: None,

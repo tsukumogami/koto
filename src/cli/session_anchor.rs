@@ -128,8 +128,8 @@ pub enum AnchorCommand {
 
     /// Correct an anchor's dispatcher from OLD to NEW.
     ///
-    /// For a launcher that knows which session dispatched an agent session
-    /// (niwa's start hook, from its launch record): when OLD is the
+    /// For a launcher that knows, from its own launch record, which session
+    /// dispatched an agent session: when OLD is the
     /// dispatcher ANCHOR's record names now (`koto session origin`
     /// reports it), appends a `dispatcher_corrected` event naming both,
     /// with cause `correction`, and writes ANCHOR's dispatched pointer
@@ -171,8 +171,13 @@ pub enum AnchorCommand {
     /// `/clear` or a resume under a new id, each only when its observed
     /// marker is KEY, in a close session of its own, `<anchor>-closed`.
     /// Never writes into an anchor. Prints `closed=<n>`, the number of
-    /// anchors this call recorded; a repeat, or a key that matches no
-    /// anchor, prints `closed=0` and exits 0. When the store can't be
+    /// anchors this call recorded; a repeat, or a harness session with no
+    /// anchor on this host, prints `closed=0` and exits 0. A close that
+    /// leaves the harness session's own anchor open because that anchor
+    /// was observed with another key (`marker_mismatch`) records nothing
+    /// for it and exits 2 with an error naming the anchor and the reason;
+    /// an anchor with no marker closes by itself once idle, so a close of
+    /// one prints `closed=0` and exits 0. When the store can't be
     /// opened (no cloud credentials, say), a harness session with no anchor
     /// on this host still prints `closed=0` and exits 0, and one whose
     /// anchor is here exits 3, leaving it open. Under the cloud backend it
@@ -329,6 +334,23 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                     );
                 }
             }
+            if let Some((open, reason)) = anchor::close_left_open(backend, &key, &harness_session) {
+                let why = "was observed with a different reap key";
+                super::exit_with_error_code(
+                    serde_json::json!({
+                        "error": format!(
+                            "anchor '{open}' {why}, so this close left it open; close it \
+                             with the key it was observed with, or observe it with this key \
+                             first"
+                        ),
+                        "command": "session anchor close",
+                        "anchor": open,
+                        "reason": reason,
+                        "closed": outcome.recorded.len(),
+                    }),
+                    super::EXIT_CALLER_ERROR,
+                );
+            }
             println!("closed={}", outcome.recorded.len());
             Ok(())
         }
@@ -431,6 +453,19 @@ pub(crate) fn hold_from_env(backend: &Backend, session: &str, command: &str) {
     };
     if !backend.exists(session) {
         return;
+    }
+    if anchor::is_anchor(backend, &name) && name != session {
+        if let Some((workspace, dir)) = anchor::outside_workspace(backend, session, &name) {
+            eprintln!(
+                "warning: '{session}' runs in {}, outside the workspace {} that anchor \
+                 '{name}' was opened in, so it was not linked as held by that anchor and \
+                 its questions won't reach that agent's tree; to link it, run it from \
+                 inside the workspace, or name its dispatcher with --dispatched-by",
+                dir.display(),
+                workspace.display()
+            );
+            return;
+        }
     }
     if let Err(e) = anchor::hold(backend, session, &name, command) {
         eprintln!("warning: could not record that '{session}' is held by anchor '{name}': {e:#}");

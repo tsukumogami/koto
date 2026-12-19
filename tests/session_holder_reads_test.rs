@@ -20,6 +20,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/continues_fixture.rs"]
+mod continues_fixture;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -160,19 +162,24 @@ impl Env {
         self.ok(&["init", name, "--template", self.template.to_str().unwrap()]);
     }
 
+    /// `succ` continuing `pred`: through `koto init --continues
+    /// --supersede`, or, unfenced, as an older koto's `--continues` alone
+    /// wrote it (`support/continues_fixture.rs`).
     fn successor(&self, pred: &str, succ: &str, supersede: bool) {
-        let mut args = vec![
-            "init",
-            succ,
-            "--template",
-            self.template.to_str().unwrap(),
-            "--continues",
-            pred,
-        ];
         if supersede {
-            args.push("--supersede");
+            self.ok(&[
+                "init",
+                succ,
+                "--template",
+                self.template.to_str().unwrap(),
+                "--continues",
+                pred,
+                "--supersede",
+            ]);
+        } else {
+            self.init(succ);
+            continues_fixture::link_unfenced(&self.sessions(), succ, pred);
         }
-        self.ok(&args);
     }
 
     fn init_by(&self, name: &str, dispatcher: &str) {

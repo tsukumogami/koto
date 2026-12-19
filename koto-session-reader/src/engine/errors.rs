@@ -1,5 +1,19 @@
 use thiserror::Error;
 
+use crate::engine::types::{PENDING_SCHEMA_VERSION, REPLACE_PENDING_MESSAGE};
+
+/// The message for a log whose header is at a `schema_version` this build
+/// can't read. A successor `koto session replace` is still building carries
+/// [`PENDING_SCHEMA_VERSION`], and gets its own message: nothing is wrong with
+/// the build, the replace just hasn't released the session yet.
+pub fn schema_version_message(found: u32, max_supported: u32) -> String {
+    if found == PENDING_SCHEMA_VERSION {
+        REPLACE_PENDING_MESSAGE.to_string()
+    } else {
+        format!("incompatible schema version: found {found}, max supported {max_supported}")
+    }
+}
+
 /// Typed engine errors for use at the CLI boundary.
 ///
 /// Persistence functions return `anyhow::Result` for internal flexibility.
@@ -25,7 +39,7 @@ pub enum EngineError {
     #[error("state file corrupted: {0}")]
     StateFileCorrupted(String),
 
-    #[error("incompatible schema version: found {found}, max supported {max_supported}")]
+    #[error("{}", schema_version_message(*found, *max_supported))]
     IncompatibleSchemaVersion { found: u32, max_supported: u32 },
 
     /// Per-write epoch fence rejected a dispatch attempt because the

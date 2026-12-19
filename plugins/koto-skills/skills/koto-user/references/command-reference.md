@@ -27,24 +27,27 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session list` | Runner — primary |
 | `koto session cleanup` | Runner — primary |
 | `koto session prune` | Runner and operator — removing finished sessions in bulk |
-| `koto session recover` | Operator — one-time migration recovery |
-| `koto session rebind` | Runner — after a checkout moves; with `--whole`, an agent session taking a run over |
-| `koto session replace` | Runner — closing a run in favour of an existing session that restarts its work |
-| `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or a session that carries on another's work, naming it with `--continues`; or an owner adopting an anchor with `--adopted-by` |
+| `koto session recover` | Operator — lists sessions the old-layout migration set aside; reports only |
+| `koto session update` | Runner — recording intent, changing the session's directory after a checkout moves, or re-recording its command environment |
+| `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or an owner adopting an anchor with `--adopted-by` (an old form) |
 | `koto session anchor open/observe/correct/close` | Hooks and operators — an agent session's start hook, its watcher, a launcher fixing a wrong dispatcher, and a workspace's reap command |
+| `koto session mode set/launch/lease/activity/get` | Agents and workspace commands — whether a session counts as interactive now and why; a launcher, a window or a person recording the mode and presence it reads |
 | `koto session hierarchy` | Runner and operator — why a session is kept, and when its hierarchy is released |
-| `koto session chain` | Runner and operator — the members of a succession chain, oldest first, from any member |
-| `koto session identity` | Tooling and runner — a session's id, its run's id and its run's template, as JSON |
+| `koto session chain` | Runner and operator — the members of a succession chain, oldest first, from any member (an old form) |
 | `koto session origin` | Operator and reviewer — which session dispatched a session or an anchor |
 | `koto session reports` | Operator and runner — the sessions recorded as dispatched from a session, from this host's store |
 | `koto session workflows` | Operator and reviewer — the workflows an agent session ran, each with its state, transitions and position |
 | `koto session pin/unpin` | Runner and operator — keeping a finished session's record past every removal, and releasing it |
 | `koto session import` | Runner — cloud backend only, after a session moves to another host or workspace |
 | `koto session resolve` | Runner — cloud backend only |
+| `koto session needed` | Workspace tooling — whether any running session still needs a directory (exit 0 not needed, 1 needed, 2 can't decide); answers from the path index while it is trusted and from a full scan, with one stderr line, when it isn't |
+| `koto session path-index rebuild/status` | Operator — `rebuild` builds the index `koto session needed` reads; `status` (`--json`) says what it holds and whether `needed` would trust it, and writes nothing |
 | `koto session index audit/declare/revoke` | Operator — cloud backend only, backfilling and declaring the bucket's name index; not part of a workflow run |
+| `koto session floor show/raise/lower` | Operator — cloud backend only, the bucket's minimum koto version; `show` reads it (`--json`), `raise` and `lower` change it. Not part of a workflow run: an agent refused with `version_floor_unmet` reports it, never changes the floor |
 | `--workspace <id>` before `status` or `context get/exists/list` | Reader — cloud backend only, a session in another workspace, read in place |
 | `--offline`, `--allow-store-mismatch` before a writing verb | Operator only — a person's decision to write this host's copy without the bucket; never an agent's recovery step |
 | `koto status` | Runner — primary |
+| `koto wait set/clear/show` | Runner — declaring what a stopped session waits for; readers — whether it is armed to wake |
 | `koto request create/bind/get/wait/list` | Runner — coordinator |
 | `koto request attach` | Runner — whoever starts a root session on a requester's behalf |
 | `koto request progress/resolve/abandon` | Runner — coordinator and delegate |
@@ -62,6 +65,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto template compile` | Author (brief mention) |
 | `koto template validate` | Author only |
 | `koto template export` | Author only |
+| `koto old-forms` | Operator — which old command forms this host ran, and what ran them |
 | `koto version` | Utility |
 
 ---
@@ -69,11 +73,10 @@ Subcommands confirmed from `src/cli/mod.rs`:
 ## koto init
 
 ```
-koto init <name> --template <path> [--parent <parent-name>] [--var KEY=VALUE ...] [--execution-dir <path>] [--legacy-environment] [--dispatched-by <name>] [--continues <pred> [--continues-from <workspace>]]
-koto init <name> --from-stdin [--var KEY=VALUE ...] [--execution-dir <path>] [--legacy-environment] [--dispatched-by <name>] [--continues <pred>]
-koto init <name> --template <path> --vars-file <file> [--attach-live] [--replace-terminal] [--koto-leg <request-id>:<leg>] [--dispatched-by <name>] [--continues <pred>]
+koto init <name> --template <path> [--parent <parent-name>] [--var KEY=VALUE ...] [--execution-dir <path>] [--legacy-environment] [--dispatched-by <name>]
+koto init <name> --from-stdin [--var KEY=VALUE ...] [--execution-dir <path>] [--legacy-environment] [--dispatched-by <name>]
+koto init <name> --template <path> --vars-file <file> [--attach-live] [--replace-terminal] [--koto-leg <request-id>:<leg>] [--dispatched-by <name>]
 koto init <name> --template <path> --continues <pred> --supersede [--carry <prefix> ...] [--expect-state <state>]
-koto init <new> --template <path> --replaces <old> [--wait <secs> | --abandon-tick] [--var KEY=VALUE ...]
 ```
 
 Initializes a new workflow. Provide the definition one of two ways:
@@ -90,28 +93,23 @@ Initializes a new workflow. Provide the definition one of two ways:
 | `--var KEY=VALUE` | No | Set a template variable. Repeatable. Required variables must be supplied; unknown keys are rejected. VALUE is checked against an allowlist (see Notes). |
 | `--execution-dir <path>` | No | Bind the session's execution anchor to this directory instead of the one `koto init` ran in. Canonicalized at init time; a path that doesn't resolve is an error. |
 | `--vars-file <file>` | No | Read variables from a JSON list of `["KEY", "VALUE"]` string pairs (regular file, not a symlink, at most 64 KiB). A repeated key is refused as `duplicate_var`. Variables are validated before the name is looked up. Can't be combined with `--var`; a bad file is `invalid_vars_file`. |
-| `--replace-terminal` | No | If a finished session (terminal or cancelled) has the name, start fresh under it; the output carries `replaced_result`. When the retention rule releases the old run's hierarchy, the old run is removed. When it keeps it (a dispatcher still runs, or the retention hasn't passed), the old run and its koto subtree move aside to `<name>_r<N>` instead, still readable there, and the output adds `moved_to` and `moved_reason` (what the rule kept it for). A finished session holding an open question, the answer in effect for one, a pass-up that counts and that an open question rests on, or a person's answer that reads `verified` on this host (or whose decisions can't be read) is refused with `holds_question` (exit 2, with `questions` and `force_command`) and nothing moves; `koto session cleanup <name> --force` and init again is the way past it. A descendant still running refuses with `replace_held_live` (exit 2); a move that fails partway is undone and refused with `replace_failed` (exit 1). A running session is refused with `session_live`. A session another run replaced (`--replaces`, `koto session replace`) is refused with `session_replaced` (exit 2, with `replaced_by` and `newest`) and nothing moves. Not the same as `--replaces`. |
+| `--replace-terminal` | No | If a finished session (terminal or cancelled) has the name, start fresh under it; the output carries `replaced_result`. When the retention rule releases the old run's hierarchy, the old run is removed. When it keeps it (a dispatcher still runs, or the retention hasn't passed), the old run and its koto subtree move aside to `<name>_r<N>` instead, still readable there, and the output adds `moved_to` and `moved_reason` (what the rule kept it for). A finished session holding an open question, the answer in effect for one, a pass-up that counts and that an open question rests on, a person's answer that reads `verified` on this host, the only copy of a removed child's open item or a copy it still owes its parent (or whose decisions can't be read) is refused with `holds_question` (exit 2, with `questions` and `force_command`) and nothing moves; `koto session cleanup <name> --force` and init again is the way past it. A descendant still running refuses with `replace_held_live` (exit 2); a move that fails partway is undone and refused with `replace_failed` (exit 1). A running session is refused with `session_live`. A session an older koto closed as replaced by another run (its log holds a fence marked `replaced`) is refused with `session_replaced` (exit 2, with `replaced_by` and `newest`) and nothing moves. |
 | `--attach-live` | No | If a running session has the name, attach to it when its template file name, origin record (anchor and session store) and every explicitly passed non-`rebind` variable match (`template_mismatch`, `origin_mismatch`, `var_mismatch` otherwise), then re-apply its `rebind: true` variables. A caller whose `PATH`, `HOME` or `XDG_CONFIG_HOME` differs from the session's record still attaches; the output adds `environment_drift` naming the variables (never values) and one warning goes to stderr. A finished session is refused with `session_terminal` unless `--replace-terminal` is also given. |
 | `--legacy-environment` | No | Run this session's commands with the caller's whole environment, plus `KOTO_TICK_SESSION`, as before koto recorded one. Recorded at creation; no effect when attaching to an existing session; refused with `--parent`. **Removed in the next release.** |
 | `--koto-leg <request-id>:<leg>` | No | Attach the resulting session to a request leg in the same call, with every `koto request attach` check. Any refusal is recorded on an open, unbound leg as `result_source: refused`. Once bound, the session gets a dispatched-by link naming the request's `requested_by` (none when that name can't be a link's peer). |
 | `--dispatched-by <name>` | No | Record that session `<name>` dispatched this one: a dispatched-by link in this session's own context, as `koto session link` writes. `<name>` isn't written and need not exist. A name failing the session-name rule, or naming the session itself, exits 2 (`invalid_usage`) before anything is created. |
-| `--continues <pred>` | No | Record that this session continues session `<pred>` (see `koto session link --continues`), before the session is reported. `<pred>` must be a session here, not an anchor or close record, and not this session; a refused one exits 2 before anything is created. Under the cloud backend a bucket that can't be read, or a write it doesn't confirm, exits 3 (see `koto session link --continues`). `--continues-from <workspace>` names `<pred>`'s workspace (absolute path or 16-hex id). |
-| `--supersede` | No | With `--continues <pred>`, take `<pred>`'s work over: fence `<pred>` so nothing drives it again, then open this session continuing it. Works under both backends. See **Superseding a session** below. |
+| `--continues <pred>` | With `--supersede` | The session this one takes over. Requires `--supersede`. Records the continues relation, `koto/links/continues/<pred>`, in this session's own context before the session is reported. `<pred>` must be a session here, not an anchor or close record, and not this session; a refused one exits 2 before anything is created. Under the cloud backend a bucket that can't be read, or a write it doesn't confirm, exits 3. |
+| `--supersede` | With `--continues` | Take `<pred>`'s work over: fence `<pred>` so nothing drives it again, then open this session continuing it. Requires `--continues`. Works under both backends. See **Superseding a session** below. |
 | `--carry <prefix>` | No | With `--supersede`, copy every context key of `<pred>` starting with `<prefix>` (plain string prefix) into this session. Repeatable. Keys under `koto/` are never carried. |
 | `--expect-state <state>` | No | With `--supersede`, refuse with `stale_state` (exit 2, nothing written) unless `<pred>` is in `<state>`. |
-| `--replaces <old>` | No | Start this session as a fresh run that restarts `<old>`'s work, and close `<old>`: cancel it, naming this session, and fence it so nothing drives it again. Nothing is continued or carried. Not `--replace-terminal`, which reuses a finished session's own name. Can't be used with `--continues`, `--supersede`, `--carry`, `--expect-state`, `--parent`, `--from-stdin`, `--vars-file`, `--attach-live`, `--replace-terminal` or `--koto-leg`. See **Restarting a run** below. |
-| `--wait <secs>` | No | With `--replaces`, how long to wait for a tick of `<old>` in flight (default 10; `0` asks once). Still held then refuses `session_busy` (exit 1, nothing written). |
-| `--abandon-tick` | No | With `--replaces`, ask for `<old>`'s `tick.lock` once: free, take it and go on (`tick_in_flight: false`); held, close `<old>` without it (`tick_in_flight: true`). Can't be used with `--wait`. |
 
 **`KOTO_ANCHOR`.** When it names an agent-session anchor other than the session being created, init writes a held-by link, `koto/links/held-by/<anchor>`, into the new session (once), plus a throttled `anchor_activity` event in that anchor; when the anchor reads closed and has a successor (`<anchor>-s2`, ...), a second held-by link to the successor too. Unset, empty, or naming no anchor: nothing happens and nothing is printed. `KOTO_DISPATCHER_ANCHOR` is never read. See `koto session anchor` below.
 
 **Entry flags.** With `--vars-file` or any entry flag, the output adds `"outcome": "created" | "attached" | "replaced"` (plus `rebound` on an attach, `replaced_state`/`replaced_result` on a replace, `moved_to` when the replace moved the old run aside, and `leg` under `--koto-leg`). Every check runs before any write, so a refusal changes nothing, and rebind variables are re-applied only after the leg bind succeeds. Without `--attach-live`/`--replace-terminal` an existing name is still "already exists" (exit 1). The entry flags are rejected with `--from-stdin` and `--parent`. Branch on `code`, never on the message.
 
-**Superseding a session.** `--supersede` checks `<pred>`'s log, then appends a `session_superseded` event to it naming this session (under `<pred>`'s append lock, waited for at most 10 seconds; the first of two racing successors wins), then creates this session with its continues relation, copies the `--carry` keys and writes `koto/superseded-carry-complete`. Nothing is created before the fence, so every refusal but `carry_incomplete` writes nothing. Output adds `"outcome": "superseded"` (or `"unchanged"` on a re-run), `superseded` (`<pred>`), `carried` (keys copied this run) and `forward`. Running the same command again finishes an interrupted run or changes nothing. Refusals, each with a `code`: `superseded_by` (exit 2, `<pred>` already superseded by another session; the message reads `superseded_by=<other>`), `session_replaced` (exit 2, `<pred>` was replaced, whichever session its fence names, this one included; with `replaced_by`, `newest` and `actor`), `stale_state`, `self`, `cycle`, `session_exists`, `invalid_fence` (a fence already in `<pred>`'s log names a session koto doesn't accept), `invalid_usage` (all exit 2), `fence_unavailable` (exit 3, `<pred>`'s log stayed locked, or under the cloud backend the bucket refused the fence's conditional push; run it again) and, under the cloud backend only, `carry_incomplete` (`<pred>` is fenced and this session exists, but the carry stopped before its marker reached the bucket). `carry_incomplete` carries `failure`, `retryable`, `keys`, `held`, `remaining` and `carried`; `failure` `unreachable`, `timeout`, `throttled` or `push_failed` is retryable and exits 1, while `denied`, `invalid_source` and `write_failed` exit 3. When the manifest itself couldn't be read or trusted, `keys`, `held` and `remaining` are left out. Either way, running the same command again finishes the carry once the cause clears. From the fence on, every write to `<pred>` is refused with `session_superseded` (see `error-handling.md#session_superseded`); reads of `<pred>` keep working.
+**Superseding a session.** `--continues`, `--supersede`, `--carry` and `--expect-state` are old forms, due to be removed once nothing runs them; each run is recorded for `koto old-forms`. `--supersede` checks `<pred>`'s log, then appends a `session_superseded` event to it naming this session (under `<pred>`'s append lock, waited for at most 10 seconds; the first of two racing successors wins), then creates this session with its continues relation, copies the `--carry` keys and writes `koto/superseded-carry-complete`. Nothing is created before the fence, so every refusal but `carry_incomplete` writes nothing. Output adds `"outcome": "superseded"` (or `"unchanged"` on a re-run), `superseded` (`<pred>`), `carried` (keys copied this run) and `forward`. Running the same command again finishes an interrupted run or changes nothing. Refusals, each with a `code`: `superseded_by` (exit 2, `<pred>` already superseded by another session; the message reads `superseded_by=<other>`), `session_replaced` (exit 2, an older koto closed `<pred>` as replaced, whichever session its fence names, this one included; with `replaced_by`, `newest` and `actor`), `stale_state`, `self`, `cycle`, `session_exists`, `invalid_fence` (a fence already in `<pred>`'s log names a session koto doesn't accept), `invalid_usage` (all exit 2), `fence_unavailable` (exit 3, `<pred>`'s log stayed locked, or under the cloud backend the bucket refused the fence's conditional push; run it again) and, under the cloud backend only, `carry_incomplete` (`<pred>` is fenced and this session exists, but the carry stopped before its marker reached the bucket). `carry_incomplete` carries `failure`, `retryable`, `keys`, `held`, `remaining` and `carried`; `failure` `unreachable`, `timeout`, `throttled` or `push_failed` is retryable and exits 1, while `denied`, `invalid_source` and `write_failed` exit 3. When the manifest itself couldn't be read or trusted, `keys`, `held` and `remaining` are left out. Either way, running the same command again finishes the carry once the cause clears. From the fence on, every write to `<pred>` is refused with `session_superseded` (see `error-handling.md#session_superseded`); reads of `<pred>` keep working.
 
-Under the cloud backend `<pred>` usually lives under another workspace's prefix (name it with `--continues-from <workspace>` when this directory has no copy). koto pulls `<pred>`'s state from that prefix with its ETag and pushes the fence back as a PUT conditional on it; a refused or failed conditional push, or a bucket that can't write conditionally, exits 3 `fence_unavailable` with nothing written in either prefix, never an unconditional write. Of two racing successors the first push wins and the other refuses `superseded_by`. The carry reads `<pred>`'s context manifest once, skips keys this host's copy of the session already holds with the manifest's hash, reads the rest eight at a time (each checked against that hash) and writes them into this session, under this directory's prefix, as one push with the marker last. A carry that stops pushes what it wrote, without the marker, and refuses `carry_incomplete`; a re-run reads only what's left. `<pred>`'s prefix gets only the fenced state file and the back-reference plain `--continues` writes, so the host needs write access to both prefixes. A host holding an older copy of `<pred>` refuses writes to it with `session_superseded` once its pull brings the fence in.
-
-**Restarting a run.** `--replaces <old>` opens this session as a fresh run and closes `<old>` for good. Every check runs first, with nothing written. koto then takes `<old>`'s `tick.lock` exclusive (waiting up to `--wait` seconds for a tick in flight), stops `<old>`'s background runner, creates this session and writes its `koto/replaces` key, `{"v":1,"session":"<old>","session_id":"<old's id>"}`. Last, one append to `<old>`'s log writes the runner's stop events, a `workflow_cancelled` with `replaced_by` and `replaced_by_session_id` naming this session (skipped when `<old>` already stands cancelled or finished) and a `session_superseded` fence with `replaced: true`. From then on `<old>` refuses every write with `session_superseded`, its message saying it was replaced, and `koto status` on it reports `replaced_by`. Output: `{"name", "state", "replaces", "outcome", "waited", "tick_in_flight", "children", "deferred_cleanup"}`, as `koto session replace` prints it (see that section for the fields). Running the same command again finishes an interrupted run, or reports `"outcome": "unchanged"`; a run stopped between creating this session and writing its key refuses `session_exists` and points at `koto cancel <new> --cleanup`, and `koto session replace <old> --by <new>` finishes it instead. Refusals use the flat `init` envelope, extra fields beside `code`: `invalid_usage`, `self`, `nested_invocation` (from inside `<old>`'s tick or background action), `session_not_found`, `superseded_by` or `session_replaced` (with `newest`, `actor`, and `superseded_by` or `replaced_by`), `session_exists`, `invalid_fence`, `session_rebound` and `rebind_incomplete` (all exit 2; `rebind_incomplete` means a `koto session rebind <old> --whole` hasn't finished, so run it again, then this command), `session_busy` (exit 1, with `details.waited_for_ms`; retry, raise `--wait`, or pass `--abandon-tick`), and `fence_unavailable` and `persistence_error` (exit 3; run it again). Under the cloud backend the close goes to the bucket's copy of `<old>` in one conditional PUT, then to this host's copy; a lost PUT writes nothing to either.
+Under the cloud backend `<pred>` may live under another workspace's prefix. koto pulls `<pred>`'s state from that prefix with its ETag and pushes the fence back as a PUT conditional on it; a refused or failed conditional push, or a bucket that can't write conditionally, exits 3 `fence_unavailable` with nothing written in either prefix, never an unconditional write. Of two racing successors the first push wins and the other refuses `superseded_by`. The carry reads `<pred>`'s context manifest once, skips keys this host's copy of the session already holds with the manifest's hash, reads the rest eight at a time (each checked against that hash) and writes them into this session, under this directory's prefix, as one push with the marker last. A carry that stops pushes what it wrote, without the marker, and refuses `carry_incomplete`; a re-run reads only what's left. `<pred>`'s prefix gets only the fenced state file and the back-reference the continues relation writes, so the host needs write access to both prefixes. A host holding an older copy of `<pred>` refuses writes to it with `session_superseded` once its pull brings the fence in.
 
 **Success output:**
 ```json
@@ -126,7 +124,7 @@ Under the cloud backend `<pred>` usually lives under another workspace's prefix 
 **Notes:**
 - `--var` values are validated against an allowlist because a substituted `{{KEY}}` can land in a gate command (run via `sh -c`), an agent instruction, a context key, or a `context-matches` regex. Allowed characters: letters, digits, `. _ - /`, `:`, `@`, `+`, and spaces. This covers structured data values such as Gmail filters (`newer_than:90d`, `from:user@example.com`), names with spaces (a calendar title), and paths or versions carrying a `+` (a directory such as `workspace+instance`, a `1.2.0+build` version). Shell metacharacters -- `;` `|` `&` `$` `(` `)` `<` `>` `*` `?`, quotes, backticks, and newlines -- are **rejected** so a value cannot inject a command. A space is allowed but is not shell-quoted for you: when a value may contain spaces, quote the reference in the template (e.g. `--calendar "{{CALENDAR}}"`) so it stays a single argument. An empty value (an optional variable left unset, or one with an empty default) is safe unquoted: `--flag {{VAR}}` renders `--flag ''` rather than dropping the token, so the next flag isn't consumed as the value.
 - Reserved variable names `SESSION_DIR` and `SESSION_NAME` cannot be declared in templates. They are injected automatically. A state's `capture_stdout_as` name is also reserved against them, and against every other state's capture name — the compiler rejects a collision.
-- The session also records the **environment its commands run with**: `PATH` (empty and relative entries dropped), `HOME` and `XDG_CONFIG_HOME` from the `koto init` process, plus koto's default list of names read live on each tick. When recording drops a `PATH` entry or leaves a value unset (relative, or containing a token's or proxy URL's value), the output adds `"environment": {"dropped_path_entries": [...], "unset": [{"variable", "reason"}]}`. A child copies its parent's record. Only `koto session rebind <name> --whole` replaces the record afterwards (it records the caller's values and logs `environment_rerecorded`); see `error-handling.md#command-environment-notes`.
+- The session also records the **environment its commands run with**: `PATH` (empty and relative entries dropped), `HOME` and `XDG_CONFIG_HOME` from the `koto init` process, plus koto's default list of names read live on each tick. When recording drops a `PATH` entry or leaves a value unset (relative, or containing a token's or proxy URL's value), the output adds `"environment": {"dropped_path_entries": [...], "unset": [{"variable", "reason"}]}`. A child copies its parent's record. No tick replaces the record afterwards; to run with different values, run `koto session update <name> --refresh-environment` from a shell that has them. See `error-handling.md#command-environment-notes`.
 - The session records an **execution anchor** at init: the canonical directory `koto init` ran in, or `--execution-dir` when given. Every later `koto next` must run there or beneath it, and every gate and action of an accepted tick runs at the anchor itself. A child created with `--parent` copies the parent's recorded anchor rather than taking the spawning process's directory, which keeps a whole workflow tree pointed at one checkout. See the `koto next` section below.
 - If a `--template` source uses legacy-mode gates (no `gates.*` when-clause routing), `koto init` emits a warning to **stderr** and still succeeds. The `--from-stdin` path is strict: a legacy gate is **rejected**, naming the offending state and gate.
 - `--from-stdin` writes both the compiled artifact and the human-readable source into the session directory (the source under a fixed filename), so the workflow survives global cache eviction and the authored definition stays recoverable for audit. Do not embed secrets in the definition; reference `$VAR` / files read at gate-evaluation time instead. A `$VAR` a command reads reaches it only when the name is on koto's default list (which includes `GH_TOKEN` and `GITHUB_TOKEN`) or declared in the definition's `pass_env:` list; its value is read live and never written to the session.
@@ -372,7 +370,7 @@ Returns read-only state metadata for a workflow. No gates are evaluated, no acti
 
 A session koto removed itself (at its success terminal, or with its parent) still answers, exit 0, from the finished record koto wrote before removing it: `current_state`, `is_terminal: true` and `result` mean what they do for a kept terminal session, plus `removed: true`, `finished_at`, `session_id` and `execution_dir`. It has no `template_path`, `template_hash`, `batch` or `leg`, since no session is left to read them from. A child cancelled before its parent removed it also carries `status: "cancelled"` and a null `result`, and a result too large for the record carries `result_truncated: true` with only its `status` and `summary`. `not found` (exit 2) means no session and no record; see `error-handling.md`.
 
-A run another run replaced (`koto init --replaces`, `koto session replace`) carries `replaced_by`, naming its replacement: continue there. When it stands cancelled, which the close makes it unless it had finished, it reads `is_terminal: true` and `status: "cancelled"` with no `result`, though it still shows the `directive` and `expects` of the state it was cancelled in; don't act on them, since every write to it is refused. A run replaced after it finished keeps its `result`. A replaced child its parent removed keeps `replaced_by` in its finished record.
+A run an older koto closed as replaced by another run carries `replaced_by`, naming its replacement: continue there. When it stands cancelled, which the close makes it unless it had finished, it reads `is_terminal: true` and `status: "cancelled"` with no `result`, though it still shows the `directive` and `expects` of the state it was cancelled in; don't act on them, since every write to it is refused. A run replaced after it finished keeps its `result`. A replaced child its parent removed keeps `replaced_by` in its finished record.
 
 ### Retrieving the current phase's instructions
 
@@ -446,6 +444,40 @@ The key is absent when the session isn't bound to a leg. It never carries `dispa
 
 **Error cases:**
 - Exit 2: workflow not found
+
+---
+
+## koto wait
+
+```
+koto wait set <name> --items <json | @file> [--ended-by-host <program>]
+koto wait clear <name>
+koto wait show <name> [--format v1] [--dialog-text <text | @file>]
+koto wait show --harness-session <id> [--format v1] [--dialog-text <text | @file>]
+```
+
+What a stopped session is waiting for, and whether something is armed to wake it. The wait lives on the session's own log as `wait_recorded` and `wait_ended` events. The skill's [Declaring what you're waiting on](../SKILL.md#declaring-what-youre-waiting-on) section has the declare-last rule and the read's fields.
+
+**`set`** records a wait from `--items`, a JSON array of `{kind, <target fields>, signal?}` objects, and ends any wait in effect first (`replaced`). Kinds and their target fields: `checks` (`ref`, `checks`), `session` (`sessions`), `need` (`needs`), `event` (`event`), `time` (`at`, RFC 3339), `task` (`task`), `next-instruction` (none). A `signal` is `{"kind":"task","id":...}`, `{"kind":"schedule"}` or `{"kind":"watcher","name":...}`. Run under `KOTO_ANCHOR`, the record carries the harness session's id, and koto writes the pointer the `--harness-session` read follows and the flag file the tool-call hook tests. A `session` item writes `koto/links/waited-by/<name>` on each session it names, so that session's terminal tick rings this one. Items that fail the checks exit 2 with `invalid_items` and write nothing.
+
+`--ended-by-host <program>` is for a host program that starts and resumes a session running no koto hook and promises to end its wait (`clear` or a new `set`) before it sends the session back to work. The record carries `activity_hook: host` and `ended_by: <program>`, and readers trust it as they do `seen`. `<program>` is 1 to 64 ASCII letters, digits, `.`, `_` or `-` (else `invalid_ended_by`). It is refused whenever `KOTO_ANCHOR` is set (`ended_by_host_under_anchor`). Both refusals exit 2 and write nothing.
+
+**`clear`** ends the wait in effect with `cleared`. With none in effect it writes nothing and exits 0.
+
+**`show`** prints the read. `--harness-session <id>` reads the wait the harness session with that id recorded last, through the pointer on its root anchor; a root anchor with no pointer reads `none-declared` with `session: null`. `--dialog-text` adds `dialog_need`, the blocking need whose `[need <identity>]` tag the text carries, or `null`; over 64 KiB it exits 2 with `invalid_dialog_text`, and the text is never echoed.
+
+`set` and `clear` print the same read after their write. Exit codes:
+
+| Exit | Output | Meaning |
+|------|--------|---------|
+| 0 | the read | Success. |
+| 0 | `{"v":1,"written":"recorded"\|"ended","error":{"code":"store_unreadable",...}}` | `set` or `clear` wrote, and only the read after the write failed. Don't run it again; `koto wait show` once the store answers. |
+| 1 | `unknown_session`, `no_anchor` | No session by that name, or no anchor for that harness id. |
+| 2 | `invalid_items`, `invalid_dialog_text`, `invalid_ended_by`, `ended_by_host_under_anchor` | Caller error; nothing written. |
+| 3 | `store_unreadable` | The log or the store couldn't be read. |
+| 3 | `write_failed` | `set` or `clear` couldn't append; nothing landed. |
+
+A reader treats any error object, any non-zero exit and any `v` it doesn't know as "can't tell", never as "unarmed" or "no blocking need".
 
 ---
 
@@ -836,6 +868,23 @@ Creating the key, `--add` and `--remove` change things only in a turn the owner 
 
 ---
 
+## Answers entered through a program
+
+```
+koto decisions answer <raiser-session> <decision-id> --by person:<handle> --program <name> --option <label>
+koto decisions answer <raiser-session> <decision-id> --in <raiser-session> --outcome settled --option <label> --basis <session>:<id> --by session
+```
+
+The first form is a program acting for a person, answering a need with options for them; it is not an agent's command. `--program` needs `--option` and conflicts with `--prompt`, `--typed`, `--in`, `--text`, `--outcome` and the session-answer flags. The answer is recorded in the raiser (or the newest session continuing it), with the label as its text, the option and the need's meaning for it. The name is 1 to 128 bytes of visible text (no control, bidirectional or zero-width character).
+
+**An agent is refused.** A call carrying a harness session id is refused on field `harness`, and one running under an anchor on field `anchor`, before anything else is read; nothing is written. Don't retry it and don't unset variables to get past it: the refusal is the line between the owner's choice and an agent's. Use the routes it names instead: a person's answer through `--prompt`, or shirabe's `shirabe question answer --typed`, or, as the need's raiser, the second form above. Other refusals (exit 2, nothing written) name field `program` (a bad name), `by` (not `person:<handle>`, or the need doesn't wait on that person), `id` (no such need, not in effect, or already closed) and `option` (no options, or a label it doesn't offer).
+
+**The raiser's settle by option** (the second form) is the only settle a need with options takes: a `--text` settle of one is refused on field `option`, `--option` with `--text` is a usage error, and `--option` on a need without options is refused on field `option`. The basis rules of any settle apply; a counted program answer of the same person to a need with the same label is an accepted basis. It prints the usual object plus `option` and `meaning`. A settle, a withdrawal, a typed answer and a program answer to one need wait for each other on this host; the one that comes second is refused as closed on field `id`.
+
+**Reading who settled.** Answer entries in `koto decisions show`, `list --format v1`, `history`, `raised`, `precedent`, an attempt's `review` and the `questions` on `koto next` carry `settled_by`: `person` (a prompt or typed answer), `person-program` (through a program, always with `reading: "program"` and `program: "<name>"`, never `verified`) or `session` (a session's answer, or the raiser's settle). `koto decisions list --decider person` includes `person-program` entries; `--decider session` doesn't. A program answer counts only on the host that recorded it; another machine reads it as an uncounted `person-program` entry and the need as open, and the fleet read lists it in `unverified_answers` with `settled_by` and `reading` in place of an attestation. Once it counts, a later prompt or typed answer to that need with options is refused as closed. It carries no harness evidence: it records only that a caller without agent signals settled the need for the person.
+
+---
+
 ## Raising and passing up on the fleet tree
 
 ```
@@ -897,7 +946,7 @@ Lists every need raised in `<session>` or in a session it continues through a co
 - `withdrawn` for the raiser's withdrawal;
 - `moot` or `settled-on-intent` for a lifecycle entry in effect.
 
-A closed need adds `closed_at`, the closing entry's time. An answer adds its `decider` and, for a person's answer, the same `reading` the `koto next` report gives it (`verified` on this host, or `a remote session's answer`). An answer that chose an option adds `option` and `meaning`, read from the need as the report reads them. A raiser's own settle, a withdrawal and a free-text answer carry no option or meaning. Unlike the `questions` report on `koto next`, the read has no citation filter: an answer the run already cited still lists. A need no longer in effect (reversed) isn't listed.
+A closed need adds `closed_at`, the closing entry's time. An answer adds its `decider`, its `settled_by` (`person`, `person-program` or `session`) and, for a person's answer, the same `reading` the `koto next` report gives it (`verified` on this host, or `a remote session's answer`; `program`, with `program` naming it, for an answer through a program). An answer that chose an option adds `option` and `meaning`, read from the need as the report reads them, and so does the raiser's own settle by option, with `settled_by: "session"`. A free-text settle, a withdrawal and a free-text answer carry no option or meaning. Unlike the `questions` report on `koto next`, the read has no citation filter: an answer the run already cited still lists. A need no longer in effect (reversed) isn't listed.
 
 The read uses this host's local store only: it takes no lock, pulls nothing, calls no network and writes nothing, so under the cloud backend a need answered on another machine reads open until that answer reaches this host. It takes no `--deadline-secs`, and `--workspace` is refused. A session that raised nothing prints an empty `needs` and exits 0. An unknown session, and `--format` other than `v1`, exit 2 with `invalid_decision`.
 
@@ -983,6 +1032,10 @@ Under the cloud backend the bucket's copy is deleted first and this host's copy 
 
 A session holding something an open question depends on is refused before anything is stopped or written: exit 2, code `holds_question`, with `questions` listing each `{"question": "<session id>/<decision id>", "held": "raised" | "answer" | "pass_up" | "person_answer"}` (it raised the open question, holds the answer in effect for it, holds a pass-up that counts and that its current addressee rests on, or holds a person's answer that reads `verified` on this host) and `force_command`. A `person_answer` entry adds `answer`, the answer's `<session id>/<decision id>`, and holds whether or not the question is still open or its raiser still exists: the answer is the precedent that keeps the person from being asked again, so only `--force` removes it. Open, counted and in effect are the decisions rules (`counted` and `governs` on `koto decisions show`), judged as the cleanup runs. These hold nothing, so a plain cleanup removes the session: a question its raiser withdrew or settled; an answer reading `counted` false; an answer that counts but doesn't govern, as when a person's verified answer outranks a session's (the person-answer holder is refused with `held: "person_answer"`, the outranked holder is released); a session's answer, or a person's answer reading remote, whose raiser is gone; a pass-up reading `counted` false; and a pass-up of a closed question. When the session's own decisions, or the question one of its answers or pass-ups points at, can't be read, it is refused the same way with `decisions_unreadable` naming what couldn't be read, since koto can't tell what removing it would orphan. Answer, reverse or pass the question first. `--force` removes it anyway and adds `orphaned_questions` (the same list) to the output, with a stderr warning per question: removing the answer in effect hands the question to the next entry that counts or, with none, reopens it, removing a pass-up returns it to its earlier addressee, and removing the raiser drops it from every open read. `koto cancel --cleanup` is refused the same way, before it cancels, naming `koto session cleanup <name> --force`. Without `--force`, a session holding none of these prints exactly what it printed before.
 
+So is a session holding the only copy of a removed child's undecided question or need: the same code, with `orphaned_copies` listing each `{"identity", "kind": "question" | "need", "child"}`, and `copies_unreadable` naming copies that couldn't be read. Don't force it as a first resort, since no other record of the item is left: run `koto decisions inherit <identity> --in <name>` to take it over (the session then holds it as its own open item) or `koto decisions dismiss <identity> --in <name>` to close it, then clean up again. `--force` removes the session and adds the same fields to the output, with a stderr warning.
+
+So is a session that still owes its parent a copy of one of its decisions: the same code, with `owed_copies` listing the decisions' identities, `copies_unchecked: true` when its copies were never checked, and `ensure_command`, the `koto session ensure <path>` that delivers them. Run that command and clean up again; `--force` removes the session with the copies undelivered.
+
 A pinned session is refused: exit 2, code `pinned` (or `pin_unreadable`), naming the pin's reason, setter and time, and nothing is removed. Unpin it first with `koto session unpin <name>`, and only when the pin's reason says the record can go. A migrated source is the exception: its moved copy holds the pin, so cleanup removes the source and unpin refuses it. If an older release ran the import, check that the moved copy is pinned before removing the source. Under the cloud backend a bucket that can't be checked for a pin refuses with exit 3, code `bucket_unchecked`. `koto cancel --cleanup` refuses the same way, before it cancels.
 
 **Success output:**
@@ -1021,12 +1074,12 @@ Every removal that keeps a pinned session says so: `kept_by_pin: true` and `pin`
 koto session prune [--execution-dir <dir>] [--older-than <age>] [--all]
 koto session prune --apply --plan <token>
 koto session prune --apply (--execution-dir <dir> | --older-than <age> | --all) [--confirm-short-retention]
-koto session prune --migrated-from <workspace> [--source-retired] [--apply [--plan <token>]]
+koto session prune --migrated-from <workspace> [--apply [--plan <token>]]
 ```
 
-Previews, then removes, finished sessions as a set. Without `--apply` it removes nothing and prints `{"mode": "preview", "plan": "<token>", "remove": [...], "kept": [...], "stale_anchors": [...]}`: the sessions it would remove (the `session list --state` fields plus `kind`, `stopped_at`, `session_kind` for an anchor or close session, and, when a member's stop released the hierarchy, `detail` naming that member, how it stopped (`terminal`, `cancelled`, `observed` or `idle`) and when the retention passed, with `retention` `{"release": {"at", "member", "close_kind"}, "passes_at"}`), and every session it keeps with a `rule` letter and a `detail`. `--older-than` takes a whole number and `s`, `m`, `h` or `d`, and measures from the stop instant the retention engine reports for each session (its terminal transition or trailing cancel), not its last event.
+Previews, then removes, finished sessions as a set. Without `--apply` it removes nothing and prints `{"mode": "preview", "plan": "<token>", "remove": [...], "kept": [...], "stale_anchors": [...]}`: the sessions it would remove (the `session list --state` fields plus `kind`, `stopped_at`, `session_kind` for an anchor or close session, and, when a member's stop released the hierarchy, `detail` naming that member, how it stopped (`terminal`, `cancelled`, `replaced`, `observed` or `idle`) and when the retention passed, with `retention` `{"release": {"at", "member", "close_kind"}, "passes_at"}`), and every session it keeps with a `rule` letter and a `detail`. `--older-than` takes a whole number and `s`, `m`, `h` or `d`, and measures from the stop instant the retention engine reports for each session (its terminal transition or trailing cancel), not its last event.
 
-Every session is judged by the retention rule `koto session hierarchy` applies. A session is kept when it is alive (`a`: running, unreadable, or an open anchor), its hierarchy is kept (`h`: another member is alive, `retention.keep` hasn't passed since the hierarchy's release instant, or something in it can't be read), a later session continuing it (`koto session link --continues`), directly or down the chain, is pinned, alive or within its own retention (`r`: the entry carries `kept_by_relation` and `relation_keepers`, and the `detail` reads `kept: continued by <keeper> (<standing>) via <path>`), its `chain/parent` isn't exactly one session name (`d`), it is bound to a request leg still waiting or unreadable (`e`), or, under the cloud backend, its remote copy may be newer (`g`). Letters `b` and `c` are retired: what they kept is folded into `h`, so no entry carries them. Letter `f` is retired too: a session's name keeps nothing, so a coordinator's finished `coordinate-` session is kept only by a pin, its hierarchy, or a later session continuing it (`r`, naming that successor). Rule `h`'s `detail` is the rendered verdict (the live members keeping it, or the release instant and when the retention passes), and the entry carries a `hierarchy` object equal to `koto session hierarchy <name> --json`. Filters narrow the candidates only: a finished session whose dispatcher runs elsewhere stays kept, naming it, whatever the filters select. A close session goes only with its anchor.
+Every session is judged by the retention rule `koto session hierarchy` applies. A session is kept when it is alive (`a`: running, unreadable, or an open anchor), its hierarchy is kept (`h`: another member is alive, `retention.keep` hasn't passed since the hierarchy's release instant, or something in it can't be read), a later session continuing it (`koto init --continues --supersede`, or a `koto session import` copy), directly or down the chain, is pinned, alive or within its own retention (`r`: the entry carries `kept_by_relation` and `relation_keepers`, and the `detail` reads `kept: continued by <keeper> (<standing>) via <path>`), its `chain/parent` isn't exactly one session name (`d`), it is bound to a request leg still waiting or unreadable (`e`), or, under the cloud backend, its remote copy may be newer (`g`). Letters `b` and `c` are retired: what they kept is folded into `h`, so no entry carries them. Letter `f` is retired too: a session's name keeps nothing, so a coordinator's finished `coordinate-` session is kept only by a pin, its hierarchy, or a later session continuing it (`r`, naming that successor). Rule `h`'s `detail` is the rendered verdict (the live members keeping it, or the release instant and when the retention passes), and the entry carries a `hierarchy` object equal to `koto session hierarchy <name> --json`. Filters narrow the candidates only: a finished session whose dispatcher runs elsewhere stays kept, naming it, whatever the filters select. A close session goes only with its anchor.
 
 A stale observed anchor (past `retention.stale_after` since its last activity) keeps what it holds and is listed under `stale_anchors` with its `close_command`, `koto session anchor close --key='<marker>' --harness-session='<id>'` with the real values filled in. The prune closes nothing; run that command once the agent session is gone, and a later prune removes what the anchor held.
 
@@ -1043,164 +1096,90 @@ A carry to a session that is in the raiser's tree only through a supersede hop (
 
 Clean up after your own work with `koto session prune --execution-dir <your directory>`, read the preview, then apply its token.
 
-`--migrated-from <workspace>` (cloud backend only; exit 2 otherwise, and with any of `--execution-dir`, `--older-than` or `--all`) works on the migration markers `koto session import` left under that old workspace's bucket prefix instead. Each marker is listed with its `target`, `age_days`, `target_status` (`present`, `replaced`, `migrated`, `absent`, `unverified`, `unknown`), `removable`, `reason` and `objects` (what its removal deletes). `present` needs the target's whole log to read cleanly and begin with every event of the old copy's log; a truncated, shorter or differing one is `unverified`. Only a `present` target's marker is removable, and only once the continues relation lets go of the source. While the copy or a later member is alive, pinned or within retention, the marker and source are kept with reason `relation` and `relation_keepers` (each `{keeper, standing, retention_passes_at, pin, path}`; a running copy gives `standing: alive`); once none is, `--apply` removes them (reason `released`). A source an earlier release imported is still kept while its copy runs. `session.cloud.marker_retain_days` and `--source-retired` are still accepted but no longer decide removal: a run that uses either adds `ignored` to its JSON and prints `ignored: <name> no longer decides removal` on stderr. Removal deletes the old copy and the marker last, and a failed delete exits 3 with the marker still refusing. Apply a preview with `--migrated-from <same workspace> --apply --plan <token>`. Remove the old host's local copy first (`koto session cleanup <name>` there): once the marker is gone, nothing refuses it, and its next sync pushes it back.
+`--migrated-from <workspace>` (cloud backend only; exit 2 otherwise, and with any of `--execution-dir`, `--older-than` or `--all`) works on the migration markers `koto session import` left under that old workspace's bucket prefix instead. Each marker is listed with its `target`, `age_days`, `target_status` (`present`, `replaced`, `migrated`, `absent`, `unverified`, `unknown`), `removable`, `reason` and `objects` (what its removal deletes). `present` needs the target's whole log to read cleanly and begin with every event of the old copy's log; a truncated, shorter or differing one is `unverified`. Only a `present` target's marker is removable, and only once the continues relation lets go of the source. While the copy or a later member is alive, pinned or within retention, the marker and source are kept with reason `relation` and `relation_keepers` (each `{keeper, standing, retention_passes_at, pin, path}`; a running copy gives `standing: alive`); once none is, `--apply` removes them (reason `released`). A source an earlier release imported is still kept while its copy runs. `session.cloud.marker_retain_days` is still accepted but no longer decides removal: a run where a config file sets it adds `ignored` to its JSON and prints `ignored: marker_retain_days no longer decides removal` on stderr. Removal deletes the old copy and the marker last, and a failed delete exits 3 with the marker still refusing. Apply a preview with `--migrated-from <same workspace> --apply --plan <token>`. Remove the old host's local copy first (`koto session cleanup <name>` there): once the marker is gone, nothing refuses it, and its next sync pushes it back.
 
 ---
 
 ## koto session recover
 
 ```
-koto session recover [--apply] [--session <name>]...
+koto session recover
 ```
 
-Reports, and with `--apply` restores, sessions the old-layout migration moved aside because their name was already taken.
+Lists the sessions the old-layout migration moved aside because their name was already taken. It only reports: nothing is moved, deleted or written.
 
 koto used to namespace sessions by repository (`~/.koto/sessions/<repo-id>/<name>/`) and now uses one flat namespace. A name reused across repositories has several old-layout sources and one destination, so only one of them keeps the name; the others land in `~/.koto/sessions/.migration-conflicts/<repo-id>/<name>/` and stop appearing in `koto session list` or `koto workflows`. The migration says so once, naming this command.
-
-Without `--apply` the command only reports. `--session <name>` narrows the set by original name and is repeatable; a name that matches nothing comes back under `unmatched` rather than failing.
 
 **Success output:**
 ```json
 {
   "quarantine_dir": "/home/user/.koto/sessions/.migration-conflicts",
-  "applied": true,
   "sessions": [
     {
       "repo_id": "0123456789abcdef",
       "session": "deploy",
       "path": "/home/user/.koto/sessions/.migration-conflicts/0123456789abcdef/deploy",
       "recovered_as": "r0123456789abcdef-deploy",
-      "status": "recovered",
-      "header_rewritten": true
+      "status": "pending"
     }
   ],
-  "summary": {"total": 1, "recovered": 1, "skipped": 0, "failed": 0},
-  "unmatched": []
+  "summary": {"total": 1, "skipped": 0}
 }
 ```
 
-A session returns as `r<repo-id>-<name>`. The repo-id leads rather than trails so that a parent and its children keep pointing at each other — a session's parent is the dotted prefix of its own name. Recovery moves and never deletes, and never writes over an existing session: if the name is taken it uses `r<repo-id>-<name>-2`.
-
-Exits non-zero only when a move was attempted and failed. Those sessions stay in quarantine, so the command can simply be run again.
+`recovered_as` is the name the session would come back under, `r<repo-id>-<name>`. A directory with no state file, or a name that wouldn't make a valid session id, is listed with `"status": "skipped"`, a `reason`, and `recovered_as: null`. It reads the local session store only, under either backend.
 
 ---
 
-## koto session rebind
+## koto session update
 
 ```
-koto session rebind <name> [--to <dir>]
-koto session rebind <name> --whole [--wait <secs>] [--to <dir>]
+koto session update <name> [--intent <text>] [--execution-dir <dir> [--children]] [--refresh-environment]
 ```
 
-Moves a session's execution anchor — the directory every tick runs its gates and actions in, and the one `koto next` refuses from anywhere outside. Use it when a checkout genuinely moved. `--to` defaults to the directory you run the command in, so the usual repair is to stand in the new checkout and run `koto session rebind <name>`.
+Changes a session's settings. Give at least one flag; with none, clap refuses the command, exit 2. `--intent` appends an `intent_updated` event (see "Updating session intent" in the koto-user skill). `--execution-dir` sets the directory every tick runs its gates and actions in, the one `koto next` refuses from anywhere outside. Use it when a checkout genuinely moved, or was deleted and recreated elsewhere. It runs from any directory, and the old directory needn't exist.
 
 ```json
-{"name":"deploy","rebound":true,"from":"/home/dev/repo","to":"/home/dev/work/repo"}
+{"name":"deploy","updated":true,"execution_dir":{"from":"/home/dev/repo","to":"/home/dev/work/repo","changed":true}}
 ```
 
 | Field | Meaning |
 |---|---|
-| `rebound` | `true` when the anchor moved. `false` when the session was already bound to that directory — an idempotent success that appends nothing. |
-| `from` | The directory the session was bound to before. `null` when it recorded none. |
-| `to` | The canonical absolute directory the session is now bound to. |
+| `updated` | Always `true` on success. |
+| `execution_dir` | Present only when `--execution-dir` was given. |
+| `execution_dir.from` | The directory the session ran in before. `null` when it recorded none. |
+| `execution_dir.to` | The canonical absolute directory the session runs in now. |
+| `execution_dir.changed` | `false` when the session already had that directory — an idempotent success that appends nothing. |
+| `execution_dir.left` | The live children (not terminal) whose directory isn't the new one, sorted: the ones left running where they were. Empty when there are none, and always empty with `--children`. |
+| `execution_dir.children` | Present only with `--children`: each child it changed, `{"name", "from", "to", "changed"}`. |
 
-This is the only verb that changes an anchor, and a real move appends an `execution_anchor_rebound` event, so the log shows every directory the session has been bound to. It works on any session, including one created by another session; rebinding a child does not move its parent.
+A real change appends an `execution_dir_changed` event before rewriting the header's `execution_dir`, so the log shows every directory the session has run in. It's a setting, not a move: the session keeps its id, its name and its place in the bucket, and no later write from any directory is refused because the directory changed. `origin.anchor` stays as it was; it names where the session was created. It works on any session, including one created by another session; changing a child's directory doesn't change its parent's. Changing a parent's leaves its children where they were unless you pass `--children`, which changes each live direct child's too, each with its own event; grandchildren and terminal children are left alone. `--children` needs `--execution-dir` (exit 2 otherwise), and a carried child's `background: true` run in flight refuses the whole update with nothing written.
 
-The target is canonicalized before it is recorded, so what lands on the header is the form the per-tick check compares against. A `--to` that names nothing, or names a file, is refused and the anchor is left alone. So is an unknown session name. These refusals go to stderr with exit 1, not to a JSON error envelope.
+The target is canonicalized before it is recorded, so what lands on the header is the form the per-tick check compares against. An `--execution-dir` that names nothing, or names a file, is refused and nothing is written. So is an unknown session name. These refusals go to stderr with exit 1, not to a JSON error envelope.
 
-Under the cloud backend the rewritten header is pushed to the bucket, like the event. A failed push doesn't fail the rebind: it succeeds locally, prints a warning to stderr, and the session's next successful push carries the new anchor.
+A `background: true` run of the session still in flight refuses the change on stdout, `{"error": {"code": "background_run_in_flight", "message", "run_id"}, "command": "session update"}`, exit 2; keep ticking until the run's result lands, or cancel it, then run the update again. A tick in progress is waited for, within the bound one tick waits for another; past it the update refuses with `concurrent_access`, exit 1, having written nothing.
 
-Under the cloud backend, run it from the new directory, or from any directory with `--to`: the header goes up to the session's own copy, under the prefix it was created under. A session an older koto created without recording its prefix refuses from a third directory with `session_unlocated` (exit 2, error JSON on stdout), naming its directory and the exact `koto session rebind <name> --to <dir>` to run. From the new directory it works even when every directory the session records is gone.
+Under the cloud backend the header and the event go up to the session's own copy. A session an older koto created without recording its prefix has the prefix it lives under now recorded first, so the change can't move it; when koto can't locate that copy, the update refuses with `session_unlocated` (exit 2, error JSON on stdout) and writes nothing. When the new directory's bucket prefix isn't the session's own, the update writes a home pointer there (`<prefix>/<name>/koto/home`, listed in the header's `origin.pointers`), so a host with no copy of the session that runs from the new directory reads and writes it by name; `koto session cleanup` removes it. A push the bucket doesn't confirm exits 3 with `push_owed`; the update finished on this host, so flush rather than run it again. Like other writing verbs it accepts `--offline` and `--allow-store-mismatch`.
 
-A rebind fences the old anchor: it raises `origin.anchor_epoch` and lists the old anchor in `origin.retired_anchors`. Under the cloud backend, a later write to the session from the old anchor, or from a command that read the session before the rebind, refuses with `session_rebound` and writes nothing.
+Which refusal you are repairing matters. On the same host, `execution_anchor_unresolvable` leaves this update as the only way out short of restoring the tree. `execution_anchor_mismatch` on a checkout that did *not* move means you are simply standing in the wrong place — change directory instead, or you will point the session at the wrong tree.
 
-Which refusal you are repairing matters. On the same host, `execution_anchor_unresolvable` leaves rebinding as the only way out short of restoring the tree. `execution_anchor_mismatch` on a checkout that did *not* move means you are simply standing in the wrong place — change directory instead of rebinding, or you will point the session at the wrong tree.
+`--execution-dir` is for a checkout that moved on one host. A session that has to continue on another machine, or in another workspace, is moved with `koto session import`.
 
-`rebind` is for a checkout that moved on one host. A session that has to continue on another machine, or in another workspace, is moved with `koto session import`, not rebound.
-
-### Taking a session over: `--whole [--wait <secs>]`
-
-`--whole` is for an agent session picking up a run another agent session drove. Run it from the new agent session, whose shells carry its `KOTO_ANCHOR`. One call moves the whole binding to the caller, under the session's `tick.lock` held exclusive:
-
-- the execution directory and origin anchor, as above, plus `origin.whole_epoch` set to the new `anchor_epoch` and `origin.whole_parts_owed`, set to `true` at the commit and cleared by the move's last write;
-- the held-by links: the caller's anchor becomes the only one;
-- the stored `/workflows` publish location, which is dropped, so the next commit publishes to `KOTO_WORKFLOWS_DIR` or the caller's Claude Code session folder;
-- the recorded command environment, replaced with the caller's `PATH`, `HOME` and `XDG_CONFIG_HOME` (a session with no record yet is left to adopt one on its next tick).
+`--refresh-environment` records the session's command environment again from the shell you run it in: `PATH` (empty and relative entries dropped), `HOME` and `XDG_CONFIG_HOME`, under the same rules as `koto init`, so a value carrying a token's value is recorded unset. The `pass` list stays as it was. Use it when the stale-record note names a recorded directory that's gone, or a tool moved off the recorded `PATH`.
 
 ```json
-{"name":"deploy","rebound":true,"from":"/home/dev/repo","to":"/home/dev/work/repo","whole":true,"waited":false,
- "held_by":{"added":"anchor-9a07","removed":["anchor-1f3c"]},
- "publish_location":{"dropped":true},
- "environment":{"rerecorded":true,"changed":["XDG_CONFIG_HOME"]}}
+{"name":"deploy","updated":true,"environment":{"changed":["PATH"],"dropped_path_entries":["node_modules/.bin"],"unset":[]}}
 ```
 
 | Field | Meaning |
 |---|---|
-| `rebound` | `true` when this call committed the move. `false` on a re-run that found it committed. |
-| `whole` | Always `true`. |
-| `waited` | `true` when a tick held `tick.lock` on the first try and the move waited for it. |
-| `held_by` | `added`: the caller's anchor, or `null` when the link was already there. `removed`: the other anchors whose links went, sorted. |
-| `publish_location` | `dropped`: whether a stored location was removed. |
-| `environment` | `rerecorded`: whether the record was replaced. `changed`: the variables whose recorded value changed, by name. |
+| `environment` | Present only when `--refresh-environment` was given. |
+| `environment.changed` | The recorded variables whose value changed. Empty when the record came out the same, which appends nothing. |
+| `environment.dropped_path_entries`, `environment.unset` | What recording dropped or left unset, as in `koto init`'s `environment` object. |
 
-Each part is logged before it's made: `execution_anchor_rebound` with `whole: true` and `epoch`, then `held_by_rebound`, `publish_location_dropped` and `environment_rerecorded`. A move stopped part way finishes when you run the same command again, with no part made twice; one stopped after its commit keeps `origin.whole_parts_owed` in the header until then, and `koto init --replaces` and `koto session replace` refuse to close the session with `rebind_incomplete` until it's run again. Run again after a complete move, it changes nothing (`rebound: false`, `added: null`, `removed: []`, `dropped: false`, `rerecorded: false`) unless your environment differs from the record.
+A change appends an `environment_refreshed` event (the changed names and the dropped entries, never a value) before rewriting the header's `command_environment`. A session created with `--legacy-environment` is refused, `{"error", "command": "session update"}` on stdout, exit 2, with nothing written. With `--execution-dir` in the same call both apply, the directory first, each with its own event.
 
-`--wait <secs>` (10 by default, only with `--whole`) bounds the wait for a tick in flight, retried every 50 ms; `--wait 0` refuses at once. Moves get no priority over ticks, so a session ticked back to back can keep the move out until `--wait` runs out; run it again.
-
-Refusals print `{"error": {"code", "message"}, "command": "session rebind"}` on stdout and write nothing:
-
-| Code | Exit | When | What to do |
-|---|---|---|---|
-| `nested_invocation` | 2 | Run from inside a command the session's own tick is running | Run it once that tick has returned |
-| `no_anchor` | 2 | `KOTO_ANCHOR` is unset, names this session, or doesn't name an anchor on this machine | Run it from the agent session taking the session over |
-| `background_run_in_flight` | 2 | A `background: true` run of the session is in flight (`run_id` names it) | Keep ticking until the run's result lands, or cancel it, then move |
-| `session_busy` | 1 | A tick still held `tick.lock` when `--wait` ran out | Retry, or give `--wait` more seconds |
-| `rebind_cross_host` | 2 | Cloud backend: another machine uploaded the session's `version.json` last | Don't move it here; take it over with `koto session import`, then move the copy |
-
-A move that a rebind elsewhere overtook fails on stderr with `session_rebound:`, exit 1. Once a move has landed, every process that read the session before it, and every process under a retired anchor that is outside the new one or deeper than it, is refused with `session_rebound` on both backends; the move's own process isn't. Under the cloud backend, a move whose last push fails exits non-zero and asks you to run it again. Every host that touches a session moved this way needs this koto release or later: an older koto that rewrites the header drops `whole_epoch`, and the fence goes with it; it drops `whole_parts_owed` too.
-
----
-
-## koto session replace
-
-```
-koto session replace <old> --by <new> [--wait <secs> | --abandon-tick]
-```
-
-Closes `<old>` in favour of `<new>`, a session that already exists and restarts `<old>`'s work. It's the close `koto init <new> --template <path> --replaces <old>` makes, without creating `<new>`: under `<old>`'s `tick.lock`, `<old>`'s background runner is stopped, and one append to `<old>`'s log records the stop, a `workflow_cancelled` naming `<new>` (`replaced_by`, `replaced_by_session_id`; skipped when `<old>` already stands cancelled or finished) and a `session_superseded` fence with `replaced: true`. After that, nothing drives `<old>` again. `<new>` gets a `koto/replaces` key naming `<old>` when it holds none, which also repairs a `<new>` an interrupted `koto init --replaces` left without it.
-
-```json
-{"name":"deploy-r2","state":"plan","replaces":"deploy","outcome":"replaced","waited":false,
- "tick_in_flight":false,"children":[],"deferred_cleanup":false}
-```
-
-| Field | Meaning |
-|---|---|
-| `name` | `<new>`. `state` is its current state. |
-| `outcome` | `replaced` when this call wrote something; `unchanged` on a re-run that found the close made. |
-| `waited` | `true` when a tick held `<old>`'s lock on the first try and the command waited for it. |
-| `tick_in_flight` | `true` only under `--abandon-tick` when a tick held the lock and `<old>` was closed without it. |
-| `children` | `<old>`'s children, each `{name, state}`. They are neither cancelled nor refused. `deferred_cleanup` is `true` when there are any. |
-
-`--wait <secs>` (10 by default; `0` asks once) bounds the wait for a tick of `<old>` in flight. `--abandon-tick` asks once: a free lock is taken and the close goes on as usual (`tick_in_flight: false`), and a held one doesn't stop it (`tick_in_flight: true`); the fence refuses that tick's later writes. The two can't be combined.
-
-Refusals print `{"error": {"code", "message", ...}, "command": "session replace"}` on stdout. Extra fields go inside `error`: `details.waited_for_ms` on `session_busy`, and `newest`, `actor` and `replaced_by` or `superseded_by` on the fence refusals.
-
-| Code | Exit | When | What to do |
-|---|---|---|---|
-| `invalid_usage` | 2 | A name fails the session-name rule, or `<old>` or `<new>` is an agent session's record, not a run | Name two runs |
-| `nested_invocation` | 2 | Run from inside `<old>`'s own tick or background action | Run it outside, once the tick has returned |
-| `session_not_found` | 2 | `<old>` or `<new>` doesn't exist | Create `<new>` first, or use `koto init --replaces` |
-| `self` | 2 | `<old>` and `<new>` are the same | Name another session with `--by` |
-| `session_exists` | 2 | `<new>`'s `koto/replaces` names another run | Pick another `<new>` |
-| `superseded_by`, `session_replaced` | 2 | `<old>` is already superseded or replaced by another session, or plainly superseded by `<new>`, or `<new>` is itself superseded or replaced | Continue in the session the message names |
-| `session_busy` | 1 | A tick still held `<old>`'s `tick.lock` when `--wait` ran out | Retry once the tick returns, give `--wait` more seconds, or pass `--abandon-tick` |
-| `invalid_fence` | 2 | Cloud backend: the bucket's copy of `<old>` holds a fence naming a session koto doesn't accept | Escalate; don't write to `<old>` |
-| `session_rebound` | 2 | `<old>`'s whole binding moved (`koto session rebind --whole`) since this process read it; `<old>` wasn't closed | Stop: another agent session holds `<old>` now |
-| `rebind_incomplete` | 2 | A `koto session rebind <old> --whole` hasn't finished its later parts: it's still running, or it stopped after its commit; `<old>` wasn't closed | Run `koto session rebind <old> --whole` again from the anchor the message names, as the agent taking the run over, then this command |
-| `fence_unavailable`, `persistence_error` | 3 | `<old>`'s log stayed locked, the bucket refused or failed the close's conditional PUT, or a read or write failed | Run the command again |
-
-Refusals before the lock write nothing, and a close stopped part way finishes when the same command runs again. Under the cloud backend the close goes to the bucket's copy of `<old>` in one conditional PUT, then to this host's copy; a lost PUT writes nothing to either.
+A log written by an older koto may hold `execution_anchor_rebound` events from its `rebind` verb, which this koto no longer has; they record the same change.
 
 ---
 
@@ -1218,21 +1197,15 @@ Records that session `<name>` dispatched `<session>`: one context key, `koto/lin
 
 The link's value is `{"v":1,"session":"<name>","session_id":"<id or null>","workspace":"<path or null>","at":"<rfc3339>"}`; the two hints come from the dispatcher's header when it's in the local store. Running the command again leaves the session byte-identical and prints `"written": false`, exit 0. A name that fails the session-name rule (`~` included), makes a key over 255 characters, or is `<session>` itself exits 2 and writes nothing; so does a session that doesn't exist. A failed write exits 3.
 
-```
-koto session link <session> --continues <pred> [--continues-from <workspace>]
-```
+**The continues relation.** `koto init <succ> --continues <pred> --supersede` records that `<succ>` continues `<pred>`: one key, `koto/links/continues/<pred>`, in `<succ>`. Under the local backend it also leaves a pointer beside `<pred>`, `ctx/koto/continued-by/<prefix>/<succ>`, that `koto session chain` reads forward from; under the cloud backend it writes a back-reference beside `<pred>` in the bucket. While `<succ>`, or any session continuing it, is pinned, alive or within its own `retention.keep`, every removal by rule keeps `<pred>` and names the keeper; nothing earlier keeps anything later, and no hierarchy changes. A session continues at most one predecessor.
 
-Records that `<session>` continues `<pred>`, its predecessor: one key, `koto/links/continues/<pred>`, in `<session>`. Under the local backend it also leaves a pointer beside `<pred>`, `ctx/koto/continued-by/<prefix>/<session>`, that `koto session chain` reads forward from; a pointer that can't be written warns on stderr, still exits 0, and is written on the successor's next tick. Use it when a session takes over another's work (a successor coordinator, a takeover of a stalled run), or pass `--continues <pred>` to `koto init` to record it as the session is created. It needs no anchor, authority, request leg or dispatcher, and grants no authority. While `<session>`, or any session continuing it, is pinned, alive or within its own `retention.keep`, every removal by rule keeps `<pred>` and names the keeper; nothing earlier keeps anything later, and no hierarchy changes. Prints `{"name", "kind": "continues", "peer", "written"}`. A session continues at most one predecessor. Exits 2, writing nothing, for a predecessor name that fails the session-name rule or is `<session>` itself, no session with that name, an anchor or close record, and a session already continuing a different predecessor. Recording the same relation again prints `"written": false`, exit 0.
-
-Under the cloud backend `<session>` also writes a back-reference beside `<pred>` in the bucket (under `<pred>`'s workspace prefix, which `--continues-from` names), first, so a host that never pulled `<session>` still keeps `<pred>`. A bucket that can't be read to look `<pred>` up, a back-reference the bucket doesn't confirm (no write access to `<pred>`'s workspace, say), or a relation whose push fails exits 3 and leaves nothing behind: run the same command again. A session bound to another directory's workspace exits 2.
-
-**Continues moves the dispatcher.** Once the relation is recorded, every agent-session anchor holding `<session>` (or `<session>` itself when it is an anchor; for `koto init --continues`, also the anchor `KOTO_ANCHOR` names) takes the dispatcher currently recorded for the anchor holding `<pred>`: koto appends a `dispatcher_corrected` event (`{old, new, new_prefix, cause: "continues"}`) to the anchor and writes its children pointer under the new dispatcher, as `koto session anchor correct` does. So a successor coordinator launched from its predecessor's shell reports to the predecessor's dispatcher, not to the predecessor. Nothing changes when `<pred>`'s anchor has no dispatcher or the anchor already names it. A failure here only warns on stderr: the relation stands, and running the same command again retries the move.
+**Continues moves the dispatcher.** Once the relation is recorded, every agent-session anchor holding `<succ>`, and the anchor `KOTO_ANCHOR` names, takes the dispatcher currently recorded for the anchor holding `<pred>`: koto appends a `dispatcher_corrected` event (`{old, new, new_prefix, cause: "continues"}`) to the anchor and writes its children pointer under the new dispatcher. So a successor coordinator launched from its predecessor's shell reports to the predecessor's dispatcher, not to the predecessor. Nothing changes when `<pred>`'s anchor has no dispatcher or the anchor already names it. A failure here only warns on stderr: the relation stands.
 
 ```
-koto session link <anchor> --adopted-by <adopter> [--adopter-prefix <prefix>]
+koto session link <anchor> --adopted-by <adopter>
 ```
 
-Records that anchor `<adopter>` adopts the agent-session anchor `<anchor>`: an `adopted-by` link, `koto/links/adopted-by/<adopter>`, in `<anchor>`, and a `dispatcher_corrected` event with `cause: "adopted"` that makes `<adopter>` its dispatcher. The anchor's pointer is written under the adopter, so `koto decisions open --person <handle> --at <adopter>` lists the questions of `<anchor>` and everything under it, and the old dispatcher's read no longer does. `--adopter-prefix` names the workspace prefix the adopter lives under (16 lowercase hex digits; default this workspace's). Prints `{"name", "kind": "adopted-by", "peer", "written", "dispatcher_changed"}`; adopting again changes nothing and prints `false` for both. Exits 2, writing nothing, when `<anchor>` isn't an anchor, or the adopter is malformed, `<anchor>` itself, or no anchor under that prefix; exits 3 when the adopter can't be looked up. A later adoption, correction or continues replaces this one.
+Records that anchor `<adopter>` adopts the agent-session anchor `<anchor>`: an `adopted-by` link, `koto/links/adopted-by/<adopter>`, in `<anchor>`, and a `dispatcher_corrected` event with `cause: "adopted"` that makes `<adopter>` its dispatcher. The anchor's pointer is written under the adopter, so `koto decisions open --person <handle> --at <adopter>` lists the questions of `<anchor>` and everything under it, and the old dispatcher's read no longer does. The adopter must be an anchor in this workspace. `--adopted-by` is an old form, due to be removed once nothing runs it. Prints `{"name", "kind": "adopted-by", "peer", "written", "dispatcher_changed"}`; adopting again changes nothing and prints `false` for both. Exits 2, writing nothing, when `<anchor>` isn't an anchor, or the adopter is malformed, `<anchor>` itself, or no anchor in this workspace; exits 3 when the adopter can't be looked up. A later adoption, correction or continues replaces this one.
 
 ---
 
@@ -1250,7 +1223,7 @@ An anchor is the session koto keeps for one agent session (`kind: "anchor"`), so
 - **open** creates or continues `anchor-<id>` under its lock and never reads `KOTO_ANCHOR`. Prints `anchor=<name>`, `opened=new|continued|reopened|successor`, `observed=yes|no`, then `origin=dispatched|none|unrecorded` when the open created the anchor (the origin its `anchor_started` records, which `koto session origin` reads; the `--dispatched-by` value never refuses the open, and a malformed one, a self-naming one or a failed link write records `unrecorded`), and after a `clear` that found the anchor its process ran before, `previous=<name>` and `inherit_until=<rfc3339>`. Under the cloud backend it ends with `prefix=<hex>`, the anchor's own workspace prefix (16 lowercase hex digits), so a start hook can hand its workers this anchor's prefix as `KOTO_DISPATCHER_PREFIX`; the local backend prints no `prefix=` line. An anchor that reads closed (or was migrated) gets a successor `anchor-<id>-s2`, `-s3`, ... linked to it. A `resume` with no anchor of its own links to a predecessor found through the transcript path, without copying its marker. `--dispatched-by` becomes a link only when an anchor is created; `--observed-key` becomes the marker only when there is none. Each call appends an `anchor_started` event holding digests of the process token and transcript path, never the values. With no `--dispatched-by`, open reads `KOTO_DISPATCHER_ANCHOR`. `--dispatcher-prefix` (else `KOTO_DISPATCHER_PREFIX`, else this anchor's own workspace prefix) names the bucket prefix the dispatcher lives under, 16 lowercase hex digits, and is recorded as `dispatcher_prefix` beside `dispatched_by`; a value of another shape is dropped, never refused. Under the cloud backend an open that creates an anchor with a dispatcher also writes a children pointer under the dispatcher, `<dispatcher-prefix>/<dispatcher>/ctx/koto/dispatched/<own-prefix>/<anchor>` (`{"v":1,"holder_session_id","machine","at"}`), create-only; a failed write only warns on stderr and leaves the pointer owed (see `pointer_owed` in error-handling.md): the next cloud command writes it, and until then a raise or pass-up in the anchor or a workflow it holds is refused while the bucket answers. The first cloud command run in a workspace also writes, once, the pointers owed by that workspace's anchors created before koto wrote them. `koto decisions open --person <handle> --at <position>` follows these pointers.
 - **observe** writes the observed marker into the named anchor only: `--key` the key given, `--inherit` the marker of the predecessor its `anchor_started` recorded. A marker already there is kept. Prints `anchor=<name>` and `observed=yes|no`.
 - **correct** replaces the anchor's recorded dispatcher, for a launcher that named the wrong one. It is a compare-and-set: `--old` must name the dispatcher recorded now (the creating `anchor_started`'s, or the latest correction's or adoption's; empty when none is recorded), and `--new` must be another anchor, under `--new-prefix` when it lives in another workspace (else this anchor's own). It appends `dispatcher_corrected` (`{old, new, new_prefix, cause: "correction"}`) and writes the children pointer under the new dispatcher, create-only and owed when the write fails, as `open` does; the pointer under the old dispatcher stays, and the walk ignores it. Prints `anchor=<name>`, `dispatcher=<name>` and `corrected=yes|no`; `--new` equal to the recorded dispatcher prints `corrected=no` and writes nothing. When `--old` doesn't match it exits 2 and the error JSON carries `recorded`, the dispatcher actually recorded (`null` for none). A malformed, self-naming or missing `--new`, or a session that isn't an anchor, exits 2; a failed read or write exits 3.
-- **close** records `anchor-<id>`, and the anchors that succeeded it after a `/clear` or a resume, each only when its marker equals the key, in a separate close session `<anchor>-closed` (`kind: "anchor-close"`, already finished). It never writes an anchor. Prints `closed=<n>`; a repeat, or nothing matching, prints `closed=0` and exits 0. That holds when the store can't be opened, too, as when a reap passes the cloud backend's bucket but not its key pair: a harness session with no anchor on this host prints `closed=0` and exits 0 without a request, since there is nothing to close. When the anchor is on this host the close needs the store, so it exits 3 with the `{"error", "command"}` object and leaves the anchor open for a close that can open the store. A malformed key or id is refused with exit 2 either way. A child anchor dispatched by the session, or a successor opened because its predecessor was already closed, stays open.
+- **close** records `anchor-<id>`, and the anchors that succeeded it after a `/clear` or a resume, each only when its marker equals the key, in a separate close session `<anchor>-closed` (`kind: "anchor-close"`, already finished). It never writes an anchor. Prints `closed=<n>`; a repeat, or a harness session with no anchor on this host, prints `closed=0` and exits 0. When the session's own anchor is still open and was observed with another key, the close leaves it open and exits 2: the error object adds `anchor`, `reason` (`marker_mismatch`) and `closed`. An anchor with no marker closes by itself once idle, so closing one prints `closed=0` and exits 0. That holds when the store can't be opened, too, as when a reap passes the cloud backend's bucket but not its key pair: a harness session with no anchor on this host prints `closed=0` and exits 0 without a request, since there is nothing to close. When the anchor is on this host the close needs the store, so it exits 3 with the `{"error", "command"}` object and leaves the anchor open for a close that can open the store. A malformed key or id is refused with exit 2 either way. A child anchor dispatched by the session, or a successor opened because its predecessor was already closed, stays open.
 
 A workspace's guarded reap form:
 
@@ -1273,6 +1246,70 @@ koto session anchor close --key=demo-key --harness-session=demo-1    # closed=1
 
 ---
 
+## koto session mode
+
+```
+koto session mode set <runner-id> --mode <auto|interactive> --by <person|agent> --label <label>
+koto session mode launch <runner-id> --mode <auto|interactive> --by <person|agent> --at <rfc3339> --label <label>
+koto session mode lease <runner-id> --holder <label> [--for <seconds>] [--release]
+koto session mode activity <runner-id> --at <rfc3339> --label <label>
+koto session mode get <runner-id> [--window <seconds>]
+    [--caller-mode <m> --caller-origin <launch|hand> --caller-by <s> --caller-at <rfc3339> --caller-label <l>]
+    [--caller-active-at <rfc3339> --caller-active-label <l>]
+```
+
+Answers one question: does this agent session count as interactive now, and why. `<runner-id>` is the agent session's own id (the one its anchor is named after, `anchor-<id>`). Everything lives in one host-local file per anchor, never synced to the bucket, and nothing runs in the background: a lease lapses because a later read finds its expiry passed. Labels and holders are 1 to 64 characters from `A-Z a-z 0-9 . _ : -`; times are RFC 3339.
+
+- **get** reads and writes nothing (unless `--caller-*` values are given). `--window` is the activity window in seconds, 1 to 86400, default 900.
+- **set** records a mode by hand (`origin: hand`), replacing the anchor's record. An agent may set only `auto`; over a person's hand-set record its switch is kept beside it as `agent_switch` instead of replacing it, and a person's later set clears the switch.
+- **launch** records the mode a session was launched with (`origin: launch`), only when no anchor on the chain holds a record yet; otherwise it changes nothing and exits 0. A launch `interactive` also takes a launch lease for the person on the way: holder `--label`, kind `launch`, 900 seconds from the earlier of `--at` and koto's clock. Nothing renews it; an agent's own `set --mode auto` ends it early (`ended.how: agent_auto`).
+- **lease** takes or renews a program lease (kind `program`) for `--holder`, `--for` 15 to 900 seconds (default 120). Renew on a timer shorter than the period. `--release` ends the holder's lease at once and records nothing; `--release` with `--for` is `invalid_value`. An anchor keeps at most 16 live leases.
+- **activity** keeps `--at`/`--label` as the session's latest activity when it is later than what the chain holds and no more than 60 seconds ahead of koto's clock; otherwise it changes nothing. Report only a person's own activity, never a prompt a program delivered.
+- **The `--caller-*` flags on get.** The five record flags go together or not at all and carry the caller's own record, applied before the answer: a `launch` record as `launch` would, a `hand` record when the chain holds none or when it is strictly later than the chain's and no more than 60 seconds ahead. When koto holds no anchor for the id, the answer comes from the caller's values alone (`anchored: false`, `source: "caller"`) and nothing is written. `--caller-active-at`/`--caller-active-label` go together and are applied as `activity` would.
+
+Every verb prints one JSON object on stdout: the answer below (the write verbs print what `get` prints right after), or `{"error":{"code","message"}}` (see "koto session mode errors" in error-handling.md).
+
+```json
+{"v":1,"runner_id":"0a6f2c1e-0433-4c4b-9d2e-5f0a1b2c3d4e","anchored":true,"source":"koto",
+ "read_at":"2026-12-17T20:05:00.000Z","interactive":true,"because":"lease",
+ "record":{"mode":"interactive","origin":"launch","set_by":"person","label":"dispatch","set_at":"2026-12-17T20:00:00.000Z"},
+ "leases":[{"holder":"dispatch","kind":"launch","expires_at":"2026-12-17T20:15:00.000Z"}],
+ "ended":null,"agent_switch":null,"activity":null}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `v` | answer version, `1` |
+| `runner_id` | the id asked about |
+| `anchored` | `false` when koto holds no anchor and the answer came from caller values |
+| `source` | `koto`, or `caller` for a caller-only answer |
+| `read_at` | koto's clock at the read |
+| `interactive` | the answer |
+| `because` | why: `hand`, `lease`, `activity`, `record` or `no-record` |
+| `record` | the nearest record on the chain: `mode`, `origin`, `set_by`, `label`, `set_at`; `null` when none |
+| `leases` | the live leases on the whole chain, each `holder`, `kind` (`launch` or `program`), `expires_at` |
+| `ended` | the lease that ended most recently other than by release: `holder`, `kind`, `how` (`expired` or `agent_auto`), `ended_at` |
+| `agent_switch` | an agent's `auto` kept beside a person's hand-set record: `label`, `set_at` |
+| `activity` | the latest reported activity: `at`, `label` |
+
+A reader ignores members it doesn't know.
+
+**The read rule.** The read walks the chain back from the id's anchor through the anchors a resume or a cleared context linked (at most 256), takes the record and the activity from the nearest anchor that holds each and the leases from every anchor, then answers from the first of these that holds:
+
+1. a person's hand-set mode: `interactive` is that mode, `because: "hand"`;
+2. a live lease: interactive, `because: "lease"`;
+3. activity within the window: interactive, `because: "activity"`;
+4. any other record (a launch record, or an agent's `auto`): not interactive, `because: "record"`;
+5. no record at all: interactive, `because: "no-record"`.
+
+So a launch `interactive` reads `lease` for 15 minutes, then `record` (not interactive) with `ended.how: "expired"` if nobody arrived; an agent's `auto` reads `record` with `ended.how: "agent_auto"`.
+
+**Inside an agent session.** A session is "inside" when `CLAUDE_CODE_SESSION_ID` holds an id or `KOTO_ANCHOR` is set. `get` without caller values is never refused. `set` is accepted only on the session's own chain, else `other_session`; there `--by agent --mode auto` is always accepted, so an agent can hand its own session to `auto` but never keep it interactive. `--by person` from inside is accepted only when the session's transcript shows its latest input was the person's own typing, no more than 600 seconds old; otherwise it exits with `person_turn_required` and the message names the check that failed: `record`, `unreadable`, `size`, `format`, `no_input`, `sidechain`, `meta`, `compact`, `session`, `time`, `stale` or `not_person`. A person can always set the mode from a shell outside the session. `launch`, `lease`, `activity` and `get` with any `--caller-*` flag are refused inside with `other_session`, before their values are checked.
+
+**Connecting a watcher.** koto names no watcher. A workspace that runs one owns a small adapter command: for each question the watcher asks about a session, it runs one `koto session mode get <id>`, passing the watcher's own record and activity as `--caller-*` values, and maps the answer onto the watcher's contract: `interactive` true to its interactive mode and false to its unattended one, `because` to its basis, and the deciding lease's holder (or `ended.holder` after a lease ended) to its holder. When koto isn't on `PATH` the adapter answers from the watcher's own record; when koto exits non-zero the adapter exits non-zero. A program that shows the person a session (a desktop window, say) renews `koto session mode lease <id> --holder <label>` while the session is in view and releases it when it leaves view.
+
+---
+
 ## koto session hierarchy
 
 ```
@@ -1289,11 +1326,11 @@ Shows the hierarchy a session belongs to and whether koto keeps it. Read-only: i
 |-------|---------|
 | `kept` | `true` while anything keeps the hierarchy |
 | `keepers` | the live members, each `{name, kind, observed}`; an observed anchor past `retention.stale_after` since its last activity adds `"stale": true` and `close_command`, the exact command that closes it by hand (or `"malformed_marker": true` and no command when its marker or harness id isn't `^[A-Za-z0-9_-]{1,128}$`) |
-| `retention` | when nothing is alive: `{release: {at, member, close_kind}, passes_at}`, `close_kind` being `terminal`, `cancelled`, `observed` or `idle`; `null` otherwise |
+| `retention` | when nothing is alive: `{release: {at, member, close_kind}, passes_at}`, `close_kind` being `terminal`, `cancelled`, `replaced`, `observed` or `idle`; `null` otherwise |
 | `unreadable` | `[{name, reason}]` for anything that couldn't be read, which keeps the hierarchy |
 | `members` | every member with `kind` (`koto_session`, `anchor`, `anchor_close`), `alive`, `stopped_at`, `close_kind`, `absent`, `migrated`, `observed`, `stale` and `joined_by` (the edges that joined it); an anchor adds `last_activity`, the instant its idle close and stale report count from |
 | `settings` | the three retention settings, each `{value, origin}` |
-| `predecessor` | the session this one continues (`--continues`); absent when it continues none |
+| `predecessor` | the session this one continues (`koto init --continues --supersede`, or the source of a `koto session import` copy); absent when it continues none |
 | `successors` | the sessions continuing this one; absent when there are none |
 | `kept_by_relation`, `relation_keepers` | present when a later session continuing this one keeps it: each keeper `{keeper, standing, path}`, `standing` being `pin`, `alive` or `retention` (with `retention_passes_at`) and `path` the sessions in between |
 | `relation_unreadable` | `[{holder, reason}]` for a relation that couldn't be judged (`unparseable`, `too_large`, `mismatch`, `cycle`, `unlistable`), which keeps the session |
@@ -1308,26 +1345,7 @@ A stale anchor is a report and nothing more: koto never closes an observed ancho
 koto session chain <name> [--json]
 ```
 
-Prints the succession chain `<name>` belongs to, oldest first, from any member: backward through continues links, forward through supersede markers and fences, else through the pointer a `--continues` successor leaves beside its predecessor under the local backend (`ctx/koto/continued-by/<prefix>/<successor>`, verified by id). Read-only; it reads only the chain's own members in the local sessions directory, and the store's `.continued-by-since` stamp once. `--json` prints `{"v", "store", "stretches"}`, each stretch with `complete`, `stop` and `members` (`name`, `session_id`, `joined_by`, `newest`). `stop` is `broken_hop` (also two successor pointers, or one that doesn't verify), `hop_cap`, `request_budget` (the read's object or byte limit) or `pointers_predate_record`: the newest member was created before the store's stamp, or there is none, so a successor may be missing and the newest member is the newest one the records show. Exits 0 for every printed chain, 2 for a bad name, 3 when the session can't be read, 4 when it doesn't exist.
-
----
-
-## koto session identity
-
-```
-koto session identity <name> [--json]
-```
-
-Prints the session's id, the id of its run and its run's template. A run is a root session and every session spawned under it, so a child prints its root's id and its root's template, not its own. Read-only: it reads this host's session store, never the cloud bucket, and writes nothing. Use it when a tool needs to label its own output with the session or run it belongs to; you don't need it to drive a workflow.
-
-```json
-{"koto.run.id": "5a1c0f6e-3d0b-4c58-9d4e-2f6b7a1e9c33",
- "koto.run.template.hash": "c9fe1ea91bcef5c8f75b6664d3bac00b2c4148ccb59ea4175bdaf378c19060dd",
- "koto.run.template.name": "work-on",
- "koto.session.id": "5a1c0f6e-3d0b-4c58-9d4e-2f6b7a1e9c33"}
-```
-
-The keys are the attribute names the session's records carry. A key with no value is left out (a template with no name, or a child whose ancestors are gone from this host), and the command still exits 0. Without `--json` the same pairs print as `key=value` lines. A malformed name or a session this host doesn't hold exits 2, and a header that can't be read exits 3, each with `{"error": "...", "command": "session identity"}` on stdout.
+Prints the succession chain `<name>` belongs to, oldest first, from any member: backward through continues links, forward through supersede markers and fences, else through the pointer a `--continues` successor leaves beside its predecessor under the local backend (`ctx/koto/continued-by/<prefix>/<successor>`, verified by id). Read-only; it reads only the chain's own members in the local sessions directory, and the store's `.continued-by-since` stamp once. `--json` prints `{"v", "store", "stretches"}`, each stretch with `complete`, `stop` and `members` (`name`, `session_id`, `joined_by`, `newest`). `stop` is `broken_hop` (also two successor pointers, or one that doesn't verify), `hop_cap`, `request_budget` (the read's object or byte limit) or `pointers_predate_record`: the newest member was created before the store's stamp, or there is none, so a successor may be missing and the newest member is the newest one the records show. Exits 0 for every printed chain, 2 for a bad name, 3 when the session can't be read, 4 when it doesn't exist. `koto session chain` is an old form, due to be removed once nothing runs it.
 
 ---
 
@@ -1422,7 +1440,7 @@ Creates a new local session from the copy another workspace pushed to the bucket
 | `template` | Where the compiled template came from: `local-cache`, `bucket` (under `--trust-template`), or `unchanged` when a re-run found the session already built here and took none. |
 | `marked` | Always `true` on success: the source carries a `migrated.json` marker. |
 
-The new session holds the source's events plus a `session_imported` event, every context key except `workflows/publish-location` and `workflows/publish-explicit`, and the compiled template, and a relation `koto/links/continues/<source>` recording the source's name, session id, workspace path and bucket prefix plus the copy's own session id. It is pushed under this workspace's prefix before the marker is written, after a back-reference is written beside the source, so a failed push leaves no marker. A relation the source itself held isn't carried over. From then on the old copy is a read-only predecessor: `koto next`, `koto context add` and `remove`, `koto rewind`, `koto cancel`, `koto decisions record`, `koto overrides record`, `koto session link`, `koto session rebind`, `resolve`, `update`, `pin` and `unpin` refuse with `session_migrated` in its own workspace (see `error-handling.md#session_migrated`), while `koto status`, `koto context get`, `exists` and `list`, `koto decisions list` and `koto overrides list` (and their `--workspace` forms) still exit 0 and answer from the source's last pushed bucket copy, changing nothing. The import writes nothing else under the source's prefix and deletes nothing; the source's objects stay in the bucket while the copy keeps it (see `koto session prune --migrated-from`) or until a `koto session cleanup` in the source workspace, which keeps `migrated.json`. Re-running the import on a copy built without a relation adds it and exits 0; on a copy whose relation names another session it exits 2 with `relation_conflict`, changing nothing. A child session is refused on its own, and importing a parent doesn't bring its children.
+The new session holds the source's events plus a `session_imported` event, every context key except `workflows/publish-location` and `workflows/publish-explicit`, and the compiled template, and a relation `koto/links/continues/<source>` recording the source's name, session id, workspace path and bucket prefix plus the copy's own session id. It is pushed under this workspace's prefix before the marker is written, after a back-reference is written beside the source, so a failed push leaves no marker. A relation the source itself held isn't carried over. From then on the old copy is a read-only predecessor: `koto next`, `koto context add` and `remove`, `koto rewind`, `koto cancel`, `koto decisions record`, `koto overrides record`, `koto session link`, `resolve`, `update`, `pin` and `unpin` refuse with `session_migrated` in its own workspace (see `error-handling.md#session_migrated`), while `koto status`, `koto context get`, `exists` and `list`, `koto decisions list` and `koto overrides list` (and their `--workspace` forms) still exit 0 and answer from the source's last pushed bucket copy, changing nothing. The import writes nothing else under the source's prefix and deletes nothing; the source's objects stay in the bucket while the copy keeps it (see `koto session prune --migrated-from`) or until a `koto session cleanup` in the source workspace, which keeps `migrated.json`. Re-running the import on a copy built without a relation adds it and exits 0; on a copy whose relation names another session it exits 2 with `relation_conflict`, changing nothing. A child session is refused on its own, and importing a parent doesn't bring its children.
 
 **koto's own keys.** Import an anchor before the sessions it holds. The import treats the bucket as untrusted for the reserved `koto/` area. It leaves behind the observed marker (`koto/anchor/observed`), any close record (`koto/anchor-close`), every `koto/links/closes/*` link and any `koto/imported-from` the source held, and drops any link whose key or body is malformed, with a warning on stderr. Each `koto/links/held-by/<anchor>` is kept when that anchor is open and not migrated in this host's store (its recorded workspace doesn't matter); otherwise it is rewritten to `koto/links/held-by/<your anchor>`, carrying `"was"` with the old name, when you import with `KOTO_ANCHOR` naming an anchor here, and dropped when you don't. Dispatched-by links are carried unchanged. Every copy gets `koto/imported-from` (`{"from_session","from_session_id"}`) and its one continues relation to the source. Import from your agent session's shell to have it hold what you move. An anchor's close session is refused as a source; an anchor imports with this build's embedded template when the cache has none.
 
@@ -1437,6 +1455,8 @@ The new session holds the source's events plus a `session_imported` event, every
 | `import_requires_cloud` | 2 | The backend here is local. | Configure `session.backend = "cloud"` with the source's bucket. |
 | `import_source_not_found` | 2 | No state file for that name under the source workspace's prefix, or `--from` isn't absolute. | Check the name, and pass the canonical absolute path the source host used; check both hosts use the same bucket. |
 | `import_source_migrated` | 2 | The source was already imported somewhere. | Continue it where the message says, or import from that workspace. |
+| `import_source_superseded` | 2 | The source's log holds a supersede fence: another session holds its history now. The message names it. Nothing was written, the source's marker included. | Import the session the message names. |
+| `import_source_replacing` | 2 | A replace of the source is in progress or stopped at the source's last event: the bucket holds its attempt record under `<source>/replace/`, which the message names. Nothing was written. | Let the replace finish, or clear its record, then import again. |
 | `relation_conflict` | 2 | The copy already holds a continues relation naming another session. Nothing was changed. | Continue the copy that holds the relation, or import under another name with `--as`. |
 | `import_source_is_child` | 2 | The named session is a child. | Import the root of its tree. |
 | `import_source_is_anchor_close` | 2 | The named session is an anchor's close session (`kind: "anchor-close"`). | Don't import it; import the anchor or the sessions it holds. |
@@ -1464,7 +1484,7 @@ Both go before the verb and are read from the command line only: a configuration
 - `--offline` sends no request to the bucket, the existence check of `koto init` included. The write goes to this host's copy and is listed as owed.
 - `--allow-store-mismatch` writes a session whose header records another store than this process resolved, which is otherwise refused with `store_mismatch`. No request goes to either store. `--offline` alone on such a session is still refused.
 
-Under either flag the command exits 0, appends a `store_exception_recorded` event (`kind` `offline` or `store_mismatch`, with the recorded and resolved stores) and adds `"store": {"local_only": true, "exception": ..., "recorded": ..., "resolved": ...}` and `owed` to its answer. The next command without the flag pushes what is owed, or fails with `session_conflict` when another host wrote the bucket's copy since. A `koto next` under either flag that reaches a terminal koto would remove the session after keeps the session instead, reporting `"retention": {"retained": true, "reason": "removal_unconfirmed"}`: nothing is deleted while the bucket's copy can't be. A verb that only reads, `koto session cleanup`, `koto session flush`, `koto session resolve`, `koto session rebind`, `koto workspace prune` and verbs that name no existing session refuse both with `invalid_usage`, exit 2, changing nothing. `koto session prune` takes `--allow-store-mismatch` only: it judges another store's sessions by the usual rules, keeps one that still owes writes (rule `o`), removes the rest from this host only, and lists them under `store_exceptions`.
+Under either flag the command exits 0, appends a `store_exception_recorded` event (`kind` `offline` or `store_mismatch`, with the recorded and resolved stores) and adds `"store": {"local_only": true, "exception": ..., "recorded": ..., "resolved": ...}` and `owed` to its answer. The next command without the flag pushes what is owed, or fails with `session_conflict` when another host wrote the bucket's copy since. A `koto next` under either flag that reaches a terminal koto would remove the session after keeps the session instead, reporting `"retention": {"retained": true, "reason": "removal_unconfirmed"}`: nothing is deleted while the bucket's copy can't be. A verb that only reads, `koto session cleanup`, `koto session flush`, `koto session resolve`, `koto workspace prune` and verbs that name no existing session refuse both with `invalid_usage`, exit 2, changing nothing. `koto session prune` takes `--allow-store-mismatch` only: it judges another store's sessions by the usual rules, keeps one that still owes writes (rule `o`), removes the rest from this host only, and lists them under `store_exceptions`.
 
 ---
 
@@ -1514,7 +1534,7 @@ It works from any directory on the host that holds the session's copy, and it do
 | `auto` | Apply the strict-prefix rule per child: if one side is a byte-prefix of the other, the longer side wins. Divergent logs surface as a `conflict` entry and the command exits non-zero so the caller runs `koto session resolve <child>` on each flagged child. |
 | `skip` | Leave child state files untouched. The parent reconciles alone. |
 | `accept-remote` | Unconditionally overwrite local child state with remote. |
-| `accept-local` | Overwrite remote child state with local, unless a rebind moved the remote child past the local copy: that child is reported `errored` with a `session_rebound` message and left as it is. |
+| `accept-local` | Overwrite remote child state with local. |
 
 Response shape (cloud backend only — `sync_status` and `machine_id` are elided under the local backend, which rejects the command anyway):
 
@@ -1577,7 +1597,7 @@ Stores content under `<key>` in the session's context store. When `--from-file` 
 
 Keys are hierarchical path strings (e.g., `scope.md`, `research/r1/lead.md`). Keys must not start with `.` or contain `..`.
 
-**Keys under `koto/` are reserved.** koto writes its own records there (the dispatched-by, continues and adopted-by links of `koto session link`, the held-by links `KOTO_ANCHOR` records, and an anchor's observed marker). `context add` and `context remove` refuse any key whose first component is `koto`, in any case (`KOTO/...` too), with exit 2 and an error naming the prefix, and change nothing. `context get`, `exists` and `list` read them like any other key.
+**Keys under `koto/` are reserved.** koto writes its own records there (the dispatched-by and adopted-by links of `koto session link`, the continues link of `koto init --continues --supersede`, the held-by links `KOTO_ANCHOR` records, and an anchor's observed marker). `context add` and `context remove` refuse any key whose first component is `koto`, in any case (`KOTO/...` too), with exit 2 and an error naming the prefix, and change nothing. `context get`, `exists` and `list` read them like any other key.
 
 No stdout on success. Exit 2 with `workflow '<session>' not found` if the session has no state log, and nothing is stored. That covers a name that was never initialized, a session that finished and was cleaned up, a child moved by its parent's `koto rewind`, and a batch child that is still `pending` or `blocked`. To give a batch child input before it starts, put it in the task entry's `vars`, or store it on the parent and read it from the child with `koto context get <parent> <key>`. Exit 3 on infrastructure errors, including a state log that exists but has no header.
 
@@ -1895,6 +1915,37 @@ Flags:
 `--json` output has the top-level keys `ledger`, `header`, `questions`, and `fixtures`; each question carries `values`, `confusion`, `rates`, `latency_ms`, `success_measures`, and `flags`.
 
 **Exit codes:** 0 when the report printed, eligible or not; 2 for a rejected flag combination, a fixture run without opt-in, a bad template, state, field, or fixture line, or an endpoint that refuses the connection or the key; 3 when the ledger exists but can't be read.
+
+---
+
+## koto old-forms
+
+```
+koto old-forms [--json]
+```
+
+Lists the old command forms this host has run, and what ran each. These forms still work but are due to be removed once nothing runs them: `init --supersede` (with `--continues`), `init --expect-state`, `init --carry`, `session import` (and its `--as` and `--trust-template`), `session link --adopted-by`, `session anchor correct` and `session chain`.
+
+Each run of one, successful or not, appends a JSON line to `<koto root>/_old_forms.jsonl` (mode 0600): `v`, `at`, `forms`, `koto` (the version), `cwd`, and `caller` with `kind`, `ran_by` (the parent process's command line, cut to 400 bytes) and `anchor` (`KOTO_ANCHOR`, only when set). The write is best effort and never fails the command. `kind` is judged from the parent process, and is a hint, not proof:
+
+| `kind` | Parent process |
+|---|---|
+| `script` | A shell running a file, or any program that isn't a shell |
+| `agent` | A shell given `-c` while `CLAUDECODE` or `KOTO_ANCHOR` is set |
+| `person` | An interactive shell |
+| `unknown` | None of these could be told |
+
+Without `--json` it prints one line per form (its count and last run), then one indented line per caller (kind, count, last run, `ran_by`). `--json` prints one object:
+
+```json
+{"v":1,"file":"/home/dev/.koto/_old_forms.jsonl","runs":2,"unreadable_lines":0,
+ "forms":[{"form":"session chain","count":2,"last_at":"2026-12-18T06:28:36.691Z",
+   "callers":[{"kind":"agent","ran_by":"/bin/zsh -c koto session chain coord-2","count":2,"last_at":"2026-12-18T06:28:36.691Z"}]}]}
+```
+
+`unreadable_lines` counts lines that didn't parse, which are skipped. A missing file prints `no old forms recorded in <path>` and exits 0. It reads only; a file that exists but can't be read exits 3.
+
+If you find yourself running one of these forms because older prose told you to, check whether the task really needs it before you do.
 
 ---
 

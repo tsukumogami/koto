@@ -198,6 +198,18 @@ impl AsRef<str> for ValidatedCoordId {
 /// Additive optional fields do NOT require a bump.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+/// The `schema_version` a successor's header carries while
+/// `koto session replace` is still building it: the successor's log is
+/// written create-only at this version as its last part, and the release
+/// sets it back to [`CURRENT_SCHEMA_VERSION`]. Every command refuses a
+/// session at this version with [`REPLACE_PENDING_MESSAGE`] rather than the
+/// generic newer-schema message.
+pub const PENDING_SCHEMA_VERSION: u32 = u32::MAX;
+
+/// What every command says about a session whose header is at
+/// [`PENDING_SCHEMA_VERSION`].
+pub const REPLACE_PENDING_MESSAGE: &str = "replace in progress; run replace again";
+
 /// Schema version assumed for a header line that omits `schema_version`.
 ///
 /// The field has been written into every header since the event-log
@@ -229,39 +241,13 @@ pub struct SessionOrigin {
     pub anchor: PathBuf,
     /// The session store the session was created in.
     pub store: SessionStoreIdentity,
-    /// How many times `koto session rebind` has moved the anchor: the
-    /// rebind's fence (koto#477). A cloud write from a process that read a
-    /// lower epoch refuses with `session_rebound` instead of forking the log.
-    /// `0`, and omitted, until the first rebind; an origin written before the
-    /// field existed reads as `0`, and an older koto ignores the field.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub anchor_epoch: u64,
-    /// The anchors a rebind moved the session away from, canonical. A cloud
-    /// write run from one of them (and not from the current anchor) refuses
-    /// with `session_rebound`, so a predecessor still working in the old
-    /// anchor gets an error rather than a second history. A rebind back to
-    /// one of them takes it off the list.
+    /// The bucket prefixes holding a home pointer to this session: each
+    /// prefix of a directory the session was set to run in
+    /// (`koto session update --execution-dir`) whose prefix isn't the
+    /// session's home. Removing the session removes the pointer under each.
+    /// Empty for the local store and for a session never moved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retired_anchors: Vec<PathBuf>,
-    /// The `anchor_epoch` the last whole-binding move wrote, `0` (and
-    /// omitted) for a session no such move has touched. While it is above
-    /// `0`, every write of the session on either backend refuses with
-    /// `session_rebound` when the writer read a lower epoch, or when it runs
-    /// from under a retired anchor that is deeper than the current anchor it
-    /// is also under. A session without it keeps the plain rebind's fence.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub whole_epoch: u64,
-    /// Set by a whole-binding move's commit and cleared by its last write,
-    /// once the held-by links, the publish location and the command
-    /// environment are moved. A move that stopped after its commit leaves it
-    /// set until the move is run again. Omitted when false; an older koto
-    /// drops it.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub whole_parts_owed: bool,
-}
-
-fn is_zero_u64(n: &u64) -> bool {
-    *n == 0
+    pub pointers: Vec<String>,
 }
 
 /// Which session store holds a session: the backend kind and its
@@ -585,6 +571,107 @@ pub struct StateFileHeader {
     /// files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holds_recorded: Option<bool>,
+
+    /// The earlier sessions this one carries the past of, oldest first:
+    /// one entry for each `koto session replace` that made this session
+    /// from an earlier one, and one for each import. The list is
+    /// cumulative and written once, when the session is created; the same
+    /// values sit in a `session_absorbed` event in the same log, which is
+    /// the record the list is rebuilt from.
+    ///
+    /// A session's own ids are its header id plus every `session_id` here,
+    /// so a decision whose body names one of them reads as the session's
+    /// own (DESIGN-session-replace.md, Decision 2).
+    ///
+    /// Additive field: omitted when empty, empty on old state files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbed: Vec<AbsorbedSession>,
+
+    /// Where the name this session carries was first created, on a
+    /// session `koto session replace` made: the workspace prefix and the
+    /// name of the first session of the line. Index audit and the dashboard
+    /// group a session by it instead of reading a synthetic prefix as a
+    /// workspace.
+    ///
+    /// Additive field: omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<SessionPlace>,
+}
+
+/// A store place: a workspace prefix and a session name under it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionPlace {
+    /// The key prefix: 16 hex characters under the cloud backend.
+    pub prefix: String,
+    /// The session name under the prefix.
+    pub name: String,
+}
+
+/// The `kind` of an absorbed entry `koto session replace` made.
+pub const ABSORBED_KIND_REPLACED: &str = "replaced";
+/// The `kind` of an absorbed entry made from a `koto session import`.
+pub const ABSORBED_KIND_IMPORTED: &str = "imported";
+
+/// One earlier session a header's `absorbed` list names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AbsorbedSession {
+    /// The earlier session's name.
+    pub name: String,
+    /// The earlier session's id, as its header recorded it.
+    pub session_id: String,
+    /// [`ABSORBED_KIND_REPLACED`] or [`ABSORBED_KIND_IMPORTED`]. Kept as a
+    /// string so a kind this build doesn't know still parses.
+    pub kind: String,
+    /// The store the earlier session lived in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<SessionStoreIdentity>,
+    /// The earlier header's `created_at`.
+    #[serde(default)]
+    pub from: String,
+    /// When the package was cut from the earlier session.
+    #[serde(default)]
+    pub until: String,
+    /// The last event seq of the earlier session the package holds.
+    #[serde(default)]
+    pub through_seq: u64,
+    /// Who held the earlier session at the cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    /// Who ran the command that made this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<SupersedeActor>,
+    /// The SHA-256 of the package index the entry was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+}
+
+impl StateFileHeader {
+    /// Whether `koto session replace` is still building this session: its
+    /// header is at [`PENDING_SCHEMA_VERSION`].
+    pub fn is_replace_pending(&self) -> bool {
+        self.schema_version == PENDING_SCHEMA_VERSION
+    }
+
+    /// Every id this session holds as its own: the header's `session_id`
+    /// first, then each absorbed `session_id` in order, with no repeat and
+    /// no empty id.
+    pub fn own_session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::with_capacity(1 + self.absorbed.len());
+        if !self.session_id.is_empty() {
+            ids.push(self.session_id.clone());
+        }
+        for entry in &self.absorbed {
+            if !entry.session_id.is_empty() && !ids.contains(&entry.session_id) {
+                ids.push(entry.session_id.clone());
+            }
+        }
+        ids
+    }
+
+    /// Whether `name` is this session's own name or a name it absorbed.
+    pub fn stands_for_name(&self, name: &str) -> bool {
+        self.workflow == name || self.absorbed.iter().any(|e| e.name == name)
+    }
 }
 
 /// What a session's header says it is, from [`StateFileHeader::kind`].
@@ -924,6 +1011,65 @@ impl CheckEventFields {
 
 /// The event type `koto disputes record` appends.
 pub const FINDING_DISPUTED: &str = "finding_disputed";
+
+/// The `type` of a [`SessionAbsorbedEvent`].
+pub const SESSION_ABSORBED: &str = "session_absorbed";
+/// The `type` of a [`NameForwarded`] line.
+pub const NAME_FORWARDED: &str = "name_forwarded";
+/// The `type` of a [`SealRevoked`] line.
+pub const SEAL_REVOKED: &str = "seal_revoked";
+
+/// The payload of a `session_absorbed` event: the absorbed entry it
+/// records, plus what the earlier session ran in.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionAbsorbedEvent {
+    /// The same values as the header's newest `absorbed` entry.
+    #[serde(flatten)]
+    pub entry: AbsorbedSession,
+    /// The earlier session's workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_workspace: Option<String>,
+    /// The earlier session's execution directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_execution_dir: Option<PathBuf>,
+    /// The earlier session's command environment record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_environment: Option<CommandEnvironment>,
+    /// Whether the replace restarted the workflow from its first state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
+    /// Under `--restart`, the archived copy of the earlier log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_log: Option<String>,
+    /// Under `--restart`, the archived log's SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_log_sha256: Option<String>,
+}
+
+/// The payload of a `name_forwarded` line on a name's root log.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NameForwarded {
+    /// The name's current place.
+    pub place: SessionPlace,
+    /// The session id at that place.
+    pub by_session_id: String,
+    /// The SHA-256 of the package index that session was built from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// When the line was written.
+    pub at: String,
+}
+
+/// The payload of a `seal_revoked` line.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SealRevoked {
+    /// The successor the withdrawn seal named.
+    pub by_session_id: String,
+    /// Why the seal was withdrawn.
+    pub reason: String,
+    /// When the line was written.
+    pub at: String,
+}
 
 /// A dispute of one rule's finding at a gate: the payload of the
 /// [`FINDING_DISPUTED`] event `koto disputes record` appends.
@@ -1433,6 +1579,45 @@ pub struct DispatcherCorrected {
     pub cause: String,
 }
 
+/// The event type `koto wait set` appends to the waiting session's own log
+/// when it records a wait (DESIGN-declared-waits.md, Decision 1).
+pub const WAIT_RECORDED: &str = "wait_recorded";
+
+/// The event type appended when koto or the engine ends a wait it knows
+/// about. An end caused by the session going back to work is never
+/// written: the read derives it (`crate::waits::is_activity`).
+pub const WAIT_ENDED: &str = "wait_ended";
+
+/// The payload of a [`WAIT_RECORDED`] event: one wait, in effect from this
+/// event until a [`WAIT_ENDED`] naming it or the session's next activity.
+/// Additive: an older build lands it in `Unknown`, and a payload this build
+/// can't parse does the same rather than failing the read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitRecorded {
+    /// The wait's identity, unique within the session.
+    pub wait_id: String,
+    pub source: crate::waits::WaitSource,
+    pub items: Vec<crate::waits::WaitItem>,
+    /// The harness session the waiting agent runs in, when koto knew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_session: Option<String>,
+    pub activity_hook: crate::waits::ActivityHook,
+    /// The host program that promised to end the wait, recorded with
+    /// `activity_hook: host` (`koto wait set --ended-by-host`). Absent on
+    /// every other wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<String>,
+}
+
+/// The payload of a [`WAIT_ENDED`] event. Additive, and degrades like
+/// [`WaitRecorded`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitEnded {
+    /// The wait this ends.
+    pub wait_id: String,
+    pub reason: crate::waits::WaitEndReason,
+}
+
 /// The payload of an [`ANCHOR_ACTIVITY`] event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorActivity {
@@ -1442,8 +1627,8 @@ pub struct AnchorActivity {
     pub command: String,
 }
 
-/// The event type a whole-binding move (`koto session rebind --whole`)
-/// appends once it has made its new holder's anchor the session's only
+/// The event type a whole-binding move (an older koto's `session rebind
+/// --whole`) appended once it has made its new holder's anchor the session's only
 /// held-by link.
 pub const HELD_BY_REBOUND: &str = "held_by_rebound";
 
@@ -2006,6 +2191,36 @@ pub enum EventPayload {
         from: Option<PathBuf>,
         to: PathBuf,
     },
+    /// Appended by `koto session update --execution-dir` when a session's
+    /// working directory, the one every tick runs its gates and actions in,
+    /// changes. The change is a setting: the session's id, name and stored
+    /// location stay as they were. Several can appear in one log.
+    ///
+    /// `from` is absent when the session recorded no directory. Logs
+    /// written by an older koto record the same change as
+    /// [`ExecutionAnchorRebound`](EventPayload::ExecutionAnchorRebound),
+    /// which still reads.
+    ExecutionDirChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<PathBuf>,
+        to: PathBuf,
+    },
+    /// Appended by `koto session update --refresh-environment` when the
+    /// session's recorded command environment is recorded again from the
+    /// invoking shell. The header's `command_environment` holds the new
+    /// record; the event carries no value of any variable.
+    ///
+    /// `changed` names the recorded variables (`PATH`, `HOME`,
+    /// `XDG_CONFIG_HOME`) whose value changed, and `dropped` the entries of
+    /// the shell's `PATH` that weren't recorded, as in
+    /// [`EnvironmentAdopted`](EventPayload::EnvironmentAdopted). Several can
+    /// appear in one log.
+    EnvironmentRefreshed {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped: Vec<String>,
+    },
     /// Appended by `koto session import` after the source session's events,
     /// which the import copies verbatim, so the log says where everything
     /// before it came from: the workspace path and session name given to
@@ -2050,6 +2265,19 @@ pub enum EventPayload {
         /// false, so a plain supersede fence reads as it always has.
         #[serde(default, skip_serializing_if = "is_false")]
         replaced: bool,
+        /// Where the successor lives, on a fence `koto session replace`
+        /// wrote. Additive: omitted when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<SessionPlace>,
+        /// Where the name was first created, on a replace fence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<SessionPlace>,
+        /// The replace attempt that wrote the fence (a UUID).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<String>,
+        /// The SHA-256 of the package index the successor was built from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package: Option<String>,
     },
     /// A state's `default_action` delivered its stdout under the name the
     /// state declared in `capture_stdout_as`
@@ -2357,7 +2585,7 @@ pub enum EventPayload {
     BackgroundStarted(BackgroundStarted),
     /// A tick read a background run's end.
     BackgroundFinished(BackgroundFinished),
-    /// A whole-binding move (`koto session rebind --whole`) moved the
+    /// A whole-binding move (an older koto's `session rebind --whole`) moved the
     /// execution anchor. Written as `execution_anchor_rebound`, the plain
     /// rebind's type, with `whole` and `epoch` beside `from` and `to`.
     ExecutionAnchorReboundWhole(WholeRebound),
@@ -2377,6 +2605,25 @@ pub enum EventPayload {
     /// an older build lands it in `Unknown`, and a payload this build can't
     /// parse does the same.
     StoreExceptionRecorded(StoreExceptionRecorded),
+    /// A wait recorded for this session. Additive: an older build lands it
+    /// in `Unknown`, and a payload this build can't parse does the same.
+    WaitRecorded(WaitRecorded),
+    /// A wait ended by koto or the engine. Additive, and degrades like
+    /// `wait_recorded`.
+    WaitEnded(WaitEnded),
+    /// `koto session replace` made this session from an earlier one: the
+    /// newest entry of the header's `absorbed` list, plus the earlier
+    /// session's surroundings. Written once, at `through_seq + 1`.
+    /// Additive: an older build lands it in `Unknown`, and a payload this
+    /// build can't parse does the same.
+    SessionAbsorbed(SessionAbsorbedEvent),
+    /// The root log of a name replaced more than once names the name's
+    /// current place. Only a shortcut: the fence `place` chain is the
+    /// source of truth. Additive, and degrades like `session_absorbed`.
+    NameForwarded(NameForwarded),
+    /// A replace seal withdrawn because an import of the same source
+    /// landed first. Additive, and degrades like `session_absorbed`.
+    SealRevoked(SealRevoked),
     /// A `koto next` response printed a non-terminal state's directive.
     /// Appended after the response prints, on every such response.
     InstructionsDelivered {
@@ -2768,6 +3015,8 @@ impl EventPayload {
             EventPayload::ExecutionAnchorAdopted { .. } => "execution_anchor_adopted",
             EventPayload::EnvironmentAdopted { .. } => "environment_adopted",
             EventPayload::ExecutionAnchorRebound { .. } => "execution_anchor_rebound",
+            EventPayload::ExecutionDirChanged { .. } => "execution_dir_changed",
+            EventPayload::EnvironmentRefreshed { .. } => "environment_refreshed",
             EventPayload::SessionImported { .. } => "session_imported",
             EventPayload::SessionSuperseded { .. } => "session_superseded",
             EventPayload::VariableCaptured { .. } => "variable_captured",
@@ -2808,6 +3057,11 @@ impl EventPayload {
             EventPayload::EnvironmentRerecorded(_) => ENVIRONMENT_RERECORDED,
             EventPayload::CommandEnvOverride(_) => COMMAND_ENV_OVERRIDE,
             EventPayload::StoreExceptionRecorded(_) => STORE_EXCEPTION_RECORDED,
+            EventPayload::WaitRecorded(_) => WAIT_RECORDED,
+            EventPayload::WaitEnded(_) => WAIT_ENDED,
+            EventPayload::SessionAbsorbed(_) => SESSION_ABSORBED,
+            EventPayload::NameForwarded(_) => NAME_FORWARDED,
+            EventPayload::SealRevoked(_) => SEAL_REVOKED,
             EventPayload::InstructionsDelivered { .. } => "instructions_delivered",
             EventPayload::Unknown { .. } => "unknown",
         }
@@ -3188,6 +3442,22 @@ impl<'de> Deserialize<'de> for Event {
                     }
                 }
             }
+            "execution_dir_changed" => {
+                let p: ExecutionAnchorReboundPayload = serde_json::from_value(payload_val.clone())
+                    .map_err(serde::de::Error::custom)?;
+                EventPayload::ExecutionDirChanged {
+                    from: p.from,
+                    to: p.to,
+                }
+            }
+            "environment_refreshed" => {
+                let p: EnvironmentRefreshedPayload = serde_json::from_value(payload_val.clone())
+                    .map_err(serde::de::Error::custom)?;
+                EventPayload::EnvironmentRefreshed {
+                    changed: p.changed,
+                    dropped: p.dropped,
+                }
+            }
             "session_imported" => {
                 let p: SessionImportedPayload = serde_json::from_value(payload_val.clone())
                     .map_err(serde::de::Error::custom)?;
@@ -3208,6 +3478,10 @@ impl<'de> Deserialize<'de> for Event {
                     actor: p.actor,
                     at: p.at,
                     replaced: p.replaced,
+                    place: p.place,
+                    root: p.root,
+                    attempt: p.attempt,
+                    package: p.package,
                 }
             }
             "variable_captured" => {
@@ -3360,6 +3634,29 @@ impl<'de> Deserialize<'de> for Event {
                     },
                 }
             }
+            SESSION_ABSORBED => {
+                match serde_json::from_value::<SessionAbsorbedEvent>(payload_val.clone()) {
+                    Ok(p) => EventPayload::SessionAbsorbed(p),
+                    Err(_) => EventPayload::Unknown {
+                        type_name: event_type.clone(),
+                        raw_payload: payload_val.clone(),
+                    },
+                }
+            }
+            NAME_FORWARDED => match serde_json::from_value::<NameForwarded>(payload_val.clone()) {
+                Ok(p) => EventPayload::NameForwarded(p),
+                Err(_) => EventPayload::Unknown {
+                    type_name: event_type.clone(),
+                    raw_payload: payload_val.clone(),
+                },
+            },
+            SEAL_REVOKED => match serde_json::from_value::<SealRevoked>(payload_val.clone()) {
+                Ok(p) => EventPayload::SealRevoked(p),
+                Err(_) => EventPayload::Unknown {
+                    type_name: event_type.clone(),
+                    raw_payload: payload_val.clone(),
+                },
+            },
             FINDING_DISPUTED => {
                 match serde_json::from_value::<FindingDispute>(payload_val.clone()) {
                     Ok(d) => EventPayload::FindingDisputed(d),
@@ -3557,6 +3854,20 @@ impl<'de> Deserialize<'de> for Event {
                     },
                 }
             }
+            WAIT_RECORDED => match serde_json::from_value::<WaitRecorded>(payload_val.clone()) {
+                Ok(w) => EventPayload::WaitRecorded(w),
+                Err(_) => EventPayload::Unknown {
+                    type_name: event_type.clone(),
+                    raw_payload: payload_val.clone(),
+                },
+            },
+            WAIT_ENDED => match serde_json::from_value::<WaitEnded>(payload_val.clone()) {
+                Ok(w) => EventPayload::WaitEnded(w),
+                Err(_) => EventPayload::Unknown {
+                    type_name: event_type.clone(),
+                    raw_payload: payload_val.clone(),
+                },
+            },
             "instructions_delivered" => {
                 let p: InstructionsDeliveredPayload = serde_json::from_value(payload_val.clone())
                     .map_err(serde::de::Error::custom)?;
@@ -3799,6 +4110,14 @@ struct EnvironmentAdoptedPayload {
 }
 
 #[derive(Deserialize)]
+struct EnvironmentRefreshedPayload {
+    #[serde(default)]
+    changed: Vec<String>,
+    #[serde(default)]
+    dropped: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct ExecutionAnchorReboundPayload {
     #[serde(default)]
     from: Option<PathBuf>,
@@ -3824,6 +4143,14 @@ struct SessionSupersededPayload {
     at: String,
     #[serde(default)]
     replaced: bool,
+    #[serde(default)]
+    place: Option<SessionPlace>,
+    #[serde(default)]
+    root: Option<SessionPlace>,
+    #[serde(default)]
+    attempt: Option<String>,
+    #[serde(default)]
+    package: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4168,6 +4495,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4206,6 +4535,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4256,6 +4587,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4299,6 +4632,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -4340,6 +4675,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -5323,6 +5660,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -5339,37 +5678,6 @@ mod tests {
         let json = r#"{"schema_version":1,"workflow":"old-wf","template_hash":"abc","created_at":"2026-01-01T00:00:00Z"}"#;
         let parsed: StateFileHeader = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.session_id, "");
-    }
-
-    /// The origin keeps `whole_parts_owed` through a read and a write when
-    /// it is true, and writes no such key when it is false or absent.
-    #[test]
-    fn session_origin_keeps_whole_parts_owed_and_omits_it_when_false() {
-        let with = |owed: &str| {
-            format!(
-                r#"{{"schema_version":1,"workflow":"wf","template_hash":"h","created_at":"t","origin":{{"anchor":"/a","store":{{"kind":"local","base":"/s"}},"anchor_epoch":1,"whole_epoch":1{owed}}}}}"#
-            )
-        };
-        let written = |json: &str| -> serde_json::Value {
-            let parsed: StateFileHeader = serde_json::from_str(json).unwrap();
-            serde_json::to_value(&parsed).unwrap()
-        };
-
-        let v = written(&with(r#","whole_parts_owed":true"#));
-        assert_eq!(
-            v["origin"]["whole_parts_owed"], true,
-            "the mark was dropped on write: {v}"
-        );
-        assert_eq!(v["origin"]["whole_epoch"], 1, "{v}");
-
-        for owed in [r#","whole_parts_owed":false"#, ""] {
-            let v = written(&with(owed));
-            assert!(
-                v["origin"].get("whole_parts_owed").is_none(),
-                "a false mark was written: {v}"
-            );
-            assert_eq!(v["origin"]["whole_epoch"], 1, "{v}");
-        }
     }
 
     #[test]
@@ -5757,6 +6065,51 @@ mod tests {
     }
 
     #[test]
+    fn execution_dir_changed_roundtrips() {
+        let json = r#"{"seq":1,"timestamp":"2026-01-01T00:00:00Z","type":"execution_dir_changed","payload":{"from":"/old/checkout","to":"/new/checkout"}}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        match &event.payload {
+            EventPayload::ExecutionDirChanged { from, to } => {
+                assert_eq!(from.as_deref(), Some(std::path::Path::new("/old/checkout")));
+                assert_eq!(to, std::path::Path::new("/new/checkout"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        assert_eq!(event.payload.type_name(), "execution_dir_changed");
+        let serialized = serde_json::to_string(&event).unwrap();
+        assert!(serialized.contains("execution_dir_changed"), "{serialized}");
+        let back: Event = serde_json::from_str(&serialized).unwrap();
+        assert!(matches!(
+            back.payload,
+            EventPayload::ExecutionDirChanged { .. }
+        ));
+    }
+
+    #[test]
+    fn environment_refreshed_roundtrips() {
+        let json = r#"{"seq":1,"timestamp":"2026-01-01T00:00:00Z","type":"environment_refreshed","payload":{"changed":["PATH"],"dropped":["bin"]}}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        match &event.payload {
+            EventPayload::EnvironmentRefreshed { changed, dropped } => {
+                assert_eq!(changed, &vec!["PATH".to_string()]);
+                assert_eq!(dropped, &vec!["bin".to_string()]);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        assert_eq!(event.payload.type_name(), "environment_refreshed");
+        let back: Event = serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert_eq!(back.payload, event.payload);
+        let empty: Event = serde_json::from_str(
+            r#"{"seq":2,"timestamp":"2026-01-01T00:00:00Z","type":"environment_refreshed","payload":{}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            empty.payload,
+            EventPayload::EnvironmentRefreshed { ref changed, ref dropped } if changed.is_empty() && dropped.is_empty()
+        ));
+    }
+
+    #[test]
     fn execution_anchor_rebound_roundtrips() {
         use super::{Event, EventPayload};
         let json = r#"{"seq":1,"timestamp":"2026-01-01T00:00:00Z","type":"execution_anchor_rebound","payload":{"from":"/old/checkout","to":"/new/checkout"}}"#;
@@ -5873,6 +6226,7 @@ mod tests {
                 actor,
                 at,
                 replaced,
+                ..
             } => {
                 assert!(!replaced);
                 assert_eq!(by, "s");
@@ -6000,6 +6354,10 @@ mod tests {
                     actor: SupersedeActor::default(),
                     at: "2026-01-01T00:00:00Z".to_string(),
                     replaced: false,
+                    place: None,
+                    root: None,
+                    attempt: None,
+                    package: None,
                 },
             ),
         ];

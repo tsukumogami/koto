@@ -44,7 +44,7 @@ If your skill is a single linear task with no decision points, koto adds unneces
 
 ## Prerequisites
 
-- koto >= 0.55.1 must be installed and on PATH (`koto version` to verify)
+- koto >= 0.58.1 must be installed and on PATH (`koto version` to verify)
 - This skill is installed via the koto-skills plugin
 
 If koto is not installed or the version is too old, install the latest release:
@@ -149,12 +149,13 @@ The [`default_action` authoring guide](../../../../docs/guides/default-action-au
 
 ### Waiting on a check, and retries that start clean
 
-Two protocol steps an agent used to do from prose are koto's to do:
+Three protocol steps an agent used to do from prose are koto's to do:
 
 - **Waiting on a check that settles later** (CI on a pull request): declare `poll:` on the `command` gate. The command exits 0 when done, a pending code (75 by default) while it's still running, anything else when it failed. koto re-runs it on an interval within `hold_secs` of a tick, reports pending to the agent as a temporal wait with `retry_after_secs`, and times out after `timeout_secs`. Don't write "poll CI until it's green" into a directive.
+- **Stopping on something outside the session** (CI on a PR, child sessions, an owner's answer): declare `wait:` on the state, with the items `koto wait set` takes plus `{{VAR}}`, `context:<key>` and `children: true`. koto records the wait whenever a tick ends in the state and ends it when the workflow leaves the state (a transition, `--to` or `koto rewind`), or reaches a terminal one. Don't tell the agent to run `koto wait set` from that state's directive; write it so the agent stops after the tick that lands it there, since its next tool call ends the wait. Item kinds, targets and compile rules: [template-format.md](references/template-format.md#wait--what-the-session-waits-on-while-it-sits-in-a-state).
 - **Retries that must not see the last attempt's verdict**: declare `clear_on_entry: [keys]` on the state a retry loop returns to. koto removes those keys whenever the workflow enters the state again (not on the first entry), before the state's action and gates run. Don't write remove-then-verify blocks into a directive.
 
-The [template format guide](references/template-format.md) has both field schemas and their compile rules.
+The [template format guide](references/template-format.md) has the field schemas and their compile rules.
 
 ### Recording a rule a directive carries
 
@@ -217,11 +218,14 @@ Both files follow the coupling convention: the SKILL.md references the template 
 - `push_owed` -- the bucket didn't confirm a write. With `"applied": true` the write is on this host: don't resubmit the evidence. Run `koto session flush <session-name>` once the bucket answers, then `koto next <session-name>` with no evidence. With `"applied": false` the command changed nothing because an earlier write is still owed: flush, then repeat it.
 - `session_conflict` -- another host wrote the session. Ask the user to run `koto session resolve <session-name> --keep local` or `--keep remote`.
 - `store_mismatch` -- this process resolved another store than the session's; nothing was written. Tell the user the session needs the backend settings it was created with.
+- `version_floor_unmet` -- the cloud bucket requires a newer koto than this one; nothing was written. Don't retry or touch the floor; tell the user koto needs upgrading (the reply's `upgrade` field). Its siblings `version_floor_unreadable` and `version_floor_denied` are the bucket operator's to fix.
 - `cloud_bucket_unset` -- the cloud backend is selected with no bucket. Tell the user to set `session.cloud.bucket` or `KOTO_SESSION_CLOUD_BUCKET`, or select the local backend.
 - `session_lookup_failed` -- koto couldn't finish checking whether the bucket holds the name, so nothing was created. Run the same command again once the bucket answers; don't pick another name to get past it.
 - `removal_unconfirmed` -- a cleanup or prune couldn't confirm the removal in the bucket and kept this host's copy. With `"reason": "owed"` run `koto session flush <session-name>` first; otherwise run the removal again once the bucket answers.
 
 A skill you generate should tell its agent the same in its execution loop: the `koto session flush` then `koto next` sequence for `push_owed`, and escalation for the rest. It shouldn't suggest `--offline` or `--allow-store-mismatch`: those are a person's decision to write without the bucket, never an agent's way out of an exit 3.
+
+The same goes for a person's answers. When a skill you generate has its agent record the owner's answer to a need, point it at a prompt (`koto decisions answer ... --by person:<handle> --prompt ...`), shirabe's `shirabe question answer --typed`, or the raiser's own settle by option (`--outcome settled --option <label> --basis <session>:<id>`). Never write `--program` into a directive: `koto decisions answer --by person:<handle> --program <name> --option <label>` is the route a program acting for the owner uses, and koto refuses it from an agent session on field `harness` or `anchor`. Its answers read back with `settled_by: "person-program"` (beside `person` and `session`), so a directive that checks who settled a need should accept `person-program` as the owner's choice made through a program, which counts only on the host that recorded it.
 
 **"session already exists"** -- a previous run didn't finish. Call `koto next <session-name>` to resume where you left off. If you don't know the session name, `koto workflows` lists active sessions.
 

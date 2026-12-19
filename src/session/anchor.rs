@@ -562,10 +562,7 @@ fn create_marked_session<S: SessionBackend + ?Sized>(
         Some(crate::engine::types::SessionOrigin {
             anchor,
             store: identity,
-            anchor_epoch: 0,
-            retired_anchors: Vec::new(),
-            whole_epoch: 0,
-            whole_parts_owed: false,
+            pointers: Vec::new(),
         })
     });
     header.execution_dir = execution_dir;
@@ -636,16 +633,56 @@ pub fn anchor_lock_path<S: SessionBackend + ?Sized>(store: &S, anchor: &str) -> 
         .join(FAMILY_LOCK_FILE)
 }
 
-fn lock_family<S: SessionBackend + ?Sized>(store: &S, base: &str) -> anyhow::Result<FamilyLock> {
+/// Take [`lock_anchor`]'s lock for `anchor`, waiting at most `wait` for
+/// another holder to let it go. `Ok(None)` when the wait ran out.
+pub fn lock_anchor_within<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+    wait: Duration,
+) -> anyhow::Result<Option<FamilyLock>> {
+    let file = open_family_lock(store, family_base(anchor))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            // SAFETY: the descriptor belongs to `file`, which outlives the call.
+            let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if ret == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(err).context("failed to lock the anchor");
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = wait;
+    Ok(Some(FamilyLock { _file: file }))
+}
+
+fn open_family_lock<S: SessionBackend + ?Sized>(
+    store: &S,
+    base: &str,
+) -> anyhow::Result<std::fs::File> {
     let dir = store.create(base)?;
     let path = dir.join(FAMILY_LOCK_FILE);
     crate::engine::atomic_fs::reject_symlink(&path)?;
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&path)
-        .with_context(|| format!("failed to open the anchor lock {}", path.display()))?;
+        .with_context(|| format!("failed to open the anchor lock {}", path.display()))
+}
+
+fn lock_family<S: SessionBackend + ?Sized>(store: &S, base: &str) -> anyhow::Result<FamilyLock> {
+    let file = open_family_lock(store, base)?;
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -653,7 +690,7 @@ fn lock_family<S: SessionBackend + ?Sized>(store: &S, base: &str) -> anyhow::Res
         let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if ret != 0 {
             return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("failed to lock {}", path.display()));
+                .with_context(|| format!("failed to lock the anchor family '{base}'"));
         }
     }
     Ok(FamilyLock { _file: file })
@@ -1493,6 +1530,35 @@ fn record_start_authority<S: SessionBackend + ?Sized>(
 }
 
 fn write_authority(path: &Path, record: &AuthorityRecord) -> anyhow::Result<()> {
+    write_bare(path, &serde_json::to_vec(record)?)
+}
+
+/// The anchor's mode record, presence leases and reported activity
+/// (DESIGN-session-mode.md, Decision 1): host-local, like
+/// [`AUTHORITY_KEY`], and written only by [`write_anchor_key`].
+pub const MODE_KEY: &str = "koto/anchor/mode";
+
+/// The path of `anchor`'s bare koto-owned key `key`.
+pub fn anchor_key_path<S: SessionBackend + ?Sized>(store: &S, anchor: &str, key: &str) -> PathBuf {
+    store.session_dir(anchor).join("ctx").join(key)
+}
+
+/// Write `bytes` as `anchor`'s bare koto-owned key `key`, the way the
+/// authority record is written: a temporary file created exclusively
+/// beside the key, fsynced and renamed over it, so a reader sees the old
+/// bytes or the new ones and never a mix. No manifest entry and no event,
+/// so the key never reaches a bucket. A caller doing read-modify-write
+/// holds [`lock_anchor`] around both.
+pub fn write_anchor_key<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+    key: &str,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    write_bare(&anchor_key_path(store, anchor, key), bytes)
+}
+
+fn write_bare(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
@@ -1503,7 +1569,7 @@ fn write_authority(path: &Path, record: &AuthorityRecord) -> anyhow::Result<()> 
         .suffix(".tmp")
         .tempfile_in(parent)
         .with_context(|| format!("failed to create a temp file in {}", parent.display()))?;
-    tmp.write_all(&serde_json::to_vec(record)?)?;
+    tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)
         .map_err(|e| anyhow::anyhow!("failed to write {}: {}", path.display(), e.error))?;
@@ -1639,6 +1705,34 @@ pub fn close_targets<S: ContextStore + SessionBackend>(
     }
     out.sort();
     out
+}
+
+/// Why a close with `key` for `harness` leaves that harness session's own
+/// anchor open: `marker_mismatch` when it was observed with another key.
+/// An observed anchor closes only through a close with its own key, so
+/// this one would stay open for good, and the caller can't report
+/// success (koto#1037). `None` when the anchor isn't on this host, wasn't
+/// started by `harness`, is closed already, carries `key`, or carries no
+/// marker at all: an unobserved anchor (a start hook cut off before it
+/// wrote the marker, say) closes by itself once the idle period passes.
+pub fn close_left_open<S: ContextStore + SessionBackend>(
+    store: &S,
+    key: &str,
+    harness: &str,
+) -> Option<(String, &'static str)> {
+    let root = anchor_name(harness);
+    if !is_anchor(store, &root)
+        || !started_events(store, &root)
+            .iter()
+            .any(|s| s.harness_session == harness)
+        || close_check(store, &root).is_closed()
+    {
+        return None;
+    }
+    match read_marker(store, &root) {
+        Some(m) if m.key != key => Some((root, "marker_mismatch")),
+        _ => None,
+    }
 }
 
 /// What `close` did.
@@ -1864,6 +1958,43 @@ pub fn anchor_from_env() -> Option<String> {
     let value = value.trim();
     (!value.is_empty() && crate::discover::validate_workflow_name(value).is_ok())
         .then(|| value.to_string())
+}
+
+/// Where a session's commands run, from its local header: its execution
+/// directory, else the directory its origin recorded.
+fn recorded_dir(header: &StateFileHeader) -> Option<PathBuf> {
+    header
+        .execution_dir
+        .clone()
+        .or_else(|| header.origin.as_ref().map(|o| o.anchor.clone()))
+}
+
+/// When `session` lies outside the workspace `anchor` recorded, that
+/// workspace and the session's directory; `None` when it lies inside, or
+/// when either can't be told.
+///
+/// An anchor records its agent session's workspace when it opens. A
+/// session made somewhere else, a scratch directory most often, inherits
+/// the agent's `KOTO_ANCHOR` all the same, and a held-by link would put
+/// it, and every question it raises, in that agent's tree (koto#1036). The
+/// session's directory is its recorded execution directory, else the one
+/// this process runs in. Both are compared canonicalized, by whole path
+/// components.
+pub fn outside_workspace<S: SessionBackend + ?Sized>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    let workspace = recorded_dir(&local_header(store, anchor)?)?;
+    let dir = local_header(store, session)
+        .and_then(|h| recorded_dir(&h))
+        .or_else(|| std::env::current_dir().ok())?;
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canonical(&dir).starts_with(canonical(&workspace)) {
+        None
+    } else {
+        Some((workspace, dir))
+    }
 }
 
 /// Record that the agent session whose anchor is `anchor` opened or ticked

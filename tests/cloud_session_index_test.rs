@@ -470,10 +470,13 @@ fn the_audit_walks_each_listing_and_backfills_missing_entries() {
     for p in [P2, P3] {
         assert!(!listed(&s3, &format!("{p}/ctx/"), Some("/")), "{p}/ctx/");
     }
-    assert!(s3
-        .requests()
-        .iter()
-        .all(|r| r.method != "GET" || !r.key.is_empty() || r.url_encoded));
+    // Every walk listing asks for URL-encoded keys; the version floor's
+    // own listing (`koto-floor.`, made before any command that writes)
+    // reads only keys koto writes, and doesn't.
+    assert!(s3.requests().iter().all(|r| r.method != "GET"
+        || !r.key.is_empty()
+        || r.url_encoded
+        || r.list_prefix.as_deref() == Some("koto-floor.")));
 
     let mut written = entry_puts(&s3);
     written.sort();
@@ -711,9 +714,12 @@ fn a_revoked_declaration_returns_lookups_to_the_sweep() {
     let reader = Host::new(&s3);
     s3.clear_requests();
     reader.index_ok(&["revoke", "--yes"]);
+    // Leaving out the version floor's listing, which every command that
+    // can write makes once on a cold host.
     let requests: Vec<(String, String)> = s3
         .requests()
         .into_iter()
+        .filter(|r| r.list_prefix.as_deref() != Some("koto-floor."))
         .map(|r| (r.method, r.key))
         .collect();
     assert_eq!(
@@ -1073,4 +1079,49 @@ fn audit_backfills_a_session_named_ctx() {
     s3.clear_requests();
     h.index_ok(&["audit", "--yes"]);
     assert!(entry_puts(&s3).is_empty(), "{:?}", entry_puts(&s3));
+}
+
+/// A prefix whose one session's summary names a replace's `root` is that
+/// session's place, not a workspace: the audit counts it under the root's
+/// prefix, says so, and still keeps both index entries, since both
+/// prefixes hold a state object.
+#[test]
+fn the_audit_counts_a_replaced_sessions_place_under_its_root() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    plant(&s3, P1, "wf");
+    plant(&s3, P2, "wf");
+    s3.put(
+        &format!("{P2}/wf/summary.json"),
+        serde_json::json!({"root": {"prefix": P1, "name": "wf"}})
+            .to_string()
+            .as_bytes(),
+    );
+    plant(&s3, P3, "other");
+    s3.put(&format!("{P3}/other/summary.json"), b"{}");
+
+    let out = h.index_ok(&["audit", "--yes"]);
+    assert!(
+        out.stdout
+            .contains("walked 2 workspace prefixes, 3 sessions"),
+        "{}",
+        out.describe()
+    );
+    assert!(
+        out.stdout.contains(&format!("  {P2} (root {P1})")),
+        "{}",
+        out.describe()
+    );
+    assert!(
+        out.stdout.contains("prefixes 2, sessions 3"),
+        "{}",
+        out.describe()
+    );
+    let mut written = entry_puts(&s3);
+    written.sort();
+    assert_eq!(
+        written,
+        vec![entry("other", P3), entry("wf", P1), entry("wf", P2)]
+    );
+    assert_eq!(audit_record(&s3)["prefixes"], 2);
 }

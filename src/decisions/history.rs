@@ -47,6 +47,10 @@ pub enum Refusal {
     /// The decision isn't a question: not an `escalate`, or one with no
     /// typed recipient.
     NotQuestion(String),
+    /// The raiser's id was absorbed by two or more sessions that can't be
+    /// told apart (DESIGN-session-replace.md, Security Considerations):
+    /// their names, none of them read.
+    Contested(Vec<String>),
 }
 
 /// The question with `identity`'s parts, read from the raiser's own
@@ -69,21 +73,6 @@ fn find<'i>(index: &'i Index, sid: &str, id: &str) -> Option<&'i DecisionBody> {
             .find(|(holder, b)| *holder == &b.session.name)
             .map_or(first.1, |(_, b)| b),
     )
-}
-
-/// The reading of a stored person answer, as `show` gives it, or `None`
-/// for an entry without a prompt.
-fn reading(index: &Index, backend: &Backend, body: &DecisionBody) -> Option<&'static str> {
-    body.prompt.as_ref()?;
-    let here = index
-        .holders(body)
-        .iter()
-        .any(|h| super::attest::person_verified(index, backend, h, body));
-    Some(if here {
-        super::prompt::VERIFIED
-    } else {
-        super::prompt::REMOTE_READING
-    })
 }
 
 /// The attestation reading of a person's answer, as `show` gives it.
@@ -137,6 +126,11 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         }
         _ => Vec::new(),
     });
+    if let Some(koto_session_reader::decisions::claims::IdClaim::Ambiguous(names)) =
+        index.maps().claims.get(sid)
+    {
+        return Err(Refusal::Contested(names.clone()));
+    }
     let runs = Runs::new(backend);
     let Some(q) = find(&index, sid, id) else {
         return Err(Refusal::NotFound);
@@ -197,6 +191,9 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
                 "at",
                 "relayed_by",
                 "source_link",
+                "disposition",
+                "responsible",
+                "released",
             ] {
                 if let Some(v) = questions::subject_str(b, field) {
                     e[field] = json!(v);
@@ -215,12 +212,34 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         } else if let Some(r) = judged.reason {
             e["reason"] = json!(r);
         }
+        // A session's close ordered after an inherit or dismissal in effect
+        // is late: it names what closed the question first.
+        if judged.reason == Some(questions::reasons::LATE) {
+            e["late"] = json!(true);
+            if let Some(f) = resolution.final_close {
+                match questions::subject_str(f, "superseded_by") {
+                    Some(s) => e["late_after"] = json!({"successor": s}),
+                    None => {
+                        e["late_after"] =
+                            json!({"disposition": questions::subject_str(f, "disposition")})
+                    }
+                }
+            }
+        }
+        if resolution
+            .first_close
+            .is_some_and(|f| questions::same(f, b))
+        {
+            if let Some(a) = resolution.overtaken_by() {
+                e["overtaken_by"] = json!({"session": a.session.name, "id": a.id});
+            }
+        }
         if b.kind == "answer" {
             e["text"] = json!(questions::subject_str(b, "text"));
             add_choice(&mut e, b);
             e["governs"] = json!(judged.governs.unwrap_or(false));
-            if let Some(r) = reading(&index, backend, b) {
-                e["reading"] = json!(r);
+            super::attest::add_settled(&mut e, &index, backend, b);
+            if b.prompt.is_some() && !questions::is_program_answer(b) {
                 e["attestation"] = attestation(&index, backend, b);
             }
         } else if b.kind == "readdress" {
@@ -394,6 +413,9 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
                 "at",
                 "relayed_by",
                 "source_link",
+                "disposition",
+                "responsible",
+                "released",
             ] {
                 if let Some(v) = questions::subject_str(a, field) {
                     out[field] = json!(v);
@@ -416,8 +438,8 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
                 "time": a.time,
             });
             add_choice(&mut out, a);
-            if let Some(r) = reading(&index, backend, a) {
-                out["reading"] = json!(r);
+            super::attest::add_settled(&mut out, &index, backend, a);
+            if a.prompt.is_some() && !questions::is_program_answer(a) {
                 out["attestation"] = attestation(&index, backend, a);
             }
             out
@@ -442,7 +464,26 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         "time": q.time,
     });
     questions::add_need_fields(&mut question, q);
+    if let Some(from) = questions::subject_str(q, "adopted_from") {
+        question["adopted_from"] = json!(from);
+        question["adopted_history"] = json!(questions::subject_str(q, "adopted_history"));
+    }
+    // A session's close (an inherit, a dismissal or a plain moot) that a
+    // verified person's answer overtook: the answer is in effect, and this
+    // names what it overtook.
+    let overtaken = resolution.overtaken_by().and_then(|by| {
+        let f = resolution.first_close?;
+        Some(json!({
+            "entry": {"session": f.session.name, "id": f.id, "disposition": questions::subject_str(f, "disposition")},
+            "by": {"session": by.session.name, "id": by.id},
+        }))
+    });
+    let through_original = resolution
+        .through_original
+        .map(|a| json!({"session": a.session.name, "id": a.id, "original": questions::subject_str(q, "adopted_from")}));
     Ok(json!({
+        "overtaken": overtaken,
+        "through_original": through_original,
         "v": FORMAT_VERSION,
         "identity": identity,
         "question": question,

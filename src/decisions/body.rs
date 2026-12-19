@@ -72,7 +72,16 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
     // identity, that this one relates to.
     const ESCALATE: &[SubjectShape] = &[SubjectShape {
         required: &["question", "text", "recipient"],
-        optional: &["packet", "label", "need", "state", "key", "links_to"],
+        optional: &[
+            "packet",
+            "label",
+            "need",
+            "state",
+            "key",
+            "links_to",
+            "adopted_from",
+            "adopted_history",
+        ],
     }];
     // The lifecycle kinds, aimed at a question by its raiser's session name
     // and the escalation's id, as an answer is.
@@ -84,7 +93,7 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
     }];
     const MOOT: &[SubjectShape] = &[SubjectShape {
         required: &["session", "id", "reason"],
-        optional: &["superseded_by"],
+        optional: &["superseded_by", "disposition", "responsible", "released"],
     }];
     const INTENT: &[SubjectShape] = &[SubjectShape {
         required: &["session", "id", "words", "at", "relayed_by", "source_link"],
@@ -482,7 +491,7 @@ struct CheckedNeed {
 /// isolate, or a zero-width character. The question content built from them
 /// is what an agent shows a person, and two labels must not differ only by
 /// something the person can't see.
-fn hidden_char(c: char) -> bool {
+pub(crate) fn hidden_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
@@ -493,6 +502,39 @@ fn hidden_char(c: char) -> bool {
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
         )
+}
+
+/// The most bytes a program's name (`--program`) may take.
+pub const MAX_PROGRAM_BYTES: usize = 128;
+
+/// Check the name of the program a person settled a need through
+/// (`koto decisions answer --program`), refusing on field `program`: 1 to
+/// [`MAX_PROGRAM_BYTES`] bytes, not all whitespace, with no character
+/// [`hidden_char`] refuses, no line or paragraph separator, and no tag
+/// character. Readers print the name beside the person's choice, so it
+/// must not hide or reorder text a person reads.
+pub(crate) fn check_program_name(name: &str) -> Result<(), DecisionError> {
+    let refuse = |why: &str| {
+        Err(DecisionError::invalid(
+            "program",
+            format!("--program {why}: it takes 1 to {MAX_PROGRAM_BYTES} bytes of visible text"),
+        ))
+    };
+    if name.is_empty() || name.len() > MAX_PROGRAM_BYTES {
+        return refuse("is empty or too long");
+    }
+    if name.trim().is_empty() {
+        return refuse("is all whitespace");
+    }
+    let unseen = |c: char| {
+        hidden_char(c)
+            || matches!(c, '\u{2028}' | '\u{2029}')
+            || ('\u{E0000}'..='\u{E007F}').contains(&c)
+    };
+    if name.chars().any(unseen) {
+        return refuse("holds a control, bidirectional, zero-width, separator or tag character");
+    }
+    Ok(())
 }
 
 /// Check a need as `--need-file` holds it, returning its kind and its
@@ -1015,6 +1057,43 @@ fn check_recipient(value: &str) -> Result<(), DecisionError> {
 /// A short, printable preview of caller input for an error message.
 fn preview(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+#[cfg(test)]
+mod program_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_program_name_is_refused_on_program() {
+        let long = "a".repeat(MAX_PROGRAM_BYTES + 1);
+        for bad in [
+            long.as_str(),
+            "",
+            "a\nb",
+            "a\u{7F}b",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "a\u{200B}b",
+            "a\u{200E}b",
+            "a\u{2060}b",
+            "a\u{FEFF}b",
+            "a\u{2028}b",
+            "a\u{E0041}b",
+            " \t ",
+        ] {
+            let err = check_program_name(bad).unwrap_err();
+            assert_eq!(err.field.as_deref(), Some("program"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_of_exactly_the_limit_is_taken() {
+        assert!(check_program_name(&"a".repeat(MAX_PROGRAM_BYTES)).is_ok());
+        // 64 two-byte characters: 128 bytes.
+        assert!(check_program_name(&"\u{e9}".repeat(64)).is_ok());
+        assert!(check_program_name(&"\u{e9}".repeat(65)).is_err());
+        assert!(check_program_name("owner app").is_ok());
+    }
 }
 
 #[cfg(test)]

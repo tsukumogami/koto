@@ -18,12 +18,28 @@
 //! are exactly those the tick of a same-shaped session holding no question
 //! makes: the questions read itself adds none.
 //!
-//! The store is generated through the binary, so every file is in the
+//! Settling a need costs within a bound too. On the same 1,000-session
+//! store, a program-route answer (`koto decisions answer <raiser> <id> --by
+//! person:owner --program <name> --option <label>`) to a need with options,
+//! and then the raiser's own settle by option of another need with the
+//! same label (`--in <raiser> --outcome settled --basis <session>:<id>
+//! --option <label>`, citing that answer), each finish within five
+//! seconds. On a second store of 100 sessions in two unrelated trees
+//! holding 200 open needs, three program-route answers in a row and then
+//! three settles by option in a row each finish within two seconds. Every
+//! one of those runs prints at most 4096 bytes on standard output, as one
+//! JSON object, and is checked for its result: `koto decisions raised`
+//! reads the need as settled with the option and meaning the run passed,
+//! and the raiser's open count drops by one, so a run that fails fast does
+//! not pass.
+//!
+//! The stores are generated through the binary, so every file is in the
 //! format koto writes. The bounds hold for a release build, which CI runs
 //! in the `retention-cost` entry of its `release-suites` job, right after
 //! the retention cost test (`cargo test --release --test questions_cost`). A debug
-//! build runs the same code on a store a tenth the size and checks only
-//! the counts, the way `tests/retention_cost.rs` does.
+//! build runs the same code on stores a tenth (the 1,000-session one) and a
+//! fifth (the 100-session one) the size and checks only the counts,
+//! results and output sizes, the way `tests/retention_cost.rs` does.
 
 #![cfg(unix)]
 
@@ -42,8 +58,38 @@ use serde_json::Value;
 
 const RELEASE: bool = !cfg!(debug_assertions);
 
-/// The bound on every timed operation, on a release build.
+/// The bound on every timed operation on the 1,000-session store, on a
+/// release build.
 const BOUND: Duration = Duration::from_secs(5);
+
+/// The bound on every timed settle on the 100-session store, on a release
+/// build.
+const SETTLE_BOUND: Duration = Duration::from_secs(2);
+
+/// The most a settle may print on standard output.
+const MAX_STDOUT: usize = 4096;
+
+/// The program the program-route answers name.
+const PROGRAM: &str = "owner-app";
+
+/// The person every need waits on.
+const OWNER: &str = "person:owner";
+
+/// The trees of the 100-session store: unrelated, side by side.
+const TREES: [&str; 2] = ["x", "y"];
+
+/// Mid-level sessions under each tree's root.
+const MIDS: usize = if RELEASE { 7 } else { 3 };
+
+/// Leaves under each mid-level session: 1 + 7 * (1 + 6) is 50 sessions a
+/// tree; 1 + 3 * (1 + 2) is 10.
+const LEAVES: usize = if RELEASE { 6 } else { 2 };
+
+/// Open needs with options in the 100-session store, across both trees.
+const OPEN_NEEDS: usize = if RELEASE { 200 } else { 40 };
+
+/// Consecutive settles of each kind on the 100-session store.
+const SETTLE_RUNS: usize = 3;
 
 /// Ten sessions each: 100 hierarchies make the 1,000-session store.
 const HIERARCHIES: usize = if RELEASE { 100 } else { 10 };
@@ -129,6 +175,13 @@ impl Out {
         serde_json::from_str(self.stdout.trim())
             .unwrap_or_else(|e| panic!("not JSON: {e}\n{}\n{}", self.stdout, self.stderr))
     }
+}
+
+/// A need with options, raised in `session`.
+struct Need {
+    session: String,
+    id: String,
+    identity: String,
 }
 
 /// What the generator intends the reads to return.
@@ -323,6 +376,158 @@ impl Store {
         ]);
     }
 
+    /// Raise in `name` an `ask` need to the owner, with two options (`yes`
+    /// meaning confirmed, `no` meaning declined) and labelled `label`,
+    /// citing an undecided attempt recorded in `name` first. The typed-needs
+    /// flags `escalate` doesn't pass.
+    fn raise_need(&self, name: &str, question: &str, label: &str) -> Need {
+        let attempt = self.attempt(name, None);
+        let body = serde_json::json!({
+            "need_kind": "ask",
+            "context": "c",
+            "problem": "p",
+            "options": [
+                {"label": "yes", "meaning": "confirmed", "reason": "r"},
+                {"label": "no", "meaning": "declined", "reason": "r"},
+            ],
+        });
+        let file = self.home.join(format!("need-{name}-{question}.json"));
+        std::fs::write(&file, serde_json::to_vec(&body).unwrap()).unwrap();
+        let q = format!("question={question}");
+        let t = format!("text=what about {question}?");
+        let r = format!("recipient={OWNER}");
+        let l = format!("label={label}");
+        let out = self.ok(&[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--subject",
+            &r,
+            "--subject",
+            &l,
+            "--need-file",
+            file.to_str().unwrap(),
+            "--by",
+            "session",
+            "--basis",
+            &attempt,
+        ]);
+        std::fs::remove_file(&file).unwrap();
+        let v = out.json();
+        let id = v["id"].as_str().unwrap().to_string();
+        let sid = v["decision"]["session"]["id"].as_str().unwrap();
+        Need {
+            session: name.to_string(),
+            identity: format!("{sid}/{id}"),
+            id,
+        }
+    }
+
+    /// The program route: the owner's choice of `option` on `need`, entered
+    /// by [`PROGRAM`]. `CLEARED_ENV` removes the agent signals the route
+    /// refuses.
+    fn program(&self, need: &Need, option: &str) -> Out {
+        self.run(&[
+            "decisions",
+            "answer",
+            &need.session,
+            &need.id,
+            "--by",
+            OWNER,
+            "--program",
+            PROGRAM,
+            "--option",
+            option,
+        ])
+    }
+
+    /// The raiser's own settle of `need` by `option`, citing `basis`
+    /// (`<session>:<id>`).
+    fn settle_option(&self, need: &Need, basis: &str, option: &str) -> Out {
+        self.run(&[
+            "decisions",
+            "answer",
+            &need.session,
+            &need.id,
+            "--in",
+            &need.session,
+            "--outcome",
+            "settled",
+            "--basis",
+            basis,
+            "--option",
+            option,
+            "--by",
+            "session",
+        ])
+    }
+
+    /// The needs `name` raised, as `koto decisions raised` reads them.
+    fn raised(&self, name: &str) -> Vec<Value> {
+        self.ok(&["decisions", "raised", name, "--format", "v1"])
+            .json()["needs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no needs array for {name}"))
+            .clone()
+    }
+
+    /// The needs `name` raised that read open.
+    fn open_raised(&self, name: &str) -> usize {
+        self.raised(name)
+            .iter()
+            .filter(|n| n["state"] == "open")
+            .count()
+    }
+
+    /// One timed settle of `need`: `run` makes it, `open_before` is the
+    /// raiser's open count just before. The run succeeds, prints one JSON
+    /// object of at most [`MAX_STDOUT`] bytes, leaves the need settled with
+    /// `option` and `meaning`, and drops the raiser's open count by one;
+    /// its time is held to `bound` on a release build. Returns the answer's
+    /// id.
+    #[allow(clippy::too_many_arguments)]
+    fn timed_settle(
+        &self,
+        what: &str,
+        need: &Need,
+        option: &str,
+        meaning: &str,
+        open_before: usize,
+        bound: Duration,
+        out: Out,
+    ) -> String {
+        assert_eq!(out.code, 0, "{what}\n{}\n{}", out.stdout, out.stderr);
+        assert!(
+            out.stdout.len() <= MAX_STDOUT,
+            "{what} printed {} bytes",
+            out.stdout.len()
+        );
+        let v = out.json();
+        assert!(v.is_object(), "{what} printed no JSON object: {v}");
+        assert_eq!(v["option"], option, "{what}: {v}");
+        assert_eq!(v["meaning"], meaning, "{what}: {v}");
+        let needs = self.raised(&need.session);
+        let entry = needs
+            .iter()
+            .find(|n| n["identity"] == need.identity.as_str())
+            .unwrap_or_else(|| panic!("{what}: {} not raised in {needs:?}", need.identity));
+        assert_eq!(entry["state"], "settled", "{what}: {entry}");
+        assert_eq!(entry["option"], option, "{what}: {entry}");
+        assert_eq!(entry["meaning"], meaning, "{what}: {entry}");
+        let open_after = needs.iter().filter(|n| n["state"] == "open").count();
+        assert_eq!(open_after + 1, open_before, "{what}: open count");
+        timed_within(what, out.took, bound);
+        v["id"].as_str().unwrap().to_string()
+    }
+
     /// One hierarchy of ten sessions: a top coordinator `t<h>` dispatching
     /// `m<h>-<c>`, each dispatching `w<h>-<c>`, each dispatching `l<h>-<c>`.
     /// Two open questions and at least one answered one.
@@ -442,9 +647,14 @@ fn count(v: &Value, key: &str) -> usize {
 
 /// Print an operation's time, and hold it to the bound on a release build.
 fn timed(what: &str, took: Duration) {
+    timed_within(what, took, BOUND);
+}
+
+/// Print an operation's time, and hold it to `bound` on a release build.
+fn timed_within(what: &str, took: Duration, bound: Duration) {
     println!("questions cost: {what}: {took:?}");
     if RELEASE {
-        assert!(took < BOUND, "{what} took {took:?}");
+        assert!(took < bound, "{what} took {took:?}, over {bound:?}");
     }
 }
 
@@ -604,6 +814,35 @@ fn the_questions_reads_answer_within_their_bounds_on_a_large_store() {
     );
     drop(s3);
 
+    // Settling a need on the large store: a program-route answer, then the
+    // raiser's own settle by option of a need with the same label, citing
+    // that answer as its basis.
+    let raiser = "l5-2";
+    let answered = store.raise_need(raiser, "large-program", "large");
+    let settled = store.raise_need(raiser, "large-settle", "large");
+    let before = store.open_raised(raiser);
+    let out = store.program(&answered, "yes");
+    let basis = store.timed_settle(
+        "local program-route answer on the 1,000-session store",
+        &answered,
+        "yes",
+        "confirmed",
+        before,
+        BOUND,
+        out,
+    );
+    let before = store.open_raised(raiser);
+    let out = store.settle_option(&settled, &format!("{raiser}:{basis}"), "no");
+    store.timed_settle(
+        "local settle by option on the 1,000-session store",
+        &settled,
+        "no",
+        "declined",
+        before,
+        BOUND,
+        out,
+    );
+
     // The terminal tick of a session holding an open question keeps it.
     let holder = "l1-0";
     let out = store.ok(&["next", holder, "--with-data", r#"{"go":"go"}"#]);
@@ -639,6 +878,159 @@ fn the_questions_reads_answer_within_their_bounds_on_a_large_store() {
     timed("terminal tick of a lone session with no question", out.took);
     let left = session_names(&store.sessions());
     assert_eq!(left.len(), HIERARCHIES * 10, "{left:?}");
+
+    store.tmp.close().unwrap();
+}
+
+/// The 100-session store's sessions: `<t>`, `<t>-m<m>` and `<t>-m<m>-l<l>`
+/// for each tree, parents before children, with the session that
+/// dispatched each.
+fn small_sessions() -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for t in TREES {
+        out.push((t.to_string(), None));
+        for m in 0..MIDS {
+            let mid = format!("{t}-m{m}");
+            out.push((mid.clone(), Some(t.to_string())));
+            for l in 0..LEAVES {
+                out.push((format!("{mid}-l{l}"), Some(mid.clone())));
+            }
+        }
+    }
+    out
+}
+
+/// Build the 100-session store: both trees, then [`OPEN_NEEDS`] open needs
+/// to the owner spread round robin over the sessions other than the roots.
+/// Need `k` is labelled `n<k mod OPEN_NEEDS/2>`, so each label is on two
+/// needs: `k` and `k + OPEN_NEEDS/2`. Returns the needs by `k`.
+fn build_small(store: &Store) -> Vec<Need> {
+    let sessions = small_sessions();
+    // Roots first, then mids, then leaves, so a parent exists before its
+    // children; each level in parallel.
+    for depth in 0..3 {
+        let level: Vec<&(String, Option<String>)> = sessions
+            .iter()
+            .filter(|(name, _)| name.matches('-').count() == depth)
+            .collect();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let level = &level;
+                s.spawn(move || {
+                    for (name, parent) in level.iter().skip(t).step_by(THREADS) {
+                        store.init(name, parent.as_deref());
+                    }
+                });
+            }
+        });
+    }
+    let raisers: Vec<&str> = sessions
+        .iter()
+        .filter(|(_, parent)| parent.is_some())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let half = OPEN_NEEDS / 2;
+    let mut needs: Vec<(usize, Need)> = Vec::new();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let raisers = &raisers;
+                s.spawn(move || {
+                    // One thread owns each raiser, so no session is written
+                    // by two threads at once.
+                    (0..OPEN_NEEDS)
+                        .filter(|k| (k % raisers.len()) % THREADS == t)
+                        .map(|k| {
+                            let raiser = raisers[k % raisers.len()];
+                            let label = format!("n{}", k % half);
+                            (k, store.raise_need(raiser, &format!("q{k}"), &label))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            needs.extend(handle.join().unwrap());
+        }
+    });
+    needs.sort_by_key(|(k, _)| *k);
+    needs.into_iter().map(|(_, n)| n).collect()
+}
+
+#[test]
+fn settling_a_need_answers_within_its_bound_on_two_trees() {
+    let store = Store::new();
+
+    let started = Instant::now();
+    let needs = build_small(&store);
+    let sessions = session_count(&store.sessions());
+    println!(
+        "questions cost: generated {sessions} sessions in two trees, {} open needs, in {:?}",
+        needs.len(),
+        started.elapsed()
+    );
+    assert_eq!(sessions, TREES.len() * (1 + MIDS * (1 + LEAVES)));
+    assert_eq!(needs.len(), OPEN_NEEDS);
+    let open: usize = TREES
+        .iter()
+        .map(|t| {
+            let v = store
+                .ok(&["decisions", "open", "--person", "owner", "--at", t])
+                .json();
+            count(&v, "items")
+        })
+        .sum();
+    assert_eq!(open, OPEN_NEEDS);
+
+    // A first run of a freshly built binary can pay for the OS checking
+    // it, which isn't the operation's cost.
+    store.ok(&["version"]);
+
+    // Three program-route answers in a row, to needs 0, 1 and 2.
+    let half = OPEN_NEEDS / 2;
+    let mut bases = Vec::new();
+    for (i, need) in needs.iter().take(SETTLE_RUNS).enumerate() {
+        let before = store.open_raised(&need.session);
+        let out = store.program(need, "yes");
+        let id = store.timed_settle(
+            &format!("local program-route answer {i} on the 100-session store"),
+            need,
+            "yes",
+            "confirmed",
+            before,
+            SETTLE_BOUND,
+            out,
+        );
+        bases.push(format!("{}:{id}", need.session));
+    }
+
+    // Three settles by option in a row, of needs half, half + 1 and
+    // half + 2, each citing the program answer to the need with its label.
+    for (i, basis) in bases.iter().enumerate() {
+        let need = &needs[half + i];
+        let before = store.open_raised(&need.session);
+        let out = store.settle_option(need, basis, "no");
+        store.timed_settle(
+            &format!("local settle by option {i} on the 100-session store"),
+            need,
+            "no",
+            "declined",
+            before,
+            SETTLE_BOUND,
+            out,
+        );
+    }
+
+    let open: usize = TREES
+        .iter()
+        .map(|t| {
+            let v = store
+                .ok(&["decisions", "open", "--person", "owner", "--at", t])
+                .json();
+            count(&v, "items")
+        })
+        .sum();
+    assert_eq!(open, OPEN_NEEDS - 2 * SETTLE_RUNS);
 
     store.tmp.close().unwrap();
 }

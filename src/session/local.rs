@@ -148,34 +148,6 @@ impl LocalBackend {
         Ok(commit)
     }
 
-    /// Close `id`'s log as a replaced run with [`persistence::append_close`],
-    /// under `id`'s manifest lock and then its append lock, each waited for
-    /// at most `wait`, in the order a decision writer takes them. The
-    /// after-commit steps run once per event written, after both locks are
-    /// released. A manifest lock still held once `wait` has passed is
-    /// [`persistence::CloseOutcome::Unavailable`], with nothing written.
-    pub(crate) fn append_close(
-        &self,
-        id: &str,
-        close: &persistence::Close,
-        timestamp: &str,
-        wait: std::time::Duration,
-    ) -> anyhow::Result<persistence::CloseOutcome> {
-        let path = self.state_path(id);
-        let locked = self.with_manifest_lock_within(id, wait, || {
-            persistence::append_close(&path, close, timestamp, wait)
-        })?;
-        let Some(outcome) = locked else {
-            return Ok(persistence::CloseOutcome::Unavailable);
-        };
-        if let persistence::CloseOutcome::Closed { commits, .. } = &outcome {
-            for (payload, commit) in commits {
-                self.after_commit(id, payload, commit);
-            }
-        }
-        Ok(outcome)
-    }
-
     /// [`SessionBackend::add_context_locked`] with the wait for `id`'s
     /// manifest lock and then its append lock bounded by `wait` in all.
     ///
@@ -255,6 +227,7 @@ impl SessionBackend for LocalBackend {
         let dir = self.base_dir.join(id);
         if dir.exists() {
             crate::telemetry::before_session_removal(&dir);
+            crate::session::id_check::forget_id(&dir.join(state_file_name(id)));
             fs::remove_dir_all(&dir)?;
         }
         Ok(())
@@ -401,14 +374,14 @@ impl SessionBackend for LocalBackend {
     fn read_events(&self, id: &str) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {
         let path = self.base_dir.join(id).join(state_file_name(id));
         let read = persistence::read_events(&path)?;
-        note_epoch_read(&path, &read.0);
+        note_id_read(&path, &read.0);
         Ok(read)
     }
 
     fn read_header(&self, id: &str) -> anyhow::Result<StateFileHeader> {
         let path = self.base_dir.join(id).join(state_file_name(id));
         let header = persistence::read_header(&path)?;
-        note_epoch_read(&path, &header);
+        note_id_read(&path, &header);
         Ok(header)
     }
 
@@ -494,6 +467,10 @@ impl SessionBackend for LocalBackend {
 
         match atomic_create_rename(&tmp_path, &target) {
             Ok(()) => {
+                // This process made the session, so the id it writes to
+                // under this name is the new one, whatever an earlier
+                // session of the name it read and removed carried.
+                crate::session::id_check::created_id(&target, &header.session_id);
                 // The lock every tick of the session holds shared, created
                 // empty now so a tick never has to add it to the session's
                 // directory. Only after the state file landed: an init that
@@ -1074,9 +1051,8 @@ impl LocalBackend {
         // creates the ctx directory it lives in), then the key's lock, the
         // content file and the manifest entry.
         self.with_manifest_lock(session, || {
-            // A whole-binding move's fence, asked under the lock every
-            // context write takes and before the content file.
-            crate::session::fence_state::check_log(session, &self.state_path(session))?;
+            // A replace in between leaves another session's log here.
+            crate::session::id_check::check_id_log(session, &self.state_path(session))?;
             // Parent dirs for hierarchical keys.
             if let Some(parent) = content_path.parent() {
                 fs::create_dir_all(parent)
@@ -1179,7 +1155,7 @@ impl ContextStore for LocalBackend {
         // The manifest lock first, as every context write takes it, then
         // the content file, the per-key lock file and the manifest entry.
         self.with_manifest_lock(session, || {
-            crate::session::fence_state::check_log(session, &self.state_path(session))?;
+            crate::session::id_check::check_id_log(session, &self.state_path(session))?;
             if content_path.exists() {
                 fs::remove_file(&content_path).with_context(|| {
                     format!("failed to remove content file: {}", content_path.display())
@@ -1345,12 +1321,10 @@ impl ManifestLock {
     }
 }
 
-/// Record `header`'s rebind epoch as the one this process read of the log
-/// at `path`, for the whole-binding fence (`crate::session::fence_state`).
-/// Only the first read of a log counts.
-fn note_epoch_read(path: &Path, header: &StateFileHeader) {
-    let epoch = header.origin.as_ref().map_or(0, |o| o.anchor_epoch);
-    crate::session::fence_state::note_read(path, epoch);
+/// Record `header`'s session id as the one this process first read of the
+/// log at `path` (`crate::session::id_check`). Only the first read counts.
+fn note_id_read(path: &Path, header: &StateFileHeader) {
+    crate::session::id_check::note_id(path, &header.session_id);
 }
 
 /// Derive a repo-id from a working directory path.
@@ -1593,7 +1567,7 @@ fn migrate_if_needed(base: &Path) {
     if quarantined_count > 0 {
         eprintln!(
             "koto: {} session(s) were moved aside as name collisions and are not listed; \
-             run `koto session recover` to see them and `koto session recover --apply` to restore them",
+             run `koto session recover` to see them",
             quarantined_count
         );
     }
@@ -1905,6 +1879,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -1949,6 +1925,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -2547,6 +2525,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -2657,6 +2637,8 @@ mod tests {
                     agent_config: None,
                     kind: None,
                     holds_recorded: None,
+                    absorbed: Vec::new(),
+                    root: None,
                     root_session_id: None,
                     parent_session_id: None,
                     respawn_generation: None,
@@ -3187,6 +3169,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -3368,6 +3352,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -3532,16 +3518,11 @@ mod tests {
         assert_eq!(ids, vec!["conflict".to_string()]);
     }
 
-    /// koto#193's actual defect, end to end: a session whose name was taken
-    /// at the flat level had no way back into the session list, on any
-    /// number of invocations. Migration strands it here, and recovery is
-    /// what returns it.
-    ///
-    /// The two halves have to be tested together. Quarantine on its own
-    /// looks correct -- nothing is deleted -- while leaving the session
-    /// exactly as unreachable as the skip it replaced.
+    /// A session whose name was taken at the flat level is set aside by the
+    /// migration, not lost: `koto session recover` finds it in the
+    /// quarantine with the name it would answer to.
     #[test]
-    fn a_quarantined_session_is_reachable_again_after_recovery() {
+    fn a_quarantined_session_is_found_by_the_recover_report() {
         use crate::session::recover;
 
         let tmp = TempDir::new().unwrap();
@@ -3566,34 +3547,15 @@ mod tests {
             "the migration cannot list both, which is the condition being recovered from"
         );
 
+        // `koto session recover` reports it, under the name it would answer
+        // to, and moves nothing.
         let quarantined = recover::scan(tmp.path());
         assert_eq!(quarantined.len(), 1);
-        for entry in &quarantined {
-            let outcome = recover::recover_one(tmp.path(), entry);
-            assert!(
-                matches!(outcome, recover::Outcome::Recovered { .. }),
-                "{outcome:?}"
-            );
-        }
-
-        let after_recovery: Vec<String> =
-            backend.list().unwrap().into_iter().map(|s| s.id).collect();
         assert_eq!(
-            after_recovery,
-            vec!["deploy".to_string(), "rabcdef1234567890-deploy".to_string()],
-            "both sessions must be listable once recovery has run"
+            quarantined[0].proposed_id().as_deref(),
+            Some("rabcdef1234567890-deploy")
         );
-
-        // The recovered one is the old-layout copy, not a second view of the
-        // session that won the flat name.
-        let recovered = backend
-            .list()
-            .unwrap()
-            .into_iter()
-            .find(|s| s.id == "rabcdef1234567890-deploy")
-            .unwrap();
-        assert_eq!(recovered.created_at, "2025-06-01T00:00:00Z");
-        assert!(backend.exists("rabcdef1234567890-deploy"));
+        assert!(quarantined[0].path.exists());
     }
 
     /// Every path under `root`, relative and sorted, for comparing a

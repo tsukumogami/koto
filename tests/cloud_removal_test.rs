@@ -9,7 +9,7 @@
 //! and a last tick reports the session retained. `koto init` and
 //! `koto session start` refuse with `session_lookup_failed` when the
 //! existence check can't finish, instead of reading it as "absent".
-//! `koto session resolve --keep remote`, `koto session rebind` and the
+//! `koto session resolve --keep remote`, `koto session update --execution-dir` and the
 //! rename a `koto rewind` makes name the objects they couldn't move.
 //!
 //! Every command starts from a disposable `HOME` and workspace with every
@@ -485,7 +485,20 @@ fn session_start_refuses_when_the_existence_check_cant_finish() {
     f.init("parent");
     let before = f.bucket_under(&f.session_prefix("kid"));
     fail_lookup(&f, "kid");
-    let out = f.koto(&["session", "start", "kid", "--parent", "parent"]);
+    let out = f.koto(&[
+        "session",
+        "start",
+        "kid",
+        "--parent",
+        "parent",
+        "--needs-agent",
+        "--role",
+        "worker",
+        "--template",
+        "work-on",
+        "--inputs",
+        "{}",
+    ]);
     let object = assert_refused(&out, "session_lookup_failed");
     assert!(object["reason"].is_string(), "{object}");
     assert!(
@@ -788,7 +801,7 @@ fn prune_in_the_first_workspace_leaves_a_same_host_import_alone() {
 }
 
 // ---------------------------------------------------------------------------
-// resolve, rebind and the rename a rewind makes
+// resolve, a directory change and the rename a rewind makes
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -818,8 +831,8 @@ fn resolve_keep_remote_with_one_fetch_failing_names_it() {
     );
 }
 
-/// Writes `marker.txt` where the tick runs; used for a session a rebind
-/// moves.
+/// Writes `marker.txt` where the tick runs; used for a session whose
+/// directory changes.
 const MARKER_TEMPLATE: &str = r#"---
 name: marker
 version: "1.0"
@@ -845,7 +858,7 @@ Done.
 "#;
 
 #[test]
-fn rebind_with_one_write_failing_names_it() {
+fn a_directory_change_whose_push_fails_is_owed_to_the_session_s_own_copy() {
     use migration_carrier::{Cloud, Host as CarrierHost, Run};
 
     fn koto_in(host: &CarrierHost, dir: &Path, args: &[&str]) -> Run {
@@ -904,8 +917,7 @@ fn rebind_with_one_write_failing_names_it() {
     let moved = std::fs::canonicalize(&moved).unwrap();
     migration_carrier::project_trust::trust(&host.home.join(".koto"), &moved);
 
-    // A session from before koto recorded its prefix: its home follows its
-    // anchor, so the rebind moves it to the new directory's prefix.
+    // A session from before koto recorded its prefix.
     let name = "wf";
     let template = root.path().join("marker.md");
     std::fs::write(&template, MARKER_TEMPLATE).unwrap();
@@ -936,21 +948,47 @@ fn rebind_with_one_write_failing_names_it() {
     add_in(&host, &old, name, "record/run", "current");
     add_in(&host, &old, name, "record/plan", "plan");
 
-    let moved_ctx = format!("{}/{name}/ctx/", prefix_of(&moved));
-    s3.fail("PUT", &format!("{moved_ctx}record/plan"), 500);
+    // The push of the session's own log fails. The change has finished on
+    // this host and the log is owed to the session's own copy; nothing goes
+    // under the new directory's prefix.
+    s3.fail("PUT", &state_key, 500);
     let run = koto_in(
         &host,
         &moved,
-        &["session", "rebind", name, "--to", moved.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            name,
+            "--execution-dir",
+            moved.to_str().unwrap(),
+        ],
     );
-    let names = run.json["owed"]
-        .as_array()
-        .is_some_and(|owed| owed.iter().any(|o| o["key"] == "record/plan"));
     assert!(
-        run.code == Some(3) && run.json["code"] == "push_owed" && names,
-        "expected exit 3 with one JSON object whose code is push_owed and whose owed names \
-         record/plan; got {}",
+        run.code == Some(3) && run.json["code"] == "push_owed",
+        "expected exit 3 with one JSON object whose code is push_owed; got {}",
         run.describe()
+    );
+    let header: Value = serde_json::from_str(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["execution_dir"], moved.to_str().unwrap());
+    assert_eq!(
+        header["origin"]["store"]["prefix"],
+        prefix_of(&old),
+        "the change records the prefix the session lives under"
+    );
+    let under_moved = format!("{}/{name}/", prefix_of(&moved));
+    let pointer = format!("{under_moved}koto/home");
+    assert!(
+        s3.keys()
+            .iter()
+            .all(|k| !k.starts_with(&under_moved) || *k == pointer),
+        "nothing but the home pointer goes under the new directory's prefix"
     );
 }
 

@@ -1,8 +1,8 @@
 //! What keeps a coordinator's finished session from `koto session prune`
 //! and `koto workspace prune`: never its `coordinate-` name, only what keeps
 //! any session, a pin, a live member of its hierarchy, or a later session
-//! continuing it (`koto session link --continues`, or `koto init
-//! --continues`), which the entry names. Every case runs twice through the
+//! continuing it (`koto init --continues --supersede`), which the entry
+//! names. Every case runs twice through the
 //! real binary, on the local backend and on the cloud backend over the
 //! in-process stand-in bucket (`support/fake_s3.rs`).
 //!
@@ -405,7 +405,10 @@ fn a_running_successor_keeps_its_predecessor_until_it_finishes(cloud: bool) {
     let s = Store::new(cloud);
     s.init("coordinate-v1", &[]);
     s.done("coordinate-v1");
-    s.init("coordinate-v2", &["--continues", "coordinate-v1"]);
+    s.init(
+        "coordinate-v2",
+        &["--continues", "coordinate-v1", "--supersede"],
+    );
     settle();
     let dirs = s.assert_scratch_sessions(&["coordinate-v1", "coordinate-v2"]);
 

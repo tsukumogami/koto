@@ -20,10 +20,6 @@ mod append;
 
 #[cfg(debug_assertions)]
 pub(crate) use append::held_state_locks;
-pub(crate) use append::{
-    append_close, append_event_tracked, append_event_tracked_held, close_payloads,
-    hold_log_lock_blocking, refuse_if_rebound, Close, CloseOutcome, CommitInfo, REPLACE_FAULT_ENV,
-};
 pub use append::{
     append_event, append_event_idempotent, append_event_idempotent_in, append_event_in,
     append_header, append_header_line, append_supersede_fence, fsync_wake_preconditions,
@@ -31,6 +27,9 @@ pub use append::{
     state_log_busy, with_held_log_lock, with_log_replace_lock, AppendOutcome, FenceOutcome,
     HeldLogLock, SessionSupersededError, StateLogBusy, APPEND_LOCK_FILE, FENCE_LOCK_WAIT,
     LOG_REPLACE_LOCK_WAIT,
+};
+pub(crate) use append::{
+    append_event_tracked, append_event_tracked_held, hold_log_lock_blocking, CommitInfo,
 };
 #[cfg(all(test, unix))]
 pub(crate) use append::{hold_append_lock, hold_append_lock_for};
@@ -82,6 +81,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
         }
@@ -1171,6 +1172,10 @@ mod tests {
             },
             at: "2026-01-01T00:00:00Z".to_string(),
             replaced: false,
+            place: None,
+            root: None,
+            attempt: None,
+            package: None,
         }
     }
 
@@ -1266,12 +1271,12 @@ mod tests {
         );
         assert_eq!(
             append_supersede_fence(&path, &fence("t", "id-t"), ts, FENCE_LOCK_WAIT).unwrap(),
-            FenceOutcome::SupersededByOther(fence("s", "id-s"))
+            FenceOutcome::SupersededByOther(Box::new(fence("s", "id-s")))
         );
         // Same name, another session id: another session, not a re-run.
         assert_eq!(
             append_supersede_fence(&path, &fence("s", "id-other"), ts, FENCE_LOCK_WAIT).unwrap(),
-            FenceOutcome::SupersededByOther(fence("s", "id-s"))
+            FenceOutcome::SupersededByOther(Box::new(fence("s", "id-s")))
         );
         assert_eq!(std::fs::read(&path).unwrap(), after_first);
 
@@ -1334,67 +1339,5 @@ mod tests {
             .unwrap(),
             FenceOutcome::Fenced { .. }
         ));
-    }
-
-    /// Give the log at `path` the header a whole move from `old` to `new`
-    /// leaves: `new` the anchor, `old` retired, `whole_epoch` set.
-    fn whole_fenced(path: &Path, old: &Path, new: &Path) {
-        let content = std::fs::read_to_string(path).unwrap();
-        let (first, rest) = content.split_once('\n').unwrap();
-        let mut header: serde_json::Value = serde_json::from_str(first).unwrap();
-        header["execution_dir"] = serde_json::json!(new);
-        header["origin"] = serde_json::json!({
-            "anchor": new,
-            "store": {"kind": "local", "base": path.parent().unwrap().parent().unwrap()},
-            "anchor_epoch": 1,
-            "whole_epoch": 1,
-            "retired_anchors": [old],
-        });
-        std::fs::write(path, format!("{header}\n{rest}")).unwrap();
-    }
-
-    /// The wake pass appends `requester_woken` to its own log by path, with
-    /// no backend in between (`crate::engine::wake`). The fence a whole move
-    /// puts up refuses it all the same from under the retired anchor, and
-    /// lets it through from the current one.
-    #[test]
-    fn the_wake_pass_append_is_refused_from_under_a_retired_anchor() {
-        let dir = TempDir::new().unwrap();
-        let path = fenceable_log(dir.path());
-        let old = dir.path().join("ws").join("old");
-        let new = dir.path().join("ws").join("new");
-        whole_fenced(&path, &old, &new);
-        let before = std::fs::read(&path).unwrap();
-
-        let mut fields: HashMap<String, serde_json::Value> = HashMap::new();
-        fields.insert("kind".into(), serde_json::json!("RequesterWoken"));
-        fields.insert("child_session_ids".into(), serde_json::json!(["p.a"]));
-        fields.insert("child_dispatch_epochs".into(), serde_json::json!([0]));
-        fields.insert("requested_by".into(), serde_json::json!("p"));
-        let woken = EventPayload::EvidenceSubmitted {
-            state: "request_store.wake".to_string(),
-            fields,
-            submitter_cwd: None,
-            source: None,
-            exported_fields: None,
-        };
-
-        let err = crate::session::fence_state::with_cwd(&old.join("sub"), || {
-            append_event(&path, &woken, "2026-01-01T00:00:01Z")
-        })
-        .unwrap_err();
-        assert!(
-            err.chain()
-                .any(|c| c.is::<crate::session::rebind_fence::SessionRebound>()),
-            "{err:#}"
-        );
-        assert!(err.to_string().contains("session_rebound"), "{err:#}");
-        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
-
-        let seq = crate::session::fence_state::with_cwd(&new, || {
-            append_event(&path, &woken, "2026-01-01T00:00:01Z")
-        })
-        .unwrap();
-        assert_eq!(seq, 2);
     }
 }

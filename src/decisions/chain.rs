@@ -642,7 +642,7 @@ fn taken_over_chains(local: &crate::session::local::LocalBackend, sessions: &[St
         use crate::session::inventory::{inspect, SessionStatus};
         matches!(
             inspect(local.base_dir(), s, &mut templates).status,
-            SessionStatus::Terminal | SessionStatus::Cancelled
+            SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced
         )
     };
     let mut once: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -875,6 +875,10 @@ mod tests {
             actor: SupersedeActor::default(),
             at: "2026-01-01T00:00:00Z".to_string(),
             replaced,
+            place: None,
+            root: None,
+            attempt: None,
+            package: None,
         };
         crate::engine::persistence::append_supersede_fence(
             &path,

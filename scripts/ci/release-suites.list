@@ -77,10 +77,15 @@ session-list | pr,push | * | - | bash scripts/ci/session-list-build-checks.sh "$
 # judgment within 10. Beside it, the hierarchy read's own bound: beside
 # 10,000 unrelated sessions holding decisions, `koto session hierarchy`
 # opens none of their decision bodies and answers within 2.5 seconds. The
-# questions cost test runs after them, as before, and the needs reads' cost
-# test last: on two unrelated 50-session trees holding 200 open needs each,
-# `koto decisions open --person owner --at <root>` (three runs) and
-# `koto decisions raised` each answer within 2 seconds.
+# questions cost test runs after them, as before; beside its reads it bounds
+# settling a need: a program-route answer (`--program`) and the raiser's
+# settle by option (`--outcome settled --option`) each answer within 5
+# seconds on its 1,000-session store, and three of each in a row within 2
+# seconds each on 100 sessions in two trees holding 200 open needs. The
+# needs reads' cost test runs last: on two unrelated 50-session trees
+# holding 200 open needs each, `koto decisions open --person owner --at
+# <root>` (three runs) and `koto decisions raised` each answer within 2
+# seconds.
 retention-cost | pr,push | * | alone | cargo test --locked --release --test retention_cost -- --nocapture && cargo test --locked --release --test hierarchy_cost -- --nocapture && cargo test --locked --release --test questions_cost -- --nocapture && cargo test --locked --release --test needs_cost -- --nocapture
 
 # The attempts read's cost bound: on a generated store of 1,000 sessions in

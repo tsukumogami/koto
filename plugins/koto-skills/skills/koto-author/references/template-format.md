@@ -1321,7 +1321,7 @@ Declared values are read live on each tick and never written to the session, so 
 
 **Every declared value is treated as a credential.** koto can't tell a token from a hostname, so any `pass_env:` value 8 bytes or longer that reaches a command is replaced with `[REDACTED:<NAME>]` in that command's output before the response, the session log or a finding sees it. A `capture_stdout_as` whose output holds one is refused with `capture_error.case: "redacted"`, naming the variable and never the value. So don't declare a variable whose value you need a command to print back or capture; pass it through a template variable instead if it isn't secret. A value under 8 bytes is never matched. A template that declares nothing compiles to the same hash as before the field existed. A command can still set variables for itself (`GIT_DIR=/srv/mirror.git git log -1`).
 
-Author with two more facts in mind. `PATH` is recorded without its empty and relative entries (`.`, `node_modules/.bin`), so a command that relied on one must spell the path, such as `./node_modules/.bin/eslint`. And the record outlives the shell that made it: a tool that moves off the recorded `PATH` fails until the session is replaced, and koto's response says so when it happens. Only a takeover records new values, `koto session rebind <name> --whole`, run by an agent session picking up a run another one drove; don't design a template around it. A caller's per-run toolchain or job cap doesn't belong in `pass_env:`: the caller passes it on the tick, with `koto next --tick-env` (only `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN`) and `--tick-path`, which reach only the commands that tick starts. For the full picture, including `koto init --legacy-environment` (this release only) and what the fixed environment does and doesn't protect against, see [What a command's environment is](../../../../../docs/guides/default-action-authoring.md#what-a-commands-environment-is).
+Author with two more facts in mind. `PATH` is recorded without its empty and relative entries (`.`, `node_modules/.bin`), so a command that relied on one must spell the path, such as `./node_modules/.bin/eslint`. And the record outlives the shell that made it: a tool that moves off the recorded `PATH` fails until the session is replaced, and koto's response says so when it happens. No command records new values on a running session. A caller's per-run toolchain or job cap doesn't belong in `pass_env:`: the caller passes it on the tick, with `koto next --tick-env` (only `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN`) and `--tick-path`, which reach only the commands that tick starts. For the full picture, including `koto init --legacy-environment` (this release only) and what the fixed environment does and doesn't protect against, see [What a command's environment is](../../../../../docs/guides/default-action-authoring.md#what-a-commands-environment-is).
 
 ### `review_vocabulary:` — seats and sections a review may record
 
@@ -1498,6 +1498,73 @@ reserved `koto/` area (a first component of `koto`, in any case), no
 duplicates, not
 on a terminal state, not an empty list, and not a key any transition writes
 through `context_assignments`.
+
+### `wait` — what the session waits on while it sits in a state
+
+A state where the session stops on something outside it (CI on a pull
+request, child sessions, an owner's answer) can say so with `wait:`. koto
+records the wait itself, so the agent doesn't have to run `koto wait set` from
+the directive:
+
+```yaml
+states:
+  await_ci:
+    wait:
+      - kind: checks
+        ref: "{{PR_URL}}"
+        checks: [build, test]
+        signal: { kind: watcher, name: ci-relay }
+      - kind: task
+        task: "context:ci_task.id"
+  await_children:
+    wait:
+      - kind: session
+        children: true
+```
+
+Each item takes the fields `koto wait set --items` takes: `kind` (`checks`,
+`session`, `need`, `event`, `time`, `task` or `next-instruction`), the
+kind's target (`ref` and `checks`, `sessions`, `needs`, `event`, `at`,
+`task`) and an optional `signal`. Two things are template-only. A string
+target can carry `{{VAR}}`, resolved from the session's variables, or be
+`context:<key>` as the whole value, read from the context store with trailing
+newlines trimmed. And a `session` item can say `children: true` in place of
+`sessions`, which resolves to every session whose parent is this one, at the
+time of the tick.
+
+When koto records it: every `koto next` that ends in the state, after the
+tick's own writes (children it spawned included), records the state's wait as
+a `wait_recorded` event with `source: {state: <name>}`, and under
+`KOTO_ANCHOR` writes the harness pointer and raises the flag, as
+`koto wait set` does. A tick that only looks keeps a wait already in effect:
+the state's own with the same items, or one the agent declared with
+`koto wait set` since entering the state. A tick that submits evidence ends
+the agent's declared wait (evidence is activity) and records the state's in
+its place. Leaving the state, by a transition, `koto next --to` or
+`koto rewind`, ends the state's wait as `transition` before the move is
+written; reaching a terminal state ends whatever wait is in effect as
+`session-ended`. A tick that fails writes nothing. If a target can't be
+resolved (an unset context key, for one), koto records nothing for that tick
+and prints a warning on stderr; the workflow still moves. A `children: true`
+item with no children yet is left out, and a wait left with no items isn't
+recorded.
+
+Between ticks the state's wait behaves like a declared one. The agent's next
+tool call that isn't exempt ends it as `activity` (the koto plugin's tool-call
+hook does this; see koto-user's "Declaring what you're waiting on"), and the
+next `koto next` that ends in the state records it again. So write the
+state's directive for an agent that stops right after the tick that lands it
+there: work the directive asks for after that tick ends the wait. A `session`
+item, `children: true` included, also writes the links that make each named
+session's terminal tick ring the waiting session's wake file.
+
+Compile-time rules: not on a terminal state, not an empty list, no unknown
+field on an item, and each item must pass the same checks as
+`koto wait set` with references left unresolved (a known kind, its target
+present and well formed, `next-instruction` alone, `children` only on a
+`session` item, only as `true`, and never beside `sessions`). Every error
+names the state. A state without `wait:` compiles to exactly what it did
+before the field existed.
 
 ### `directive_rules` — rules a directive carries, recorded as telemetry
 

@@ -59,6 +59,9 @@ pub fn dropped_on_import(key: &str) -> bool {
         // The authority an agent session's start handed its anchor belongs
         // to that start on that host; a moved copy holds none (R25).
         || key == crate::session::anchor::AUTHORITY_KEY
+        // The mode record, leases and activity are this host's presence
+        // facts; another host's copy never replaces them.
+        || key == crate::session::anchor::MODE_KEY
         || key == CLOSE_RECORD_KEY
         || key == IMPORTED_FROM_KEY
         || key.starts_with(&link_key(LinkKind::Closes, ""))
@@ -170,7 +173,7 @@ impl ImportRelation<'_> {
         link_key(LinkKind::Continues, self.source)
     }
 
-    /// The relation's body, as `koto session link --continues` writes one
+    /// The relation's body, as `koto init --continues --supersede` writes one
     /// under the cloud backend.
     pub fn body(&self) -> Vec<u8> {
         let body = LinkBody {
@@ -350,6 +353,28 @@ impl Settlement<'_> {
                 None => settled.dropped.push(anchor.clone()),
             }
         }
+
+        // The path index learns of the copy's two lineage facts before they
+        // are written, under the shared index lock. The guard drops here,
+        // before the copy is visible, so a row that wasn't written leaves no
+        // log to touch; that is safe because a new copy has no witness, and
+        // the refresh that first witnesses it writes its lineage rows first.
+        let _index = crate::session::path_index::record_lineage(
+            self.local_base,
+            &[
+                crate::session::path_index::LineageRow::Import {
+                    copy: self.target.to_string(),
+                    from: self.from_session.to_string(),
+                    from_id: self.from_session_id.to_string(),
+                },
+                crate::session::path_index::LineageRow::Continues {
+                    holder: self.target.to_string(),
+                    peer: self.relation.source.to_string(),
+                    peer_id: Some(self.relation.source_session_id.to_string())
+                        .filter(|id| !id.is_empty()),
+                },
+            ],
+        );
 
         // Every import records what it copied, replacing anything the
         // source carried under the key.

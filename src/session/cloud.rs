@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::session::gated::GatedBucket;
 use anyhow::Context;
 use s3::creds::Credentials;
 use s3::error::S3Error;
@@ -311,7 +312,7 @@ const UNDECLARED_LOOKUP_REMEDY: &str = ". This bucket's name index isn't declare
 /// [`LOOKUP_REQUEST_TIMEOUT`]. It is rust-s3's own
 /// default, set here so a crate upgrade can't move it under
 /// [`list_retrying`]'s retry policy.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long koto waits for each ask of a lookup ([`CloudBackend::held_elsewhere`]):
 /// the own-prefix probe, the index listing, the declaration read, the
@@ -474,7 +475,7 @@ impl std::error::Error for CopyNotOwn {}
 /// when multiple operations happen within a short window.
 pub struct CloudBackend {
     local: LocalBackend,
-    bucket: Box<Bucket>,
+    bucket: GatedBucket,
     prefix: String,
     manifest_cache: ManifestCache,
     /// Per-process answers of [`CloudBackend::check_not_migrated`], by
@@ -503,10 +504,6 @@ pub struct CloudBackend {
     /// whether the backend only reads. Boxed for the same reason as
     /// `local_migration_checks`.
     probes: Box<Probes>,
-    /// The rebind epoch (`origin.anchor_epoch`) this process last read of
-    /// each session, which [`CloudBackend::check_fence`] holds its writes to
-    /// (koto#477). Boxed for the same reason as `local_migration_checks`.
-    epochs_read: Box<Mutex<HashMap<String, u64>>>,
 }
 
 /// One probe answer: the listing, and whether it was another koto
@@ -552,11 +549,12 @@ struct Probes {
     /// pull rewrites the stamp to the located prefix, which changes the
     /// candidates but not where the copy is.
     located: Mutex<HashMap<String, Result<Home, Unlocated>>>,
-    /// The prefix of the directory a whole rebind is moving a session to,
-    /// by session id ([`CloudBackend::pin_moved_home`]). Once the move's
-    /// header names that directory, it is the session's home for the rest
-    /// of the process, ahead of [`Probes::located`] and the listings.
-    moved_home: Mutex<HashMap<String, String>>,
+    /// [`CloudBackend::follow_home_pointer`]'s answers, by session id: the
+    /// home a pointer under this directory's prefix named, once the copy
+    /// there was confirmed to carry the pointer's `session_id`. Kept for the
+    /// process, so the reads that follow the lookup, before the session has
+    /// a local copy, go to that home.
+    pointed: Mutex<HashMap<String, Home>>,
     /// The session whose writes `koto init --supersede`'s carry holds for
     /// one push ([`CloudBackend::defer_writes_to`]). Kept here, in the box,
     /// for the same reason.
@@ -610,10 +608,10 @@ impl CloudBackend {
     /// fixture can stand up a cloud backend pointed at an unreachable
     /// endpoint without duplicating internal plumbing.
     #[doc(hidden)]
-    pub fn with_parts(local: LocalBackend, bucket: Box<Bucket>, prefix: String) -> Self {
+    pub fn with_parts(local: LocalBackend, bucket: impl Into<GatedBucket>, prefix: String) -> Self {
         Self {
             local,
-            bucket,
+            bucket: bucket.into(),
             prefix,
             manifest_cache: ManifestCache::new(),
             migration_checks: Mutex::new(HashMap::new()),
@@ -627,12 +625,11 @@ impl CloudBackend {
                 walk: Mutex::default(),
                 homes: Mutex::default(),
                 located: Mutex::default(),
-                moved_home: Mutex::default(),
+                pointed: Mutex::default(),
                 deferred_to: Mutex::default(),
                 entries_refused: Mutex::default(),
                 limits: LookupLimits::probe(),
             }),
-            epochs_read: Box::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -956,7 +953,7 @@ impl CloudBackend {
 
     /// The bucket this backend reads, for a reader of another prefix in it
     /// ([`workspace_read::WorkspaceReader::for_migrated_source`]).
-    pub(crate) fn bucket_handle(&self) -> Box<Bucket> {
+    pub(crate) fn bucket_handle(&self) -> GatedBucket {
         self.bucket.clone()
     }
 
@@ -1059,7 +1056,7 @@ impl CloudBackend {
                     )
                 }
             };
-            let bucket = bucket.as_ref();
+            let bucket = &bucket;
             let probe = match self.located_probe(id, run, bucket) {
                 Ok(LocatedProbe::Answered(probe)) => probe,
                 Ok(LocatedProbe::Unreachable(e)) => {
@@ -1109,6 +1106,19 @@ impl CloudBackend {
             };
             if probe.state_etag.is_some() {
                 return Ok(());
+            }
+            // The session was set to run in a directory with this prefix:
+            // the pointer names its home, whose copy is then read as any
+            // home that isn't this directory's.
+            if probe.pointer {
+                if let Some(home) = self.follow_home_pointer(id, run, bucket)? {
+                    self.check_not_migrated(id)?;
+                    return if pull {
+                        self.sync_pull_state(id)
+                    } else {
+                        self.confirm_home_copy(id, &home)
+                    };
+                }
             }
             let mut index = LookupIndex::Unknown;
             return match self.held_elsewhere(id, run, bucket, &mut index) {
@@ -1231,7 +1241,7 @@ impl CloudBackend {
         &self,
         id: &str,
         run: LookupRun,
-        bucket: &Bucket,
+        bucket: &GatedBucket,
     ) -> anyhow::Result<LocatedProbe> {
         let listed = self.probe_with(id, true, |prefix| {
             lookup_list(run, bucket, &prefix, None).map_err(Unanswered::into_error)
@@ -1325,7 +1335,7 @@ impl CloudBackend {
         &self,
         id: &str,
         run: LookupRun,
-        bucket: &Bucket,
+        bucket: &GatedBucket,
         read_as: &mut LookupIndex,
     ) -> anyhow::Result<bool> {
         use crate::session::name_index::Memo;
@@ -1442,7 +1452,7 @@ impl CloudBackend {
     fn start_lookup(
         &self,
         run: LookupRun,
-        bucket: &Bucket,
+        bucket: &GatedBucket,
         id: &str,
         declaration: DeclarationAsk,
         top_level: bool,
@@ -1473,7 +1483,7 @@ impl CloudBackend {
     /// that lets lookups skip it.
     fn sweep(
         run: LookupRun,
-        bucket: &Bucket,
+        bucket: &GatedBucket,
         id: &str,
         top_level: &[String],
         confirmed_absent: &[String],
@@ -1527,11 +1537,25 @@ impl CloudBackend {
             own_workspace: true,
             via: HomeSource::Caller,
         };
+        let dir = self.local.session_dir(id);
+        let path = dir.join(state_file_name(id));
+        // A home a pointer led to holds until this host's copy records it:
+        // a read-only reader's scratch copy never does, and anyone else's
+        // first pull writes a header that records it.
+        if let Some(home) = self
+            .probes
+            .pointed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+        {
+            if self.probes.read_only || !path.exists() {
+                return Ok(home.clone());
+            }
+        }
         if self.probes.read_only {
             return Ok(caller());
         }
-        let dir = self.local.session_dir(id);
-        let path = dir.join(state_file_name(id));
         let identity = file_identity(&path);
         if let Some(identity) = identity {
             let homes = self.probes.homes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1604,41 +1628,6 @@ impl CloudBackend {
         }
     }
 
-    /// Take `prefix`, the prefix of the directory a whole rebind is moving
-    /// `id` to, as the home of `id` for the rest of this process, once its
-    /// header names that directory (koto#829).
-    ///
-    /// It applies only to a session that records no prefix. Its home
-    /// otherwise comes from the listings: after the move commits, its
-    /// anchor's prefix and the sync stamp's prefix can both hold a copy,
-    /// which [`CloudBackend::locate`] can't tell apart, and an answer cached
-    /// before the commit names the directory it moved from. The move knows
-    /// where the session now lives, so its writes after the commit go
-    /// there, as they do when the move runs from the target directory.
-    /// The pin answers only while the header names that directory. On a
-    /// fresh move the header names the old directory until the commit, so
-    /// the pin changes nothing before the move lands. On a run again whose
-    /// header already names the target, it also picks the key the owed
-    /// commit is written to: the target's prefix, the key a run from the
-    /// target directory uses.
-    pub fn pin_moved_home(&self, id: &str, prefix: &str) {
-        self.probes
-            .moved_home
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), prefix.to_string());
-    }
-
-    /// [`CloudBackend::home_prefix`] for a header naming `from` as its `execution_dir`, uncached.
-    pub(crate) fn home_prefix_from(&self, id: &str, from: &Path) -> Result<Home, Unlocated> {
-        let mut header: Option<serde_json::Value> = first_line(&self.local.state_path(id))
-            .and_then(|line| serde_json::from_str(line.trim()).ok());
-        if let Some(h) = header.as_mut().and_then(|h| h.as_object_mut()) {
-            h.insert("execution_dir".into(), from.to_string_lossy().into());
-        }
-        self.home_of_header(id, header, None, false)
-    }
-
     /// [`CloudBackend::home_prefix`]'s rule, applied to `header`.
     fn home_of_header(
         &self,
@@ -1686,23 +1675,6 @@ impl CloudBackend {
         } else {
             stamped.clone()
         };
-        // A whole rebind pinned where it moved the session: once the header
-        // names that directory, the session's home is there, as when the
-        // command runs in it, whatever the listings or an earlier answer say.
-        if let Some(pinned) = anchored.as_ref().filter(|anchored| {
-            self.probes
-                .moved_home
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(id)
-                .is_some_and(|pinned| pinned == *anchored)
-        }) {
-            return Ok(Home {
-                prefix: pinned.clone(),
-                own_workspace: true,
-                via: HomeSource::Caller,
-            });
-        }
         match own {
             Some(own) if own != self.prefix => {
                 let mut candidates: Vec<String> = anchored.into_iter().collect();
@@ -1847,6 +1819,172 @@ impl CloudBackend {
         }
     }
 
+    /// The home of session `id` and how it was found, confirmed against the
+    /// bucket before anything is read or written, as a command that names a
+    /// session does: [`CloudBackend::check_located_to_replace`], then
+    /// [`CloudBackend::home_prefix`]. A recorded prefix wins. With no local
+    /// copy, the session is found under this directory's prefix, or through
+    /// a home pointer there whose named copy carries the pointer's
+    /// `session_id` ([`CloudBackend::follow_home_pointer`]), or not at all.
+    /// A session that records no prefix is located among its candidates.
+    /// Nothing is pulled; every answer is kept for the process.
+    ///
+    /// Code that needs a session's one copy before it touches it, such as a
+    /// replacement of the session in its working tree, calls this rather
+    /// than repeat the steps.
+    pub fn lookup_home(&self, id: &str) -> anyhow::Result<Home> {
+        self.check_located_to_replace(id)?;
+        self.home_prefix(id).map_err(anyhow::Error::new)
+    }
+
+    /// Follow the home pointer under this directory's prefix for `id`, a
+    /// session with no local copy whose state this prefix doesn't hold,
+    /// within the lookup `run`, on the lookup's `bucket`.
+    ///
+    /// The pointer is read from the bucket, so it is checked before any key
+    /// is built from it: a pointer that doesn't parse, names no session id,
+    /// or names a home that isn't a workspace prefix, or this one, is
+    /// `Ok(None)`, and the lookup goes on as without one. The copy it names
+    /// is taken only when its header carries the pointer's `session_id`;
+    /// one that is missing or carries another is [`Unlocated`]
+    /// ([`UnlocatedReason::PointerMismatch`]), with nothing read. A read
+    /// that fails is `Err`. A home taken is kept for the process, and this
+    /// prefix's probe is dropped, so the reads that follow go to the home.
+    fn follow_home_pointer(
+        &self,
+        id: &str,
+        run: LookupRun,
+        bucket: &GatedBucket,
+    ) -> anyhow::Result<Option<Home>> {
+        let key = home_pointer_key(&self.prefix, id);
+        let Some(bytes) = lookup_get(run, bucket, &key, None)? else {
+            return Ok(None);
+        };
+        let Ok(pointer) = serde_json::from_slice::<HomePointer>(&bytes) else {
+            return Ok(None);
+        };
+        if !is_workspace_prefix(&pointer.home)
+            || pointer.home == self.prefix
+            || pointer.session_id.is_empty()
+        {
+            return Ok(None);
+        }
+        let state = format!("{}/{id}/{}", pointer.home, state_file_name(id));
+        let found = lookup_get(run, bucket, &state, Some(DELETE_HEADER_BYTES))?
+            .and_then(|header| header_session_id(&header))
+            .filter(|found| !found.is_empty());
+        if found.as_deref() != Some(pointer.session_id.as_str()) {
+            return Err(anyhow::Error::new(Unlocated {
+                session: id.to_string(),
+                reason: UnlocatedReason::PointerMismatch {
+                    prefix: pointer.home,
+                    expected: pointer.session_id,
+                    found,
+                },
+            }));
+        }
+        let home = Home {
+            prefix: pointer.home,
+            own_workspace: false,
+            via: HomeSource::Pointer,
+        };
+        self.probes
+            .pointed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), home.clone());
+        self.forget_probe(id);
+        Ok(Some(home))
+    }
+
+    /// PUT session `id`'s home pointer under `at`, the prefix of a directory
+    /// the session was set to run in, naming `home` and `session_id`
+    /// ([`HomePointer`]): a host running there with no copy of the session
+    /// finds it by name through it ([`CloudBackend::follow_home_pointer`]).
+    /// Fails unless the bucket confirms it. The key is built from checked
+    /// parts only.
+    pub(crate) fn put_home_pointer(
+        &self,
+        id: &str,
+        at: &str,
+        home: &str,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        use crate::session::validate::validate_session_id;
+
+        self.refuse_if_read_only("writing a home pointer")?;
+        anyhow::ensure!(
+            is_workspace_prefix(at)
+                && is_workspace_prefix(home)
+                && validate_session_id(id).is_ok()
+                && !session_id.is_empty(),
+            "the home pointer for '{id}' under '{at}' can't be built: a prefix or a name doesn't \
+             check out"
+        );
+        let body = serde_json::to_vec(&HomePointer {
+            home: home.to_string(),
+            session_id: session_id.to_string(),
+        })?;
+        let key = home_pointer_key(at, id);
+        self.bucket.put_object(&key, &body).map_err(|e| {
+            anyhow::anyhow!("PUT {key} failed: {}", without_url_userinfo(&e.to_string()))
+        })?;
+        Ok(())
+    }
+
+    /// Delete the home pointers this host's copy of `id` lists in its
+    /// header (`origin.pointers`), as [`CloudBackend::delete_home_pointers`]
+    /// does. A copy with no header, or a header listing none, deletes
+    /// nothing.
+    fn delete_local_header_pointers(&self, id: &str) -> Vec<String> {
+        let Some(header) = first_line(&self.local.session_dir(id).join(state_file_name(id)))
+            .and_then(|line| {
+                serde_json::from_str::<crate::engine::types::StateFileHeader>(line.trim()).ok()
+            })
+        else {
+            return Vec::new();
+        };
+        let pointers = header.origin.map(|o| o.pointers).unwrap_or_default();
+        if pointers.is_empty() || header.session_id.is_empty() {
+            return Vec::new();
+        }
+        self.delete_home_pointers(id, &pointers, &header.session_id)
+    }
+
+    /// Delete the home pointers of `id` under each of `prefixes` (its
+    /// header's `origin.pointers`) that name `session_id`, so a pointer to
+    /// a removed session doesn't outlive it. A pointer that is missing, or
+    /// names another session (one created later under the same name and
+    /// moved there), is left alone. Returns the keys whose read or delete
+    /// failed.
+    fn delete_home_pointers(&self, id: &str, prefixes: &[String], session_id: &str) -> Vec<String> {
+        let mut remaining = Vec::new();
+        for prefix in prefixes.iter().filter(|p| is_workspace_prefix(p)) {
+            let key = home_pointer_key(prefix, id);
+            let names_this = match self.get_object_if_present(&key) {
+                Ok(Some(bytes)) => serde_json::from_slice::<HomePointer>(&bytes)
+                    .is_ok_and(|pointer| pointer.session_id == session_id),
+                Ok(None) => false,
+                Err(e) => {
+                    eprintln!("koto: reading {key} failed: {e:#}");
+                    remaining.push(key);
+                    continue;
+                }
+            };
+            if names_this {
+                if let Err(e) = self.delete_object(&key) {
+                    eprintln!(
+                        "koto: deleting {} failed: {}",
+                        key,
+                        without_url_userinfo(&e.to_string())
+                    );
+                    remaining.push(key);
+                }
+            }
+        }
+        remaining
+    }
+
     /// The prefix every key of `id` is built under: its home
     /// ([`CloudBackend::home_prefix`]), or this directory's prefix for a
     /// session with none, as before. The commands that name a session
@@ -1901,75 +2039,6 @@ impl CloudBackend {
         self.home_prefix(id).map_or(true, |home| home.own_workspace)
     }
 
-    /// Record `header`'s rebind epoch as the one this process read of `id`.
-    ///
-    /// Two records, for the two rules: the plain rebind's prefix rule takes
-    /// the epoch of the latest read (each read pulls first, so a pull that
-    /// brought a plain rebind's header refreshes it), and the whole-binding
-    /// rule takes the first one this process read (`fence_state`), so a
-    /// process that read the session before a move and pulled the moved
-    /// header afterwards is still refused.
-    fn note_epoch_read(&self, id: &str, header: &crate::engine::types::StateFileHeader) {
-        let epoch = header.origin.as_ref().map_or(0, |o| o.anchor_epoch);
-        self.epochs_read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), epoch);
-        let path = self.local.session_dir(id).join(state_file_name(id));
-        crate::session::fence_state::note_read(&path, epoch);
-    }
-
-    /// Record `epoch` as the one this process holds of `id` on both records,
-    /// after a whole-binding move committed it (`fence_state::note_mover`),
-    /// so the move's own later writes pass the fence it raised.
-    pub(crate) fn note_mover(&self, id: &str, epoch: u64) {
-        self.epochs_read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), epoch);
-        let path = self.local.session_dir(id).join(state_file_name(id));
-        crate::session::fence_state::note_mover(&path, epoch);
-    }
-
-    /// Refuse a write of `id` that a rebind fenced off: the session was
-    /// rebound after this process read it, or this command runs from an
-    /// anchor a rebind retired (`crate::session::rebind_fence`), by its
-    /// prefix and, once a whole-binding move recorded `whole_epoch`, by its
-    /// path. Asked of the local header line, before anything is written.
-    pub(crate) fn check_fence(&self, id: &str) -> anyhow::Result<()> {
-        if self.probes.read_only {
-            return Ok(());
-        }
-        let path = self.local.session_dir(id).join(state_file_name(id));
-        let Some(line) = first_line(&path) else {
-            return Ok(());
-        };
-        let seen = self
-            .epochs_read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .copied();
-        if let Err(refused) = crate::session::rebind_fence::check(id, &line, &self.prefix, seen) {
-            // The prefix rule is the plain rebind's path rule, by prefix: the
-            // process making the whole-binding move the header records is let
-            // past it as `fence_state::check` lets it past the path rule, so
-            // a move run from the directory it retires finishes its parts.
-            // That includes a session's first whole move, whose header is at
-            // `whole_epoch` 0: run from a directory a plain rebind retired,
-            // its commit holds the lift at 0 (`fence_state::is_mover`). Its
-            // epoch half still applies.
-            if !(refused.from_retired && crate::session::fence_state::is_mover(&path, &line)) {
-                return Err(refused.into());
-            }
-        }
-        // A whole-binding move adds the path rule, from this process's
-        // directory, measured against the first epoch this process read
-        // (`note_epoch_read`), the same record the local backend uses.
-        crate::session::fence_state::check(id, &path, &line)?;
-        Ok(())
-    }
-
     /// S3 key of a session's migration marker under this backend's prefix.
     fn marker_key(&self, id: &str) -> String {
         format!("{}{}", self.session_prefix(id), MIGRATED_MARKER)
@@ -2020,7 +2089,7 @@ impl CloudBackend {
     /// ([`lookup_bucket`]), so a read koto stopped waiting for ends by
     /// itself sooner. The sync bucket itself if the copy can't be made;
     /// [`bounded_ask`] is the bound either way.
-    fn probe_bucket(&self) -> Box<Bucket> {
+    fn probe_bucket(&self) -> GatedBucket {
         lookup_bucket(&self.bucket).unwrap_or_else(|_| self.bucket.clone())
     }
 
@@ -2095,6 +2164,7 @@ impl CloudBackend {
             self.state_key(id),
             self.manifest_key(id),
         );
+        let pointer = format!("{}{HOME_POINTER}", self.session_prefix(id));
         let mut probe = sync_stamp::Probe::default();
         for obj in results.iter().flat_map(|page| page.contents.iter()) {
             let etag = || {
@@ -2111,6 +2181,8 @@ impl CloudBackend {
                 probe.state_etag = etag();
             } else if obj.key == manifest {
                 probe.manifest_etag = etag();
+            } else if obj.key == pointer {
+                probe.pointer = true;
             }
         }
         if !self.probes.window.is_zero() {
@@ -2186,25 +2258,6 @@ impl CloudBackend {
     /// `id`'s stamp, when it is for `id`'s state key.
     fn stamp(&self, id: &str) -> Option<Stamp> {
         Stamp::load(&self.local.session_dir(id)).filter(|s| s.state_key == self.state_key(id))
-    }
-
-    /// Whether this host's copy of `id`'s state file may hold a write the
-    /// bucket lacks: the local file isn't the bytes this host's stamp
-    /// records, or there is no stamp that can be read for `id`'s current
-    /// state key. A missing or unreadable local file counts as differing
-    /// too. Reads local files only and makes no request, so a caller can
-    /// push strictly when this says so and skip the PUT otherwise.
-    ///
-    /// A best-effort push that failed leaves the stamp on the bytes before
-    /// the write, and a pull that kept the local copy over a bucket copy
-    /// differing only by its header leaves the stamp on the bucket's bytes;
-    /// both read as unpushed here.
-    pub(crate) fn state_unpushed(&self, id: &str) -> bool {
-        let Some(stamp) = self.stamp(id) else {
-            return true;
-        };
-        let path = self.local.session_dir(id).join(state_file_name(id));
-        !std::fs::read(path).is_ok_and(|bytes| stamp.matches(&bytes))
     }
 
     /// The id of the tick this process runs under, read from the ticked
@@ -2452,15 +2505,11 @@ impl CloudBackend {
         self.refuse_if_offline(&key)?;
         let indexed = self.ensure_indexed(id)?;
         // A copy the session's successor fenced refuses the push as
-        // `session_superseded`, not as a conflict to resolve, and one a
-        // rebind moved past the pushed header refuses it as
-        // `session_rebound`.
+        // `session_superseded`, not as a conflict to resolve.
         let refused = |remote: &[u8]| {
-            supersede::superseded_refusal(id, data, remote)
-                .or_else(|| rebound_refusal(id, data, remote).map(anyhow::Error::new))
-                .unwrap_or_else(|| {
-                    state_log::conflict(id, &key, "the push was refused", data, remote)
-                })
+            supersede::superseded_refusal(id, data, remote).unwrap_or_else(|| {
+                state_log::conflict(id, &key, "the push was refused", data, remote)
+            })
         };
         let mut sent = self.put_state_if(&key, data, stamped.as_deref());
         if sent
@@ -2474,16 +2523,6 @@ impl CloudBackend {
                  of session '{}' couldn't check that its copy hadn't moved",
                 id
             );
-            // The bucket's header is read first, and a copy a rebind moved
-            // past the pushed one is refused rather than written over. That
-            // narrows the window and doesn't close it: on a bucket without
-            // conditional writes, a move landing between this ranged GET and
-            // the unconditional PUT below is still written over.
-            if let Some(remote) = self.remote_header_bytes(&key)? {
-                if let Some(rebound) = rebound_refusal(id, data, &remote) {
-                    return Err(anyhow::Error::new(rebound));
-                }
-            }
             sent = self.bucket.put_object(&key, data);
         }
         if sent.as_ref().is_err_and(is_precondition_failed) {
@@ -2494,16 +2533,8 @@ impl CloudBackend {
                 // the same under a header this host rewrote. Another
                 // session's copy under the name (a re-created session) is
                 // replaced too, as every push did before, but only under
-                // this directory's own prefix, or under the target's prefix
-                // a whole rebind in this process just moved the session to
-                // (`CloudBackend::pin_moved_home`), as a run from there
-                // would: a home found any other way never has another
-                // workspace's session written over. A copy
-                // a rebind moved past the pushed header is never replaced,
-                // whatever its events (`rebound_refusal`).
-                if rebound_refusal(id, data, remote).is_some() {
-                    return Err(refused(remote));
-                }
+                // this directory's own prefix: a home found any other way
+                // never has another workspace's session written over.
                 let order = state_log::compare(data, remote);
                 if order == state_log::LogOrder::RemoteExtends {
                     // The bucket already holds every event of this push and
@@ -2650,161 +2681,23 @@ impl CloudBackend {
         }
     }
 
-    /// The start of the state file at `key`, enough to hold its header line,
-    /// read with one ranged GET (the read [`CloudBackend::confirm_home_copy`]
-    /// makes); `None` when the bucket holds no object there.
-    fn remote_header_bytes(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let response = match self
-            .bucket
-            .get_object_range(key, 0, Some(DELETE_HEADER_BYTES))
-        {
-            Ok(response) => response,
-            Err(e) if is_not_found(&e) => return Ok(None),
-            Err(e) => anyhow::bail!(
-                "cloud sync: reading the header of {} failed: {}",
-                key,
-                without_url_userinfo(&e.to_string())
-            ),
-        };
-        match response.status_code() {
-            200 | 206 => Ok(Some(response.bytes().to_vec())),
-            404 => Ok(None),
-            status => anyhow::bail!(
-                "cloud sync: reading the header of {} answered {}",
-                key,
-                status
-            ),
-        }
-    }
-
-    /// [`rebound_refusal`] of this host's copy of `id` against the bucket's
-    /// header, for a refusal that has already decided not to write: the
-    /// rebind that explains it, when there was one. A header that can't be
-    /// read explains nothing, and the caller's own refusal stands.
-    fn rebound_in_bucket(&self, id: &str) -> Option<crate::session::rebind_fence::SessionRebound> {
-        let local = self.read_local_state_bytes(id)?;
-        let remote = self.remote_header_bytes(&self.state_key(id)).ok()??;
-        rebound_refusal(id, &local, &remote)
-    }
-
-    /// The first half of a whole-binding move's commit
-    /// (`koto session rebind --whole`): PUT `moved`, the session's log with
-    /// the move's event and header, over the copy this host last pulled,
-    /// and nothing else. Conditional on the stamp's ETag, so a copy that
-    /// moved since the pull is never written over: that is
-    /// [`MovedPut::Lost`], with the probe dropped so a pull asks again. A
-    /// bucket without conditional writes is asked for the copy's ETag
-    /// first, and a copy that moved is lost the same way. The local copy is
-    /// left as it is for [`CloudBackend::adopt_moved_state`].
-    pub(crate) fn put_moved_state(&self, id: &str, moved: &[u8]) -> anyhow::Result<MovedPut> {
-        let key = self.state_key(id);
-        self.refuse_if_read_only(&format!("S3 PUT of {}", key))?;
-        let indexed = self.ensure_indexed(id)?;
-        let stamped = self.stamp(id).and_then(|s| s.state_etag);
-        let mut sent = self.put_state_if(&key, moved, stamped.as_deref());
-        if sent
-            .as_ref()
-            .is_err_and(|e| matches!(e, S3Error::HttpFailWithBody(501, _)))
-        {
-            // As narrow as `put_state`'s fallback: a write landing between
-            // this read and the PUT is still written over.
-            let current = self.fetch_state_with_etag(&key)?.map(|(_, etag)| etag);
-            if current.as_deref().filter(|e| !e.is_empty()) != stamped.as_deref() {
-                self.forget_probe(id);
-                return Ok(MovedPut::Lost);
-            }
-            sent = self.bucket.put_object(&key, moved);
-        }
-        match sent {
-            Ok(response) => {
-                self.forget_probe(id);
-                Ok(MovedPut::Taken {
-                    etag: response_etag(&response),
-                    indexed,
-                })
-            }
-            Err(e) if is_precondition_failed(&e) => {
-                self.forget_probe(id);
-                Ok(MovedPut::Lost)
-            }
-            Err(e) => Err(e).with_context(|| format!("S3 PUT failed for key: {}", key)),
-        }
-    }
-
-    /// The second half of a whole-binding move's commit, once the bucket
-    /// took `moved` under `etag`: the local log becomes those bytes, under
-    /// its append lock, and is stamped as synced, so this host's copy is
-    /// the bucket's. The bucket is the commit point, so the local file is
-    /// replaced whatever it holds now: an append that landed here since the
-    /// move read it was made at the epoch the move retired, and its push is
-    /// refused as `session_rebound`.
-    pub(crate) fn adopt_moved_state(
-        &self,
-        id: &str,
-        moved: &[u8],
-        put: &MovedPut,
-    ) -> anyhow::Result<()> {
-        let MovedPut::Taken { etag, indexed } = put else {
-            anyhow::bail!("internal error: the bucket didn't take the moved copy of '{id}'");
-        };
-        let path = self.local.state_path(id);
-        crate::engine::persistence::with_log_replace_lock(
-            &path,
-            crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
-            || crate::engine::persistence::replace_log_bytes(&path, moved),
-        )?;
-        self.record_synced(id, etag.as_deref(), moved, *indexed);
-        self.put_summary(id, moved, etag.as_deref());
-        Ok(())
-    }
-
-    /// The bucket's `version.json` of `id`, for a whole-binding move's check
-    /// that this host pushed the session last: `None` when there is none.
-    pub(crate) fn remote_version(
-        &self,
-        id: &str,
-    ) -> anyhow::Result<Option<crate::session::version::SessionVersion>> {
-        self.read_remote_version(id)
-    }
-
-    /// After a whole-binding move: `version.json` one above both the
-    /// version the move read in the bucket (`before`) and this host's, as
-    /// this machine's, here and in the bucket. A host that pushed before the
-    /// move and flushes after it then meets a version conflict before any of
-    /// its writes go up (`flush_batch`), which it reports as the move.
-    pub(crate) fn push_moved_version(&self, id: &str, before: Option<u64>) -> anyhow::Result<()> {
-        let mut version = self.load_or_create_local_version(id)?;
-        version.version = version.version.max(before.unwrap_or(0)) + 1;
-        version.last_sync_base = version.version;
-        version.machine_id = crate::session::version::get_or_create_machine_id()?;
-        version.save(&self.local_version_path(id))?;
-        self.push_version(id)
-    }
-
     /// PUT `id`'s state file over the bucket's copy, and stamp it: for a
     /// caller that chose this host's copy over the bucket's (`koto session
     /// resolve --keep local`, `--children accept-local`).
     ///
-    /// Over any copy but one a rebind moved past this host's. Each try GETs
-    /// the bucket's copy with its ETag, refuses `session_rebound` when a
-    /// rebind moved it past `data`'s header ([`rebound_refusal`]), and
-    /// otherwise PUTs on that ETag, or only where no object is when there is
-    /// none, so a move landing between the read and the PUT is never written
-    /// over. Whatever else the copy holds is replaced: that is the choice the
+    /// Each try GETs the bucket's copy with its ETag and PUTs on that ETag,
+    /// or only where no object is when there is none, so a write landing
+    /// between the read and the PUT is never written over. Whatever else the copy holds is replaced: that is the choice the
     /// caller made. A superseded session is deliberately not refused here,
     /// unlike the other writes (`superseded_refusal`): a forced resolve is
     /// the operator's choice of this host's copy. A PUT the bucket refuses
     /// with 412 means the copy changed since the read, and the next try reads
     /// it again. Once [`FORCED_PUT_TRIES`] tries have each met a copy that
-    /// changed under them, the copy is read once more and the push refuses:
-    /// as `session_rebound` when a rebind moved it, else with a `session
-    /// conflict`, with nothing written.
+    /// changed under them, the copy is read once more and the push refuses
+    /// with a `session conflict`, with nothing written.
     ///
     /// A bucket that doesn't implement conditional writes answers 501: the
-    /// header is read again, a moved one refused as above, and the state
-    /// goes up without a condition, with a warning. That narrows the window
-    /// and doesn't close it: a move landing between that ranged GET and the
-    /// PUT is still written over.
+    /// state goes up without a condition, with a warning.
     fn put_state_over(&self, id: &str, data: &[u8]) -> anyhow::Result<()> {
         let key = self.state_key(id);
         self.refuse_if_read_only(&format!("S3 PUT of {}", key))?;
@@ -2812,11 +2705,6 @@ impl CloudBackend {
         let mut taken = None;
         for _ in 0..FORCED_PUT_TRIES {
             let current = self.fetch_state_with_etag(&key)?;
-            if let Some((remote, _)) = &current {
-                if let Some(rebound) = rebound_refusal(id, data, remote) {
-                    return Err(anyhow::Error::new(rebound));
-                }
-            }
             let etag = current.as_ref().map(|(_, etag)| etag.as_str());
             let mut sent = self.put_state_if(&key, data, etag);
             if sent
@@ -2828,11 +2716,6 @@ impl CloudBackend {
                      forced push of session '{}' couldn't check that its copy hadn't moved",
                     id
                 );
-                if let Some(remote) = self.remote_header_bytes(&key)? {
-                    if let Some(rebound) = rebound_refusal(id, data, &remote) {
-                        return Err(anyhow::Error::new(rebound));
-                    }
-                }
                 sent = self.bucket.put_object(&key, data);
             }
             if sent.as_ref().is_err_and(is_precondition_failed) {
@@ -2844,27 +2727,21 @@ impl CloudBackend {
             break;
         }
         let Some(response) = taken else {
-            // Every try met a copy that changed under it. The copy that
-            // refused the last one says why: a rebind's is refused as that,
-            // anything else as a conflict.
+            // Every try met a copy that changed under it: a conflict.
             let remote = self
                 .fetch_state_with_etag(&key)?
                 .map(|(remote, _)| remote)
                 .unwrap_or_default();
-            return Err(rebound_refusal(id, data, &remote)
-                .map(anyhow::Error::new)
-                .unwrap_or_else(|| {
-                    state_log::conflict(
-                        id,
-                        &key,
-                        &format!(
-                            "the forced push met a copy that changed under it on each of its \
-                             {FORCED_PUT_TRIES} tries"
-                        ),
-                        data,
-                        &remote,
-                    )
-                }));
+            return Err(state_log::conflict(
+                id,
+                &key,
+                &format!(
+                    "the forced push met a copy that changed under it on each of its \
+                     {FORCED_PUT_TRIES} tries"
+                ),
+                data,
+                &remote,
+            ));
         };
         self.forget_probe(id);
         let etag = response_etag(&response);
@@ -3139,14 +3016,12 @@ impl CloudBackend {
 
     /// `e`, the error a push of `id` failed with, carrying its typed
     /// failure ([`FailedPush`]) when it has one: a `session conflict`, or a
-    /// bucket request's failure. A refusal (the session imported elsewhere,
-    /// superseded or rebound) and a failure no request made are returned
+    /// bucket request's failure. A refusal (the session imported elsewhere
+    /// or superseded) and a failure no request made are returned
     /// as they are, as is an error already typed.
     fn push_failed(&self, id: &str, e: anyhow::Error) -> anyhow::Error {
         if e.downcast_ref::<FailedPush>().is_some()
             || e.downcast_ref::<SessionMigrated>().is_some()
-            || e.downcast_ref::<crate::session::rebind_fence::SessionRebound>()
-                .is_some()
             || crate::engine::persistence::session_superseded(&e).is_some()
         {
             if e.downcast_ref::<FailedPush>().is_none() {
@@ -3714,7 +3589,7 @@ impl CloudBackend {
             return Err(unconfirmed(RemovalReason::CopyUnreadable, Vec::new()));
         }
         self.drop_own_backref(id);
-        let mut remaining = Vec::new();
+        let mut remaining = self.delete_local_header_pointers(id);
         for key in deletable {
             if let Err(e) = self.delete_object(key) {
                 eprintln!(
@@ -5123,7 +4998,6 @@ impl CloudBackend {
         held: crate::engine::persistence::HeldLogLock,
     ) -> anyhow::Result<()> {
         self.refuse_if_read_only(&format!("appending to the log of '{}'", id))?;
-        self.check_fence(id)?;
         // Opening the batch runs the version check, which refuses a
         // conflict before anything of this write lands or is marked owed.
         let batch = if self.defers(id) {
@@ -5240,8 +5114,7 @@ impl CloudBackend {
     ) -> anyhow::Result<()> {
         let held = crate::engine::persistence::hold_log_lock(&self.local.state_path(id), wait)?;
         self.sync_pull_state_held(id, Some(&held))?;
-        let header = self.local.read_header(id)?;
-        self.note_epoch_read(id, &header);
+        self.local.read_header(id)?;
         store_write()?;
         self.local_guard(id)?;
         // A `context_added` is never spooled; the check is the one
@@ -5277,14 +5150,6 @@ impl CloudBackend {
         match self.strict_push_state(id) {
             Err(e) if e.to_string().starts_with("session conflict:") => Err(e),
             Err(e) if crate::engine::persistence::session_superseded(&e).is_some() => Err(e),
-            // The copy a rebind elsewhere moved: this write must not read
-            // as synced either.
-            Err(e)
-                if e.downcast_ref::<crate::session::rebind_fence::SessionRebound>()
-                    .is_some() =>
-            {
-                Err(e)
-            }
             // The session imported elsewhere: the write is in this host's
             // log only and can never be pushed from here, so it must not
             // read as synced either.
@@ -5702,13 +5567,6 @@ impl CloudBackend {
             remote_machine,
         } = check_sync(&local, remote.as_ref())
         {
-            // A whole-binding move elsewhere uploads `version.json` with its
-            // commit, so a host that pushed before the move meets this
-            // conflict on its next flush. The bucket's header, read once on
-            // this path only, says when a rebind is what moved the version.
-            if let Some(rebound) = self.rebound_in_bucket(id) {
-                return Err(anyhow::Error::new(rebound));
-            }
             anyhow::bail!(
                 "{}",
                 conflict_message(
@@ -5918,20 +5776,6 @@ impl CloudBackend {
 
         match keep {
             "local" => {
-                // A copy a rebind moved past this host's isn't the other side
-                // of a conflict to settle: forcing this host's copy over it
-                // would undo the move. Refused before anything is written.
-                // A move landing after this read is refused by the state
-                // PUT itself, which goes up on the ETag of the copy it read
-                // and checks that copy's header the same way
-                // (`put_state_over`); by then the context keys and the
-                // manifest are up.
-                if let Some(remote) = self.remote_header_bytes(&self.state_key(id))? {
-                    let local = self.read_local_state_bytes(id).unwrap_or_default();
-                    if let Some(rebound) = rebound_refusal(id, &local, &remote) {
-                        return Err(anyhow::Error::new(rebound));
-                    }
-                }
                 // Force-upload entire local session to S3.
                 new_version.save(&local_path)?;
                 self.force_push_session(id)?;
@@ -6090,9 +5934,7 @@ impl CloudBackend {
     ///   the result. `Conflict` surfaces as `ChildResolution::Conflict`
     ///   without touching either side.
     /// * `"accept-remote"` — pull remote over local unconditionally.
-    /// * `"accept-local"` — push local over remote, unless a rebind moved
-    ///   the bucket's copy past this host's: that child is reported
-    ///   errored, naming `session_rebound`, and left as the move wrote it.
+    /// * `"accept-local"` — push local over remote.
     /// * `"skip"` — return `ChildResolution::Skipped` without touching
     ///   either side.
     pub fn reconcile_child(&self, id: &str, policy: &str) -> ChildResolution {
@@ -6140,41 +5982,12 @@ impl CloudBackend {
                         .to_string(),
                 },
             },
-            // The same check `resolve --keep local` makes for the parent: a
-            // child a rebind moved past this host's copy isn't the other side
-            // of a conflict, and pushing this host's copy over it would undo
-            // the move. Refused before anything is written. Like the parent's,
-            // a move landing after this header read is refused by the state
-            // PUT itself, which goes up on the ETag of the copy it read and
-            // checks that copy's header the same way (`put_state_over`); the
-            // child's refusal reads the same either way.
-            ChildResolution::AcceptedLocal => {
-                use crate::session::rebind_fence::SessionRebound;
-                let refused = |rebound: &SessionRebound| ChildResolution::Errored {
-                    message: format!(
-                        "session_rebound: child session '{id}' was rebound to {} since this \
-                         host's copy was written, so that copy wasn't pushed over the bucket's. \
-                         Keep the bucket's copy with `koto session resolve {id} --keep remote`, \
-                         or run the resolve with `--children accept-remote`",
-                        rebound.anchor.as_deref().unwrap_or("a new anchor")
-                    ),
-                };
-                match self.child_rebound(id) {
-                    Err(e) => ChildResolution::Errored {
-                        message: format!("failed to read the bucket's header: {:#}", e),
-                    },
-                    Ok(Some(rebound)) => refused(&rebound),
-                    Ok(None) => match self.push_local_state_bytes(id) {
-                        Ok(()) => ChildResolution::AcceptedLocal,
-                        Err(e) => match e.downcast_ref::<SessionRebound>() {
-                            Some(rebound) => refused(rebound),
-                            None => ChildResolution::Errored {
-                                message: format!("failed to push local state: {}", e),
-                            },
-                        },
-                    },
-                }
-            }
+            ChildResolution::AcceptedLocal => match self.push_local_state_bytes(id) {
+                Ok(()) => ChildResolution::AcceptedLocal,
+                Err(e) => ChildResolution::Errored {
+                    message: format!("failed to push local state: {}", e),
+                },
+            },
         }
     }
 
@@ -6186,24 +5999,6 @@ impl CloudBackend {
         let path = dir.join(state_file_name(id));
         std::fs::write(&path, bytes)?;
         Ok(())
-    }
-
-    /// [`rebound_refusal`] of this host's copy of child `id` against the
-    /// bucket's header, read with one ranged GET: the refusal when a rebind
-    /// moved the bucket's copy past this host's, `None` when it didn't or
-    /// the bucket holds no copy. A missing local copy reads as epoch 0, so
-    /// it is refused whenever the bucket's epoch is above 0. A header that
-    /// can't be read is an error, so the child is reported errored rather
-    /// than pushed unchecked.
-    fn child_rebound(
-        &self,
-        id: &str,
-    ) -> anyhow::Result<Option<crate::session::rebind_fence::SessionRebound>> {
-        let Some(remote) = self.remote_header_bytes(&self.state_key(id))? else {
-            return Ok(None);
-        };
-        let local = self.read_local_state_bytes(id).unwrap_or_default();
-        Ok(rebound_refusal(id, &local, &remote))
     }
 
     /// PUT the local state file to S3. Unlike `sync_push_state` this
@@ -6462,6 +6257,12 @@ impl CloudBackend {
             .unwrap_or_default();
         let ctx_dir = session_dir.join("ctx");
         std::fs::create_dir_all(&ctx_dir)?;
+        // The path index learns of each lineage key the pull brings before
+        // it is written, under the shared index lock held across the loop.
+        let _index = crate::session::path_index::record_lineage(
+            self.local.base_dir(),
+            &lineage_rows_of_pull(id, &objects),
+        );
         for (file_name, mut data) in objects {
             let local_path = ctx_dir.join(&file_name);
             if let Some(parent) = local_path.parent() {
@@ -6481,6 +6282,42 @@ impl CloudBackend {
 
         Ok(())
     }
+}
+
+/// The path index rows for the lineage keys a pull of session `id` brings:
+/// the continues relation (`koto/links/continues/<pred>`) and the imported-from
+/// record. A body that can't be read still gets its continues row, naming the
+/// predecessor without an id.
+fn lineage_rows_of_pull(
+    id: &str,
+    objects: &[(String, Vec<u8>)],
+) -> Vec<crate::session::path_index::LineageRow> {
+    use crate::session::path_index::LineageRow;
+    let prefix = crate::session::links::continues_prefix();
+    let mut rows = Vec::new();
+    for (key, bytes) in objects {
+        let body = serde_json::from_slice::<serde_json::Value>(bytes).ok();
+        let text = |field: &str| {
+            body.as_ref()
+                .and_then(|b| b.get(field))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        if let Some(pred) = key.strip_prefix(prefix.as_str()) {
+            rows.push(LineageRow::Continues {
+                holder: id.to_string(),
+                peer: pred.to_string(),
+                peer_id: text("session_id").filter(|s| !s.is_empty()),
+            });
+        } else if key == crate::session::import_links::IMPORTED_FROM_KEY {
+            rows.push(LineageRow::Import {
+                copy: id.to_string(),
+                from: text("from_session").unwrap_or_default(),
+                from_id: text("from_session_id").unwrap_or_default(),
+            });
+        }
+    }
+    rows
 }
 
 /// Bring a decision object down to `local_path` create-only: a file, or
@@ -6794,7 +6631,6 @@ impl SessionBackend for CloudBackend {
         self.check_not_migrated(id)?;
         self.sync_pull_state(id)?;
         let read = self.local.read_events(id)?;
-        self.note_epoch_read(id, &read.0);
         Ok(read)
     }
 
@@ -6810,7 +6646,6 @@ impl SessionBackend for CloudBackend {
     )> {
         self.local_guard(id)?;
         let read = self.local.read_events(id)?;
-        self.note_epoch_read(id, &read.0);
         Ok(read)
     }
 
@@ -6818,7 +6653,6 @@ impl SessionBackend for CloudBackend {
         self.check_not_migrated(id)?;
         self.sync_pull_state(id)?;
         let header = self.local.read_header(id)?;
-        self.note_epoch_read(id, &header);
         Ok(header)
     }
 
@@ -6855,7 +6689,6 @@ impl SessionBackend for CloudBackend {
         f: &dyn Fn(crate::engine::types::StateFileHeader) -> crate::engine::types::StateFileHeader,
     ) -> anyhow::Result<()> {
         self.local_guard(id)?;
-        self.check_fence(id)?;
         self.mark_log_owed(id)?;
         if self.defers(id) {
             let path = self.local.state_path(id);
@@ -6866,13 +6699,11 @@ impl SessionBackend for CloudBackend {
             if let Some((_journal, _lock)) = self.open_batch(id)? {
                 crate::engine::claim::rewrite_header_atomically_held(&held, &path, f)?;
                 drop(held);
-                self.note_epoch_read(id, &self.local.read_header(id)?);
                 return Ok(());
             }
         }
         let rewrite = || -> anyhow::Result<()> {
             self.local.rewrite_header(id, f)?;
-            self.note_epoch_read(id, &self.local.read_header(id)?);
             Ok(())
         };
         rewrite()?;
@@ -7399,7 +7230,6 @@ impl CloudBackend {
             write()?;
             return Ok(KeyPush::Withheld);
         }
-        self.check_fence(session)?;
 
         // Inside a tick on this session, or a write window on it: record the
         // key, then write it, and leave the push to the tick or the window's
@@ -7565,124 +7395,6 @@ impl CloudBackend {
         Ok(())
     }
 
-    /// Bring `id`'s context to its home after `koto session rebind` moved
-    /// the home from `before` (`None` when the session had none that could
-    /// be located) (koto#524). A session from before koto recorded its
-    /// prefix takes its home from its anchor, so the rebind moves it, and
-    /// the new home may hold an older copy of a key or none; the rebind's
-    /// own push carries only the state file. Every key this host holds that
-    /// the new home lacks, holds a copy of that is older by the order a read
-    /// uses ([`sync::newer_locally`]), or names with this host's hash over an
-    /// object whose bytes aren't this host's, goes up, and the home's
-    /// manifest names it; a key the home holds newer keeps its entry, for a
-    /// read to pull. A key that couldn't be brought is named on stderr,
-    /// marked owed, and returned: the rebind, already done, stands, and
-    /// its caller reports the keys as owed (`push_owed`) rather than the
-    /// move as complete. Then every key the state log leaves added that the
-    /// new home's manifest lacks is named on stderr as an error
-    /// ([`CloudBackend::check_manifest_after_rebind`]).
-    pub fn carry_context_after_rebind(&self, id: &str, before: Option<&str>) -> Vec<String> {
-        let home = self.home(id);
-        if self.probes.read_only || before == Some(home.as_str()) {
-            return Vec::new();
-        }
-        let missed = self.carry_context_to(id, &home);
-        self.check_manifest_after_rebind(id, &home);
-        missed
-    }
-
-    /// Compare the context keys `id`'s state log leaves added with the keys
-    /// the manifest at its new home `home` lists, as an import compares its
-    /// source's ([`CloudBackend::read_source_manifest`]), and name each key
-    /// the manifest lacks on stderr (koto#838): a read of the bucket alone,
-    /// such as a takeover from another host, would come up without it.
-    fn check_manifest_after_rebind(&self, id: &str, home: &str) {
-        let state_path = self.local.session_dir(id).join(state_file_name(id));
-        let Ok(log) = std::fs::read_to_string(&state_path) else {
-            return;
-        };
-        // Withheld and owed keys are left out of the manifest on purpose
-        // ([`sync::bucket_manifest_of`]); the owed ones go up on the next push.
-        let withheld = self.withheld_keys(id);
-        let owed = sync_stamp::OwedKeys::load(&self.local.session_dir(id))
-            .map(|owed| owed.keys)
-            .unwrap_or_default();
-        let added: Vec<String> = sync::keys_the_log_adds(log.lines())
-            .into_iter()
-            .filter(|key| !withheld.contains(key) && !owed.contains_key(key))
-            .collect();
-        if added.is_empty() {
-            return;
-        }
-        let manifest_key = format!("{}/{}/ctx/manifest.json", home, id);
-        let listed: crate::session::context::Manifest =
-            match self.fetch_object(&manifest_key).and_then(|bytes| {
-                bytes.map_or(Ok(Default::default()), |bytes| {
-                    serde_json::from_slice(&bytes).context("parsing the new home's manifest")
-                })
-            }) {
-                Ok(manifest) => manifest,
-                Err(e) => {
-                    eprintln!(
-                        "error: the manifest of session '{}' at its new home {} couldn't be \
-                         checked against its state log: {:#}",
-                        id, home, e
-                    );
-                    return;
-                }
-            };
-        let lacking: Vec<&str> = added
-            .iter()
-            .filter(|key| !listed.keys.contains_key(*key))
-            .map(String::as_str)
-            .collect();
-        if !lacking.is_empty() {
-            eprintln!(
-                "error: the manifest of session '{}' at its new home {} lacks {}, which its \
-                 state log records as added; a read of the bucket alone would come up without \
-                 them until the session's next sync puts them back",
-                id,
-                home,
-                lacking.join(", ")
-            );
-        }
-    }
-
-    /// The carry [`CloudBackend::carry_context_after_rebind`] makes to the
-    /// new home `home`. Returns the keys that didn't reach it, each named
-    /// on stderr with why and marked owed on this host's copy, so the next
-    /// push (`koto session flush`) sends them.
-    fn carry_context_to(&self, id: &str, home: &str) -> Vec<String> {
-        let mut missed: Vec<(String, String)> = Vec::new();
-        self.carry_context_attempt(id, home, &mut missed);
-        if missed.is_empty() {
-            return Vec::new();
-        }
-        let dir = self.local.session_dir(id);
-        let local = self.local.read_manifest(id).unwrap_or_default();
-        let mut keys = Vec::with_capacity(missed.len());
-        for (key, why) in missed {
-            eprintln!(
-                "warning: context key '{}' of session '{}' did not reach its new home {}: {}",
-                key, id, home, why
-            );
-            // Owed under its home from now on: a later push settles it, and
-            // until then every writing command and `koto status` name it.
-            let marked = match local.keys.get(&key) {
-                Some(meta) => sync_stamp::mark_owed(&dir, &key, &meta.hash),
-                None => Ok(()),
-            };
-            if let Err(e) = marked {
-                eprintln!("warning: recording '{key}' of '{id}' as owed failed: {e:#}");
-            }
-            keys.push(key);
-        }
-        if let Err(e) = owed::mark(&dir, OwedClass::ContextManifest) {
-            eprintln!("warning: recording the manifest of '{id}' as owed failed: {e:#}");
-        }
-        keys
-    }
-
     /// Mark owed, on the copy `to` a rename of `from` left, each object
     /// the rename couldn't move (`(new key, suffix under the session
     /// prefix)`; an empty suffix stands for a listing that failed, after
@@ -7738,177 +7450,6 @@ impl CloudBackend {
                     "warning: cloud sync: recording what '{to}' owes the bucket failed: {e:#}"
                 );
             }
-        }
-    }
-
-    /// [`CloudBackend::carry_context_to`]'s requests: each key that didn't
-    /// reach `home` goes into `failed` with why.
-    fn carry_context_attempt(&self, id: &str, home: &str, failed_out: &mut Vec<(String, String)>) {
-        let mut missed = |keys: &[String], why: &str| {
-            for key in keys {
-                failed_out.push((key.clone(), why.to_string()));
-            }
-        };
-        let local = match self.local.read_manifest(id) {
-            Ok(manifest) => manifest,
-            Err(e) => {
-                eprintln!(
-                    "warning: the context of session '{}' did not reach its new home {}: reading \
-                     the local manifest failed: {:#}",
-                    id, home, e
-                );
-                return;
-            }
-        };
-        let withheld = self.withheld_keys(id);
-        let mut held: Vec<String> = local
-            .keys
-            .keys()
-            .filter(|key| {
-                !is_host_local_key(key) && !is_pin_record_key(key) && !withheld.contains(key)
-            })
-            .cloned()
-            .collect();
-        if held.is_empty() {
-            return;
-        }
-        let manifest_key = format!("{}/{}/ctx/manifest.json", home, id);
-        let mut remote: crate::session::context::Manifest =
-            match self.fetch_object(&manifest_key).and_then(|bytes| {
-                bytes.map_or(Ok(Default::default()), |bytes| {
-                    serde_json::from_slice(&bytes).context("parsing the new home's manifest")
-                })
-            }) {
-                Ok(manifest) => manifest,
-                Err(e) => {
-                    missed(&held, &format!("reading its manifest there failed: {e:#}"));
-                    return;
-                }
-            };
-        remote.drop_host_local();
-        remote.drop_pin_records();
-        // A key is skipped only when its object is there, at this host's size if the entry names
-        // this host's copy: a push since the move may name objects that never went up. Even then
-        // the object is read and its SHA-256 compared with this host's: a home the session had
-        // before can hold an older copy of the key at the same size, under an entry a push since
-        // the move rewrote to name this host's copy. An object whose bytes aren't this host's, or
-        // that can't be read, is carried.
-        let ctx_prefix = format!("{}/{}/ctx/", home, id);
-        let listed: HashMap<String, u64> = match self.bucket.list(ctx_prefix.clone(), None) {
-            Ok(pages) => pages
-                .iter()
-                .flat_map(|page| page.contents.iter())
-                .filter_map(|obj| Some((obj.key.strip_prefix(&ctx_prefix)?.to_string(), obj.size)))
-                .collect(),
-            Err(e) => {
-                let e = without_url_userinfo(&e.to_string());
-                missed(&held, &format!("listing its objects there failed: {e}"));
-                return;
-            }
-        };
-        let dir = self.local.session_dir(id);
-        let synced = crate::session::sync_stamp::SyncedKeys::load(&dir, home);
-        let mut same_size: Vec<String> = Vec::new();
-        held.retain(|key| {
-            let meta = &local.keys[key];
-            let theirs = remote.keys.get(key).filter(|_| listed.contains_key(key));
-            match theirs {
-                None => true,
-                Some(theirs) if theirs.hash != meta.hash => {
-                    sync::newer_locally(meta, theirs, synced.hash(key))
-                }
-                Some(_) if listed.get(key) != Some(&meta.size) => true,
-                Some(_) => {
-                    same_size.push(key.clone());
-                    false
-                }
-            }
-        });
-        // The entry names this host's copy at this host's size: read each object, in parallel,
-        // and keep only the ones whose bytes are this host's.
-        let checked = each_in_parallel(&same_size, |key| {
-            let object = self.bucket.get_object(format!("{ctx_prefix}{key}"));
-            Ok(object.is_ok_and(|response| {
-                response.status_code() == 200
-                    && sync_stamp::sha256_hex(response.bytes()) == local.keys[key].hash
-            }))
-        });
-        held.extend(
-            same_size
-                .into_iter()
-                .zip(checked)
-                .filter(|(_, same)| !matches!(same, Ok(true)))
-                .map(|(key, _)| key),
-        );
-        if held.is_empty() {
-            return;
-        }
-
-        let ctx_dir = dir.join("ctx");
-        let failed: Mutex<Vec<(String, String)>> = Mutex::default();
-        let _ = in_parallel(&held, |key| {
-            // A key this host owed the bucket is owed no more once its
-            // object is up.
-            let sent = std::fs::read(ctx_dir.join(key))
-                .with_context(|| format!("reading context key '{}'", key))
-                .and_then(|data| {
-                    self.put_object(&format!("{}/{}/ctx/{}", home, id, key), &data)?;
-                    sync_stamp::clear_owed(&dir, key, &sync_stamp::sha256_hex(&data))
-                });
-            if let Err(e) = sent {
-                failed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((key.clone(), format!("{:#}", e)));
-            }
-            Ok(())
-        });
-        let mut failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
-        let sent: Vec<String> = held
-            .into_iter()
-            .filter(|key| failed.iter().all(|(k, _)| k != key))
-            .collect();
-        if !sent.is_empty() {
-            for key in &sent {
-                remote.keys.insert(key.clone(), local.keys[key].clone());
-            }
-            let manifest = serde_json::to_vec_pretty(&remote)
-                .context("serializing the new home's manifest")
-                .and_then(|bytes| self.put_object(&manifest_key, &bytes));
-            self.manifest_cache.invalidate();
-            self.forget_remote_manifest(id);
-            match manifest {
-                // Only what the bucket's copy lists, read back, is recorded
-                // synced: another writer's manifest can land after this one
-                // (koto#838).
-                Ok(()) => {
-                    let read = sync::read_back(&self.bucket, &manifest_key);
-                    if let Some(read) = &read {
-                        sync::remember_manifest(&dir, read);
-                    }
-                    let listed = read.map(|read| read.hashes).unwrap_or_default();
-                    let (kept, lost): (Vec<String>, Vec<String>) = sent
-                        .into_iter()
-                        .partition(|key| listed.get(key) == Some(&local.keys[key].hash));
-                    crate::session::sync_stamp::note_synced(
-                        &dir,
-                        home,
-                        kept.iter()
-                            .map(|key| (key.as_str(), local.keys[key].hash.as_str())),
-                    );
-                    let why = "the manifest there doesn't list it after the write; another \
-                               writer's manifest replaced it"
-                        .to_string();
-                    failed.extend(lost.into_iter().map(|key| (key, why.clone())));
-                }
-                Err(e) => {
-                    let why = format!("the manifest there wasn't updated: {:#}", e);
-                    failed.extend(sent.into_iter().map(|key| (key, why.clone())));
-                }
-            }
-        }
-        for (key, why) in failed {
-            missed(&[key], &why);
         }
     }
 }
@@ -8122,7 +7663,6 @@ impl ContextStore for CloudBackend {
         if is_host_local_key(key) {
             return self.local.remove(session, key);
         }
-        self.check_fence(session)?;
         // A copy this host writes again later is one the home never had.
         crate::session::sync_stamp::forget_synced(&self.local.session_dir(session), key);
         // A removed key owes the bucket nothing, once it is gone here. Kept
@@ -8336,6 +7876,13 @@ pub enum ImportErrorCode {
     /// The source's log records a background run no tick has settled: it
     /// may still be running on the source's host, holding a pool slot.
     BackgroundRunInFlight,
+    /// The source's log holds a `session_superseded` line: a later session
+    /// took it over (a supersede or a replace), so its history lives on
+    /// there and a copy would be a second claim to it.
+    SourceSuperseded,
+    /// A `koto session replace` attempt record beside the source names its
+    /// current seq: a replace of it may be about to seal it.
+    SourceReplacing,
 }
 
 impl ImportErrorCode {
@@ -8355,6 +7902,8 @@ impl ImportErrorCode {
             ImportErrorCode::Unmarked => "import_unmarked",
             ImportErrorCode::SourceRunning => "import_source_running",
             ImportErrorCode::BackgroundRunInFlight => "background_run_in_flight",
+            ImportErrorCode::SourceSuperseded => "import_source_superseded",
+            ImportErrorCode::SourceReplacing => "import_source_replacing",
             ImportErrorCode::SourceUnpushed => "import_source_unpushed",
             ImportErrorCode::SourceHasChildren => "import_source_has_children",
             ImportErrorCode::RelationConflict => "relation_conflict",
@@ -8376,7 +7925,9 @@ impl ImportErrorCode {
             | ImportErrorCode::SourceUnpushed
             | ImportErrorCode::SourceHasChildren
             | ImportErrorCode::RelationConflict
-            | ImportErrorCode::BackgroundRunInFlight => 2,
+            | ImportErrorCode::BackgroundRunInFlight
+            | ImportErrorCode::SourceSuperseded
+            | ImportErrorCode::SourceReplacing => 2,
             ImportErrorCode::SourceUnreadable
             | ImportErrorCode::SourceUnreachable
             | ImportErrorCode::PushFailed
@@ -8526,6 +8077,35 @@ fn parse_source_log(bytes: &[u8]) -> Result<SourceLog, String> {
         event_lines,
         last_seq,
     })
+}
+
+/// The successor a source log's `session_superseded` line names, the last
+/// one when there are several; `None` when it holds none. A line that
+/// doesn't parse is the log check's to report, not this one's.
+fn superseded_by(event_lines: &[String]) -> Option<String> {
+    event_lines.iter().rev().find_map(|line| {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        if v.get("type")?.as_str()? != "session_superseded" {
+            return None;
+        }
+        let by = v
+            .get("payload")
+            .and_then(|p| p.get("by"))
+            .and_then(|b| b.as_str());
+        Some(by.unwrap_or("another session").to_string())
+    })
+}
+
+/// The refusal for a source whose log names a successor.
+fn source_superseded(name: &str, workspace: &str, by: &str) -> ImportError {
+    ImportError::new(
+        ImportErrorCode::SourceSuperseded,
+        format!(
+            "session '{}' in workspace {} was superseded by '{}', which holds its history now, so \
+             it isn't imported; import '{}' instead",
+            name, workspace, by, by
+        ),
+    )
 }
 
 /// The marker an import writes beside the source session.
@@ -8794,8 +8374,7 @@ mod push_tests;
 #[path = "cloud_supersede.rs"]
 mod supersede;
 pub(crate) use supersede::{
-    check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudClose, CloudFence,
-    PulledState,
+    check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudFence, PulledState,
 };
 
 impl CloudBackend {
@@ -8941,6 +8520,10 @@ impl CloudBackend {
                     let manifest = self.read_source_manifest(&source)?;
                     let template = self.import_template(req, &source)?;
                     let machine_id = import_machine_id()?;
+                    // The path index's lock, shared, until the copy is in
+                    // place: a rebuild can't replace the index between the
+                    // rows the settlement appends and the move they describe.
+                    let _index = crate::session::path_index::hold_shared(self.local.base_dir());
                     let (mut staging, session_id, manifest) =
                         self.stage_import(req, &source, &template, manifest, &machine_id, None)?;
                     // The back-reference first, so no copy holding the
@@ -9031,7 +8614,7 @@ impl CloudBackend {
 
     /// On a re-run that found the copy `target` complete here: add the
     /// relation naming `source` when the copy holds none, back-reference
-    /// first, as `koto session link --continues` records one. A copy that
+    /// first, as `koto init --continues --supersede` records one. A copy that
     /// already holds it is left alone. A copy holding a relation naming
     /// another session refuses `relation_conflict`, and nothing is written.
     fn settle_relation(&self, target: &str, source: &ImportSource) -> Result<(), ImportError> {
@@ -9227,6 +8810,23 @@ impl CloudBackend {
                 ),
             ));
         }
+        if let Some(by) = superseded_by(&log.event_lines) {
+            return Err(source_superseded(name, &workspace, &by));
+        }
+        if let Some(record) = self
+            .replace_attempt_at(&session, log.last_seq)
+            .map_err(|e| unreadable_source(name, &workspace, "the replace attempt records", &e))?
+        {
+            return Err(ImportError::new(
+                SourceReplacing,
+                format!(
+                    "session '{}' in workspace {} has a replace attempt at its current seq ({}): \
+                     `koto session replace` may be about to seal it, so it isn't imported. Let \
+                     the replace finish, or remove the record once nothing runs it",
+                    name, workspace, record
+                ),
+            ));
+        }
         // The hash becomes a file name, so it must be one.
         if !crate::engine::persistence::is_template_hash(&log.header.template_hash) {
             return Err(unreadable_source(
@@ -9244,6 +8844,39 @@ impl CloudBackend {
             log,
             own_marker,
         })
+    }
+
+    /// The key of a replace attempt record beside the source session at
+    /// `session` (`<session>replace/<id>.json`) whose cut is `seq`, the
+    /// source's current seq; `None` when there is none. A record that can't
+    /// be read or parsed counts, since it may be one: the import is refused
+    /// rather than racing a replace.
+    fn replace_attempt_at(&self, session: &str, seq: u64) -> anyhow::Result<Option<String>> {
+        let area = format!("{session}replace/");
+        let pages = self.bucket.list(area.clone(), None).map_err(|e| {
+            BucketRequestFailed::error(&e, format!("listing {} failed: {}", area, e))
+        })?;
+        for key in pages
+            .iter()
+            .flat_map(|p| p.contents.iter())
+            .map(|o| o.key.as_str())
+        {
+            if !key.ends_with(".json") {
+                continue;
+            }
+            // A record removed since the listing is no attempt.
+            let Some(bytes) = self.fetch_object(key)? else {
+                continue;
+            };
+            let at = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("through_seq").and_then(serde_json::Value::as_u64));
+            if at.is_some_and(|at| at != seq) {
+                continue;
+            }
+            return Ok(Some(key.to_string()));
+        }
+        Ok(None)
     }
 
     /// Whether the target name is free, here and under this workspace's
@@ -9676,10 +9309,7 @@ impl CloudBackend {
         header.origin = self.store_identity().map(|store| SessionOrigin {
             anchor: req.anchor.to_path_buf(),
             store,
-            anchor_epoch: 0,
-            retired_anchors: Vec::new(),
-            whole_epoch: 0,
-            whole_parts_owed: false,
+            pointers: Vec::new(),
         });
         header.command_environment = Some(crate::engine::command_env::record_from_process(false).0);
 
@@ -10028,6 +9658,21 @@ impl CloudBackend {
             Err(e) => return Err(unmarked(&format!("{:#}", e))),
         }
 
+        // A replace may have sealed the source while this import copied it.
+        // The seal is the arbiter, so the marker is never written beside
+        // one: the copy is kept, and the refusal says what happened.
+        match self.fetch_object(&source.key(&state_file_name(&source.name))) {
+            Ok(Some(bytes)) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<String> = text.lines().skip(1).map(str::to_string).collect();
+                if let Some(by) = superseded_by(&lines) {
+                    return Err(source_superseded(&source.name, &source.workspace, &by));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return Err(unmarked(&format!("{:#}", e))),
+        }
+
         let marker = MigrationMarker {
             schema: 1,
             target: MarkerTarget {
@@ -10098,7 +9743,13 @@ pub(crate) fn without_url_userinfo(text: &str) -> String {
 
 /// Construct an S3 `Bucket` from cloud configuration. A bucket that isn't
 /// set is [`crate::config::session_env::CloudBucketUnset`].
-fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
+/// The configured bucket with its floor guard, for the CLI's floor
+/// pre-check. Sends no request.
+pub(crate) fn floor_bucket(config: &CloudConfig) -> anyhow::Result<GatedBucket> {
+    create_bucket(config)
+}
+
+fn create_bucket(config: &CloudConfig) -> anyhow::Result<GatedBucket> {
     let region = Region::Custom {
         region: config.region.clone().unwrap_or_default(),
         endpoint: config.endpoint.clone().unwrap_or_default(),
@@ -10118,10 +9769,17 @@ fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
         .filter(|b| !b.trim().is_empty())
         .ok_or(crate::config::session_env::CloudBucketUnset)?;
     let bucket = Bucket::new(name, region, credentials)?.with_request_timeout(REQUEST_TIMEOUT)?;
-    if config.path_style == Some(true) {
-        return Ok(bucket.with_path_style());
-    }
-    Ok(bucket)
+    let bucket = if config.path_style == Some(true) {
+        GatedBucket::new(bucket.with_path_style())
+    } else {
+        GatedBucket::new(bucket)
+    };
+    // Every write checks the bucket's version floor first.
+    let guard = crate::session::floor::FloorGuard::for_bucket(
+        config.endpoint.as_deref().unwrap_or_default(),
+        name,
+    );
+    Ok(bucket.with_floor(guard))
 }
 
 /// A copy of `bucket` whose requests time out after
@@ -10132,7 +9790,7 @@ fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
 /// That timeout starts only once the connection is up, so it isn't the
 /// bound a caller relies on: [`bounded_ask`] is. It is what ends, by
 /// itself, a read koto stopped waiting for.
-fn lookup_bucket(bucket: &Bucket) -> anyhow::Result<Box<Bucket>> {
+fn lookup_bucket(bucket: &GatedBucket) -> anyhow::Result<GatedBucket> {
     Ok(bucket.with_request_timeout(LOOKUP_REQUEST_TIMEOUT)?)
 }
 
@@ -10189,7 +9847,7 @@ impl std::error::Error for ListingFailed {}
 /// endpoint is likeliest to throttle, and rust-s3's own single retry a
 /// second later can meet the same throttle.
 pub(crate) fn list_retrying(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: String,
     delimiter: Option<&str>,
 ) -> Result<Vec<s3::serde_types::ListBucketResult>, S3Error> {
@@ -10204,7 +9862,7 @@ pub(crate) fn list_retrying(
 /// `s3::set_retries(0)`, as `koto dashboard` does. Elsewhere each ask is a
 /// request and rust-s3's retry of it a second later, so it costs two.
 pub(crate) fn list_retrying_when(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: String,
     delimiter: Option<&str>,
     retry: impl Fn(&S3Error) -> bool,
@@ -10549,7 +10207,7 @@ fn asked_retrying_within<T>(
 /// [`asked_retrying_within`] asks.
 fn lookup_list(
     run: LookupRun,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     delimiter: Option<&str>,
 ) -> Result<Vec<s3::serde_types::ListBucketResult>, Unanswered<S3Error>> {
@@ -10571,7 +10229,7 @@ fn lookup_list(
 /// the cap.
 fn list_capped(
     run: LookupRun,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     cap: usize,
 ) -> Result<(Vec<s3::serde_types::ListBucketResult>, bool), S3Error> {
@@ -10640,7 +10298,7 @@ enum DeclarationAsk {
 /// [`name_index::get_declaration`], each ask bounded ([`bounded_ask`]) and
 /// asked again as [`lookup_list`] asks a listing while it fails with a
 /// [transient](is_transient) error.
-fn get_declaration_retrying(run: LookupRun, bucket: &Bucket) -> name_index::DeclarationRead {
+fn get_declaration_retrying(run: LookupRun, bucket: &GatedBucket) -> name_index::DeclarationRead {
     asked_retrying_within(
         run,
         |wait| {
@@ -10657,7 +10315,7 @@ fn get_declaration_retrying(run: LookupRun, bucket: &Bucket) -> name_index::Decl
 /// stopped waiting for, or never started because the lookup's deadline was
 /// spent, reads `Unreadable`, which [`name_index::Memo::record`] ignores,
 /// so the memo stays as it was.
-fn read_declaration_within(run: LookupRun, bucket: &Bucket) -> name_index::DeclarationRead {
+fn read_declaration_within(run: LookupRun, bucket: &GatedBucket) -> name_index::DeclarationRead {
     let Some(wait) = run.wait() else {
         return name_index::unanswered_get(&Unanswered::NotAsked.into_error());
     };
@@ -10680,7 +10338,12 @@ struct IndexRead {
 /// Read `koto-names/<id>/`, at most up to the page that reaches
 /// [`name_index::MAX_ENTRIES_PER_LOOKUP`] entries, and keep the prefixes
 /// other than `own` it validly names.
-fn read_index(run: LookupRun, bucket: &Bucket, id: &str, own: &str) -> anyhow::Result<IndexRead> {
+fn read_index(
+    run: LookupRun,
+    bucket: &GatedBucket,
+    id: &str,
+    own: &str,
+) -> anyhow::Result<IndexRead> {
     let listing = name_index::listing_prefix(id)?;
     let listed = list_capped(run, bucket, &listing, name_index::MAX_ENTRIES_PER_LOOKUP);
     let (pages, capped) = listed.map_err(|e| {
@@ -10697,7 +10360,11 @@ fn read_index(run: LookupRun, bucket: &Bucket, id: &str, own: &str) -> anyhow::R
 
 /// The workspace prefixes the bucket's top-level listing names, other than
 /// `own`.
-fn top_level_prefixes(run: LookupRun, bucket: &Bucket, own: &str) -> anyhow::Result<Vec<String>> {
+fn top_level_prefixes(
+    run: LookupRun,
+    bucket: &GatedBucket,
+    own: &str,
+) -> anyhow::Result<Vec<String>> {
     let pages = lookup_list(run, bucket, "", Some("/")).map_err(|e| {
         let e = e.into_error();
         anyhow::anyhow!("listing the bucket's workspace prefixes failed: {e}")
@@ -10723,7 +10390,7 @@ fn top_level_prefixes(run: LookupRun, bucket: &Bucket, own: &str) -> anyhow::Res
 /// that failed or was left unasked ([`PrefixesUnanswered`]).
 fn any_holds(
     run: LookupRun,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     id: &str,
     prefixes: &[String],
 ) -> anyhow::Result<bool> {
@@ -10957,14 +10624,11 @@ fn each_in_parallel<T: Sync, R: Send>(
 /// this one's. Everything else (an unreachable bucket, a refused request)
 /// leaves the local write standing and the push for later.
 fn is_hard_sync_error(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<SessionMigrated>().is_some()
-        || e.downcast_ref::<crate::session::rebind_fence::SessionRebound>()
-            .is_some()
-        || e.to_string().starts_with("session conflict:")
+    e.downcast_ref::<SessionMigrated>().is_some() || e.to_string().starts_with("session conflict:")
 }
 
 /// The refusal in `e`'s chain of causes, as a command reports it: the
-/// session imported elsewhere, superseded or rebound. `None` for anything
+/// session imported elsewhere or superseded. `None` for anything
 /// else.
 pub(crate) fn push_refusal_of(
     e: &anyhow::Error,
@@ -10980,15 +10644,6 @@ pub(crate) fn push_refusal_of(
         return Some(PushRefusal {
             code: "session_superseded",
             message: superseded.to_string(),
-        });
-    }
-    if let Some(rebound) = e
-        .chain()
-        .find_map(|c| c.downcast_ref::<crate::session::rebind_fence::SessionRebound>())
-    {
-        return Some(PushRefusal {
-            code: "session_rebound",
-            message: rebound.to_string(),
         });
     }
     None
@@ -11193,63 +10848,6 @@ fn discard_owed(result: anyhow::Result<()>) -> anyhow::Result<()> {
     }
 }
 
-/// What the bucket said to the first half of a whole-binding move's commit
-/// ([`CloudBackend::put_moved_state`]).
-pub(crate) enum MovedPut {
-    /// The bucket holds the moved copy, under `etag`; `indexed` is what
-    /// [`CloudBackend::ensure_indexed`] said, for the stamp.
-    Taken { etag: Option<String>, indexed: bool },
-    /// The bucket's copy moved since this host pulled it, and the PUT wrote
-    /// nothing.
-    Lost,
-}
-
-/// The refusal of a write of `id`'s log `pushed` over the bucket's copy
-/// `remote` (whose first line is all that is read of either), when a
-/// rebind elsewhere moved the copy past the one this host holds: the
-/// bucket's header records a higher `anchor_epoch`, or retired the anchor
-/// the pushed header names at an epoch no lower. Two copies whose headers
-/// record different `session_id`s are two sessions under one name, which
-/// no rebind relates. A header with no origin records epoch 0 and nothing
-/// retired, so a session no rebind touched is never refused here.
-fn rebound_refusal(
-    id: &str,
-    pushed: &[u8],
-    remote: &[u8],
-) -> Option<crate::session::rebind_fence::SessionRebound> {
-    use crate::session::rebind_fence::{Fence, SessionRebound};
-    let header = |bytes: &[u8]| -> Vec<u8> {
-        bytes
-            .split(|b| *b == b'\n')
-            .next()
-            .unwrap_or_default()
-            .to_vec()
-    };
-    let (ours, theirs) = (header(pushed), header(remote));
-    let ids = (
-        header_session_id(&ours).filter(|s| !s.is_empty()),
-        header_session_id(&theirs).filter(|s| !s.is_empty()),
-    );
-    if let (Some(a), Some(b)) = &ids {
-        if a != b {
-            return None;
-        }
-    }
-    let ours = Fence::of_header_line(&String::from_utf8_lossy(&ours));
-    let theirs = Fence::of_header_line(&String::from_utf8_lossy(&theirs));
-    let retired = ours.anchor.as_ref().is_some_and(|anchor| {
-        theirs.anchor.as_ref() != Some(anchor) && theirs.retired.contains(anchor)
-    });
-    if theirs.epoch > ours.epoch || (retired && theirs.epoch >= ours.epoch) {
-        return Some(SessionRebound {
-            name: id.to_string(),
-            anchor: theirs.anchor.map(|a| a.display().to_string()),
-            from_retired: false,
-        });
-    }
-    None
-}
-
 /// Whether `key` is the migration marker of the session whose objects live
 /// under `session_prefix` (`<prefix>/<id>/`). Exactly that key: a context
 /// key that happens to be named `migrated.json` lives under `ctx/` and is
@@ -11352,6 +10950,67 @@ fn first_line(path: &Path) -> Option<String> {
 /// (`Replaced`) or has no usable header (`Unknown`) from the right session
 /// with a damaged log (`Unverified`). Reading it with the strict parser
 /// would fold the first two into the third.
+/// Where a session's home pointer lives under a prefix it was set to run
+/// in: `<prefix>/<name>/koto/home`. Outside the session's manifest, so no
+/// sync copies it or counts it as context.
+pub(crate) const HOME_POINTER: &str = "koto/home";
+
+/// The bucket key of session `id`'s home pointer under `prefix`.
+fn home_pointer_key(prefix: &str, id: &str) -> String {
+    format!("{prefix}/{id}/{HOME_POINTER}")
+}
+
+/// What a home pointer holds: the prefix of the session's own copy and the
+/// session's id, which the copy there must carry to be taken.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct HomePointer {
+    home: String,
+    session_id: String,
+}
+
+/// One GET of a lookup's, of `key`, or of its first `upto` bytes: each ask
+/// bounded ([`bounded_ask`]) and asked again as [`asked_retrying_within`]
+/// asks. `Ok(None)` is a 404.
+fn lookup_get(
+    run: LookupRun,
+    bucket: &GatedBucket,
+    key: &str,
+    upto: Option<u64>,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let answer = asked_retrying_within(
+        run,
+        |wait| {
+            let bucket = bucket.clone();
+            let key = key.to_string();
+            bounded_ask(run, wait, move || {
+                let response = match upto {
+                    Some(upto) => bucket.get_object_range(&key, 0, Some(upto)),
+                    None => bucket.get_object(&key),
+                };
+                match response {
+                    Ok(response) => match response.status_code() {
+                        200 | 206 => Ok(Some(response.bytes().to_vec())),
+                        404 => Ok(None),
+                        status => Err(S3Error::HttpFailWithBody(
+                            status,
+                            String::from_utf8_lossy(response.bytes()).into_owned(),
+                        )),
+                    },
+                    Err(e) if is_not_found(&e) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            })
+        },
+        is_transient,
+    );
+    answer.map_err(|e| {
+        anyhow::anyhow!(
+            "GET {key} failed: {}",
+            without_url_userinfo(&e.into_error().to_string())
+        )
+    })
+}
+
 fn header_session_id(state: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(state);
     let line = text.lines().find(|l| !l.trim().is_empty())?;
@@ -11538,6 +11197,15 @@ pub(crate) mod test_support {
     /// rust-s3 retries a 404 once after a second's sleep, so seed every
     /// object a test GETs.
     pub(crate) fn serve(objects: Vec<(String, Vec<u8>)>) -> Endpoint {
+        serve_with(objects, "200 OK")
+    }
+
+    /// [`serve`], answering every HEAD 503.
+    pub(crate) fn serve_failing_heads(objects: Vec<(String, Vec<u8>)>) -> Endpoint {
+        serve_with(objects, "503 Service Unavailable")
+    }
+
+    fn serve_with(objects: Vec<(String, Vec<u8>)>, head_status: &'static str) -> Endpoint {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
 
@@ -11601,6 +11269,7 @@ pub(crate) mod test_support {
                         etag = Some(etag_of(&body));
                         ("200 OK", Vec::new())
                     }
+                    ("HEAD", None) => (head_status, Vec::new()),
                     _ => ("200 OK", Vec::new()),
                 };
                 let etag = etag
@@ -11685,10 +11354,7 @@ pub(crate) mod test_support {
                     bucket: None,
                     prefix: Some(PREFIX.to_string()),
                 },
-                anchor_epoch: 0,
-                retired_anchors: Vec::new(),
-                whole_epoch: 0,
-                whole_parts_owed: false,
+                pointers: Vec::new(),
             }),
             execution_dir,
             session_id: String::new(),
@@ -11707,6 +11373,8 @@ pub(crate) mod test_support {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -11857,78 +11525,6 @@ mod tests {
         TEST_ENCLOSING_TICK.with(|t| *t.borrow_mut() = None);
     }
 
-    /// A backend running under the prefix of directory `workspace`, and the
-    /// path of session `id`'s log in it, its directory created.
-    fn fenced_session(base: &Path, workspace: &str, id: &str) -> (CloudBackend, PathBuf) {
-        let mut backend = test_cloud_backend(base);
-        backend.prefix = crate::session::local::prefix_for_workspace(Path::new(workspace)).unwrap();
-        let dir = backend.local.session_dir(id);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(state_file_name(id));
-        (backend, path)
-    }
-
-    /// A header moved whole from /ws/old to /ws/new at `epoch`.
-    fn whole_moved_line(id: &str, epoch: u64) -> String {
-        format!(
-            r#"{{"workflow":"{id}","template_hash":"h","created_at":"t","execution_dir":"/ws/new","origin":{{"anchor":"/ws/new","store":{{"kind":"cloud","base":"/s"}},"anchor_epoch":{epoch},"whole_epoch":{epoch},"retired_anchors":["/ws/old"]}}}}"#
-        )
-    }
-
-    fn write_line(path: &Path, line: &str) {
-        fs::write(path, format!("{line}\n")).unwrap();
-    }
-
-    fn rebound(r: anyhow::Result<()>) -> crate::session::rebind_fence::SessionRebound {
-        r.unwrap_err()
-            .downcast::<crate::session::rebind_fence::SessionRebound>()
-            .unwrap()
-    }
-
-    #[test]
-    fn an_epoch_refusal_reaches_the_cloud_movers_own_process_once_another_move_raises_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = "whole-mover-moved-on";
-        let (backend, path) = fenced_session(dir.path(), "/ws/old", id);
-        write_line(&path, &whole_moved_line(id, 1));
-        let header: StateFileHeader = serde_json::from_str(&whole_moved_line(id, 1)).unwrap();
-        backend.note_epoch_read(id, &header);
-        write_line(&path, &whole_moved_line(id, 2));
-        backend.note_mover(id, 2);
-        let check = || {
-            crate::session::fence_state::with_cwd(Path::new("/ws/old"), || backend.check_fence(id))
-        };
-        // The mover, run from the directory it retired, passes both the
-        // prefix rule and the path rule at the epoch it wrote.
-        assert!(check().is_ok());
-        // Another process moved the session on: the epoch refusal reaches
-        // the mover, and the lift doesn't let it past.
-        write_line(&path, &whole_moved_line(id, 3));
-        assert!(!rebound(check()).from_retired);
-    }
-
-    #[test]
-    fn a_cloud_lift_taken_before_a_commit_that_never_lands_ends_with_its_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = "whole-lift-dropped";
-        let (backend, path) = fenced_session(dir.path(), "/ws/old", id);
-        let line = whole_moved_line(id, 2);
-        write_line(&path, &line);
-        let header: StateFileHeader = serde_json::from_str(&line).unwrap();
-        backend.note_epoch_read(id, &header);
-        let check = || {
-            crate::session::fence_state::with_cwd(Path::new("/ws/old"), || backend.check_fence(id))
-        };
-        assert!(rebound(check()).from_retired);
-
-        let lift = crate::session::fence_state::note_taking_over(&path, 2);
-        assert!(check().is_ok());
-        // The commit failed or was refused: the process goes on with
-        // neither rule lifted.
-        drop(lift);
-        assert!(rebound(check()).from_retired);
-    }
-
     /// Helper: write a minimal state file header into a session directory.
     fn write_state_file(base_dir: &Path, id: &str, created_at: &str) {
         let session_dir = base_dir.join(id);
@@ -11961,6 +11557,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -12126,6 +11724,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -12204,6 +11804,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -12268,6 +11870,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -13396,7 +13000,7 @@ mod tests {
         let bucket = Bucket::new("test-bucket", region, credentials)
             .unwrap()
             .with_path_style();
-        let bucket = lookup_bucket(&bucket).unwrap();
+        let bucket = lookup_bucket(&GatedBucket::new(bucket)).unwrap();
         let run = LookupRun::new(test_limits(ms(300), ms(30_000), 1));
 
         let started = std::time::Instant::now();
@@ -14314,6 +13918,55 @@ mod tests {
         assert!(started.elapsed() >= hold / 2, "the force pull did not wait");
         holder.join().unwrap();
         assert_eq!(fs::read(&state).unwrap(), remote);
+    }
+
+    /// A force pull of a session whose bucket copy holds a continues relation
+    /// and an imported-from record appends their rows to the path index, so
+    /// `needed` finds the successor without a rebuild.
+    #[cfg(unix)]
+    #[test]
+    fn a_force_pull_records_the_lineage_keys_it_brings_in_the_path_index() {
+        let remote = guard_log("wf", "id-a", None);
+        let continues = serde_json::json!({"v": 1, "session": "pred", "session_id": "id-pred"});
+        let imported = serde_json::json!({"from_session": "src", "from_session_id": "id-src"});
+        let endpoint = serve(vec![
+            ("/wf/koto-wf.state.jsonl".to_string(), remote),
+            (
+                "/wf/ctx/koto/links/continues/pred".to_string(),
+                serde_json::to_vec(&continues).unwrap(),
+            ),
+            (
+                "/wf/ctx/koto/imported-from".to_string(),
+                serde_json::to_vec(&imported).unwrap(),
+            ),
+        ])
+        .url;
+        let tmp = TempDir::new().unwrap();
+        write_log(tmp.path(), "wf", &guard_log("wf", "id-a", None));
+        let index = tmp.path().join(crate::session::path_index::INDEX_FILE);
+        fs::write(
+            &index,
+            "{\"v\":1,\"t\":\"built\",\"koto\":\"x\",\"at\":\"y\"}\n",
+        )
+        .unwrap();
+        let backend = cloud_backend_at(tmp.path(), endpoint);
+        backend.force_pull_session("wf").unwrap();
+        let rows: Vec<serde_json::Value> = fs::read_to_string(&index)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let continues: Vec<_> = rows.iter().filter(|r| r["t"] == "continues").collect();
+        assert_eq!(continues.len(), 1, "{rows:?}");
+        assert_eq!(continues[0]["holder"], "wf");
+        assert_eq!(continues[0]["peer"], "pred");
+        assert_eq!(continues[0]["peer_id"], "id-pred");
+        let imports: Vec<_> = rows.iter().filter(|r| r["t"] == "import").collect();
+        assert_eq!(imports.len(), 1, "{rows:?}");
+        assert_eq!(imports[0]["copy"], "wf");
+        assert_eq!(imports[0]["from"], "src");
+        assert_eq!(imports[0]["from_id"], "id-src");
+        assert!(tmp.path().join("wf/ctx/koto/imported-from").exists());
     }
 
     /// `context add` takes the log's append lock once and passes it to its

@@ -65,7 +65,7 @@ Feature: koto next reports unassigned_children directives to coordinators
     Given a clean koto environment
     And the template "decisions" exists
     And I run "koto init parent --template .koto/templates/decisions.md"
-    And I run "koto session start plain --parent parent"
+    And I run "koto init plain --parent parent --template .koto/templates/decisions.md"
     When I run "koto next parent"
     Then the exit code is 0
     And the JSON output field "unassigned_children" has length 0

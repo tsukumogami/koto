@@ -212,20 +212,14 @@ impl Hosts {
     }
 
     /// The chain across workspaces: v1 and v2 in W1, v3 in W2 continuing
-    /// v2, all on host 1; v1 and v2 finished, v3 running, the retention
-    /// waited out.
+    /// v2, all on host 1; v1 and v2 finished, each before its successor
+    /// fenced it, v3 running, the retention waited out.
     fn chain(&self) {
-        let w1 = self.w1.to_str().unwrap().to_string();
         self.init(1, &self.w1, "v1", &[]);
-        self.init(1, &self.w1, "v2", &["--continues", "v1"]);
-        self.init(
-            1,
-            &self.w2,
-            "v3",
-            &["--continues", "v2", "--continues-from", &w1],
-        );
         self.done(1, &self.w1, "v1");
+        self.init(1, &self.w1, "v2", &["--continues", "v1", "--supersede"]);
         self.done(1, &self.w1, "v2");
+        self.init(1, &self.w2, "v3", &["--continues", "v2", "--supersede"]);
         settle();
     }
 }
@@ -328,7 +322,7 @@ fn a_successor_writes_its_pointer_first_and_records_the_prefix() {
     let h = Hosts::new();
     h.init(1, &h.w1, "v1", &[]);
     h.s3.clear_requests();
-    h.init(1, &h.w1, "v2", &["--continues", "v1"]);
+    h.init(1, &h.w1, "v2", &["--continues", "v1", "--supersede"]);
 
     let p = pointer(&h.w1, "v1", &h.w1, "v2");
     let rel = relation_object(&h.w1, "v2", "v1");
@@ -377,14 +371,26 @@ fn a_successor_writes_its_pointer_first_and_records_the_prefix() {
     assert_eq!(mark.trim(), p);
 }
 
+/// A successor whose pointer PUT is refused opens without the relation
+/// and exits 3, leaving no relation in the bucket; the same command run
+/// again records it.
 #[test]
 fn an_unconfirmed_write_leaves_nothing_and_running_it_again_works() {
     let h = Hosts::new();
     h.init(1, &h.w1, "v1", &[]);
-    h.init(1, &h.w1, "v2", &[]);
     let p = pointer(&h.w1, "v1", &h.w1, "v2");
+    let args = [
+        "init",
+        "v2",
+        "--template",
+        h.template.to_str().unwrap(),
+        "--continues",
+        "v1",
+        "--supersede",
+    ];
     h.s3.fail("PUT", &p, 403);
-    h.fails(1, &h.w1, &["session", "link", "v2", "--continues", "v1"], 3);
+    let out = h.run(1, &h.w1, &args);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(!h
         .sessions(1)
         .join("v2/ctx/koto/links/continues/v1")
@@ -396,27 +402,8 @@ fn an_unconfirmed_write_leaves_nothing_and_running_it_again_works() {
             .collect();
     assert!(left.is_empty(), "{left:?}");
 
-    // At init too: the session opens, without the relation.
-    let v3p = pointer(&h.w1, "v1", &h.w1, "v3");
-    h.s3.fail("PUT", &v3p, 403);
-    let out = h.run(
-        1,
-        &h.w1,
-        &[
-            "init",
-            "v3",
-            "--template",
-            h.template.to_str().unwrap(),
-            "--continues",
-            "v1",
-        ],
-    );
-    assert_eq!(out.status.code(), Some(3), "{out:?}");
-    assert!(h.s3.object(&relation_object(&h.w1, "v3", "v1")).is_none());
-
     h.s3.clear_faults();
-    let v = h.ok(1, &h.w1, &["session", "link", "v2", "--continues", "v1"]);
-    assert_eq!(v["written"], true, "{v:#}");
+    h.ok(1, &h.w1, &args);
     assert!(h.s3.object(&p).is_some());
     assert!(h.s3.object(&relation_object(&h.w1, "v2", "v1")).is_some());
     assert!(h
@@ -428,48 +415,31 @@ fn an_unconfirmed_write_leaves_nothing_and_running_it_again_works() {
 #[test]
 fn another_workspace_writes_its_pointer_under_the_predecessors_prefix() {
     let h = Hosts::new();
-    let w1 = h.w1.to_str().unwrap().to_string();
     h.init(1, &h.w1, "v1", &[]);
-    // Without write access to W1's prefix, nothing is written.
+    h.done(1, &h.w1, "v1");
+    let args = [
+        "init",
+        "c",
+        "--template",
+        h.template.to_str().unwrap(),
+        "--continues",
+        "v1",
+        "--supersede",
+    ];
+    // Without write access to W1's prefix, no relation is written.
     let p = pointer(&h.w1, "v1", &h.w2, "c");
     h.s3.fail("PUT", &p, 403);
-    h.init(1, &h.w2, "c", &[]);
-    h.fails(
-        1,
-        &h.w2,
-        &[
-            "session",
-            "link",
-            "c",
-            "--continues",
-            "v1",
-            "--continues-from",
-            &w1,
-        ],
-        3,
-    );
+    let out = h.run(1, &h.w2, &args);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(h.s3.object(&relation_object(&h.w2, "c", "v1")).is_none());
     h.s3.clear_faults();
-    h.ok(
-        1,
-        &h.w2,
-        &[
-            "session",
-            "link",
-            "c",
-            "--continues",
-            "v1",
-            "--continues-from",
-            &w1,
-        ],
-    );
+    h.ok(1, &h.w2, &args);
     assert!(h.s3.object(&p).is_some());
     let relation: Value =
         serde_json::from_slice(&h.s3.object(&relation_object(&h.w2, "c", "v1")).unwrap()).unwrap();
     assert_eq!(relation["prefix"], prefix_of(&h.w1));
 
     // A prune in W1 keeps v1 and names the successor in W2.
-    h.done(1, &h.w1, "v1");
     settle();
     let out = h.ok(
         1,
@@ -487,18 +457,18 @@ fn another_workspace_writes_its_pointer_under_the_predecessors_prefix() {
     assert_eq!(e["relation_keepers"][0]["keeper"], "c", "{e:#}");
     assert!(h.sessions(1).join("v1").is_dir());
 
-    // A predecessor W1 doesn't hold is refused, writing nothing.
+    // A predecessor no store holds is refused.
     h.fails(
         1,
         &h.w2,
         &[
-            "session",
-            "link",
-            "c",
+            "init",
+            "d",
+            "--template",
+            h.template.to_str().unwrap(),
             "--continues",
             "nope",
-            "--continues-from",
-            &w1,
+            "--supersede",
         ],
         2,
     );
@@ -675,7 +645,7 @@ fn cleanup_removes_despite_a_pointer_flood_and_a_pin_still_refuses() {
 fn pointers_outlive_their_predecessor_and_go_with_their_holder() {
     let h = Hosts::new();
     h.init(1, &h.w1, "v1", &[]);
-    h.init(1, &h.w1, "v2", &["--continues", "v1"]);
+    h.init(1, &h.w1, "v2", &["--continues", "v1", "--supersede"]);
     let p = pointer(&h.w1, "v1", &h.w1, "v2");
     h.ok(1, &h.w1, &["session", "cleanup", "v1"]);
     assert!(
@@ -707,7 +677,15 @@ fn a_relation_recorded_under_the_local_backend_waits_for_its_pointer() {
     };
     let t = h.template.to_str().unwrap().to_string();
     local(&["init", "v1", "--template", &t]);
-    local(&["init", "v2", "--template", &t, "--continues", "v1"]);
+    local(&[
+        "init",
+        "v2",
+        "--template",
+        &t,
+        "--continues",
+        "v1",
+        "--supersede",
+    ]);
     let p = pointer(&h.w1, "v1", &h.w1, "v2");
     let rel = relation_object(&h.w1, "v2", "v1");
 
@@ -946,19 +924,25 @@ fn moved_dir(h: &Hosts) -> PathBuf {
 }
 
 #[test]
-fn a_rebound_successor_keeps_its_relation_and_its_back_reference() {
+fn a_successor_with_a_changed_directory_keeps_its_relation_and_its_back_reference() {
     let h = Hosts::new();
     let m = moved_dir(&h);
     h.init(1, &h.w1, "p", &[]);
-    h.init(1, &h.w1, "s", &["--continues", "p"]);
     h.done(1, &h.w1, "p");
-    let rebound = h.ok(
+    h.init(1, &h.w1, "s", &["--continues", "p", "--supersede"]);
+    let changed = h.ok(
         1,
         &m,
-        &["session", "rebind", "s", "--to", m.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "s",
+            "--execution-dir",
+            m.to_str().unwrap(),
+        ],
     );
-    assert_eq!(rebound["rebound"], true, "{rebound:#}");
-    // The rebind moves nothing in the bucket: the successor's copy, and the
+    assert_eq!(changed["execution_dir"]["changed"], true, "{changed:#}");
+    // The directory change moves nothing in the bucket: the successor's copy, and the
     // relation in it, stay under the prefix it was created under, which the
     // back-reference names.
     assert_eq!(
@@ -1020,43 +1004,27 @@ fn a_rebound_successor_keeps_its_relation_and_its_back_reference() {
 }
 
 #[test]
-fn a_writer_the_rebind_fence_refuses_writes_no_back_reference() {
+fn a_predecessor_with_a_changed_directory_is_still_kept_naming_its_successor() {
     let h = Hosts::new();
     let m = moved_dir(&h);
     h.init(1, &h.w1, "p", &[]);
-    h.init(1, &h.w1, "t", &[]);
-    h.ok(
-        1,
-        &m,
-        &["session", "rebind", "t", "--to", m.to_str().unwrap()],
-    );
-    // From the anchor the rebind retired, the write is fenced off.
-    let refused = h.fails(1, &h.w1, &["session", "link", "t", "--continues", "p"], 3);
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap()
-            .contains("session_rebound"),
-        "{refused:#}"
-    );
-    assert!(pointers_beside(&h, &h.w1, "p").is_empty());
-    assert!(!h.sessions(1).join("t/ctx/koto/links/continues/p").exists());
-}
-
-#[test]
-fn a_rebound_predecessor_is_still_kept_naming_its_successor() {
-    let h = Hosts::new();
-    let m = moved_dir(&h);
-    h.init(1, &h.w1, "p", &[]);
-    h.init(1, &h.w1, "s", &["--continues", "p"]);
     h.done(1, &h.w1, "p");
+    // The fence refuses a directory change of p once s supersedes it, so p moves
+    // first.
     h.ok(
         1,
         &m,
-        &["session", "rebind", "p", "--to", m.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "p",
+            "--execution-dir",
+            m.to_str().unwrap(),
+        ],
     );
-    // The back-reference stays where the successor wrote it, beside the
-    // predecessor's first prefix, which its header still names.
+    h.init(1, &h.w1, "s", &["--continues", "p", "--supersede"]);
+    // The back-reference goes beside the predecessor's first prefix, which
+    // its header still names.
     assert_eq!(
         pointers_beside(&h, &h.w1, "p"),
         [format!("{}/s", prefix_of(&h.w1))]
@@ -1071,7 +1039,7 @@ fn a_rebound_predecessor_is_still_kept_naming_its_successor() {
     );
     h.compile(2);
     // Host 2 has no copy of p, so it finds p only under the prefix of the
-    // directory it runs in: the one p was created under, which the rebind
+    // directory it runs in: the one p was created under, which the directory change
     // left its copy at. Once p is local, host 2 reads it from anywhere.
     h.pull(2, &h.w1, "p");
     let on2 = h.ok(

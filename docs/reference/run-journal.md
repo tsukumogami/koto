@@ -42,7 +42,7 @@ at the journal's path.
 Each session directory also holds a sidecar, `run-journal.json`, that
 caches the session's run id and the driver last recorded for it. A child
 session's sidecar also caches the template name and hash of its run's root
-session, which `koto session identity` prints. It's for koto's own use, not
+session. It's for koto's own use, not
 for readers: it goes when the session directory goes, and koto rebuilds it
 when it's missing, from the session header and, for a child's run template,
 from the headers of its ancestors on this host.
@@ -131,8 +131,7 @@ in [Context reads](#context-reads).
 
 A session is created by `koto init` (with `--template` or `--from-stdin`,
 and with `--replace-terminal`), by every child spawn (batch tasks, skip
-markers and retry respawns included), by `koto session start` (with or
-without `--parent`), and by `koto session import`. `koto session rebind`
+markers and retry respawns included), by `koto session start --parent`, and by `koto session import`. `koto session update`
 writes no `session_started`.
 
 `state_entered` is written for the initial state, for each state a chained
@@ -1412,8 +1411,7 @@ fields added at its end, which the journal's own line never carries:
 
 A run's template is its root session's: a child session's records name the
 template the run was started as, not the child's own.
-`koto session identity` prints the same two values. Each is left out when
-it can't be resolved.
+Each is left out when it can't be resolved.
 
 A `context_reads` record is never sent. A copy longer than the line cap
 isn't sent either, and is counted as dropped.

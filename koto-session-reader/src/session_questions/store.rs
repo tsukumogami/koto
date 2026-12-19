@@ -20,7 +20,7 @@ use crate::decisions::entry::{Area, Found, Listing};
 use crate::decisions::{MAX_AREA_ENTRIES, PACKS_AREA};
 use crate::fs_read::{read_store_file, ReadMode};
 
-pub use crate::decisions::entry::{is_target_id, key_path, read_listed_as, Entry};
+pub use crate::decisions::entry::{is_target_id, key_path, read_listed_owned, Entry};
 pub use crate::decisions::marker::{SupersedeMarker, SUPERSEDED_BY_KEY};
 pub use crate::decisions::{AIMED_AREA, DECISIONS_AREA};
 
@@ -42,6 +42,9 @@ impl Wanted<'_> {
             (Wanted::All, _) => true,
             (Wanted::Aimed(ts), Area::Aimed(t)) => ts.contains(t),
             (Wanted::Aimed(_), Area::Decisions) => false,
+            // A copied record is aimed at one of the session's own ids, never
+            // at a target another session holds.
+            (Wanted::Aimed(_), Area::Copies(_)) => false,
         }
     }
 }

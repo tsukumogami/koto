@@ -17,6 +17,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/continues_fixture.rs"]
+mod continues_fixture;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -419,7 +421,14 @@ fn a_plain_continues_takes_over_no_anchor() {
     let to_manager = format!("anchor:{old_anchor}");
     let q = env.raise("workrun", "is the schema final?", &to_manager);
     let new_anchor = env.anchor("lane2", Some(&top));
-    env.held("lanerun2", &new_anchor, &["--continues", "lanerun"]);
+    // Continues the lane, but nothing fenced it (an older koto's
+    // `--continues` alone).
+    env.held("lanerun2", &new_anchor, &[]);
+    let sessions = env.root.join("sessions");
+    continues_fixture::link_unfenced(&sessions, "lanerun2", "lanerun");
+    assert!(sessions
+        .join("lanerun2/ctx/koto/links/continues/lanerun")
+        .is_file());
     for at in ["lanerun2", new_anchor.as_str()] {
         assert!(env.owner_read(at).is_empty(), "owner read at {at}");
         assert!(env.plain_read(at).is_empty(), "plain read at {at}");
@@ -789,7 +798,14 @@ fn a_plain_continues_may_not_act_on_a_question_waiting_on_the_old_anchor() {
     let to_manager = format!("anchor:{old_anchor}");
     let q = env.raise("workrun", "is the schema final?", &to_manager);
     let new_anchor = env.anchor("lane2", Some(&top));
-    env.held("lanerun2", &new_anchor, &["--continues", "lanerun"]);
+    // Continues the lane, but nothing fenced it (an older koto's
+    // `--continues` alone).
+    env.held("lanerun2", &new_anchor, &[]);
+    let sessions = env.root.join("sessions");
+    continues_fixture::link_unfenced(&sessions, "lanerun2", "lanerun");
+    assert!(sessions
+        .join("lanerun2/ctx/koto/links/continues/lanerun")
+        .is_file());
     refused(&env.answer("workrun", &q, "lanerun2"));
     refused(&env.pass_up("workrun", &q, "lanerun2", &format!("anchor:{top}")));
     not_allowed(&env.carry("workrun", &q, "lanerun2", "session:lanerun2"));

@@ -67,16 +67,23 @@ pub enum LinkKind {
     /// ([`crate::session::fleet::record::adopt`]); the record, not the
     /// link, is what readers take as the dispatcher.
     AdoptedBy,
+    /// The peer recorded a wait naming the session holding the link in a
+    /// `session` item (DESIGN-declared-waits.md, Decision 5). The session's
+    /// terminal tick reads these to ring each waiter still waiting on it.
+    /// Never removed when the wait ends: a stale one rings nothing. Joins no
+    /// retention hierarchy (`crate::session::hierarchy`).
+    WaitedBy,
 }
 
 impl LinkKind {
     /// Every kind koto knows.
-    pub const ALL: [LinkKind; 5] = [
+    pub const ALL: [LinkKind; 6] = [
         LinkKind::DispatchedBy,
         LinkKind::HeldBy,
         LinkKind::Closes,
         LinkKind::Continues,
         LinkKind::AdoptedBy,
+        LinkKind::WaitedBy,
     ];
 
     /// The kind's key component, as it appears in `koto/links/<kind>/`.
@@ -87,6 +94,7 @@ impl LinkKind {
             LinkKind::Closes => "closes",
             LinkKind::Continues => "continues",
             LinkKind::AdoptedBy => "adopted-by",
+            LinkKind::WaitedBy => "waited-by",
         }
     }
 
@@ -564,9 +572,38 @@ where
     };
     let key = link_key(kind, pred);
     let content = serde_json::to_vec(&body)?;
+    // The path index learns of the relation before the link exists, under
+    // the shared index lock held across the write, so a rebuild can't slip
+    // between the row and the link.
+    let _index = record_continues_row(&store.session_dir(session), session, pred, &body);
     store.add_with_writer(session, &key, &content, WRITER_KOTO)?;
     append_to_session_best_effort(store, session, &added_event(&key, &content, WRITER_KOTO));
     Ok(LinkWrite::Written)
+}
+
+/// Append the path index's continues row for `holder`, whose session
+/// directory is `holder_dir`, naming `pred`, and return the shared index
+/// lock to hold across the write the row describes. The sessions directory
+/// is the holder directory's parent. Best effort (see
+/// [`crate::session::path_index::record_lineage`]).
+pub(crate) fn record_continues_row(
+    holder_dir: &Path,
+    holder: &str,
+    pred: &str,
+    body: &LinkBody,
+) -> crate::session::path_index::LineageGuard {
+    use crate::session::path_index::{record_lineage, LineageRow};
+    let Some(base) = holder_dir.parent() else {
+        return crate::session::path_index::LineageGuard::none();
+    };
+    record_lineage(
+        base,
+        &[LineageRow::Continues {
+            holder: holder.to_string(),
+            peer: pred.to_string(),
+            peer_id: body.session_id.clone(),
+        }],
+    )
 }
 
 /// The standalone reserved records [`write_reserved_record`] and
@@ -1155,6 +1192,10 @@ mod tests {
             actor: Default::default(),
             at: "2026-01-01T00:00:00Z".to_string(),
             replaced: false,
+            place: None,
+            root: None,
+            attempt: None,
+            package: None,
         };
         crate::engine::persistence::append_supersede_fence(
             &path,
@@ -1193,6 +1234,10 @@ mod tests {
             actor: Default::default(),
             at: "2026-01-01T00:00:00Z".to_string(),
             replaced: true,
+            place: None,
+            root: None,
+            attempt: None,
+            package: None,
         };
         crate::engine::persistence::append_supersede_fence(
             &path,

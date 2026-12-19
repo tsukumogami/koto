@@ -375,7 +375,7 @@ fn lock_given_up() -> std::sync::MutexGuard<'static, std::collections::HashSet<S
 /// refusal's code and its own fixed message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushRefusal {
-    /// `session_migrated`, `session_superseded` or `session_rebound`.
+    /// `session_migrated` or `session_superseded`.
     pub code: &'static str,
     /// The refusal's message, which begins with its code.
     pub message: String,

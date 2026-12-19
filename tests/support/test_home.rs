@@ -17,8 +17,12 @@
 //! the suites it starts, and a shell configured for the cloud backend sets
 //! the others. It also sets `KOTO_TEST_HOME`, which a re-run of the test
 //! binary inherits: a process that finds it set keeps the `HOME` and the
-//! store variables its parent gave it. So does a run from a shell that
-//! exports it, which is why nothing outside the suite should set it.
+//! store variables its parent gave it, but only when the marker names the
+//! `HOME` it was given and that is a directory under the system temp
+//! directory: a marker exported by a shell, beside the real `HOME`, is
+//! ignored and the home redirected as usual. The redirect also removes
+//! `KOTO_HOME` and the anchor variables `KOTO_ANCHOR` and
+//! `KOTO_DISPATCHER_ANCHOR`.
 //!
 //! `koto_command.rs` and `host_session.rs` include it, so every test that
 //! runs koto gets it without naming it; a test crate that includes neither
@@ -45,12 +49,32 @@ const SESSIONS_BASE_ENV: &str = "KOTO_SESSIONS_BASE";
 /// The prefix of every session-backend variable koto reads.
 const SESSION_ENV_PREFIX: &str = "KOTO_SESSION_";
 
+/// The variables naming the agent session's anchor and its dispatcher's,
+/// which koto links new sessions and anchors to.
+pub const ANCHOR_ENV_NAMES: [&str; 2] = ["KOTO_ANCHOR", "KOTO_DISPATCHER_ANCHOR"];
+
+/// Whether this process was started by a test process that already
+/// redirected its home: the marker names the `HOME` it was given, a
+/// directory under the system temp directory. A marker alone isn't
+/// enough. A shell that exports it, or a run that inherits one from
+/// elsewhere, would otherwise keep the real `HOME`, `KOTO_HOME` and store
+/// variables, and a cloud-configured `KOTO_HOME` reaches the real bucket
+/// (koto#1040).
+fn inherited_home_is_ours() -> bool {
+    let (Some(marker), Some(home)) = (std::env::var_os(TEST_HOME_ENV), std::env::var_os("HOME"))
+    else {
+        return false;
+    };
+    let marker = PathBuf::from(marker);
+    marker.as_os_str() == home && marker.starts_with(std::env::temp_dir()) && marker.is_dir()
+}
+
 /// The directory this process created, removed at exit.
 static CREATED: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(unix)]
 extern "C" fn redirect_home() {
-    if std::env::var_os(TEST_HOME_ENV).is_some() {
+    if inherited_home_is_ours() {
         return;
     }
     let dir = match tempfile::Builder::new().prefix("koto-test-home-").tempdir() {
@@ -61,8 +85,14 @@ extern "C" fn redirect_home() {
         }
     };
     std::env::set_var("HOME", &dir);
-    // A KOTO_HOME from the shell would move the koto root past this HOME.
+    // A KOTO_HOME from the shell would move the koto root past this HOME,
+    // and its config.toml can select the cloud backend.
     std::env::remove_var("KOTO_HOME");
+    // An agent's shell names its anchor and its dispatcher's: a koto run
+    // that inherits them links what it creates into that agent's tree.
+    for name in ANCHOR_ENV_NAMES {
+        std::env::remove_var(name);
+    }
     std::env::remove_var("XDG_CACHE_HOME");
     // The session store follows these before HOME: a koto gate sets
     // KOTO_SESSIONS_BASE on every command it runs, and a shell can carry a

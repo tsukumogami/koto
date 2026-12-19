@@ -144,12 +144,14 @@ pub enum DeciderKind {
 }
 
 /// How a person's answer was read, as `koto decisions history` gives it:
-/// its prompt checked on this host (`verified`), or held only as a remote
-/// session's answer (`a remote session's answer`).
+/// its prompt checked on this host (`verified`), held only as a remote
+/// session's answer (`a remote session's answer`), or entered for the
+/// person by a program (`program`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reading {
     Verified,
     Remote,
+    Program,
 }
 
 /// The entry that closes a question.
@@ -164,6 +166,24 @@ pub struct InEffect {
     pub time: String,
     /// A person's answer's reading; `None` for a session's entry.
     pub reading: Option<Reading>,
+    /// The program that entered a person's answer for them; `None` for
+    /// any other entry.
+    pub program: Option<String>,
+}
+
+impl InEffect {
+    /// Who settled the question, as koto's reads report it
+    /// ([`crate::decisions::questions::settled_by`]): `person-program` for
+    /// an answer a program entered for a person, else `person` or
+    /// `session` by the decider.
+    pub fn settled_by(&self) -> &'static str {
+        use crate::decisions::questions::settled;
+        match (self.reading, self.decider) {
+            (Some(Reading::Program), _) => settled::PERSON_PROGRAM,
+            (_, DeciderKind::Person) => settled::PERSON,
+            (_, DeciderKind::Session) => settled::SESSION,
+        }
+    }
 }
 
 /// Whether a question is open.
@@ -391,18 +411,33 @@ fn build(
                 ctx.opened(path);
             }
         }
-        let entries = store::read_listed_as(
-            s,
-            listing,
-            || standing::header_session_id(ctx, s),
-            || {
+        let entries = store::read_listed_owned(s, listing, || {
+            let header = {
+                let path = ctx.state_file(s);
+                ctx.opened(&path);
+                crate::engine::persistence::read_header(&path).ok()
+            };
+            let imported = {
                 let path = ctx_dir.join("koto/imported-from");
                 if path.exists() {
                     ctx.opened(&path);
                 }
                 store::imported_from_id(&ctx.root, &ctx.session_dir(s))
-            },
-        );
+            };
+            crate::decisions::entry::OwnIds {
+                header: header.as_ref().map(|h| h.session_id.clone()),
+                absorbed: header
+                    .map(|h| {
+                        h.absorbed
+                            .into_iter()
+                            .filter(|a| !a.session_id.is_empty())
+                            .map(|a| (a.name, a.session_id))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                imported,
+            }
+        });
         sessions.insert(s.clone(), entries);
     }
     // A decision past its recording session's fence counts for nothing, so
@@ -421,8 +456,11 @@ fn build(
             cutoffs.insert(s.clone(), through);
         }
     }
+    let names: Vec<String> = sessions.keys().cloned().collect();
+    let claims =
+        crate::decisions::claims::resolve_logs(&names, |n| ctx.state_file(n), |p| ctx.opened(p));
     Ok((
-        Index::from_sessions_cut(sessions, cutoffs, loaded.clone()),
+        Index::from_sessions_cut(sessions, cutoffs, loaded.clone()).with_claims(claims),
         holders,
     ))
 }
@@ -525,17 +563,22 @@ fn questions(
 }
 
 fn in_effect(ctx: &Ctx, index: &Index, a: &body::DecisionBody) -> InEffect {
-    let reading = a.prompt.as_ref().map(|_| {
-        if index
-            .holders(a)
-            .iter()
-            .any(|h| standing::verified_in(ctx, h, a))
-        {
-            Reading::Verified
-        } else {
-            Reading::Remote
-        }
-    });
+    use crate::decisions::questions::{settled, settled_by};
+    let by = settled_by(a);
+    let reading = match by.settled_by {
+        settled::PERSON_PROGRAM => Some(Reading::Program),
+        _ => a.prompt.as_ref().map(|_| {
+            if index
+                .holders(a)
+                .iter()
+                .any(|h| standing::verified_in(ctx, h, a))
+            {
+                Reading::Verified
+            } else {
+                Reading::Remote
+            }
+        }),
+    };
     InEffect {
         outcome: match a.outcome.as_str() {
             "answered" => Outcome::Answered,
@@ -551,6 +594,7 @@ fn in_effect(ctx: &Ctx, index: &Index, a: &body::DecisionBody) -> InEffect {
         id: a.id.clone(),
         time: a.time.clone(),
         reading,
+        program: by.program.map(str::to_string),
     }
 }
 

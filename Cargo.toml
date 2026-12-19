@@ -14,7 +14,7 @@ members = ["koto-stability-tests", "koto-session-reader", "koto-session-list"]
 # koto and koto-session-reader release together under one version. The
 # release hook stamps this line; koto-stability-tests keeps its own version.
 [workspace.package]
-version = "0.55.1-dev"
+version = "0.58.1-dev"
 
 [package]
 name = "koto"
@@ -45,7 +45,7 @@ koto-session-reader = { path = "koto-session-reader" }
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml_ng = "0.10"
 sha2 = "0.10"
 hex = "0.4"
@@ -105,6 +105,13 @@ harness = false
 # means the filter is misimplemented.
 [[bench]]
 name = "recursion_caps"
+harness = false
+
+# The session-mode read: one read on a store of 5,000 anchors opens only the
+# asked session's chain and finishes in under two seconds. A plain main that
+# exits non-zero on a breach.
+[[bench]]
+name = "session_mode_read"
 harness = false
 
 [features]

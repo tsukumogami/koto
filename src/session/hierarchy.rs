@@ -29,6 +29,10 @@
 //! instant is the latest stop among its members, and it is released when the
 //! retention (`retention.keep`) has passed since then.
 //!
+//! A waited-by link (`koto/links/waited-by/<waiter>`) is no edge either and
+//! is not read at all: it only routes a wake, so a session someone waits on
+//! is released as if nobody did.
+//!
 //! A continues link (`koto/links/continues/<pred>`) is no edge. The scan
 //! keeps it out of every component and resolves it into a directed list
 //! that [`Judge::relation`] reads as an overlay beside the pin: a session
@@ -61,6 +65,7 @@ use std::path::Path;
 pub use facts::{
     AimedFact, ContinuesFact, ImportedFrom, LinkFact, SessionFacts, IMPORTED_FROM_KEY,
 };
+pub(crate) use graph::{is_session_entry, session_names};
 pub use graph::{Directed, Edge, Graph, Scope, Via};
 pub use judge::{
     CloseKind, Judge, Judgment, Keeper, Member, MemberKind, ReleaseInstant, Retention, Unreadable,
@@ -68,9 +73,9 @@ pub use judge::{
 };
 pub use relation::{RelationKeeper, RelationVerdict, Standing, Unchecked, UncheckedError};
 pub use render::{
-    close_command, display_text, keeper_json, keeper_line, pin_fields, pin_json, pin_text,
-    query_json, query_text, reason_text, relation_json, relation_report_json, relation_text,
-    release_json, render_text, retention_json, sanitize, to_json,
+    close_command, display_text, held_copies_json, keeper_json, keeper_line, pin_fields, pin_json,
+    pin_text, query_json, query_text, reason_text, relation_json, relation_report_json,
+    relation_text, release_json, render_text, retention_json, sanitize, to_json,
 };
 pub use settings::{RetentionSettings, Setting, SettingError};
 

@@ -541,7 +541,7 @@ fn probe_appends_in_process_under_a_hosting_session() {
         }
     }
     let backend = LocalBackend::with_base_dir(sessions);
-    koto::cli::session::handle_update(&backend, WORKFLOW, "probe intent").unwrap();
+    koto::cli::session::record_intent(&backend, WORKFLOW, "probe intent").unwrap();
 }
 
 /// One run of the probe in a child of this binary, with the hosting
@@ -563,9 +563,13 @@ impl Probe {
         let probe = Probe { _dir: dir, root };
 
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        // The child's test-home guard keeps a preset HOME only when the
+        // marker names that same directory, so mark the probe's home as the
+        // one this run made.
         koto_command::scrub(&mut cmd)
             .current_dir(&probe.root)
             .env("HOME", probe.root.join("home"))
+            .env("KOTO_TEST_HOME", probe.root.join("home"))
             .env(PROBE, &probe.root)
             .env("CLAUDE_CODE_SESSION_ID", SESSION_ID)
             .env("KOTO_WORKFLOWS_DIR", probe.handoff())

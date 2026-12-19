@@ -198,3 +198,106 @@ fn a_close_marker_counts_only_for_the_session_it_names() {
         "0123456789abcdef/anchor-a/ctx/koto/closed"
     );
 }
+
+// ===== The local children pointer =====
+
+mod local_pointer {
+    use super::*;
+    use crate::engine::types::StateFileHeader;
+    use crate::session::local::LocalBackend;
+    use crate::session::SessionBackend;
+
+    fn store() -> (tempfile::TempDir, LocalBackend) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let local = LocalBackend::with_base_dir(tmp.path().join("sessions"));
+        (tmp, local)
+    }
+
+    fn anchor(local: &LocalBackend, name: &str, parent: Option<&str>) -> String {
+        let mut header: StateFileHeader = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "workflow": name,
+            "template_hash": "abc",
+            "created_at": "2026-01-01T00:00:00Z",
+            "kind": "anchor",
+        }))
+        .unwrap();
+        header.session_id = crate::engine::types::generate_session_id();
+        local.create(name).unwrap();
+        crate::engine::persistence::append_header(&local.state_path(name), &header).unwrap();
+        let mut e = started("created", parent, None);
+        if let EventPayload::AnchorStarted(s) = &mut e.payload {
+            s.dispatched_by = parent.map(str::to_string);
+        }
+        local
+            .append_event(name, &e.payload, "2026-12-01T00:00:00.000Z")
+            .unwrap();
+        header.session_id
+    }
+
+    fn pointer_path(local: &LocalBackend, parent: &str, child: &str) -> std::path::PathBuf {
+        let own = local_store_prefix(local).unwrap();
+        local
+            .ctx_path(parent)
+            .join(format!("{DISPATCHED_AREA}/{own}/{child}"))
+    }
+
+    #[test]
+    fn local_children_pointer_is_written_into_the_parents_context() {
+        let (_tmp, local) = store();
+        anchor(&local, "parent", None);
+        let sid = anchor(&local, "child", Some("parent"));
+        let backend = Backend::Local(local);
+        let Backend::Local(local) = &backend else {
+            unreachable!()
+        };
+        let own = local_store_prefix(local).unwrap();
+        let key = pointer_key(&own, "parent", &own, "child").unwrap();
+        assert_eq!(
+            try_write_pointer(&backend, "child"),
+            PointerWrite::Written { key: key.clone() }
+        );
+        let bytes = std::fs::read(pointer_path(local, "parent", "child")).unwrap();
+        let body = parse_pointer_body(&bytes).unwrap();
+        assert_eq!(body.holder_session_id, sid);
+
+        assert_eq!(
+            try_write_pointer(&backend, "child"),
+            PointerWrite::Present { key }
+        );
+        assert_eq!(
+            std::fs::read(pointer_path(local, "parent", "child")).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn local_children_pointer_with_no_dispatcher_writes_nothing() {
+        let (_tmp, local) = store();
+        anchor(&local, "alone", None);
+        let backend = Backend::Local(local);
+        assert_eq!(
+            try_write_pointer(&backend, "alone"),
+            PointerWrite::NoDispatcher
+        );
+        let Backend::Local(local) = &backend else {
+            unreachable!()
+        };
+        assert!(!local
+            .ctx_path("alone")
+            .join("koto")
+            .join("dispatched")
+            .exists());
+    }
+
+    #[test]
+    fn local_children_pointer_to_a_dispatcher_not_on_this_host_fails() {
+        let (_tmp, local) = store();
+        anchor(&local, "child", Some("elsewhere"));
+        let backend = Backend::Local(local);
+        assert!(matches!(
+            try_write_pointer(&backend, "child"),
+            PointerWrite::Failed { key: Some(_), .. }
+        ));
+    }
+}

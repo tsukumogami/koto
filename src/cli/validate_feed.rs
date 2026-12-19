@@ -333,19 +333,33 @@ Body text.
 
     /// A log holding everything the command-running work added -- the anchored
     /// header, the anchoring events, and an action event carrying `truncated`
-    /// -- validates clean against the contract koto ships. The rebind appears
-    /// twice: once with the anchor it moved away from, once without, which is
-    /// what a session that had no anchor to move away from writes.
+    /// -- validates clean against the contract koto ships. The directory change
+    /// appears twice in each of its two shapes (the current
+    /// `execution_dir_changed` and an older koto's `execution_anchor_rebound`):
+    /// once with the directory it moved away from, once without, which is what
+    /// a session that had no directory to move away from writes.
     #[test]
     fn shipped_spec_accepts_the_command_running_events() {
         let log = write_temp(&format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             anchored_header_line(),
             r#"{"seq":1,"timestamp":"2024-01-01T00:00:00Z","type":"execution_anchor_adopted","payload":{"anchor":"/home/user/src/koto"}}"#,
+            r#"{"seq":6,"timestamp":"2024-01-01T00:00:05Z","type":"execution_dir_changed","payload":{"from":"/home/user/work/koto","to":"/home/user/src/koto"}}"#,
+            r#"{"seq":7,"timestamp":"2024-01-01T00:00:06Z","type":"execution_dir_changed","payload":{"to":"/home/user/src/koto"}}"#,
             r#"{"seq":4,"timestamp":"2024-01-01T00:00:03Z","type":"execution_anchor_rebound","payload":{"from":"/home/user/src/koto","to":"/home/user/work/koto"}}"#,
             r#"{"seq":5,"timestamp":"2024-01-01T00:00:04Z","type":"execution_anchor_rebound","payload":{"to":"/home/user/work/koto"}}"#,
             r#"{"seq":2,"timestamp":"2024-01-01T00:00:01Z","type":"default_action_executed","payload":{"state":"detect","command":"git branch --show-current","exit_code":0,"stdout":"main","stderr":"","truncated":true}}"#,
             r#"{"seq":3,"timestamp":"2024-01-01T00:00:02Z","type":"variable_captured","payload":{"key":"BRANCH","value":"main"}}"#,
+        ));
+        let result = validate_feed_with_spec(log.path().to_str().unwrap(), &shipped_spec());
+        assert!(result.is_ok(), "shipped spec rejected: {:?}", result.err());
+
+        // A refreshed command environment, with both lists and with neither.
+        let log = write_temp(&format!(
+            "{}\n{}\n{}\n",
+            anchored_header_line(),
+            r#"{"seq":1,"timestamp":"2024-01-01T00:00:00Z","type":"environment_refreshed","payload":{"changed":["PATH","HOME"],"dropped":["","bin"]}}"#,
+            r#"{"seq":2,"timestamp":"2024-01-01T00:00:01Z","type":"environment_refreshed","payload":{}}"#,
         ));
         let result = validate_feed_with_spec(log.path().to_str().unwrap(), &shipped_spec());
         assert!(result.is_ok(), "shipped spec rejected: {:?}", result.err());
@@ -469,7 +483,8 @@ Body text.
         }
     }
 
-    /// The events `koto session rebind --whole` writes, each missing a field
+    /// The events an older koto's whole-binding move wrote, which old logs
+    /// still carry, each missing a field
     /// koto-session-reader's payload type requires (or, for the move's own
     /// `execution_anchor_rebound`, with `epoch` of the wrong type), so a
     /// clean result can only mean the spec doesn't declare the shape.
@@ -504,8 +519,8 @@ Body text.
         }
     }
 
-    /// The lines the close of a replaced run writes (`koto init --replaces`,
-    /// `koto session replace`): a `workflow_cancelled` naming the new run
+    /// The lines the close of a replaced run wrote under an older koto,
+    /// which old logs still carry: a `workflow_cancelled` naming the new run
     /// and a `session_superseded` fence marked `replaced`, beside a plain
     /// fence without the flag, validate clean. Each malformed variant is
     /// rejected, which only a spec that declares the fields can do: the

@@ -36,11 +36,13 @@ pub mod attempts;
 pub mod attest;
 pub mod body;
 pub mod chain;
+pub mod children;
 pub mod decider;
 pub mod fleet;
 pub mod gate_pass;
 pub mod history;
 pub mod marker;
+pub mod owner_chain;
 pub mod packets;
 pub mod precedent;
 pub mod prompt;
@@ -52,12 +54,13 @@ pub mod store;
 pub mod typed;
 
 pub use koto_session_reader::decisions::{
-    is_decision_area_key, is_decision_id, is_write_once_key, AIMED_AREA, DECISIONS_AREA,
-    FORMAT_VERSION, ID_WIDTH, MAX_AREA_ENTRIES, PACKS_AREA,
+    is_decision_area_key, is_decision_id, is_write_once_key, AIMED_AREA, COPIES_AREA,
+    DECISIONS_AREA, FORMAT_VERSION, ID_WIDTH, MAX_AREA_ENTRIES, PACKS_AREA, REPLACED_MARKER,
+    REPLACED_PROBLEM,
 };
 
-/// The three areas, as context-key prefixes without the trailing slash.
-pub const AREAS: [&str; 3] = [DECISIONS_AREA, AIMED_AREA, PACKS_AREA];
+/// The four areas, as context-key prefixes without the trailing slash.
+pub const AREAS: [&str; 4] = [DECISIONS_AREA, AIMED_AREA, COPIES_AREA, PACKS_AREA];
 
 /// The question content area: one write-once file per question, keyed by
 /// the escalate's decision id, holding the bytes a person was shown
@@ -251,6 +254,14 @@ mod tests {
         assert!(is_write_once_key("koto/decisions/000000000001"));
         assert!(!is_decision_area_key("koto/superseded-by"));
         assert!(!is_write_once_key("koto/superseded-carry-complete"));
+        assert!(!is_write_once_key("koto/links/held-by/a"));
+    }
+
+    #[test]
+    fn write_once_key_covers_children_area() {
+        assert!(is_write_once_key("koto/children/x/y/z/000000000001"));
+        assert!(is_write_once_key("Koto/CHILDREN/x/y/z/000000000001"));
+        assert!(!is_decision_area_key("koto/children/x/y/z/000000000001"));
         assert!(!is_write_once_key("koto/links/held-by/a"));
     }
 

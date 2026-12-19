@@ -76,6 +76,15 @@ impl Index {
         }
     }
 
+    /// This index with the claims to absorbed ids resolved for it.
+    pub fn with_claims(
+        mut self,
+        claims: BTreeMap<String, crate::decisions::claims::IdClaim>,
+    ) -> Self {
+        self.maps.claims = claims;
+        self
+    }
+
     /// What the lookups asked for beyond what the index was loaded with.
     pub fn asked(&self) -> Asked {
         self.asked.borrow().clone()

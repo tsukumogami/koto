@@ -12,6 +12,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/continues_fixture.rs"]
+mod continues_fixture;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -145,19 +147,24 @@ impl Env {
         self.ok(&["init", name, "--template", self.template.to_str().unwrap()]);
     }
 
+    /// `succ` continuing `pred`: through `koto init --continues
+    /// --supersede`, or, unfenced, as an older koto's `--continues` alone
+    /// wrote it (`support/continues_fixture.rs`).
     fn successor(&self, pred: &str, succ: &str, supersede: bool) {
-        let mut args = vec![
-            "init",
-            succ,
-            "--template",
-            self.template.to_str().unwrap(),
-            "--continues",
-            pred,
-        ];
         if supersede {
-            args.push("--supersede");
+            self.ok(&[
+                "init",
+                succ,
+                "--template",
+                self.template.to_str().unwrap(),
+                "--continues",
+                pred,
+                "--supersede",
+            ]);
+        } else {
+            self.init(succ);
+            continues_fixture::link_unfenced(&self.sessions(), succ, pred);
         }
-        self.ok(&args);
     }
 
     /// a -> b -> c, each superseded by the next.
@@ -229,11 +236,16 @@ fn assert_stop(chain: &Value, stop: &str) {
 
 /// Every path under `dir` (relative) with its bytes; a directory maps to
 /// nothing and a symlink to its target.
+/// Every file under `dir` but the old-forms record at its top, which each
+/// `koto session chain` appends to and which isn't part of the store.
 fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let rel = path.strip_prefix(root).unwrap().display().to_string();
+            if rel == "_old_forms.jsonl" {
+                continue;
+            }
             let meta = std::fs::symlink_metadata(&path).unwrap();
             if meta.file_type().is_symlink() {
                 let target = std::fs::read_link(&path).unwrap();
