@@ -1707,7 +1707,7 @@ fn the_spawning_tick_after_a_rewind_reports_no_orphans() {
 /// `parent~1.<task>`. The move rewrites the child's header to name the
 /// branch, but a copy whose header still names the parent (a move whose
 /// header rewrite didn't land, or a session restored from before it) is
-/// left out too: the backfill registers only `parent.<task>` sessions (the
+/// left out too: the backfill leaves `parent~<N>.<task>` sessions out (the
 /// design's condition 2), so that leftover isn't registered in the current
 /// epoch and the gate doesn't count it.
 #[test]
@@ -1765,4 +1765,340 @@ fn the_backfill_leaves_an_older_rewinds_branch_out() {
         output
     );
     assert_eq!(output["completed"], 0, "{}", output);
+}
+
+/// The children a `koto workflows --children parent` lists, by name.
+fn listed_children(dir: &Path) -> Vec<String> {
+    let (ok, json, stderr) = run_koto(dir, &["workflows", "--children", "parent"]);
+    assert!(ok, "{}", stderr);
+    let mut names: Vec<String> = json
+        .as_array()
+        .unwrap_or_else(|| panic!("children list: {}", json))
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A parent that had children made with `koto init --parent` before the
+/// child list, one of them named outside `parent.<task>`, keeps that child
+/// when a new `--parent` child puts it on the list: the backfill registers
+/// `side-job` under its unbatched pseudo-task. A `parent~1.task-a` session
+/// an older koto's rewind left behind is still not registered.
+#[test]
+fn a_legacy_parents_init_made_child_keeps_its_parent() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    init_parent(dir);
+    for name in ["side-job", "parent.task-a"] {
+        let (ok, stderr) = init_child(dir, name, Some("parent"));
+        assert!(ok, "{} init failed: {}", name, stderr);
+    }
+    strip_child_list(dir);
+    assert!(registrations(dir).is_empty());
+
+    // An older koto's rewind moved task-a to its epoch branch, with the
+    // header still naming the parent. `koto init` refuses a `~`, so the
+    // session is moved into place.
+    let base = sessions_base(dir);
+    let local = koto::session::local::LocalBackend::with_base_dir(base.clone());
+    local.relocate("parent.task-a", "parent~1.task-a").unwrap();
+    let moved = state_path(dir, "parent~1.task-a");
+    let mut lines: Vec<serde_json::Value> = std::fs::read_to_string(&moved)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    lines[0]["parent_workflow"] = serde_json::json!("parent");
+    let text: String = lines
+        .iter()
+        .map(|v| format!("{}\n", serde_json::to_string(v).unwrap()))
+        .collect();
+    std::fs::write(&moved, text).unwrap();
+    assert_eq!(
+        local
+            .read_header("parent~1.task-a")
+            .unwrap()
+            .parent_workflow
+            .as_deref(),
+        Some("parent")
+    );
+
+    let (ok, stderr) = init_child(dir, "parent.extra", Some("parent"));
+    assert!(ok, "parent.extra init failed: {}", stderr);
+
+    let regs = registrations(dir);
+    assert_eq!(
+        regs.get(".side-job"),
+        Some(&("side-job".to_string(), header_session_id(dir, "side-job"))),
+        "{:?}",
+        regs
+    );
+    assert_eq!(
+        regs.get(".parent.extra"),
+        Some(&(
+            "parent.extra".to_string(),
+            header_session_id(dir, "parent.extra")
+        )),
+        "{:?}",
+        regs
+    );
+    assert!(
+        !regs.values().any(|(n, _)| n == "parent~1.task-a"),
+        "{:?}",
+        regs
+    );
+    assert_eq!(regs.len(), 2, "{:?}", regs);
+    assert_eq!(listed_children(dir), vec!["parent.extra", "side-job"]);
+}
+
+/// A session made with `koto init parent.beta --parent parent` before the
+/// batch is a registered child of the parent, not task `beta`'s child: the
+/// batch gives `beta` `parent.beta-2`, the gate counts `parent.beta-2` for
+/// the task, and `parent.beta` is left byte for byte as it was.
+#[test]
+fn a_child_made_with_init_parent_at_a_task_name_stays_out_of_the_batch() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    init_parent(dir);
+    let (ok, stderr) = init_child(dir, "parent.beta", Some("parent"));
+    assert!(ok, "parent.beta init failed: {}", stderr);
+    let made = state_path(dir, "parent.beta");
+    let before = std::fs::read(&made).unwrap();
+
+    submit_tasks(dir, &TASKS);
+    let regs = registrations(dir);
+    assert_eq!(
+        regs[".parent.beta"],
+        (
+            "parent.beta".to_string(),
+            header_session_id(dir, "parent.beta")
+        )
+    );
+    let (beta_name, beta_id) = regs["beta"].clone();
+    assert_eq!(beta_name, "parent.beta-2");
+    assert_eq!(beta_id, header_session_id(dir, "parent.beta-2"));
+
+    for name in ["parent.alpha", "parent.beta-2", "parent.gamma"] {
+        finish_child(dir, name, "done");
+    }
+    let (ok, _, stderr) = run_koto(dir, &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+
+    let backend = CountingBackend::new(&sessions_base(dir));
+    let output = gate_output(&backend);
+    let beta = gate_entry(&output, "parent.beta-2");
+    assert_eq!(beta["outcome"], "success", "{}", beta);
+    // `parent.beta` is still running, and it holds up nothing: the batch
+    // is complete with its three tasks' children.
+    let mut names: Vec<String> = gate_children(&output).into_iter().map(|(n, _)| n).collect();
+    names.sort();
+    assert_eq!(names, vec!["parent.alpha", "parent.beta-2", "parent.gamma"]);
+    assert_eq!(output["outstanding"], serde_json::json!([]), "{}", output);
+    assert_eq!(output["all_complete"], true, "{}", output);
+    assert_eq!(std::fs::read(&made).unwrap(), before);
+    assert_eq!(backend.list_count(), 0);
+}
+
+/// The child reads one advance of the parent makes, in the order
+/// `handle_next` makes them: the collection, the gate fed the collection's
+/// reads, a fresh read of the parent, and the scheduler fed them too.
+fn counted_advance(
+    backend: &CountingBackend,
+    template: &CompiledTemplate,
+    dir: &Path,
+) -> (
+    koto::cli::child_list::Collection,
+    serde_json::Value,
+    Vec<String>,
+) {
+    let (_, events) = backend.read_events("parent").unwrap();
+    backend.reset();
+    let collection = koto::cli::child_list::collect(backend, "parent", &events, || Some(()));
+    let reads = collection.reads.clone();
+    let (_, events) = backend.read_events("parent").unwrap();
+    let output = koto::cli::batch::build_children_complete_output_with(
+        backend,
+        "parent",
+        &events,
+        template,
+        "plan",
+        None,
+        Some(reads.clone()),
+    )
+    .1;
+    let (_, post_events) = backend.read_events("parent").unwrap();
+    {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("KOTO_HOME", dir.join("koto-home"));
+        let outcome = koto::cli::batch::run_batch_scheduler_with(
+            backend,
+            template,
+            "plan",
+            "parent",
+            &post_events,
+            Some(reads),
+        );
+        std::env::remove_var("KOTO_HOME");
+        outcome.expect("scheduler run");
+    }
+    let child_reads = backend
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::ReadEvents(id) if id != "parent" => Some(id),
+            _ => None,
+        })
+        .collect();
+    (collection, output, child_reads)
+}
+
+/// One advance of a 200-child batch with 150 children collected lists
+/// nothing and reads each of the 50 open children exactly once
+/// (DESIGN-parent-child-list.md, Test Plan item 6). Once the 50 finish, the
+/// next advance records 50 `child_completed` events with each child's
+/// registered id, and the advance after that reads no child.
+#[test]
+fn an_advance_of_a_large_batch_reads_only_its_open_children() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    init_parent(dir);
+    let backend = CountingBackend::new(&sessions_base(dir));
+    let tasks: Vec<String> = (0..200).map(|i| format!("t{:03}", i)).collect();
+    let mut fields = HashMap::new();
+    fields.insert(
+        "tasks".to_string(),
+        serde_json::json!(tasks
+            .iter()
+            .map(|t| serde_json::json!({"name": t, "waits_on": [], "vars": {}}))
+            .collect::<Vec<_>>()),
+    );
+    backend
+        .append_event(
+            "parent",
+            &EventPayload::EvidenceSubmitted {
+                state: "plan".to_string(),
+                fields,
+                submitter_cwd: Some(dir.to_path_buf()),
+                source: None,
+                exported_fields: None,
+            },
+            "2026-01-01T00:00:01Z",
+        )
+        .unwrap();
+    let (_, events) = backend.read_events("parent").unwrap();
+    let template = parent_template(&events);
+    {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("KOTO_HOME", dir.join("koto-home"));
+        let outcome =
+            koto::cli::batch::run_batch_scheduler(&backend, &template, "plan", "parent", &events);
+        std::env::remove_var("KOTO_HOME");
+        outcome.expect("spawning scheduler run");
+    }
+    let (_, events) = backend.read_events("parent").unwrap();
+    let ids = koto::cli::child_list::registered_ids(&events);
+    assert_eq!(ids.len(), 200);
+
+    // The first 150 are collected: t000 finishes and is collected as an
+    // advance would, and its record stands in for the other 149.
+    finish_child(dir, "parent.t000", "done");
+    let first = koto::cli::child_list::collect(&backend, "parent", &events, || Some(()));
+    assert!(first.appended);
+    let model = first
+        .completions
+        .iter()
+        .find(
+            |c| matches!(c, EventPayload::ChildCompleted { task_name, .. } if task_name == "t000"),
+        )
+        .expect("t000 collected")
+        .clone();
+    for task in &tasks[1..150] {
+        let EventPayload::ChildCompleted {
+            outcome,
+            final_state,
+            result,
+            failure_reason,
+            ..
+        } = model.clone()
+        else {
+            unreachable!()
+        };
+        backend
+            .append_event(
+                "parent",
+                &EventPayload::ChildCompleted {
+                    child_name: format!("parent.{}", task),
+                    task_name: task.clone(),
+                    outcome,
+                    final_state,
+                    result,
+                    failure_reason,
+                    session_id: Some(ids[task].clone()),
+                },
+                "2026-01-01T00:00:02Z",
+            )
+            .unwrap();
+    }
+    let (_, events) = backend.read_events("parent").unwrap();
+    assert_eq!(koto::cli::child_list::collected_tasks(&events).len(), 150);
+
+    let open: Vec<String> = tasks[150..]
+        .iter()
+        .map(|t| format!("parent.{}", t))
+        .collect();
+    let assert_reads_each_open_child_once = |reads: &[String]| {
+        let mut sorted = reads.to_vec();
+        sorted.sort();
+        assert_eq!(sorted, open, "each open child is read once, and no other");
+    };
+
+    // Advance 1: the 50 are running.
+    let (collection, output, reads) = counted_advance(&backend, &template, dir);
+    assert_eq!(backend.list_count(), 0, "{:?}", backend.calls());
+    assert!(collection.completions.is_empty());
+    assert_reads_each_open_child_once(&reads);
+    assert_eq!(output["total"], 200, "{}", output["total"]);
+    assert_eq!(output["completed"], 150);
+
+    // Advance 2: the 50 have finished and are collected, once each.
+    for name in &open {
+        finish_child(dir, name, "done");
+    }
+    let (collection, output, reads) = counted_advance(&backend, &template, dir);
+    assert_eq!(backend.list_count(), 0, "{:?}", backend.calls());
+    assert_reads_each_open_child_once(&reads);
+    assert!(collection.appended);
+    assert_eq!(collection.completions.len(), 50);
+    let (_, events) = backend.read_events("parent").unwrap();
+    let recorded: Vec<(String, Option<String>)> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ChildCompleted {
+                task_name,
+                session_id,
+                ..
+            } => Some((task_name.clone(), session_id.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded.len(), 200);
+    for task in &tasks[150..] {
+        assert!(
+            recorded.contains(&(task.clone(), Some(ids[task].clone()))),
+            "{} is recorded with its registered id",
+            task
+        );
+    }
+    assert_eq!(output["all_complete"], true, "{}", output["all_complete"]);
+
+    // Advance 3: every child is collected, and none is read.
+    let (collection, output, reads) = counted_advance(&backend, &template, dir);
+    assert!(reads.is_empty(), "no child is read: {:?}", reads);
+    assert_eq!(backend.list_count(), 0);
+    assert!(collection.completions.is_empty());
+    assert_eq!(output["total"], 200);
+    assert_eq!(output["all_complete"], true);
 }
