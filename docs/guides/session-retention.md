@@ -284,7 +284,10 @@ from it once the copy is in place. When the put fails, the copy stays there,
 owed, and removing the session would lose its way to the parent. The same
 places keep a session marked `.copies-unchecked`, the mark `koto session
 ensure` leaves until it has checked that every copy of the session arrived.
-At the session's terminal tick:
+A copy has arrived only once the session it was sent to accepts it. When that
+session refuses one, koto warns on stderr and sets the same mark instead of
+leaving the copy owed, so the child can go on recording. At the session's
+terminal tick:
 
 ```json
 "retention": {"retained": true, "reason": "owed_copy",
@@ -294,9 +297,10 @@ At the session's terminal tick:
 
 `owed_copies` lists the decisions whose copies are owed, and
 `copies_unchecked` is `true` under the mark. Running `ensure_command` delivers
-them, and the session is then judged like any other. The field is absent when
-the session records no directory, since `koto session ensure` finds sessions by
-theirs. A session that also holds a removed child's item reads
+them, and the session is then judged like any other. If a copy is still
+refused, the command exits 1 saying why and the mark stays. The field is absent
+when the session records no directory, since `koto session ensure` finds
+sessions by theirs. A session that also holds a removed child's item reads
 `orphaned_copy` and carries both lists. `koto session hierarchy` gives the
 keeper the same fields, and its reason reads `kept: an undelivered copy is
 owed in its hierarchy: <name> owes its parent a copy of <id> (deliver with:
@@ -307,6 +311,35 @@ they judge the session, so one put that failed doesn't hold it. They don't
 check a marked session's copies: only `koto session ensure` does. The prunes,
 `koto session cleanup`, `koto cancel --cleanup` and `--replace-terminal` retry
 nothing.
+
+**Which children a session accepts copies from.** A session accepts a copy from
+a child session it has a record of. An anchor leaves that record, the children
+pointer `koto/dispatched/<prefix>/<child>`, under its dispatcher when it opens.
+The pointer names one session id and is never rewritten, so it doesn't cover a
+child redirected here because its own parent is gone, a child no anchor holds
+(`koto init --dispatched-by`), or a child under an anchor that was removed and
+opened again. For those, koto writes a delivery link before the copy:
+`koto/child-links/<prefix>/<child>/<session id>`, one create-only object per
+child session, under the session responsible for the child at that moment and
+no other. A copy from a session id that neither names is listed as `unlinked`
+by `koto decisions copies` and keeps nothing.
+
+A link vouches for every copy from its session id, so copies refused before koto
+wrote links are accepted once `koto session ensure` or the child's next record
+links the child. That works only while the child still exists: nothing links a
+child that is gone.
+
+Links and copies move with a parent that `--replace-terminal` moves aside to
+`<name>_r<N>`, and stay accepted there. Later copies go to the new session under
+the old name, which gets links of its own. `koto session import` carries none of
+the pointers, links or copies.
+
+A koto older than delivery links doesn't read them. It lists a copy accepted
+through one as `unlinked`, and keeps or removes the parent as if the link
+weren't there. Where it has `koto session ensure`, that command counts a copy as
+landed when the object is there, without asking whether the session accepts it,
+so it can report success for a refused copy and clear the mark a newer koto set
+for it.
 
 **Prunes that take part of a hierarchy.** `koto workspace prune --root`,
 `koto session prune --older-than` and `koto session prune --execution-dir`

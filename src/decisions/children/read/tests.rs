@@ -34,8 +34,11 @@ struct Mem {
     /// Keys whose read fails.
     failing: BTreeSet<String>,
     pointers: BTreeMap<(String, String), PointerRead>,
+    /// The delivery links, by child and child session id.
+    links: BTreeMap<(String, String), PointerRead>,
     gets: RefCell<Vec<String>>,
     pointer_reads: Cell<usize>,
+    link_reads: Cell<usize>,
 }
 
 impl Mem {
@@ -50,6 +53,12 @@ impl Mem {
 
     fn holder_pointer(&mut self, child: &str, holder: &str) {
         self.pointer(child, PointerRead::Bytes(pointer_bytes(holder)));
+    }
+
+    /// The delivery link for session `sid` of `child`, reading as `read`.
+    fn link(&mut self, child: &str, sid: &str, read: PointerRead) {
+        self.links
+            .insert((child.to_string(), sid.to_string()), read);
     }
 }
 
@@ -73,6 +82,15 @@ impl CopySource for Mem {
         self.pointer_reads.set(self.pointer_reads.get() + 1);
         self.pointers
             .get(&(child_prefix.to_string(), child.to_string()))
+            .cloned()
+            .unwrap_or(PointerRead::Missing)
+    }
+
+    fn get_link(&self, child_prefix: &str, child: &str, session_id: &str) -> PointerRead {
+        assert_eq!(child_prefix, CP);
+        self.link_reads.set(self.link_reads.get() + 1);
+        self.links
+            .get(&(child.to_string(), session_id.to_string()))
             .cloned()
             .unwrap_or(PointerRead::Missing)
     }
@@ -609,6 +627,180 @@ fn membership_sorts_what_isnt_accepted_into_its_own_group() {
     for r in copies.unlinked.iter().chain(&copies.unread) {
         assert!(r.child.is_some());
     }
+}
+
+// ===== The delivery links =====
+
+/// Every pairing of what the pointer and the link read as, with whether
+/// the copy is accepted, unlinked or unread.
+#[test]
+fn membership_accepts_by_pointer_or_by_a_link_for_exactly_that_id() {
+    let names = |sid: &str| PointerRead::Bytes(pointer_bytes(sid));
+    let failed = || PointerRead::Failed("timed out".into());
+    let garbled = || PointerRead::Bytes(b"[]".to_vec());
+    let cases: Vec<(&str, PointerRead, PointerRead, &str)> = vec![
+        ("both name it", names(POS_SID), names(POS_SID), "accepted"),
+        (
+            "pointer alone",
+            names(POS_SID),
+            PointerRead::Missing,
+            "accepted",
+        ),
+        ("pointer, bad link", names(POS_SID), failed(), "accepted"),
+        (
+            "link alone",
+            PointerRead::Missing,
+            names(POS_SID),
+            "accepted",
+        ),
+        (
+            "link beside another's pointer",
+            names("s-x"),
+            names(POS_SID),
+            "accepted",
+        ),
+        (
+            "link beside a failed pointer",
+            failed(),
+            names(POS_SID),
+            "accepted",
+        ),
+        (
+            "link beside a garbled pointer",
+            garbled(),
+            names(POS_SID),
+            "accepted",
+        ),
+        (
+            "neither",
+            PointerRead::Missing,
+            PointerRead::Missing,
+            reasons::POINTER_MISSING,
+        ),
+        (
+            "another's pointer",
+            names("s-x"),
+            PointerRead::Missing,
+            reasons::POINTER_OTHER,
+        ),
+        (
+            "a link naming another",
+            PointerRead::Missing,
+            names("s-x"),
+            reasons::LINK_OTHER,
+        ),
+        ("failed pointer", failed(), PointerRead::Missing, "unread"),
+        (
+            "failed pointer, link naming another",
+            failed(),
+            names("s-x"),
+            "unread",
+        ),
+        ("failed link", PointerRead::Missing, failed(), "unread"),
+        ("garbled link", names("s-x"), garbled(), "unread"),
+    ];
+    for (what, pointer, link, want) in cases {
+        let (key, bytes) = copy_of("child", &question("000000000001", "q1"));
+        let mut mem = Mem::default();
+        mem.put(&key, bytes);
+        mem.pointer("child", pointer);
+        mem.link("child", POS_SID, link);
+        let parsed = CopyKey::parse(&key).unwrap();
+        let held = Judge::new(&mem).holds(&parsed);
+        match (read_copy(&mem, &key), want) {
+            (Ok(a), "accepted") => {
+                assert_eq!(a.child.session_id, POS_SID, "{what}");
+                assert_eq!(held, Ok(true), "{what}");
+            }
+            (Err(Refusal::Unread(_)), "unread") => assert!(held.is_err(), "{what}"),
+            (Err(Refusal::Unlinked(why)), want) => {
+                assert_eq!(why, want, "{what}");
+                assert_eq!(held, Ok(false), "{what}");
+            }
+            (got, want) => panic!("{what}: wanted {want}, got {got:?}"),
+        }
+        let copies = enumerate_all(&mem, None);
+        let groups = (
+            copies.accepted.len(),
+            copies.unlinked.len(),
+            copies.unread.len(),
+        );
+        let want = match want {
+            "accepted" => (1, 0, 0),
+            "unread" => (0, 0, 1),
+            _ => (0, 1, 0),
+        };
+        assert_eq!(groups, want, "{what}");
+    }
+}
+
+#[test]
+fn membership_a_link_vouches_for_no_other_session_of_that_name() {
+    let (key, bytes) = copy_of("child", &note("000000000001"));
+    let mut mem = Mem::default();
+    mem.put(&key, bytes);
+    mem.link("child", "s-x", PointerRead::Bytes(pointer_bytes("s-x")));
+    let Err(Refusal::Unlinked(why)) = read_copy(&mem, &key) else {
+        panic!("a link for another session let the copy in");
+    };
+    assert_eq!(why, reasons::POINTER_MISSING);
+}
+
+/// Two sessions of one name, the first named by the pointer and the second
+/// by its link: both are heard, each judged on its own, and a third that
+/// nothing names isn't.
+#[test]
+fn membership_judges_each_copy_of_a_name_on_its_own() {
+    let mut mem = Mem::default();
+    for (sid, id) in [
+        ("s-1", "000000000001"),
+        ("s-2", "000000000002"),
+        ("s-2", "000000000003"),
+        ("s-3", "000000000004"),
+    ] {
+        let mut bundle = bundle_of("child", &note(id));
+        bundle.position.session_id = sid.into();
+        mem.put(&key_of("child", DEC_SID, id), bundle.to_bytes().unwrap());
+    }
+    mem.holder_pointer("child", "s-1");
+    mem.link("child", "s-2", PointerRead::Bytes(pointer_bytes("s-2")));
+    let copies = enumerate_all(&mem, None);
+    let heard: Vec<&str> = copies
+        .accepted
+        .iter()
+        .map(|i| i.copy.child.session_id.as_str())
+        .collect();
+    assert_eq!(heard, vec!["s-1", "s-2", "s-2"]);
+    assert_eq!(copies.unlinked.len(), 1);
+    assert_eq!(copies.unlinked[0].reason, reasons::POINTER_OTHER);
+    assert_eq!(mem.pointer_reads.get(), 1);
+    assert_eq!(mem.link_reads.get(), 2, "one link read for each holder");
+
+    let second = enumerate_all(&mem, Some("s-2"));
+    assert_eq!(second.accepted.len(), 2);
+    assert!(second.unlinked.is_empty(), "another session's copy");
+    let third = enumerate_all(&mem, Some("s-3"));
+    assert!(third.accepted.is_empty());
+    assert_eq!(third.unlinked.len(), 1);
+}
+
+/// With no pointer, a copy that can't be fetched may still be one a link
+/// vouches for, so it isn't waved through as unlinked; one whose bytes are
+/// garbage is, as before.
+#[test]
+fn membership_a_failed_copy_read_under_no_pointer_is_unread() {
+    let (key, bytes) = copy_of("child", &note("000000000001"));
+    let garbage = key_of("child", DEC_SID, "000000000002");
+    let mut mem = Mem::default();
+    mem.put(&key, bytes);
+    mem.put(&garbage, b"nonsense".to_vec());
+    mem.failing.insert(key.clone());
+    let copies = enumerate_all(&mem, None);
+    assert_eq!(keys(&copies.unread), vec![key.as_str()]);
+    assert_eq!(keys(&copies.unlinked), vec![garbage.as_str()]);
+    let judge = Judge::new(&mem);
+    assert!(judge.holds(&CopyKey::parse(&key).unwrap()).is_err());
+    assert_eq!(judge.holds(&CopyKey::parse(&garbage).unwrap()), Ok(false));
 }
 
 #[test]

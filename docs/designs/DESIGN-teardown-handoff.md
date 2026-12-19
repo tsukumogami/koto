@@ -13,7 +13,8 @@ decision: |
   or in the nearest reachable session up its chain. The copy is spooled
   locally before the record commits, so a failed put leaves it owed and
   blocks the next record rather than going missing. A reader accepts a
-  copy only when the parent's own children pointer names its holder. The
+  copy only when the parent's own children pointer, or a delivery link
+  koto wrote there for the child, names its holder. The
   removal check keeps a path while any session under it holds an open
   item or an owed copy, and names the responsible session in its line; a
   new koto session ensure command writes owed and missing copies before
@@ -173,13 +174,29 @@ being reachable is re-aimed with the same bytes. A record that needs a copy is r
 error while a spool is still owed, and `koto session needed` treats a non-empty
 `fleet/owed-copies/<D>/` as owed. A session with no receiving session spools nothing.
 
+*Delivery links.* The children pointer alone doesn't cover every child that sends a copy. It's
+written once, by an anchor, under the dispatcher it opened with, so the receiving session holds none
+for a child redirected to it past a gone parent or for a child no anchor holds, and a stale one for
+a child under a reopened anchor. For those the writer first leaves a *delivery link* at
+`koto/child-links/<C-prefix>/<C>/<session-id>`, create-only, with the pointer's own body. There is
+one object per child session, so a name used again adds a link and changes nothing. The writer links
+only its own current position, never one read from a spool, and only under the session
+`responsible_for` has just returned. For any other target it checks and writes nothing.
+
+*Delivered means accepted.* A copy is delivered once the receiving session's own rule, below,
+accepts it. When the pointer or the link can't be read or written, the copy stays owed. When the
+answer is no, the spool goes and the child is marked `.copies-unchecked`: sending the same bytes
+again changes nothing, and a spool left in place would refuse the child's next record. A refused
+carried envelope stays owed, since the carrier's own records can't rebuild it.
+
 *Acceptance.* The reader lists `ctx/koto/children/` from the bucket and this host, groups by
 `<C-prefix>/<C>`, validates the segments with `is_workspace_prefix` and `is_session_name`, and
 reads the receiving session's own pointer once per group (`fleet_get_within` at
-`MAX_POINTER_BYTES`, `parse_pointer_body`). A copy is accepted when the pointer exists, its
-`holder_session_id` equals the bundle's `position.session_id`, the bundle's position, decider and
-record id match its key, and it parses within its cap. A failing pointer makes it unlinked (listed,
-never counted, never deleted); an unreadable pointer makes it unread, never empty; a key and bundle
+`MAX_POINTER_BYTES`, `parse_pointer_body`). A copy is accepted when the pointer's
+`holder_session_id` equals the bundle's `position.session_id`, or a delivery link for exactly that
+id exists and its body names the id too; and the bundle's position, decider and
+record id match its key, and it parses within its cap. A copy neither vouches for is unlinked (listed,
+never counted, never deleted); one whose pointer or link can't be read is unread, never empty; a key and bundle
 that disagree make it unreadable. A carried entry's outer level is checked against the receiving
 session's pointer, and its inner levels are vouched for by the envelope. A person's answer from any
 copy shows as attested at most.
@@ -522,9 +539,10 @@ cited events. It's checked against its 64 KiB cap before anything is written, th
 then event, then publish. After the lock is released, koto puts the spooled bytes create-only at
 `<P-prefix>/<P>/ctx/koto/children/<C-prefix>/<C>/<D-session-id>/<record-id>` in the receiving
 session, or at the hash-suffixed `<record-id>~<16 hex>` when different bytes already hold the plain
-key, and removes the spool. The key's `<C-prefix>/<C>` segments are the children pointer's own,
-so a reader accepts a copy with one pointer GET per child: the pointer must exist under the
-receiving session and its `holder_session_id` must match the bundle's. A spool that's still there
+key, and removes the spool once that session accepts the copy. The key's `<C-prefix>/<C>` segments
+are the children pointer's own, so a reader accepts most copies with one pointer GET per child: the
+pointer under the receiving session names the bundle's holder. When it doesn't, one more GET reads
+the delivery link for that session id. A spool that's still there
 is a recorded debt. It refuses the child's next record that needs a copy, keeps the path in the
 removal check, and is retried with the same bytes by the child's next command and by the ensure
 step. Carried and successor areas stay one level deep, as envelopes around the original bytes, so
@@ -557,7 +575,8 @@ adopting the child are the ways out. Retention keeps a holder while it has an or
 copy or an area it hasn't carried up yet. A successor run copies its predecessor's area at
 `koto init --continues --supersede`, and copy writers re-check the fence so a late copy lands at the
 successor. All of this rests on one stated exception to the one-writer rule: koto alone may write
-copy bundles and carried envelopes, create-only, into another session's `koto/children/`.
+copy bundles and carried envelopes, create-only, into another session's `koto/children/`, and the
+delivery links that vouch for them into its `koto/child-links/`.
 
 ### Rationale
 
@@ -634,7 +653,7 @@ redirects, carry-up, the start-copy retry, and `on_unreached`.
 `moot`'s `src/cli/decisions_lifecycle.rs`. The reader crate's `resolve` gains the late-entry rule, and
 `lifecycle_rule` reads the owner chain from a copy when the raiser is gone (both in
 `koto-session-reader/src/decisions/questions.rs`).
-`koto-session-reader/src/decisions/mod.rs` adds `koto/children/` and `koto/adopted/` to
+`koto-session-reader/src/decisions/mod.rs` adds `koto/children/`, `koto/child-links/` and `koto/adopted/` to
 `is_write_once_key`. koto and the reader crate release together, so this ships in one version.
 
 **Retention.** `src/session/hierarchy/facts.rs` stops the facts walk at `koto/children/` and records
@@ -678,6 +697,7 @@ where it requires `--supersede`. It doesn't change.
 |---|---|---|
 | `koto/children/<C-prefix>/<C>/<D-session-id>/<record-id>` | a direct child's bundle | koto, for the child |
 | `koto/children/<C-prefix>/<C>/<D-session-id>/<record-id>~<16 hex>` | the same bundle, when different bytes hold the plain key | koto, for the child |
+| `koto/child-links/<C-prefix>/<C>/<session-id>` | a delivery link, with the children pointer's body | koto, for the child |
 | `koto/children/<P-prefix>/<P>/<P-session-id>/carried/<D-session-id>/<record-id>` | a carried envelope | koto, for the parent being torn down |
 | `koto/children/<pred-prefix>/<pred>/<pred-session-id>/carried/<D-session-id>/<record-id>` | a successor's start-copy, as an envelope whose `via` names the predecessor | the successor, in itself |
 | `koto/children-start-complete/<P-session-id>` | start-copy completion marker | the successor, in itself |
@@ -827,12 +847,13 @@ into another session." This design adds one stated exception, in four parts:
 - **Who:** koto only, acting for a child session (or for a parent being torn down, when it carries
   that parent's area up), writing into the child's parent or into its responsible session. No
   agent, skill or user command writes there.
-- **What:** copy bundles and carried envelopes. Nothing else.
-- **Where:** only under the receiving session's `koto/children/`, from any workspace prefix, subject
-  to the membership check on read. Never into its decision areas, its log or any other key.
+- **What:** copy bundles, carried envelopes, and the delivery links that vouch for them. Nothing else.
+- **Where:** only under the receiving session's `koto/children/`, and `koto/child-links/` for a link,
+  from any workspace prefix, subject to the membership check on read. Never into its decision areas,
+  its log or any other key.
 - **How:** create-only. A write never replaces an existing entry, never appends to the receiving
   session's log, and never changes anything that session wrote. A user context write into
-  `koto/children/` is refused, as it is for the decision areas.
+  either area is refused, as it is for the decision areas.
 
 `inherit`, `dismiss` and the successor's start-copy need no exception, since each writes only in the
 session running it.
@@ -845,8 +866,8 @@ spool, event, publish, and the put after the lock. The command table (Decision 4
 the reserved `koto decisions import <session> <file>`. The lifecycle rules gain the moot fields
 `disposition`, `responsible` and `released`, the escalate fields `adopted_from` and
 `adopted_history`, the late-entry rule after an in-effect inherit or dismissal, and the rule that a
-verified person answer overtakes any session's close. The list of write-once keys gains `koto/children/` and
-`koto/adopted/`.
+verified person answer overtakes any session's close. The list of write-once keys gains `koto/children/`,
+`koto/child-links/` and `koto/adopted/`.
 
 ### External dependency
 
@@ -1000,7 +1021,8 @@ and under that scoping a worker's copy into its coordinator's prefix stays owed 
 grants the write or forces the removal.
 
 **Cross-prefix writes into another session.** koto now writes into a session it isn't running, from
-a different workspace prefix. The write is limited to one key family, `koto/children/`. It's
+a different workspace prefix. The write is limited to two key families, `koto/children/` and the
+`koto/child-links/` that vouch for it. It's
 create-only (`If-None-Match: *`, or the local create-rename), so it can't replace or remove what's
 there, and it never touches the receiving session's decision areas or log. Every segment of the key
 is checked with `is_workspace_prefix` and `is_session_name` before the key is built, at first write
@@ -1012,8 +1034,8 @@ listed), and anything it adds goes through the same acceptance check as any othe
 
 **Stray, forged or squatted objects.** A writer with bucket access can put any object under another
 session's `koto/children/`. The reader accepts a copy only when the receiving session's own children
-pointer for that child exists, its `holder_session_id` matches the bundle's position, and the key
-path agrees with the bundle. A copy failing the check is listed as unlinked: never counted as an
+pointer for that child, or a delivery link for that session id, names the bundle's position, and the
+key path agrees with the bundle. A copy failing the check is listed as unlinked: never counted as an
 item, never shown as the child's, never deleted. Unlinked objects don't count toward the area's
 fullness, which counts accepted copies only, so stray objects can't make the child's records refuse.
 A stray object at the key a copy needs doesn't block it: the writer moves to the hash-suffixed key
@@ -1022,7 +1044,12 @@ levels are the carrier's claim. The reader checks the outer level against its ow
 the inner levels as vouched for by the carrier, never as checked by the reader. A person's answer
 read from any copy shows as attested at most, never as verified.
 
-**Forged pointers, markers and moots.** A writer that can forge a children pointer, a
+**Who vouches for a child.** A session koto runs writes its own delivery link, as an anchor writes its
+own children pointer when it opens, so a link proves no more than a pointer does and gives a forger
+nothing new. koto links only under the session routing has just found responsible, and never from a
+spool, so an edited spool can't make koto vouch for a session it names.
+
+**Forged pointers, markers and moots.** A writer that can forge a children pointer, a delivery link, a
 `superseded-by` marker or a `moot` in a session's own store can change what the removal check
 decides, in either direction: it can make a session look held, or make a live raiser look released
 or an item look closed, which could let a path be removed while it still holds an open item. These
