@@ -3,8 +3,9 @@
 //!
 //! Both address the original by identity, `<raiser's session id>/<decision
 //! id>`, the one address that survives the child. The original is read
-//! from the child's store while it exists and from an accepted copy in the
-//! recorder's reserved area once it's gone. Both close it with a `moot`
+//! from the child's store while this host holds it, under whatever name it
+//! has now, and otherwise from an accepted copy in the recorder's reserved
+//! area. Both close it with a `moot`
 //! aimed at it, so every reader already knows how they close a question;
 //! the moot carries a `disposition` that makes it final, and the audit
 //! fields `responsible` and `released`.
@@ -25,6 +26,7 @@ use super::decisions::{refuse, require_session};
 use super::decisions_lifecycle::WriterArgs;
 use crate::decisions::body::{self, DecisionBody, Recipient, Target};
 use crate::decisions::children::read as copies;
+use crate::decisions::children::whereabouts::{self, PushedRun};
 use crate::decisions::children::Holder;
 use crate::decisions::decider::{self, Flags, Observed};
 use crate::decisions::read::Entry;
@@ -32,7 +34,8 @@ use crate::decisions::route::{self, Place, Responsible, StoreReads, TreeReads};
 use crate::decisions::standing::{self, Index, QuestionIndex};
 use crate::decisions::store::{self, Area, Step};
 use crate::decisions::{chain, codes, packets, questions, typed, DecisionError, FORMAT_VERSION};
-use crate::session::Backend;
+use crate::session::continues_bucket::BucketReads;
+use crate::session::{Backend, SessionBackend};
 
 /// The cap on the history an inherit freezes at `koto/adopted/<id>`.
 pub const MAX_ADOPTED_BYTES: usize = 64 * 1024;
@@ -176,8 +179,13 @@ pub fn handle_dismiss(backend: &Backend, identity: &str, args: DismissArgs) -> R
 enum Source {
     /// The child's own store, under this name.
     Live(String),
-    /// An accepted copy in the recorder's reserved area: the child is gone.
-    Copy(Box<copies::Item>),
+    /// An accepted copy in the recorder's reserved area: this host doesn't
+    /// hold the child.
+    Copy {
+        item: Box<copies::Item>,
+        /// Where the bucket holds the child; `None` when it's gone.
+        child: Option<Place>,
+    },
 }
 
 /// The reads the original is judged by, taken again after a write.
@@ -203,7 +211,9 @@ impl<'a> Reads<'a> {
                     near: questions::chain_places(backend, recorder),
                 },
             },
-            Source::Copy(item) => Reads::Copy(copies::copy_reads(backend, recorder, &item.copy)),
+            Source::Copy { item, .. } => {
+                Reads::Copy(copies::copy_reads(backend, recorder, &item.copy))
+            }
         }
     }
 
@@ -272,6 +282,12 @@ fn run(
         );
     }
     let child = question.session.name.clone();
+    // The name the child has now: a rename leaves the old one in its record.
+    let child_now = match &source {
+        Source::Live(name) => name.clone(),
+        Source::Copy { child: Some(p), .. } => p.name.clone(),
+        Source::Copy { child: None, .. } => child.clone(),
+    };
 
     // 1. The same act already done, in the recorder's own store.
     let own = crate::decisions::read::read_session(backend, recorder);
@@ -321,10 +337,10 @@ fn run(
     }
 
     // 3. The responsible session.
-    let responsible = check_responsible(backend, &source, &child, recorder, identity, command);
+    let responsible = check_responsible(backend, &source, &child_now, recorder, identity, command);
 
     // 4. Not still deciding.
-    let released = check_released(backend, &source, &child, owner_ended, identity, command);
+    let released = check_released(backend, &source, &child_now, owner_ended, identity, command);
 
     // The writes.
     let flags = Flags {
@@ -450,7 +466,7 @@ fn run(
                 backend,
                 &question,
                 judged.current.as_ref(),
-                &child,
+                &[&child, &child_now],
                 recorder,
                 identity,
                 &history_bytes,
@@ -618,6 +634,10 @@ fn standing(
 }
 
 /// The original question and where it was read from.
+///
+/// Whether the child exists is settled first, by its session id: a child
+/// this host holds decides by its own record, never by a copy, and a copy is
+/// used only once every read that could have found the child has answered.
 fn locate(
     backend: &Backend,
     recorder: &str,
@@ -626,10 +646,27 @@ fn locate(
     identity: &str,
     command: &str,
 ) -> (Source, DecisionBody) {
+    let unread = |e: String| -> ! {
+        refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!(
+                    "koto can't tell whether the session that raised {identity} still exists: \
+                     {e}; --owner-ended doesn't help with that; nothing was written"
+                ),
+            ),
+        )
+    };
+    let here = whereabouts::here(backend, sid).unwrap_or_else(|e| unread(e));
     let index = Index::scan(backend, false);
     let live = index.sessions().iter().find_map(|(name, entries)| {
         entries.iter().find_map(|e| match e {
-            Entry::Decision(b) if b.session.id == sid && b.id == did && &b.session.name == name => {
+            Entry::Decision(b)
+                if b.session.id == sid
+                    && b.id == did
+                    && (here.name.as_ref() == Some(name) || &b.session.name == name) =>
+            {
                 Some((name.clone(), (**b).clone()))
             }
             _ => None,
@@ -638,10 +675,31 @@ fn locate(
     if let Some((name, q)) = live {
         return (Source::Live(name), q);
     }
+    if let Some(name) = &here.name {
+        refuse(
+            command,
+            &DecisionError::new(
+                codes::DECISION_NOT_FOUND,
+                format!(
+                    "'{name}' is the session {identity} names and holds no record of it that \
+                     can be read; nothing was written"
+                ),
+            ),
+        );
+    }
     match copies::find_copy(backend, recorder, identity) {
         Ok(item) => {
+            let decider = &item.copy.bundle.decider;
+            if let Err(e) = here.of(&decider.name) {
+                unread(e);
+            }
+            let child = backend.as_cloud().and_then(|cloud| {
+                whereabouts::in_bucket(cloud, &decider.prefix, &decider.name, sid)
+                    .unwrap_or_else(|e| unread(e))
+            });
             let q = item.copy.record.clone();
-            (Source::Copy(Box::new(item)), q)
+            let item = Box::new(item);
+            (Source::Copy { item, child }, q)
         }
         Err(copies::FindError::NotFound) => refuse(
             command,
@@ -789,7 +847,7 @@ fn check_responsible(
     let stands_in = store_reads.superseded(&me).unwrap_or_default();
     let answer = match source {
         Source::Live(_) => route::responsible_for(&store_reads, &child_place),
-        Source::Copy(item) => {
+        Source::Copy { item, .. } => {
             let reads = GoneReads {
                 inner: StoreReads::new(backend),
                 child: child_place.clone(),
@@ -839,7 +897,10 @@ fn check_responsible(
     }
 }
 
-/// Check 4: the child is no longer deciding. Returns what released it.
+/// Check 4: the child is no longer deciding. Returns what released it. A
+/// child only the bucket holds is judged by the log there, as one on this
+/// host is by its own. `--owner-ended` speaks for a log that was read and
+/// doesn't show the child finished, never for one that couldn't be read.
 fn check_released(
     backend: &Backend,
     source: &Source,
@@ -849,8 +910,56 @@ fn check_released(
     command: &str,
 ) -> &'static str {
     use super::workspace::{run_stand, RunStand};
-    let Source::Live(name) = source else {
-        return "gone";
+    let unfinished = |place: &Place, stands: String| {
+        if anchor_closed(backend, place) {
+            "anchor-closed"
+        } else if owner_ended {
+            "owner-ended"
+        } else {
+            refuse(
+                command,
+                &DecisionError::invalid(
+                    "identity",
+                    format!(
+                        "'{child}', which raised {identity}, {stands}; pass --owner-ended if \
+                         the owner ended it; nothing was written"
+                    ),
+                ),
+            )
+        }
+    };
+    let name = match source {
+        Source::Live(name) => name,
+        Source::Copy { child: None, .. } => return "gone",
+        Source::Copy {
+            child: Some(place), ..
+        } => {
+            let stands = match backend.as_cloud() {
+                Some(cloud) => {
+                    whereabouts::pushed_run(cloud, |hash| cloud.cached_template(hash), place)
+                }
+                None => Err("no bucket to read it from".to_string()),
+            };
+            return match stands {
+                Ok(PushedRun::Terminal) => "terminal",
+                Ok(PushedRun::Cancelled) => "cancelled",
+                Ok(PushedRun::NotFinished(how)) => unfinished(
+                    place,
+                    format!("isn't on this host but is in the bucket: {how}"),
+                ),
+                Err(e) => refuse(
+                    command,
+                    &DecisionError::invalid(
+                        "identity",
+                        format!(
+                            "'{child}', which raised {identity}, is in the bucket and can't be \
+                             read there, so koto can't tell whether it's still deciding: {e}; \
+                             --owner-ended doesn't help with that; nothing was written"
+                        ),
+                    ),
+                ),
+            };
+        }
     };
     let local = match backend {
         Backend::Local(l) => l,
@@ -859,25 +968,10 @@ fn check_released(
     match run_stand(local, name) {
         Ok(RunStand::Terminal) => "terminal",
         Ok(RunStand::Cancelled) => "cancelled",
-        Ok(RunStand::Live(state)) => {
-            if anchor_closed(backend, name) {
-                "anchor-closed"
-            } else if owner_ended {
-                "owner-ended"
-            } else {
-                refuse(
-                    command,
-                    &DecisionError::invalid(
-                        "identity",
-                        format!(
-                            "'{child}', which raised {identity}, is still running at state \
-                             '{state}'; pass --owner-ended if the owner ended it; nothing was \
-                             written"
-                        ),
-                    ),
-                )
-            }
-        }
+        Ok(RunStand::Live(state)) => unfinished(
+            &StoreReads::new(backend).local_place(name),
+            format!("is still running at state '{state}'"),
+        ),
         Err(e) => refuse(
             command,
             &DecisionError::invalid(
@@ -891,10 +985,11 @@ fn check_released(
     }
 }
 
-/// Whether every anchor holding `name` has closed (and one does).
-fn anchor_closed(backend: &Backend, name: &str) -> bool {
+/// Whether every anchor holding the session at `place` has closed (and one
+/// does).
+fn anchor_closed(backend: &Backend, place: &Place) -> bool {
     let reads = StoreReads::new(backend);
-    let Ok(Some(seen)) = reads.read(&reads.local_place(name)) else {
+    let Ok(Some(seen)) = reads.read(place) else {
         return false;
     };
     !seen.held_by.is_empty()
@@ -916,7 +1011,7 @@ fn original_content(
     let packet = questions::subject_str(question, "packet")?;
     let bytes = match source {
         Source::Live(name) => packets::read(backend, name, &question.id).ok().flatten(),
-        Source::Copy(item) => item
+        Source::Copy { item, .. } => item
             .copy
             .bundle
             .packets
@@ -947,8 +1042,8 @@ fn frozen_history(
     identity: &str,
     command: &str,
 ) -> Vec<u8> {
-    // A live child's history is the one `koto decisions history` prints.
-    // A gone child's has no history command to print it, so the copy's
+    // The history of a child on this host is the one `koto decisions
+    // history` prints. Any other child's has none to print it, so the copy's
     // record and aimed entries are frozen as the copy holds them.
     let doc = match source {
         Source::Live(_) => match crate::decisions::history::history(backend, sid, did) {
@@ -979,7 +1074,7 @@ fn frozen_history(
                 )
             }
         },
-        Source::Copy(item) => json!({
+        Source::Copy { item, .. } => json!({
             "v": FORMAT_VERSION,
             "identity": identity,
             "from_copy": item.copy.key,
@@ -1019,7 +1114,7 @@ fn adopted_subject(
     backend: &Backend,
     question: &DecisionBody,
     current: Option<&Recipient>,
-    child: &str,
+    child: &[&str],
     recorder: &str,
     identity: &str,
     history: &[u8],
@@ -1055,15 +1150,16 @@ fn adopted_subject(
     subject
 }
 
-/// Whether `holder` is the child or a session under it: the child is on
-/// the holder's chain upward.
-fn under_child(backend: &Backend, holder: &str, child: &str) -> bool {
-    if holder == child {
+/// Whether `holder` is the child or a session under it: the child, by the
+/// name it raised the item under or the one it has now, is on the holder's
+/// chain upward.
+fn under_child(backend: &Backend, holder: &str, child: &[&str]) -> bool {
+    if child.contains(&holder) {
         return true;
     }
     let reads = StoreReads::new(backend);
     route::chain_up(&reads, &reads.local_place(holder))
-        .map(|up| up.iter().any(|p| p.name == child))
+        .map(|up| up.iter().any(|p| child.contains(&p.name.as_str())))
         .unwrap_or(false)
 }
 

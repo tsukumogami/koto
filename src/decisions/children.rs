@@ -67,6 +67,7 @@ pub mod owed;
 pub mod read;
 pub mod spool;
 pub(crate) mod unchecked;
+pub(crate) mod whereabouts;
 
 #[cfg(test)]
 pub(crate) mod tests;

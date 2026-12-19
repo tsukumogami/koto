@@ -19,7 +19,7 @@ use crate::session::gated::GatedBucket;
 use s3::error::S3Error;
 
 use super::{is_not_found, is_precondition_failed, without_url_userinfo, CloudBackend};
-use crate::session::fleet::{shown_wait, FleetBucket, Listed};
+use crate::session::fleet::{names_under, shown_wait, FleetBucket, Listed};
 
 fn list(bucket: &GatedBucket, prefix: &str) -> Result<Vec<Listed>, String> {
     let pages = bucket
@@ -33,6 +33,24 @@ fn list(bucket: &GatedBucket, prefix: &str) -> Result<Vec<Listed>, String> {
             size: o.size,
         })
         .collect())
+}
+
+/// The session names under `prefix` that start with `start`. The delimiter
+/// folds each session's objects into one entry, so a page holds 1,000 names
+/// rather than 1,000 objects.
+fn names(bucket: &GatedBucket, prefix: &str, start: &str) -> Result<Vec<String>, String> {
+    let pages = bucket
+        .list(format!("{prefix}/{start}"), Some("/".to_string()))
+        .map_err(|e| format!("listing failed: {}", without_url_userinfo(&e.to_string())))?;
+    let folded = pages
+        .iter()
+        .flat_map(|p| p.common_prefixes.iter().flatten())
+        .map(|c| c.prefix.as_str());
+    let whole = pages
+        .iter()
+        .flat_map(|p| p.contents.iter())
+        .map(|o| o.key.as_str());
+    Ok(names_under(prefix, folded.chain(whole)))
 }
 
 fn get(bucket: &GatedBucket, key: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
@@ -128,6 +146,17 @@ impl FleetBucket for CloudBackend {
         let bucket = self.bucket_within(wait)?;
         let prefix = prefix.to_string();
         within(wait, move || list(&bucket, &prefix))
+    }
+
+    fn fleet_names_within(
+        &self,
+        prefix: &str,
+        start: &str,
+        wait: Duration,
+    ) -> Result<Vec<String>, String> {
+        let bucket = self.bucket_within(wait)?;
+        let (prefix, start) = (prefix.to_string(), start.to_string());
+        within(wait, move || names(&bucket, &prefix, &start))
     }
 
     fn fleet_get_within(

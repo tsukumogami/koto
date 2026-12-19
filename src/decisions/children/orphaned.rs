@@ -19,7 +19,9 @@
 //! in this host's store nor, when the bucket is asked, there at the
 //! prefix its copy records. For a direct copy that session is the decider;
 //! for a carried one it is the carrier, whose own area holds the item. A
-//! session is told apart from a later one under its name by its session id.
+//! session is told by its session id ([`super::whereabouts`]): one renamed
+//! since its copy was written is still there, and a later one under its
+//! name is another session.
 //!
 //! The same sites keep a session for what it owes ([`super::owed`]), so
 //! [`HeldCopies`] carries both, and [`held`] reads both.
@@ -32,25 +34,22 @@ use std::path::Path;
 
 use super::owed::{self, Owed};
 use super::read::{self, Accepted, BucketSource, CopySource, LocalSource, Standing, MAX_KEY_DEPTH};
-use super::{local_of, AREA};
+use super::{local_of, whereabouts, AREA};
 use crate::decisions::body::DecisionBody;
 use crate::decisions::questions;
 use crate::decisions::read::{read_session, Entry};
 use crate::decisions::route::REQUEST_WAIT;
 use crate::decisions::store::key_path;
-use crate::session::fleet::{is_session_name, is_workspace_prefix, shown, FleetBucket};
+use crate::session::fleet::{is_session_name, shown, FleetBucket};
 use crate::session::local::LocalBackend;
-use crate::session::{state_file_name, Backend, SessionBackend};
+use crate::session::{Backend, SessionBackend};
 
 #[cfg(test)]
 pub(crate) mod tests;
 
 /// The most children one command asks the bucket about. Past it the rest
 /// are reported as unread, which keeps the holder.
-pub const MAX_CHILD_HEADS: usize = 64;
-
-/// The most of a state file read to compare its header's session id.
-const MAX_HEADER_BYTES: usize = 256 * 1024;
+pub const MAX_CHILD_LOOKUPS: usize = 64;
 
 // ===== The flag =====
 
@@ -294,19 +293,16 @@ pub fn orphaned_text(copies: &[Orphaned]) -> String {
     format!("holds the only copy of {}", items.join(", "))
 }
 
-/// What the bucket answered about each child asked about so far, and the
-/// HEADs that took.
+/// What the bucket answered about each child asked about so far.
 #[derive(Debug, Default)]
 struct Children {
     seen: BTreeMap<Source, Result<bool, String>>,
-    heads: usize,
 }
 
 impl Children {
     /// Whether the session `child` names still exists: in the store of
-    /// `host`, or in `bucket` when there is one, with one HEAD of its state
-    /// file and, when that finds it, a read of the header line. `Err` when
-    /// it can't be told.
+    /// `host`, or in `bucket` when there is one, under the name it has now
+    /// ([`super::whereabouts`]). `Err` when it can't be told.
     ///
     /// Only the bucket's answer is remembered. This host's is read each
     /// time: the command asking may have removed the child since it last
@@ -318,10 +314,15 @@ impl Children {
         bucket: Option<&dyn FleetBucket>,
         child: &Source,
     ) -> Result<bool, String> {
+        // Under the name its copy records, nearly always: no scan then.
         if is_session_name(&child.name)
             && host.exists(&child.name)
             && super::session_id_of(host, &child.name)? == child.session_id
         {
+            return Ok(true);
+        }
+        let here = whereabouts::here(host, &child.session_id)?;
+        if here.of(&child.name)?.is_some() {
             return Ok(true);
         }
         let Some(bucket) = bucket else {
@@ -330,50 +331,17 @@ impl Children {
         if let Some(hit) = self.seen.get(child) {
             return hit.clone();
         }
-        let answer = self.ask(bucket, child);
-        self.seen.insert(child.clone(), answer.clone());
-        answer
-    }
-
-    /// Whether `bucket` holds the session `child` names.
-    fn ask(&mut self, bucket: &dyn FleetBucket, child: &Source) -> Result<bool, String> {
-        let name = shown(&child.name);
-        if !is_workspace_prefix(&child.prefix) || !is_session_name(&child.name) {
-            return Err(format!("child {name} can't name a bucket key"));
-        }
-        if self.heads >= MAX_CHILD_HEADS {
+        if self.seen.len() >= MAX_CHILD_LOOKUPS {
             return Err(format!(
-                "child {name} wasn't looked up in the bucket: {MAX_CHILD_HEADS} others were, \
-                 the most one command asks about"
+                "child {} wasn't looked up in the bucket: {MAX_CHILD_LOOKUPS} others were, \
+                 the most one command asks about",
+                shown(&child.name)
             ));
         }
-        self.heads += 1;
-        let key = format!(
-            "{}/{}/{}",
-            child.prefix,
-            child.name,
-            state_file_name(&child.name)
-        );
-        let failed = |e: String| format!("child {name} can't be looked up in the bucket: {e}");
-        let there = bucket
-            .fleet_head_within(&key, REQUEST_WAIT)
-            .map_err(failed)?;
-        if !there {
-            return Ok(false);
-        }
-        let Some(bytes) = bucket
-            .fleet_get_within(&key, MAX_HEADER_BYTES, REQUEST_WAIT)
-            .map_err(failed)?
-        else {
-            return Ok(false);
-        };
-        let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
-        let header: Option<serde_json::Value> = serde_json::from_slice(line).ok();
-        header
-            .as_ref()
-            .and_then(|h| h.get("session_id")?.as_str())
-            .map(|id| id == child.session_id)
-            .ok_or_else(|| failed("its header names no session id".to_string()))
+        let answer = whereabouts::in_bucket(bucket, &child.prefix, &child.name, &child.session_id)
+            .map(|place| place.is_some());
+        self.seen.insert(child.clone(), answer.clone());
+        answer
     }
 }
 
@@ -434,7 +402,7 @@ impl OrphanedCopies {
     /// `bucket` under workspace prefix `prefix`, with this host's own files
     /// of it, where copies are written under the cloud backend. A child
     /// this host doesn't hold is looked up at the prefix its copy records,
-    /// with one HEAD however many copies and holders name it. The area is
+    /// once however many copies and holders name it. The area is
     /// read again at each call, so a check right before a delete sees what
     /// was written since the last one.
     pub fn orphaned_open_in(

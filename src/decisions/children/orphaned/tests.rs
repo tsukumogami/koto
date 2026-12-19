@@ -1,5 +1,5 @@
 //! Tests for the orphaned-copy read: the flag, which copies count, when a
-//! child is gone, one read per holder and one HEAD per child. Every store
+//! child is gone, one read per holder and one lookup per child. Every store
 //! is a temporary directory; the bucket is in memory and counts its
 //! requests.
 
@@ -13,6 +13,7 @@ use super::super::read::tests::{
 use super::super::{Envelope, CARRIED};
 use super::*;
 use crate::session::fleet::{pointer_key, Listed, DISPATCHED_AREA};
+use crate::session::state_file_name;
 
 const RP: &str = "1111111111111111";
 const ID: &str = "000000000001";
@@ -271,8 +272,9 @@ fn orphaned_open_reads_nothing_without_the_flag_and_each_holder_once() {
 #[derive(Default)]
 struct Counting {
     objects: BTreeMap<String, Vec<u8>>,
-    fail_heads: bool,
-    heads: Mutex<Vec<String>>,
+    fail_lookups: bool,
+    /// The listings under the children's prefix, which only a lookup sends.
+    lookups: Mutex<Vec<String>>,
     requests: Mutex<usize>,
 }
 
@@ -290,22 +292,26 @@ impl Counting {
     }
 
     /// The state file of a session `name` with id `sid`.
-    fn state(&mut self, name: &str, sid: &str) -> String {
+    fn state(&mut self, name: &str, sid: &str) {
         let key = format!("{CP}/{name}/{}", state_file_name(name));
         let line = serde_json::json!({"schema_version": 1, "session_id": sid});
-        self.objects
-            .insert(key.clone(), format!("{line}\n").into_bytes());
-        key
+        self.objects.insert(key, format!("{line}\n").into_bytes());
     }
 
-    fn heads(&self) -> Vec<String> {
-        self.heads.lock().unwrap().clone()
+    fn lookups(&self) -> Vec<String> {
+        self.lookups.lock().unwrap().clone()
     }
 }
 
 impl FleetBucket for Counting {
     fn fleet_list(&self, prefix: &str) -> Result<Vec<Listed>, String> {
         *self.requests.lock().unwrap() += 1;
+        if prefix.starts_with(&format!("{CP}/")) {
+            self.lookups.lock().unwrap().push(prefix.to_string());
+            if self.fail_lookups {
+                return Err("the bucket answered 503".to_string());
+            }
+        }
         Ok(self
             .objects
             .iter()
@@ -326,24 +332,19 @@ impl FleetBucket for Counting {
         panic!("the read writes nothing")
     }
 
-    fn fleet_head(&self, key: &str) -> Result<bool, String> {
-        *self.requests.lock().unwrap() += 1;
-        self.heads.lock().unwrap().push(key.to_string());
-        if self.fail_heads {
-            return Err("the bucket answered 503".to_string());
-        }
-        Ok(self.objects.contains_key(key))
+    fn fleet_head(&self, _key: &str) -> Result<bool, String> {
+        panic!("a child is looked up by a listing")
     }
 }
 
 #[test]
-fn orphaned_open_in_the_bucket_heads_each_child_once_at_its_own_prefix() {
+fn orphaned_open_in_the_bucket_looks_up_each_child_once_at_its_own_prefix() {
     let (host, _) = parent();
     let mut bucket = Counting::default();
     bucket.copy("gone", ID);
     bucket.copy("gone", "000000000002");
     bucket.copy("there", "000000000003");
-    let there = bucket.state("there", DEC_SID);
+    bucket.state("there", DEC_SID);
 
     let mut copies = reader(&host);
     for _ in 0..3 {
@@ -354,10 +355,30 @@ fn orphaned_open_in_the_bucket_heads_each_child_once_at_its_own_prefix() {
         );
         assert!(held.unreadable.is_empty(), "{held:?}");
     }
-    let mut heads = bucket.heads();
-    heads.sort();
-    let gone = format!("{CP}/gone/{}", state_file_name("gone"));
-    assert_eq!(heads, vec![gone, there]);
+    let mut lookups = bucket.lookups();
+    lookups.sort();
+    assert_eq!(lookups, vec![format!("{CP}/gone"), format!("{CP}/there")]);
+}
+
+/// A child renamed with its parent still has its record, here or in the
+/// bucket, so its copy under the old name keeps nothing.
+#[test]
+fn orphaned_open_leaves_out_a_child_renamed_since_its_copy_was_written() {
+    let (host, _) = parent();
+    let mut bucket = Counting::default();
+    bucket.copy("cp.w", ID);
+    bucket.state("cp_r1.w", DEC_SID);
+    let held = reader(&host).orphaned_open_in(&bucket, RP, "parent", true);
+    assert!(!held.keeps(), "{held:?}");
+
+    let (host, ctx) = parent();
+    let sid = host.anchor("cp_r1.w");
+    let mut body = question(ID, "q1");
+    body.session.id = sid;
+    body.session.name = "cp.w".to_string();
+    plant(&ctx, "cp.w", &body);
+    let held = reader(&host).orphaned_open("parent", true);
+    assert!(!held.keeps(), "{held:?}");
 }
 
 /// One command's reader outlives its removals: a child it found on this
@@ -382,14 +403,14 @@ fn orphaned_open_in_the_bucket_sees_a_child_removed_since_it_was_found() {
     let mut copies = reader(&host);
     let held = copies.orphaned_open_in(&bucket, RP, "parent", true);
     assert!(!held.keeps(), "{held:?}");
-    assert!(bucket.heads().is_empty(), "this host answered");
+    assert!(bucket.lookups().is_empty(), "this host answered");
 
     host.local().cleanup("child").unwrap();
     for _ in 0..2 {
         let held = copies.orphaned_open_in(&bucket, RP, "parent", true);
         assert_eq!(held.identities(), vec![format!("{sid}/{ID}")]);
     }
-    assert_eq!(bucket.heads().len(), 1, "the bucket is asked once");
+    assert_eq!(bucket.lookups().len(), 1, "the bucket is asked once");
 }
 
 #[test]
@@ -403,10 +424,10 @@ fn orphaned_open_in_the_bucket_asks_nothing_without_the_flag() {
 }
 
 #[test]
-fn orphaned_open_in_the_bucket_a_failed_head_keeps_and_a_reused_name_is_gone() {
+fn orphaned_open_in_the_bucket_a_failed_lookup_keeps_and_a_reused_name_is_gone() {
     let (host, _) = parent();
     let mut bucket = Counting {
-        fail_heads: true,
+        fail_lookups: true,
         ..Counting::default()
     };
     bucket.copy("child", ID);
@@ -414,7 +435,7 @@ fn orphaned_open_in_the_bucket_a_failed_head_keeps_and_a_reused_name_is_gone() {
     assert!(held.orphaned.is_empty() && held.keeps(), "{held:?}");
     assert!(held.unreadable[0].contains("503"), "{held:?}");
 
-    bucket.fail_heads = false;
+    bucket.fail_lookups = false;
     bucket.state("child", "s-later");
     let held = reader(&host).orphaned_open_in(&bucket, RP, "parent", true);
     assert_eq!(held.identities(), vec![format!("{DEC_SID}/{ID}")]);
@@ -424,13 +445,13 @@ fn orphaned_open_in_the_bucket_a_failed_head_keeps_and_a_reused_name_is_gone() {
 fn orphaned_open_in_the_bucket_past_the_cap_keeps_the_holder() {
     let (host, _) = parent();
     let mut bucket = Counting::default();
-    for i in 0..=MAX_CHILD_HEADS {
+    for i in 0..=MAX_CHILD_LOOKUPS {
         let name = format!("child-{i}");
         bucket.copy(&name, &format!("{i:012}"));
         bucket.state(&name, DEC_SID);
     }
     let held = reader(&host).orphaned_open_in(&bucket, RP, "parent", true);
-    assert_eq!(bucket.heads().len(), MAX_CHILD_HEADS);
+    assert_eq!(bucket.lookups().len(), MAX_CHILD_LOOKUPS);
     assert!(held.orphaned.is_empty());
     assert_eq!(held.unreadable.len(), 1, "{held:?}");
 }
