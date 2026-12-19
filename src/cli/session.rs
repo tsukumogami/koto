@@ -650,6 +650,11 @@ pub fn handle_update(
                 h
             })?;
         }
+        // Written whether or not the directory changed now, so running the
+        // update again finishes one whose pointer write failed.
+        if let Some(cloud) = backend.as_cloud() {
+            record_home_pointer(cloud, backend, name, &target)?;
+        }
         out["execution_dir"] = serde_json::json!({
             "from": from,
             "to": target,
@@ -790,12 +795,59 @@ fn record_home_prefix(cloud: &CloudBackend, backend: &Backend, name: &str) -> Re
                             prefix: Some(home.clone()),
                             ..store
                         },
+                        pointers: Vec::new(),
                     });
                 }
             }
         }
         h
     })
+}
+
+/// Write cloud session `name`'s home pointer under the prefix of `dir`, the
+/// directory it was just set to run in, when that prefix isn't the
+/// session's home: a host running in `dir` with no copy of the session then
+/// finds it by name. The header lists the prefix in `origin.pointers` first,
+/// so removing the session removes the pointer, even one whose write failed
+/// after the list was pushed. A session whose header records no home prefix
+/// (the local store), or no session id for a reader to confirm the copy by,
+/// writes none.
+fn record_home_pointer(
+    cloud: &CloudBackend,
+    backend: &Backend,
+    name: &str,
+    dir: &std::path::Path,
+) -> Result<()> {
+    let header = backend.read_header(name)?;
+    let Some(home) = header
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.store.prefix.clone())
+    else {
+        return Ok(());
+    };
+    if header.session_id.is_empty() {
+        return Ok(());
+    }
+    let at = crate::session::local::repo_id(dir)?;
+    if at == home {
+        return Ok(());
+    }
+    let listed = header
+        .origin
+        .as_ref()
+        .is_some_and(|origin| origin.pointers.contains(&at));
+    if !listed {
+        backend.rewrite_header(name, &|mut h| {
+            if let Some(origin) = h.origin.as_mut() {
+                if !origin.pointers.contains(&at) {
+                    origin.pointers.push(at.clone());
+                }
+            }
+            h
+        })?;
+    }
+    cloud.put_home_pointer(name, &at, &home, &header.session_id)
 }
 
 /// Take `name`'s `tick.lock` exclusive, waiting for a tick in progress

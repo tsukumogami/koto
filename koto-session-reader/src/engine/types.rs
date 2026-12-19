@@ -229,6 +229,13 @@ pub struct SessionOrigin {
     pub anchor: PathBuf,
     /// The session store the session was created in.
     pub store: SessionStoreIdentity,
+    /// The bucket prefixes holding a home pointer to this session: each
+    /// prefix of a directory the session was set to run in
+    /// (`koto session update --execution-dir`) whose prefix isn't the
+    /// session's home. Removing the session removes the pointer under each.
+    /// Empty for the local store and for a session never moved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointers: Vec<String>,
 }
 
 /// Which session store holds a session: the backend kind and its
