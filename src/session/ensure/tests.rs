@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::*;
-use crate::decisions::children::tests::{body, is_root, read_bundle, store_hash, stored, Tree};
+use crate::decisions::children::tests::{
+    body, is_root, plant_wrong_link, read_bundle, store_hash, stored, Tree,
+};
 use crate::decisions::children::{parse_bundle, Bundle};
 use crate::decisions::store::Area;
 use crate::decisions::DecisionError;
@@ -79,6 +81,19 @@ impl CopyStore for Counting<'_> {
             return Err("the store can't be reached".to_string());
         }
         self.inner.list_area(receiver, area)
+    }
+
+    fn admit(
+        &self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        self.inner.admit(aim, receiver, holder)
+    }
+
+    fn source<'s>(&'s self, receiver: &Place) -> Result<Box<dyn CopySource + 's>, String> {
+        self.inner.source(receiver)
     }
 
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
@@ -526,6 +541,73 @@ fn with_the_parent_reachable_nothing_is_redirected() {
     assert_eq!(copies_in(&t, "top"), top, "the grandparent gets nothing");
 }
 
+/// An open question raised in `leaf`, landed in `top` by one walk, with the
+/// real children pointers in place: `leaf` was dispatched by `top` when
+/// `direct`, else by `mid`, which `top` dispatched and which is then gone.
+/// Returns the tree, `leaf`'s session id and the question's id.
+fn question_landed_in_top(direct: bool) -> (Tree, String, String) {
+    use crate::session::fleet::{write_pointer, PointerWrite};
+    let t = Tree::new();
+    t.anchor("top", None);
+    let parent = if direct {
+        "top"
+    } else {
+        t.anchor("mid", Some("top"));
+        let wrote = write_pointer(&t.backend, "mid");
+        assert!(matches!(wrote, PointerWrite::Written { .. }), "{wrote:?}");
+        "mid"
+    };
+    let l_sid = t.anchor("leaf", Some(parent));
+    let wrote = write_pointer(&t.backend, "leaf");
+    assert!(matches!(wrote, PointerWrite::Written { .. }), "{wrote:?}");
+    let written = store::write(&t.backend, "leaf", |id| {
+        let mut b = body("leaf", id, "escalate", "which one?");
+        b.session.id = l_sid.clone();
+        b.subject.insert("question".into(), "q1".into());
+        b.subject
+            .insert("recipient".into(), format!("session:{parent}").into());
+        Ok(b)
+    })
+    .unwrap();
+    if !direct {
+        t.remove("mid");
+    }
+    let ran = walk(&t, &Counting::new(&t.backend), &["leaf", "top"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert!(
+        t.copy_path("top", "leaf", &l_sid, &written.id).exists(),
+        "the copy's file is in top"
+    );
+    (t, l_sid, written.id)
+}
+
+/// What `top` makes of the copy landed there, before and after `leaf` goes.
+fn assert_top_answers_for_the_question(direct: bool) {
+    use crate::decisions::children::{orphaned, read};
+    let (t, l_sid, id) = question_landed_in_top(direct);
+    let key = format!("{AREA}/{}/leaf/{l_sid}/{id}", t.prefix());
+    let copy = read::read_copy_in(&t.backend, "top", &key);
+    assert!(copy.is_ok(), "top's reader accepts the copy: {copy:?}");
+    assert!(
+        !orphaned::held(&t.backend, "leaf").keeps(),
+        "nothing keeps leaf once its copy landed"
+    );
+    t.remove("leaf");
+    let held = orphaned::held(&t.backend, "top");
+    assert_eq!(held.identities(), vec![format!("{l_sid}/{id}")], "{held:?}");
+    assert!(held.keeps(), "top is kept for the question leaf left");
+}
+
+#[test]
+fn a_copy_landed_in_the_dispatcher_is_accepted_and_keeps_it() {
+    assert_top_answers_for_the_question(true);
+}
+
+#[test]
+fn a_copy_redirected_past_a_gone_parent_is_accepted_and_keeps_its_receiver() {
+    assert_top_answers_for_the_question(false);
+}
+
 // ===== No reachable session =====
 
 #[test]
@@ -678,6 +760,19 @@ impl CopyStore for OnList<'_> {
     fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String> {
         (self.on_list)();
         self.inner.list_area(receiver, area)
+    }
+
+    fn admit(
+        &self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        self.inner.admit(aim, receiver, holder)
+    }
+
+    fn source<'s>(&'s self, receiver: &Place) -> Result<Box<dyn CopySource + 's>, String> {
+        self.inner.source(receiver)
     }
 
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
@@ -937,4 +1032,63 @@ fn a_run_the_deadline_cuts_off_leaves_what_it_marked_owed() {
     let mut want = vec![first.id, second.id];
     want.sort();
     assert_eq!(owed, want, "marked before the deadline, so owed after it");
+}
+
+// ===== A receiving session that doesn't accept the copy =====
+
+/// A copy in the receiving session's store that it doesn't accept isn't
+/// taken as there: the run fails and the child stays marked, on every run,
+/// until something vouches for it.
+#[test]
+fn a_refused_session_keeps_its_mark_and_fails_the_run() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let wrong = plant_wrong_link(&t, "parent", "child", &c_sid);
+    t.write("child", "settle").unwrap();
+    assert_eq!(copies_in(&t, "parent").len(), 1, "put, and not accepted");
+    for _ in 0..2 {
+        let ran = walk(&t, &Counting::new(&t.backend), &["child", "parent"], &now());
+        assert!(!ran.report.landed(), "{:?}", ran.report);
+        let (session, why) = &ran.report.failed[0];
+        assert_eq!(session, "child");
+        assert!(why.contains("isn't accepted by"), "{why}");
+        assert_eq!(kept(&t), vec!["child".to_string()]);
+    }
+
+    std::fs::remove_file(wrong).unwrap();
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(store.puts(), 0, "the copy there is accepted now");
+    assert_eq!(kept(&t), Vec::<String>::new());
+}
+
+/// A listed copy written under an earlier, never linked session id of the
+/// child's position isn't accepted, so it's written again beside it. The
+/// one before it is left as it was.
+#[test]
+fn a_listed_copy_from_an_unlinked_position_is_written_again() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let written = t.write("child", "settle").unwrap();
+    let path = t.copy_path("parent", "child", &c_sid, &written.id);
+    let mut bundle = read_bundle(&path);
+    bundle.position.session_id = "s-earlier".into();
+    let old = bundle.to_bytes().unwrap();
+    std::fs::write(&path, &old).unwrap();
+
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(std::fs::read(&path).unwrap(), old, "never overwritten");
+    let held = copies_in(&t, "parent");
+    assert_eq!(held.len(), 2, "{:?}", held.keys());
+    let again = held.keys().find(|p| **p != path).unwrap();
+    assert_eq!(read_bundle(again).position.session_id, c_sid);
+
+    let store = Counting::new(&t.backend);
+    walk(&t, &store, &["child", "parent"], &now());
+    assert_eq!(store.puts(), 0, "and only once");
 }

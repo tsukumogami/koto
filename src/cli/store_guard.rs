@@ -79,6 +79,7 @@ pub(super) fn classify(command: &Command) -> Guard {
             SessionCommand::Resolve { name, .. } => w(name),
             SessionCommand::Flush { name } => w(name),
             SessionCommand::Update { name, .. } => w(name),
+            SessionCommand::Rebind { name, .. } => w(name),
             SessionCommand::Link { session, .. } => w(session),
             SessionCommand::Pin { name, .. } => w(name),
             SessionCommand::Unpin { name, .. } => w(name),
