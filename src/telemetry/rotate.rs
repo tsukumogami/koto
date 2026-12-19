@@ -1,9 +1,11 @@
 //! Rotation and retention for the run journal.
 //!
-//! Rotation is off unless `run_journal.rotate_bytes` is set (user config
-//! only). With a bound set, the append that finds the journal at or over it
-//! moves the file to the next `_run_journal.NNNNNNNNNN.jsonl` name, under the
-//! journal's own lock, and the record goes to a fresh `_run_journal.jsonl`.
+//! Rotation is on by default, at `run_journal.rotate_bytes` (64 MiB; user
+//! config only, and 0 turns it off). The append that would take a non-empty
+//! journal past the bound moves the file to the next
+//! `_run_journal.NNNNNNNNNN.jsonl` name, under the journal's own lock, and the
+//! records go to a fresh `_run_journal.jsonl`. So no file grows past the bound
+//! unless a single write is larger than it.
 //! The move is a hard link to the new name (which fails rather than replace
 //! anything) followed by an unlink of the old one, so the file keeps its
 //! inode: a reader positioned in it finds it again by `(dev, inode)`. A
@@ -16,7 +18,13 @@
 //! names, `stat` metadata and the position files readers keep in
 //! `_run_journal.readers/`, never a journal record. A rotated file is removed
 //! when it is older than `run_journal.retain_days` and no recorded position
-//! still needs it. `docs/reference/run-journal.md` states the rules readers
+//! still needs it. Then the size cap: while the rotated files plus room for
+//! a full journal (`rotate_bytes`) come to more than
+//! `run_journal.max_total_bytes` (256 MiB by default, 0 for no cap), the
+//! oldest rotated file is removed, whether or not a reader still needs it.
+//! The newest rotated file is always kept, so the journal and its rotated
+//! files together stay within the larger of the cap and twice
+//! `rotate_bytes`. `docs/reference/run-journal.md` states the rules readers
 //! follow.
 
 use std::os::unix::fs::MetadataExt;
@@ -32,8 +40,8 @@ pub(crate) const READERS_DIR: &str = "_run_journal.readers";
 /// The largest position file koto reads.
 const MAX_POSITION_BYTES: u64 = 4096;
 
-/// The rotation and retention settings: the three `[run_journal]` keys
-/// rotation reads, resolved from user config. The table's fourth key,
+/// The rotation and retention settings: the four `[run_journal]` keys
+/// rotation reads, resolved from user config. The table's other key,
 /// `enabled`, is read by the write path, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Settings {
@@ -41,6 +49,8 @@ pub(crate) struct Settings {
     pub rotate_bytes: u64,
     pub retain_days: u64,
     pub reader_stale_days: u64,
+    /// 0 turns the size cap off.
+    pub max_total_bytes: u64,
 }
 
 impl Default for Settings {
@@ -50,13 +60,14 @@ impl Default for Settings {
             rotate_bytes: c.rotate_bytes,
             retain_days: c.retain_days,
             reader_stale_days: c.reader_stale_days,
+            max_total_bytes: c.max_total_bytes,
         }
     }
 }
 
 /// The settings, from the `[run_journal]` table the journal resolves once
 /// per process (`super::journal_config`). A config that can't be read
-/// leaves the defaults, so rotation stays off.
+/// leaves the defaults.
 #[cfg(not(test))]
 fn settings() -> Settings {
     let c = super::journal_config();
@@ -64,6 +75,7 @@ fn settings() -> Settings {
         rotate_bytes: c.rotate_bytes,
         retain_days: c.retain_days,
         reader_stale_days: c.reader_stale_days,
+        max_total_bytes: c.max_total_bytes,
     }
 }
 
@@ -96,6 +108,7 @@ thread_local! {
             rotate_bytes: 0,
             retain_days: 30,
             reader_stale_days: 90,
+            max_total_bytes: 0,
         })
     };
     static TEST_WARNINGS: std::cell::RefCell<Vec<String>> =
@@ -197,7 +210,8 @@ pub(crate) fn warnings_for_test() -> Vec<String> {
 }
 
 /// Append `lines` to the journal under `root` under one lock, rotating
-/// first when the journal is at or over the configured bound, and flush them
+/// first when they would take a non-empty journal past the configured bound
+/// (or it is already at or over it), and flush them
 /// to disk when `flush` is set. The size is checked once, under the lock,
 /// before anything is written, so a batch is never split across two files.
 /// `lock_wait` bounds the wait for the journal's lock over the whole call,
@@ -219,6 +233,8 @@ pub(crate) fn append(
 ) -> anyhow::Result<bool> {
     let path = root.join(JOURNAL_FILE);
     let s = settings();
+    // What this write adds: each line and its newline.
+    let incoming: u64 = lines.iter().map(|l| l.len() as u64 + 1).sum();
     append_bounded_lines_current(
         root,
         &path,
@@ -234,7 +250,12 @@ pub(crate) fn append(
             // and its unlink: finish it now rather than keep writing into a
             // rotated file.
             let interrupted = file.metadata().is_ok_and(|m| m.nlink() > 1);
-            if size < s.rotate_bytes && !interrupted {
+            // A partial last line gets a newline before the batch: the
+            // writer in engine::jsonl_append adds it with the first line, and
+            // rotate_locked adds it before a move. Count it so the bound holds.
+            let repair = u64::from(size > 0 && !ends_with_newline(file, size));
+            let fits = size.saturating_add(repair + incoming) <= s.rotate_bytes;
+            if (size == 0 || fits) && !interrupted {
                 return UnderLock::Write;
             }
             match rotate_locked(root, &path, file, size) {
@@ -254,6 +275,13 @@ pub(crate) fn append(
             }
         },
     )
+}
+
+/// Whether the file's last byte (of `size`) is a newline.
+fn ends_with_newline(file: &std::fs::File, size: u64) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut last = [0u8; 1];
+    file.read_at(&mut last, size - 1).is_ok() && last[0] == b'\n'
 }
 
 /// Move the locked journal to the next rotated name. On any failure the
@@ -441,13 +469,60 @@ fn read_position(path: &Path, stale_after: Duration) -> Result<Position, String>
 }
 
 /// Remove each rotated file that is older than the retention bound and that
-/// no recorded position needs. A position needs the file it names and every
-/// newer one, except that a position at or past a rotated file's end needs
-/// only the newer ones.
+/// no recorded position needs, then apply the size cap. A position needs the
+/// file it names and every newer one, except that a position at or past a
+/// rotated file's end needs only the newer ones.
 fn retain(root: &Path, s: &Settings) {
+    let needed = retain_by_age(root, s);
+    cap_total(root, s, &needed);
+}
+
+/// Remove the oldest rotated files, never the newest, until the rotated
+/// files plus `rotate_bytes` (room for the fresh journal to fill) fit in
+/// `max_total_bytes`. A file a reader position still needs is removed all
+/// the same, with a warning: a reader that stops advancing must not hold
+/// the journal past its bound. `needed` is the `(dev, inode)` of each
+/// rotated file some position still needed.
+fn cap_total(root: &Path, s: &Settings, needed: &[(u64, u64)]) {
+    if s.max_total_bytes == 0 {
+        return;
+    }
+    let files = rotated_files(root);
+    if files.len() < 2 {
+        return;
+    }
+    let budget = s.max_total_bytes.saturating_sub(s.rotate_bytes);
+    let mut total: u64 = files.iter().map(|(_, m)| m.len()).sum();
+    for (path, meta) in &files[..files.len() - 1] {
+        if total <= budget {
+            break;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                total = total.saturating_sub(meta.len());
+                if needed.contains(&(meta.dev(), meta.ino())) {
+                    warn(&format!(
+                        "removed {} to keep the journal within run_journal.max_total_bytes \
+                         ({} bytes), though a reader position still needed it",
+                        path.display(),
+                        s.max_total_bytes
+                    ));
+                }
+            }
+            Err(e) => {
+                warn(&format!("could not remove {}: {}", path.display(), e));
+                return;
+            }
+        }
+    }
+}
+
+/// The age-based pass of [`retain`]. Returns the `(dev, inode)` of each
+/// rotated file that a recorded position still needs.
+fn retain_by_age(root: &Path, s: &Settings) -> Vec<(u64, u64)> {
     let files = rotated_files(root);
     if files.is_empty() {
-        return;
+        return Vec::new();
     }
     // Index of the oldest rotated file some position still needs.
     let mut needed_from = files.len();
@@ -474,6 +549,10 @@ fn retain(root: &Path, s: &Settings) {
     // The newest rotated file is never removed: the next number is one past
     // the highest that exists, so keeping it is what keeps numbering from
     // restarting, and with it the rule that name order is rotation order.
+    let needed: Vec<(u64, u64)> = files[needed_from..]
+        .iter()
+        .map(|(_, m)| (m.dev(), m.ino()))
+        .collect();
     let needed_from = needed_from.min(files.len() - 1);
     for (i, (path, meta)) in files.iter().enumerate() {
         if i >= needed_from {
@@ -490,6 +569,7 @@ fn retain(root: &Path, s: &Settings) {
             }
         }
     }
+    needed
 }
 
 #[cfg(test)]
@@ -507,7 +587,36 @@ mod tests {
             rotate_bytes: bytes,
             retain_days: 30,
             reader_stale_days: 90,
+            max_total_bytes: 0,
         }
+    }
+
+    fn capped(bytes: u64, total: u64) -> Settings {
+        Settings {
+            max_total_bytes: total,
+            ..on(bytes)
+        }
+    }
+
+    /// The bytes of the journal and every rotated file under `root`.
+    fn total_bytes(root: &Path) -> u64 {
+        let rotated: u64 = rotated_files(root).iter().map(|(_, m)| m.len()).sum();
+        rotated + journal(root).len() as u64
+    }
+
+    /// Every line across the rotated files, oldest first, then the journal.
+    fn all_lines(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for (p, _) in rotated_files(root) {
+            out.extend(
+                std::fs::read_to_string(p)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_string),
+            );
+        }
+        out.extend(journal(root).lines().map(str::to_string));
+        out
     }
 
     fn journal(root: &Path) -> String {
@@ -548,21 +657,38 @@ mod tests {
     }
 
     #[test]
-    fn one_byte_under_the_bound_does_not_rotate_and_at_it_does() {
+    fn a_write_that_fits_the_bound_stays_and_one_byte_more_rotates() {
         let line = "{\"kind\":\"x\"}"; // 13 bytes with its newline
 
-        // 26 bytes against a bound of 27: one byte under, so the next
-        // append writes to the same file.
-        let under = TempDir::new().unwrap();
-        set_settings_for_test(on(27));
-        append(under.path(), &[line], MAX, true, WAIT).unwrap();
-        append(under.path(), &[line], MAX, true, WAIT).unwrap();
-        append(under.path(), &[line], MAX, true, WAIT).unwrap();
-        assert!(rotated(under.path()).is_empty());
-        assert_eq!(journal(under.path()).len(), 39);
+        // 26 bytes and a 13-byte write against a bound of 39: the write
+        // fills the file exactly, so it goes to the same file.
+        let fits = TempDir::new().unwrap();
+        set_settings_for_test(on(39));
+        append(fits.path(), &[line], MAX, true, WAIT).unwrap();
+        append(fits.path(), &[line], MAX, true, WAIT).unwrap();
+        append(fits.path(), &[line], MAX, true, WAIT).unwrap();
+        assert!(rotated(fits.path()).is_empty());
+        assert_eq!(journal(fits.path()).len(), 39);
 
-        // 26 bytes against a bound of 26: exactly at it, so the next append
-        // rotates first.
+        // Against a bound of 38 the same write would go one byte past it,
+        // so the append rotates first.
+        let over = TempDir::new().unwrap();
+        set_settings_for_test(on(38));
+        append(over.path(), &[line], MAX, true, WAIT).unwrap();
+        append(over.path(), &[line], MAX, true, WAIT).unwrap();
+        assert!(rotated(over.path()).is_empty());
+        append(over.path(), &[line], MAX, true, WAIT).unwrap();
+        assert_eq!(rotated(over.path()), vec![rotated_name(1)]);
+        assert_eq!(journal(over.path()), format!("{line}\n"));
+
+        // A write larger than the bound goes whole into an empty journal.
+        let big = TempDir::new().unwrap();
+        set_settings_for_test(on(5));
+        append(big.path(), &[line], MAX, true, WAIT).unwrap();
+        assert!(rotated(big.path()).is_empty());
+        assert_eq!(journal(big.path()), format!("{line}\n"));
+
+        // A journal already at or over the bound rotates as before.
         let at = TempDir::new().unwrap();
         set_settings_for_test(on(26));
         append(at.path(), &[line], MAX, true, WAIT).unwrap();
@@ -574,6 +700,149 @@ mod tests {
         assert_eq!(first.len(), 26);
         assert_eq!(journal(at.path()), format!("{line}\n"));
         assert!(at.path().join(READERS_DIR).is_dir());
+    }
+
+    /// The record numbers of `lines`, which are `{"n":<n>...`.
+    fn numbers(lines: &[String]) -> Vec<u64> {
+        lines
+            .iter()
+            .map(|l| {
+                let rest = l.strip_prefix("{\"n\":").expect(l);
+                let end = rest.find([',', '}']).unwrap();
+                rest[..end].parse().unwrap()
+            })
+            .collect()
+    }
+
+    /// Every record kept is one run, ending with the last one written.
+    fn assert_newest_kept(root: &Path, last: u64) {
+        let ns = numbers(&all_lines(root));
+        let first = ns[0];
+        let want: Vec<u64> = (first..=last).collect();
+        assert_eq!(ns, want, "kept records are not the newest run");
+    }
+
+    #[test]
+    fn the_cap_keeps_the_total_within_it_and_the_newest_records() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        set_settings_for_test(capped(100, 400));
+        let mut written = 0u64;
+        for n in 0..300u64 {
+            let line = format!("{{\"n\":{n}}}");
+            append(root, &[&line], MAX, true, WAIT).unwrap();
+            written += line.len() as u64 + 1;
+            assert!(
+                total_bytes(root) <= 400,
+                "{} bytes after {n}",
+                total_bytes(root)
+            );
+        }
+        assert!(written > 4 * 400, "wrote only {written} bytes");
+        // Removed from the oldest end: numbering kept going.
+        let names = rotated(root);
+        assert!(!names.contains(&rotated_name(1)), "{names:?}");
+        assert!(names.len() >= 2, "{names:?}");
+        assert_newest_kept(root, 299);
+        assert!(warnings_for_test().is_empty(), "{:?}", warnings_for_test());
+    }
+
+    #[test]
+    fn real_defaults_hold_a_long_run_under_256_mib() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let s = Settings::default();
+        assert_eq!(s.rotate_bytes, 64 * 1024 * 1024);
+        assert_eq!(s.max_total_bytes, 256 * 1024 * 1024);
+        set_settings_for_test(s);
+        // 64 lines of about 4000 bytes a write, 1500 writes: about 380 MiB.
+        let pad = "x".repeat(3980);
+        let mut n = 0u64;
+        let mut written = 0u64;
+        for _ in 0..1500 {
+            let batch: Vec<String> = (0..64)
+                .map(|_| {
+                    n += 1;
+                    format!("{{\"n\":{n},\"pad\":\"{pad}\"}}")
+                })
+                .collect();
+            let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+            append(root, &refs, MAX, false, WAIT).unwrap();
+            written += batch.iter().map(|l| l.len() as u64 + 1).sum::<u64>();
+            assert!(total_bytes(root) <= s.max_total_bytes);
+        }
+        assert!(written > s.max_total_bytes + s.rotate_bytes, "{written}");
+        assert!(!rotated(root).contains(&rotated_name(1)));
+        assert_newest_kept(root, n);
+    }
+
+    #[test]
+    fn a_cap_of_zero_leaves_retention_alone() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        set_settings_for_test(capped(20, 0));
+        for n in 0..60u64 {
+            append(root, &[&format!("{{\"n\":{n}}}")], MAX, true, WAIT).unwrap();
+        }
+        // Nothing is old enough for the 30-day bound, so every rotated
+        // file stays and every record with it.
+        assert_eq!(rotated(root)[0], rotated_name(1));
+        assert_newest_kept(root, 59);
+        assert_eq!(numbers(&all_lines(root))[0], 0);
+    }
+
+    #[test]
+    fn rotation_off_ignores_the_cap() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        set_settings_for_test(capped(0, 50));
+        for n in 0..100u64 {
+            append(root, &[&format!("{{\"n\":{n}}}")], MAX, true, WAIT).unwrap();
+        }
+        assert!(rotated(root).is_empty());
+        assert!(!root.join(READERS_DIR).exists());
+        assert!(journal(root).len() > 50 * 10);
+        assert_eq!(numbers(&all_lines(root)), (0..100).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn a_cap_under_twice_the_file_size_still_keeps_the_newest_rotated_file() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        set_settings_for_test(capped(100, 50));
+        for n in 0..200u64 {
+            append(root, &[&format!("{{\"n\":{n}}}")], MAX, true, WAIT).unwrap();
+            assert!(total_bytes(root) <= 200);
+            assert!(rotated(root).len() <= 1);
+        }
+        assert_newest_kept(root, 199);
+    }
+
+    #[test]
+    fn the_cap_removes_a_file_a_reader_still_needs_and_says_so() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        set_settings_for_test(capped(20, 60));
+        for n in 0..5u64 {
+            append(root, &[&format!("{{\"n\":{n}}}")], MAX, true, WAIT).unwrap();
+        }
+        // A reader parked at the start of the oldest rotated file, and
+        // refreshing its position, would keep it under retention alone.
+        let oldest = rotated(root)[0].clone();
+        write_position(root, "parked", &root.join(&oldest), 0);
+        for n in 5..40u64 {
+            append(root, &[&format!("{{\"n\":{n}}}")], MAX, true, WAIT).unwrap();
+            assert!(total_bytes(root) <= 60);
+        }
+        assert!(!root.join(&oldest).exists());
+        let warnings = warnings_for_test();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains(&oldest) && w.contains("reader position still needed it")),
+            "{warnings:?}"
+        );
+        assert_newest_kept(root, 39);
     }
 
     #[test]
@@ -695,6 +964,7 @@ mod tests {
             rotate_bytes: 5,
             retain_days: 0,
             reader_stale_days: 90,
+            max_total_bytes: 0,
         });
         for n in 0..6 {
             append(root, &[&format!("{{\"n\":{n}}}")], MAX, true, WAIT).unwrap();

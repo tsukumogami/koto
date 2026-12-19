@@ -406,12 +406,16 @@ fn default_request_leg_cap() -> u32 {
 /// The `[run_journal]` table: whether the run journal is written at all,
 /// and its rotation and retention (`src/telemetry/rotate.rs`).
 ///
-/// Rotation is off by default: with `rotate_bytes` at 0 the journal is
-/// never moved, whatever its size. A non-zero bound makes the append that
-/// finds the journal at or over that many bytes move it to the next
-/// `_run_journal.NNNNNNNNNN.jsonl` name first. Rotated files older than
-/// `retain_days` are removed at a later rotation unless a reader's position
-/// file, refreshed within `reader_stale_days`, still needs them.
+/// Rotation is on by default, at 64 MiB a file: the append that would take
+/// the journal past `rotate_bytes` moves it to the next
+/// `_run_journal.NNNNNNNNNN.jsonl` name first. `rotate_bytes` at 0 turns
+/// rotation off, and the journal is never moved or removed, whatever its
+/// size. Rotated files older than `retain_days` are removed at a later
+/// rotation unless a reader's position file, refreshed within
+/// `reader_stale_days`, still needs them. And at each rotation the oldest
+/// rotated files are removed, reader or not, until the rotated files plus
+/// room for a full journal fit in `max_total_bytes` (256 MiB by default; 0
+/// turns that cap off).
 ///
 /// `enabled` is on by default. Set to `false`, koto writes no record to the
 /// journal at all; nothing else about a session changes.
@@ -425,6 +429,8 @@ pub struct RunJournalConfig {
     pub retain_days: u64,
     #[serde(default = "default_run_journal_reader_stale_days")]
     pub reader_stale_days: u64,
+    #[serde(default = "default_run_journal_max_total_bytes")]
+    pub max_total_bytes: u64,
 }
 
 impl Default for RunJournalConfig {
@@ -434,6 +440,7 @@ impl Default for RunJournalConfig {
             rotate_bytes: default_run_journal_rotate_bytes(),
             retain_days: default_run_journal_retain_days(),
             reader_stale_days: default_run_journal_reader_stale_days(),
+            max_total_bytes: default_run_journal_max_total_bytes(),
         }
     }
 }
@@ -442,13 +449,16 @@ fn default_run_journal_enabled() -> bool {
     true
 }
 fn default_run_journal_rotate_bytes() -> u64 {
-    0
+    64 * 1024 * 1024
 }
 fn default_run_journal_retain_days() -> u64 {
     30
 }
 fn default_run_journal_reader_stale_days() -> u64 {
     90
+}
+fn default_run_journal_max_total_bytes() -> u64 {
+    256 * 1024 * 1024
 }
 
 /// Session-related configuration.
@@ -574,6 +584,7 @@ pub fn get_value(config: &KotoConfig, key: &str) -> Option<String> {
         "run_journal.rotate_bytes" => Some(config.run_journal.rotate_bytes.to_string()),
         "run_journal.retain_days" => Some(config.run_journal.retain_days.to_string()),
         "run_journal.reader_stale_days" => Some(config.run_journal.reader_stale_days.to_string()),
+        "run_journal.max_total_bytes" => Some(config.run_journal.max_total_bytes.to_string()),
         "retention.keep" | "retention.idle_period" | "retention.stale_after" => {
             Some(config.retention.effective(key)?.to_string())
         }
@@ -706,7 +717,8 @@ pub fn set_value_in_toml(doc: &mut toml::Value, key: &str, value: &str) -> Resul
         }
         "run_journal.rotate_bytes"
         | "run_journal.retain_days"
-        | "run_journal.reader_stale_days" => {
+        | "run_journal.reader_stale_days"
+        | "run_journal.max_total_bytes" => {
             let field = key.strip_prefix("run_journal.").unwrap();
             let parsed: i64 = value
                 .parse()
@@ -862,7 +874,8 @@ pub fn unset_value_in_toml(doc: &mut toml::Value, key: &str) -> Result<bool, Str
         "run_journal.enabled"
         | "run_journal.rotate_bytes"
         | "run_journal.retain_days"
-        | "run_journal.reader_stale_days" => {
+        | "run_journal.reader_stale_days"
+        | "run_journal.max_total_bytes" => {
             let field = key.strip_prefix("run_journal.").unwrap();
             if let Some(rj) = table.get_mut("run_journal") {
                 if let Some(rj_table) = rj.as_table_mut() {
@@ -951,6 +964,7 @@ pub const ALL_KEYS: &[&str] = &[
     "run_journal.rotate_bytes",
     "run_journal.retain_days",
     "run_journal.reader_stale_days",
+    "run_journal.max_total_bytes",
     "retention.keep",
     "retention.idle_period",
     "retention.stale_after",
@@ -1343,12 +1357,16 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_run_journal_defaults_leave_rotation_off() {
+    fn test_run_journal_defaults_rotate_at_64_mib_and_cap_at_256_mib() {
         let config = KotoConfig::default();
         assert_eq!(config.run_journal, RunJournalConfig::default());
         assert_eq!(
             get_value(&config, "run_journal.rotate_bytes"),
-            Some("0".to_string())
+            Some("67108864".to_string())
+        );
+        assert_eq!(
+            get_value(&config, "run_journal.max_total_bytes"),
+            Some("268435456".to_string())
         );
         assert_eq!(
             get_value(&config, "run_journal.retain_days"),
@@ -1369,6 +1387,7 @@ mod tests {
             ("run_journal.rotate_bytes", "67108864"),
             ("run_journal.retain_days", "7"),
             ("run_journal.reader_stale_days", "14"),
+            ("run_journal.max_total_bytes", "0"),
         ];
         let mut doc = toml::Value::Table(toml::map::Map::new());
         for (k, v) in keys {
@@ -1379,11 +1398,13 @@ mod tests {
         assert_eq!(cfg.run_journal.rotate_bytes, 67_108_864);
         assert_eq!(cfg.run_journal.retain_days, 7);
         assert_eq!(cfg.run_journal.reader_stale_days, 14);
+        assert_eq!(cfg.run_journal.max_total_bytes, 0);
         for (k, v) in keys {
             assert_eq!(get_value(&cfg, k), Some(v.to_string()), "{k}");
         }
         for bad in ["-1", "ten"] {
             assert!(set_value_in_toml(&mut doc, "run_journal.rotate_bytes", bad).is_err());
+            assert!(set_value_in_toml(&mut doc, "run_journal.max_total_bytes", bad).is_err());
         }
         assert!(set_value_in_toml(&mut doc, "run_journal.bogus", "1").is_err());
         for (k, _) in keys {
@@ -1417,7 +1438,8 @@ mod tests {
             Some("false".to_string())
         );
         // The other keys keep their defaults.
-        assert_eq!(cfg.run_journal.rotate_bytes, 0);
+        assert_eq!(cfg.run_journal.rotate_bytes, 67_108_864);
+        assert_eq!(cfg.run_journal.max_total_bytes, 268_435_456);
 
         for bad in ["0", "no", "False", ""] {
             let err = set_value_in_toml(&mut doc, "run_journal.enabled", bad).unwrap_err();
