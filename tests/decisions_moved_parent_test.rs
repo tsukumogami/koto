@@ -271,7 +271,7 @@ fn moved_parent(host: &Host, anchored: bool) -> String {
     host.init("cp", &[]);
     host.child("cpw", "cp", host, anchored);
     let question = host.raise("cpw", "q1");
-    assert_eq!(host.open_copies("cp"), [question.clone()]);
+    assert_eq!(host.open_copies("cp"), std::slice::from_ref(&question));
     host.replace("cp");
     question
 }
@@ -430,7 +430,7 @@ fn a_child_renamed_with_its_parent_isnt_gone() {
             host.init("cp", &[]);
             host.init("cp.w", &["--parent", "cp", "--dispatched-by", "cp"]);
             let question = host.raise("cp.w", "q1");
-            assert_eq!(host.open_copies("cp"), [question.clone()]);
+            assert_eq!(host.open_copies("cp"), std::slice::from_ref(&question));
             host.finish("cp.w");
             host.replace("cp");
             assert_ok(&host.run(&["status", "cp_r1.w"]), "cp.w was renamed");
@@ -471,7 +471,7 @@ fn a_moved_session_keeps_its_own_decisions() {
         ]);
         let id = choice.json()["id"].as_str().unwrap().to_string();
         host.replace("cp");
-        let listed = host.ok(&["decisions", "list", "cp_r1"]);
+        let listed = host.ok(&["decisions", "list", "cp_r1", "--format", "v1"]);
         assert!(
             listed.stdout.contains(&id),
             "cloud={cloud} {}",
@@ -547,7 +547,7 @@ fn two_machines() -> (FakeS3, Host, Host, String) {
     a.init("cp", &[]);
     b.child("cpw", "cp", &a, true);
     let question = b.raise("cpw", "q1");
-    assert_eq!(a.open_copies("cp"), [question.clone()]);
+    assert_eq!(a.open_copies("cp"), std::slice::from_ref(&question));
     (s3, a, b, question)
 }
 

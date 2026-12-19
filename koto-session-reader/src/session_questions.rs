@@ -453,7 +453,10 @@ fn build(
     }
     for s in fenced.iter().filter(|s| local.contains(s)) {
         if let Some(through) = standing::cutoff_of(ctx, s) {
-            cutoffs.insert(s.clone(), through);
+            let key = standing::header_session_id(ctx, s)
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| s.clone());
+            cutoffs.insert(key, through);
         }
     }
     let names: Vec<String> = sessions.keys().cloned().collect();
@@ -492,9 +495,11 @@ fn questions(
     let mut found: Vec<(&body::DecisionBody, Relation)> = Vec::new();
     let mut passed: Vec<&body::Target> = Vec::new();
     for member in run {
+        let own_id = standing::header_session_id(ctx, member);
         for e in index.session_entries(member).into_iter().flatten() {
             let Entry::Decision(b) = e else { continue };
-            if b.session.name != *member {
+            // A member moved aside recorded its own under its old name.
+            if b.session.name != *member && own_id.as_deref() != Some(b.session.id.as_str()) {
                 continue;
             }
             match b.kind.as_str() {

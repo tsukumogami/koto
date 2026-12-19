@@ -3933,14 +3933,17 @@ pub fn handle_raised(backend: &Backend, name: &str, format: Option<&str>) -> Res
 }
 
 /// The content stored for `question`: its `packet` subject's bytes from
-/// the raiser's `koto/packets/`, which must hash to that subject.
+/// the raiser's `koto/packets/`, which must hash to that subject. The
+/// raiser is found by session id, since it may have been moved aside.
 fn question_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>, prompt::Check> {
     let packet = question
         .subject
         .get("packet")
         .and_then(serde_json::Value::as_str)
         .ok_or(prompt::Check::Content)?;
-    let bytes = packets::read(backend, &question.session.name, &question.id)
+    let raiser =
+        crate::decisions::read::holder_now(backend, &question.session.name, &question.session.id);
+    let bytes = packets::read(backend, &raiser, &question.id)
         .ok()
         .flatten()
         .ok_or(prompt::Check::Content)?;
