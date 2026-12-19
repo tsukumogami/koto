@@ -651,11 +651,27 @@ pub(crate) const TEMPFILE_SWEEP_MIN_AGE: Duration = Duration::from_secs(60);
 /// See DESIGN-batch-child-spawning.md Decision 12 Q7 for the full
 /// rationale and Issue #20 in PLAN-batch-child-spawning.md for the
 /// per-criterion acceptance mapping.
+#[cfg(test)]
 fn repair_half_initialized_children(
     backend: &dyn SessionBackend,
     parent_name: &str,
     submitted_child_names: &[String],
 ) -> Vec<TaskSpawnError> {
+    repair_half_initialized_children_with(backend, parent_name, submitted_child_names, None)
+}
+
+/// [`repair_half_initialized_children`] over the tick's reads: a child the
+/// tick already read is judged from that read, and only a child it has no
+/// read of (or one whose read found another session or failed) is probed
+/// and read here. A removed child's read becomes `Absent`, so the snapshot
+/// that follows sees it gone.
+fn repair_half_initialized_children_with(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    submitted_child_names: &[String],
+    mut tick_reads: Option<&mut TickReads>,
+) -> Vec<TaskSpawnError> {
+    use crate::cli::child_list::ChildRead;
     let mut kept = Vec::new();
     // --- (1) Half-init detection ------------------------------------
     //
@@ -665,11 +681,22 @@ fn repair_half_initialized_children(
     // gap files, not on "header but no events"). Any such child is
     // deleted so classification treats the task as unspawned.
     for child_name in submitted_child_names {
-        if !backend.exists(child_name) {
-            continue;
-        }
-        match backend.read_events(child_name) {
-            Ok((_, events)) if events.is_empty() => {
+        let half_init = match tick_reads.as_deref().and_then(|r| r.get(child_name)) {
+            Some(ChildRead::Child(_, events)) => Some(events.is_empty()),
+            Some(ChildRead::Absent) => Some(false),
+            Some(ChildRead::OtherSession) | Some(ChildRead::Unreadable(_)) | None => None,
+        };
+        let half_init = match half_init {
+            Some(h) => h,
+            None => {
+                if !backend.exists(child_name) {
+                    continue;
+                }
+                matches!(backend.read_events(child_name), Ok((_, events)) if events.is_empty())
+            }
+        };
+        match half_init {
+            true => {
                 // Header-only file: delete and let the scheduler
                 // respawn it as a fresh Ready task later in the tick.
                 // A header this host still owes the bucket goes up
@@ -684,18 +711,23 @@ fn repair_half_initialized_children(
                         removed = backend.cleanup(child_name);
                     }
                 }
-                if let Err(e) = removed {
-                    kept.push(TaskSpawnError::new(
+                match removed {
+                    Ok(()) => {
+                        if let Some(r) = tick_reads.as_deref_mut() {
+                            r.set_absent(child_name);
+                        }
+                    }
+                    Err(e) => kept.push(TaskSpawnError::new(
                         child_name,
                         crate::cli::task_spawn_error::SpawnErrorKind::IoError,
                         format!(
                             "the half-initialised child was kept: its removal failed: {}",
                             e
                         ),
-                    ));
+                    )),
                 }
             }
-            _ => {
+            false => {
                 // Either fully-initialised (events present) or
                 // unreadable (corrupted/truncated) — either way, not
                 // our business here. Corruption surfaces through the
@@ -795,6 +827,27 @@ pub fn run_batch_scheduler(
     current_state: &str,
     parent_name: &str,
     events: &[Event],
+) -> Result<SchedulerOutcome, BatchError> {
+    run_batch_scheduler_with(backend, template, current_state, parent_name, events, None)
+}
+
+/// [`run_batch_scheduler`], handed what the advance's collection already
+/// read of the parent's uncollected children (`reads`), so one advance
+/// reads each open child once (DESIGN-parent-child-list.md, Test Plan
+/// item 6). On the child list the tick keeps one read per uncollected
+/// registered child, taken from `reads` when it names the same child and
+/// session id and read by name otherwise, and the half-init repair, the
+/// snapshot and the children ledger all use it. A read handed over may be a
+/// moment old: a child that finished since is classified running and is
+/// collected on the next advance, the same staleness the gate accepts.
+#[allow(clippy::result_large_err)]
+pub fn run_batch_scheduler_with(
+    backend: &dyn SessionBackend,
+    template: &CompiledTemplate,
+    current_state: &str,
+    parent_name: &str,
+    events: &[Event],
+    reads: Option<ChildReads>,
 ) -> Result<SchedulerOutcome, BatchError> {
     // Look up the hook. No hook -> no batch.
     let hook: &MaterializeChildrenSpec = match template
@@ -899,8 +952,13 @@ pub fn run_batch_scheduler(
         .filter(|n| !collected_before_repair.contains(*n))
         .map(|n| registration.name_of(parent_name, n))
         .collect();
-    let kept_half_init =
-        repair_half_initialized_children(backend, parent_name, &submitted_child_names);
+    let mut tick_reads = TickReads::new(backend, events, &tasks, reads);
+    let kept_half_init = repair_half_initialized_children_with(
+        backend,
+        parent_name,
+        &submitted_child_names,
+        tick_reads.as_mut(),
+    );
 
     // Build the DAG once per tick. Validated upstream, so build_dag
     // is safe to call unconditionally here.
@@ -911,11 +969,16 @@ pub fn run_batch_scheduler(
     // Snapshot the existing children: one read_events per uncollected
     // registered child on the child list, or one backend.list() plus one
     // read_events per child for a log that isn't on it.
-    let (mut snapshots, missing) =
-        match snapshot_existing_children(backend, parent_name, events, &name_to_task) {
-            Ok(s) => s,
-            Err(reason) => return Ok(SchedulerOutcome::Error { reason }),
-        };
+    let (mut snapshots, missing) = match snapshot_existing_children(
+        backend,
+        parent_name,
+        events,
+        &name_to_task,
+        tick_reads.as_ref(),
+    ) {
+        Ok(s) => s,
+        Err(reason) => return Ok(SchedulerOutcome::Error { reason }),
+    };
     // The tasks the parent has collected: their outcome is in its own log,
     // and the scheduler doesn't read them again.
     let collected = crate::cli::child_list::collected_tasks(events);
@@ -1171,8 +1234,13 @@ pub fn run_batch_scheduler(
                 .map(|s| s.current_state.clone());
             (state, sticky_coordinators.get(&name).copied(), None)
         } else if snapshots.contains_key(task.name.as_str()) {
-            match backend.read_events(&name) {
-                Ok((_, evts)) => {
+            let cached = tick_reads.as_ref().and_then(|r| r.events_of(&name));
+            let read = match cached {
+                Some(evts) => Ok(evts),
+                None => backend.read_events(&name).map(|(_, evts)| evts),
+            };
+            match read {
+                Ok(evts) => {
                     let role = detect_child_role(&evts)
                         .or_else(|| sticky_coordinators.get(&name).copied());
                     let summary = if matches!(role, Some(ChildRole::Coordinator)) {
@@ -1650,6 +1718,7 @@ fn snapshot_existing_children(
     parent_name: &str,
     events: &[Event],
     name_to_task: &HashMap<&str, &TaskEntry>,
+    tick_reads: Option<&TickReads>,
 ) -> Result<(HashMap<String, ChildSnapshot>, HashSet<String>), String> {
     use crate::cli::child_list::{self, ChildRead};
     if child_list::uses_child_list(events) {
@@ -1660,7 +1729,11 @@ fn snapshot_existing_children(
             if !name_to_task.contains_key(child.task_name.as_str()) {
                 continue;
             }
-            match child_list::read_registered(backend, &child) {
+            let read = match tick_reads.and_then(|r| r.get(&child.name)) {
+                Some(read) => read.clone(),
+                None => child_list::read_registered(backend, &child),
+            };
+            match read {
                 ChildRead::Child(_, child_events) => {
                     if let Some(snapshot) = child_snapshot_from_events(&child_events) {
                         snapshots.insert(child.task_name, snapshot);
@@ -1721,6 +1794,71 @@ fn child_snapshot_from_events(child_events: &[Event]) -> Option<ChildSnapshot> {
         skipped_marker,
         spawn_entry,
     })
+}
+
+/// What one scheduler tick read of the parent's uncollected registered
+/// children, by registered name: one read each, so the half-init repair,
+/// the snapshot and the children ledger don't read a child three times.
+/// Kept only on the child list; a log off it is read as before.
+struct TickReads {
+    reads: HashMap<String, crate::cli::child_list::ChildRead>,
+}
+
+impl TickReads {
+    /// The tick's reads of the uncollected registered children whose task
+    /// is in `tasks`, or `None` for a log off the child list. A read in
+    /// `handed` is kept when it names the same child and session id the
+    /// log registers now; every other child is read once, by name.
+    fn new(
+        backend: &dyn SessionBackend,
+        events: &[Event],
+        tasks: &[TaskEntry],
+        handed: Option<ChildReads>,
+    ) -> Option<Self> {
+        use crate::cli::child_list;
+        if !child_list::uses_child_list(events) {
+            return None;
+        }
+        let task_names: HashSet<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
+        let mut handed: HashMap<(String, String), child_list::ChildRead> = handed
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(child, read)| ((child.name, child.session_id), read))
+            .collect();
+        let mut reads = HashMap::new();
+        for child in child_list::uncollected_children(events) {
+            if !task_names.contains(child.task_name.as_str()) {
+                continue;
+            }
+            let key = (child.name.clone(), child.session_id.clone());
+            let read = match handed.remove(&key) {
+                Some(read) => read,
+                None => child_list::read_registered(backend, &child),
+            };
+            reads.insert(child.name, read);
+        }
+        Some(TickReads { reads })
+    }
+
+    /// The read of the child registered at `name`, when the tick has one.
+    fn get(&self, name: &str) -> Option<&crate::cli::child_list::ChildRead> {
+        self.reads.get(name)
+    }
+
+    /// The events of the registered child at `name`, when the tick read it.
+    fn events_of(&self, name: &str) -> Option<Vec<Event>> {
+        match self.reads.get(name) {
+            Some(crate::cli::child_list::ChildRead::Child(_, events)) => Some(events.clone()),
+            _ => None,
+        }
+    }
+
+    /// Record that the child at `name` was removed this tick.
+    fn set_absent(&mut self, name: &str) {
+        if let Some(read) = self.reads.get_mut(name) {
+            *read = crate::cli::child_list::ChildRead::Absent;
+        }
+    }
 }
 
 /// The scheduler's view of the parent's registrations during one tick: the

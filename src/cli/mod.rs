@@ -8022,7 +8022,7 @@ fn handle_next(
                         &compiled,
                         current_state,
                         gate,
-                        false,
+                        None,
                     )
                 };
             let results = match tick_gates.evaluate(&guard_gates, &children_eval) {
@@ -8997,6 +8997,12 @@ fn handle_next(
     let compiled_for_children = compiled.clone();
     let events_for_children = current_events.clone();
     let current_state_for_children = machine_state.current_state.clone();
+    // What the latest collection read of the parent's open children, handed
+    // to the batch scheduler after the advance, so one `koto next` reads
+    // each open child once (DESIGN-parent-child-list.md, Test Plan item 6).
+    let collection_reads: std::cell::RefCell<Option<crate::cli::batch::ChildReads>> =
+        std::cell::RefCell::new(None);
+    let collection_reads_for_children = &collection_reads;
     let children_eval =
         move |gate: &crate::template::types::Gate| -> crate::gate::StructuredGateResult {
             evaluate_children_complete(
@@ -9006,7 +9012,7 @@ fn handle_next(
                 &compiled_for_children,
                 &current_state_for_children,
                 gate,
-                true,
+                Some(collection_reads_for_children),
             )
         };
 
@@ -10052,12 +10058,13 @@ fn handle_next(
                     let (_, post_events) = backend
                         .read_events(&name)
                         .unwrap_or((header.clone(), Vec::new()));
-                    match crate::cli::batch::run_batch_scheduler(
+                    match crate::cli::batch::run_batch_scheduler_with(
                         backend,
                         &compiled,
                         final_state,
                         &name,
                         &post_events,
+                        collection_reads.borrow_mut().take(),
                     ) {
                         Ok(outcome) => Some(outcome),
                         Err(err) => {
@@ -11408,8 +11415,10 @@ fn children_by_epoch(
 /// not yet complete. Returns `Passed` when all children are complete.
 ///
 /// `collect` says whether the evaluation may record the parent's own
-/// `child_completed` for finished children. The advance path passes `true`.
-/// The `--to` guard check passes `false`: it runs before that path takes any
+/// `child_completed` for finished children, and where to leave what the
+/// collection read of the children it didn't collect, for the batch
+/// scheduler that runs after the advance. The advance path passes `Some`.
+/// The `--to` guard check passes `None`: it runs before that path takes any
 /// lock and promises a refused `--to` leaves the log untouched, so there the
 /// gate only reads the children's own logs.
 fn evaluate_children_complete(
@@ -11419,7 +11428,7 @@ fn evaluate_children_complete(
     template: &CompiledTemplate,
     current_state: &str,
     gate: &crate::template::types::Gate,
-    collect: bool,
+    collect: Option<&std::cell::RefCell<Option<crate::cli::batch::ChildReads>>>,
 ) -> crate::gate::StructuredGateResult {
     use crate::gate::{GateOutcome, StructuredGateResult};
 
@@ -11485,7 +11494,10 @@ fn evaluate_children_complete(
     let collected_log;
     let mut parent_events = parent_events;
     let mut reads = None;
-    if collect && crate::cli::child_list::uses_child_list(parent_events) {
+    if let (Some(reads_out), true) = (
+        collect,
+        crate::cli::child_list::uses_child_list(parent_events),
+    ) {
         if let Ok((_, fresh)) = backend.read_events(workflow_name) {
             fresh_log = fresh;
             parent_events = &fresh_log;
@@ -11513,6 +11525,7 @@ fn evaluate_children_complete(
                 parent_events = &collected_log;
             }
         }
+        *reads_out.borrow_mut() = Some(collection.reads.clone());
         reads = Some(collection.reads);
     }
 
