@@ -24,6 +24,16 @@
 //! copy is re-aimed at the session responsible when it is retried, with the
 //! same bytes and the same key.
 //!
+//! The receiving session accepts a copy only from a child session it has a
+//! record of ([`read::membership`]): the children pointer the child's anchor
+//! wrote as it opened, or a *delivery link*. [`admit`] writes the link,
+//! create-only, under the session routing has just found, when the pointer
+//! doesn't name the child's current session: it was redirected here, no
+//! anchor holds it, or its anchor was reopened. A copy is delivered only
+//! once the receiving session accepts it. One it refuses leaves the child
+//! marked unchecked ([`unchecked`]) rather than its spool in place, which
+//! would refuse every later record.
+//!
 //! The child keeps two records of its own beside its state file, outside
 //! `ctx/`, so no context-store write reaches them: its owner chain
 //! ([`owner_chain`]), rewritten at each copy write, and its first-copy time,

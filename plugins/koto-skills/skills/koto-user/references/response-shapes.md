@@ -545,8 +545,9 @@ agents encounter today for any state that uses `integration:`.
   too), `{"retained": true, "reason": "owed_copy", "owed_copies":
   ["<session id>/<decision id>"], "copies_unchecked": true, "ensure_command":
   "koto session ensure <path>"}` (the session owes its parent those copies, or
-  its copies were never checked; each field appears only when it applies; run
-  `ensure_command` to deliver them, then clean up), `{"retained": true,
+  its copies were never checked or one was refused by the session it was sent
+  to; each field appears only when it applies; run `ensure_command` to deliver
+  them, then clean up), `{"retained": true,
   "reason": "hierarchy"}` (the session has a
   link or lineage: a dispatcher, a koto parent, a `chain/parent`, another
   session naming it, or an answer or pass-up aimed at a question in another
