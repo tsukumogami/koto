@@ -1,0 +1,438 @@
+//! The package `koto session replace` cuts from a session
+//! (DESIGN-session-replace.md, Decision 2): the log read at one point, the
+//! context keys its fold leaves added, the decision areas, the entries
+//! other sessions recorded aimed at the session's ids, and an index of all
+//! of it, `package.json`, whose SHA-256 is the package digest the seal and
+//! the absorbed entry name.
+//!
+//! Every part is checked against the log before it enters the package: a
+//! key's file must hash to its last `context_added`, and the compiled
+//! template must hash to the header's `template_hash`. A part that doesn't
+//! is refused by name, since the remedy (adding the value again, compiling
+//! the template again) is the caller's.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use super::{ReplaceError, ReplaceErrorCode};
+use crate::engine::types::{Event, EventPayload, StateFileHeader};
+
+/// The version of `package.json` this build writes.
+pub const PACKAGE_VERSION: u32 = 1;
+
+/// The decision areas a package carries verbatim, relative to `ctx/`.
+pub const DECISION_AREAS: [&str; 5] = [
+    "koto/decisions",
+    "koto/aimed",
+    "koto/packs",
+    "koto/packets",
+    "koto/copies",
+];
+
+/// N's log, read once: the header line and every event line after it, byte
+/// for byte.
+#[derive(Debug, Clone)]
+pub struct Cut {
+    /// The header, parsed as JSON so a successor's can be built from it with
+    /// every field it holds.
+    pub header: Value,
+    /// The header, typed.
+    pub typed: StateFileHeader,
+    /// Every byte after the header line, each event line ending in `\n`.
+    pub event_bytes: Vec<u8>,
+    pub events: Vec<Event>,
+    /// The last event's sequence number: the cut point.
+    pub through_seq: u64,
+    /// The whole log as read, header line included.
+    pub log_bytes: Vec<u8>,
+}
+
+impl Cut {
+    pub fn session_id(&self) -> &str {
+        &self.typed.session_id
+    }
+}
+
+/// Read N's log at `path` as a cut. A log that can't be read or parsed, or
+/// whose last line isn't terminated (a write torn by a crash), is refused
+/// `replace_unreadable`.
+pub fn read_cut(path: &Path) -> Result<Cut, ReplaceError> {
+    let unreadable = |why: String| {
+        ReplaceError::new(
+            ReplaceErrorCode::Unreadable,
+            format!("the state log {} can't be read: {why}", path.display()),
+        )
+        .stage("checking")
+    };
+    let log_bytes = std::fs::read(path).map_err(|e| unreadable(e.to_string()))?;
+    let Some(newline) = log_bytes.iter().position(|b| *b == b'\n') else {
+        return Err(unreadable("it has no complete header line".to_string()));
+    };
+    let header: Value = serde_json::from_slice(&log_bytes[..newline])
+        .map_err(|e| unreadable(format!("its header isn't JSON: {e}")))?;
+    let event_bytes = log_bytes[newline + 1..].to_vec();
+    if !event_bytes.is_empty() && event_bytes.last() != Some(&b'\n') {
+        return Err(unreadable(
+            "its last event line is unterminated, as a crash mid-write leaves it".to_string(),
+        ));
+    }
+    let (typed, events) = crate::engine::persistence::parse_state_log(&log_bytes)
+        .map_err(|e| unreadable(format!("{e:#}")))?;
+    let through_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    Ok(Cut {
+        header,
+        typed,
+        event_bytes,
+        events,
+        through_seq,
+        log_bytes,
+    })
+}
+
+/// One context key the fold leaves added, with its last add.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoldedKey {
+    pub hash: String,
+    pub size: u64,
+    pub writer: Option<String>,
+    /// The timestamp of the last add.
+    pub at: String,
+}
+
+/// The context keys `events` leave added: each `context_added` not removed
+/// by a later `context_removed` or `context_cleared`, with its last add.
+pub fn fold_keys(events: &[Event]) -> BTreeMap<String, FoldedKey> {
+    let mut live = BTreeMap::new();
+    for e in events {
+        match &e.payload {
+            EventPayload::ContextAdded {
+                key,
+                hash,
+                size,
+                writer,
+                ..
+            } => {
+                live.insert(
+                    key.clone(),
+                    FoldedKey {
+                        hash: hash.clone(),
+                        size: *size,
+                        writer: writer.clone(),
+                        at: e.timestamp.clone(),
+                    },
+                );
+            }
+            EventPayload::ContextRemoved { key, .. } => {
+                live.remove(key);
+            }
+            EventPayload::ContextCleared { keys, .. } => {
+                for key in keys {
+                    live.remove(key);
+                }
+            }
+            _ => {}
+        }
+    }
+    live
+}
+
+/// Whether a replace carries `key` into the successor. Everything local to
+/// a host or a place is left behind and worked out again there: host-local
+/// keys, the anchor keys, the `continues` and `closes` links, the
+/// supersede-carry marker, and an earlier import's record, which becomes an
+/// absorbed entry of kind `imported` instead.
+pub fn carries_key(key: &str) -> bool {
+    !crate::session::context::is_host_local_key(key)
+        && !crate::session::import_links::dropped_on_import(key)
+        && key != crate::cli::init_supersede::CARRY_COMPLETE_KEY
+        && !key.starts_with("koto/anchor")
+}
+
+/// One file of the package, by its path under the session directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// Relative to the session directory, `/`-separated.
+    pub rel: String,
+    /// Where the bytes come from.
+    pub from: PathBuf,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// What a package holds besides the log.
+#[derive(Debug, Clone, Default)]
+pub struct Contents {
+    /// The carried keys, with their last add.
+    pub keys: BTreeMap<String, FoldedKey>,
+    /// Every file placed in the successor but its log and manifest: key
+    /// contents, decision-area files and copies of other sessions' entries.
+    pub parts: Vec<Part>,
+    /// Keys the source held through the import it was built by
+    /// (`koto/imported-from`), as `(from_session, from_session_id)`.
+    pub imported_from: Option<(String, String)>,
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<(String, u64, Vec<u8>)> {
+    let bytes = std::fs::read(path)?;
+    Ok((
+        crate::session::sync_stamp::sha256_hex(&bytes),
+        bytes.len() as u64,
+        bytes,
+    ))
+}
+
+/// Gather N's carried keys and decision areas from `session_dir`, checking
+/// each key's file against its last add in `cut`, and the entries the
+/// sessions in `others` recorded aimed at any of `own_ids`.
+///
+/// `others` is each other session's `(directory, header session id)`.
+pub fn gather(
+    session_dir: &Path,
+    cut: &Cut,
+    own_ids: &[String],
+    others: &[(PathBuf, String)],
+) -> Result<Contents, ReplaceError> {
+    let ctx = session_dir.join("ctx");
+    let mut contents = Contents::default();
+
+    for (key, last) in fold_keys(&cut.events) {
+        if key == crate::session::import_links::IMPORTED_FROM_KEY {
+            if let Ok(bytes) = std::fs::read(ctx.join(&key)) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                    if let (Some(s), Some(id)) =
+                        (v["from_session"].as_str(), v["from_session_id"].as_str())
+                    {
+                        contents.imported_from = Some((s.to_string(), id.to_string()));
+                    }
+                }
+            }
+        }
+        if !carries_key(&key) {
+            continue;
+        }
+        let path = ctx.join(&key);
+        let unreadable = |why: &str| {
+            ReplaceError::new(
+                ReplaceErrorCode::Unreadable,
+                format!(
+                    "key '{key}' {why}; nothing was written. Add the value again with \
+                     `koto context add` and run the replace again"
+                ),
+            )
+            .stage("copying")
+        };
+        let (sha256, size, _) = match sha256_file(&path) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(unreadable("is in the log but its file is missing"))
+            }
+            Err(e) => return Err(unreadable(&format!("can't be read: {e}"))),
+        };
+        if sha256 != last.hash || size != last.size {
+            return Err(unreadable(&format!(
+                "doesn't match the log's last add (the file is {size} bytes with SHA-256 \
+                 {sha256}; the log recorded {} bytes with {})",
+                last.size, last.hash
+            )));
+        }
+        contents.parts.push(Part {
+            rel: format!("ctx/{key}"),
+            from: path,
+            sha256,
+            size,
+        });
+        contents.keys.insert(key, last);
+    }
+
+    for area in DECISION_AREAS {
+        let root = ctx.join(area);
+        let mut files = Vec::new();
+        walk_files(&root, &mut files).map_err(|e| {
+            ReplaceError::new(
+                ReplaceErrorCode::Unreadable,
+                format!("the decision area {area} can't be listed: {e}"),
+            )
+            .stage("copying")
+        })?;
+        for file in files {
+            let rel_in = file.strip_prefix(&ctx).unwrap_or(&file);
+            let rel = format!("ctx/{}", rel_in.to_string_lossy());
+            let (sha256, size, _) = sha256_file(&file).map_err(|e| {
+                ReplaceError::new(
+                    ReplaceErrorCode::Unreadable,
+                    format!("{rel} can't be read: {e}"),
+                )
+                .stage("copying")
+            })?;
+            contents.parts.push(Part {
+                rel,
+                from: file,
+                sha256,
+                size,
+            });
+        }
+    }
+
+    // Entries other sessions recorded aimed at any of N's ids go to the
+    // successor's copies area, under the recorder's session id.
+    for (dir, recorder_id) in others {
+        if recorder_id.is_empty() {
+            continue;
+        }
+        for id in own_ids {
+            let aimed = dir.join("ctx").join("koto/aimed").join(id);
+            let mut files = Vec::new();
+            if walk_files(&aimed, &mut files).is_err() {
+                continue;
+            }
+            for file in files {
+                let Some(record) = file.file_name().map(|n| n.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let Ok((sha256, size, _)) = sha256_file(&file) else {
+                    continue;
+                };
+                contents.parts.push(Part {
+                    rel: format!("ctx/koto/copies/{recorder_id}/{record}"),
+                    from: file,
+                    sha256,
+                    size,
+                });
+            }
+        }
+    }
+    contents.parts.sort_by(|a, b| a.rel.cmp(&b.rel));
+    contents.parts.dedup_by(|a, b| a.rel == b.rel);
+    Ok(contents)
+}
+
+/// Every regular file under `dir`, depth first; nothing when `dir` is
+/// missing. Lock files and temporary files are skipped: they hold no
+/// record.
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut entries: Vec<_> = entries.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            walk_files(&entry.path(), out)?;
+        } else if kind.is_file() && !name.ends_with(".lock") && !name.starts_with('.') {
+            out.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// The compiled template `cut` runs under: its path, from the first
+/// `workflow_initialized`, checked to hash to the header's
+/// `template_hash`.
+pub fn checked_template(cut: &Cut) -> Result<(PathBuf, Vec<u8>), ReplaceError> {
+    let refuse =
+        |why: String| ReplaceError::new(ReplaceErrorCode::Unreadable, why).stage("copying");
+    let path = cut
+        .events
+        .iter()
+        .find_map(|e| match &e.payload {
+            EventPayload::WorkflowInitialized { template_path, .. } => {
+                Some(PathBuf::from(template_path))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| refuse("the log names no compiled template".to_string()))?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        refuse(format!(
+            "the compiled template {} can't be read ({e}); run `koto template compile` on \
+             the session's template and replace again",
+            path.display()
+        ))
+    })?;
+    let hash = crate::session::sync_stamp::sha256_hex(&bytes);
+    if hash != cut.typed.template_hash {
+        return Err(refuse(format!(
+            "the compiled template {} hashes to {hash}, not the session's template_hash {}",
+            path.display(),
+            cut.typed.template_hash
+        )));
+    }
+    Ok((path, bytes))
+}
+
+/// The package index, `package.json`: what the package holds and the hash
+/// of each part, so the receiving side can be checked against it.
+pub fn index(name: &str, cut: &Cut, contents: &Contents, restart: bool) -> Value {
+    let parts: serde_json::Map<String, Value> = contents
+        .parts
+        .iter()
+        .map(|p| (p.rel.clone(), json!({"sha256": p.sha256, "size": p.size})))
+        .collect();
+    json!({
+        "v": PACKAGE_VERSION,
+        "source": {"name": name, "session_id": cut.session_id()},
+        "through_seq": cut.through_seq,
+        "events": {
+            "count": cut.events.len(),
+            "size": cut.event_bytes.len(),
+            "sha256": crate::session::sync_stamp::sha256_hex(&cut.event_bytes),
+        },
+        "template_hash": cut.typed.template_hash,
+        "keys": contents.keys.keys().collect::<Vec<_>>(),
+        "parts": parts,
+        "restart": restart,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn events(lines: &[&str]) -> Vec<Event> {
+        let mut log = String::from(
+            r#"{"schema_version":1,"workflow":"n","template_hash":"h","created_at":"t"}"#,
+        );
+        log.push('\n');
+        for l in lines {
+            log.push_str(l);
+            log.push('\n');
+        }
+        crate::engine::persistence::parse_state_log(log.as_bytes())
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn a_cleared_key_is_not_carried_and_a_key_added_again_is() {
+        let events = events(&[
+            r#"{"seq":1,"timestamp":"t1","type":"context_added","payload":{"key":"a","hash":"h1","size":1}}"#,
+            r#"{"seq":2,"timestamp":"t2","type":"context_added","payload":{"key":"b","hash":"h2","size":2}}"#,
+            r#"{"seq":3,"timestamp":"t3","type":"context_cleared","payload":{"state":"s","keys":["a","b"],"entry_seq":2}}"#,
+            r#"{"seq":4,"timestamp":"t4","type":"context_added","payload":{"key":"b","hash":"h4","size":4}}"#,
+            r#"{"seq":5,"timestamp":"t5","type":"context_added","payload":{"key":"c","hash":"h5","size":5}}"#,
+            r#"{"seq":6,"timestamp":"t6","type":"context_removed","payload":{"key":"c"}}"#,
+        ]);
+        let live = fold_keys(&events);
+        assert_eq!(live.keys().collect::<Vec<_>>(), vec!["b"]);
+        assert_eq!(live["b"].hash, "h4");
+        assert_eq!(live["b"].at, "t4");
+    }
+
+    #[test]
+    fn host_and_place_keys_stay_behind() {
+        assert!(carries_key("notes/a"));
+        assert!(carries_key("koto/links/held-by/anchor-x"));
+        assert!(!carries_key("workflows/publish-location"));
+        assert!(!carries_key("koto/links/continues/old"));
+        assert!(!carries_key("koto/links/closes/x"));
+        assert!(!carries_key("koto/imported-from"));
+        assert!(!carries_key("koto/superseded-carry-complete"));
+        assert!(!carries_key("koto/anchor/observed"));
+    }
+}

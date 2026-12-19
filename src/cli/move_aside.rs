@@ -115,7 +115,7 @@ fn is_under(session: &str, name: &str) -> bool {
 
 /// Whether descendant `id` holds the move: running, waiting to promote its
 /// result to a leg, or unreadable (which reads as not terminal).
-fn holds_the_move(backend: &dyn SessionBackend, id: &str) -> bool {
+pub(crate) fn holds_the_move(backend: &dyn SessionBackend, id: &str) -> bool {
     !is_terminal_session(backend, id) || awaits_leg_promotion(backend, id)
 }
 

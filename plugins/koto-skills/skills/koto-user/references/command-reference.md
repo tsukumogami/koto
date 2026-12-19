@@ -1401,6 +1401,24 @@ Exits 0 when it printed (an empty list included), 2 for a missing or malformed i
 
 ---
 
+## koto session replace
+
+```
+koto session replace <name> [--as <new>] [--restart [--template <path>]] [--expect-state <state>] [--execution-dir <dir>] [--wait <secs>]
+```
+
+Replaces `<name>` with a successor that keeps the name (or takes `<new>` with `--as`) and a new session id. The successor carries the context keys (each checked against its last add; a cleared key isn't carried), the decisions, and copies of entries other sessions recorded aimed at the session, under `ctx/koto/copies/`. Without `--restart` its log continues the old events, so `koto next <name>` resumes at the same state; with `--restart` it starts at the template's first state (or `--template`'s) and the old log and template are kept under `archive/<old id>/`. The old session is sealed and moved to `<name>_r<k>`: its writes refuse with `session_superseded` naming the successor, and its reads still work. The header's `absorbed` list keeps every earlier id, so `koto session chain` and the decision verbs read them with the earlier sessions gone.
+
+The session must stand alone: a running child, a parent, an open request leg, an open question, a wait or a background run each refuse, all together, as `replace_not_alone` with `ties`. stdout on success:
+
+```json
+{"replaced":true,"successor":{"name":"n","id":"...","place":{"prefix":"local","name":"n"}},"source":{"name":"n","id":"...","sealed_at":"n_r1"},"restart":false,"template":"unchanged","resumed":false,"swept":0}
+```
+
+`resumed: true` means the run finished an earlier replace that was killed after its seal; `winner` (`{name, id}`) means another replace already finished from the same point and this one wrote nothing. stderr shows `koto session replace: <stage> <n>/7` per stage and a final `successor` line. Refusals print `{"error":{"code","message","sealed","stage",...},"command":"session replace"}`; the codes are in [error handling](error-handling.md#koto-session-replace-refusals). Local backend only in this build: the cloud backend, `--from` and `--trust-template` refuse `replace_unsupported`.
+
+---
+
 ## koto session import (cloud backend only)
 
 ```

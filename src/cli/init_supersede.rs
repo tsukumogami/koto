@@ -403,7 +403,7 @@ fn refuse_replaced_by(backend: &Backend, pred: &str, fence: &SupersedeFence) -> 
 }
 
 /// Who is running this command, from the environment.
-pub(super) fn actor() -> SupersedeActor {
+pub(crate) fn actor() -> SupersedeActor {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     SupersedeActor {
         claude_session: var("CLAUDE_CODE_SESSION_ID"),

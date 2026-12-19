@@ -32,6 +32,7 @@ pub mod pin;
 pub mod read_spool;
 pub mod recover;
 pub mod remote_feed;
+pub mod replace;
 pub mod reports;
 pub use koto_session_reader::session::row;
 pub mod state_log;

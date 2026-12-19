@@ -42,6 +42,7 @@ pub mod session_mode;
 pub mod session_path_index;
 #[cfg(unix)]
 pub(crate) mod session_prune;
+pub(crate) mod session_replace;
 pub(crate) mod session_reports;
 pub(crate) mod short_retention;
 mod sink_check;
@@ -1346,6 +1347,65 @@ pub enum SessionCommand {
         trust_template: bool,
     },
 
+    /// Replace a session with a successor that carries its work: the
+    /// successor takes the name OLD (or NEW, with --as) and a new session
+    /// id, and the old session is sealed and kept as `OLD_r<k>`.
+    ///
+    /// OLD must stand alone: no running child, no parent, no request leg
+    /// still waiting, no open question it raised or that waits on it, no
+    /// wait in effect on it or by it, and no background run or pool wait.
+    /// Every tie found is listed in one `replace_not_alone` refusal (exit
+    /// 2) and nothing is written.
+    ///
+    /// The successor carries OLD's context keys, its decisions and the
+    /// entries other sessions recorded aimed at it. Its log continues
+    /// OLD's events, or with --restart starts fresh at the template's
+    /// first state (or --template's) with OLD's log kept under
+    /// `archive/<old id>/`. A run killed partway is finished by the next
+    /// `koto session replace OLD` (`resumed: true`), and one that finds
+    /// another run already replaced the same point exits 0 naming the
+    /// `winner`.
+    ///
+    /// Local backend only in this build: --from and --trust-template are
+    /// refused with `replace_unsupported`.
+    Replace {
+        /// The session to replace
+        old: String,
+
+        /// Give the successor this name instead of OLD's
+        #[arg(long = "as", value_name = "NEW")]
+        as_name: Option<String>,
+
+        /// Replace from another workspace's copy in the bucket (cloud
+        /// backend only)
+        #[arg(long = "from", value_name = "WORKSPACE_PATH")]
+        from: Option<String>,
+
+        /// Start the successor's log fresh at the template's first state
+        #[arg(long)]
+        restart: bool,
+
+        /// With --restart, the template the successor starts from
+        #[arg(long, value_name = "PATH", requires = "restart")]
+        template: Option<std::path::PathBuf>,
+
+        /// Take the compiled template from the bucket (cloud backend only)
+        #[arg(long)]
+        trust_template: bool,
+
+        /// Refuse with `stale_state` unless OLD is at this state
+        #[arg(long, value_name = "STATE")]
+        expect_state: Option<String>,
+
+        /// The successor's execution directory (default: the current one)
+        #[arg(long, value_name = "DIR")]
+        execution_dir: Option<std::path::PathBuf>,
+
+        /// Seconds to wait for a lock OLD's own commands hold
+        #[arg(long, value_name = "SECS", default_value_t = 10)]
+        wait: u64,
+    },
+
     /// List sessions the old-layout migration set aside because their name
     /// was already taken.
     ///
@@ -1862,7 +1922,7 @@ fn exit_with_error(error: serde_json::Value) -> ! {
 }
 
 /// Print a JSON error and exit with a specific exit code.
-pub(super) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
+pub(crate) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
     // A read with a deadline refuses only while the deadline hasn't
     // passed; past it the read-deadline error is the only output.
     crate::read_deadline::settle();
@@ -3804,6 +3864,30 @@ fn run_command(app: App) -> Result<()> {
                     &from,
                     as_name.as_deref(),
                     trust_template,
+                ),
+                SessionCommand::Replace {
+                    old,
+                    as_name,
+                    from,
+                    restart,
+                    template,
+                    trust_template,
+                    expect_state,
+                    execution_dir,
+                    wait,
+                } => session_replace::handle(
+                    &backend,
+                    session_replace::Args {
+                        old,
+                        as_name,
+                        from,
+                        restart,
+                        template,
+                        trust_template,
+                        expect_state,
+                        execution_dir,
+                        wait,
+                    },
                 ),
             }
         }
