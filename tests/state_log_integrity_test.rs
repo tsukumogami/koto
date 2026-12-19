@@ -9,8 +9,8 @@
 //! was a `context_added` event, and every later read failed with `failed to
 //! parse header: missing field workflow`. It happens wherever the log is
 //! absent: a name that was never initialized, a batch child that is still
-//! blocked, a session removed by terminal cleanup, and a child a parent
-//! rewind moved to a new name.
+//! blocked, and a session removed by terminal cleanup. (A parent rewind
+//! used to move its children to new names too; it no longer moves any.)
 //!
 //! The contract these tests pin: `context add` and `context remove` on a
 //! session with no log exit 2 with `workflow '<name>' not found` and create
@@ -288,48 +288,6 @@ Plan the batch.
 Summarize results.
 "#;
 
-/// The same parent with a state in front of the batch, so a rewind has
-/// somewhere to go back to.
-const REWINDABLE_PARENT_TEMPLATE: &str = r#"---
-name: batch-parent
-version: "1.0"
-initial_state: gather
-states:
-  gather:
-    transitions:
-      - target: plan
-  plan:
-    accepts:
-      tasks:
-        type: tasks
-        required: true
-    gates:
-      done:
-        type: children-complete
-    materialize_children:
-      from_field: tasks
-      default_template: child.md
-    transitions:
-      - target: summarize
-        when:
-          gates.done.all_complete: true
-  summarize:
-    terminal: true
----
-
-## gather
-
-Gather requirements.
-
-## plan
-
-Plan the batch.
-
-## summarize
-
-Summarize results.
-"#;
-
 const CHILD_TEMPLATE: &str = r#"---
 name: batch-child
 version: "1.0"
@@ -486,51 +444,4 @@ fn context_add_refuses_a_session_removed_by_terminal_cleanup() {
     let out = context_add(tmp.path(), "finished", "late.md");
     assert_not_found(&out, tmp.path(), "finished", "context add");
     assert_no_session_dir(tmp.path(), "finished", "context add after cleanup");
-}
-
-// ---------------------------------------------------------------------------
-// A child moved by a parent rewind
-// ---------------------------------------------------------------------------
-
-/// Rewinding a batch parent moves each `<parent>.<task>` child to
-/// `<parent>~N.<task>`. A writer still using the old name used to recreate it
-/// as a one-line headerless log, the shape #200 reports.
-#[test]
-fn context_add_refuses_a_child_moved_by_a_parent_rewind() {
-    let tmp = TempDir::new().unwrap();
-    let parent_path = write_templates(tmp.path(), REWINDABLE_PARENT_TEMPLATE);
-
-    let (ok, _, stderr) = run_koto(
-        tmp.path(),
-        &["init", "orch", "--template", parent_path.to_str().unwrap()],
-    );
-    assert!(ok, "parent init failed: {}", stderr);
-    let (ok, json, stderr) = run_koto(tmp.path(), &["next", "orch"]);
-    assert!(ok, "advancing into the batch state failed: {json} {stderr}");
-    let tasks = serde_json::json!({
-        "tasks": [{"name": "task-a", "waits_on": [], "vars": {}}]
-    });
-    let (_, json, stderr) = run_koto(
-        tmp.path(),
-        &["next", "orch", "--with-data", &tasks.to_string()],
-    );
-    assert!(
-        state_path(tmp.path(), "orch.task-a").exists(),
-        "precondition: the child was spawned; json={json} stderr={stderr}"
-    );
-
-    let (ok, json, stderr) = run_koto(tmp.path(), &["rewind", "orch"]);
-    assert!(ok, "rewind failed: {json} {stderr}");
-    assert!(
-        !session_dir(tmp.path(), "orch.task-a").exists(),
-        "precondition: rewind moved the child away from its old name"
-    );
-    assert!(
-        state_path(tmp.path(), "orch~1.task-a").exists(),
-        "precondition: the child's history now lives under orch~1.task-a"
-    );
-
-    let out = context_add(tmp.path(), "orch.task-a", "late.md");
-    assert_not_found(&out, tmp.path(), "orch.task-a", "context add");
-    assert_no_session_dir(tmp.path(), "orch.task-a", "context add after rewind");
 }

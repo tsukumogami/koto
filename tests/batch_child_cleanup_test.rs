@@ -7,10 +7,11 @@
 //! no entry in `materialized_children` for that task). The batch gate
 //! therefore reported `completed: 0, all_complete: false` forever.
 //!
-//! The fix appends a `ChildCompleted` event to the PARENT'S log just
-//! before the child's session is cleaned up. The gate evaluator
-//! synthesizes a `ChildSnapshot` from those events for any task not on
-//! disk, recovering the terminal outcome.
+//! The parent's advance collects a finished child into a `ChildCompleted`
+//! event on the PARENT'S log, and the gate evaluator synthesizes a
+//! `ChildSnapshot` from those events for any task not on disk, recovering
+//! the terminal outcome. These tests advance the parent before removing a
+//! child so the parent has collected it.
 
 #![cfg(unix)]
 
@@ -152,12 +153,21 @@ fn drive_child_to_done_with_cleanup(dir: &Path, name: &str) {
         serde_json::json!({"retained": true, "reason": "hierarchy"}),
         "a child is kept with its hierarchy"
     );
+    collect_then_remove(dir, name);
+}
+
+/// Advance the child's parent, which collects the finished child into its
+/// own log, then remove the child's session.
+fn collect_then_remove(dir: &Path, name: &str) {
+    let parent = name.rsplit_once('.').expect("a composed child name").0;
+    let (ok, _, stderr) = run_koto(dir, &["next", parent]);
+    assert!(ok, "advancing {} failed: {}", parent, stderr);
     let (ok, _, stderr) = run_koto(dir, &["session", "cleanup", name]);
     assert!(ok, "session cleanup {} failed: {}", name, stderr);
 }
 
-/// Drive a child to its `failed` terminal WITHOUT `--no-cleanup`, then remove
-/// its session by hand. A failure terminal is always kept (koto issue 240), so
+/// Drive a child to its `failed` terminal WITHOUT `--no-cleanup`, let the
+/// parent collect it, then remove its session by hand. A failure terminal is always kept (koto issue 240), so
 /// the removal these tests need -- a failed child known only from its parent's
 /// `ChildCompleted` record -- is an explicit `koto session cleanup` now.
 fn drive_child_to_fail_then_remove(dir: &Path, name: &str) {
@@ -174,8 +184,7 @@ fn drive_child_to_fail_then_remove(dir: &Path, name: &str) {
         serde_json::json!({"retained": true, "reason": "failure_terminal"}),
         "a failure terminal is kept"
     );
-    let (ok, _, stderr) = run_koto(dir, &["session", "cleanup", name]);
-    assert!(ok, "session cleanup {} failed: {}", name, stderr);
+    collect_then_remove(dir, name);
 }
 
 fn parent_state_path(dir: &Path, name: &str) -> PathBuf {
@@ -566,6 +575,26 @@ fn retry_respawn_shadows_stale_child_completed_event() {
         child_session_dir(tmp.path(), "parent.A").exists(),
         "post-condition: respawned child must be on disk"
     );
+    // The respawn paths register the child they create in the parent's
+    // log, with its id, and a parent on the child list reads only the
+    // child its registration names (DESIGN-parent-child-list.md). `koto
+    // init --parent` doesn't register yet, so register the re-init's id
+    // here, as those paths do.
+    {
+        use koto::session::SessionBackend;
+        let backend = koto::session::local::LocalBackend::with_base_dir(sessions_base(tmp.path()));
+        let header = backend.read_header("parent.A").unwrap();
+        let (_, parent_events) = backend.read_events("parent").unwrap();
+        koto::cli::child_list::register_child(
+            &backend,
+            "parent",
+            koto::cli::child_list::current_epoch(&parent_events),
+            "parent.A",
+            "A",
+            &header.session_id,
+        )
+        .unwrap();
+    }
 
     // Sanity: the respawned child is at its initial (non-terminal)
     // state `work`.
@@ -642,5 +671,71 @@ fn retry_respawn_shadows_stale_child_completed_event() {
         non_terminal, 1,
         "A must be accounted as non-terminal (running/in-flight/pending), not failed; summary: {}",
         batch
+    );
+}
+
+/// A finished child removed with `koto session cleanup` before its parent
+/// advanced is collected by the cleanup itself: the parent's next advance
+/// counts it complete with its result, though the child's log is gone.
+#[test]
+fn a_child_cleaned_up_before_its_parent_advanced_still_counts() {
+    let tmp = TempDir::new().unwrap();
+    let parent_path = write_templates(tmp.path());
+    let (ok, _, stderr) = run_koto(
+        tmp.path(),
+        &[
+            "init",
+            "parent",
+            "--template",
+            parent_path.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "parent init failed: {}", stderr);
+    let payload = serde_json::json!({
+        "tasks": [{"name": "A", "waits_on": [], "vars": {}}]
+    });
+    let (ok, _, stderr) = run_koto(
+        tmp.path(),
+        &["next", "parent", "--with-data", &payload.to_string()],
+    );
+    assert!(ok, "batch submission failed: {}", stderr);
+    let (ok, _, stderr) = run_koto(
+        tmp.path(),
+        &["next", "parent.A", "--with-data", r#"{"marker": "done"}"#],
+    );
+    assert!(ok, "driving the child failed: {}", stderr);
+
+    // No parent advance between the child's finish and its removal.
+    let (ok, _, stderr) = run_koto(tmp.path(), &["session", "cleanup", "parent.A"]);
+    assert!(ok, "session cleanup failed: {}", stderr);
+    assert!(!child_session_dir(tmp.path(), "parent.A").exists());
+
+    let parent_log = std::fs::read_to_string(parent_state_path(tmp.path(), "parent")).unwrap();
+    assert_eq!(
+        parent_log
+            .lines()
+            .filter(|l| l.contains("\"type\":\"child_completed\""))
+            .count(),
+        1,
+        "cleanup recorded the child in its parent's log:\n{}",
+        parent_log
+    );
+
+    // The gate passes, so it holds nothing; the ledger reports the child.
+    let (ok, json, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert_eq!(
+        json["blocking_conditions"],
+        serde_json::json!([]),
+        "{}",
+        json
+    );
+    let entry = &json["scheduler"]["materialized_children"][0];
+    assert_eq!(entry["name"], "parent.A", "{}", json);
+    assert_eq!(entry["outcome"], "success", "{}", json);
+    assert_eq!(entry["state"], "done", "{}", json);
+    assert!(
+        !child_session_dir(tmp.path(), "parent.A").exists(),
+        "the child is not spawned again"
     );
 }

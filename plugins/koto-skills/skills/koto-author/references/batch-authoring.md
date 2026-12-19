@@ -53,7 +53,7 @@ The task list submitted under `from_field` is an array of entries with this shap
 }
 ```
 
-The agent submits short names (`task-1`). Children get composed names (`<parent>.<task>`), e.g. `coord.task-1`. `waits_on` references short names. `template` per entry overrides `default_template`.
+The agent submits short names (`task-1`). Each child is registered in the parent's log under a name the scheduler picks: `<parent>.<task>`, e.g. `coord.task-1`, unless that name is already held by a session that isn't the task's child, or a rewind opened a new epoch, and then the first free `<parent>.<task>-<N>` (`coord.task-1-2`). A directive or worker prompt should take the child's name from the gate's `children[].name`, `scheduler.materialized_children`, or `koto workflows --children <parent>`, never build it as `<parent>.<task>`. `waits_on` references short names. `template` per entry overrides `default_template`.
 
 ## Compile rules (E1-E10) and warnings (W1-W5, F5)
 
@@ -87,7 +87,7 @@ When a worker ends in a terminal state with `failure: true`, the parent's batch 
 Evidence alone writes nothing to context. A worker that submits `{"status": "blocked", "failure_reason": "API quota exhausted"}` has told koto the reason only if something stores it. Two things do:
 
 - a `context_assignments` entry on the transition that takes the evidence;
-- `koto context add <parent>.<task> failure_reason`, run by the worker or by a `default_action`, before the worker moves into its failure state.
+- `koto context add <child> failure_reason` (the child's registered name), run by the worker or by a `default_action`, before the worker moves into its failure state.
 
 Use one or the other on a given path, not both. An assignment of `${evidence.failure_reason}` on the edge into the failure state writes an empty value when the submission leaves the field out, and that empty value replaces what `koto context add` stored.
 
@@ -115,7 +115,7 @@ The worker submits `{"status": "blocked", "failure_reason": "API quota exhausted
 
 Put the assignment on the edge out of the state that takes the evidence, not further along. Evidence belongs to the state it was submitted to. If `blocked` leads to an intermediate state that auto-advances to `done_blocked` in the same tick, an assignment of `${evidence.failure_reason}` on that intermediate state's edge resolves to an empty string, even when the intermediate state declares the field in its own `accepts`. The empty value replaces the reason the first edge stored, and the parent falls back to the state name.
 
-koto takes the reason when the worker reaches its failure state and records it with the worker's result, so write it before or on the transition into that state; a reason written afterwards changes nothing the parent sees. koto reads only what the worker wrote during its current run. After `retry_failed` or `koto rewind` restarts the worker, a reason from the earlier run no longer counts, even though the context key still holds it. The latest write wins: a later empty value, or `koto context remove`, leaves no reason. The text is folded onto one line, with each run of whitespace and line breaks becoming one space, and anything longer than 500 characters is cut to 500, ending in `...`. The full text stays readable with `koto context get <parent>.<task> failure_reason`, since a child that reaches a `failure: true` terminal keeps its session.
+koto takes the reason when the worker reaches its failure state and records it with the worker's result, so write it before or on the transition into that state; a reason written afterwards changes nothing the parent sees. koto reads only what the worker wrote during its current run. After `retry_failed` or `koto rewind` restarts the worker, a reason from the earlier run no longer counts, even though the context key still holds it. The latest write wins: a later empty value, or `koto context remove`, leaves no reason. The text is folded onto one line, with each run of whitespace and line breaks becoming one space, and anything longer than 500 characters is cut to 500, ending in `...`. The full text stays readable with `koto context get <child> failure_reason`, since a child that reaches a `failure: true` terminal keeps its session.
 
 W5 warns at compile time when a `failure: true` terminal has no declared path writing `failure_reason`. It is satisfied only when every transition into the terminal assigns `failure_reason`. It looks only at those edges, so it can't tell a working assignment from the empty one described above: a path that assigns on the edge out of the evidence state and then passes through an auto-advancing state still sees W5, and the assignment that would silence it is the one that stores an empty value. Keep the assignment where the evidence is and accept the warning on such a path. A `default_action` or a worker's `koto context add` isn't detected, so a template relying on one still sees W5. Declaring `failure_reason` in the terminal state's own `accepts` doesn't satisfy it, and doesn't store the key either, because a terminal state takes no evidence.
 

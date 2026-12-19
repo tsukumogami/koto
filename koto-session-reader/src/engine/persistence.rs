@@ -1686,6 +1686,7 @@ mod tests {
                     from: "analyze".to_string(),
                     to: "gather".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
         ];
@@ -1769,6 +1770,7 @@ mod tests {
                     from: "analyze".to_string(),
                     to: "gather".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
             // New evidence after rewind
@@ -1849,6 +1851,7 @@ mod tests {
                     from: "analyze".to_string(),
                     to: "gather".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
         ];
@@ -2106,6 +2109,7 @@ mod tests {
                     from: "review".to_string(),
                     to: "implementation".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
         ];
@@ -2281,6 +2285,7 @@ mod tests {
                     from: "deploy".to_string(),
                     to: "review".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
             make_override_event(5, "review", "ci-passes"),
@@ -2397,6 +2402,7 @@ mod tests {
                     from: "deploy".to_string(),
                     to: "review".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
             make_override_event(6, "review", "lint-passes"),
@@ -2503,6 +2509,7 @@ mod tests {
                     from: "deploy".to_string(),
                     to: "review".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
         ];
@@ -2574,6 +2581,7 @@ mod tests {
                     from: "analyze".to_string(),
                     to: "gather".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
         ];
@@ -2606,6 +2614,7 @@ mod tests {
                 from: "analyze".to_string(),
                 to: "gather".to_string(),
                 rationale: None,
+                opens_epoch: None,
             },
         )];
         let counts = derive_visit_counts(&events);
@@ -2668,6 +2677,7 @@ mod tests {
                     from: "analyze".to_string(),
                     to: "gather".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
         ];
@@ -2766,6 +2776,7 @@ mod tests {
                 from: from.to_string(),
                 to: to.to_string(),
                 rationale: None,
+                opens_epoch: None,
             },
         )
     }

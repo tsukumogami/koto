@@ -1712,8 +1712,8 @@ fn a_command_advancing_only_a_batch_child_records_the_driver_for_the_child_alone
     assert_eq!(event_types(&env, "parent"), parent_events);
     assert_eq!(env.records("parent"), parent_records);
 
-    // Finishing the child appends `child_completed` to the parent's log
-    // under B: a commit like any other, so the parent records B then.
+    // Finishing the child writes only the child's log too: the parent is
+    // collected from on its own advance, so it records nothing under B.
     ok_as(
         &env,
         Some("driver-b"),
@@ -1725,16 +1725,8 @@ fn a_command_advancing_only_a_batch_child_records_the_driver_for_the_child_alone
             r#"{"marker": "done"}"#,
         ],
     );
-    assert_eq!(
-        event_types(&env, "parent").last().map(String::as_str),
-        Some("child_completed")
-    );
-    let seen: Vec<String> = driven_sequence(&env, "parent")
-        .into_iter()
-        .filter(|(k, _)| k == "driver_seen")
-        .map(|(_, d)| d)
-        .collect();
-    assert_eq!(seen, vec!["driver-b".to_string()]);
+    assert_eq!(event_types(&env, "parent"), parent_events);
+    assert_eq!(env.records("parent"), parent_records);
 }
 
 // ----- Fixture rules through koto -----

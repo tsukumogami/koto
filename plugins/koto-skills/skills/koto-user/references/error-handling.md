@@ -311,7 +311,7 @@ What to do:
 
 A `push_owed` can also come from a write whose check of the bucket couldn't be answered (its version record or migration marker unreadable): the write is on this host (`applied: true`) and nothing was sent. Handle it as above.
 
-A move the bucket only half took is reported, not read as done. `koto rewind`, when it renames the children of a rewound state, finishes on this host; an object the bucket didn't take under the new name is owed there, and the command exits 3 with `push_owed`, `applied: true`, naming it in `owed`. Handle it as above. A rewind that renames several children names only the first child with objects it couldn't move; the flush pushes every owed object, whichever child it belongs to. `koto session resolve <name> --keep remote` fetches every object first: when one fetch fails it exits 3 with `applied: false` and `objects` naming the keys, and this host's copy is left as it was. Run it again once the bucket answers.
+A move the bucket only half took is reported, not read as done. `koto rewind` moves no child any more (it opens a new epoch instead), so it has no half-taken move; an older koto's rewind that renamed a rewound state's children exited 3 with `push_owed`, `applied: true`, naming the objects in `owed`, and is handled as above. `koto session resolve <name> --keep remote` fetches every object first: when one fetch fails it exits 3 with `applied: false` and `objects` naming the keys, and this host's copy is left as it was. Run it again once the bucket answers.
 
 A command that fails saying the session's version record is locked waited more than ten seconds for another koto process on this host to finish updating it, and wrote nothing. Run it again.
 
@@ -709,6 +709,27 @@ not an error. Exit 1 from `koto next` means the `error.code` field explains why.
 
 ---
 
+## A missing, lost or unreadable batch child
+
+A batch parent keeps the list of its children in its own log: it registers each
+child before creating it and, on each advance, reads its registered children that
+it hasn't collected yet, by name. Three per-child flags on a `children-complete`
+gate entry say a read didn't find what the parent registered. None of them is an
+error code and none fails the tick; each sets the gate's `needs_attention`.
+
+| Flag | Meaning | What to do |
+|------|---------|------------|
+| `child_missing: true` | The registered name holds no session, or holds a session with another id than the one registered. The child is reported pending and stays in `outstanding`, so the gate doesn't pass over it, and the scheduler does not spawn it again | It doesn't come back by itself, and `retry_failed` doesn't take it (its outcome is `pending`). Find out what removed or replaced it (`koto status <name>`, `koto workflows --children <parent>`), then escalate, or override the gate with a rationale when the run can go on without that child. Don't recreate it by hand under that name: a session the parent didn't register there is still not its child |
+| `result_lost: true` (with `child_missing`) | The child finished and was removed with `koto session cleanup` while the parent's log could not be written, so the parent never recorded its result | Same as a missing child; the result can't be read back. `koto session cleanup` warned on stderr, naming the parent, when this happened |
+| `unreadable: true` | A session exists at the name but couldn't be read on this advance (a bucket read that failed, a log that didn't parse) | Reported pending and read again on the next advance. Tick the parent again later; if it persists, read the child with `koto status <name>` to see why |
+
+Collection is the parent's own work: a child's terminal tick writes only the
+child's log, and the parent appends a `child_completed` for each finished child
+on its next advance. A child that finished but whose result isn't in yet is in
+`outstanding` until the parent ticks. `koto session cleanup` on a finished,
+uncollected child collects it into the parent first, so removing it loses
+nothing as long as the parent can be written.
+
 ## Typed error envelope (batch tick errors)
 
 Batch-scoped ticks (a parent state with `materialize_children`, or a `retry_failed` submission) can fail with a structured envelope that sits alongside the six domain codes above. The wire shape uses a dedicated `action: "error"` variant with a sibling `error.batch` field:
@@ -766,7 +787,7 @@ The scheduler runs ten runtime rules on every task-list submission **before** ap
 | R4 | No dangling `waits_on` references to names absent from the submission. |
 | R5 | Task names are unique within the submission. |
 | R6 | Hard limits: `tasks.len() <= 1000`, `waits_on.len() <= 10` per task, DAG depth `<= 50`, payload `<= 1 MB`. |
-| R7 | No collision with existing sibling children (enforced at init via `renameat2`). |
+| R7 | No collision with existing sibling children (enforced at init via `renameat2`). A batch child whose `<parent>.<task>` is held by a session that isn't that task's child takes the first free `-<N>` name instead. |
 | R8 | Spawn-time immutability: for already-spawned tasks, submitted `template` / `vars` / `waits_on` must match the recorded `spawn_entry`. |
 | R9 | Task name matches `^[A-Za-z0-9_-]+$`, 1-64 chars, not in the reserved set (`retry_failed`, `cancel_tasks`). |
 

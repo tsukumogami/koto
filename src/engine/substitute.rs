@@ -1172,6 +1172,7 @@ mod tests {
                     from: "report".to_string(),
                     to: "detect".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
         ];
