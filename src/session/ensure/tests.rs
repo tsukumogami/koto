@@ -526,6 +526,73 @@ fn with_the_parent_reachable_nothing_is_redirected() {
     assert_eq!(copies_in(&t, "top"), top, "the grandparent gets nothing");
 }
 
+/// An open question raised in `leaf`, landed in `top` by one walk, with the
+/// real children pointers in place: `leaf` was dispatched by `top` when
+/// `direct`, else by `mid`, which `top` dispatched and which is then gone.
+/// Returns the tree, `leaf`'s session id and the question's id.
+fn question_landed_in_top(direct: bool) -> (Tree, String, String) {
+    use crate::session::fleet::{write_pointer, PointerWrite};
+    let t = Tree::new();
+    t.anchor("top", None);
+    let parent = if direct {
+        "top"
+    } else {
+        t.anchor("mid", Some("top"));
+        let wrote = write_pointer(&t.backend, "mid");
+        assert!(matches!(wrote, PointerWrite::Written { .. }), "{wrote:?}");
+        "mid"
+    };
+    let l_sid = t.anchor("leaf", Some(parent));
+    let wrote = write_pointer(&t.backend, "leaf");
+    assert!(matches!(wrote, PointerWrite::Written { .. }), "{wrote:?}");
+    let written = store::write(&t.backend, "leaf", |id| {
+        let mut b = body("leaf", id, "escalate", "which one?");
+        b.session.id = l_sid.clone();
+        b.subject.insert("question".into(), "q1".into());
+        b.subject
+            .insert("recipient".into(), format!("session:{parent}").into());
+        Ok(b)
+    })
+    .unwrap();
+    if !direct {
+        t.remove("mid");
+    }
+    let ran = walk(&t, &Counting::new(&t.backend), &["leaf", "top"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert!(
+        t.copy_path("top", "leaf", &l_sid, &written.id).exists(),
+        "the copy's file is in top"
+    );
+    (t, l_sid, written.id)
+}
+
+/// What `top` makes of the copy landed there, before and after `leaf` goes.
+fn assert_top_answers_for_the_question(direct: bool) {
+    use crate::decisions::children::{orphaned, read};
+    let (t, l_sid, id) = question_landed_in_top(direct);
+    let key = format!("{AREA}/{}/leaf/{l_sid}/{id}", t.prefix());
+    let copy = read::read_copy_in(&t.backend, "top", &key);
+    assert!(copy.is_ok(), "top's reader accepts the copy: {copy:?}");
+    assert!(
+        !orphaned::held(&t.backend, "leaf").keeps(),
+        "nothing keeps leaf once its copy landed"
+    );
+    t.remove("leaf");
+    let held = orphaned::held(&t.backend, "top");
+    assert_eq!(held.identities(), vec![format!("{l_sid}/{id}")], "{held:?}");
+    assert!(held.keeps(), "top is kept for the question leaf left");
+}
+
+#[test]
+fn a_copy_landed_in_the_dispatcher_is_accepted_and_keeps_it() {
+    assert_top_answers_for_the_question(true);
+}
+
+#[test]
+fn a_copy_redirected_past_a_gone_parent_is_accepted_and_keeps_its_receiver() {
+    assert_top_answers_for_the_question(false);
+}
+
 // ===== No reachable session =====
 
 #[test]
