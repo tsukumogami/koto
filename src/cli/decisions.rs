@@ -3163,6 +3163,14 @@ fn closed_now(
     use crate::decisions::questions;
     let runs = questions::Runs::new(backend);
     let c = questions::resolve(index, &runs, question).in_effect?;
+    // A verified person's answer counts wherever it falls in order: a
+    // session's moot (an inherit, a dismissal or a plain moot) doesn't keep
+    // the person's prompt or typed answer out, and reads as overtaken by
+    // it. A program's answer isn't a verified one, and gets no such pass.
+    let by_person = matches!(what, "a typed reply" | "a person's later answer");
+    if by_person && c.kind == "moot" {
+        return None;
+    }
     Some(DecisionError::invalid(
         "id",
         format!(

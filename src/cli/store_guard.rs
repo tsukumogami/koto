@@ -120,6 +120,8 @@ pub(super) fn classify(command: &Command) -> Guard {
             | DecisionsSubcommand::Carry { name, .. }
             | DecisionsSubcommand::Moot { name, .. }
             | DecisionsSubcommand::SettleOnIntent { name, .. } => w(name),
+            DecisionsSubcommand::Inherit { inherit, .. } => w(&inherit.in_session),
+            DecisionsSubcommand::Dismiss { dismiss, .. } => w(&dismiss.in_session),
             DecisionsSubcommand::Content { action } => match action {
                 super::decisions::ContentAction::Write { name, .. } => w(name),
                 super::decisions::ContentAction::Read { .. } => ReadOnly,

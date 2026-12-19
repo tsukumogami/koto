@@ -763,6 +763,98 @@ pub fn enumerate_in(
     enumerate(source.as_ref(), child, &standing)
 }
 
+/// Why [`find_copy`] found no copy to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindError {
+    /// No copy in the area carries the identity.
+    NotFound,
+    /// Copies of it are held, and none passed the membership check: each
+    /// refused key with why.
+    Refused(Vec<Refused>),
+    /// Accepted copies of it differ.
+    Conflicting,
+    /// The area couldn't be listed.
+    Unreadable(String),
+}
+
+/// The accepted copy of the record whose identity is `identity`
+/// (`<decider session id>/<record id>`) in `receiver`'s reserved area,
+/// with its open state judged as `koto decisions copies` judges it. A copy
+/// that is unlinked, unread or unreadable is never used.
+pub fn find_copy(backend: &Backend, receiver: &str, identity: &str) -> Result<Item, FindError> {
+    let copies = enumerate_in(backend, receiver, None).map_err(FindError::Unreadable)?;
+    if let Some(item) = copies
+        .accepted
+        .into_iter()
+        .find(|i| i.copy.identity == identity)
+    {
+        return Ok(item);
+    }
+    if copies.conflicting.iter().any(|c| c.identity == identity) {
+        return Err(FindError::Conflicting);
+    }
+    let names = |r: &Refused| {
+        CopyKey::parse(&r.key)
+            .is_ok_and(|k| format!("{}/{}", k.decider_session_id, k.record_id) == identity)
+    };
+    let refused: Vec<Refused> = copies
+        .unlinked
+        .iter()
+        .chain(&copies.unread)
+        .chain(&copies.unreadable)
+        .filter(|r| names(r))
+        .cloned()
+        .collect();
+    if refused.is_empty() {
+        Err(FindError::NotFound)
+    } else {
+        Err(FindError::Refused(refused))
+    }
+}
+
+/// The reads a copied record is judged by: an index of the copy's record
+/// and the decider's aimed entries it carries, beside `receiver`'s own
+/// entries, and the copy host (the decider's place on the tree as its
+/// bundle records it). Read again after a write to judge what it wrote.
+pub struct CopyReads<'a> {
+    pub index: Index,
+    host: CopyHost<'a>,
+}
+
+impl CopyReads<'_> {
+    /// The question host reads over the copy.
+    pub fn runs(&self) -> Runs<'_> {
+        Runs::new(&self.host)
+    }
+}
+
+/// [`CopyReads`] for `copy`, held in `receiver`'s reserved area.
+pub fn copy_reads<'a>(backend: &'a Backend, receiver: &str, copy: &Accepted) -> CopyReads<'a> {
+    let own = crate::decisions::read::read_session(backend, receiver);
+    let bundle = &copy.bundle;
+    let holder = bundle.decider.name.clone();
+    let mut bodies = vec![Entry::Decision(Box::new(copy.record.clone()))];
+    bodies.extend(
+        aimed_of(bundle)
+            .into_iter()
+            .map(|b| Entry::Decision(Box::new(b))),
+    );
+    let mut sessions: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+    if holder != receiver {
+        sessions.insert(holder.clone(), bodies);
+    }
+    sessions.insert(receiver.to_string(), own);
+    CopyReads {
+        index: Index::from_sessions(sessions),
+        host: CopyHost {
+            inner: backend,
+            copied: BTreeSet::from([holder.clone()]),
+            copied_ids: BTreeSet::from([bundle.decider.session_id.clone()]),
+            trees: BTreeMap::from([(holder, tree_of(bundle))]),
+        },
+    }
+}
+
 // ===== Open or closed =====
 
 /// The host reads for copied records: a decider known only from its copies

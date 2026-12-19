@@ -72,7 +72,16 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
     // identity, that this one relates to.
     const ESCALATE: &[SubjectShape] = &[SubjectShape {
         required: &["question", "text", "recipient"],
-        optional: &["packet", "label", "need", "state", "key", "links_to"],
+        optional: &[
+            "packet",
+            "label",
+            "need",
+            "state",
+            "key",
+            "links_to",
+            "adopted_from",
+            "adopted_history",
+        ],
     }];
     // The lifecycle kinds, aimed at a question by its raiser's session name
     // and the escalation's id, as an answer is.
@@ -82,7 +91,7 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
     }];
     const MOOT: &[SubjectShape] = &[SubjectShape {
         required: &["session", "id", "reason"],
-        optional: &["superseded_by"],
+        optional: &["superseded_by", "disposition", "responsible", "released"],
     }];
     const INTENT: &[SubjectShape] = &[SubjectShape {
         required: &["session", "id", "words", "at", "relayed_by", "source_link"],

@@ -11,6 +11,7 @@ pub mod decider;
 pub mod decider_answer;
 pub mod decider_port;
 pub mod decisions;
+pub mod decisions_handoff;
 pub mod decisions_lifecycle;
 pub mod disputes;
 pub mod init_child;
@@ -1630,6 +1631,28 @@ pub enum DecisionsSubcommand {
         id: String,
         #[command(flatten)]
         moot: decisions_lifecycle::MootArgs,
+    },
+    /// Take over a child's open question or need, by its identity
+    /// (`<raiser's session id>/<decision id>`): raise it again in the
+    /// session named by `--in`, with `adopted_from` and its history as
+    /// printed, and close the original with a `moot` whose disposition is
+    /// `inherited`. Allowed for the session responsible for the child once
+    /// the child is no longer deciding (or with `--owner-ended`)
+    Inherit {
+        /// The question's identity: `<raiser's session id>/<decision id>`
+        identity: String,
+        #[command(flatten)]
+        inherit: decisions_handoff::InheritArgs,
+    },
+    /// Close a child's open question or need that needs no answer, by its
+    /// identity, with a `moot` carrying `--disposition` (obsolete,
+    /// duplicate, answered_elsewhere or invalid) and `--reason`, in the
+    /// session named by `--in`. Allowed as `inherit` is
+    Dismiss {
+        /// The question's identity: `<raiser's session id>/<decision id>`
+        identity: String,
+        #[command(flatten)]
+        dismiss: decisions_handoff::DismissArgs,
     },
     /// Settle a question on the owner's relayed intent, by its session name
     /// and id, recording a `settled-on-intent` entry with the owner's
@@ -4228,6 +4251,18 @@ fn run_command(app: App) -> Result<()> {
                     refuse_if_unlocated(&backend, &recorder, "decisions moot");
                     refuse_if_superseded(&backend, &recorder, "decisions moot");
                     decisions_lifecycle::handle_moot(&backend, &name, &id, moot)
+                }
+                DecisionsSubcommand::Inherit { identity, inherit } => {
+                    let recorder = inherit.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions inherit");
+                    refuse_if_superseded(&backend, &recorder, "decisions inherit");
+                    decisions_handoff::handle_inherit(&backend, &identity, inherit)
+                }
+                DecisionsSubcommand::Dismiss { identity, dismiss } => {
+                    let recorder = dismiss.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions dismiss");
+                    refuse_if_superseded(&backend, &recorder, "decisions dismiss");
+                    decisions_handoff::handle_dismiss(&backend, &identity, dismiss)
                 }
                 DecisionsSubcommand::SettleOnIntent { name, id, intent } => {
                     let recorder = intent.in_session.clone();

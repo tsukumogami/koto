@@ -1,0 +1,1087 @@
+//! `koto decisions inherit` and `dismiss`: a parent takes over or closes a
+//! child's open question or need (DESIGN-teardown-handoff.md, Decision 2).
+//!
+//! Both address the original by identity, `<raiser's session id>/<decision
+//! id>`, the one address that survives the child. The original is read
+//! from the child's store while it exists and from an accepted copy in the
+//! recorder's reserved area once it's gone. Both close it with a `moot`
+//! aimed at it, so every reader already knows how they close a question;
+//! the moot carries a `disposition` that makes it final, and the audit
+//! fields `responsible` and `released`.
+//!
+//! Every check runs before anything is written, in this order: the same
+//! act already done (print it, exit 0), closed some other way, the
+//! responsible session, and not still deciding. Each command judges the
+//! question again after writing: a losing inherit withdraws its own new
+//! item, and a losing dismiss leaves an inert moot.
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use clap::Args;
+use serde_json::{json, Value};
+
+use super::decisions::{refuse, require_session};
+use super::decisions_lifecycle::WriterArgs;
+use crate::decisions::body::{self, DecisionBody, Recipient, Target};
+use crate::decisions::children::read as copies;
+use crate::decisions::children::Holder;
+use crate::decisions::decider::{self, Flags, Observed};
+use crate::decisions::read::Entry;
+use crate::decisions::route::{self, Place, Responsible, StoreReads, TreeReads};
+use crate::decisions::standing::{self, Index, QuestionIndex};
+use crate::decisions::store::{self, Area, Step};
+use crate::decisions::{chain, codes, packets, questions, typed, DecisionError, FORMAT_VERSION};
+use crate::session::Backend;
+
+/// The cap on the history an inherit freezes at `koto/adopted/<id>`.
+pub const MAX_ADOPTED_BYTES: usize = 64 * 1024;
+
+/// The context key of an adopted item's frozen history.
+pub fn adopted_key(id: &str) -> String {
+    format!("koto/adopted/{id}")
+}
+
+/// The dispositions `dismiss` takes. `inherited` is written only by
+/// `inherit`.
+pub const DISPOSITIONS: &[&str] = &["obsolete", "duplicate", "answered_elsewhere", "invalid"];
+
+/// The disposition `inherit` writes.
+pub const INHERITED: &str = "inherited";
+
+/// The flags `inherit` takes beyond the identity.
+#[derive(Args, Debug, Clone, Default)]
+pub struct InheritArgs {
+    /// The session that takes the item over
+    #[arg(long = "in", value_name = "SESSION", required = true)]
+    pub in_session: String,
+    /// The owner ended the child's run: release it while it still runs
+    #[arg(long = "owner-ended")]
+    pub owner_ended: bool,
+    #[command(flatten)]
+    pub writer: WriterArgs,
+}
+
+/// The flags `dismiss` takes beyond the identity.
+#[derive(Args, Debug, Clone, Default)]
+pub struct DismissArgs {
+    /// The session that closes the item
+    #[arg(long = "in", value_name = "SESSION", required = true)]
+    pub in_session: String,
+    /// Why it needs no answer: obsolete, duplicate, answered_elsewhere or
+    /// invalid
+    #[arg(long)]
+    pub disposition: Option<String>,
+    /// What makes it so
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// The owner ended the child's run: release it while it still runs
+    #[arg(long = "owner-ended")]
+    pub owner_ended: bool,
+    #[command(flatten)]
+    pub writer: WriterArgs,
+}
+
+/// Which act runs.
+enum Act {
+    Inherit,
+    Dismiss { disposition: String, reason: String },
+}
+
+impl Act {
+    fn command(&self) -> &'static str {
+        match self {
+            Act::Inherit => "decisions inherit",
+            Act::Dismiss { .. } => "decisions dismiss",
+        }
+    }
+}
+
+/// `koto decisions inherit <identity> --in <session> [--owner-ended]`.
+pub fn handle_inherit(backend: &Backend, identity: &str, args: InheritArgs) -> Result<()> {
+    run(
+        backend,
+        identity,
+        &args.in_session,
+        args.owner_ended,
+        &args.writer,
+        Act::Inherit,
+    )
+}
+
+/// `koto decisions dismiss <identity> --in <session> --disposition <d>
+/// --reason <r> [--owner-ended]`.
+pub fn handle_dismiss(backend: &Backend, identity: &str, args: DismissArgs) -> Result<()> {
+    const COMMAND: &str = "decisions dismiss";
+    let disposition = match args.disposition.as_deref().map(str::trim) {
+        Some(d) if DISPOSITIONS.contains(&d) => d.to_string(),
+        Some(d) if d == INHERITED => refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "disposition",
+                "'inherited' is written only by `koto decisions inherit`",
+            ),
+        ),
+        Some(d) => refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "disposition",
+                format!(
+                    "--disposition takes one of {}; got '{d}'",
+                    DISPOSITIONS.join(", ")
+                ),
+            ),
+        ),
+        None => refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "disposition",
+                format!(
+                    "a dismissal needs --disposition, one of {}",
+                    DISPOSITIONS.join(", ")
+                ),
+            ),
+        ),
+    };
+    let reason = match args.reason.as_deref() {
+        Some(r) if !r.trim().is_empty() => r.to_string(),
+        _ => refuse(
+            COMMAND,
+            &DecisionError::invalid("reason", "a dismissal needs --reason saying why"),
+        ),
+    };
+    if reason.len() > body::MAX_REASON_BYTES {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "reason",
+                format!("--reason is larger than {} bytes", body::MAX_REASON_BYTES),
+            ),
+        );
+    }
+    run(
+        backend,
+        identity,
+        &args.in_session,
+        args.owner_ended,
+        &args.writer,
+        Act::Dismiss {
+            disposition,
+            reason,
+        },
+    )
+}
+
+/// Where the original was read from.
+enum Source {
+    /// The child's own store, under this name.
+    Live(String),
+    /// An accepted copy in the recorder's reserved area: the child is gone.
+    Copy(Box<copies::Item>),
+}
+
+/// The reads the original is judged by, taken again after a write.
+enum Reads<'a> {
+    Live {
+        index: Index,
+        placed: questions::Placed<'a>,
+    },
+    Copy(copies::CopyReads<'a>),
+}
+
+impl<'a> Reads<'a> {
+    fn take(backend: &'a Backend, source: &Source, recorder: &str, sid: &str) -> Self {
+        match source {
+            Source::Live(name) => Reads::Live {
+                index: Index::bounded(
+                    backend,
+                    &[name.clone(), recorder.to_string()],
+                    &[sid.to_string()],
+                ),
+                placed: questions::Placed {
+                    backend,
+                    near: questions::chain_places(backend, recorder),
+                },
+            },
+            Source::Copy(item) => Reads::Copy(copies::copy_reads(backend, recorder, &item.copy)),
+        }
+    }
+
+    /// The original's resolution, as owned facts: what is in effect (if
+    /// anything) and the recipient it waits on.
+    fn judge(&self, question: &DecisionBody) -> Judged {
+        let (index, runs) = match self {
+            Reads::Live { index, placed } => (index, questions::Runs::new(placed)),
+            Reads::Copy(c) => (&c.index, c.runs()),
+        };
+        let r = questions::resolve(index, &runs, question);
+        Judged {
+            in_effect: r.in_effect.cloned(),
+            kind: questions::standing_kind(&r).to_string(),
+            current: r.current().cloned(),
+        }
+    }
+}
+
+/// What a resolution said, owned.
+struct Judged {
+    in_effect: Option<DecisionBody>,
+    kind: String,
+    current: Option<Recipient>,
+}
+
+fn run(
+    backend: &Backend,
+    identity: &str,
+    recorder: &str,
+    owner_ended: bool,
+    writer: &WriterArgs,
+    act: Act,
+) -> Result<()> {
+    let command = act.command();
+    let Some((sid, did)) = identity
+        .split_once('/')
+        .filter(|(s, d)| store::is_target_id(s) && crate::decisions::is_decision_id(d))
+    else {
+        refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!(
+                    "'{identity}' isn't a question's identity: <raiser's session id>/<decision id>"
+                ),
+            ),
+        )
+    };
+    require_session(backend, recorder, command);
+
+    // The original: from the child's own store while it exists, else from
+    // an accepted copy.
+    let (source, question) = locate(backend, recorder, sid, did, identity, command);
+    if question.kind != "escalate" || !questions::is_question(&question) {
+        refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!(
+                    "decision {identity} is a '{}' with no typed recipient, or not an \
+                     'escalate', so it isn't a question or a need",
+                    question.kind
+                ),
+            ),
+        );
+    }
+    let child = question.session.name.clone();
+
+    // 1. The same act already done, in the recorder's own store.
+    let own = crate::decisions::read::read_session(backend, recorder);
+    let earlier = same_act(&own, &act, sid, did, identity);
+    if let Some(Earlier::Done(item, moot)) = &earlier {
+        print_result(recorder, identity, &act, item.as_ref(), moot, None, true)?;
+        return Ok(());
+    }
+    let repair_item = match earlier {
+        Some(Earlier::ItemOnly(item)) => Some(item),
+        _ => None,
+    };
+
+    // 2. Closed some other way.
+    let reads = Reads::take(backend, &source, recorder, sid);
+    let judged = reads.judge(&question);
+    if let Some(c) = &judged.in_effect {
+        let how = questions::subject_str(c, "disposition")
+            .map(|d| format!("disposition {d}"))
+            .unwrap_or_else(|| format!("kind {}", judged.kind));
+        refuse(
+            command,
+            &DecisionError::new(
+                codes::INVALID_DECISION,
+                format!(
+                    "{identity} is already closed by {}:{} ({how}); nothing was written",
+                    c.session.name, c.id
+                ),
+            ),
+        );
+    }
+
+    // 3. The responsible session.
+    let responsible = check_responsible(backend, &source, &child, recorder, identity, command);
+
+    // 4. Not still deciding.
+    let released = check_released(backend, &source, &child, owner_ended, identity, command);
+
+    // The writes.
+    let flags = Flags {
+        by: writer.by.clone(),
+        surface: None,
+        link: None,
+        agent: writer.agent.clone(),
+        run_mode: writer.run_mode.clone(),
+    };
+    let observed = Observed::from_env(backend);
+    let decider =
+        decider::resolve(recorder, &flags, &observed).unwrap_or_else(|e| refuse(command, &e));
+    // Taking over or closing a child's item is a session's act: a person's
+    // word on the question is an answer, given with `decisions answer`.
+    if matches!(decider, decider::Decider::Person { .. }) {
+        refuse(
+            command,
+            &DecisionError::invalid(
+                "by",
+                "an inherit or a dismissal is a session's: pass --by session, or answer the \
+                 question with `koto decisions answer`",
+            ),
+        );
+    }
+    let run_mode = decider::run_mode(&flags, &observed).unwrap_or_else(|e| refuse(command, &e));
+    standing::settle(backend, recorder);
+    let stamp = standing::stamp(backend, recorder).unwrap_or_else(|e| refuse(command, &e));
+    let authority = decider::authority(
+        backend,
+        &decider,
+        observed.anchor.as_deref(),
+        chain::dispatcher(backend, recorder),
+        run_mode,
+    );
+    let chain = chain::snapshot(backend, recorder);
+    let written_by = route::writer_anchor(backend, recorder);
+    let (stamp_r, decider_r, authority_r, chain_r, written_by_r) =
+        (&stamp, &decider, &authority, &chain, &written_by);
+    let skeleton =
+        move |kind: &'static str, subject: BTreeMap<String, Value>, target: Option<Target>| {
+            move |id: &str| DecisionBody {
+                v: FORMAT_VERSION,
+                id: id.to_string(),
+                session: stamp_r.session.clone(),
+                time: crate::engine::types::now_iso8601(),
+                state: stamp_r.state.clone(),
+                log_seq: stamp_r.log_seq,
+                kind: kind.to_string(),
+                outcome: outcome_of(kind).to_string(),
+                subject,
+                decider: decider_r.clone(),
+                authority: authority_r.clone(),
+                chain: chain_r.clone(),
+                basis: Vec::new(),
+                evidence: Vec::new(),
+                reason: None,
+                tool_call: None,
+                target,
+                standing: None,
+                path: None,
+                compensating: None,
+                replacement: None,
+                refusal: None,
+                prompt: None,
+                attestation: None,
+                unsigned: None,
+                written_by: Some(written_by_r.clone()),
+            }
+        };
+    let target = Target {
+        name: child.clone(),
+        id: sid.to_string(),
+        decision: did.to_string(),
+    };
+    let moot_subject = |superseded_by: Option<String>| -> BTreeMap<String, Value> {
+        let mut pairs = vec![
+            ("session".to_string(), child.clone()),
+            ("id".to_string(), did.to_string()),
+        ];
+        match &act {
+            Act::Inherit => {
+                let by = superseded_by.expect("an inherit's moot names its new item");
+                pairs.push((
+                    "reason".to_string(),
+                    format!("inherited by {recorder} as {by}"),
+                ));
+                pairs.push(("superseded_by".to_string(), by));
+                pairs.push(("disposition".to_string(), INHERITED.to_string()));
+            }
+            Act::Dismiss {
+                disposition,
+                reason,
+            } => {
+                pairs.push(("reason".to_string(), reason.clone()));
+                pairs.push(("disposition".to_string(), disposition.clone()));
+            }
+        }
+        pairs.push(("responsible".to_string(), responsible.clone()));
+        pairs.push(("released".to_string(), released.to_string()));
+        validate_lifecycle("moot", pairs).unwrap_or_else(|e| refuse(command, &e))
+    };
+    let recorder_sid = stamp.session.id.clone();
+
+    let item_bytes: Option<Vec<u8>>;
+    let history_bytes: Vec<u8>;
+    let mut steps: Vec<Step<'_>> = Vec::new();
+    match (&act, &repair_item) {
+        (Act::Inherit, Some(item)) => {
+            // The item is there and its moot isn't: write only the moot.
+            let by = format!("{recorder_sid}/{}", item.id);
+            let build = skeleton("moot", moot_subject(Some(by)), Some(target.clone()));
+            steps.push(Step {
+                area: Area::Aimed(sid.to_string()),
+                build: Box::new(move |id, _| Ok(build(id))),
+                content: None,
+                extras: Vec::new(),
+            });
+        }
+        (Act::Inherit, None) => {
+            let content = original_content(backend, &source, &question, identity, command);
+            history_bytes = frozen_history(backend, &source, sid, did, identity, command);
+            let subject = adopted_subject(
+                backend,
+                &question,
+                judged.current.as_ref(),
+                &child,
+                recorder,
+                identity,
+                &history_bytes,
+                command,
+            );
+            if typed::holds_secret(&serde_json::to_string(&subject)?)
+                || content
+                    .as_deref()
+                    .is_some_and(|c| typed::holds_secret(&String::from_utf8_lossy(c)))
+            {
+                refuse(
+                    command,
+                    &DecisionError::invalid(
+                        "identity",
+                        format!(
+                            "{identity} holds what looks like a secret, so it can't be raised \
+                             again in '{recorder}'; nothing was written"
+                        ),
+                    ),
+                );
+            }
+            item_bytes = content;
+            let item = skeleton("escalate", subject, None);
+            let mut extras: Vec<store::Extra> =
+                vec![(Box::new(adopted_key), history_bytes.clone())];
+            if let Some(c) = &item_bytes {
+                extras.push((Box::new(packets::key), c.clone()));
+            }
+            steps.push(Step {
+                area: Area::Decisions,
+                build: Box::new(move |id, _| Ok(item(id))),
+                content: item_bytes.as_deref(),
+                extras,
+            });
+            let sid_of_recorder = recorder_sid.clone();
+            let target = target.clone();
+            let subject_for = &moot_subject;
+            steps.push(Step {
+                area: Area::Aimed(sid.to_string()),
+                build: Box::new(move |id, prior| {
+                    let by = format!("{sid_of_recorder}/{}", prior[0].id);
+                    Ok(skeleton("moot", subject_for(Some(by)), Some(target))(id))
+                }),
+                content: None,
+                extras: Vec::new(),
+            });
+        }
+        (Act::Dismiss { .. }, _) => {
+            let build = skeleton("moot", moot_subject(None), Some(target.clone()));
+            steps.push(Step {
+                area: Area::Aimed(sid.to_string()),
+                build: Box::new(move |id, _| Ok(build(id))),
+                content: None,
+                extras: Vec::new(),
+            });
+        }
+    }
+
+    // Under the lock, the same act is read again, so two runs in one
+    // session give one item.
+    let written = store::write_sequence(
+        backend,
+        recorder,
+        || {
+            let own = crate::decisions::read::read_session(backend, recorder);
+            match same_act(&own, &act, sid, did, identity) {
+                Some(Earlier::Done(item, moot)) => Ok(Some((item, moot))),
+                // Another run's item, its moot never written: that run
+                // stopped between them. Running again writes the moot.
+                Some(Earlier::ItemOnly(item)) if repair_item.is_none() => Err(DecisionError::new(
+                    codes::INVALID_DECISION,
+                    format!(
+                        "an earlier inherit of {identity} wrote item {} in '{recorder}' and not \
+                         its moot; run the command again to finish it; nothing was written",
+                        item.id
+                    ),
+                )),
+                _ => Ok(None),
+            }
+        },
+        steps,
+    )
+    .unwrap_or_else(|e| refuse(command, &e));
+    let bodies = match written {
+        Ok(bodies) => bodies,
+        Err((item, moot)) => {
+            print_result(recorder, identity, &act, item.as_ref(), &moot, None, true)?;
+            return Ok(());
+        }
+    };
+    let (item, moot) = match (&act, &repair_item) {
+        (Act::Inherit, None) => (Some(bodies[0].clone()), bodies[1].clone()),
+        (Act::Inherit, Some(item)) => (Some(item.clone()), bodies[0].clone()),
+        (Act::Dismiss { .. }, _) => (None, bodies[0].clone()),
+    };
+    if let Some(i) = &item {
+        if let Some(r) = questions::recipient_of(i) {
+            super::decisions::ring_addressee(backend, &r);
+        }
+    }
+
+    // Judged again, as every read will judge it: another session's close
+    // written first wins, and a losing inherit withdraws its own item.
+    let after = Reads::take(backend, &source, recorder, sid).judge(&question);
+    let lost = after
+        .in_effect
+        .as_ref()
+        .filter(|w| !(w.session.id == moot.session.id && w.id == moot.id))
+        .filter(|w| !(w.kind == "answer" && matches!(w.decider, decider::Decider::Person { .. })))
+        .cloned();
+    if let (Some(winner), Some(i)) = (&lost, &item) {
+        withdraw(backend, recorder, &recorder_sid, i, winner, command);
+    }
+    print_result(
+        recorder,
+        identity,
+        &act,
+        item.as_ref(),
+        &moot,
+        lost.as_ref(),
+        false,
+    )?;
+    Ok(())
+}
+
+/// The original question and where it was read from.
+fn locate(
+    backend: &Backend,
+    recorder: &str,
+    sid: &str,
+    did: &str,
+    identity: &str,
+    command: &str,
+) -> (Source, DecisionBody) {
+    let index = Index::scan(backend, false);
+    let live = index.sessions().iter().find_map(|(name, entries)| {
+        entries.iter().find_map(|e| match e {
+            Entry::Decision(b) if b.session.id == sid && b.id == did && &b.session.name == name => {
+                Some((name.clone(), (**b).clone()))
+            }
+            _ => None,
+        })
+    });
+    if let Some((name, q)) = live {
+        return (Source::Live(name), q);
+    }
+    match copies::find_copy(backend, recorder, identity) {
+        Ok(item) => {
+            let q = item.copy.record.clone();
+            (Source::Copy(Box::new(item)), q)
+        }
+        Err(copies::FindError::NotFound) => refuse(
+            command,
+            &DecisionError::new(
+                codes::DECISION_NOT_FOUND,
+                format!(
+                    "no session in the local store holds {identity}, and '{recorder}' holds no \
+                     copy of it"
+                ),
+            ),
+        ),
+        Err(copies::FindError::Refused(r)) => refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!(
+                    "the child of {identity} is gone and its copy in '{recorder}' can't be used: \
+                     {}",
+                    r.iter()
+                        .map(|x| format!("{} ({})", x.key, x.reason))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            ),
+        ),
+        Err(copies::FindError::Conflicting) => refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!("'{recorder}' holds copies of {identity} that differ"),
+            ),
+        ),
+        Err(copies::FindError::Unreadable(e)) => refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!("'{recorder}''s copies can't be listed: {e}"),
+            ),
+        ),
+    }
+}
+
+/// An earlier run of the same act, found in the recorder's own entries.
+/// Built once per command and matched at once, so its size costs nothing.
+#[allow(clippy::large_enum_variant)]
+enum Earlier {
+    /// Done: the item (for an inherit) and the moot.
+    Done(Option<DecisionBody>, DecisionBody),
+    /// An inherit's item is there and its moot isn't.
+    ItemOnly(DecisionBody),
+}
+
+fn same_act(own: &[Entry], act: &Act, sid: &str, did: &str, identity: &str) -> Option<Earlier> {
+    let bodies: Vec<&DecisionBody> = own
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Decision(b) => Some(&**b),
+            _ => None,
+        })
+        .collect();
+    let aimed_at = |b: &DecisionBody, s: &str, d: &str| {
+        b.target
+            .as_ref()
+            .is_some_and(|t| t.id == s && t.decision == d)
+    };
+    let moots = |pred: &dyn Fn(&DecisionBody) -> bool| -> Option<DecisionBody> {
+        bodies
+            .iter()
+            .find(|b| b.kind == "moot" && aimed_at(b, sid, did) && pred(b))
+            .map(|b| (*b).clone())
+    };
+    match act {
+        Act::Inherit => {
+            // An item withdrawn after a lost race doesn't count.
+            let item = bodies.iter().find(|b| {
+                b.kind == "escalate"
+                    && questions::subject_str(b, "adopted_from") == Some(identity)
+                    && !bodies.iter().any(|w| {
+                        w.kind == "moot"
+                            && aimed_at(w, &b.session.id, &b.id)
+                            && questions::subject_str(w, "disposition").is_none()
+                    })
+            })?;
+            let by = format!("{}/{}", item.session.id, item.id);
+            match moots(&|m| {
+                questions::subject_str(m, "superseded_by") == Some(by.as_str())
+                    && questions::subject_str(m, "disposition") == Some(INHERITED)
+            }) {
+                Some(m) => Some(Earlier::Done(Some((*item).clone()), m)),
+                None => Some(Earlier::ItemOnly((*item).clone())),
+            }
+        }
+        Act::Dismiss { disposition, .. } => {
+            moots(&|m| questions::subject_str(m, "disposition") == Some(disposition.as_str()))
+                .map(|m| Earlier::Done(None, m))
+        }
+    }
+}
+
+/// The tree reads with a gone child's recorded owner chain, read from its
+/// copy, in place of the one its store no longer holds.
+struct GoneReads<'a> {
+    inner: StoreReads<'a>,
+    child: Place,
+    chain: Vec<Holder>,
+}
+
+impl TreeReads for GoneReads<'_> {
+    fn read(&self, place: &Place) -> Result<Option<route::Seen>, String> {
+        self.inner.read(place)
+    }
+    fn successors(&self, place: &Place) -> Result<Vec<Place>, String> {
+        self.inner.successors(place)
+    }
+    fn locate(&self, name: &str, near: &[Place]) -> Result<Option<Place>, String> {
+        self.inner.locate(name, near)
+    }
+    fn superseded(&self, place: &Place) -> Result<Vec<Place>, String> {
+        self.inner.superseded(place)
+    }
+    fn owner_chain(&self, child: &Place) -> Result<Vec<Holder>, String> {
+        if child.name == self.child.name {
+            return Ok(self.chain.clone());
+        }
+        self.inner.owner_chain(child)
+    }
+    fn chain_place(&self, entry: &Holder) -> Place {
+        self.inner.chain_place(entry)
+    }
+}
+
+/// Check 3: the recorder is the session responsible for the child, or a
+/// confirmed successor of it. Returns the responsible session's name.
+fn check_responsible(
+    backend: &Backend,
+    source: &Source,
+    child: &str,
+    recorder: &str,
+    identity: &str,
+    command: &str,
+) -> String {
+    let store_reads = StoreReads::new(backend);
+    let child_place = store_reads.local_place(child);
+    let me = store_reads.local_place(recorder);
+    let stands_in = store_reads.superseded(&me).unwrap_or_default();
+    let answer = match source {
+        Source::Live(_) => route::responsible_for(&store_reads, &child_place),
+        Source::Copy(item) => {
+            let reads = GoneReads {
+                inner: StoreReads::new(backend),
+                child: child_place.clone(),
+                chain: item.copy.bundle.decider.owner_chain.clone(),
+            };
+            route::responsible_for(&reads, &child_place)
+        }
+    };
+    match answer {
+        Ok(Responsible::Reached(p)) => {
+            if p.name == recorder || stands_in.iter().any(|s| s.name == p.name) {
+                p.name
+            } else {
+                refuse(
+                    command,
+                    &DecisionError::invalid(
+                        "in",
+                        format!(
+                            "'{}' is responsible for {identity}'s session '{child}', not \
+                             '{recorder}'; nothing was written",
+                            p.name
+                        ),
+                    ),
+                )
+            }
+        }
+        Ok(Responsible::Unreached { .. }) => refuse(
+            command,
+            &DecisionError::invalid(
+                "in",
+                format!(
+                    "no reachable session is responsible for {identity}'s session '{child}', so \
+                     '{recorder}' can't act for it; nothing was written"
+                ),
+            ),
+        ),
+        Err(e) => refuse(
+            command,
+            &DecisionError::invalid(
+                "in",
+                format!(
+                    "the session responsible for '{child}' can't be read ({e}); nothing was \
+                     written"
+                ),
+            ),
+        ),
+    }
+}
+
+/// Check 4: the child is no longer deciding. Returns what released it.
+fn check_released(
+    backend: &Backend,
+    source: &Source,
+    child: &str,
+    owner_ended: bool,
+    identity: &str,
+    command: &str,
+) -> &'static str {
+    use super::workspace::{run_stand, RunStand};
+    let Source::Live(name) = source else {
+        return "gone";
+    };
+    let local = match backend {
+        Backend::Local(l) => l,
+        Backend::Cloud(c) => c.local(),
+    };
+    match run_stand(local, name) {
+        Ok(RunStand::Terminal) => "terminal",
+        Ok(RunStand::Cancelled) => "cancelled",
+        Ok(RunStand::Live(state)) => {
+            if anchor_closed(backend, name) {
+                "anchor-closed"
+            } else if owner_ended {
+                "owner-ended"
+            } else {
+                refuse(
+                    command,
+                    &DecisionError::invalid(
+                        "identity",
+                        format!(
+                            "'{child}', which raised {identity}, is still running at state \
+                             '{state}'; pass --owner-ended if the owner ended it; nothing was \
+                             written"
+                        ),
+                    ),
+                )
+            }
+        }
+        Err(e) => refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!(
+                    "'{child}', which raised {identity}, can't be read, so koto can't tell \
+                     whether it's still deciding: {e}; nothing was written"
+                ),
+            ),
+        ),
+    }
+}
+
+/// Whether every anchor holding `name` has closed (and one does).
+fn anchor_closed(backend: &Backend, name: &str) -> bool {
+    let reads = StoreReads::new(backend);
+    let Ok(Some(seen)) = reads.read(&reads.local_place(name)) else {
+        return false;
+    };
+    !seen.held_by.is_empty()
+        && seen
+            .held_by
+            .iter()
+            .all(|a| matches!(reads.read(a), Ok(Some(s)) if s.ended))
+}
+
+/// The original's question content, byte for byte: `None` when it has
+/// none. Refused when it names content that can't be read.
+fn original_content(
+    backend: &Backend,
+    source: &Source,
+    question: &DecisionBody,
+    identity: &str,
+    command: &str,
+) -> Option<Vec<u8>> {
+    let packet = questions::subject_str(question, "packet")?;
+    let bytes = match source {
+        Source::Live(name) => packets::read(backend, name, &question.id).ok().flatten(),
+        Source::Copy(item) => item
+            .copy
+            .bundle
+            .packets
+            .get(&question.id)
+            .map(|t| t.as_bytes().to_vec()),
+    };
+    match bytes {
+        Some(b) if packets::hash(&b) == packet && b.len() <= packets::MAX_PACKET_BYTES => Some(b),
+        _ => refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!(
+                    "{identity} carries question content koto can't read whole, so it can't be \
+                     inherited with it; nothing was written"
+                ),
+            ),
+        ),
+    }
+}
+
+/// The original's history as printed now, capped.
+fn frozen_history(
+    backend: &Backend,
+    source: &Source,
+    sid: &str,
+    did: &str,
+    identity: &str,
+    command: &str,
+) -> Vec<u8> {
+    let doc = match source {
+        Source::Live(_) => crate::decisions::history::history(backend, sid, did).ok(),
+        Source::Copy(_) => None,
+    };
+    let doc = doc.unwrap_or_else(|| match source {
+        Source::Copy(item) => json!({
+            "v": FORMAT_VERSION,
+            "identity": identity,
+            "from_copy": item.copy.key,
+            "question": item.copy.record,
+            "entries": item.copy.bundle.aimed,
+        }),
+        Source::Live(_) => json!({"v": FORMAT_VERSION, "identity": identity}),
+    });
+    let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+    if bytes.len() > MAX_ADOPTED_BYTES {
+        refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!(
+                    "{identity}'s history is {} bytes, past the 64 KiB cap on an adopted \
+                     history ({MAX_ADOPTED_BYTES} bytes); nothing was written",
+                    bytes.len()
+                ),
+            ),
+        );
+    }
+    bytes
+}
+
+/// The new item's subject: the original's, waiting on its current
+/// addressee (or the recorder, when that is the child or under it), with
+/// `adopted_from` and `adopted_history`.
+#[allow(clippy::too_many_arguments)]
+fn adopted_subject(
+    backend: &Backend,
+    question: &DecisionBody,
+    current: Option<&Recipient>,
+    child: &str,
+    recorder: &str,
+    identity: &str,
+    history: &[u8],
+    command: &str,
+) -> BTreeMap<String, Value> {
+    let mut subject = question.subject.clone();
+    let recipient = match current {
+        Some(Recipient::Session(n) | Recipient::Anchor(n)) if under_child(backend, n, child) => {
+            format!("session:{recorder}")
+        }
+        Some(r) => questions::label(r),
+        None => format!("session:{recorder}"),
+    };
+    subject.insert("recipient".to_string(), Value::String(recipient));
+    subject.insert(
+        "adopted_from".to_string(),
+        Value::String(identity.to_string()),
+    );
+    subject.insert(
+        "adopted_history".to_string(),
+        Value::String(packets::hash(history)),
+    );
+    let bytes = serde_json::to_vec(&subject).unwrap_or_default();
+    if bytes.len() > body::MAX_BODY_BYTES {
+        refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!("{identity} is too large to raise again; nothing was written"),
+            ),
+        );
+    }
+    subject
+}
+
+/// Whether `holder` is the child or a session under it: the child is on
+/// the holder's chain upward.
+fn under_child(backend: &Backend, holder: &str, child: &str) -> bool {
+    if holder == child {
+        return true;
+    }
+    let reads = StoreReads::new(backend);
+    route::chain_up(&reads, &reads.local_place(holder))
+        .map(|up| up.iter().any(|p| p.name == child))
+        .unwrap_or(false)
+}
+
+/// The outcome a record of `kind` carries: a raise is `escalated`, and a
+/// moot is `moot`.
+fn outcome_of(kind: &str) -> &str {
+    match kind {
+        "escalate" => "escalated",
+        other => other,
+    }
+}
+
+/// A lifecycle subject checked as `body::validate` checks one.
+fn validate_lifecycle(
+    kind: &str,
+    pairs: Vec<(String, String)>,
+) -> Result<BTreeMap<String, Value>, DecisionError> {
+    body::validate(&body::Request {
+        kind: kind.to_string(),
+        outcome: outcome_of(kind).to_string(),
+        subject: pairs,
+        basis: Vec::new(),
+        evidence: Vec::new(),
+        reason: None,
+        tool_call: None,
+        need: None,
+    })
+}
+
+/// A losing inherit closes its own new item: a plain moot aimed at it.
+fn withdraw(
+    backend: &Backend,
+    recorder: &str,
+    recorder_sid: &str,
+    item: &DecisionBody,
+    winner: &DecisionBody,
+    command: &str,
+) {
+    let subject = validate_lifecycle(
+        "moot",
+        vec![
+            ("session".to_string(), recorder.to_string()),
+            ("id".to_string(), item.id.clone()),
+            (
+                "reason".to_string(),
+                format!(
+                    "withdrawn: {}:{} closed the original first",
+                    winner.session.name, winner.id
+                ),
+            ),
+        ],
+    )
+    .unwrap_or_else(|e| refuse(command, &e));
+    let target = Target {
+        name: recorder.to_string(),
+        id: recorder_sid.to_string(),
+        decision: item.id.clone(),
+    };
+    let written = store::write_in(
+        backend,
+        recorder,
+        &Area::Aimed(recorder_sid.to_string()),
+        |id| {
+            let mut b = item.clone();
+            b.id = id.to_string();
+            b.time = crate::engine::types::now_iso8601();
+            b.kind = "moot".to_string();
+            b.outcome = "moot".to_string();
+            b.subject = subject;
+            b.target = Some(target);
+            Ok(b)
+        },
+    );
+    if let Err(e) = written {
+        eprintln!(
+            "warning: {}:{} closed the original first, and koto couldn't withdraw item {} \
+             ({}); moot it by hand",
+            winner.session.name, winner.id, item.id, e.message
+        );
+    }
+}
+
+fn print_result(
+    recorder: &str,
+    identity: &str,
+    act: &Act,
+    item: Option<&DecisionBody>,
+    moot: &DecisionBody,
+    lost_to: Option<&DecisionBody>,
+    earlier: bool,
+) -> Result<()> {
+    let mut out = json!({
+        "v": FORMAT_VERSION,
+        "session": recorder,
+        "question": identity,
+        "act": match act { Act::Inherit => "inherit", Act::Dismiss { .. } => "dismiss" },
+        "earlier": earlier,
+        "counts": lost_to.is_none(),
+        "moot": moot,
+    });
+    if let Some(i) = item {
+        out["item"] = json!(i);
+        out["item_identity"] = json!(format!("{}/{}", i.session.id, i.id));
+    }
+    if let Some(w) = lost_to {
+        out["lost_to"] = json!({"session": w.session.name, "id": w.id});
+        out["withdrawn"] = json!(item.is_some());
+    }
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
