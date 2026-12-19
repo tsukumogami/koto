@@ -288,15 +288,22 @@ and arbitrating the seal there. A second host following the name is step 4.
   `replace_not_alone` naming it, whether or not this host has a copy, and so
   does a child that child registered. A registered child that can't be read
   refuses `replace_unreadable` naming it, or is listed beside the other
-  ties. One that finished or was cancelled doesn't refuse. Nothing is written
-  by a refusal.
+  ties. One whose log shows it finished or was cancelled doesn't refuse. An
+  imported N's children are also looked for under the workspace it was
+  imported from. Nothing is written by a refusal.
 - [ ] A registered child the bucket has no log for, whose result the parent
   never recorded, refuses `replace_not_alone` as `child_missing`, including
   one whose upload was refused while it runs on another host and one removed
-  while running. `--child-gone NAME` lets the replace go on, and the name is
+  while running. Every session registered at a name is looked for, so one
+  that is missing refuses even when the name was given out again and the later
+  session finished. `--child-gone NAME` speaks for every missing session of
+  that name and lets the replace go on, and the name is
   in the output and on `session_absorbed`. A name that is running, finished,
   unreadable or not registered refuses and nothing is written, and a named
   child that reaches the bucket before the seal refuses with nothing sealed.
+  An attempt kept by an unmet floor doesn't hold the `--as` name against a
+  run whose `--child-gone` differs. `next` is the command with every option
+  it was given.
   The local backend refuses the flag and lets a removed child be.
 - [ ] Replace refuses `--offline` and `--allow-store-mismatch`.
 - [ ] A steady `koto next` tick on the successor at P' makes the same

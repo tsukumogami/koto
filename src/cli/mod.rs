@@ -46,7 +46,6 @@ pub(crate) mod session_prune;
 // Unix only, like prune: it takes flocks and swaps two directories in one step.
 #[cfg(unix)]
 pub(crate) mod session_replace;
-#[cfg(unix)]
 pub(crate) mod session_reports;
 pub(crate) mod short_retention;
 mod sink_check;
@@ -685,6 +684,10 @@ pub enum ConfigCommand {
         json: bool,
     },
 }
+
+/// How long `koto session replace` waits for a lock when `--wait` isn't given,
+/// in seconds.
+const REPLACE_WAIT_SECS: u64 = 10;
 
 #[derive(Subcommand)]
 pub enum SessionCommand {
@@ -1436,7 +1439,8 @@ pub enum SessionCommand {
     /// Under the cloud backend it also reads every child OLD's log registers
     /// from the bucket. One with no log there refuses as `child_missing`,
     /// since it may still be running on a host that couldn't upload it;
-    /// --child-gone says it has stopped.
+    /// --child-gone says it has stopped, for every missing session of that
+    /// name.
     ///
     /// --from, --trust-template and --child-gone need the cloud backend, and
     /// refuse `replace_unsupported` under the local one.
@@ -1480,7 +1484,7 @@ pub enum SessionCommand {
         execution_dir: Option<std::path::PathBuf>,
 
         /// Seconds to wait for a lock OLD's own commands hold
-        #[arg(long, value_name = "SECS", default_value_t = 10)]
+        #[arg(long, value_name = "SECS", default_value_t = REPLACE_WAIT_SECS)]
         wait: u64,
     },
 

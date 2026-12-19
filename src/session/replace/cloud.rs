@@ -87,8 +87,6 @@ pub struct CloudOptions {
     pub from: Option<PathBuf>,
     /// `--trust-template`: take the compiled template from the bucket.
     pub trust_template: bool,
-    /// `--child-gone`, sorted and without repeats.
-    pub child_gone: Vec<String>,
 }
 
 /// An attempt record, `<P>/N/replace/<sid>.json`.
@@ -207,7 +205,9 @@ fn migrated(why: impl Into<String>) -> ReplaceError {
     ReplaceError::new(ReplaceErrorCode::SourceMigrated, why).import_unfinished()
 }
 
-/// The digest of the options a resume has to match.
+/// The digest of the options a resume has to match. `--child-gone` isn't
+/// among them: what it names is compared once the children are read, and an
+/// attempt told of others is dropped rather than left holding its claim.
 fn options_digest(req: &ReplaceRequest, opts: &CloudOptions) -> String {
     let exec = std::fs::canonicalize(&req.execution_dir).unwrap_or(req.execution_dir.clone());
     let v = json!({
@@ -216,7 +216,6 @@ fn options_digest(req: &ReplaceRequest, opts: &CloudOptions) -> String {
         "as": req.as_name,
         "from": opts.from,
         "trust_template": opts.trust_template,
-        "child_gone": opts.child_gone,
         "execution_dir": exec,
     });
     crate::session::sync_stamp::sha256_hex(&serde_json::to_vec(&v).unwrap())
@@ -382,6 +381,12 @@ pub fn replace(
         }
     }
     let gone = (ctx.check)(&cut, Some(&run.src_prefix))?;
+    // The kept attempt's log already says which children the caller was told
+    // had stopped, so one that says otherwise is built again from the start.
+    if let Some(told_of_others) = resume.take_if(|r| r.children_gone != gone.names()) {
+        remove_attempt(&run, &told_of_others);
+        swept += 1;
+    }
 
     // ---- the record, the first write ----
     let resumed_before_seal = resume.is_some();
@@ -1080,18 +1085,14 @@ fn place_and_seal(
         }
         (Some(f), _) => Err(dead(sealed_refusal(&run.name, &f))),
         (None, Some(e)) => Err(keep(
-            bucket_failed("sealing", false, "the seal's conditional PUT failed", e)
-                .next(format!("koto session replace {}", run.name)),
+            bucket_failed("sealing", false, "the seal's conditional PUT failed", e).run_again(),
         )),
         (None, None) => Err(dead(
-            busy(
-                &run.name,
-                format!(
-                    "'{}' moved on while it was being copied (its log changed in the bucket \
+            busy(format!(
+                "'{}' moved on while it was being copied (its log changed in the bucket \
                      after the cut); nothing was sealed. Run the replace again",
-                    run.name
-                ),
-            )
+                run.name
+            ))
             .stage("sealing"),
         )),
     }
@@ -1138,7 +1139,7 @@ fn floor_unmet(run: &Run<'_>, why: String) -> ReplaceError {
         ),
     )
     .stage("sealing")
-    .next(format!("koto session replace {}", run.name))
+    .run_again()
 }
 
 /// The path the first `workflow_initialized` of a log names.
@@ -1296,10 +1297,7 @@ fn finish(
     template: Option<&str>,
 ) -> Result<ReplaceOutcome, ReplaceError> {
     let cloud = run.cloud;
-    let sealed_err = |e: ReplaceError| {
-        e.sealed()
-            .next(format!("koto session replace {}", run.name))
-    };
+    let sealed_err = |e: ReplaceError| e.sealed().run_again();
     let src = run.src();
     let place = rec.place_prefix();
 

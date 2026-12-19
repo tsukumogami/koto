@@ -182,8 +182,9 @@ pub struct ReplaceError {
     pub stage: &'static str,
     /// The session holding the name now, for `replace_source_sealed`.
     pub successor: Option<String>,
-    /// What to run next, when there is one thing to run.
-    pub next: Option<String>,
+    /// Whether running the same command again is what to do next. Reported
+    /// as `next`, the command with every option the caller gave.
+    pub again: bool,
     /// What the refusal lists: every tie, for `replace_not_alone`, reported
     /// as `ties`; each name `--child-gone` can't take, with what it is
     /// instead of missing, for any other code, reported as `children`.
@@ -204,7 +205,7 @@ impl ReplaceError {
             sealed: false,
             stage: "checking",
             successor: None,
-            next: None,
+            again: false,
             listed: Vec::new(),
             import_unfinished: false,
             network: false,
@@ -240,8 +241,8 @@ impl ReplaceError {
         self
     }
 
-    pub fn next(mut self, next: impl Into<String>) -> Self {
-        self.next = Some(next.into());
+    pub fn run_again(mut self) -> Self {
+        self.again = true;
         self
     }
 
@@ -251,8 +252,9 @@ impl ReplaceError {
         e
     }
 
-    /// The refusal object the command prints.
-    pub fn to_json(&self) -> serde_json::Value {
+    /// The refusal object the command prints. `command` is the command line
+    /// that was run.
+    pub fn to_json(&self, command: &str) -> serde_json::Value {
         let mut error = serde_json::json!({
             "code": self.code.as_str(),
             "message": self.message,
@@ -262,8 +264,8 @@ impl ReplaceError {
         if let Some(s) = &self.successor {
             error["successor"] = s.clone().into();
         }
-        if let Some(n) = &self.next {
-            error["next"] = n.clone().into();
+        if self.again {
+            error["next"] = command.into();
         }
         if !self.listed.is_empty() {
             let key = match self.code {

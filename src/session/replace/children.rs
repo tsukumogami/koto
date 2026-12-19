@@ -8,19 +8,23 @@
 //! log at its key in the bucket, and the children that child registered in
 //! turn, with one GET each and no listing.
 //!
-//! - A child whose log shows it finished or cancelled is no tie, and
-//!   neither is one whose result its parent collected.
-//! - A child that is anywhere else is running.
+//! - A child whose log shows it finished or cancelled is no tie.
+//! - A child that is anywhere else is running, even one whose result its
+//!   parent collected: it may have been taken back out of its end since.
 //! - A child that can't be read is reported as such: whether it runs isn't
 //!   known, so the replace refuses.
 //! - A child with no log in the bucket under its registered id is missing.
 //!   It may have been removed, its spawn may have failed, or it may be
 //!   running on a host whose uploads fail: the parent's log reads the same
 //!   for all three, so the replace refuses unless the caller says with
-//!   `--child-gone` that it has stopped.
+//!   `--child-gone` that it has stopped. One whose result its parent
+//!   collected did finish, and is no tie; the children it registered can't
+//!   be listed then, so a missing one among them goes unreported.
 //!
-//! A parent gives a name out again only once nothing holds it, so when a
-//! log registers two ids at one name, only the latest can be missing.
+//! A name can have several session ids, and each one is looked for. A name
+//! is given out again when neither the host that does it nor the bucket has
+//! a session there, which doesn't show that the earlier one stopped: it may
+//! be running on a host that couldn't upload it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -79,8 +83,11 @@ pub struct Gone {
 }
 
 impl Gone {
+    /// Their names, each once however many of its sessions are missing.
     pub fn names(&self) -> Vec<String> {
-        self.children.iter().map(|(name, _)| name.clone()).collect()
+        let mut names: Vec<String> = self.children.iter().map(|(name, _)| name.clone()).collect();
+        names.dedup();
+        names
     }
 
     /// The first of these children that isn't missing any more, with what
@@ -131,7 +138,6 @@ pub fn survey(cloud: &CloudBackend, prefixes: &[String], events: &[Event]) -> Ve
             }
             let found = match read(cloud, prefixes, &child.name, &child.id) {
                 Ok(None) if child.collected => Found::Finished,
-                Ok(None) if child.renamed => continue,
                 Ok(None) => Found::Missing { id: child.id },
                 Ok(Some(log)) => {
                     below.extend(registered(&log.events));
@@ -152,8 +158,6 @@ struct Registered {
     id: String,
     /// The parent recorded its result after it last registered it.
     collected: bool,
-    /// A later registration gave its name to another session.
-    renamed: bool,
 }
 
 /// Each child `events` registers, once per session id, in log order.
@@ -163,9 +167,6 @@ fn registered(events: &[Event]) -> Vec<Registered> {
     for e in events {
         match &e.payload {
             EventPayload::ChildRegistered(r) => {
-                for earlier in out.iter_mut().filter(|c| c.name == r.name) {
-                    earlier.renamed = earlier.id != r.session_id;
-                }
                 // A retry in place registers the same id again, which puts
                 // the child back among the uncollected.
                 if let Some(&i) = at.get(&r.session_id) {
@@ -177,7 +178,6 @@ fn registered(events: &[Event]) -> Vec<Registered> {
                     name: r.name.clone(),
                     id: r.session_id.clone(),
                     collected: false,
-                    renamed: false,
                 });
             }
             EventPayload::ChildCompleted {
@@ -325,43 +325,37 @@ mod tests {
             .collect()
     }
 
-    /// `(id, collected, renamed)` of each child.
-    fn read_back(lines: &[&str]) -> Vec<(String, bool, bool)> {
+    /// `(id, collected)` of each child.
+    fn read_back(lines: &[&str]) -> Vec<(String, bool)> {
         registered(&log(lines))
             .into_iter()
-            .map(|c| (c.id, c.collected, c.renamed))
+            .map(|c| (c.id, c.collected))
             .collect()
     }
 
     #[test]
-    fn only_the_latest_registration_of_a_name_can_be_missing() {
+    fn every_session_registered_at_a_name_is_looked_for() {
         assert_eq!(
             read_back(&["+p.a/1", "+p.b/2", "+p.a/3"]),
             [
-                ("1".to_string(), false, true),
-                ("2".to_string(), false, false),
-                ("3".to_string(), false, false),
+                ("1".to_string(), false),
+                ("2".to_string(), false),
+                ("3".to_string(), false),
             ]
         );
     }
 
     #[test]
     fn a_child_is_collected_until_its_registered_again() {
-        assert_eq!(
-            read_back(&["+p.a/1", "-p.a/1"]),
-            [("1".to_string(), true, false)]
-        );
+        assert_eq!(read_back(&["+p.a/1", "-p.a/1"]), [("1".to_string(), true)]);
         assert_eq!(
             read_back(&["+p.a/1", "-p.a/1", "+p.a/1"]),
-            [("1".to_string(), false, false)],
+            [("1".to_string(), false)],
             "a retry in place runs the same session again"
         );
         assert_eq!(
             read_back(&["+p.a/1", "+p.a/2", "-p.a/1"]),
-            [
-                ("1".to_string(), true, true),
-                ("2".to_string(), false, false)
-            ],
+            [("1".to_string(), true), ("2".to_string(), false)],
             "a result for the session before it says nothing about this one"
         );
     }

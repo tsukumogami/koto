@@ -824,7 +824,10 @@ array, so one run shows them all. The ties:
   the cloud backend a child can run on another host with no copy here, so
   replace also reads from the bucket each child the source's log registers,
   and each child those registered, one read each. A child it can't read
-  refuses.
+  refuses. A child whose result the source collected is read as well, and
+  refuses when it can't be read or has been taken back out of its end. An
+  import moves a session without its children, so the children are also
+  looked for under the workspace each `session_imported` event names.
 - **A child the bucket has no log for** (`child_missing`, cloud backend
   only). A child's registration is written before the child exists, and a
   spawn counts as done even when the child's upload was refused. So a
@@ -832,7 +835,8 @@ array, so one run shows them all. The ties:
   have started, or may be running right now on a host that can't upload, and
   the parent's log reads the same for all three. Replace refuses it unless
   the parent recorded its result, whether or not the log says its task
-  started. `--child-gone NAME`, repeatable, is the caller's word that the
+  started, and names the prefixes it looked under. `--child-gone NAME`,
+  repeatable, is the caller's word that the
   child has stopped. It takes the registered name of a child that is missing
   and nothing else: a name that is running (here or in the bucket), finished,
   unreadable or registered nowhere below the source refuses, and one refused
@@ -843,13 +847,26 @@ array, so one run shows them all. The ties:
   one that uploads during the copy refuses with nothing sealed. A window
   remains: koto can't see an upload another host still owes, so for those the
   flag is all there is. The names go on `session_absorbed` and in the output.
-  When a name was registered twice, only its latest registration can be
-  missing, since a parent gives a name out again only once nothing holds it.
-  The children of a child whose own log is missing can't be seen at all,
-  which is why the refusal also asks about anything it started. Replacing the
-  successor later asks about the same child again. The local backend has
-  none of this: its store is the whole truth, so a child it doesn't hold was
-  removed.
+  A name can be registered more than once, and every session registered at it
+  is looked for. A host gives a name out again when neither its own mirror
+  nor the bucket has a session there, which says nothing about one still
+  running on a host that couldn't upload it. The refusal makes one tie per
+  name and says how many session ids the name has and which are missing;
+  `--child-gone` speaks for all of the missing ones, and refuses while any
+  session of that name runs or can't be read. The flag isn't one of the
+  options a resume has to match: when the children it names differ from the
+  ones a kept attempt was told of, that attempt is removed, its `--as` claim
+  with it, and the replace starts again.
+
+  The children of a child whose own log is missing can't be seen at all. For
+  a missing child that refuses, that is why the refusal also asks about
+  anything it started. For one whose result the parent collected there is no
+  refusal, so a child it left running is passed over without a word:
+  refusing there would block every parent whose finished children were
+  cleaned up. Replacing the successor later asks about the same missing child
+  again, except after `--restart`, whose log starts without the old
+  registrations. The local backend has none of this: its store is the whole
+  truth, so a child it doesn't hold was removed.
 - **A parent:** the source's header names one.
 - **An open request leg bound to the source** (`leg_keeps`, read:
   `session_prune.rs:486-532`), or an open request the source opened

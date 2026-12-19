@@ -144,14 +144,11 @@ pub(super) fn lock_name(base: &Path, name: &str, wait: Duration) -> Result<NameL
         .map_err(|e| io_failed("checking", false, "the replace lock can't be opened", e))?;
     match crate::session::tick_lock::flock_within(&file, wait, Instant::now()) {
         Ok(Some(_)) => Ok(NameLock { _file: file }),
-        Ok(None) => Err(busy(
-            name,
-            format!(
-                "another replace of '{name}' is still running after {} seconds; nothing was \
+        Ok(None) => Err(busy(format!(
+            "another replace of '{name}' is still running after {} seconds; nothing was \
                  written",
-                wait.as_secs()
-            ),
-        )),
+            wait.as_secs()
+        ))),
         Err(e) => Err(io_failed(
             "checking",
             false,
@@ -161,9 +158,8 @@ pub(super) fn lock_name(base: &Path, name: &str, wait: Duration) -> Result<NameL
     }
 }
 
-pub(super) fn busy(name: &str, message: String) -> ReplaceError {
-    ReplaceError::new(ReplaceErrorCode::SessionBusy, message)
-        .next(format!("koto session replace {name}"))
+pub(super) fn busy(message: String) -> ReplaceError {
+    ReplaceError::new(ReplaceErrorCode::SessionBusy, message).run_again()
 }
 
 /// The source's locks, held from the re-check through the swap. Each lock
@@ -187,14 +183,11 @@ fn lock_source(
         match crate::session::tick_lock::flock_within(file, wait, Instant::now()) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                return Err(busy(
-                    name,
-                    format!(
-                        "'{name}' is mid-tick: its tick lock stayed held for {} seconds; \
+                return Err(busy(format!(
+                    "'{name}' is mid-tick: its tick lock stayed held for {} seconds; \
                          nothing was written. Run the replace again once the tick ends",
-                        wait.as_secs()
-                    ),
-                )
+                    wait.as_secs()
+                ))
                 .stage("sealing"))
             }
             Err(e) => {
@@ -210,10 +203,9 @@ fn lock_source(
     let state = match local.lock_state_file(name) {
         Ok(lock) => lock,
         Err(SessionError::Locked { .. }) => {
-            return Err(busy(
-                name,
-                format!("'{name}''s state log is locked by another command; nothing was written"),
-            )
+            return Err(busy(format!(
+                "'{name}''s state log is locked by another command; nothing was written"
+            ))
             .stage("sealing"))
         }
         Err(e) => {
@@ -384,17 +376,14 @@ pub fn replace(
         // The log must still be the cut: the package was built from it.
         let now_bytes = std::fs::read(&log)?;
         if now_bytes != cut.log_bytes {
-            return Ok(Err(busy(
-                name,
-                format!(
-                    "'{name}' moved on while it was being copied (its log changed after the \
+            return Ok(Err(busy(format!(
+                "'{name}' moved on while it was being copied (its log changed after the \
                      cut); nothing was sealed. Run the replace again"
-                ),
-            )
+            ))
             .stage("sealing")));
         }
         if let Err(e) = crate::session::id_check::check_id_log(name, &log) {
-            return Ok(Err(busy(name, e.to_string()).stage("sealing")));
+            return Ok(Err(busy(e.to_string()).stage("sealing")));
         }
         let outcome = crate::engine::persistence::append_supersede_fence(
             &log,
@@ -406,13 +395,10 @@ pub fn replace(
             FenceOutcome::Fenced { .. } | FenceOutcome::AlreadyOurs => {}
             FenceOutcome::SupersededByOther(other) => return Ok(Err(sealed_refusal(name, &other))),
             FenceOutcome::Unavailable => {
-                return Ok(Err(busy(
-                    name,
-                    format!(
-                        "'{name}''s log stayed locked for {} seconds; nothing was sealed",
-                        req.wait.as_secs()
-                    ),
-                )
+                return Ok(Err(busy(format!(
+                    "'{name}''s log stayed locked for {} seconds; nothing was sealed",
+                    req.wait.as_secs()
+                ))
                 .stage("sealing")))
             }
         }
@@ -432,14 +418,11 @@ pub fn replace(
         }
         Ok(None) => {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(busy(
-                name,
-                format!(
-                    "'{name}''s context manifest stayed locked for {} seconds; nothing was \
+            return Err(busy(format!(
+                "'{name}''s context manifest stayed locked for {} seconds; nothing was \
                      sealed",
-                    req.wait.as_secs()
-                ),
-            )
+                req.wait.as_secs()
+            ))
             .stage("sealing"));
         }
         Err(e) => {
