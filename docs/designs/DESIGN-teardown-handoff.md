@@ -387,7 +387,13 @@ LIST of the target's area (which also covers records from before the feature, D7
 items and owed copies when the resolver names a session other than the parent, carries a holder's
 area up, and hands an unreached child to `on_unreached(child, climbed)`. Every write is mark first,
 write, then clear, under a run deadline below niwa's 10 s budget; what wasn't written stays owed,
-the check keeps, and ensure exits non-zero. A second run writes nothing.
+the check keeps, and ensure exits non-zero. A missing copy can't be marked before the LIST that finds
+it missing, so ensure first leaves `.copies-unchecked` in the directory of each session that holds a
+decision, with local reads only, and removes it once that session's copies are in place or spooled.
+The check keeps the path while the mark is there. A mark an earlier run left stays when no session up
+the chain can be reached any more. A path that also holds another store's session is refused with
+exit 3: ensure marks this store's sessions first, puts nothing, and leaves the other store's
+sessions alone. A second run puts nothing and leaves the store as it was.
 
 *No reachable session.* The check exits 1 with a line ending `for no reachable session`, and
 `on_unreached` writes nothing beyond a note on stderr. The way out is a person's `niwa --force`. A
@@ -681,6 +687,7 @@ where it requires `--supersede`. It doesn't change.
 Local files under `<koto root>/fleet/`: `owed-copies/<D>/<record-id>` (spooled bundle bytes and
 target key) and `owed-start-copy/<S>` (a successor's unfinished start-copy). Each child's own store
 keeps its recorded owner chain, refreshed at each copy write, and its first-copy time, written once.
+While an ensure hasn't checked a session's copies, its directory also holds `.copies-unchecked`.
 
 **Bundle.** One JSON object, at most 64 KiB serialized:
 

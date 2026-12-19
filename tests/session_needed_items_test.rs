@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use assert_fs::TempDir;
 use serde_json::Value;
 
-const CLEARED_ENV: [&str; 11] = [
+const CLEARED_ENV: [&str; 12] = [
+    "KOTO_TEST_DECISION_FAULT",
     "CLAUDE_CODE_SESSION_ID",
     "KOTO_ANCHOR",
     "KOTO_AGENT_ID",
@@ -331,6 +332,21 @@ impl Env {
     }
 }
 
+impl Env {
+    /// `name`'s session id, from its state file's header: the directory the
+    /// record-time writer spools its owed copies under.
+    fn session_id(&self, name: &str) -> String {
+        let text = std::fs::read_to_string(
+            self.sessions()
+                .join(name)
+                .join(format!("koto-{name}.state.jsonl")),
+        )
+        .unwrap();
+        let header: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        header["session_id"].as_str().unwrap().to_string()
+    }
+}
+
 /// `<session id>/<decision id>` of the record a `decisions record` printed.
 fn identity_of(out: &Value) -> String {
     format!(
@@ -545,7 +561,10 @@ fn needed_items_an_owed_copy_keeps_the_path() {
     env.finish("cpw");
     let (code, line) = env.answer(&[]);
     assert_eq!(code, 0, "{line}");
-    let spool = env.root.join("fleet/owed-copies/cpw");
+    let spool = env
+        .root
+        .join("fleet/owed-copies")
+        .join(env.session_id("cpw"));
     std::fs::create_dir_all(&spool).unwrap();
     std::fs::write(spool.join("000000000001"), b"{}").unwrap();
     let (code, line) = env.answer(&[]);
@@ -988,4 +1007,312 @@ fn orphaned_open_copy_refuses_a_same_name_replace() {
     assert_eq!(v["code"], "holds_question", "{v}");
     assert_eq!(v["orphaned_copies"][0]["identity"], identity, "{v}");
     assert!(env.sessions().join("cp").exists());
+}
+
+// ===== koto session ensure (issue 1050) =====
+
+impl Env {
+    /// `koto session ensure [flags] <ws>`.
+    fn ensure(&self, flags: &[&str]) -> Out {
+        let ws = self.ws();
+        let mut args = vec!["session", "ensure"];
+        args.extend_from_slice(flags);
+        args.push(ws.to_str().unwrap());
+        self.run(&args)
+    }
+
+    /// The files `name`'s owed copies are spooled in.
+    fn spooled(&self, name: &str) -> Vec<String> {
+        let dir = self
+            .root
+            .join("fleet/owed-copies")
+            .join(self.session_id(name));
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+}
+
+/// A record whose writer stopped after publishing it, before its copy was
+/// put, leaves the copy owed and the path needed. `ensure` puts it and
+/// clears the spool, `needed` then names only the open question, and a
+/// second `ensure` writes nothing.
+#[test]
+fn ensure_pays_a_copy_a_stopped_writer_left_owed() {
+    let env = Env::new();
+    env.init("cp");
+    env.child("cp", "cpw");
+    let fault = [("KOTO_TEST_DECISION_FAULT", "after-publish")];
+    let q = "question=q1";
+    let t = "text=what about q1?";
+    let r = "recipient=session:cp";
+    let args = [
+        "decisions",
+        "record",
+        "cpw",
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        q,
+        "--subject",
+        t,
+        "--subject",
+        r,
+        "--by",
+        "session",
+    ];
+    let stopped = env.run_env(&fault, &args);
+    assert_ne!(stopped.code, 0, "the fault stops the writer");
+    assert_eq!(env.spooled("cpw").len(), 1, "{}", stopped.stderr);
+    env.finish("cpw");
+    // The open question, and the copy still owed for it.
+    let (code, line) = env.answer(&[]);
+    assert_eq!(code, 1, "{line}");
+    assert!(line.starts_with("needed (2 items): session cpw"), "{line}");
+
+    let out = env.ensure(&[]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let summary = out.json();
+    // Every session under the path is visited, the child's anchor with it.
+    let visited = summary["visited"].as_array().unwrap();
+    assert!(visited.contains(&serde_json::json!("cpw")), "{visited:?}");
+    assert_eq!(summary["written"].as_array().unwrap().len(), 1);
+    assert!(env.spooled("cpw").is_empty());
+    // Only the question is left.
+    let (code, line) = env.answer(&[]);
+    assert_eq!(code, 1, "{line}");
+    assert!(
+        line.starts_with("needed: session cpw has undecided question"),
+        "{line}"
+    );
+
+    let before = env.store_hash();
+    let again = env.ensure(&[]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert_eq!(again.json()["written"], serde_json::json!([]));
+    assert_eq!(env.store_hash(), before, "a second run wrote something");
+}
+
+/// With the child's whole chain gone, `ensure` hands the child on with a
+/// line on stderr and writes nothing, and `needed` still keeps the path
+/// for no reachable session. `--owner-ended` changes neither.
+#[test]
+fn ensure_writes_nothing_for_a_child_with_no_reachable_session() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.finish("cpw");
+    env.remove("cp");
+    let before = env.store_hash();
+
+    for flags in [&[][..], &["--owner-ended"]] {
+        let out = env.ensure(flags);
+        assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.json()["unreached"], serde_json::json!(["cpw"]));
+        let lines: Vec<&str> = out
+            .stderr
+            .lines()
+            .filter(|l| l.contains("has no reachable session to copy to"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{}", out.stderr);
+        assert!(lines[0].contains("session cpw"), "{}", lines[0]);
+        assert_eq!(env.store_hash(), before, "ensure wrote something");
+    }
+
+    // `--owner-ended` is a flag only: with an environment variable that
+    // names it set and the flag left off, ensure answers as it does without.
+    let plain = env.ensure(&[]);
+    let ws = env.ws();
+    let with_env = env.run_env(
+        &[
+            ("KOTO_OWNER_ENDED", "1"),
+            ("OWNER_ENDED", "true"),
+            ("KOTO_SESSION_ENSURE_OWNER_ENDED", "1"),
+        ],
+        &["session", "ensure", ws.to_str().unwrap()],
+    );
+    assert_eq!(
+        (with_env.code, &with_env.stdout, &with_env.stderr),
+        (plain.code, &plain.stdout, &plain.stderr)
+    );
+    assert_eq!(env.store_hash(), before);
+
+    assert_eq!(
+        env.answer(&[]),
+        (
+            1,
+            format!(
+                "needed: session cpw has undecided question {identity} for no reachable session"
+            )
+        )
+    );
+}
+
+/// A store `ensure` can't write to leaves what it marked owed and exits
+/// non-zero, and `needed` keeps the path for the owed copy.
+#[test]
+fn ensure_exits_non_zero_when_the_receiving_store_refuses_the_write() {
+    let env = Env::new();
+    env.init("cp");
+    env.child("cp", "cpw");
+    env.raise("cpw", "q1", "session:cp");
+    env.finish("cpw");
+    // Lose the copy, then make the parent's store read-only.
+    let cp = env.sessions().join("cp");
+    let mut stack = vec![cp.clone()];
+    let mut copies = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.components().any(|c| c.as_os_str() == "children") {
+                copies.push(p);
+            }
+        }
+    }
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    std::fs::remove_file(&copies[0]).unwrap();
+    let mut dirs = vec![cp.clone()];
+    let mut all = Vec::new();
+    while let Some(d) = dirs.pop() {
+        all.push(d.clone());
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            if e.path().is_dir() {
+                dirs.push(e.path());
+            }
+        }
+    }
+    if nix_is_root() {
+        return;
+    }
+    for d in &all {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
+    let out = env.ensure(&[]);
+    for d in all.iter().rev() {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("still owed"), "{}", out.stderr);
+    assert_eq!(env.spooled("cpw").len(), 1);
+    // The open question and the copy still owed for it.
+    let (code, line) = env.answer(&[]);
+    assert_eq!(code, 1, "{line}");
+    assert!(line.starts_with("needed (2 items): session cpw"), "{line}");
+}
+
+/// A session with nothing open, whose record has no copy: when `ensure`
+/// can't list the receiving session's area it can't tell the copy is
+/// missing, so it leaves the session marked unchecked and `needed` keeps
+/// the path, with or without `--owner-ended`. The next run lands the copy
+/// and the path is released.
+#[test]
+fn ensure_that_cannot_list_keeps_the_path_for_a_settled_decision() {
+    if nix_is_root() {
+        return;
+    }
+    let env = Env::new();
+    env.init("cp");
+    env.child("cp", "cpw");
+    let identity = env.raise("cpw", "q1", "session:cp");
+    env.finish("cpw");
+    env.dismiss(&identity, "cp");
+    assert_eq!(env.answer(&["--owner-ended"]).0, 0);
+
+    // Lose the copy, then make the area it belongs in unreadable.
+    let area = env.sessions().join("cp/ctx/koto/children");
+    let mut stack = vec![area.clone()];
+    let mut copies = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            if e.path().is_dir() {
+                stack.push(e.path());
+            } else {
+                copies.push(e.path());
+            }
+        }
+    }
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    std::fs::remove_file(&copies[0]).unwrap();
+    let chmod = |mode| {
+        std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod(0o000);
+    let out = env.ensure(&["--owner-ended"]);
+    chmod(0o700);
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    assert!(env.spooled("cpw").is_empty());
+    for flags in [&[][..], &["--owner-ended"]] {
+        assert_eq!(
+            env.answer(flags),
+            (
+                1,
+                "needed: session cpw has undecided owed copy .copies-unchecked for cp".to_string()
+            )
+        );
+    }
+
+    let out = env.ensure(&["--owner-ended"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(copies[0].exists());
+    assert_eq!(env.answer(&["--owner-ended"]).0, 0);
+    let before = env.store_hash();
+    let out = env.ensure(&["--owner-ended"]);
+    assert_eq!(out.json()["written"], serde_json::json!([]));
+    assert_eq!(env.store_hash(), before);
+}
+
+/// `koto decisions backfill-copies` writes the copy a session is missing,
+/// and nothing the second time.
+#[test]
+fn backfill_copies_writes_a_missing_copy_once() {
+    let env = Env::new();
+    env.init("cp");
+    env.child("cp", "cpw");
+    env.raise("cpw", "q1", "session:cp");
+    let cp = env.sessions().join("cp");
+    let mut stack = vec![cp];
+    let mut copies = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.components().any(|c| c.as_os_str() == "children") {
+                copies.push(p);
+            }
+        }
+    }
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let bytes = std::fs::read(&copies[0]).unwrap();
+    std::fs::remove_file(&copies[0]).unwrap();
+
+    let out = env.ok(&["decisions", "backfill-copies", "cpw"]);
+    assert_eq!(out.json()["written"].as_array().unwrap().len(), 1);
+    let again: Value = serde_json::from_slice(&std::fs::read(&copies[0]).unwrap()).unwrap();
+    let was: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(again["record"], was["record"]);
+
+    let before = env.store_hash();
+    let out = env.ok(&["decisions", "backfill-copies", "cpw"]);
+    assert_eq!(out.json()["written"], serde_json::json!([]));
+    assert_eq!(env.store_hash(), before);
+
+    let missing = env.run(&["decisions", "backfill-copies", "nobody"]);
+    assert_ne!(missing.code, 0);
+}
+
+fn nix_is_root() -> bool {
+    std::fs::metadata("/proc/self")
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0)
+        .unwrap_or(false)
 }

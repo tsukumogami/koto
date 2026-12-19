@@ -494,6 +494,23 @@ mod tests {
         // leaves alike count, so the deepest path is 5.
         assert_eq!(json_max_depth(&v), 5);
     }
+
+    /// Lives here, not beside `RUN_DEADLINE`, because the session layer
+    /// may not name the CLI.
+    #[test]
+    fn the_ensure_help_text_names_the_run_deadline_and_its_value() {
+        use crate::session::ensure::RUN_DEADLINE;
+        use clap::CommandFactory;
+        let mut app = crate::cli::App::command();
+        let session = app.find_subcommand_mut("session").unwrap();
+        let help = session
+            .find_subcommand_mut("ensure")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let named = format!("{} seconds (`RUN_DEADLINE`)", RUN_DEADLINE.as_secs());
+        assert!(help.contains(&named), "{help}");
+    }
 }
 
 /// Append an `IntentUpdated` event to the named session's log: the part of
@@ -1450,6 +1467,54 @@ pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
         _ => println!("{}", answer.line()),
     }
     crate::exit::exit(answer.exit_code());
+}
+
+/// Handle `koto session ensure <PATH> [--owner-ended]`: land the copies the
+/// sessions under `path` owe ([`crate::session::ensure`]), print the run's
+/// summary as one JSON object, and exit 0 when everything landed, 1 when
+/// anything is left, 2 when the sessions under `path` can't be found, and 3
+/// (`store_mismatch`) when one of them belongs to another session store.
+pub fn handle_ensure(backend: &Backend, path: &str, owner_ended: bool) -> Result<()> {
+    use crate::session::ensure::{self, Deadline, SystemClock, RUN_DEADLINE};
+    use crate::session::needed::items;
+
+    let clock = SystemClock;
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let base = ensure::local_of(backend).base_dir().to_path_buf();
+    let sessions = match items::sessions_under(&base, std::path::Path::new(path)) {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            eprintln!("koto: session ensure: can't walk {path}: {e}");
+            crate::exit::exit(2);
+        }
+    };
+    // The store guard has no one session to check for this verb, so it
+    // checks each one here, as prune does: a session under the path whose
+    // header records another store refuses the whole run, exit 3, before
+    // anything is put. The sessions of this store are marked unchecked
+    // first, so `needed` keeps the path for them; the other store's are left
+    // as they are. A receiver outside the path is checked where its copies
+    // would be written ([`crate::session::ensure`]).
+    if let Some(resolved) = super::store_guard::resolved_store() {
+        let mut refused = None;
+        let mut ours = Vec::new();
+        for s in &sessions {
+            match super::store_guard::mismatch_for(&resolved, s) {
+                Some(mismatch) if refused.is_none() => refused = Some(mismatch),
+                Some(_) => {}
+                None => ours.push(s.clone()),
+            }
+        }
+        if let Some(mismatch) = refused {
+            ensure::mark_refused(backend, ours).complain("session ensure");
+            super::store_guard::exit_with_store_mismatch(&mismatch);
+        }
+    }
+    let enumeration = items::enumerate(backend, &sessions);
+    let report = ensure::ensure(backend, &enumeration, &deadline, owner_ended);
+    report.complain("session ensure");
+    println!("{}", report.summary());
+    crate::exit::exit(report.exit_code());
 }
 
 /// The sessions directory `koto session needed` reads, resolved the way
