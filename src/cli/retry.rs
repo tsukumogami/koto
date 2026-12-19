@@ -176,8 +176,14 @@ pub(crate) fn validate_retry_request(
     let mut batch_parents: Vec<String> = Vec::new();
     let mut ineligible: Vec<ChildEligibility> = Vec::new();
 
+    // Each task's child is at its registered name on the child list, and
+    // at `<parent>.<task>` otherwise.
+    let registered_names = backend
+        .read_events(parent_name)
+        .map(|(_, events)| crate::cli::child_list::registered_names(&events))
+        .unwrap_or_default();
     for task in &names {
-        let composed = format!("{}.{}", parent_name, task);
+        let composed = crate::cli::child_list::name_for(&registered_names, parent_name, task);
         let (_, events) = match backend.read_events(&composed) {
             Ok(x) => x,
             Err(_) => {

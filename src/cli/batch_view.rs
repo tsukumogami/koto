@@ -189,7 +189,12 @@ pub fn derive_batch_view(
     if let Some(evt) = find_most_recent_batch_finalized(parent_events) {
         if let EventPayload::BatchFinalized { view, .. } = &evt.payload {
             if let Some(final_view) = BatchFinalView::from_gate_output(view) {
-                return Some(build_final_view(backend, parent_name, &final_view));
+                return Some(build_final_view(
+                    backend,
+                    parent_name,
+                    parent_events,
+                    &final_view,
+                ));
             }
         }
     }
@@ -259,6 +264,7 @@ fn build_active_view(
     let mut failed: Vec<String> = Vec::new();
 
     let prefix = format!("{}.", parent_name);
+    let task_of_name = crate::cli::child_list::task_of_name(parent_events);
     for child in children.iter() {
         let Some(child_obj) = child.as_object() else {
             continue;
@@ -268,10 +274,13 @@ fn build_active_view(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let short = full_name
-            .strip_prefix(&prefix)
-            .unwrap_or(&full_name)
-            .to_string();
+        let short = match task_of_name.get(&full_name) {
+            Some(task) => task.clone(),
+            None => full_name
+                .strip_prefix(&prefix)
+                .unwrap_or(&full_name)
+                .to_string(),
+        };
         let outcome: TaskOutcome = child_obj
             .get("outcome")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -368,6 +377,7 @@ fn build_active_view(
 fn build_final_view(
     backend: &dyn SessionBackend,
     parent_name: &str,
+    parent_events: &[Event],
     frozen: &BatchFinalView,
 ) -> BatchView {
     let summary = BatchViewSummary {
@@ -380,15 +390,19 @@ fn build_final_view(
         spawn_failed: frozen.spawn_failed,
     };
     let prefix = format!("{}.", parent_name);
+    let task_of_name = crate::cli::child_list::task_of_name(parent_events);
     let tasks: Vec<TaskView> = frozen
         .children
         .iter()
         .map(|entry| {
-            let short = entry
-                .name
-                .strip_prefix(&prefix)
-                .unwrap_or(&entry.name)
-                .to_string();
+            let short = match task_of_name.get(&entry.name) {
+                Some(task) => task.clone(),
+                None => entry
+                    .name
+                    .strip_prefix(&prefix)
+                    .unwrap_or(&entry.name)
+                    .to_string(),
+            };
             let synthetic = if matches!(entry.outcome, TaskOutcome::Skipped) {
                 is_child_synthetic(backend, &entry.name)
             } else {
@@ -664,7 +678,7 @@ mod tests {
         // will see the children as non-existent and return `false`.
         let tmp = tempfile::tempdir().unwrap();
         let backend = crate::session::local::LocalBackend::with_base_dir(tmp.path().to_path_buf());
-        let view = build_final_view(&backend, "p", &frozen);
+        let view = build_final_view(&backend, "p", &[], &frozen);
         assert_eq!(view.phase, BatchPhase::Final);
         assert_eq!(view.summary.total, 3);
         assert_eq!(view.summary.success, 1);

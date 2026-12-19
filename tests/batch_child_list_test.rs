@@ -1039,3 +1039,228 @@ fn a_refused_directed_move_collects_nothing() {
         "the advance collected alpha"
     );
 }
+
+// --- Step 3: a lookalike name can't take a batch slot -------------------
+
+/// `koto init` a session from `child.md`, with `--parent` when given.
+fn init_child(dir: &Path, name: &str, parent: Option<&str>) -> (bool, String) {
+    let template = dir.join("child.md");
+    let mut args = vec!["init", name, "--template", template.to_str().unwrap()];
+    if let Some(p) = parent {
+        args.extend(["--parent", p]);
+    }
+    let (ok, _, stderr) = run_koto(dir, &args);
+    (ok, stderr)
+}
+
+/// The parent's registrations, as `task -> (name, session_id)`.
+fn registrations(dir: &Path) -> HashMap<String, (String, String)> {
+    events_of_type(dir, "parent", "child_registered")
+        .iter()
+        .map(|r| {
+            (
+                r["payload"]["task_name"].as_str().unwrap().to_string(),
+                (
+                    r["payload"]["name"].as_str().unwrap().to_string(),
+                    r["payload"]["session_id"].as_str().unwrap().to_string(),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Submit a batch of `tasks`, none waiting on another.
+fn submit_tasks(dir: &Path, tasks: &[&str]) -> serde_json::Value {
+    let payload = serde_json::json!({
+        "tasks": tasks
+            .iter()
+            .map(|t| serde_json::json!({"name": t, "waits_on": [], "vars": {}}))
+            .collect::<Vec<_>>()
+    });
+    let (ok, json, stderr) = run_koto(
+        dir,
+        &["next", "parent", "--with-data", &payload.to_string()],
+    );
+    assert!(ok, "batch submission failed: {}", stderr);
+    json
+}
+
+/// With `parent.beta` made as an ordinary session, the batch's `beta` gets
+/// `parent.beta-2`, registered under `beta`. The batch finishes with
+/// nothing outstanding, and the lookalike is left byte for byte as it was.
+#[test]
+fn a_lookalike_session_does_not_take_a_batch_slot() {
+    let tmp = TempDir::new().unwrap();
+    init_parent(tmp.path());
+    let (ok, stderr) = init_child(tmp.path(), "parent.beta", None);
+    assert!(ok, "lookalike init failed: {}", stderr);
+    let lookalike = state_path(tmp.path(), "parent.beta");
+    let before = std::fs::read(&lookalike).unwrap();
+
+    submit_tasks(tmp.path(), &TASKS);
+    let regs = registrations(tmp.path());
+    let (beta_name, beta_id) = regs.get("beta").expect("beta registered").clone();
+    assert_eq!(beta_name, "parent.beta-2");
+    assert_eq!(beta_id, header_session_id(tmp.path(), "parent.beta-2"));
+    assert_ne!(beta_id, header_session_id(tmp.path(), "parent.beta"));
+    assert_eq!(regs["alpha"].0, "parent.alpha");
+    assert_eq!(regs["gamma"].0, "parent.gamma");
+
+    for name in ["parent.alpha", "parent.beta-2", "parent.gamma"] {
+        finish_child(tmp.path(), name, "done");
+    }
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let output = gate_output(&backend);
+    assert_eq!(output["outstanding"], serde_json::json!([]), "{}", output);
+    assert_eq!(output["all_complete"], true, "{}", output);
+    let names: Vec<String> = gate_children(&output).into_iter().map(|(n, _)| n).collect();
+    assert!(names.contains(&"parent.beta-2".to_string()), "{:?}", names);
+    assert!(!names.contains(&"parent.beta".to_string()), "{:?}", names);
+    assert_eq!(
+        std::fs::read(&lookalike).unwrap(),
+        before,
+        "the lookalike session is untouched"
+    );
+    assert_eq!(backend.list_count(), 0);
+}
+
+/// Tasks `beta` and `beta-2`, with `parent.beta` taken by a lookalike, each
+/// get a child of their own, and neither is read as the other's.
+#[test]
+fn tasks_whose_names_collide_after_the_search_each_get_their_own_child() {
+    let tmp = TempDir::new().unwrap();
+    init_parent(tmp.path());
+    let (ok, stderr) = init_child(tmp.path(), "parent.beta", None);
+    assert!(ok, "lookalike init failed: {}", stderr);
+
+    submit_tasks(tmp.path(), &["beta", "beta-2"]);
+    let regs = registrations(tmp.path());
+    let (beta_name, beta_id) = regs.get("beta").expect("beta registered").clone();
+    let (beta2_name, beta2_id) = regs.get("beta-2").expect("beta-2 registered").clone();
+    assert_ne!(beta_name, beta2_name);
+    assert_ne!(beta_name, "parent.beta");
+    assert_ne!(beta2_name, "parent.beta");
+    assert_eq!(beta_id, header_session_id(tmp.path(), &beta_name));
+    assert_eq!(beta2_id, header_session_id(tmp.path(), &beta2_name));
+
+    // Only beta's child finishes; beta-2's stays running.
+    finish_child(tmp.path(), &beta_name, "done");
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert_eq!(
+        completions(tmp.path()),
+        vec![("beta".to_string(), Some(beta_id.clone()))]
+    );
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let output = gate_output(&backend);
+    assert_eq!(gate_entry(&output, &beta_name)["state"], "done");
+    assert_eq!(gate_entry(&output, &beta2_name)["state"], "work");
+    assert_eq!(
+        output["outstanding"],
+        serde_json::json!([beta2_name]),
+        "{}",
+        output
+    );
+}
+
+/// `koto init <child> --parent <p>` leaves one registration in the parent's
+/// log, naming the child and the id its header carries.
+#[test]
+fn init_with_parent_registers_the_child_under_its_header_id() {
+    let tmp = TempDir::new().unwrap();
+    init_parent(tmp.path());
+    let (ok, stderr) = init_child(tmp.path(), "parent.extra", Some("parent"));
+    assert!(ok, "child init failed: {}", stderr);
+
+    let regs = events_of_type(tmp.path(), "parent", "child_registered");
+    assert_eq!(regs.len(), 1, "{:?}", regs);
+    assert_eq!(regs[0]["payload"]["name"], "parent.extra");
+    assert_eq!(
+        regs[0]["payload"]["session_id"].as_str().unwrap(),
+        header_session_id(tmp.path(), "parent.extra")
+    );
+}
+
+/// When the parent's log can't be written, `koto init --parent` fails and
+/// creates no child.
+#[test]
+fn init_with_parent_creates_nothing_when_the_parent_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    init_parent(tmp.path());
+    let parent_file = state_path(tmp.path(), "parent");
+    let before = std::fs::read(&parent_file).unwrap();
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let template = tmp.path().join("child.md");
+    let (ok, json, _) = run_koto(
+        tmp.path(),
+        &[
+            "init",
+            "parent.extra",
+            "--template",
+            template.to_str().unwrap(),
+            "--parent",
+            "parent",
+        ],
+    );
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!ok, "init must fail when the parent can't be written");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("was not created")),
+        "fails on the registration: {}",
+        json
+    );
+    assert!(
+        !sessions_base(tmp.path()).join("parent.extra").exists(),
+        "no child session exists"
+    );
+    assert_eq!(std::fs::read(&parent_file).unwrap(), before);
+}
+
+/// A parent whose only children were made with `koto init --parent` reads
+/// them from its registrations: the gate lists them without listing the
+/// store.
+#[test]
+fn a_parent_of_init_made_children_reads_them_without_a_listing() {
+    let tmp = TempDir::new().unwrap();
+    init_parent(tmp.path());
+    for name in ["parent.one", "parent.two"] {
+        let (ok, stderr) = init_child(tmp.path(), name, Some("parent"));
+        assert!(ok, "child init failed: {}", stderr);
+    }
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let output = gate_output(&backend);
+    let mut names: Vec<String> = gate_children(&output).into_iter().map(|(n, _)| n).collect();
+    names.sort();
+    assert_eq!(names, vec!["parent.one", "parent.two"], "{}", output);
+    assert_eq!(backend.list_count(), 0, "{:?}", backend.calls());
+}
+
+/// A task whose child is missing is not ready to drive.
+#[test]
+fn a_missing_child_is_not_ready_to_drive() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    std::fs::remove_dir_all(sessions_base(tmp.path()).join("parent.gamma")).unwrap();
+
+    let (ok, json, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    let ledger = json["scheduler"]["materialized_children"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no ledger: {}", json));
+    let gamma = ledger
+        .iter()
+        .find(|e| e["name"] == "parent.gamma")
+        .unwrap_or_else(|| panic!("no gamma entry: {}", json));
+    assert_eq!(gamma["ready_to_drive"], false, "{}", gamma);
+    let alpha = ledger.iter().find(|e| e["name"] == "parent.alpha").unwrap();
+    assert_eq!(alpha["ready_to_drive"], true, "{}", alpha);
+}

@@ -124,9 +124,7 @@ pub fn handle_start(
     inputs: Option<&str>,
     coordinator_of_record: Option<&str>,
 ) -> Result<()> {
-    use crate::engine::types::{
-        generate_session_id, now_iso8601, Event, EventPayload, StateFileHeader,
-    };
+    use crate::engine::types::{now_iso8601, Event, EventPayload, StateFileHeader};
 
     // -- Companion-flag contract (Decision 1) --
     //
@@ -334,7 +332,7 @@ pub fn handle_start(
         template_source_file: None,
         origin: None,
         execution_dir: None,
-        session_id: generate_session_id(),
+        session_id: String::new(),
         intent: None,
         template_name,
         needs_agent: if needs_agent { Some(true) } else { None },
@@ -392,6 +390,23 @@ pub fn handle_start(
         payload: init_payload,
         idempotency_hash: None,
     }];
+
+    // The child registers in its parent's log, under the parent's lock,
+    // before it exists, and is not created when that write fails
+    // (DESIGN-parent-child-list.md). The registration's id is the header's.
+    let session_id =
+        crate::cli::child_list::register_unbatched(backend, validated_parent.as_str(), name)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "the child was not created: registering it in parent '{}''s log failed: {}",
+                    validated_parent,
+                    e
+                )
+            })?;
+    let header = StateFileHeader {
+        session_id,
+        ..header
+    };
 
     backend
         .create(name)

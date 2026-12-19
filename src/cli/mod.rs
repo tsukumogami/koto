@@ -4723,8 +4723,22 @@ pub(crate) fn create_session(
     // R8 spawn-time immutability snapshot is populated only by the
     // future batch scheduler, which calls this helper directly with
     // `Some(..)`.
-    let created = match (session_id, parent) {
-        (Some(id), None) => init_child::init_session_with_id(
+    let created = match (parent, session_id) {
+        // A child registers in its parent's log, under the parent's lock,
+        // before it exists, and isn't created when that write fails
+        // (DESIGN-parent-child-list.md).
+        (Some(parent_name), _) => init_child::init_child_from_parent_registered(
+            backend,
+            parent_name,
+            name,
+            template_path,
+            vars,
+            &mut cache,
+            execution_dir,
+            legacy_environment,
+            &|| crate::cli::child_list::register_unbatched(backend, parent_name, name),
+        ),
+        (None, Some(id)) => init_child::init_session_with_id(
             backend,
             name,
             template_path,
@@ -4734,9 +4748,9 @@ pub(crate) fn create_session(
             legacy_environment,
             id,
         ),
-        _ => init_child::init_child_from_parent_at(
+        (None, None) => init_child::init_child_from_parent_at(
             backend,
-            parent,
+            None,
             name,
             template_path,
             vars,

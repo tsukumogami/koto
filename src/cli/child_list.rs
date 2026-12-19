@@ -100,6 +100,122 @@ pub fn registered_ids(events: &[Event]) -> HashMap<String, String> {
         .collect()
 }
 
+/// The registered name of each task in the current epoch, or an empty map
+/// when the log doesn't use the child list.
+pub fn registered_names(events: &[Event]) -> HashMap<String, String> {
+    if !uses_child_list(events) {
+        return HashMap::new();
+    }
+    registered_children(events)
+        .into_iter()
+        .map(|c| (c.task_name, c.name))
+        .collect()
+}
+
+/// The task each registered name of the current epoch belongs to: the
+/// inverse of [`registered_names`].
+pub fn task_of_name(events: &[Event]) -> HashMap<String, String> {
+    registered_names(events)
+        .into_iter()
+        .map(|(task, name)| (name, task))
+        .collect()
+}
+
+/// The name `task`'s child is held under: its registered name, or
+/// `<parent>.<task>` for a task with no registration (a log off the child
+/// list, or a task not spawned yet).
+pub fn name_for(names: &HashMap<String, String>, parent_name: &str, task_name: &str) -> String {
+    names
+        .get(task_name)
+        .cloned()
+        .unwrap_or_else(|| format!("{}.{}", parent_name, task_name))
+}
+
+/// The task a child created outside a batch (`koto init --parent`,
+/// `koto session start --parent`) is registered under: a `.` and the
+/// child's name. A batch task name matches `^[A-Za-z0-9_-]+$`, so this can
+/// never equal one, and such a child never takes a batch task's slot; the
+/// parent still reads it as a child.
+pub fn unbatched_task(child_name: &str) -> String {
+    format!(".{}", child_name)
+}
+
+/// The first free name for `task_name`'s child: `<parent>.<task>`, then
+/// `<parent>.<task>-2`, `-3`, and so on (DESIGN-parent-child-list.md,
+/// Decision 3). A name is taken when a session holds it or when it is in
+/// `taken`, the names other tasks of this epoch registered. The suffix
+/// means nothing to the parent, which reads its children by registered
+/// name and checks the id, so a task literally named `task-b-2` goes
+/// through the same search.
+pub fn free_name(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    task_name: &str,
+    taken: &HashSet<String>,
+) -> String {
+    let composed = format!("{}.{}", parent_name, task_name);
+    let mut n: u64 = 1;
+    loop {
+        let candidate = if n == 1 {
+            composed.clone()
+        } else {
+            format!("{}-{}", composed, n)
+        };
+        if !taken.contains(&candidate) && !backend.exists(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// How long [`register_unbatched`] waits for the parent's lock while
+/// another holder has it.
+const UNBATCHED_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Register a child created outside a batch in its parent's log, before the
+/// child exists, and return the id to create it with
+/// (DESIGN-parent-child-list.md, Decision 1). The append runs under the
+/// parent's state lock. A parent whose log isn't on the child list yet
+/// first registers the children it already has, from one listing, so none
+/// of them drops out of its list when this registration puts it on it.
+///
+/// The caller refuses to create the child when this fails.
+pub fn register_unbatched(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    child_name: &str,
+) -> anyhow::Result<String> {
+    let started = std::time::Instant::now();
+    let _lock = loop {
+        match backend.lock_state_file(parent_name) {
+            Ok(guard) => break guard,
+            Err(crate::session::SessionError::Locked { .. })
+                if started.elapsed() < UNBATCHED_LOCK_WAIT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "the parent's lock couldn't be taken: {}",
+                    e
+                ))
+            }
+        }
+    };
+    let (_, events) = backend.read_events(parent_name)?;
+    if !uses_child_list(&events) {
+        backfill(backend, parent_name)?;
+    }
+    let (_, events) = backend.read_events(parent_name)?;
+    mint_and_register(
+        backend,
+        parent_name,
+        current_epoch(&events),
+        child_name,
+        &unbatched_task(child_name),
+    )
+}
+
 /// False when a `child_completed` record names a child id other than its
 /// task's registered one: the record belongs to a child the parent has
 /// since replaced. A record without an id, or a task with no registration,
@@ -450,9 +566,8 @@ pub enum Backfill {
 ///
 /// Runs only when the parent's log holds no registration and no marker and
 /// its current epoch shows spawned children. It then lists the store once
-/// and registers each session whose header names this parent, whose name is
-/// `<parent>.<something>`, and whose `parent_session_id`, when present, is
-/// the parent's own id. The registrations carry each child's own header id.
+/// and registers each session whose header names this parent and whose
+/// `parent_session_id`, when present, is the parent's own id. The registrations carry each child's own header id.
 /// One `child_list_begun` marker follows, so the listing never runs again.
 ///
 /// The caller holds the parent's batch lock.
@@ -460,10 +575,25 @@ pub fn backfill_if_needed(
     backend: &dyn SessionBackend,
     parent_name: &str,
 ) -> anyhow::Result<Backfill> {
-    let (parent_header, events) = backend.read_events(parent_name)?;
+    let (_, events) = backend.read_events(parent_name)?;
     if !backfill_needed(&events) {
         return Ok(Backfill::NotNeeded);
     }
+    backfill(backend, parent_name).map(Backfill::Registered)
+}
+
+/// The listing and registration [`backfill_if_needed`] runs, whatever the
+/// log shows: list the store once, register each session that is this
+/// parent's child, and append one `child_list_begun`. A child named
+/// `<parent>.<task>` is registered under `<task>`, as the header scan read
+/// it; any other child under [`unbatched_task`].
+///
+/// The caller holds the parent's lock.
+fn backfill(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+) -> anyhow::Result<Vec<RegisteredChild>> {
+    let (parent_header, events) = backend.read_events(parent_name)?;
     let epoch = current_epoch(&events);
     let prefix = format!("{}.", parent_name);
     let mut sessions = backend.list()?;
@@ -473,12 +603,11 @@ pub fn backfill_if_needed(
         if info.parent_workflow.as_deref() != Some(parent_name) {
             continue;
         }
-        let Some(task_name) = info.id.strip_prefix(&prefix) else {
-            continue;
+        let task_name = match info.id.strip_prefix(&prefix) {
+            Some("") => continue,
+            Some(task) => task.to_string(),
+            None => unbatched_task(&info.id),
         };
-        if task_name.is_empty() {
-            continue;
-        }
         let header = match backend.read_header(&info.id) {
             Ok(h) => h,
             Err(_) => continue,
@@ -494,7 +623,7 @@ pub fn backfill_if_needed(
         let child = RegisteredChild {
             session_id: header.session_id.clone(),
             name: info.id.clone(),
-            task_name: task_name.to_string(),
+            task_name,
             epoch,
         };
         register_child(
@@ -512,7 +641,7 @@ pub fn backfill_if_needed(
         source: BACKFILL_SOURCE.to_string(),
     });
     backend.append_event(parent_name, &marker, &now_iso8601())?;
-    Ok(Backfill::Registered(registered))
+    Ok(registered)
 }
 
 #[cfg(test)]

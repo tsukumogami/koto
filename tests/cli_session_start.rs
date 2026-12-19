@@ -10,6 +10,9 @@
 #[path = "support/host_session.rs"]
 mod host_session;
 
+#[path = "support/counting_backend.rs"]
+mod counting_backend;
+
 use assert_fs::TempDir;
 
 use koto::cli::session;
@@ -380,4 +383,80 @@ fn duplicate_session_name_rejects() {
     let err = session::handle_start(&backend, "child", "parent", false, None, None, None, None)
         .expect_err("must reject duplicate");
     assert!(err.to_string().contains("already exists"), "got {}", err);
+}
+
+/// `koto session start <child> --parent <p>` registers the child in the
+/// parent's log, under the id its header carries, before it creates it.
+#[test]
+fn start_registers_the_child_in_the_parent_before_creating_it() {
+    use counting_backend::{Call, CountingBackend};
+    let tmp = TempDir::new().unwrap();
+    init_parent_backend(tmp.path(), "parent");
+    let backend = CountingBackend::new(tmp.path());
+
+    session::handle_start(
+        &backend,
+        "child",
+        "parent",
+        true,
+        Some("scrutineer"),
+        Some("verdict"),
+        Some(r#"{"draft":"foo"}"#),
+        None,
+    )
+    .expect("start must succeed");
+
+    let header = backend.read_header("child").expect("read child header");
+    let (_, events) = backend.read_events("parent").expect("parent events");
+    let registered: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ChildRegistered(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(registered.len(), 1, "{:?}", registered);
+    assert_eq!(registered[0].name, "child");
+    assert_eq!(registered[0].session_id, header.session_id);
+
+    let calls = backend.calls();
+    let appended = calls
+        .iter()
+        .position(|c| *c == Call::Append("parent".into(), "child_registered".into()))
+        .expect("registration appended");
+    let created = calls
+        .iter()
+        .position(|c| *c == Call::Init("child".into()))
+        .expect("child created");
+    assert!(appended < created, "{:?}", calls);
+}
+
+/// When the parent's log can't be written, `koto session start --parent`
+/// fails and no child session exists.
+#[test]
+fn start_creates_nothing_when_the_parent_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let backend = init_parent_backend(tmp.path(), "parent");
+    let parent_file = tmp.path().join("parent").join("koto-parent.state.jsonl");
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let result = session::handle_start(
+        &backend,
+        "child",
+        "parent",
+        true,
+        Some("scrutineer"),
+        Some("verdict"),
+        Some(r#"{"draft":"foo"}"#),
+        None,
+    );
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = result.expect_err("start must fail");
+    assert!(
+        err.to_string().contains("was not created"),
+        "fails on the registration: {}",
+        err
+    );
+    assert!(!backend.exists("child"), "no child session exists");
 }

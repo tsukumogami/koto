@@ -372,7 +372,7 @@ pub fn init_child_from_parent(
         None,
         None,
         false,
-        None,
+        ChildId::Fresh,
     )
     .map(|_| ())
 }
@@ -407,7 +407,39 @@ pub fn init_child_from_parent_at(
         None,
         execution_dir,
         legacy_environment,
+        ChildId::Fresh,
+    )
+}
+
+/// [`init_child_from_parent_at`] for a child that registers in its parent's
+/// log before it is written: `register` runs once the template, variables
+/// and environment have resolved, and its id is the header's. When it
+/// fails, nothing is created (DESIGN-parent-child-list.md).
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)]
+pub(crate) fn init_child_from_parent_registered(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    child_name: &str,
+    template_path: &Path,
+    vars: &[String],
+    cache: &mut TemplateCompileCache,
+    execution_dir: Option<&Path>,
+    legacy_environment: bool,
+    register: &dyn Fn() -> anyhow::Result<String>,
+) -> Result<Option<crate::engine::command_env::RecordReport>, TaskSpawnError> {
+    init_child_core(
+        backend,
+        Some(parent_name),
+        child_name,
+        template_path,
+        vars,
+        cache,
         None,
+        None,
+        execution_dir,
+        legacy_environment,
+        ChildId::Register(register),
     )
 }
 
@@ -437,7 +469,7 @@ pub(crate) fn init_session_with_id(
         None,
         execution_dir,
         legacy_environment,
-        Some(session_id),
+        ChildId::Given(session_id),
     )
 }
 
@@ -476,7 +508,7 @@ pub fn init_child_as_skip_marker_from_parent(
         Some(skipped_state_name),
         None,
         false,
-        None,
+        ChildId::Fresh,
     )
     .map(|_| ())
 }
@@ -507,7 +539,7 @@ pub fn init_child_from_parent_with_id(
         None,
         None,
         false,
-        Some(session_id),
+        ChildId::Given(session_id),
     )
     .map(|_| ())
 }
@@ -539,7 +571,7 @@ pub fn init_child_as_skip_marker_from_parent_with_id(
         Some(skipped_state_name),
         None,
         false,
-        Some(session_id),
+        ChildId::Given(session_id),
     )
     .map(|_| ())
 }
@@ -740,6 +772,18 @@ pub(crate) fn origin_record(
     })
 }
 
+/// Where a new child's header id comes from.
+pub(crate) enum ChildId<'a> {
+    /// A fresh id, minted here.
+    Fresh,
+    /// The id the caller chose.
+    Given(&'a str),
+    /// The id a registration returns, made just before the child is
+    /// written: `koto init --parent` registers the child in its parent's
+    /// log, and nothing is created when that fails.
+    Register(&'a dyn Fn() -> anyhow::Result<String>),
+}
+
 /// Shared implementation. When `override_initial_state` is `Some`, the
 /// first `Transitioned` event routes to that state instead of the
 /// template's `initial_state`; this is the skip-marker spawn path.
@@ -757,7 +801,7 @@ fn init_child_core(
     override_initial_state: Option<&str>,
     execution_dir_override: Option<&Path>,
     legacy_environment: bool,
-    session_id: Option<&str>,
+    session_id: ChildId<'_>,
 ) -> Result<Option<crate::engine::command_env::RecordReport>, TaskSpawnError> {
     let cached = compile_with_cache(template_path, cache).map_err(|info| {
         let mut err = TaskSpawnError::new(child_name, info.kind, info.message);
@@ -862,7 +906,7 @@ fn init_child_core(
         // base canonicalizes to the same form a later caller computes.
         origin: None,
         execution_dir,
-        session_id: session_id.map_or_else(generate_session_id, str::to_string),
+        session_id: String::new(),
         intent: None,
         template_name: if cached.compiled.name.is_empty() {
             None
@@ -917,6 +961,26 @@ fn init_child_core(
             idempotency_hash: None,
         },
     ];
+
+    // The header's id. A registering child takes it from the registration,
+    // made only now that the template, variables and environment resolved,
+    // so a child that fails before this point leaves its parent's log as it
+    // was.
+    header.session_id = match session_id {
+        ChildId::Fresh => generate_session_id(),
+        ChildId::Given(id) => id.to_string(),
+        ChildId::Register(register) => register().map_err(|e| {
+            TaskSpawnError::new(
+                child_name,
+                SpawnErrorKind::IoError,
+                format!(
+                    "the child was not created: registering it in the parent's log failed: {}",
+                    e
+                ),
+            )
+            .with_path(cached.source_path.clone())
+        })?,
+    };
 
     // Create the session directory before init_state_file: the atomic
     // rename inside init_state_file needs a parent directory to rename
