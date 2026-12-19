@@ -902,6 +902,24 @@ Each prints the keys it will write or delete, then asks `[y/N]` unless given `--
 
 See [Indexing the bucket's older sessions](cloud-sync-setup.md#indexing-the-buckets-older-sessions) for what a declared bucket trades, when to run the audit, and how to secure `koto-names/`.
 
+#### session floor
+
+Operator commands for the cloud bucket's minimum koto version: keys `koto-floor.v1.<X.Y.Z>` at the bucket's root, the highest of which is the floor. A build below it is refused with `version_floor_unmet`, exit 3, before any command that can write the bucket writes anything.
+
+```bash
+koto session floor show [--json]
+koto session floor raise <X.Y.Z> [--yes]
+koto session floor lower <X.Y.Z> [--yes]
+```
+
+- `show` prints the floor, when it was raised and takes effect (8 minutes after the bucket wrote its key, on the bucket's clock), and whether this build meets it. It only reads.
+- `raise` makes the floor at least the version, with one create-only PUT, and writes nothing when it already is. A version this build doesn't meet is refused with `floor_above_build`, exit 2.
+- `lower` puts the lower key, then deletes every floor key above it and every `koto-floor.v1.` key this build can't read. It works from a host the floor locks out.
+
+A version that isn't three numbers with no leading zeros is refused, exit 2, before anything runs. `raise` and `lower` print what they will write, then ask `[y/N]` unless given `--yes`; any answer but `y` or `yes`, end of input included, exits 2 and writes nothing. Under the local backend each refuses with exit 2 and makes no request; a listing or write the bucket didn't answer exits 3.
+
+See [Requiring a minimum koto version](cloud-sync-setup.md#requiring-a-minimum-koto-version) for when to raise it and how hosts pick it up.
+
 #### session recover
 
 Lists the sessions the old-layout migration moved aside because their name was already taken. See [Session storage](#session-storage) for how they get there. It only reports: nothing is moved, deleted or written.

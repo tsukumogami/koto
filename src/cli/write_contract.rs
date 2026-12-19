@@ -484,6 +484,23 @@ pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
 /// the owed record, and give the object to print in place of the answer if
 /// a required class is still owed.
 fn check() -> Option<serde_json::Value> {
+    let object = check_push();
+    // A write the bucket's version floor refused is the command's answer,
+    // not an owed push: the same build retrying would only be refused
+    // again. `applied` says whether this host kept writes the bucket never
+    // got.
+    if let Some(refusal) = crate::session::floor::take_refusal_for_command() {
+        if let Some(contract) = lock(&CONTRACT).as_mut() {
+            contract.finished = true;
+        }
+        return Some(refusal.to_json(object.is_some()));
+    }
+    object
+}
+
+/// [`check`]'s push: flush what the command owes and answer with the push
+/// object when a required class is still owed.
+fn check_push() -> Option<serde_json::Value> {
     if let Some(exception) = lock(&EXCEPTION).clone() {
         check_excepted(&exception);
         return None;

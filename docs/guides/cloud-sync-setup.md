@@ -108,6 +108,7 @@ Each host needs to list, read, write and delete objects under the workspace pref
 
 - PUT and LIST under `koto-names/`
 - GET of `koto-names/_complete`
+- LIST of prefix `koto-floor.` and GET of the keys under it, the bucket's minimum koto version (see [Requiring a minimum koto version](#requiring-a-minimum-koto-version)). A host whose keys the bucket refuses that listing writes nothing to the bucket and says so with `version_floor_denied`.
 
 `koto-names/` is the bucket's index of session names. Before a session copy's first state object goes up, koto writes an empty object `koto-names/<name>/<prefix>`. The object has no body: its key alone records the session's name and the prefix of the workspace that holds it. It's written once per copy and per host: after a create, an import, a rename, or the first push of a copy an older koto created. Deleting a session (`koto session cleanup`, `koto session prune`) leaves that object in the bucket, so nothing needs DELETE under `koto-names/`.
 
@@ -279,6 +280,26 @@ Securing the index:
 - Session names, and the prefix that holds each, are readable by anyone who can list `koto-names/`. Deleting a session leaves its name there until an audit with `--prune`.
 
 koto's own reads of other sessions, such as an agent session's anchor or another member of a hierarchy, use the same copy, and a session koto can't locate is read as this host holds it. `koto next` keeps its own check: it refuses a directory outside the session's execution anchor with `execution_anchor_mismatch`.
+
+### Requiring a minimum koto version
+
+A bucket can refuse writes from koto builds older than a version, its floor. Raise it when a release changes something older builds would get wrong, once every host has upgraded:
+
+```bash
+koto session floor show [--json]
+koto session floor raise <X.Y.Z> [--yes]
+koto session floor lower <X.Y.Z> [--yes]
+```
+
+The floor is a set of empty keys `koto-floor.v1.<X.Y.Z>` at the bucket's root, and the highest one wins. Every command that can write the bucket checks it first; a build below it is refused with `version_floor_unmet`, exit 3, before it writes anything here or in the bucket, and its reads keep working (see [the error codes](../reference/error-codes.md#version_floor_unmet-version_floor_unreadable-and-version_floor_denied)). A key under `koto-floor.` that a build can't read refuses that build's writes too.
+
+Each host lists the floor at most once per process and remembers the answer for 5 minutes in `cloud-floor.json` in the koto home, so a warm host's commands send no request for it. A raise therefore reaches every host within 5 minutes; `show` counts it as in effect 8 minutes after the bucket wrote the key, which covers that window and a write already in flight.
+
+- `show` lists the floor, reads the key that sets it for the bucket's own clock, and prints the floor, when it was raised, when it takes effect and whether this build meets it. It only reads, so a build below the floor can run it. With `--json` it prints `bucket`, `floor`, `key`, `raised_at`, `effective_at`, `bucket_now`, `in_effect`, `window_secs`, `margin_secs`, `keys`, `unreadable`, `running` and `meets`.
+- `raise` makes the floor at least the version. It refuses a version this build doesn't meet with `floor_above_build`, exit 2, since that would refuse this host's own writes. When the floor is already at least the version it writes nothing and exits 0, so a rollout script can run it twice. Otherwise it PUTs the key once, create-only.
+- `lower` works from any host, even one the floor locks out. It PUTs the lower key if it's absent, then deletes every floor key above it and every `koto-floor.v1.` key this build can't read, in that order, so the floor never drops below the version partway. Builds between the two versions may write again, and other hosts may go on refusing for up to 5 minutes.
+
+`raise` and `lower` print what they will write and ask `[y/N]` unless given `--yes`. All three refuse the local backend and `--offline` with exit 2 before any request, and exit 3 when the bucket doesn't answer. Restrict writes under `koto-floor.` to the operator's credentials where the store allows it: a host that can write there can lock every other host out until someone lowers the floor.
 
 ### Rebinding a session on this host
 

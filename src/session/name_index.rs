@@ -398,7 +398,7 @@ impl Memo {
 
 /// `endpoint` without any URL userinfo, with or without a scheme, so the
 /// memo never keeps credentials written into the endpoint.
-fn memo_endpoint(endpoint: &str) -> String {
+pub(crate) fn memo_endpoint(endpoint: &str) -> String {
     let stripped = crate::session::cloud::without_url_userinfo(endpoint);
     if stripped.contains("://") {
         return stripped;
@@ -412,7 +412,7 @@ fn memo_endpoint(endpoint: &str) -> String {
 
 /// Create `path` with `bytes`, readable and writable by its owner only on
 /// Unix.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);

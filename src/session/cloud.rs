@@ -312,7 +312,7 @@ const UNDECLARED_LOOKUP_REMEDY: &str = ". This bucket's name index isn't declare
 /// [`LOOKUP_REQUEST_TIMEOUT`]. It is rust-s3's own
 /// default, set here so a crate upgrade can't move it under
 /// [`list_retrying`]'s retry policy.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long koto waits for each ask of a lookup ([`CloudBackend::held_elsewhere`]):
 /// the own-prefix probe, the index listing, the declaration read, the
@@ -10009,6 +10009,12 @@ pub(crate) fn without_url_userinfo(text: &str) -> String {
 
 /// Construct an S3 `Bucket` from cloud configuration. A bucket that isn't
 /// set is [`crate::config::session_env::CloudBucketUnset`].
+/// The configured bucket with its floor guard, for the CLI's floor
+/// pre-check. Sends no request.
+pub(crate) fn floor_bucket(config: &CloudConfig) -> anyhow::Result<GatedBucket> {
+    create_bucket(config)
+}
+
 fn create_bucket(config: &CloudConfig) -> anyhow::Result<GatedBucket> {
     let region = Region::Custom {
         region: config.region.clone().unwrap_or_default(),
@@ -10029,10 +10035,17 @@ fn create_bucket(config: &CloudConfig) -> anyhow::Result<GatedBucket> {
         .filter(|b| !b.trim().is_empty())
         .ok_or(crate::config::session_env::CloudBucketUnset)?;
     let bucket = Bucket::new(name, region, credentials)?.with_request_timeout(REQUEST_TIMEOUT)?;
-    if config.path_style == Some(true) {
-        return Ok(GatedBucket::new(bucket.with_path_style()));
-    }
-    Ok(GatedBucket::new(bucket))
+    let bucket = if config.path_style == Some(true) {
+        GatedBucket::new(bucket.with_path_style())
+    } else {
+        GatedBucket::new(bucket)
+    };
+    // Every write checks the bucket's version floor first.
+    let guard = crate::session::floor::FloorGuard::for_bucket(
+        config.endpoint.as_deref().unwrap_or_default(),
+        name,
+    );
+    Ok(bucket.with_floor(guard))
 }
 
 /// A copy of `bucket` whose requests time out after

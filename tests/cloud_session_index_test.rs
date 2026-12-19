@@ -470,10 +470,13 @@ fn the_audit_walks_each_listing_and_backfills_missing_entries() {
     for p in [P2, P3] {
         assert!(!listed(&s3, &format!("{p}/ctx/"), Some("/")), "{p}/ctx/");
     }
-    assert!(s3
-        .requests()
-        .iter()
-        .all(|r| r.method != "GET" || !r.key.is_empty() || r.url_encoded));
+    // Every walk listing asks for URL-encoded keys; the version floor's
+    // own listing (`koto-floor.`, made before any command that writes)
+    // reads only keys koto writes, and doesn't.
+    assert!(s3.requests().iter().all(|r| r.method != "GET"
+        || !r.key.is_empty()
+        || r.url_encoded
+        || r.list_prefix.as_deref() == Some("koto-floor.")));
 
     let mut written = entry_puts(&s3);
     written.sort();
@@ -711,9 +714,12 @@ fn a_revoked_declaration_returns_lookups_to_the_sweep() {
     let reader = Host::new(&s3);
     s3.clear_requests();
     reader.index_ok(&["revoke", "--yes"]);
+    // Leaving out the version floor's listing, which every command that
+    // can write makes once on a cold host.
     let requests: Vec<(String, String)> = s3
         .requests()
         .into_iter()
+        .filter(|r| r.list_prefix.as_deref() != Some("koto-floor."))
         .map(|r| (r.method, r.key))
         .collect();
     assert_eq!(

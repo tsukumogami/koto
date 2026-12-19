@@ -19,7 +19,8 @@
 //! write is owed, and nothing reads the refusal as an object that's
 //! absent or a precondition that failed. [`write_refusal`] finds it again.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use http::HeaderMap;
 use s3::error::S3Error;
@@ -27,10 +28,15 @@ use s3::request::ResponseData;
 use s3::serde_types::{HeadObjectResult, ListBucketResult};
 use s3::Bucket;
 
+use crate::session::floor::{FloorGuard, GateDenial};
+
 /// A handle on one bucket, with its writes gated.
 #[derive(Clone, Debug)]
 pub struct GatedBucket {
     inner: Box<Bucket>,
+    /// The bucket's version floor, checked before every write. `None` for
+    /// a handle a test builds on a raw bucket.
+    floor: Option<Arc<FloorGuard>>,
 }
 
 /// Why the gate refused a write: what was asked and why, in a sentence a
@@ -61,12 +67,81 @@ pub fn write_refusal(e: &S3Error) -> Option<&WriteRefused> {
 impl GatedBucket {
     /// Gate `inner`'s writes. Makes no request.
     pub fn new(inner: Box<Bucket>) -> Self {
-        Self { inner }
+        Self { inner, floor: None }
+    }
+
+    /// The same handle, with every write first checked against the
+    /// bucket's version floor through `guard`.
+    pub fn with_floor(mut self, guard: Arc<FloorGuard>) -> Self {
+        self.floor = Some(guard);
+        self
+    }
+
+    /// The floor guard this handle checks writes against, if any.
+    pub fn floor_guard(&self) -> Option<&Arc<FloorGuard>> {
+        self.floor.as_ref()
+    }
+
+    /// The floor listing the guard makes: one page of `koto-floor.`, with
+    /// no delimiter.
+    pub(crate) fn list_floor(&self) -> crate::session::floor::ListResult {
+        let (page, _) = self.inner.list_page(
+            crate::session::floor::FLOOR_PREFIX.to_string(),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let objects = page
+            .contents
+            .iter()
+            .map(|o| crate::session::floor::Listed {
+                key: o.key.clone(),
+                last_modified: o.last_modified.clone(),
+            })
+            .collect();
+        Ok((objects, page.is_truncated))
     }
 
     /// Whether a write of `key` may be sent.
     fn admit(&self, method: &str, key: &str) -> Result<(), S3Error> {
-        admit_when(crate::session::store_context::offline(), method, key)
+        admit_when(crate::session::store_context::offline(), method, key)?;
+        let Some(guard) = self.floor.as_ref() else {
+            return Ok(());
+        };
+        match guard.check_write(|| self.list_floor()) {
+            Ok(()) => Ok(()),
+            Err(GateDenial::Refused(refusal)) => {
+                crate::session::floor::note_refusal(&refusal);
+                Err(S3Error::Io(std::io::Error::other(refusal)))
+            }
+            Err(GateDenial::Withheld) => Err(refused(
+                format!("S3 {method} of {key}"),
+                "the bucket's version floor couldn't be read, so the write is held back",
+            )),
+        }
+    }
+
+    /// The writes `koto session floor` makes to the floor's own keys. They
+    /// pass the `--offline` gate and skip the floor check, which they
+    /// change.
+    pub fn floor_records(&self) -> FloorRecords<'_> {
+        FloorRecords { bucket: self }
+    }
+
+    /// GET `path`, with the bucket's `Date` header read as the bucket's
+    /// clock at the answer.
+    pub fn get_with_date<S: AsRef<str>>(
+        &self,
+        path: S,
+    ) -> Result<(ResponseData, Option<SystemTime>), S3Error> {
+        let response = self.inner.get_object(path)?;
+        let date = response
+            .headers()
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("date"))
+            .and_then(|(_, value)| crate::session::floor::parse_http_date(value));
+        Ok((response, date))
     }
 
     /// PUT `content` at `path`.
@@ -160,6 +235,7 @@ impl GatedBucket {
     pub fn with_request_timeout(&self, timeout: Duration) -> Result<GatedBucket, S3Error> {
         Ok(Self {
             inner: self.inner.with_request_timeout(timeout)?,
+            floor: self.floor.clone(),
         })
     }
 
@@ -170,6 +246,7 @@ impl GatedBucket {
         query.insert("encoding-type".to_string(), encoding.to_string());
         Ok(Self {
             inner: Box::new(self.inner.with_extra_query(query)?),
+            floor: self.floor.clone(),
         })
     }
 
@@ -177,6 +254,7 @@ impl GatedBucket {
     pub fn with_path_style(&self) -> GatedBucket {
         Self {
             inner: self.inner.with_path_style(),
+            floor: self.floor.clone(),
         }
     }
 
@@ -203,6 +281,45 @@ impl GatedBucket {
     /// The request timeout, if one is set.
     pub fn request_timeout(&self) -> Option<Duration> {
         self.inner.request_timeout()
+    }
+}
+
+/// The floor's own writes, from [`GatedBucket::floor_records`]. Only keys
+/// under [`crate::session::floor::FLOOR_V1_PREFIX`] are written.
+pub struct FloorRecords<'a> {
+    bucket: &'a GatedBucket,
+}
+
+impl FloorRecords<'_> {
+    fn admit(&self, method: &str, key: &str) -> Result<(), S3Error> {
+        admit_when(crate::session::store_context::offline(), method, key)?;
+        if !key.starts_with(crate::session::floor::FLOOR_V1_PREFIX) {
+            return Err(refused(
+                format!("S3 {method} of {key}"),
+                "only a version floor key is written this way",
+            ));
+        }
+        Ok(())
+    }
+
+    /// PUT a floor key, create-only when `headers` carries
+    /// `If-None-Match: *`.
+    pub fn put(
+        &self,
+        key: &str,
+        body: &[u8],
+        headers: Option<HeaderMap>,
+    ) -> Result<ResponseData, S3Error> {
+        self.admit("PUT", key)?;
+        self.bucket
+            .inner
+            .put_object_with_headers(key, body, headers)
+    }
+
+    /// DELETE a floor key.
+    pub fn delete(&self, key: &str) -> Result<ResponseData, S3Error> {
+        self.admit("DELETE", key)?;
+        self.bucket.inner.delete_object(key)
     }
 }
 

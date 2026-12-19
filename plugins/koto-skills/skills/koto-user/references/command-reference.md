@@ -43,6 +43,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session needed` | Workspace tooling — whether any running session still needs a directory (exit 0 not needed, 1 needed, 2 can't decide); answers from the path index while it is trusted and from a full scan, with one stderr line, when it isn't |
 | `koto session path-index rebuild/status` | Operator — `rebuild` builds the index `koto session needed` reads; `status` (`--json`) says what it holds and whether `needed` would trust it, and writes nothing |
 | `koto session index audit/declare/revoke` | Operator — cloud backend only, backfilling and declaring the bucket's name index; not part of a workflow run |
+| `koto session floor show/raise/lower` | Operator — cloud backend only, the bucket's minimum koto version; `show` reads it (`--json`), `raise` and `lower` change it. Not part of a workflow run: an agent refused with `version_floor_unmet` reports it, never changes the floor |
 | `--workspace <id>` before `status` or `context get/exists/list` | Reader — cloud backend only, a session in another workspace, read in place |
 | `--offline`, `--allow-store-mismatch` before a writing verb | Operator only — a person's decision to write this host's copy without the bucket; never an agent's recovery step |
 | `koto status` | Runner — primary |
