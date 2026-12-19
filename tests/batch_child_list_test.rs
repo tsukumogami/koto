@@ -418,6 +418,10 @@ fn a_legacy_batch_backfills_once_and_reads_the_same() {
         ],
     );
     assert!(ok, "driving alpha failed: {}", stderr);
+    // The parent's advance collects alpha, which leaves the record an older
+    // koto's child wrote on its own terminal tick.
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "collecting alpha failed: {}", stderr);
     let (ok, _, stderr) = run_koto(tmp.path(), &["session", "cleanup", "parent.alpha"]);
     assert!(ok, "removing alpha failed: {}", stderr);
 
@@ -689,4 +693,269 @@ fn a_log_holding_the_new_events_reads_in_the_reader_crate() {
     let (ok, status, stderr) = run_koto(tmp.path(), &["status", "parent"]);
     assert!(ok, "status failed: {}", stderr);
     assert_eq!(status["current_state"], "plan");
+}
+
+// --- Step 2: the parent collects its children's results itself ----------
+
+/// The gate's entry for `name`.
+fn gate_entry(output: &serde_json::Value, name: &str) -> serde_json::Value {
+    output["children"]
+        .as_array()
+        .expect("gate children")
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no gate entry for {}: {}", name, output))
+        .clone()
+}
+
+/// Drive one child of the batch to its `done` or `failed` terminal.
+fn finish_child(dir: &Path, name: &str, marker: &str) {
+    let data = format!(r#"{{"marker": "{}"}}"#, marker);
+    let (ok, _, stderr) = run_koto(dir, &["next", name, "--with-data", &data]);
+    assert!(ok, "driving {} failed: {}", name, stderr);
+}
+
+/// The parent's `child_completed` records, as `(task, session_id)`.
+fn completions(dir: &Path) -> Vec<(String, Option<String>)> {
+    events_of_type(dir, "parent", "child_completed")
+        .iter()
+        .map(|e| {
+            (
+                e["payload"]["task_name"].as_str().unwrap().to_string(),
+                e["payload"]["session_id"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// A child's terminal tick writes only its own log: with the parent's state
+/// file read-only the child still finishes cleanly, and the parent's file is
+/// left byte for byte as it was. Once the parent can be written again, its
+/// next advance collects the child and reports its result.
+#[test]
+fn a_child_finishes_without_writing_its_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+
+    let parent_file = state_path(tmp.path(), "parent");
+    let before = std::fs::read(&parent_file).unwrap();
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let output = koto_cmd(tmp.path())
+        .args([
+            "next",
+            "parent.alpha",
+            "--with-data",
+            r#"{"marker": "done"}"#,
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        output.status.success(),
+        "the child's tick failed: {}",
+        stderr
+    );
+    assert!(
+        !stderr.contains("warning"),
+        "the child's tick warned about its parent: {}",
+        stderr
+    );
+    assert_eq!(
+        std::fs::read(&parent_file).unwrap(),
+        before,
+        "the child's tick left the parent's file as it was"
+    );
+
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert_eq!(
+        completions(tmp.path()),
+        vec![(
+            "alpha".to_string(),
+            Some(header_session_id(tmp.path(), "parent.alpha"))
+        )],
+        "the parent recorded alpha under its registered id"
+    );
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let alpha = gate_entry(&gate_output(&backend), "parent.alpha");
+    assert_eq!(alpha["outcome"], "success", "{}", alpha);
+    assert_eq!(alpha["result"]["status"], "success", "{}", alpha);
+}
+
+/// Of a batch of three, two finish and the parent collects them; one of the
+/// two is then removed. The gate still reports both results, from the
+/// parent's own records, and the third child running.
+#[test]
+fn a_collected_child_removed_afterwards_keeps_its_result() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    finish_child(tmp.path(), "parent.alpha", "done");
+    finish_child(tmp.path(), "parent.beta", "fail");
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    let (ok, _, stderr) = run_koto(tmp.path(), &["session", "cleanup", "parent.alpha"]);
+    assert!(ok, "removing alpha failed: {}", stderr);
+    assert!(!state_path(tmp.path(), "parent.alpha").exists());
+
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the later advance failed: {}", stderr);
+    assert!(
+        !state_path(tmp.path(), "parent.alpha").exists(),
+        "a collected child is not spawned again"
+    );
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let output = gate_output(&backend);
+    let alpha = gate_entry(&output, "parent.alpha");
+    assert_eq!(alpha["outcome"], "success", "{}", alpha);
+    assert_eq!(alpha["result"]["status"], "success", "{}", alpha);
+    assert!(alpha.get("child_missing").is_none(), "{}", alpha);
+    let beta = gate_entry(&output, "parent.beta");
+    assert_eq!(beta["outcome"], "failure", "{}", beta);
+    assert_eq!(beta["result"]["status"], "failure", "{}", beta);
+    let gamma = gate_entry(&output, "parent.gamma");
+    assert_eq!(gamma["state"], "work", "{}", gamma);
+    assert_eq!(gamma["outcome"], "pending", "{}", gamma);
+    assert_eq!(output["success"], 1);
+    assert_eq!(output["failed"], 1);
+    assert_eq!(output["pending"], 1);
+}
+
+/// A registered child whose name now holds a session with another id, or no
+/// session at all, is reported missing: it stays outstanding, the batch
+/// needs attention, and the scheduler doesn't create it again.
+#[test]
+fn a_missing_child_is_reported_and_not_respawned() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+
+    // beta's name now holds another session.
+    let beta = state_path(tmp.path(), "parent.beta");
+    let mut lines: Vec<serde_json::Value> = std::fs::read_to_string(&beta)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    lines[0]["session_id"] = serde_json::json!("a-different-session");
+    let text: String = lines
+        .iter()
+        .map(|v| format!("{}\n", serde_json::to_string(v).unwrap()))
+        .collect();
+    std::fs::write(&beta, &text).unwrap();
+    // gamma's name holds nothing.
+    std::fs::remove_dir_all(sessions_base(tmp.path()).join("parent.gamma")).unwrap();
+    let registrations = events_of_type(tmp.path(), "parent", "child_registered").len();
+
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert!(
+        !state_path(tmp.path(), "parent.gamma").exists(),
+        "a missing child is not spawned again"
+    );
+    assert_eq!(std::fs::read_to_string(&beta).unwrap(), text);
+    assert_eq!(
+        events_of_type(tmp.path(), "parent", "child_registered").len(),
+        registrations,
+        "nothing was registered again"
+    );
+    assert!(completions(tmp.path()).is_empty());
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let output = gate_output(&backend);
+    let outstanding: Vec<&str> = output["outstanding"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for name in ["parent.beta", "parent.gamma"] {
+        let entry = gate_entry(&output, name);
+        assert_eq!(entry["child_missing"], true, "{}", entry);
+        assert_eq!(entry["outcome"], "pending", "{}", entry);
+        assert!(outstanding.contains(&name), "{} outstanding", name);
+    }
+    assert!(gate_entry(&output, "parent.alpha")
+        .get("child_missing")
+        .is_none());
+    assert_eq!(output["needs_attention"], true);
+    assert_eq!(output["all_complete"], false);
+}
+
+/// A child that exists but can't be read is reported pending and
+/// unreadable, and the next advance reads it again.
+#[test]
+fn an_unreadable_child_is_pending_and_read_again() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    let alpha = state_path(tmp.path(), "parent.alpha");
+    let good = std::fs::read_to_string(&alpha).unwrap();
+    std::fs::write(&alpha, "not a state file\n").unwrap();
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let output = gate_output(&backend);
+    let entry = gate_entry(&output, "parent.alpha");
+    assert_eq!(entry["unreadable"], true, "{}", entry);
+    assert_eq!(entry["outcome"], "pending", "{}", entry);
+    assert!(entry.get("child_missing").is_none(), "{}", entry);
+    assert_eq!(output["needs_attention"], true);
+
+    std::fs::write(&alpha, good).unwrap();
+    finish_child(tmp.path(), "parent.alpha", "done");
+    backend.reset();
+    let output = gate_output(&backend);
+    assert!(
+        backend
+            .calls()
+            .contains(&Call::ReadEvents("parent.alpha".to_string())),
+        "alpha is read again: {:?}",
+        backend.calls()
+    );
+    let entry = gate_entry(&output, "parent.alpha");
+    assert!(entry.get("unreadable").is_none(), "{}", entry);
+    assert_eq!(entry["outcome"], "success", "{}", entry);
+}
+
+/// Once the parent has collected a child, no later advance reads it: not
+/// the collection, the scheduler or the gate.
+#[test]
+fn a_collected_child_is_not_read_again() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    finish_child(tmp.path(), "parent.alpha", "done");
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert_eq!(completions(tmp.path()).len(), 1);
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let (_, events) = backend.read_events("parent").unwrap();
+    let template = parent_template(&events);
+    backend.reset();
+    let collection = koto::cli::child_list::collect(&backend, "parent", &events, || Some(()));
+    assert!(collection.completions.is_empty());
+    koto::cli::batch::run_batch_scheduler(&backend, &template, "plan", "parent", &events)
+        .expect("scheduler run");
+    let output = koto::cli::batch::build_children_complete_output_with(
+        &backend,
+        "parent",
+        &events,
+        &template,
+        "plan",
+        None,
+        Some(collection.reads),
+    )
+    .1;
+    let calls = backend.calls();
+    assert!(
+        !calls.contains(&Call::ReadEvents("parent.alpha".to_string())),
+        "a collected child is not read: {:?}",
+        calls
+    );
+    assert!(calls.contains(&Call::ReadEvents("parent.beta".to_string())));
+    assert_eq!(backend.list_count(), 0);
+    let alpha = gate_entry(&output, "parent.alpha");
+    assert_eq!(alpha["outcome"], "success", "{}", alpha);
+    assert_eq!(alpha["result"]["status"], "success", "{}", alpha);
 }

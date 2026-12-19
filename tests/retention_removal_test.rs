@@ -652,10 +652,11 @@ fn a_finished_parent_is_kept_and_lists_its_terminal_children() {
     env.add_key("a", "notes/a", "a's notes");
     env.child("b", "a");
     env.child("c", "a");
-    // b finishes and is kept: it has lineage to a. Its completion reaches a.
-    let v = env.step(&["b"], Some("a"), &[], || env.tick("b", false));
+    // b finishes and is kept: it has lineage to a. It writes nothing to
+    // a's log, which the step checks byte for byte.
+    let v = env.step(&["b"], None, &[], || env.tick("b", false));
     assert_eq!(retention(&v), (true, Some("hierarchy".to_string())));
-    assert!(env
+    assert!(!env
         .events_text("a")
         .iter()
         .any(|e| e.contains("child_completed")));
@@ -708,7 +709,7 @@ fn finished_child(no_request_store: bool) {
         env.remove_request_store();
     }
 
-    let v = env.step(&["b"], Some("x"), &[], || env.tick("b", false));
+    let v = env.step(&["b"], None, &[], || env.tick("b", false));
     assert_eq!(retention(&v), (true, Some("hierarchy".to_string())));
     // x's terminal step, where the parent sweep runs. With --no-cleanup, as
     // the workspace prune below expects of its root: the edge comes first,
@@ -725,8 +726,8 @@ fn finished_child(no_request_store: bool) {
             .contains("dispatched-by link names a"),
         "the sweep listing names a: {v:#}"
     );
-    // The completion still reached x.
-    assert!(env
+    // b wrote nothing to x's log.
+    assert!(!env
         .events_text("x")
         .iter()
         .any(|e| e.contains("child_completed")));

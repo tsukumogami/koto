@@ -5487,33 +5487,6 @@ fn state_is_batch_scoped(compiled: &CompiledTemplate, state_name: &str, _events:
     crate::cli::batch::state_has_materialize_children(compiled, state_name)
 }
 
-/// Result of the [`append_child_completed_to_parent`] notification
-/// attempt. Drives whether the caller may proceed with
-/// `backend.cleanup(child)` or must defer cleanup so the parent can
-/// still observe the child on disk.
-///
-/// Two "proceed" outcomes collapse to the same caller behavior
-/// (cleanup is safe) but carry different semantic meanings:
-/// * [`ChildCompletedAppend::NoParent`] — the child has no parent
-///   workflow (standalone session) or the parent was already
-///   cleaned up in the same tick. Cleanup must proceed so
-///   non-batch terminal children don't leak.
-/// * [`ChildCompletedAppend::Notified`] — the event was durably
-///   appended; the gate will be able to synthesise a snapshot on
-///   the next parent tick.
-/// * [`ChildCompletedAppend::AppendFailed`] — we found a parent
-///   but the append failed (disk full, permission change, flock
-///   contention bubble-up). The caller MUST skip cleanup so the
-///   next parent tick can classify the child from its on-disk
-///   state. Without this, the gate would lose visibility of the
-///   terminal child entirely.
-#[cfg(unix)]
-enum ChildCompletedAppend {
-    NoParent,
-    Notified,
-    AppendFailed,
-}
-
 /// Project a final state's compiled template flags into the
 /// [`TerminalOutcome`] classification.
 ///
@@ -5746,88 +5719,6 @@ fn terminal_record(
     }
 }
 
-/// Issue #134: append a `ChildCompleted` event to the parent's log.
-///
-/// Called from [`finish_terminal_tick`] on a child's arrival at a terminal,
-/// whether or not the session is then kept, and again on a later tick that
-/// removes a session it did not just land in. The return value tells the
-/// caller whether cleanup is safe:
-///
-/// * [`ChildCompletedAppend::NoParent`] — no parent to notify (standalone
-///   child, or the parent was already cleaned up). Cleanup proceeds.
-/// * [`ChildCompletedAppend::Notified`] — event durably appended.
-///   Cleanup proceeds.
-/// * [`ChildCompletedAppend::AppendFailed`] — parent exists but the
-///   append failed. Caller MUST skip cleanup so the next parent tick
-///   can classify the child from its on-disk state. A warning is
-///   logged here; the caller does not re-log.
-///
-/// The event projects the outcome classification (`Success`, `Failure`,
-/// `Skipped`) from the child's compiled template flags on the final
-/// state. The `children-complete` gate evaluator replays these events
-/// to recover per-task outcomes after cleanup has removed the child's
-/// state file from disk.
-#[cfg(unix)]
-fn append_child_completed_to_parent(
-    backend: &dyn SessionBackend,
-    child_name: &str,
-    child_header: &crate::engine::types::StateFileHeader,
-    compiled: &CompiledTemplate,
-    final_state: &str,
-    result: &WorkflowResult,
-    failure_reason: Option<&str>,
-) -> ChildCompletedAppend {
-    let parent_name = match child_header.parent_workflow.as_deref() {
-        Some(p) => p,
-        None => return ChildCompletedAppend::NoParent,
-    };
-    // Parent cleanup may have already removed the parent session (e.g.
-    // if the parent transitioned to terminal in the same tick). A
-    // missing parent is not an error; cleanup of the child proceeds.
-    if !backend.exists(parent_name) {
-        return ChildCompletedAppend::NoParent;
-    }
-
-    // Project the final state's template flags into the outcome enum.
-    let outcome = project_terminal_outcome(compiled, final_state);
-
-    // Derive the short task name — the piece after `<parent>.`.
-    let prefix = format!("{}.", parent_name);
-    let task_name = if let Some(rest) = child_name.strip_prefix(&prefix) {
-        rest.to_string()
-    } else {
-        // Non-composed child (e.g., legacy `koto init --parent` without
-        // a batch hook). Fall back to the raw session id.
-        child_name.to_string()
-    };
-
-    // Carry a copy of the auto-promoted result on the parent's log so
-    // the converge gate can read it after the child session is
-    // auto-cleaned (DESIGN-request-store-converge.md Decision 3). The
-    // envelope is resolved once, through [`terminal_record`], and shared
-    // with the child-log append and the leg promotion.
-    let payload = EventPayload::ChildCompleted {
-        child_name: child_name.to_string(),
-        task_name,
-        outcome,
-        final_state: final_state.to_string(),
-        result: Some(result.clone()),
-        failure_reason: failure_reason.map(str::to_string),
-        session_id: Some(child_header.session_id.clone()),
-    };
-    match backend.append_event(parent_name, &payload, &now_iso8601()) {
-        Ok(_) => ChildCompletedAppend::Notified,
-        Err(e) => {
-            eprintln!(
-                "warning: failed to notify parent of child completion; \
-                 deferring child cleanup so the parent can still observe it: {}",
-                e
-            );
-            ChildCompletedAppend::AppendFailed
-        }
-    }
-}
-
 /// Issue 8: append a workspace-wide terminal-index entry for `session_id`,
 /// once per arrival at a terminal, whether or not the session is then kept.
 ///
@@ -5894,26 +5785,29 @@ fn append_terminal_index_for_session(
 ///    child's own log, once per arrival at the terminal.
 /// 3. **Promote** the envelope onto the bound leg's request log.
 /// 4. Write the terminal-index entry carrying the done-bit from 2.
-/// 5. Append `ChildCompleted`, carrying copies of both, to the parent's log.
-/// 6. Remove the session, unless `retention` keeps it.
+/// 5. Remove the session, unless `retention` keeps it.
 ///
 /// Step 3 sits before 4 because a crash after the index write would
-/// leave a permanently-skipped session with a forever-open leg, and
-/// before 5 because the coordinator's own directive is the canonical
-/// result read, so the request view must not lag it.
+/// leave a permanently-skipped session with a forever-open leg.
+///
+/// The tick writes nothing to a parent. A batch parent collects the
+/// child's result itself, from the child's own log, on its next advance
+/// (DESIGN-parent-child-list.md, Decision 2), so a parent that can't be
+/// written never costs the child its tick, and the child's removal waits on
+/// nothing the parent does.
 ///
 /// **Why this is a function and not two copies.** There are two terminal
 /// write sites in [`handle_next`] — the advance-loop completion path and
 /// the `koto next --to <terminal>` directed-transition path — and the
 /// sequence is identical on both. Adding promotion to only one of them
 /// would mean a directed transition to a terminal state writes the
-/// child's result, the index entry and the parent event, then deletes
-/// the session while the leg stays open forever.
+/// child's result and the index entry, then deletes the session while the
+/// leg stays open forever.
 ///
 /// **Delivery is keyed on the arrival, not on cleanup.** An
 /// already-terminal session ticked again returns immediately from the
 /// advance loop, so this block runs on every tick of a parked session.
-/// Steps 2, 4 and 5 therefore run once per *arrival* at the terminal:
+/// Steps 2 and 4 therefore run once per *arrival* at the terminal:
 /// [`terminal_record`] reports `already_recorded` when the child's own
 /// log already holds a `request_store.result` for the current stay, and a
 /// repeat tick then writes nothing. Step 2 records for every terminal,
@@ -5921,22 +5815,10 @@ fn append_terminal_index_for_session(
 /// because that record is what makes the next tick see the arrival as
 /// delivered. Promotion is gated on the leg having no result yet, which
 /// makes a repeat tick a silent no-op there too. `retention` decides only
-/// step 6, whether the session stays on disk: a failure terminal is always
+/// step 5, whether the session stays on disk: a failure terminal is always
 /// kept, a session with a link or lineage is kept with its hierarchy, and
 /// `--no-cleanup` keeps any other. Keeping a session never withholds its
 /// result from the parent or the leg (koto issue 240).
-///
-/// A tick that is not an arrival and will remove the session re-sends
-/// step 5 before it tries to. That is a tick after
-/// removal was deferred (a failed parent append or a retryable promotion
-/// failure), and the first flagless tick of a terminal an earlier tick
-/// kept with `--no-cleanup`. A removed child therefore always left its
-/// `ChildCompleted` behind; a duplicate is harmless, because the converge
-/// keeps the latest event per task and prefers an on-disk child. A tick
-/// that is not an arrival and keeps the session re-sends step 5 only when
-/// the parent holds no notice for the current arrival
-/// ([`parent_lacks_notice`]): a child has lineage, so it is never removed at
-/// a tick, and a notice whose append failed would otherwise never arrive.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn finish_terminal_tick(
@@ -5987,10 +5869,7 @@ fn finish_terminal_tick(
         None => false,
     };
 
-    // Steps 4 and 5, once per arrival, whether or not the session is kept.
-    // The parent notice is also re-sent on a removal tick that is not an
-    // arrival (see the doc comment).
-    let mut defer_for_parent = false;
+    // Step 4, once per arrival, whether or not the session is kept.
     if arrival {
         // The run journal's `terminal` record, once per arrival and before
         // any cleanup below, so it survives the session's removal.
@@ -6002,37 +5881,21 @@ fn finish_terminal_tick(
             .unwrap_or_default();
         append_terminal_index_for_session(backend, name, &post_events, has_result);
     }
-    // A kept session's repeat tick re-sends only a notice its parent lacks:
-    // the arrival's append failed, and since a child with lineage is kept,
-    // no removal tick will ever re-send it.
-    if arrival || remove || parent_lacks_notice(backend, name, header) {
-        let append_result = append_child_completed_to_parent(
-            backend,
-            name,
-            header,
-            compiled,
-            final_state,
-            result,
-            failure_reason,
-        );
-        defer_for_parent = matches!(append_result, ChildCompletedAppend::AppendFailed);
-    }
-
-    // Once per arrival, after the parent's notice: ring every session whose
+    // Once per arrival: ring every session whose
     // wait still names this one (DESIGN-declared-waits.md, Decision 5). A
     // ring never fails the tick.
     if arrival {
         wait::ring_waiters(backend, context_store, name);
     }
 
-    // The terminal record and the parent's notice are journaled. Send the
+    // The terminal record is journaled. Send the
     // queued session records now, while the session directory still
     // exists: what follows may remove it, and a record dropped after that
     // would have nowhere of its own to be counted.
     crate::telemetry::flush();
 
-    // Step 6.
-    if !remove || defer_for_parent || defer_for_promotion {
+    // Step 5.
+    if !remove || defer_for_promotion {
         print(None);
         return;
     }
@@ -6129,45 +5992,6 @@ fn retained_instead(printed: &str, reason: next_types::RetentionReason) -> Strin
         serde_json::Value::from(reason.as_str())
     );
     printed.replacen(REMOVED, &kept, 1)
-}
-
-/// Whether `name`'s parent holds no `ChildCompleted` for the session's
-/// current arrival at its terminal: none naming it at or after the child's
-/// latest `request_store.result`, which the arrival tick records just before
-/// it notifies the parent. Only a parent read cleanly and found without the
-/// notice answers `true`; anything unreadable, or a session with no parent
-/// or no recorded result, answers `false` and so writes nothing.
-#[cfg(unix)]
-fn parent_lacks_notice(
-    backend: &dyn SessionBackend,
-    name: &str,
-    header: &crate::engine::types::StateFileHeader,
-) -> bool {
-    use crate::engine::wake::parse_rfc3339_millis;
-    let Some(parent) = header.parent_workflow.as_deref() else {
-        return false;
-    };
-    if !backend.exists(parent) {
-        return false;
-    }
-    let Ok((_, own)) = backend.read_events(name) else {
-        return false;
-    };
-    let Some(recorded) = own
-        .iter()
-        .rev()
-        .find(|e| matches!(e.payload, EventPayload::RequestStoreResult { .. }))
-        .and_then(|e| parse_rfc3339_millis(&e.timestamp))
-    else {
-        return false;
-    };
-    let Ok((_, parent_events)) = backend.read_events(parent) else {
-        return false;
-    };
-    !parent_events.iter().any(|e| {
-        matches!(&e.payload, EventPayload::ChildCompleted { child_name, .. } if child_name == name)
-            && parse_rfc3339_millis(&e.timestamp).is_none_or(|at| at >= recorded)
-    })
 }
 
 /// Write the finished record of a session koto is about to remove, beside
@@ -11619,13 +11443,55 @@ fn evaluate_children_complete(
     // The gate is non-passing (GateBlocked) while any child is still
     // running OR any non-skipped child's result has not landed
     // (DESIGN-request-store-converge.md Decision 4).
-    let (converge_passes, output) = crate::cli::batch::build_children_complete_output(
+    // The parent collects its finished children before the gate reads them
+    // (DESIGN-parent-child-list.md, Decision 2): each registered, uncollected
+    // child is read by name, and a finished one gets the parent's own
+    // `child_completed`. The log is read afresh because this evaluator runs
+    // once per state an advance reaches, and an earlier run may have
+    // collected already.
+    let fresh_log;
+    let collected_log;
+    let mut parent_events = parent_events;
+    let mut reads = None;
+    if crate::cli::child_list::uses_child_list(parent_events) {
+        if let Ok((_, fresh)) = backend.read_events(workflow_name) {
+            fresh_log = fresh;
+            parent_events = &fresh_log;
+        }
+        // A batching state's tick already holds the batch lock
+        // (`state_is_batch_scoped`). Any other state takes the parent's lock
+        // only when there is something to record, and when another tick
+        // holds it records nothing this time: the gate reads those children
+        // from their own logs, and a later advance collects them.
+        let holds_batch_lock = template
+            .states
+            .get(current_state)
+            .is_some_and(|s| s.materialize_children.is_some());
+        let collection =
+            crate::cli::child_list::collect(backend, workflow_name, parent_events, || {
+                if holds_batch_lock {
+                    Some(None)
+                } else {
+                    backend.lock_state_file(workflow_name).ok().map(Some)
+                }
+            });
+        if collection.appended {
+            if let Ok((_, fresh)) = backend.read_events(workflow_name) {
+                collected_log = fresh;
+                parent_events = &collected_log;
+            }
+        }
+        reads = Some(collection.reads);
+    }
+
+    let (converge_passes, output) = crate::cli::batch::build_children_complete_output_with(
         backend,
         workflow_name,
         parent_events,
         template,
         current_state,
         gate.name_filter.as_deref(),
+        reads,
     );
 
     // Distinguish the `Error` outcome from the normal `Passed/Failed`

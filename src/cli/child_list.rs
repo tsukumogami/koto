@@ -14,7 +14,7 @@
 //! registrations from [`backfill_if_needed`]: one store listing, then a
 //! `child_list_begun` marker, after which the parent is never listed again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::types::{
     generate_session_id, now_iso8601, ChildListBegun, ChildRegistered, Event, EventPayload,
@@ -197,6 +197,211 @@ pub fn mint_and_register(
         &session_id,
     )?;
     Ok(session_id)
+}
+
+/// Each task's latest registration in the current epoch, with the seq it
+/// was appended at.
+fn latest_registrations(events: &[Event]) -> HashMap<String, (u64, String)> {
+    let epoch = current_epoch(events);
+    let mut latest: HashMap<String, (u64, String)> = HashMap::new();
+    for e in events {
+        if let EventPayload::ChildRegistered(r) = &e.payload {
+            if r.epoch == epoch {
+                latest.insert(r.task_name.clone(), (e.seq, r.session_id.clone()));
+            }
+        }
+    }
+    latest
+}
+
+/// The tasks whose registered child the parent has collected: its log
+/// holds a `child_completed` naming the registered id after the task's
+/// latest registration in the current epoch. A retry that rewinds a child
+/// in place registers the same id again, which puts it back among the
+/// uncollected until the parent collects its new arrival.
+///
+/// A `child_completed` with no id (one an older koto's child wrote) doesn't
+/// count: the parent reads that child once more and collects it itself.
+pub fn collected_tasks(events: &[Event]) -> HashSet<String> {
+    let latest = latest_registrations(events);
+    let mut collected = HashSet::new();
+    for e in events {
+        if let EventPayload::ChildCompleted {
+            task_name,
+            session_id: Some(id),
+            ..
+        } = &e.payload
+        {
+            if let Some((seq, registered)) = latest.get(task_name) {
+                if e.seq > *seq && id == registered {
+                    collected.insert(task_name.clone());
+                }
+            }
+        }
+    }
+    collected
+}
+
+/// The registered children of the current epoch the parent hasn't
+/// collected yet, in registration order. These are the only children an
+/// advance reads.
+pub fn uncollected_children(events: &[Event]) -> Vec<RegisteredChild> {
+    let collected = collected_tasks(events);
+    registered_children(events)
+        .into_iter()
+        .filter(|c| !collected.contains(&c.task_name))
+        .collect()
+}
+
+/// The tasks whose registered child is known to have been created, so that
+/// finding no session at its name means the child went missing rather than
+/// that its spawn never landed.
+///
+/// The parent writes nothing when a spawn lands, so this reads what follows
+/// the registration: a `scheduler_ran` that recorded no spawn error (the
+/// tick that registered the child created it), the backfill marker (a
+/// backfill registers only sessions it found), or a `child_completed` for
+/// the registered id. A registration with none of these after it is one
+/// whose spawn failed or was cut off, and the scheduler retries it with the
+/// same id, as it always has. A child that landed in a tick where another
+/// task's spawn failed counts once a later tick records no error.
+pub fn landed_tasks(events: &[Event]) -> HashSet<String> {
+    let latest = latest_registrations(events);
+    let mut landed = HashSet::new();
+    for e in events {
+        let proves_all = match &e.payload {
+            EventPayload::SchedulerRan { tick_summary, .. } => tick_summary.errored_count == 0,
+            EventPayload::ChildListBegun(_) => true,
+            _ => false,
+        };
+        if proves_all {
+            for (task, (seq, _)) in &latest {
+                if e.seq > *seq {
+                    landed.insert(task.clone());
+                }
+            }
+            continue;
+        }
+        if let EventPayload::ChildCompleted {
+            task_name,
+            session_id: Some(id),
+            ..
+        } = &e.payload
+        {
+            if let Some((seq, registered)) = latest.get(task_name) {
+                if e.seq > *seq && id == registered {
+                    landed.insert(task_name.clone());
+                }
+            }
+        }
+    }
+    landed
+}
+
+/// What one advance's collection found among the uncollected children.
+#[derive(Debug, Default)]
+pub struct Collection {
+    /// The `child_completed` payloads for the children that finished. The
+    /// parent appended them when [`Collection::appended`] is true; otherwise
+    /// they were only read, and the next advance collects them.
+    pub completions: Vec<EventPayload>,
+    /// True when `completions` are in the parent's log.
+    pub appended: bool,
+    /// Every uncollected child read this advance and not collected, with
+    /// what its read found, so the gate doesn't read it a second time.
+    pub reads: Vec<(RegisteredChild, ChildRead)>,
+}
+
+/// The `child_completed` the parent records for a child it read, or `None`
+/// when the child isn't finished: not terminal, or terminal without a
+/// result recorded for its current arrival. A skip marker the scheduler
+/// created already terminal is collected without one; the gate gives it its
+/// skipped result.
+pub fn completion_for(child: &RegisteredChild, child_events: &[Event]) -> Option<EventPayload> {
+    use crate::engine::terminal_result::{
+        recorded_failure_reason_for_current_arrival, recorded_result_for_current_arrival,
+    };
+    use crate::engine::types::TerminalOutcome;
+    let state = crate::engine::persistence::derive_state_from_log(child_events)?;
+    let (terminal, failure, skipped_marker) =
+        crate::cli::batch::child_state_flags(child_events, &state)?;
+    if !terminal {
+        return None;
+    }
+    let result = recorded_result_for_current_arrival(child_events);
+    if result.is_none() && !skipped_marker {
+        return None;
+    }
+    let outcome = if failure {
+        TerminalOutcome::Failure
+    } else if skipped_marker {
+        TerminalOutcome::Skipped
+    } else {
+        TerminalOutcome::Success
+    };
+    Some(EventPayload::ChildCompleted {
+        child_name: child.name.clone(),
+        task_name: child.task_name.clone(),
+        outcome,
+        final_state: state,
+        result,
+        failure_reason: recorded_failure_reason_for_current_arrival(child_events),
+        session_id: Some(child.session_id.clone()),
+    })
+}
+
+/// The parent's collection (DESIGN-parent-child-list.md, Decision 2): read
+/// each registered, uncollected child of the current epoch by name, and for
+/// each finished one build the `child_completed` the parent records. When
+/// any is built, `append_guard` is asked for the right to write: it returns
+/// `None` when the parent's lock is held elsewhere, and then nothing is
+/// appended and the gate reads those children from their own logs this
+/// advance. A failed append is reported the same way, with a warning.
+///
+/// A child that is missing or unreadable is handed back in `reads`; nothing
+/// is recorded for it.
+pub fn collect<G>(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    events: &[Event],
+    append_guard: impl FnOnce() -> Option<G>,
+) -> Collection {
+    let mut out = Collection::default();
+    let mut finished: Vec<(RegisteredChild, ChildRead)> = Vec::new();
+    for child in uncollected_children(events) {
+        let read = read_registered(backend, &child);
+        let completion = match &read {
+            ChildRead::Child(_, child_events) => completion_for(&child, child_events),
+            _ => None,
+        };
+        match completion {
+            Some(c) => {
+                out.completions.push(c);
+                finished.push((child, read));
+            }
+            None => out.reads.push((child, read)),
+        }
+    }
+    if out.completions.is_empty() {
+        return out;
+    }
+    let Some(_guard) = append_guard() else {
+        out.reads.extend(finished);
+        return out;
+    };
+    for payload in &out.completions {
+        if let Err(e) = backend.append_event(parent_name, payload, &now_iso8601()) {
+            eprintln!(
+                "warning: the parent couldn't record a finished child; it reads the \
+                 child again on its next advance: {}",
+                e
+            );
+            out.reads.extend(finished);
+            return out;
+        }
+    }
+    out.appended = true;
+    out
 }
 
 /// The `rewound` event's seq that opened the current epoch, if any.

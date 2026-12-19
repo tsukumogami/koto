@@ -1108,9 +1108,9 @@ impl LineageTree {
 /// reaches this: the call stays as the safety net it always was, for a
 /// child the tick's edge test could not see. A session can have children
 /// when its template declares a `materialize_children` hook, which is how
-/// koto recognises a coordinator, or when its own log holds a
-/// `ChildCompleted` from a child created with `koto init --parent`. A leaf
-/// session, which is most terminal ticks, never lists sessions.
+/// koto recognises a coordinator, when its own log records a child, or when
+/// a session's parent link names it ([`may_have_children`]). A leaf session,
+/// which is most terminal ticks, never lists sessions.
 pub(crate) fn sweep_if_parent(
     backend: &dyn SessionBackend,
     context_store: &dyn crate::session::context::ContextStore,
@@ -1587,12 +1587,15 @@ pub(crate) fn kept_children(
 }
 
 /// Whether `name` can have koto children: its template declares a batch
-/// hook, which is how koto recognises a coordinator, or its own log holds a
-/// `ChildCompleted` from a child created with `koto init --parent`. A leaf
-/// session, which is most terminal ticks, never walks the store's lineage.
-/// A leaf the tick keeps still reads every session's parent link, one small
-/// file per session in this host's store, for a pinned child that names it
-/// ([`kept_children`]).
+/// hook, which is how koto recognises a coordinator; its own log records a
+/// child (a registration, the child-list marker, or a `ChildCompleted` the
+/// parent collected); or a session in this host's store holds a parent link
+/// naming it, which is how a child created with `koto init --parent` that no
+/// log records yet is found. A child writes nothing to its parent's log, so
+/// the link is the only sign of such a child. The link read is one small
+/// file per session, the read a leaf the tick keeps already makes for a
+/// pinned child that names it ([`kept_children`]); a session with neither
+/// sign and no linked child never walks the store's lineage.
 fn may_have_children(
     backend: &dyn SessionBackend,
     name: &str,
@@ -1603,10 +1606,16 @@ fn may_have_children(
         .values()
         .any(|s| s.materialize_children.is_some())
         || backend.read_events(name).is_ok_and(|(_, events)| {
-            events
-                .iter()
-                .any(|e| matches!(e.payload, EventPayload::ChildCompleted { .. }))
+            events.iter().any(|e| {
+                matches!(
+                    e.payload,
+                    EventPayload::ChildCompleted { .. }
+                        | EventPayload::ChildRegistered(_)
+                        | EventPayload::ChildListBegun(_)
+                )
+            })
         })
+        || !children_linked_to(backend, name, &std::iter::once(name).collect()).is_empty()
 }
 
 /// True when `id` is bound to a request leg that is still open, so its

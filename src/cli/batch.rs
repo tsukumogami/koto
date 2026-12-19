@@ -889,7 +889,14 @@ pub fn run_batch_scheduler(
     // tempfiles from the parent's directory and each child's
     // directory. Runs BEFORE classification so the repaired state is
     // what classification observes. See Decision 12 Q7.
-    let submitted_task_names: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
+    // A collected child is finished, so it is never half-initialised, and
+    // the repair doesn't read it.
+    let collected_before_repair = crate::cli::child_list::collected_tasks(events);
+    let submitted_task_names: Vec<&str> = tasks
+        .iter()
+        .map(|t| t.name.as_str())
+        .filter(|n| !collected_before_repair.contains(*n))
+        .collect();
     let kept_half_init =
         repair_half_initialized_children(backend, parent_name, &submitted_task_names);
 
@@ -899,14 +906,17 @@ pub fn run_batch_scheduler(
     let name_to_task: HashMap<&str, &TaskEntry> =
         tasks.iter().map(|t| (t.name.as_str(), t)).collect();
 
-    // Snapshot the existing children: one read_events per registered child
-    // on the child list, or one backend.list() plus one read_events per
-    // child for a log that isn't on it.
-    let mut snapshots =
+    // Snapshot the existing children: one read_events per uncollected
+    // registered child on the child list, or one backend.list() plus one
+    // read_events per child for a log that isn't on it.
+    let (mut snapshots, missing) =
         match snapshot_existing_children(backend, parent_name, events, &name_to_task) {
             Ok(s) => s,
             Err(reason) => return Ok(SchedulerOutcome::Error { reason }),
         };
+    // The tasks the parent has collected: their outcome is in its own log,
+    // and the scheduler doesn't read them again.
+    let collected = crate::cli::child_list::collected_tasks(events);
 
     // Issue #134: augment on-disk snapshots with synthetic entries for
     // children that reached terminal and auto-cleaned. The parent's log
@@ -935,7 +945,11 @@ pub fn run_batch_scheduler(
             Some(t) => *t,
             None => continue,
         };
-        let c = classify_task(task, snapshots.get(*name), &classifications, failure_policy);
+        let c = if missing.contains(task.name.as_str()) {
+            TaskClassification::Running
+        } else {
+            classify_task(task, snapshots.get(*name), &classifications, failure_policy)
+        };
         classifications.insert(task.name.clone(), c);
     }
 
@@ -996,6 +1010,12 @@ pub fn run_batch_scheduler(
             Some(t) => *t,
             None => continue,
         };
+
+        // A missing child is left as it is: the agent resolves it with a
+        // retry or a rewind, never the scheduler with a respawn.
+        if missing.contains(task.name.as_str()) {
+            continue;
+        }
 
         let current_class = classifications
             .get(task.name.as_str())
@@ -1150,6 +1170,13 @@ pub fn run_batch_scheduler(
                 }
                 Err(_) => (None, sticky_coordinators.get(&name).copied(), None),
             }
+        } else if collected.contains(task.name.as_str()) {
+            // Collected: its state is in the parent's own record, and its
+            // role is the one an earlier tick observed.
+            let state = snapshots
+                .get(task.name.as_str())
+                .map(|s| s.current_state.clone());
+            (state, sticky_coordinators.get(&name).copied(), None)
         } else if snapshots.contains_key(task.name.as_str()) {
             match backend.read_events(&name) {
                 Ok((_, evts)) => {
@@ -1608,28 +1635,45 @@ fn augment_snapshots_with_child_completed(
 /// Walk `backend.list()` and return a map from short task name to
 /// [`ChildSnapshot`] for every child of `parent_name` that matches a
 /// submitted task.
+///
+/// On the child list only the uncollected registered children are read; a
+/// collected one is known from the parent's `child_completed`
+/// ([`augment_snapshots_with_child_completed`]). The second map holds the
+/// tasks whose registered child is missing (its name holds no session after
+/// it was created, or another session): the scheduler neither spawns nor
+/// respawns those (DESIGN-parent-child-list.md, Key Interfaces).
+#[allow(clippy::type_complexity)]
 fn snapshot_existing_children(
     backend: &dyn SessionBackend,
     parent_name: &str,
     events: &[Event],
     name_to_task: &HashMap<&str, &TaskEntry>,
-) -> Result<HashMap<String, ChildSnapshot>, String> {
-    if crate::cli::child_list::uses_child_list(events) {
+) -> Result<(HashMap<String, ChildSnapshot>, HashSet<String>), String> {
+    use crate::cli::child_list::{self, ChildRead};
+    if child_list::uses_child_list(events) {
+        let landed = child_list::landed_tasks(events);
         let mut snapshots: HashMap<String, ChildSnapshot> = HashMap::new();
-        for child in crate::cli::child_list::registered_children(events) {
+        let mut missing: HashSet<String> = HashSet::new();
+        for child in child_list::uncollected_children(events) {
             if !name_to_task.contains_key(child.task_name.as_str()) {
                 continue;
             }
-            let crate::cli::child_list::ChildRead::Child(_, child_events) =
-                crate::cli::child_list::read_registered(backend, &child)
-            else {
-                continue;
-            };
-            if let Some(snapshot) = child_snapshot_from_events(&child_events) {
-                snapshots.insert(child.task_name, snapshot);
+            match child_list::read_registered(backend, &child) {
+                ChildRead::Child(_, child_events) => {
+                    if let Some(snapshot) = child_snapshot_from_events(&child_events) {
+                        snapshots.insert(child.task_name, snapshot);
+                    }
+                }
+                ChildRead::OtherSession => {
+                    missing.insert(child.task_name);
+                }
+                ChildRead::Absent if landed.contains(&child.task_name) => {
+                    missing.insert(child.task_name);
+                }
+                ChildRead::Absent | ChildRead::Unreadable(_) => {}
             }
         }
-        return Ok(snapshots);
+        return Ok((snapshots, missing));
     }
     let sessions = backend
         .list()
@@ -1655,7 +1699,7 @@ fn snapshot_existing_children(
             snapshots.insert(task_name, snapshot);
         }
     }
-    Ok(snapshots)
+    Ok((snapshots, HashSet::new()))
 }
 
 /// The scheduler's snapshot of one child from its own log, or `None` when
@@ -2427,42 +2471,86 @@ impl BatchFinalView {
 /// name, and its events, `None` when it exists but couldn't be read.
 type GateCandidate = (String, String, Option<Vec<Event>>);
 
+/// What the collection read of each uncollected child, handed to the gate.
+pub type ChildReads = Vec<(
+    crate::cli::child_list::RegisteredChild,
+    crate::cli::child_list::ChildRead,
+)>;
+
+/// What the `children-complete` gate read of a parent's children.
+#[derive(Default)]
+struct GateCandidates {
+    /// The children read, as [`GateCandidate`]s.
+    read: Vec<GateCandidate>,
+    /// Registered children whose name holds no session, or a session with
+    /// another id: `(task name, registered name)`.
+    missing: Vec<(String, String)>,
+    /// The names of registered children that exist and couldn't be read.
+    unreadable: HashSet<String>,
+}
+
 /// The children the `children-complete` gate reads.
 ///
-/// A parent whose state runs a batch hook and whose log holds the child list
-/// reads its registered children of the current epoch by name, and keeps
-/// only those whose header carries the registered id
-/// (DESIGN-parent-child-list.md). Any other parent lists the store and keeps
-/// each session whose header names it.
+/// A parent whose log holds the child list reads only its registered,
+/// uncollected children of the current epoch, by name, and keeps only those
+/// whose header carries the registered id (DESIGN-parent-child-list.md). A
+/// collected child is known from the parent's own `child_completed` and is
+/// not read. `reads` hands over what the advance's collection already read,
+/// so no child is read twice in one advance. Any other parent lists the
+/// store and keeps each session whose header names it.
 fn gate_child_candidates(
     backend: &dyn SessionBackend,
     parent_name: &str,
     events: &[Event],
-    has_hook: bool,
     name_filter: Option<&str>,
-) -> anyhow::Result<Vec<GateCandidate>> {
+    reads: Option<ChildReads>,
+) -> anyhow::Result<GateCandidates> {
+    use crate::cli::child_list::{self, ChildRead};
     let passes_filter = |id: &str| name_filter.is_none_or(|f| id.starts_with(f));
-    if has_hook && crate::cli::child_list::uses_child_list(events) {
-        let mut out = Vec::new();
-        for child in crate::cli::child_list::registered_children(events) {
+    if child_list::uses_child_list(events) {
+        let reads = match reads {
+            Some(r) => r,
+            None => child_list::uncollected_children(events)
+                .into_iter()
+                .filter(|c| passes_filter(&c.name))
+                .map(|c| {
+                    let read = child_list::read_registered(backend, &c);
+                    (c, read)
+                })
+                .collect(),
+        };
+        let landed = child_list::landed_tasks(events);
+        let mut out = GateCandidates::default();
+        for (child, read) in reads {
             if !passes_filter(&child.name) {
                 continue;
             }
-            match crate::cli::child_list::read_registered(backend, &child) {
-                crate::cli::child_list::ChildRead::Child(_, child_events) => {
-                    out.push((child.name, child.task_name, Some(child_events)));
+            match read {
+                ChildRead::Child(_, child_events) => {
+                    out.read
+                        .push((child.name, child.task_name, Some(child_events)));
                 }
-                crate::cli::child_list::ChildRead::Unreadable(_) => {
-                    out.push((child.name, child.task_name, None));
+                ChildRead::Unreadable(_) => {
+                    out.unreadable.insert(child.name.clone());
+                    out.read.push((child.name, child.task_name, None));
                 }
-                crate::cli::child_list::ChildRead::Absent
-                | crate::cli::child_list::ChildRead::OtherSession => {}
+                // The name holds another session: whatever it is, it isn't
+                // this child, and the child can't be created there.
+                ChildRead::OtherSession => out.missing.push((child.task_name, child.name)),
+                // No session at the name: missing once the child is known to
+                // have been created, otherwise a spawn that never landed,
+                // which the scheduler retries.
+                ChildRead::Absent => {
+                    if landed.contains(&child.task_name) {
+                        out.missing.push((child.task_name, child.name));
+                    }
+                }
             }
         }
         return Ok(out);
     }
     let child_prefix = format!("{}.", parent_name);
-    let mut out = Vec::new();
+    let mut out = GateCandidates::default();
     for info in backend.list()? {
         if info.parent_workflow.as_deref() != Some(parent_name) {
             continue;
@@ -2475,7 +2563,7 @@ fn gate_child_candidates(
             None => info.id.clone(),
         };
         let read = backend.read_events(&info.id).ok().map(|(_, ev)| ev);
-        out.push((info.id, task_name, read));
+        out.read.push((info.id, task_name, read));
     }
     Ok(out)
 }
@@ -2499,6 +2587,31 @@ pub fn build_children_complete_output(
     template: &CompiledTemplate,
     current_state: &str,
     name_filter: Option<&str>,
+) -> (bool, serde_json::Value) {
+    build_children_complete_output_with(
+        backend,
+        parent_name,
+        events,
+        template,
+        current_state,
+        name_filter,
+        None,
+    )
+}
+
+/// [`build_children_complete_output`], given the reads the advance's
+/// collection already made of the parent's uncollected children
+/// ([`crate::cli::child_list::collect`]), so the gate reads none of them
+/// again. `None` reads them here.
+#[allow(clippy::too_many_arguments)]
+pub fn build_children_complete_output_with(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    events: &[Event],
+    template: &CompiledTemplate,
+    current_state: &str,
+    name_filter: Option<&str>,
+    reads: Option<ChildReads>,
 ) -> (bool, serde_json::Value) {
     // Resolve the materialize_children hook for the current state, if any.
     let hook_opt: Option<&MaterializeChildrenSpec> = template
@@ -2552,13 +2665,11 @@ pub fn build_children_complete_output(
     // reads its registered children of the current epoch by name, each
     // checked against its registered id (DESIGN-parent-child-list.md); any
     // other parent keeps the header scan of the whole store.
-    let candidates: Vec<GateCandidate> = match gate_child_candidates(
-        backend,
-        parent_name,
-        events,
-        hook_opt.is_some(),
-        name_filter,
-    ) {
+    let GateCandidates {
+        read: candidates,
+        missing,
+        unreadable,
+    } = match gate_child_candidates(backend, parent_name, events, name_filter, reads) {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -2692,11 +2803,7 @@ pub fn build_children_complete_output(
     let mut failure_reason_by_child: HashMap<String, String> = HashMap::new();
     // On the child list, a record naming a child id other than the task's
     // registered one belongs to a child the parent has since replaced.
-    let current_ids = if hook_opt.is_some() {
-        crate::cli::child_list::registered_ids(events)
-    } else {
-        HashMap::new()
-    };
+    let current_ids = crate::cli::child_list::registered_ids(events);
     for ev in events {
         // Skip events from superseded epochs.
         if let Some(boundary) = epoch_boundary {
@@ -2776,6 +2883,32 @@ pub fn build_children_complete_output(
         );
     }
 
+    // A registered child that is missing stays in the batch as a pending
+    // child, so it is not spawned again and the gate doesn't pass over it;
+    // its entry says it is missing. A record of its result in the parent's
+    // log (an older koto's child wrote one) answers for it instead.
+    let mut missing_names: HashSet<String> = HashSet::new();
+    for (task_name, name) in missing {
+        if on_disk.contains_key(&task_name) {
+            continue;
+        }
+        task_to_session_id
+            .entry(task_name.clone())
+            .or_insert_with(|| name.clone());
+        missing_names.insert(name);
+        on_disk_order.push(task_name.clone());
+        on_disk.insert(
+            task_name,
+            ChildSnapshot {
+                current_state: String::new(),
+                terminal: false,
+                failure: false,
+                skipped_marker: false,
+                spawn_entry: None,
+            },
+        );
+    }
+
     // If we have a task list, classify each task in topological order
     // and build per-task entries. Otherwise, fall back to the on-disk
     // enumeration.
@@ -2832,7 +2965,10 @@ pub fn build_children_complete_output(
     let any_failed = failed > 0;
     let any_skipped = skipped > 0;
     let any_spawn_failed = spawn_failed_count > 0;
-    let needs_attention = any_failed || any_skipped || any_spawn_failed;
+    let any_missing = entries.iter().any(|e| missing_names.contains(&e.name));
+    let any_unreadable = entries.iter().any(|e| unreadable.contains(&e.name));
+    let needs_attention =
+        any_failed || any_skipped || any_spawn_failed || any_missing || any_unreadable;
 
     // Inline each child's auto-promoted result with a dual-source
     // dereference (DESIGN-request-store-converge.md Decision 3 / 4, AC2).
@@ -2952,7 +3088,21 @@ pub fn build_children_complete_output(
     // directive carries every result inline).
     let converge_passes = all_complete && results_in;
 
-    let children_json: Vec<serde_json::Value> = entries.iter().map(child_entry_to_json).collect();
+    let children_json: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|entry| {
+            let mut json = child_entry_to_json(entry);
+            if let Some(obj) = json.as_object_mut() {
+                if missing_names.contains(&entry.name) {
+                    obj.insert("child_missing".to_string(), serde_json::json!(true));
+                }
+                if unreadable.contains(&entry.name) {
+                    obj.insert("unreadable".to_string(), serde_json::json!(true));
+                }
+            }
+            json
+        })
+        .collect();
 
     (
         converge_passes,

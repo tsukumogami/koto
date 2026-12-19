@@ -7,10 +7,11 @@
 //! no entry in `materialized_children` for that task). The batch gate
 //! therefore reported `completed: 0, all_complete: false` forever.
 //!
-//! The fix appends a `ChildCompleted` event to the PARENT'S log just
-//! before the child's session is cleaned up. The gate evaluator
-//! synthesizes a `ChildSnapshot` from those events for any task not on
-//! disk, recovering the terminal outcome.
+//! The parent's advance collects a finished child into a `ChildCompleted`
+//! event on the PARENT'S log, and the gate evaluator synthesizes a
+//! `ChildSnapshot` from those events for any task not on disk, recovering
+//! the terminal outcome. These tests advance the parent before removing a
+//! child so the parent has collected it.
 
 #![cfg(unix)]
 
@@ -152,12 +153,21 @@ fn drive_child_to_done_with_cleanup(dir: &Path, name: &str) {
         serde_json::json!({"retained": true, "reason": "hierarchy"}),
         "a child is kept with its hierarchy"
     );
+    collect_then_remove(dir, name);
+}
+
+/// Advance the child's parent, which collects the finished child into its
+/// own log, then remove the child's session.
+fn collect_then_remove(dir: &Path, name: &str) {
+    let parent = name.rsplit_once('.').expect("a composed child name").0;
+    let (ok, _, stderr) = run_koto(dir, &["next", parent]);
+    assert!(ok, "advancing {} failed: {}", parent, stderr);
     let (ok, _, stderr) = run_koto(dir, &["session", "cleanup", name]);
     assert!(ok, "session cleanup {} failed: {}", name, stderr);
 }
 
-/// Drive a child to its `failed` terminal WITHOUT `--no-cleanup`, then remove
-/// its session by hand. A failure terminal is always kept (koto issue 240), so
+/// Drive a child to its `failed` terminal WITHOUT `--no-cleanup`, let the
+/// parent collect it, then remove its session by hand. A failure terminal is always kept (koto issue 240), so
 /// the removal these tests need -- a failed child known only from its parent's
 /// `ChildCompleted` record -- is an explicit `koto session cleanup` now.
 fn drive_child_to_fail_then_remove(dir: &Path, name: &str) {
@@ -174,8 +184,7 @@ fn drive_child_to_fail_then_remove(dir: &Path, name: &str) {
         serde_json::json!({"retained": true, "reason": "failure_terminal"}),
         "a failure terminal is kept"
     );
-    let (ok, _, stderr) = run_koto(dir, &["session", "cleanup", name]);
-    assert!(ok, "session cleanup {} failed: {}", name, stderr);
+    collect_then_remove(dir, name);
 }
 
 fn parent_state_path(dir: &Path, name: &str) -> PathBuf {
