@@ -8022,6 +8022,7 @@ fn handle_next(
                         &compiled,
                         current_state,
                         gate,
+                        // `None`: no collection, and no reads to hand on.
                         None,
                     )
                 };
@@ -9012,6 +9013,7 @@ fn handle_next(
                 &compiled_for_children,
                 &current_state_for_children,
                 gate,
+                // `Some`: collect, and leave the reads for the scheduler.
                 Some(collection_reads_for_children),
             )
         };

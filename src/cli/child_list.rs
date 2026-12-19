@@ -781,23 +781,6 @@ pub fn backfill_if_needed(
 /// registered under [`unbatched_task`], as a newer koto registers such a
 /// child, so it keeps its parent and never takes a batch task's slot.
 ///
-/// Whether `id` is `<parent>~<N>.<rest>`, the name an older koto's rewind
-/// moved a child to: `N` one or more ASCII digits and `rest` non-empty.
-/// `koto init` refuses a `~` in a name, so no session made by hand takes
-/// this shape.
-fn is_rewind_branch(parent_name: &str, id: &str) -> bool {
-    let Some(after) = id
-        .strip_prefix(parent_name)
-        .and_then(|rest| rest.strip_prefix('~'))
-    else {
-        return false;
-    };
-    let Some((n, rest)) = after.split_once('.') else {
-        return false;
-    };
-    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty()
-}
-
 /// The caller holds the parent's lock.
 fn backfill(
     backend: &dyn SessionBackend,
@@ -853,6 +836,23 @@ fn backfill(
     });
     backend.append_event(parent_name, &marker, &now_iso8601())?;
     Ok(registered)
+}
+
+/// Whether `id` is `<parent>~<N>.<rest>`, the name an older koto's rewind
+/// moved a child to: `N` one or more ASCII digits and `rest` non-empty.
+/// `koto init` refuses a `~` in a name, so no session made by hand takes
+/// this shape.
+fn is_rewind_branch(parent_name: &str, id: &str) -> bool {
+    let Some(after) = id
+        .strip_prefix(parent_name)
+        .and_then(|rest| rest.strip_prefix('~'))
+    else {
+        return false;
+    };
+    let Some((n, rest)) = after.split_once('.') else {
+        return false;
+    };
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty()
 }
 
 #[cfg(test)]
