@@ -243,7 +243,7 @@ Key assumptions:
 - Two sessions each judging themselves responsible for one item at once is rare. If wrong, the
   loser's cleanup write becomes routine.
 
-#### Chosen: Two dedicated verbs, refused at write time, closing the original finally
+#### Chosen: Two dedicated verbs, refused at write time, closing the original against later session writes
 
 What the requirements call import is the koto verb `inherit`, since `import` is taken. Both commands
 take the question by identity, `<raiser's session id>/<decision id>`, because the child's name may
@@ -293,15 +293,22 @@ chain, so the read rule never rejects what the write check allowed.
 first-written order decides; each command re-judges after writing, a losing dismiss leaves an inert
 moot, and a losing inherit withdraws its own new item.
 
-*Late answers.* An inherit or dismissal in effect closes the original finally. `resolve` stops
-counting a closing entry ordered after it, a verified person answer included, and history shows it
-with `late: true` and the successor or disposition. For an inherited original, `answer` records such
-an answer instead of refusing it; it's never moved into the new item.
+*Late answers.* A verified person answer to the original always counts, wherever it falls in order.
+When an inherit, a dismissal or a plain moot closed the original first, `resolve` puts the person's
+answer in effect, and history shows the session's close as `overtaken` by it. A late session-made
+close never beats a verified answer. An adopted item reads closed through its `adopted_from` link
+once its original holds such an answer, and history shows that as `through_original`. The read
+lives in the reader library, so the removal check's keep rule and every other reader get it.
+Against everything else a session writes, an inherit or dismissal in effect is final: `resolve`
+stops counting a session-made closing entry ordered after it, and history shows that entry with
+`late: true` and the successor or disposition. The answer is never moved into the new item. The
+reason: an owner who answers a child's question from the prompt they already had mustn't have that
+answer ignored and be asked the same thing again in the parent.
 
 Two new verbs put refusals at write time without changing `moot` for its callers, and reuse the
 moot kind so every reader already knows how they close a question. Identity is the only address that
-survives the child (D3). Making an inherit final keeps the original and the new item agreeing on
-where the question lives.
+survives the child (D3). Making an inherit final against later session writes, and reading the new
+item through its original, keeps the original and the new item agreeing on where the question lives.
 
 #### Alternatives Considered
 
@@ -317,8 +324,10 @@ teardown can loop over the per-item verbs.
 afterwards, the owner-ended signal leaves no trace, and the refusal has to name the responsible
 session when the command runs (D2).
 
-**Keep today's precedence for late answers**: rejected because the original would read answered
-while the new item stays open, and a repeated inherit could no longer print the earlier result.
+**Make an inherit or dismissal final against a late person answer too**: rejected because the
+owner's answer to the prompt they already had would be recorded and ignored, and they would be asked
+the same question again in the parent. Reading the adopted item through its original keeps the two
+agreeing without throwing the owner's word away.
 
 ### Decision 3: How the removal check and the ensure command work together
 
@@ -615,8 +624,8 @@ recipient.
 **Ensure.** `src/session/ensure.rs` (new) is `koto session ensure`: owed copies, missing copies,
 redirects, carry-up, the start-copy retry, and `on_unreached`.
 
-**Inherit, dismiss and the read rule.** The verbs live beside `moot` in
-`src/cli/decisions_lifecycle.rs`. The reader crate's `resolve` gains the late-entry rule, and
+**Inherit, dismiss and the read rule.** The verbs live in `src/cli/decisions_handoff.rs`, beside
+`moot`'s `src/cli/decisions_lifecycle.rs`. The reader crate's `resolve` gains the late-entry rule, and
 `lifecycle_rule` reads the owner chain from a copy when the raiser is gone (both in
 `koto-session-reader/src/decisions/questions.rs`).
 `koto-session-reader/src/decisions/mod.rs` adds `koto/children/` and `koto/adopted/` to
@@ -647,10 +656,12 @@ where it requires `--supersede`. It doesn't change.
 - `src/cli/session.rs`: `handle_ensure` beside `handle_needed`, and the carry-first rule in
   `handle_cleanup`.
 - `src/cli/decisions.rs`: `handle_record` (the raise path) surfaces the cap, owed and secret
-  refusals. `handle_answer` records a late answer to an inherited original. `handle_history` prints
-  `late: true` with the successor or disposition. The new `handle_copies` and
+  refusals. `handle_answer` lets a verified person answer through after a session's close. `handle_history` prints
+  `late: true` with the successor or disposition, and `overtaken` and `through_original`. The new `handle_copies` and
   `handle_backfill_copies` also live here.
-- `src/cli/decisions_lifecycle.rs`: `handle_inherit` and `handle_dismiss` beside `handle_moot`.
+- `src/cli/decisions_handoff.rs`: `handle_inherit` and `handle_dismiss`, kept apart from
+  `handle_moot` in `src/cli/decisions_lifecycle.rs` because the four checks, the release read and
+  the frozen history are theirs alone.
 - `src/cli/init_supersede.rs` and `src/cli/session_anchor.rs`, as above.
 
 ### Key Interfaces
@@ -826,8 +837,8 @@ spool, event, publish, and the put after the lock. The command table (Decision 4
 `backfill-copies`, and notes that `inherit` is the verb for importing a child's item, distinct from
 the reserved `koto decisions import <session> <file>`. The lifecycle rules gain the moot fields
 `disposition`, `responsible` and `released`, the escalate fields `adopted_from` and
-`adopted_history`, the late-entry rule after an in-effect inherit or dismissal, and the narrowing of
-person-outranks-session for that case. The list of write-once keys gains `koto/children/` and
+`adopted_history`, the late-entry rule after an in-effect inherit or dismissal, and the rule that a
+verified person answer overtakes any session's close. The list of write-once keys gains `koto/children/` and
 `koto/adopted/`.
 
 ### External dependency
@@ -904,7 +915,8 @@ Proves:
 - Inherit writes the new item and the moot and nothing in the child. Two racing inherits yield one
   item.
 - A non-responsible session or a live raiser is refused, by name.
-- A late answer shows `late: true` and leaves the new item open.
+- A late session-made close shows `late: true`. A verified person answer to the original overtakes an
+  inherit, a dismissal or a moot, and closes the adopted item through its original.
 
 ### Phase 6: The item rule in the check
 

@@ -67,10 +67,23 @@ pub fn is_decision_area_key(key: &str) -> bool {
 /// Whether `key` is one no writer may change or remove through a context
 /// store, koto's own included: a key in a decision area
 /// ([`is_decision_area_key`]), the children area
-/// ([`is_children_area_key`]) or the supersede marker
+/// ([`is_children_area_key`]), the adopted-history area
+/// ([`is_adopted_area_key`]) or the supersede marker
 /// ([`marker::is_marker_key`]), each compared case-insensitively.
 pub fn is_write_once_key(key: &str) -> bool {
-    is_decision_area_key(key) || is_children_area_key(key) || marker::is_marker_key(key)
+    is_decision_area_key(key)
+        || is_children_area_key(key)
+        || is_adopted_area_key(key)
+        || marker::is_marker_key(key)
+}
+
+/// Whether `key` lies in the area an inherit freezes the original's history
+/// in, `koto/adopted/`, compared case-insensitively.
+pub fn is_adopted_area_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    first.eq_ignore_ascii_case("koto") && second.eq_ignore_ascii_case("adopted")
 }
 
 /// Whether `key` lies in the reserved area a child's decision copies land
@@ -191,5 +204,19 @@ mod write_once_tests {
         assert!(!is_write_once_key("koto/links/held-by/a"));
         assert!(!is_write_once_key("koto/childrenx/a"));
         assert!(!is_write_once_key("notes/koto/children/a"));
+    }
+
+    #[test]
+    fn is_write_once_key_covers_adopted_area() {
+        assert!(is_adopted_area_key(
+            "koto/adopted/000000000003/history.json"
+        ));
+        assert!(is_adopted_area_key(
+            "KOTO/Adopted/000000000003/history.json"
+        ));
+        assert!(is_write_once_key("koto/adopted/000000000003/history.json"));
+        assert!(is_write_once_key("Koto/ADOPTED/x"));
+        assert!(!is_write_once_key("koto/adoptedx/a"));
+        assert!(!is_write_once_key("notes/koto/adopted/a"));
     }
 }

@@ -1661,6 +1661,26 @@ pub(crate) fn terminal_session(backend: &dyn SessionBackend, id: &str) -> Option
         .map(|status| status.is_terminal())
 }
 
+/// Where a session's run stands, as the inherit and dismiss verbs judge a
+/// child's release: ended in a terminal state, cancelled, or still at
+/// `state`. `Err` when it can't be read or classified.
+pub(crate) enum RunStand {
+    Terminal,
+    Cancelled,
+    Live(String),
+}
+
+pub(crate) fn run_stand(backend: &dyn SessionBackend, id: &str) -> Result<RunStand, String> {
+    let (header, events) = backend.read_events(id).map_err(|e| e.to_string())?;
+    match derive_terminal_status(&header, &events, &backend.session_dir(id))
+        .map_err(|e| format!("{e:#}"))?
+    {
+        TerminalStatus::Completed => Ok(RunStand::Terminal),
+        TerminalStatus::Abandoned => Ok(RunStand::Cancelled),
+        TerminalStatus::NonTerminal { current_state } => Ok(RunStand::Live(current_state)),
+    }
+}
+
 /// Filter the candidate set to sessions whose terminal status is
 /// non-terminal. Returns a sorted vector for stable operator-facing
 /// output. Errors during inspection are skipped silently -- a session

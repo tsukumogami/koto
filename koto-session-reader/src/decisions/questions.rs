@@ -128,6 +128,10 @@ pub mod reasons {
     /// A need carrying a `need_kind` while raised to something other than
     /// a person: it reads as an `ask`.
     pub const NEED_KIND_NOT_PERSON: &str = "need_kind_not_person";
+    /// A closing entry a session made, ordered after an inherit or a
+    /// dismissal already in effect on its question: it counts toward
+    /// nothing. A verified person's answer is never late.
+    pub const LATE: &str = "late";
 }
 
 /// One lifecycle entry its writer rule refused: the question stays as it
@@ -860,6 +864,30 @@ pub fn gone_question_answer<'i>(
     })
 }
 
+/// The original an adopted item was inherited from: its `adopted_from`
+/// identity, `<decider session id>/<record id>`, split.
+pub fn adopted_from(item: &DecisionBody) -> Option<(&str, &str)> {
+    subject_str(item, "adopted_from")?
+        .split_once('/')
+        .filter(|(sid, id)| !sid.is_empty() && !id.is_empty())
+}
+
+/// The verified person's answer that closes an adopted item through its
+/// original: the person answer in effect on the `adopted_from` question,
+/// wherever this store holds it. An owner who answers the child's question
+/// from the prompt they already had has answered the item the parent
+/// inherited, so every reader treats the adopted item as answered and
+/// nobody asks the owner again. `None` for an item not adopted, or whose
+/// original has no verified person answer.
+pub fn adopted_closed<'i>(
+    index: &'i Index,
+    backend: &dyn QuestionHost,
+    item: &DecisionBody,
+) -> Option<&'i DecisionBody> {
+    let (sid, id) = adopted_from(item)?;
+    person_in_effect(index, backend, sid, id)
+}
+
 /// Whether `by` names `p` in its `basis`.
 fn cites(by: &DecisionBody, p: &DecisionBody) -> bool {
     by.basis
@@ -1068,6 +1096,34 @@ pub struct Resolution<'i> {
     pub in_effect: Option<&'i DecisionBody>,
     /// The lifecycle entries their writer rule refused.
     pub anomalies: Vec<Anomaly<'i>>,
+    /// The earliest counted inherit or dismissal (a `moot` carrying a
+    /// `disposition`). Session-made closing entries ordered after it are
+    /// late ([`reasons::LATE`]). When a verified person's answer is in
+    /// effect instead, this entry was overtaken by it.
+    pub final_close: Option<&'i DecisionBody>,
+    /// The earliest counted close a session made, of any kind: an inherit,
+    /// a dismissal or a plain moot. When a verified person's answer is in
+    /// effect instead, this entry was overtaken by it.
+    pub first_close: Option<&'i DecisionBody>,
+    /// For an adopted item: the verified person answer to its original
+    /// ([`adopted_closed`]), when that is what is in effect. It is aimed at
+    /// the original, not at this item.
+    pub through_original: Option<&'i DecisionBody>,
+}
+
+impl Resolution<'_> {
+    /// The verified person's answer that overtook a session's close: in
+    /// effect while [`Resolution::first_close`] counted too.
+    pub fn overtaken_by(&self) -> Option<&DecisionBody> {
+        let close = self.first_close?;
+        self.in_effect.filter(|e| !same(e, close))
+    }
+}
+
+/// Whether `e` is an inherit or a dismissal: a `moot` carrying a
+/// `disposition`. A plain `koto decisions moot` writes none.
+pub fn is_disposition_moot(e: &DecisionBody) -> bool {
+    e.kind == "moot" && subject_str(e, "disposition").is_some_and(|d| !d.trim().is_empty())
 }
 
 impl Resolution<'_> {
@@ -1159,6 +1215,9 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
             closing: Vec::new(),
             in_effect: None,
             anomalies: Vec::new(),
+            final_close: None,
+            first_close: None,
+            through_original: None,
         };
     };
     let mut closing: Vec<Judged> = distinct(index.answers_of(&question.session.id, &question.id))
@@ -1193,12 +1252,41 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
             });
         }
     }
+    // An inherit or a dismissal in effect closes the question against every
+    // closing entry a session makes after it. It never closes it against a
+    // verified person's answer: the owner's word counts wherever it falls in
+    // order, and overtakes the inherit or dismissal. It is final only when
+    // it is the first session-made close: one ordered after an earlier
+    // counted close (a race the writers' checks lose) closes nothing.
+    let first_close = closing
+        .iter()
+        .filter(|j| j.counted && !j.person)
+        .map(|j| j.entry)
+        .min_by(|a, b| order_key(a).cmp(&order_key(b)));
+    let final_close = closing
+        .iter()
+        .filter(|j| j.counted && !j.person)
+        .map(|j| j.entry)
+        .min_by(|a, b| order_key(a).cmp(&order_key(b)))
+        .filter(|e| is_disposition_moot(e));
+    if let Some(f) = final_close {
+        for j in closing.iter_mut() {
+            if j.counted && !j.person && !same(j.entry, f) && order_key(j.entry) > order_key(f) {
+                j.counted = false;
+                j.reason = Some(reasons::LATE);
+            }
+        }
+    }
     let persons: Vec<&DecisionBody> = closing
         .iter()
         .filter(|j| j.counted && j.person)
         .map(|j| j.entry)
         .collect();
-    let in_effect = person_winner(&persons).or_else(|| {
+    // An adopted item is answered when a verified person answered its
+    // original: that answer stands over any session's close of the item,
+    // as it would on the original itself.
+    let through_original = adopted_closed(index, runs.backend(), question);
+    let in_effect = person_winner(&persons).or(through_original).or_else(|| {
         closing
             .iter()
             .filter(|j| j.counted)
@@ -1211,6 +1299,9 @@ pub fn resolve<'i>(index: &'i Index, runs: &Runs, question: &DecisionBody) -> Re
         closing,
         in_effect,
         anomalies,
+        final_close,
+        first_close,
+        through_original: through_original.filter(|t| in_effect.is_some_and(|e| same(e, t))),
     }
 }
 

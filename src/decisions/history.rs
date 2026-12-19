@@ -182,6 +182,9 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
                 "at",
                 "relayed_by",
                 "source_link",
+                "disposition",
+                "responsible",
+                "released",
             ] {
                 if let Some(v) = questions::subject_str(b, field) {
                     e[field] = json!(v);
@@ -199,6 +202,28 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
             }
         } else if let Some(r) = judged.reason {
             e["reason"] = json!(r);
+        }
+        // A session's close ordered after an inherit or dismissal in effect
+        // is late: it names what closed the question first.
+        if judged.reason == Some(questions::reasons::LATE) {
+            e["late"] = json!(true);
+            if let Some(f) = resolution.final_close {
+                match questions::subject_str(f, "superseded_by") {
+                    Some(s) => e["late_after"] = json!({"successor": s}),
+                    None => {
+                        e["late_after"] =
+                            json!({"disposition": questions::subject_str(f, "disposition")})
+                    }
+                }
+            }
+        }
+        if resolution
+            .first_close
+            .is_some_and(|f| questions::same(f, b))
+        {
+            if let Some(a) = resolution.overtaken_by() {
+                e["overtaken_by"] = json!({"session": a.session.name, "id": a.id});
+            }
         }
         if b.kind == "answer" {
             e["text"] = json!(questions::subject_str(b, "text"));
@@ -379,6 +404,9 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
                 "at",
                 "relayed_by",
                 "source_link",
+                "disposition",
+                "responsible",
+                "released",
             ] {
                 if let Some(v) = questions::subject_str(a, field) {
                     out[field] = json!(v);
@@ -427,7 +455,26 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         "time": q.time,
     });
     questions::add_need_fields(&mut question, q);
+    if let Some(from) = questions::subject_str(q, "adopted_from") {
+        question["adopted_from"] = json!(from);
+        question["adopted_history"] = json!(questions::subject_str(q, "adopted_history"));
+    }
+    // A session's close (an inherit, a dismissal or a plain moot) that a
+    // verified person's answer overtook: the answer is in effect, and this
+    // names what it overtook.
+    let overtaken = resolution.overtaken_by().and_then(|by| {
+        let f = resolution.first_close?;
+        Some(json!({
+            "entry": {"session": f.session.name, "id": f.id, "disposition": questions::subject_str(f, "disposition")},
+            "by": {"session": by.session.name, "id": by.id},
+        }))
+    });
+    let through_original = resolution
+        .through_original
+        .map(|a| json!({"session": a.session.name, "id": a.id, "original": questions::subject_str(q, "adopted_from")}));
     Ok(json!({
+        "overtaken": overtaken,
+        "through_original": through_original,
         "v": FORMAT_VERSION,
         "identity": identity,
         "question": question,
