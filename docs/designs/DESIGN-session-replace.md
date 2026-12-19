@@ -820,7 +820,12 @@ array, so one run shows them all. The ties:
   session whose header names the source as parent, judged by move-aside's
   live-descendant test (read: `move_aside.rs:13-16`). It takes one listing of
   the workspace plus a header read per session, which is fine for a command
-  people run rarely. The same listing finds `dispatched-by` links.
+  people run rarely. The same listing finds `dispatched-by` links. Under
+  the cloud backend a child can run on another host with no copy here, so
+  replace also reads from the bucket each child the source's log registers,
+  and each child those registered, one read each. A child it can't read
+  refuses; one that's gone from the bucket doesn't, as the parent's own
+  reads treat it.
 - **A parent:** the source's header names one.
 - **An open request leg bound to the source** (`leg_keeps`, read:
   `session_prune.rs:486-532`), or an open request the source opened

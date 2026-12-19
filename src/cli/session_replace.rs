@@ -7,7 +7,9 @@
 //! run names them all:
 //!
 //! - `child`: a session below OLD that is running or waits to promote its
-//!   result to a request leg, by move-aside's live-descendant test;
+//!   result to a request leg, by move-aside's live-descendant test; under
+//!   the cloud backend also one OLD's log registers that the bucket shows
+//!   running, on whichever host ([`super::session_replace_children`]);
 //! - `dispatched`: a live session whose `dispatched-by` link names OLD;
 //! - `parent`: OLD's header names a parent;
 //! - `request_leg`: OLD is bound to a request leg still waiting, or opened
@@ -23,8 +25,11 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
+use super::session_replace_children::{held, Held};
 use super::workspace::{DescendantVisitor, LineageTree, WalkLimit};
+use crate::session::cloud::CloudBackend;
 use crate::session::local::LocalBackend;
+use crate::session::replace::cloud::synthetic_prefix;
 use crate::session::replace::local::{other_sessions, Context};
 use crate::session::replace::package::Cut;
 use crate::session::replace::{ReplaceError, ReplaceErrorCode, ReplaceRequest};
@@ -122,13 +127,35 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         execution_dir,
         wait: std::time::Duration::from_secs(args.wait),
     };
-    let check = |cut: &Cut| -> Result<(), ReplaceError> {
+    let check = |cut: &Cut, prefix: Option<&str>| -> Result<(), ReplaceError> {
         // Under the cloud backend the engine reads the migration marker
         // and the import back-references from the listing it makes anyway.
         if cloud.is_none() {
             refuse_if_migrated(backend, local, &req.name)?;
         }
-        let ties = ties(backend, local, &req.name, cut);
+        let mut ties = ties(backend, local, &req.name, cut);
+        if let (Some(cloud), Some(prefix)) = (cloud, prefix) {
+            let children = held(cloud, &child_prefixes(cloud, cut, prefix), &cut.events);
+            // With nothing else in the way, a child that can't be read is a
+            // check that couldn't be made, not a tie to settle.
+            if ties.is_empty()
+                && children
+                    .iter()
+                    .all(|c| matches!(c, Held::Unreadable { .. }))
+            {
+                if let Some(Held::Unreadable { name, why }) = children.first() {
+                    return Err(ReplaceError::new(
+                        ReplaceErrorCode::Unreadable,
+                        format!(
+                            "'{name}' is a child of '{}' and can't be read from the bucket, so \
+                             whether it's still running isn't known; nothing was written: {why}",
+                            req.name
+                        ),
+                    ));
+                }
+            }
+            add_children(&mut ties, children, &req.name);
+        }
         if ties.is_empty() {
             return Ok(());
         }
@@ -189,7 +216,55 @@ fn tie(kind: &str, session: Option<&str>, detail: String) -> Value {
     t
 }
 
-/// Every tie that keeps `name` from standing alone.
+/// The workspace prefixes a child of the source can live under. A child is
+/// placed under the workspace it was spawned from, which the source's own
+/// prefix names until the source is itself a replace's successor, at a prefix
+/// nothing else lives under. Then the sessions it absorbed name it.
+fn child_prefixes(cloud: &CloudBackend, cut: &Cut, source: &str) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let mut add = |prefix: &str| {
+        if !prefixes.iter().any(|p| p == prefix) {
+            prefixes.push(prefix.to_string());
+        }
+    };
+    if source != synthetic_prefix(cut.session_id()) {
+        add(source);
+    }
+    for earlier in cut.typed.absorbed.iter().rev() {
+        let prefix = earlier.store.as_ref().and_then(|s| s.prefix.as_deref());
+        if let Some(prefix) = prefix.filter(|p| *p != synthetic_prefix(&earlier.session_id)) {
+            add(prefix);
+        }
+    }
+    add(cloud.replace_own_prefix());
+    prefixes
+}
+
+/// Add the children the bucket shows holding `name` to `ties`, leaving out
+/// those this host's mirror already showed.
+fn add_children(ties: &mut Vec<Value>, children: Vec<Held>, name: &str) {
+    for child in children {
+        let (child, detail) = match child {
+            Held::Running { name: child, state } => {
+                let detail =
+                    format!("'{child}' runs below '{name}': the bucket has it at '{state}'");
+                (child, detail)
+            }
+            Held::Unreadable { name: child, why } => {
+                let detail = format!("'{child}' is below '{name}' and can't be read: {why}");
+                (child, detail)
+            }
+        };
+        if !ties
+            .iter()
+            .any(|t| t["kind"] == "child" && t["session"] == child.as_str())
+        {
+            ties.push(tie("child", Some(&child), detail));
+        }
+    }
+}
+
+/// Every tie this host can see that keeps `name` from standing alone.
 fn ties(backend: &Backend, local: &LocalBackend, name: &str, cut: &Cut) -> Vec<Value> {
     let mut ties = Vec::new();
     let sessions = local.list().unwrap_or_default();

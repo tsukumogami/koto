@@ -46,6 +46,8 @@ pub(crate) mod session_prune;
 // Unix only, like prune: it takes flocks and swaps two directories in one step.
 #[cfg(unix)]
 pub(crate) mod session_replace;
+#[cfg(unix)]
+mod session_replace_children;
 pub(crate) mod session_reports;
 pub(crate) mod short_retention;
 mod sink_check;

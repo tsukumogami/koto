@@ -75,6 +75,44 @@ Middle.
 Done.
 "#;
 
+/// A parent that spawns one `work.md` child per submitted task.
+const PARENT_TEMPLATE: &str = r#"---
+name: replace-cloud-parent
+version: "1.0"
+initial_state: plan
+states:
+  plan:
+    accepts:
+      tasks:
+        type: tasks
+        required: true
+      finalize:
+        type: enum
+        required: false
+        values: ["yes"]
+    gates:
+      done:
+        type: children-complete
+    materialize_children:
+      from_field: tasks
+      default_template: work.md
+    transitions:
+      - target: summarize
+        when:
+          finalize: "yes"
+  summarize:
+    terminal: true
+---
+
+## plan
+
+Plan.
+
+## summarize
+
+Summarize.
+"#;
+
 const BUCKET: &str = "koto-replace-cloud";
 
 /// The floor every test's bucket holds, and the release the replaces here
@@ -1255,4 +1293,229 @@ fn a_tick_at_the_synthetic_prefix_costs_what_one_at_a_workspace_prefix_does() {
         .map(|r| r.replace("/n/", "/o/").replace("koto-n.", "koto-o."))
         .collect();
     assert_eq!(renamed, fresh, "at P': {at_pp:#?}");
+}
+
+/// Host 2 starts the parent `par`, and host 1 reads it before it has
+/// children, so host 1's mirror never gets a copy of one.
+fn parent_on_host_2(h: &Hosts) {
+    let parent = h.root.join("parent.md");
+    std::fs::write(&parent, PARENT_TEMPLATE).unwrap();
+    h.ok(
+        2,
+        &h.w1,
+        &["init", "par", "--template", parent.to_str().unwrap()],
+    );
+    h.ok(1, &h.w1, &["status", "par"]);
+}
+
+/// [`parent_on_host_2`], with the children `tasks` started on host 2 and
+/// each one in `finish` run to its end there.
+fn batch_on_host_2(h: &Hosts, tasks: &[&str], finish: &[&str]) {
+    parent_on_host_2(h);
+    let entries: Vec<Value> = tasks.iter().map(|t| json!({"name": t})).collect();
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par",
+            "--with-data",
+            &json!({"tasks": entries}).to_string(),
+        ],
+    );
+    for task in finish {
+        h.advance(2, &format!("par.{task}"));
+        h.advance(2, &format!("par.{task}"));
+    }
+    for task in tasks {
+        assert!(
+            !h.sessions(1).join(format!("par.{task}")).exists(),
+            "host 1 has no copy of par.{task}"
+        );
+    }
+}
+
+/// The `(session, detail)` of each `child` tie in a refusal.
+fn child_ties(v: &Value) -> Vec<(String, String)> {
+    v["error"]["ties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["kind"] == "child")
+        .map(|t| {
+            (
+                t["session"].as_str().unwrap().to_string(),
+                t["detail"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_child_running_on_another_host_refuses_until_it_finishes() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a", "b"], &["a"]);
+    let before = h.bucket();
+    for args in [&["par"][..], &["par", "--restart"], &["par", "--as", "new"]] {
+        let v = refusal(&h.replace(args), "replace_not_alone", 2);
+        let ties = child_ties(&v);
+        assert_eq!(ties.len(), 1, "only the running child: {v:#}");
+        assert_eq!(ties[0].0, "par.b");
+        assert!(ties[0].1.contains("'start'"), "{v:#}");
+        assert_eq!(h.bucket(), before, "nothing was written");
+    }
+
+    h.advance(2, "par.b");
+    h.advance(2, "par.b");
+    h.replaced(&["par"]);
+}
+
+#[test]
+fn a_child_that_cant_be_read_refuses() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a", "b"], &["a", "b"]);
+    let before = h.bucket();
+    let key = Hosts::log_key(&h.p(), "par.b");
+
+    // A bucket that won't answer for it.
+    h.s3.fail("GET", &key, 403);
+    let v = refusal(&h.replace(&["par"]), "replace_unreadable", 3);
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("'par.b'"), "{v:#}");
+    h.s3.clear_faults();
+
+    // A log that doesn't parse.
+    let log = h.s3.object(&key).unwrap();
+    h.s3.put(&key, b"not a log\n");
+    refusal(&h.replace(&["par"]), "replace_unreadable", 3);
+    h.s3.put(&key, &log);
+
+    assert_eq!(h.bucket(), before, "nothing was written");
+    h.replaced(&["par"]);
+}
+
+#[test]
+fn an_unreadable_child_is_listed_beside_a_running_one() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a", "b"], &["a"]);
+    h.s3.fail("GET", &Hosts::log_key(&h.p(), "par.a"), 403);
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    let ties = child_ties(&v);
+    let names: Vec<&str> = ties.iter().map(|t| t.0.as_str()).collect();
+    assert_eq!(names, ["par.a", "par.b"], "{v:#}");
+    assert!(ties[0].1.contains("can't be read"), "{v:#}");
+}
+
+#[test]
+fn a_child_that_was_removed_or_whose_name_is_anothers_doesnt_refuse() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a", "b"], &[]);
+    // `par.a` is gone from the bucket, and `par.b`'s name is held by a
+    // session with another id.
+    for key in h.s3.keys_under(&format!("{}/par.a/", h.p())) {
+        h.s3.remove(&key);
+    }
+    let key = Hosts::log_key(&h.p(), "par.b");
+    let log = String::from_utf8(h.s3.object(&key).unwrap()).unwrap();
+    let id = h.header_at(&key)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.s3.put(
+        &key,
+        log.replace(&id, "00000000-0000-4000-8000-000000000000")
+            .as_bytes(),
+    );
+    h.replaced(&["par"]);
+}
+
+#[test]
+fn a_replaced_parents_children_are_still_found() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &["a"]);
+    let first = h.replaced(&["par"]);
+    let at = first["successor"]["place"]["prefix"].as_str().unwrap();
+    let header = h.header_at(&Hosts::log_key(at, "par"));
+    assert_eq!(
+        header["absorbed"][0]["store"]["prefix"],
+        h.p(),
+        "the entry names the place the earlier session lived at"
+    );
+
+    // Host 2 takes the child back out of its end, so it's running again.
+    h.ok(2, &h.w1, &["rewind", "par.a"]);
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    let ties = child_ties(&v);
+    assert_eq!(ties.len(), 1, "{v:#}");
+    assert_eq!(ties[0].0, "par.a");
+}
+
+#[test]
+fn a_childs_own_child_running_on_another_host_refuses() {
+    let h = Hosts::new();
+    parent_on_host_2(&h);
+    // A child that is itself a parent, with one child running.
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par",
+            "--with-data",
+            &json!({"tasks": [{"name": "mid", "template": "parent.md"}]}).to_string(),
+        ],
+    );
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par.mid",
+            "--with-data",
+            &json!({"tasks": [{"name": "leaf"}]}).to_string(),
+        ],
+    );
+    h.ok(2, &h.w1, &["cancel", "par.mid"]);
+    assert!(!h.sessions(1).join("par.mid").exists());
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    let ties = child_ties(&v);
+    let names: Vec<&str> = ties.iter().map(|t| t.0.as_str()).collect();
+    assert_eq!(
+        names,
+        ["par.mid.leaf"],
+        "the cancelled child is no tie: {v:#}"
+    );
+}
+
+#[test]
+fn a_child_at_its_end_with_no_recorded_result_is_read_from_its_template() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &["a"]);
+    // A log that reached its terminal state and says nothing more.
+    let key = Hosts::log_key(&h.p(), "par.a");
+    let log = String::from_utf8(h.s3.object(&key).unwrap()).unwrap();
+    let end = log
+        .lines()
+        .position(|l| l.contains("\"type\":\"transitioned\"") && l.contains("\"done\""))
+        .expect("the child reached done");
+    let cut: String = log
+        .lines()
+        .take(end + 1)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(cut, log, "the result was recorded after it");
+    h.s3.put(&key, cut.as_bytes());
+
+    // Without the template, or with another one, nothing says it ended.
+    let template = format!("{}/par.a/template.json", h.p());
+    let held =
+        h.s3.object(&template)
+            .expect("the child's compiled template");
+    h.s3.remove(&template);
+    refusal(&h.replace(&["par"]), "replace_unreadable", 3);
+    h.s3.put(&template, b"{}");
+    refusal(&h.replace(&["par"]), "replace_unreadable", 3);
+
+    h.s3.put(&template, &held);
+    h.replaced(&["par"]);
 }

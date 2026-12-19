@@ -283,6 +283,12 @@ and arbitrating the seal there. A second host following the name is step 4.
   reads a replace, not yet in effect, or unreadable refuses
   `replace_floor_unmet` with N unsealed. Once the floor is raised and in
   effect, running the command again resumes the same attempt.
+- [ ] A child N's log registers that the bucket shows running refuses
+  `replace_not_alone` naming it, whether or not this host has a copy, and so
+  does a child that child registered. A registered child that can't be read
+  refuses `replace_unreadable` naming it, or is listed beside the other
+  ties. One that finished, was cancelled, or is gone from the bucket doesn't
+  refuse. Nothing is written by a refusal.
 - [ ] Replace refuses `--offline` and `--allow-store-mismatch`.
 - [ ] A steady `koto next` tick on the successor at P' makes the same
   requests in the same order as one on a session at its own prefix, and the

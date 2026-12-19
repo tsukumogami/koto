@@ -366,7 +366,7 @@ pub fn replace(
             ));
         }
     }
-    (ctx.check)(&cut)?;
+    (ctx.check)(&cut, Some(&run.src_prefix))?;
 
     // ---- the record, the first write ----
     let resumed_before_seal = resume.is_some();
@@ -784,6 +784,7 @@ fn place_and_seal(
         others,
         template: Some(template),
         manifest,
+        source_store: cloud.replace_store_at(&run.src_prefix),
         store: cloud.replace_store_at(&rec.place.prefix),
         place: rec.place.clone(),
         root: json!({"prefix": run.src_prefix, "name": run.name}),

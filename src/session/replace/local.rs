@@ -69,10 +69,14 @@ const MAX_SUFFIX: u32 = 10_000;
 /// sessions, migration).
 pub struct Context<'a> {
     pub actor: SupersedeActor,
-    /// Called under the per-name lock once the source's own states pass;
-    /// refuses with every tie it finds.
-    pub check: &'a dyn Fn(&Cut) -> Result<(), ReplaceError>,
+    /// Called under the per-name lock once the source's own states pass,
+    /// with the workspace prefix the source was read from under the cloud
+    /// backend; refuses with every tie it finds.
+    pub check: &'a Check<'a>,
 }
+
+/// See [`Context::check`].
+pub type Check<'a> = dyn Fn(&Cut, Option<&str>) -> Result<(), ReplaceError> + 'a;
 
 pub(super) fn staging_name(name: &str, sid: &str) -> String {
     format!(".replace-{name}-{sid}")
@@ -328,7 +332,7 @@ pub fn replace(
     }
 
     refuse_states(&base, name, req, &cut)?;
-    (ctx.check)(&cut)?;
+    (ctx.check)(&cut, None)?;
 
     // ---- the package ----
     progress("copying");
@@ -890,6 +894,8 @@ pub(super) struct BuildFrom {
     pub(super) template: Option<(PathBuf, Vec<u8>)>,
     /// The source's context manifest.
     pub(super) manifest: crate::session::context::Manifest,
+    /// The store the source lives in, which its absorbed entry records.
+    pub(super) source_store: Option<SessionStoreIdentity>,
     /// The store the successor records as its origin.
     pub(super) store: Option<SessionStoreIdentity>,
     /// Where the successor lives.
@@ -908,6 +914,7 @@ fn local_from(local: &LocalBackend, name: &str, target: &str) -> BuildFrom {
         others: other_sessions(local, &[name]),
         template: None,
         manifest: local.read_manifest(name).unwrap_or_default(),
+        source_store: local.store_identity(),
         store: local.store_identity(),
         place: place(target),
         root: place_json(name),
@@ -988,12 +995,11 @@ pub(super) fn build(
         ))
         .map(str::to_string)
     });
-    let store: Option<SessionStoreIdentity> = from.store.clone();
     let entry = AbsorbedSession {
         name: name.to_string(),
         session_id: cut.session_id().to_string(),
         kind: crate::engine::types::ABSORBED_KIND_REPLACED.to_string(),
-        store: store.clone(),
+        store: from.source_store.clone(),
         from: cut.typed.created_at.clone(),
         until: at.clone(),
         through_seq: cut.through_seq,
@@ -1039,7 +1045,7 @@ pub(super) fn build(
     }
     let exec_dir = std::fs::canonicalize(&req.execution_dir).unwrap_or(req.execution_dir.clone());
     header["execution_dir"] = json!(exec_dir);
-    if let Some(store) = &store {
+    if let Some(store) = &from.store {
         header["origin"] = json!({"anchor": exec_dir, "store": store});
     }
     let (env, _) = crate::engine::command_env::record_from_process(false);
