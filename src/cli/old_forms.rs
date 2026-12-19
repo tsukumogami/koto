@@ -127,6 +127,7 @@ pub(crate) fn forms_of(command: &Command) -> Vec<&'static str> {
                 ..
             } => forms.push("session link --adopted-by"),
             SessionCommand::Chain { .. } => forms.push("session chain"),
+            SessionCommand::Rebind { .. } => forms.push("session rebind"),
             SessionCommand::Anchor {
                 action: session_anchor::AnchorCommand::Correct { .. },
             } => forms.push("session anchor correct"),
