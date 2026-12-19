@@ -657,7 +657,23 @@ fn needed_items_a_person_answer_in_a_gone_childs_copy_releases_the_keep() {
     assert_eq!(env.answer(&[]), (1, want), "the open copy keeps the path");
 
     let env = Env::new();
-    let (identity, header, lines) = copy_with_content(&env);
+    answered_in_a_copy(&env);
+    children_gone(&env);
+    let doc = env
+        .ok(&["decisions", "copies", "--in", "cp", "--json"])
+        .json();
+    assert!(
+        doc.to_string().contains("attested"),
+        "the copy shows the answer as attested: {doc}"
+    );
+    let (code, line) = env.answer(&[]);
+    assert_eq!(code, 0, "the copied person answer releases it: {line}");
+}
+
+/// [`copy_with_content`], with the question answered by a person in `cpz`;
+/// the question's identity.
+fn answered_in_a_copy(env: &Env) -> String {
+    let (identity, header, lines) = copy_with_content(env);
     let harness = prompt_fixture::harness();
     prompt_fixture::install(
         &harness,
@@ -684,16 +700,7 @@ fn needed_items_a_person_answer_in_a_gone_childs_copy_releases_the_keep() {
         ],
     );
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
-    children_gone(&env);
-    let doc = env
-        .ok(&["decisions", "copies", "--in", "cp", "--json"])
-        .json();
-    assert!(
-        doc.to_string().contains("attested"),
-        "the copy shows the answer as attested: {doc}"
-    );
-    let (code, line) = env.answer(&[]);
-    assert_eq!(code, 0, "the copied person answer releases it: {line}");
+    identity
 }
 
 /// An unreadable decision area exits 2 when nothing else keeps the path,
@@ -799,6 +806,209 @@ fn needed_items_reads_each_session_once() {
     assert_eq!(env.store_hash(), before, "needed wrote something");
 }
 
+// ===== One store, every place that keeps a session =====
+
+/// The undecided items `cp` is kept for, its own and those it holds copies
+/// of, as each place that keeps a session answers: the hierarchy judge, the
+/// terminal tick, a parent's sweep, cleanup and `koto session needed` (by
+/// its exit code and which of `identities` its line names).
+fn held_at_every_site(env: &Env, identities: &[&str]) -> BTreeMap<&'static str, Vec<String>> {
+    use koto::decisions::questions::{orphans, sweep_hold, tick_hold, TickHold};
+    let backend = koto::session::Backend::Local(koto::session::local::LocalBackend::with_base_dir(
+        env.sessions(),
+    ));
+    let items = |hold: Option<TickHold>| match hold {
+        Some(TickHold::Copies(held)) => {
+            assert!(held.unreadable.is_empty(), "{held:?}");
+            held.identities()
+        }
+        Some(TickHold::Open(own)) => own,
+        None => Vec::new(),
+        Some(other) => panic!("held for something else: {other:?}"),
+    };
+    let held = orphans(&backend, "cp");
+    let mut cleanup: Vec<String> = held.holds.iter().map(|h| h.identity.clone()).collect();
+    cleanup.extend(held.copies.identities());
+    let report = env.ok(&["session", "hierarchy", "cp", "--json"]).json();
+    let judged = report["keepers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|k| k["name"] == "cp")
+        .flat_map(|k| {
+            let list = |key: &str| k[key].as_array().cloned().unwrap_or_default();
+            let copies = list("orphaned_copies");
+            let copied = copies.into_iter().map(|o| o["identity"].clone());
+            list("open_questions").into_iter().chain(copied)
+        })
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect();
+    let (code, line) = env.answer(&[]);
+    assert!(code == 0 || code == 1, "{line}");
+    let needed: Vec<String> = identities
+        .iter()
+        .filter(|id| line.contains(*id))
+        .map(|id| id.to_string())
+        .collect();
+    assert_eq!(needed.is_empty(), code == 0, "{line}");
+    BTreeMap::from([
+        ("judge", judged),
+        ("tick", items(tick_hold(&backend, "cp"))),
+        ("sweep", items(sweep_hold(&backend, "cp"))),
+        ("cleanup", cleanup),
+        ("needed", needed),
+    ])
+}
+
+/// The answer [`held_at_every_site`] gives when each place keeps `cp` for
+/// `want`.
+fn every_site(want: &[&str]) -> BTreeMap<&'static str, Vec<String>> {
+    ["judge", "tick", "sweep", "cleanup", "needed"]
+        .into_iter()
+        .map(|site| (site, want.iter().map(|w| w.to_string()).collect()))
+        .collect()
+}
+
+/// `cp`, dispatched by `boss`, finished while it holds the only copy of the
+/// question of its force-removed worker `cpw`: the question's identity and
+/// the tick's answer.
+fn parent_of_a_removed_worker(env: &Env) -> (String, Value) {
+    env.init("boss");
+    env.child("boss", "cp");
+    env.child("cp", "cpw");
+    let identity = env.raise("cpw", "q1", "session:cp");
+    env.finish("cpw");
+    env.remove("cpw");
+    let tick = env
+        .ok(&["next", "cp", "--with-data", r#"{"go":"go"}"#])
+        .json();
+    (identity, tick)
+}
+
+/// A force-removed worker's undecided question, left only as its parent's
+/// copy, keeps the parent at the judge, the terminal tick, the sweep,
+/// cleanup and `needed`. Once the parent dismisses it, every one of them
+/// releases the parent and a plain cleanup removes it. Once the parent
+/// takes it over, every one of them keeps the parent for its own new item
+/// and no longer for the copy, until that item is closed too.
+#[test]
+fn orphaned_open_copy_keeps_and_releases_its_holder_at_every_site() {
+    for dismiss in [true, false] {
+        let env = Env::new();
+        let (identity, tick) = parent_of_a_removed_worker(&env);
+        let item = serde_json::json!([
+            {"identity": identity, "kind": "question", "child": "cpw"}
+        ]);
+        assert_eq!(
+            tick["retention"],
+            serde_json::json!({
+                "retained": true, "reason": "orphaned_copy", "orphaned_copies": item,
+            }),
+            "{tick}"
+        );
+        let id = identity.as_str();
+        assert_eq!(held_at_every_site(&env, &[id]), every_site(&[id]));
+
+        let out = env.run(&["session", "cleanup", "cp"]);
+        assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+        let err = &out.json()["error"];
+        assert_eq!(err["code"], "holds_question", "{err}");
+        assert_eq!(err["orphaned_copies"], item, "{err}");
+        let message = err["message"].as_str().unwrap();
+        for part in [
+            id,
+            "koto decisions inherit",
+            "koto decisions dismiss",
+            "koto session cleanup cp --force",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(env.sessions().join("cp").exists());
+
+        if dismiss {
+            env.dismiss(&identity, "cp");
+        } else {
+            let taken = env
+                .ok(&["decisions", "inherit", id, "--in", "cp", "--by", "session"])
+                .json();
+            let own = taken["item_identity"].as_str().unwrap();
+            assert_eq!(held_at_every_site(&env, &[id, own]), every_site(&[own]));
+            env.dismiss(own, "boss");
+        }
+        assert_eq!(
+            held_at_every_site(&env, &[id]),
+            every_site(&[]),
+            "dismiss={dismiss}"
+        );
+        env.ok(&["session", "cleanup", "cp"]);
+        assert!(!env.sessions().join("cp").exists());
+    }
+}
+
+/// A person's answer read from a removed child's copy closes the item at
+/// every place that keeps a session, as it does for `needed`; without the
+/// answer each one keeps the holder.
+#[test]
+fn orphaned_open_copy_answered_by_a_person_releases_every_site() {
+    let env = Env::new();
+    let (identity, _, _) = copy_with_content(&env);
+    children_gone(&env);
+    let id = identity.as_str();
+    assert_eq!(held_at_every_site(&env, &[id]), every_site(&[id]));
+
+    let env = Env::new();
+    let identity = answered_in_a_copy(&env);
+    children_gone(&env);
+    let id = identity.as_str();
+    assert_eq!(held_at_every_site(&env, &[id]), every_site(&[]));
+}
+
+/// `--force` removes a holder and warns what went with it; a pin refuses
+/// the removal even with `--force`.
+#[test]
+fn orphaned_open_copy_goes_with_force_but_not_past_a_pin() {
+    let env = Env::new();
+    let (identity, _) = parent_of_a_removed_worker(&env);
+    env.ok(&["session", "pin", "cp", "--reason", "x"]);
+    for extra in [None, Some("--force")] {
+        let mut args = vec!["session", "cleanup", "cp"];
+        args.extend(extra);
+        let out = env.run(&args);
+        assert_eq!(out.code, 2, "{args:?}\n{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.json()["error"]["code"], "pinned", "{}", out.stdout);
+        assert!(env.sessions().join("cp").exists());
+    }
+    env.ok(&["session", "unpin", "cp"]);
+    let out = env.ok(&["session", "cleanup", "cp", "--force"]);
+    assert!(
+        out.stderr.contains(&identity) && out.stderr.contains("removed child cpw"),
+        "{}",
+        out.stderr
+    );
+    assert!(!env.sessions().join("cp").exists());
+}
+
+/// `koto init --replace-terminal` refuses to replace a holder, naming the
+/// item.
+#[test]
+fn orphaned_open_copy_refuses_a_same_name_replace() {
+    let env = Env::new();
+    let (identity, _) = parent_of_a_removed_worker(&env);
+    let template = env.root.join("work.md");
+    let out = env.run(&[
+        "init",
+        "cp",
+        "--template",
+        template.to_str().unwrap(),
+        "--replace-terminal",
+    ]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let v = out.json();
+    assert_eq!(v["code"], "holds_question", "{v}");
+    assert_eq!(v["orphaned_copies"][0]["identity"], identity, "{v}");
+    assert!(env.sessions().join("cp").exists());
+}
+
 // ===== koto session ensure (issue 1050) =====
 
 impl Env {
@@ -829,6 +1039,275 @@ impl Env {
     }
 }
 
+// ===== A copy still owed, every place that keeps a session =====
+
+impl Env {
+    /// Raise a question in `raiser` to `cp` with a writer that stops before
+    /// it puts the copy, so the copy stays owed; its identity.
+    fn raise_owed(&self, raiser: &str) -> String {
+        let before = self.spooled(raiser);
+        let out = self.run_env(
+            &[("KOTO_TEST_DECISION_FAULT", "after-publish")],
+            &[
+                "decisions",
+                "record",
+                raiser,
+                "--kind",
+                "escalate",
+                "--outcome",
+                "escalated",
+                "--subject",
+                "question=q1",
+                "--subject",
+                "text=what about q1?",
+                "--subject",
+                "recipient=session:cp",
+                "--by",
+                "session",
+            ],
+        );
+        assert_ne!(out.code, 0, "the fault stops the writer");
+        let mut after = self.spooled(raiser);
+        after.retain(|id| !before.contains(id));
+        assert_eq!(after.len(), 1, "{}", out.stderr);
+        format!("{}/{}", self.session_id(raiser), after[0])
+    }
+
+    /// Dismiss in `recorder` the question a running child raised.
+    fn dismiss_running(&self, identity: &str, recorder: &str) {
+        self.ok(&[
+            "decisions",
+            "dismiss",
+            identity,
+            "--in",
+            recorder,
+            "--by",
+            "session",
+            "--disposition",
+            "obsolete",
+            "--reason",
+            "gone stale",
+            "--owner-ended",
+        ]);
+    }
+
+    /// Make `name` refuse any copy (`open` false), or take them again.
+    fn takes_copies(&self, name: &str, open: bool) {
+        let area = self.sessions().join(name).join("ctx/koto/children");
+        std::fs::create_dir_all(&area).unwrap();
+        let mode = if open { 0o700 } else { 0o500 };
+        std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The command a session under the workspace is told to deliver with.
+    fn ensure_command(&self) -> String {
+        format!("koto session ensure {}", self.ws().to_str().unwrap())
+    }
+}
+
+/// `cpw`, finished, owing `cp` the copy of a question `cp` has dismissed,
+/// so nothing but the owed copy can keep it; `cp` refuses copies. The
+/// copy's identity and the terminal tick's answer.
+fn finished_owing(env: &Env) -> (String, Value) {
+    env.init("cp");
+    env.child("cp", "cpw");
+    let identity = env.raise_owed("cpw");
+    env.dismiss_running(&identity, "cp");
+    env.takes_copies("cp", false);
+    let tick = env
+        .ok(&["next", "cpw", "--with-data", r#"{"go":"go"}"#])
+        .json();
+    (identity, tick)
+}
+
+/// Which of the places that keep a session keep `cpw` for what it owes:
+/// the copies each names, and whether it names the unchecked mark.
+fn owing_at_every_site(env: &Env) -> BTreeMap<&'static str, (Vec<String>, bool)> {
+    use koto::decisions::questions::{orphans, sweep_hold, tick_hold, TickHold};
+    let backend = koto::session::Backend::Local(koto::session::local::LocalBackend::with_base_dir(
+        env.sessions(),
+    ));
+    let owed = |hold: Option<TickHold>| match hold {
+        Some(TickHold::Copies(held)) => (held.owed.copies, held.owed.unchecked),
+        None => (Vec::new(), false),
+        Some(other) => panic!("held for something else: {other:?}"),
+    };
+    let removal = orphans(&backend, "cpw").copies.owed;
+    let report = env.ok(&["session", "hierarchy", "cpw", "--json"]).json();
+    let judged = report["keepers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|k| k["name"] == "cpw")
+        .map(|k| {
+            let copies = k["owed_copies"].as_array().cloned().unwrap_or_default();
+            let copies = copies.iter().map(|c| c.as_str().unwrap().to_string());
+            (copies.collect(), k["copies_unchecked"] == true)
+        })
+        .unwrap_or_default();
+    let (_, line) = env.answer(&["--owner-ended"]);
+    let sid = env.session_id("cpw");
+    let spooled = env.spooled("cpw").into_iter();
+    let needed = spooled
+        .filter(|id| line.contains(id.as_str()))
+        .map(|id| format!("{sid}/{id}"))
+        .collect();
+    BTreeMap::from([
+        ("judge", judged),
+        ("tick", owed(tick_hold(&backend, "cpw"))),
+        ("sweep", owed(sweep_hold(&backend, "cpw"))),
+        ("cleanup", (removal.copies, removal.unchecked)),
+        ("needed", (needed, line.contains(".copies-unchecked"))),
+    ])
+}
+
+fn owing_everywhere(
+    copies: &[&str],
+    unchecked: bool,
+) -> BTreeMap<&'static str, (Vec<String>, bool)> {
+    let copies: Vec<String> = copies.iter().map(|c| c.to_string()).collect();
+    ["judge", "tick", "sweep", "cleanup", "needed"]
+        .into_iter()
+        .map(|site| (site, (copies.clone(), unchecked)))
+        .collect()
+}
+
+/// A copy that fails its one retry at the terminal tick keeps the session
+/// at every place, each naming the copy and the command that delivers it;
+/// once `ensure` delivers it, every one releases the session.
+#[test]
+fn an_owed_copy_keeps_its_session_at_every_site_until_ensure_delivers_it() {
+    if nix_is_root() {
+        return;
+    }
+    let env = Env::new();
+    let (identity, tick) = finished_owing(&env);
+    let id = identity.as_str();
+    let command = env.ensure_command();
+    assert_eq!(
+        tick["retention"],
+        serde_json::json!({
+            "retained": true, "reason": "owed_copy", "owed_copies": [id],
+            "ensure_command": command,
+        }),
+        "{tick}"
+    );
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[id], false));
+
+    let out = env.run(&["session", "cleanup", "cpw"]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let err = &out.json()["error"];
+    assert_eq!(err["code"], "holds_question", "{err}");
+    assert_eq!(err["owed_copies"], serde_json::json!([id]), "{err}");
+    assert_eq!(err["ensure_command"], command.as_str(), "{err}");
+    let message = err["message"].as_str().unwrap();
+    let deliver = message.find(&command).expect(message);
+    let force = message.find("--force").expect(message);
+    assert!(message.contains(id) && deliver < force, "{message}");
+
+    let template = env.root.join("work.md");
+    let out = env.run(&[
+        "init",
+        "cpw",
+        "--template",
+        template.to_str().unwrap(),
+        "--replace-terminal",
+    ]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["owed_copies"], serde_json::json!([id]));
+    assert!(env.sessions().join("cpw").exists());
+
+    env.takes_copies("cp", true);
+    assert_eq!(env.ensure(&[]).code, 0);
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
+    env.ok(&["session", "cleanup", "cpw"]);
+    assert!(!env.sessions().join("cpw").exists());
+}
+
+/// The mark of copies never checked keeps the session at the same places
+/// until a run of `ensure` has checked them.
+#[test]
+fn copies_never_checked_keep_their_session_at_every_site_until_ensure_checks_them() {
+    let env = Env::new();
+    env.init("cp");
+    env.child("cp", "cpw");
+    env.ok(&[
+        "next",
+        "cpw",
+        "--with-data",
+        r#"{"go":"go"}"#,
+        "--no-cleanup",
+    ]);
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
+    std::fs::write(env.sessions().join("cpw/.copies-unchecked"), b"").unwrap();
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], true));
+    let out = env.run(&["session", "cleanup", "cpw"]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let err = &out.json()["error"];
+    assert_eq!(err["copies_unchecked"], true, "{err}");
+    assert_eq!(
+        err["ensure_command"],
+        env.ensure_command().as_str(),
+        "{err}"
+    );
+
+    assert_eq!(env.ensure(&[]).code, 0);
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
+    env.ok(&["session", "cleanup", "cpw"]);
+}
+
+/// The terminal tick delivers an owed copy itself, so one put that never
+/// happened doesn't hold the finished session.
+#[test]
+fn the_terminal_tick_delivers_an_owed_copy_and_lets_the_session_go() {
+    let env = Env::new();
+    env.init("cp");
+    env.child("cp", "cpw");
+    let identity = env.raise_owed("cpw");
+    env.dismiss_running(&identity, "cp");
+    let tick = env
+        .ok(&["next", "cpw", "--with-data", r#"{"go":"go"}"#])
+        .json();
+    assert_ne!(tick["retention"]["reason"], "owed_copy", "{tick}");
+    assert!(env.spooled("cpw").is_empty(), "{tick}");
+    assert!(copy_in(&env, "cp", &identity), "the copy never arrived");
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
+    env.ok(&["session", "cleanup", "cpw"]);
+}
+
+/// `--force` still removes a session that owes a copy, and warns that the
+/// copy wasn't delivered.
+#[test]
+fn an_owed_copy_goes_with_force() {
+    if nix_is_root() {
+        return;
+    }
+    let env = Env::new();
+    let (identity, _) = finished_owing(&env);
+    let out = env.ok(&["session", "cleanup", "cpw", "--force"]);
+    assert!(
+        out.stderr.contains(&identity) && out.stderr.contains("nothing was delivered"),
+        "{}",
+        out.stderr
+    );
+    assert!(!env.sessions().join("cpw").exists());
+}
+
+/// Whether `holder`'s reserved area holds the copy of `identity`.
+fn copy_in(env: &Env, holder: &str, identity: &str) -> bool {
+    let mut dirs = vec![env.sessions().join(holder).join("ctx/koto/children")];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                dirs.push(e.path());
+            } else if e.path().ends_with(identity) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A record whose writer stopped after publishing it, before its copy was
 /// put, leaves the copy owed and the path needed. `ensure` puts it and
 /// clears the spool, `needed` then names only the open question, and a
@@ -837,7 +1316,7 @@ impl Env {
 fn ensure_pays_a_copy_a_stopped_writer_left_owed() {
     let env = Env::new();
     env.init("cp");
-    env.child("cp", "cpw");
+    let anchor = env.child("cp", "cpw");
     let fault = [("KOTO_TEST_DECISION_FAULT", "after-publish")];
     let q = "question=q1";
     let t = "text=what about q1?";
@@ -862,7 +1341,6 @@ fn ensure_pays_a_copy_a_stopped_writer_left_owed() {
     let stopped = env.run_env(&fault, &args);
     assert_ne!(stopped.code, 0, "the fault stops the writer");
     assert_eq!(env.spooled("cpw").len(), 1, "{}", stopped.stderr);
-    env.finish("cpw");
     // The open question, and the copy still owed for it.
     let (code, line) = env.answer(&[]);
     assert_eq!(code, 1, "{line}");
@@ -873,7 +1351,9 @@ fn ensure_pays_a_copy_a_stopped_writer_left_owed() {
     let summary = out.json();
     // Every session under the path is visited, the child's anchor with it.
     let visited = summary["visited"].as_array().unwrap();
-    assert!(visited.contains(&serde_json::json!("cpw")), "{visited:?}");
+    for name in ["cpw", anchor.as_str()] {
+        assert!(visited.contains(&serde_json::json!(name)), "{visited:?}");
+    }
     assert_eq!(summary["written"].as_array().unwrap().len(), 1);
     assert!(env.spooled("cpw").is_empty());
     // Only the question is left.

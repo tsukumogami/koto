@@ -19,6 +19,7 @@
 //! names no session while another session holds the name, a cycle, and a
 //! session whose reserved area can't be listed, which may name anything.
 
+use crate::decisions::children::orphaned::HeldCopies;
 use crate::session::pin::PinFact;
 
 /// Why a relation keeps a session without being judged, as
@@ -143,6 +144,11 @@ pub struct RelationVerdict {
     pub keepers: Vec<RelationKeeper>,
     pub unreadable: Vec<Unreadable>,
     pub unchecked: Vec<Unchecked>,
+    /// The removed children's open items the session holds the only copy of
+    /// in the bucket, where the cloud backend puts every copy. Not a
+    /// relation, but found by the same check, from the same listing, and
+    /// keeping at the same places; always empty in a local verdict.
+    pub copies: HeldCopies,
 }
 
 impl RelationVerdict {
@@ -151,11 +157,18 @@ impl RelationVerdict {
         keepers: Vec::new(),
         unreadable: Vec::new(),
         unchecked: Vec::new(),
+        copies: HeldCopies::EMPTY,
     };
 
-    /// Whether the relation keeps the session: a keeper has standing, or
-    /// something on the way couldn't be judged or checked.
+    /// Whether the session is kept: the relation keeps it, or the copies it
+    /// holds in the bucket do.
     pub fn keeps(&self) -> bool {
+        self.kept_by_relation() || self.copies.keeps()
+    }
+
+    /// Whether the relation itself keeps the session: a keeper has
+    /// standing, or something on the way couldn't be judged or checked.
+    pub fn kept_by_relation(&self) -> bool {
         !self.keepers.is_empty() || !self.unreadable.is_empty() || !self.unchecked.is_empty()
     }
 
@@ -171,6 +184,7 @@ impl RelationVerdict {
         }
         self.unreadable.extend(other.unreadable);
         self.unchecked.extend(other.unchecked);
+        self.copies.merge(other.copies);
         self.normalize();
     }
 

@@ -50,11 +50,11 @@ use crate::session::fleet::{
 use crate::session::{Backend, SessionBackend};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// How deep a copy key goes under the area: a carried envelope's six
 /// segments. The local listing descends no further.
-const MAX_DEPTH: usize = 6;
+pub const MAX_KEY_DEPTH: usize = 6;
 
 /// Why a copy wasn't accepted. Each is a fixed text.
 pub mod reasons {
@@ -124,7 +124,7 @@ impl LocalSource {
 }
 
 /// Collect every entry under `dir` (at `depth`, with key `prefix`), without
-/// following a symlink, descending no further than [`MAX_DEPTH`].
+/// following a symlink, descending no further than [`MAX_KEY_DEPTH`].
 fn walk(
     dir: &std::path::Path,
     prefix: &str,
@@ -139,7 +139,7 @@ fn walk(
         let kind = entry
             .file_type()
             .map_err(|e| format!("{prefix} can't be listed: {e}"))?;
-        if kind.is_dir() && depth < MAX_DEPTH {
+        if kind.is_dir() && depth < MAX_KEY_DEPTH {
             walk(&entry.path(), &key, depth + 1, out)?;
         } else {
             out.push(key);

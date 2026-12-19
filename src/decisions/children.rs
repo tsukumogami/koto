@@ -50,6 +50,8 @@ use crate::session::fleet::{is_session_name, is_workspace_prefix, FleetBucket, P
 use crate::session::local::LocalBackend;
 use crate::session::{Backend, SessionBackend};
 
+pub mod orphaned;
+pub mod owed;
 pub mod read;
 pub mod spool;
 pub(crate) mod unchecked;
@@ -60,7 +62,7 @@ pub(crate) mod tests;
 pub use read::{
     enumerate, enumerate_in, original_in, read_copy, read_copy_in, source_for, Accepted,
     BucketSource, Carried, Conflict, Copies, CopyKey, CopySource, Filters, Item, LocalSource,
-    MayBeMissing, PointerRead, Refusal, Refused, Standing,
+    MayBeMissing, PointerRead, Refusal, Refused, Standing, MAX_KEY_DEPTH,
 };
 
 /// The reserved area's root, under the receiving session's `ctx/`.
@@ -1121,6 +1123,25 @@ pub(crate) fn retry_spooled_with(
         }
     }
     owed
+}
+
+/// Retry once what `session` owes, right before a removal by rule decides
+/// whether to keep it, so one failed put doesn't hold a finished session.
+/// Best effort: whatever stays owed is what the decision then reads
+/// ([`owed`]), so a failure here only keeps the session. A session owing
+/// nothing pays one look at its spool and takes no lock, and the unchecked
+/// mark is left alone: only `koto session ensure` can clear it.
+pub(crate) fn retry_before_removal(backend: &dyn SessionBackend, session: &str) {
+    let Some(backend) = backend.as_backend() else {
+        return;
+    };
+    let owes = owed::read(local_of(backend), session);
+    if owes.records.is_empty() {
+        return;
+    }
+    let _ = super::store::under_lock_repaired(backend, session, || {
+        retry_spooled(backend, session, &owes.session_id)
+    });
 }
 
 /// The refusal for a record that needs a copy while `owed` is still owed.

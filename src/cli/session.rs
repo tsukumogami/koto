@@ -1968,7 +1968,11 @@ pub(crate) fn live_members(
     let mut judge = Judge::new(&graph, settings, std::time::SystemTime::now());
     match judge.judge(name, &Scope::Whole) {
         Ok(j) => {
-            let related = crate::session::continues_bucket::relation_at_removal(backend, &j, name);
+            let mut related =
+                crate::session::continues_bucket::relation_at_removal(backend, &j, name);
+            // The copies it holds are the caller's to report, with what else
+            // the removal loses ([`question_holds`]).
+            related.copies = Default::default();
             let members = match &j.verdict {
                 Verdict::Keep { keepers, .. } => keepers
                     .iter()
@@ -2027,18 +2031,26 @@ pub(crate) fn warn_live_members(name: &str, live: &LiveMembers) {
 
 /// What an explicit removal of `name` would orphan: the questions it holds
 /// something of (`crate::decisions::questions::holds_of`), and whatever
-/// couldn't be read to tell, read from the local store under `base` only,
-/// so the cloud backend makes no request.
+/// couldn't be read to tell. The questions are read from the local store
+/// under `base` only. The copies of its children's items are too, except
+/// under the cloud backend, which puts them in the bucket alone: there the
+/// bucket is asked, in one listing, and its answer, which counts this
+/// host's files as well, stands in place of the local one.
 pub(crate) fn question_holds(
+    backend: &dyn SessionBackend,
     base: &std::path::Path,
     name: &str,
 ) -> crate::decisions::questions::Orphans {
-    crate::decisions::questions::orphans(
+    let mut orphans = crate::decisions::questions::orphans(
         &Backend::Local(crate::session::local::LocalBackend::with_base_dir(
             base.to_path_buf(),
         )),
         name,
-    )
+    );
+    if let Some(held) = backend.as_cloud().and_then(|c| c.orphaned_at_removal(name)) {
+        orphans.copies = held;
+    }
+    orphans
 }
 
 /// The `orphaned_questions` a forced removal prints: one object per
@@ -2093,17 +2105,22 @@ pub(crate) fn holds_reasons(orphans: &crate::decisions::questions::Orphans) -> S
             shown.join("; ")
         ));
     }
+    if orphans.copies.keeps() {
+        each.push(format!("it {}", orphans.copies.text()));
+    }
     each.join("; ")
 }
 
 /// What a `holds_question` refusal of `name` tells the caller to do, ending
 /// in `koto session cleanup <name> --force`. With holds: the way out
-/// [`crate::decisions::questions::way_out`] names, then `alternative` (how
+/// [`crate::decisions::questions::way_out`] names, and the inherit or
+/// dismissal that settles a removed child's item, and the command that
+/// delivers the copies it owes, then `alternative` (how
 /// the command is introduced) and the command, after a sentence that
 /// `--force` doesn't check what couldn't be read when something couldn't.
-/// With nothing but decisions that couldn't be read there is no question to
-/// answer, reverse or pass, so it says only that `--force` removes the
-/// session without the check, and gives the command.
+/// With nothing but decisions that couldn't be read there is nothing to
+/// settle first, so it says only that `--force` removes the session without
+/// the check, and gives the command.
 pub(crate) fn holds_way_out(
     name: &str,
     orphans: &crate::decisions::questions::Orphans,
@@ -2113,14 +2130,25 @@ pub(crate) fn holds_way_out(
         "koto session cleanup {} --force",
         crate::session::hierarchy::display_text(name)
     );
-    if orphans.holds.is_empty() {
+    let mut first = Vec::new();
+    if !orphans.holds.is_empty() {
+        first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
+    }
+    if !orphans.copies.orphaned.is_empty() {
+        first.push(
+            "Take each removed child's item over with koto decisions inherit or close it with \
+             koto decisions dismiss first"
+                .to_string(),
+        );
+    }
+    if let Some(command) = orphans.copies.owed.command() {
+        first.push(format!("Deliver the copies it owes with {command} first"));
+    }
+    if first.is_empty() {
         return format!("--force removes the session without checking what it holds: {command}");
     }
-    let holds = format!(
-        "{}, or {alternative} with: {command}",
-        crate::decisions::questions::way_out(&orphans.holds)
-    );
-    if orphans.unreadable.is_empty() {
+    let holds = format!("{}, or {alternative} with: {command}", first.join(". "));
+    if orphans.unreadable.is_empty() && orphans.copies.unreadable.is_empty() {
         holds
     } else {
         format!("--force removes the session without checking what couldn't be read. {holds}")
@@ -2143,6 +2171,7 @@ pub(crate) fn holds_error(
     if !orphans.unreadable.is_empty() {
         err.insert("decisions_unreadable".into(), unreadable_json(orphans));
     }
+    err.extend(crate::session::hierarchy::held_copies_json(&orphans.copies));
     err.insert(
         "force_command".into(),
         format!("koto session cleanup {} --force", display_text(name)).into(),
@@ -2190,6 +2219,20 @@ pub(crate) fn warn_orphaned(name: &str, orphans: &crate::decisions::questions::O
             h.held.loss()
         );
     }
+    if !orphans.copies.orphaned.is_empty() {
+        eprintln!(
+            "warning: removed '{}' with --force; it {}, and no record of them is left",
+            sanitize(name),
+            crate::decisions::children::orphaned::orphaned_text(&orphans.copies.orphaned)
+        );
+    }
+    if orphans.copies.owed.keeps() {
+        eprintln!(
+            "warning: removed '{}' with --force; it {}, and nothing was delivered",
+            sanitize(name),
+            orphans.copies.owed.clause()
+        );
+    }
 }
 
 /// Warn on stderr, before a forced removal of `name` starts, about each
@@ -2197,7 +2240,7 @@ pub(crate) fn warn_orphaned(name: &str, orphans: &crate::decisions::questions::O
 /// first, since a removal that fails partway never reaches the report.
 pub(crate) fn warn_unreadable(name: &str, orphans: &crate::decisions::questions::Orphans) {
     use crate::session::hierarchy::sanitize;
-    for u in &orphans.unreadable {
+    for u in orphans.unreadable.iter().chain(&orphans.copies.unreadable) {
         eprintln!(
             "warning: removing '{}' with --force without checking what it holds, since this \
              couldn't be read: {}",

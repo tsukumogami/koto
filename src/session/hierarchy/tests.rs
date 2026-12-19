@@ -912,6 +912,134 @@ fn symlinks_and_special_files_under_the_reserved_area_are_unreadable() {
     assert!(g.store_problems().iter().any(|(n, _)| n == "linked"));
 }
 
+// ===== Copies of removed children's decisions =====
+
+/// Write `bytes` under `name`'s `ctx/` at `key`, beside the manifest, as a
+/// copy arrives.
+fn put_copy_file(s: &Store, name: &str, key: &str, bytes: &[u8]) {
+    let path = s.dir(name).join("ctx").join(key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn holds_child_copies_is_set_without_reading_a_copy_or_changing_another_fact() {
+    let s = store();
+    s.finished("a", 10);
+    s.link("a", "dispatched-by", "x");
+    let before = SessionFacts::read(&s.base, "a");
+    assert!(!before.holds_child_copies);
+
+    // Neither a child's name nor a body is anything the walk accepts
+    // elsewhere, so reading one would leave a problem behind.
+    for i in 0..1000 {
+        put_copy_file(
+            &s,
+            "a",
+            &format!("koto/children/0123456789abcdef/child-{i}/s-dec/{i:012}"),
+            b"not a decision",
+        );
+    }
+    let mut after = SessionFacts::read(&s.base, "a");
+    assert!(after.holds_child_copies);
+    assert!(!after.holds_decisions, "a copy isn't the holder's decision");
+    after.holds_child_copies = false;
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+}
+
+#[test]
+fn holds_child_copies_is_false_for_empty_directories_and_true_for_a_carried_key() {
+    let s = store();
+    s.finished("a", 10);
+    std::fs::create_dir_all(s.dir("a").join("ctx/koto/children/0123456789abcdef/c")).unwrap();
+    assert!(!SessionFacts::read(&s.base, "a").holds_child_copies);
+    put_copy_file(
+        &s,
+        "a",
+        "koto/children/0123456789abcdef/mid/s-mid/carried/s-dec/000000000001",
+        b"x",
+    );
+    let f = SessionFacts::read(&s.base, "a");
+    assert!(f.holds_child_copies);
+    assert!(f.problems.is_empty(), "{f:?}");
+}
+
+#[test]
+fn a_stopped_member_is_kept_for_a_removed_childs_open_copy() {
+    use crate::decisions::children::orphaned::tests::plant_copy;
+    let s = store();
+    s.finished("a", 10);
+    let identity = plant_copy(&s.dir("a").join("ctx"), "child", "000000000001");
+    let j = s.judge("a", 5, 10, 100, 10 * DAY);
+    assert_eq!(keepers(&j), vec!["a"]);
+    let k = keeper(&j, "a");
+    assert!(!k.alive);
+    assert_eq!(k.copies.len(), 1);
+    assert_eq!(k.copies[0].identity, identity);
+
+    let v = keeper_json(k);
+    assert_eq!(v["alive"], false);
+    assert_eq!(
+        v["orphaned_copies"],
+        json!([{"identity": identity, "kind": "question", "child": "child"}])
+    );
+    for line in [keeper_line(k), reason_text(&j.verdict)] {
+        assert!(line.contains(&identity), "{line}");
+    }
+
+    // Once the copy is gone nothing keeps it.
+    std::fs::remove_dir_all(s.dir("a").join("ctx/koto/children")).unwrap();
+    assert!(released(&s.judge("a", 5, 10, 100, 10 * DAY)));
+}
+
+#[test]
+fn a_stopped_member_is_kept_for_the_copies_it_owes() {
+    use crate::decisions::children::unchecked;
+    let s = store();
+    s.finished("a", 10);
+    assert!(released(&s.judge("a", 5, 10, 100, 10 * DAY)));
+    let local = crate::session::local::LocalBackend::with_base_dir(s.base.clone());
+    unchecked::mark(&local, "a").unwrap();
+    let j = s.judge("a", 5, 10, 100, 10 * DAY);
+    assert_eq!(keepers(&j), vec!["a"]);
+    let k = keeper(&j, "a");
+    assert!(!k.alive && k.copies.is_empty() && k.owed.unchecked);
+    let v = keeper_json(k);
+    assert_eq!(v["alive"], false);
+    assert_eq!(v["copies_unchecked"], true);
+    assert!(v.get("owed_copies").is_none() && v.get("orphaned_copies").is_none());
+    for line in [keeper_line(k), reason_text(&j.verdict)] {
+        assert!(line.contains(unchecked::MARK), "{line}");
+    }
+
+    unchecked::clear(&local, "a").unwrap();
+    assert!(released(&s.judge("a", 5, 10, 100, 10 * DAY)));
+}
+
+#[test]
+fn a_stopped_member_whose_copies_cant_be_read_is_kept_and_says_why() {
+    let s = store();
+    s.finished("a", 10);
+    std::fs::create_dir_all(s.dir("a").join("ctx/koto")).unwrap();
+    std::fs::write(s.dir("a").join("ctx/koto/children"), b"a file").unwrap();
+    let j = s.judge("a", 5, 10, 100, 10 * DAY);
+    let why = unreadable(&j);
+    assert!(
+        why.iter()
+            .any(|u| u.name == "a" && u.reason.contains("koto/children")),
+        "{why:?}"
+    );
+
+    // A live member is kept anyway, so its area isn't looked into.
+    let s = store();
+    s.running("b");
+    std::fs::create_dir_all(s.dir("b").join("ctx/koto")).unwrap();
+    std::fs::write(s.dir("b").join("ctx/koto/children"), b"a file").unwrap();
+    let j = s.judge("b", 5, 10, 100, 20);
+    assert_eq!(keepers(&j), vec!["b"]);
+    assert!(unreadable(&j).is_empty());
+}
+
 #[test]
 fn link_reading_rules() {
     let s = store();
@@ -1929,6 +2057,60 @@ fn the_relation_renders_its_fields_and_lines() {
     // Nothing for a session no relation keeps.
     assert!(relation_json(&RelationVerdict::default()).is_empty());
     assert!(relation_text(&RelationVerdict::default()).is_empty());
+}
+
+/// A verdict only the copies keep renders them without claiming a
+/// relation, and one a relation keeps as well renders both.
+#[test]
+fn a_verdict_kept_for_copies_renders_them_without_a_relation() {
+    use crate::decisions::children::orphaned::{HeldCopies, Orphaned};
+    use crate::decisions::children::owed::Owed;
+    let copies = HeldCopies {
+        orphaned: vec![Orphaned {
+            identity: "s-1/000000000001".to_string(),
+            what: "need",
+            child: "worker".to_string(),
+            child_prefix: "0123456789abcdef".to_string(),
+        }],
+        owed: Owed {
+            copies: vec!["s-2/000000000002".to_string()],
+            unchecked: true,
+            anchor: Some("/work/a b".to_string()),
+        },
+        unreadable: vec!["copy k can't be read".to_string()],
+    };
+    let only = RelationVerdict {
+        copies: copies.clone(),
+        ..RelationVerdict::default()
+    };
+    assert!(only.keeps() && !only.kept_by_relation());
+    let fields = relation_json(&only);
+    assert!(!fields.contains_key("kept_by_relation"), "{fields:?}");
+    assert_eq!(
+        fields["orphaned_copies"],
+        json!([{"identity": "s-1/000000000001", "kind": "need", "child": "worker"}])
+    );
+    assert_eq!(fields["copies_unreadable"], json!(["copy k can't be read"]));
+    assert_eq!(fields["owed_copies"], json!(["s-2/000000000002"]));
+    assert_eq!(fields["copies_unchecked"], json!(true));
+    let ensure = "koto session ensure '/work/a b'";
+    assert_eq!(fields["ensure_command"], json!(ensure));
+    let lines = relation_text(&only);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(ensure), "{lines:?}");
+    assert!(
+        lines[0].contains("open need s-1/000000000001 from removed child worker"),
+        "{lines:?}"
+    );
+
+    let s = store();
+    s.chain();
+    let mut both = s.relation("v1", 10, 1000);
+    both.merge(only);
+    let fields = relation_json(&both);
+    assert_eq!(fields["kept_by_relation"], json!(true));
+    assert!(fields.contains_key("orphaned_copies"));
+    assert_eq!(relation_text(&both).len(), 2);
 }
 
 /// A random store with continues links among its koto sessions (some by

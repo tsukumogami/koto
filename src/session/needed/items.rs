@@ -10,10 +10,11 @@
 //!   recipient, found through the path index's `waits` rows, or on the
 //!   exact scan by reading the other sessions;
 //! - a copy still owed from `S` (`fleet/owed-copies/<S's session id>/`
-//!   holds a file, the directory the record-time writer spools into);
-//! - the mark `koto session ensure` leaves in `S` until it has checked that
+//!   holds a file, the directory the record-time writer spools into), or
+//!   the mark `koto session ensure` leaves in `S` until it has checked that
 //!   each of `S`'s records has its copy ([`unchecked`]): a run that stopped
-//!   before that can't say which copies are missing;
+//!   before that can't say which copies are missing. Both are read through
+//!   [`owed`], as every place that keeps a session reads them;
 //! - an accepted open copy in `S`'s reserved area (`ctx/koto/children/`),
 //!   whether or not its child is still there. A copy that fails the
 //!   membership check keeps nothing.
@@ -37,7 +38,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::decisions::body::{DecisionBody, Recipient};
-use crate::decisions::children::{self, spool, unchecked};
+use crate::decisions::children::orphaned::{disposed, open_copies, what_of};
+use crate::decisions::children::owed::{self, OwedRead};
+use crate::decisions::children::{self, unchecked};
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::Entry;
 use crate::decisions::route::{self, Responsible, StoreReads};
@@ -54,8 +57,8 @@ pub const READ_PROBE_ENV: &str = "KOTO_TEST_NEEDED_READ_PROBE";
 pub struct Kept {
     /// The session under the path the item belongs to.
     pub session: String,
-    /// `question`, `need`, or `owed copy` for a spooled copy of any other
-    /// record and for copies not checked yet.
+    /// `question`, `need`, or `owed copy` for a spooled copy and for copies
+    /// not checked yet.
     pub what: &'static str,
     /// `<raiser's session id>/<decision id>`, the spool file's name, or
     /// [`unchecked::MARK`].
@@ -142,34 +145,10 @@ fn local_of(backend: &Backend) -> &LocalBackend {
     }
 }
 
-/// `session`'s session id and the spool files it still owes, from
-/// `fleet/owed-copies/<session id>/`, where the record-time writer spools.
-/// `Err` when its header can't be read or its spool directory exists and
-/// can't be listed.
-fn owed(backend: &Backend, session: &str) -> Result<(String, Vec<String>), String> {
+/// What `session` owes ([`owed::read`]).
+fn owed_by(backend: &Backend, session: &str) -> OwedRead {
     probe("spool", session);
-    let sid = children::session_id_of(backend, session)
-        .map_err(|e| format!("session {session}'s owed copies can't be read: {e}"))?;
-    let dir = spool::dir(local_of(backend), &sid);
-    match std::fs::read_dir(&dir) {
-        Ok(_) => {
-            let ids = spool::list(local_of(backend), &sid);
-            Ok((sid, ids))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((sid, Vec::new())),
-        Err(e) => Err(format!(
-            "session {session}'s owed copies can't be read: {e}"
-        )),
-    }
-}
-
-/// The question or need kind of `body` as the line names it.
-fn what_of(body: &DecisionBody) -> &'static str {
-    if questions::counts_as_question(body) {
-        "question"
-    } else {
-        "need"
-    }
+    owed::read(local_of(backend), session)
 }
 
 /// The session a question `body` waits on now, when it names one.
@@ -178,19 +157,6 @@ fn waits_on(body: &DecisionBody) -> Option<String> {
         Recipient::Session(n) | Recipient::Anchor(n) => Some(n),
         _ => None,
     }
-}
-
-/// Whether `entries` hold an inherit or dismissal aimed at `identity`.
-fn disposed(entries: &[Entry], identity: &str) -> bool {
-    entries.iter().any(|e| match e {
-        Entry::Decision(b) => {
-            koto_session_reader::decisions::questions::is_disposition_moot(b)
-                && b.target
-                    .as_ref()
-                    .is_some_and(|t| format!("{}/{}", t.id, t.decision) == identity)
-        }
-        Entry::Unreadable { .. } => false,
-    })
 }
 
 /// The session responsible for `session`, as the line names it: the
@@ -227,8 +193,7 @@ pub fn judge_items(
     // Candidate items, by the session under the path they belong to:
     // (identity, what, the raiser whose store holds the question).
     let mut candidates: BTreeMap<String, Vec<(String, &'static str, String)>> = BTreeMap::new();
-    let mut owed_copies: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
-    let mut unchecked_copies: BTreeSet<String> = BTreeSet::new();
+    let mut owing: BTreeMap<String, OwedRead> = BTreeMap::new();
     // Accepted open copies, already judged by the reader.
     let mut copy_items: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
 
@@ -254,19 +219,12 @@ pub fn judge_items(
                 Err(why) => unread(&mut verdict, why),
             }
         }
-        match owed(backend, s) {
-            Ok((sid, ids)) if !ids.is_empty() => {
-                owed_copies.insert(s.clone(), (sid, ids));
-            }
-            Ok(_) => {}
-            Err(why) => unread(&mut verdict, why),
+        let owes = owed_by(backend, s);
+        for why in &owes.unread {
+            unread(&mut verdict, why.clone());
         }
-        match unchecked::is_marked(local_of(backend), s) {
-            Ok(true) => {
-                unchecked_copies.insert(s.clone());
-            }
-            Ok(false) => {}
-            Err(why) => unread(&mut verdict, why),
+        if owes.owes() {
+            owing.insert(s.clone(), owes);
         }
         probe("children", s);
         match children::source_for(backend, s) {
@@ -280,25 +238,18 @@ pub fn judge_items(
                     own: own_entries,
                     host: backend,
                 };
-                match children::enumerate(source.as_ref(), None, &standing) {
+                match open_copies(source.as_ref(), &standing) {
                     Ok(copies) => {
-                        if let Some(r) = copies.unread.first().or(copies.unreadable.first()) {
+                        if let Some(why) = copies.unread.first() {
                             unread(
                                 &mut verdict,
-                                format!(
-                                    "session {s}'s reserved area can't be read: copy {} {}",
-                                    r.key, r.reason
-                                ),
+                                format!("session {s}'s reserved area can't be read: {why}"),
                             );
                         }
-                        let items = copy_items.entry(s.clone()).or_default();
-                        for item in copies.accepted.iter().filter(|i| i.open) {
-                            items.push((item.copy.identity.clone(), what_of(&item.copy.record)));
-                        }
-                        for c in copies.conflicting.iter().filter(|c| c.question) {
-                            let what = c.copies.first().map_or("question", |a| what_of(&a.record));
-                            items.push((c.identity.clone(), what));
-                        }
+                        copy_items
+                            .entry(s.clone())
+                            .or_default()
+                            .extend(copies.open.into_iter().map(|c| (c.identity, c.what)));
                     }
                     Err(why) => unread(
                         &mut verdict,
@@ -356,8 +307,7 @@ pub fn judge_items(
     let mut responsibles: BTreeMap<String, Result<Option<String>, String>> = BTreeMap::new();
     for s in under {
         let has_any = candidates.get(s).is_some_and(|c| !c.is_empty())
-            || owed_copies.contains_key(s)
-            || unchecked_copies.contains(s)
+            || owing.contains_key(s)
             || copy_items.get(s).is_some_and(|c| !c.is_empty());
         if has_any {
             responsibles.insert(s.clone(), responsible(s));
@@ -439,44 +389,18 @@ pub fn judge_items(
                 });
             }
         }
-        if let Some((sid, ids)) = owed_copies.get(s) {
-            for id in ids {
-                let (what, identity) = spooled(backend, sid, id);
-                if seen.insert(identity.clone()) {
-                    verdict.kept.push(Kept {
-                        session: s.clone(),
-                        what,
-                        identity,
-                    });
-                }
+        if let Some(owes) = owing.get(s) {
+            let mark = owes.unchecked.then(|| unchecked::MARK.to_string());
+            for identity in owes.records.iter().cloned().chain(mark) {
+                verdict.kept.push(Kept {
+                    session: s.clone(),
+                    what: "owed copy",
+                    identity,
+                });
             }
-        }
-        if unchecked_copies.contains(s) {
-            verdict.kept.push(Kept {
-                session: s.clone(),
-                what: "owed copy",
-                identity: unchecked::MARK.to_string(),
-            });
         }
     }
     (verdict, responsibles)
-}
-
-/// The kind and identity of the record spooled at `decider`'s `record`
-/// (`decider` is the session id the spool directory is named by): its
-/// question or need kind and `<sid>/<id>` when the bundle reads, otherwise
-/// `owed copy` and the record id.
-fn spooled(backend: &Backend, decider: &str, record: &str) -> (&'static str, String) {
-    let path = spool::path(local_of(backend), decider, record);
-    let body = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| children::parse_bundle(&bytes).ok())
-        .and_then(|b| serde_json::from_str::<DecisionBody>(&b.record.body).ok());
-    match body {
-        Some(b) if questions::is_question(&b) => (what_of(&b), questions::identity(&b)),
-        Some(b) => ("owed copy", questions::identity(&b)),
-        None => ("owed copy", record.to_string()),
-    }
 }
 
 /// The line for `kept`, whose first item names the session and its
@@ -546,10 +470,9 @@ pub fn enumerate(backend: &Backend, under: &[String]) -> Enumeration {
         ..Enumeration::default()
     };
     for s in under {
-        if let Ok((sid, ids)) = owed(backend, s) {
-            if !ids.is_empty() {
-                out.owed.insert(s.clone(), (sid, ids));
-            }
+        let owes = owed_by(backend, s);
+        if !owes.records.is_empty() {
+            out.owed.insert(s.clone(), (owes.session_id, owes.records));
         }
         if let Ok(copies) = children::enumerate_in(backend, s, None) {
             let keys: Vec<String> = copies.accepted.iter().map(|i| i.copy.key.clone()).collect();

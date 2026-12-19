@@ -13,6 +13,8 @@ use super::graph::{Components, Edge, Graph, Scope};
 use super::relation::{Reason, RelationKeeper, RelationVerdict, Standing};
 use super::settings::RetentionSettings;
 use super::FUTURE_TOLERANCE;
+use crate::decisions::children::orphaned::{HeldCopies, Orphaned, OrphanedCopies};
+use crate::decisions::children::owed::Owed;
 use crate::engine::types::{iso8601_at, SessionKind, ANCHOR_ACTIVITY, ANCHOR_STARTED};
 use crate::session::anchor::{self, CloseCheck, CloseRecord, CLOSE_RECORD_KEY, OBSERVED_KEY};
 use crate::session::context::ContextStore;
@@ -84,15 +86,17 @@ impl CloseKind {
 }
 
 /// A member that keeps its hierarchy: one that is alive, or one that holds
-/// an open question (DESIGN-session-retention.md, "Questions") or a
-/// person's answer that reads verified here, either of which keeps it with
-/// no expiry, alive or not.
+/// an open question (DESIGN-session-retention.md, "Questions"), a person's
+/// answer that reads verified here, or the only copy left of a removed
+/// child's undecided item, or one that owes a copy. Each keeps it with no
+/// expiry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keeper {
     pub name: String,
     pub kind: MemberKind,
     /// Whether the member is alive. `false` only for a stopped member kept
-    /// for the open questions or verified person's answers it holds.
+    /// for the open questions, verified person's answers or removed
+    /// children's copies it holds.
     pub alive: bool,
     /// The identities (`<session id>/<decision id>`) of the open questions
     /// the member raised, as `crate::decisions::questions::raised_open`
@@ -104,6 +108,15 @@ pub struct Keeper {
     /// those questions are open or their raisers are still here. Empty for
     /// a member that holds none.
     pub answered: Vec<String>,
+    /// The open items a stopped member holds the only copy of, the child
+    /// that raised them being gone
+    /// (`crate::decisions::children::orphaned::OrphanedCopies`). Always
+    /// empty for a live member, which is kept anyway and isn't read.
+    pub copies: Vec<Orphaned>,
+    /// The copies a stopped member owes the session responsible for it
+    /// (`crate::decisions::children::owed`). Empty for a live member, like
+    /// `copies`.
+    pub owed: Owed,
     /// For an anchor, whether it holds an observed marker.
     pub observed: bool,
     /// An observed anchor past its last activity plus the stale threshold.
@@ -286,6 +299,9 @@ pub struct Judge<'g> {
     /// The questions each member's verified person's answers answer, read
     /// once per member that holds an aimed answer.
     answered: HashMap<String, Vec<String>>,
+    /// The copies each stopped member holds of removed children's open
+    /// items, read once per member whose files hold any.
+    copies: OrphanedCopies,
     /// Set by [`Judge::scoped`]: decisions are read for the judged members
     /// only, and these are the members already read.
     scoped: Option<BTreeSet<String>>,
@@ -324,6 +340,7 @@ impl<'g> Judge<'g> {
             components: HashMap::new(),
             open: None,
             answered: HashMap::new(),
+            copies: OrphanedCopies::new(graph.base()),
             scoped: None,
             decisions_read: 0,
             decisions_all: false,
@@ -515,13 +532,32 @@ impl<'g> Judge<'g> {
             }
             let questions = self.open_questions_of(m);
             let answered = self.answered_of(m);
-            if state.alive || !questions.is_empty() || !answered.is_empty() {
+            let copies = if state.alive {
+                HeldCopies::EMPTY
+            } else {
+                let flag = self.graph.facts(m).is_some_and(|f| f.holds_child_copies);
+                self.copies.held(m, flag)
+            };
+            for reason in copies.unreadable {
+                unreadable.insert(Unreadable {
+                    name: m.clone(),
+                    reason,
+                });
+            }
+            if state.alive
+                || !questions.is_empty()
+                || !answered.is_empty()
+                || !copies.orphaned.is_empty()
+                || copies.owed.keeps()
+            {
                 keepers.push(Keeper {
                     name: m.clone(),
                     kind: state.kind,
                     alive: state.alive,
                     questions,
                     answered,
+                    copies: copies.orphaned,
+                    owed: copies.owed,
                     observed: state.observed,
                     stale: state.stale,
                     close_command: state.close_command.clone(),
