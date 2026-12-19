@@ -428,8 +428,8 @@ and reader rules, the settings and how to remove the journal by hand.
 One JSON line for each run of a command form that still works but is due
 to be removed once nothing runs it (`koto init --continues --supersede`
 with its `--carry` and `--expect-state`, `koto session import`,
-`koto session link --adopted-by`, `koto session anchor correct` and
-`koto session chain`). A line names the forms, the time, the koto
+`koto session link --adopted-by`, `koto session anchor correct`,
+`koto session chain` and `koto session rebind`). A line names the forms, the time, the koto
 version, the directory, and what ran koto: the parent process's command
 line, a guess at whether that was a script, an agent or a person, and
 `KOTO_ANCHOR` when set. `koto old-forms` reads it back; the
