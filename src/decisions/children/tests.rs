@@ -1219,3 +1219,198 @@ fn the_render_label_marks_the_record_as_the_childs() {
     assert!(label.starts_with("child-authored"));
     assert!(label.contains(&c_sid));
 }
+
+// ===== Admission: the delivery link =====
+
+/// The path of `receiver`'s delivery link for the child session `sid` named
+/// `child`.
+pub(crate) fn link_path(t: &Tree, receiver: &str, child: &str, sid: &str) -> PathBuf {
+    key_path(
+        &t.ctx(receiver),
+        &child_link_key(&t.prefix(), child, sid).unwrap(),
+    )
+}
+
+/// Plant at `receiver`, as `sid`'s link, one whose body names another
+/// session: nothing then vouches for `sid`, and create-only writes can't
+/// mend it. Removing it lets the next delivery write the right one.
+pub(crate) fn plant_wrong_link(t: &Tree, receiver: &str, child: &str, sid: &str) -> PathBuf {
+    let path = link_path(t, receiver, child, sid);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, pointer_bytes("s-someone-else").unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn admit_links_only_the_senders_position_under_the_receiver_routing_found() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    t.anchor("elsewhere", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let own = aim(&t.backend, "child").unwrap().unwrap();
+    let position = t.holder("child", &c_sid);
+    assert_eq!(own.receiver, local_place("parent"));
+    assert_eq!(own.position.as_ref(), Some(&position));
+
+    // Another session, an earlier session of the child's own name, another
+    // receiver, and no route at all: refused, and nothing is written.
+    let before = store_hash(&t);
+    let parent = local_place("parent");
+    let cases = [
+        (Some(&own), &parent, t.holder("sibling", "s-sib")),
+        (Some(&own), &parent, t.holder("child", "s-earlier")),
+        (Some(&own), &local_place("elsewhere"), position.clone()),
+        (None, &parent, position.clone()),
+    ];
+    for (aim, receiver, holder) in cases {
+        let got = admit(&t.backend, aim, receiver, &holder);
+        assert!(
+            matches!(got, Ok(Admission::Refused(_))),
+            "{holder:?} at {receiver:?}: {got:?}"
+        );
+        assert_eq!(store_hash(&t), before, "{holder:?} at {receiver:?} wrote");
+    }
+
+    // Its own position under its own receiver: linked, then found linked.
+    for _ in 0..2 {
+        let got = admit(&t.backend, Some(&own), &parent, &position);
+        assert!(
+            matches!(got, Ok(Admission::Accepted(read::Voucher::Link))),
+            "{got:?}"
+        );
+    }
+    assert!(link_path(&t, "parent", "child", &c_sid).is_file());
+    // Its pointer, once written, is enough by itself.
+    crate::session::fleet::write_pointer(&t.backend, "child");
+    let got = admit(&t.backend, None, &parent, &position);
+    assert!(
+        matches!(got, Ok(Admission::Accepted(read::Voucher::Pointer))),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_link_that_cant_be_written_or_read_leaves_the_copy_owed() {
+    if is_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o500, 0o000] {
+        let t = Tree::new();
+        t.anchor("parent", None);
+        let c_sid = t.anchor("child", Some("parent"));
+        let link = link_path(&t, "parent", "child", &c_sid);
+        let dir = link.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let lock = |m| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m));
+        lock(mode).unwrap();
+        let first = t.write("child", "raise").unwrap();
+        assert!(spool::exists(t.local(), &c_sid, &first.id), "{mode:o}");
+        assert!(t.children_files("parent").is_empty(), "{mode:o}: not put");
+        assert!(
+            !unchecked::is_marked(t.local(), "child").unwrap(),
+            "{mode:o}: a failed write isn't a refusal"
+        );
+
+        lock(0o700).unwrap();
+        assert!(retry_spooled(&t.backend, "child", &c_sid).is_empty());
+        assert!(link.is_file(), "{mode:o}");
+        assert!(t.copy_path("parent", "child", &c_sid, &first.id).is_file());
+        assert!(spool::list(t.local(), &c_sid).is_empty(), "{mode:o}");
+    }
+}
+
+/// A refused copy isn't owed, which would refuse every later record in the
+/// child: the child is marked instead, and goes on recording.
+#[test]
+fn a_refused_copy_marks_the_child_and_lets_it_record_again() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    plant_wrong_link(&t, "parent", "child", &c_sid);
+
+    let first = t.write("child", "raise").unwrap();
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+    assert!(unchecked::is_marked(t.local(), "child").unwrap());
+    assert!(owed::held(t.local(), "child").keeps(), "the child is kept");
+    let second = t.write("child", "settle").unwrap();
+    assert_ne!(first.id, second.id);
+
+    // A spool an earlier command left goes the same way on its retry.
+    let path = t.copy_path("parent", "child", &c_sid, &first.id);
+    let target = Target::copy(
+        local_place("parent"),
+        &t.holder("child", &c_sid),
+        &c_sid,
+        &first.id,
+    )
+    .unwrap();
+    unchecked::clear(t.local(), "child").unwrap();
+    spool::write(t.local(), &c_sid, &target, &std::fs::read(path).unwrap()).unwrap();
+    let retried = retry_spooled_with(&t.backend, "child", &c_sid, &mut Direct(&t.backend));
+    assert_eq!(retried.owed, vec![]);
+    assert_eq!(retried.refused.len(), 1, "{retried:?}");
+    assert!(unchecked::is_marked(t.local(), "child").unwrap());
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+}
+
+/// A carried copy rests on its carrier: the child's own position is linked
+/// and its envelope delivered; one naming another session of that name is
+/// refused and stays owed, since nothing could build it again.
+#[test]
+fn a_carried_copy_is_delivered_only_when_its_carrier_is_vouched_for() {
+    let t = Tree::new();
+    let (bundle, inner) = some_bundle(&t);
+    t.anchor("grand", None);
+    let sid = t.anchor("carrier", Some("grand"));
+    let spool_from = |carrier: &str, id: &str| {
+        let holder = t.holder("carrier", carrier);
+        let bytes = Envelope::wrap(&bundle, holder.clone(), pointer())
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let record = read_bundle(&t.copy_path("parent", "child", &inner, id)).record;
+        let target = Target::carried(local_place("grand"), &holder, &inner, &record.id).unwrap();
+        spool::write(t.local(), &inner, &target, &bytes)
+    };
+    let id = parse_bundle(&bundle).unwrap().record.id;
+
+    spool_from("s-earlier", &id).unwrap();
+    let retried = retry_spooled_with(&t.backend, "carrier", &inner, &mut Direct(&t.backend));
+    assert_eq!(retried.refused, vec![]);
+    assert_eq!(retried.owed.len(), 1, "{retried:?}");
+    assert!(!link_path(&t, "grand", "carrier", "s-earlier").exists());
+    for s in spool::list(t.local(), &inner) {
+        spool::remove(t.local(), &inner, &s);
+    }
+    for p in t.children_files("grand") {
+        std::fs::remove_file(p).unwrap();
+    }
+
+    spool_from(&sid, &id).unwrap();
+    let retried = retry_spooled_with(&t.backend, "carrier", &inner, &mut Direct(&t.backend));
+    assert_eq!(retried.owed, vec![], "{retried:?}");
+    assert_eq!(retried.refused, vec![]);
+    assert!(link_path(&t, "grand", "carrier", &sid).is_file());
+    assert_eq!(t.children_files("grand").len(), 1);
+}
+
+/// A copy whose own bytes fail the reader's check isn't put: no receiving
+/// session could accept it.
+#[test]
+fn a_copy_that_fails_its_own_check_is_refused_and_not_put() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    // As a record written before its session was renamed: it names another.
+    let written = store::write(&t.backend, "child", |id| {
+        let mut b = t.body("child", id, "raise", "x");
+        b.session.name = "child-before".into();
+        Ok(b)
+    })
+    .unwrap();
+    assert!(t.children_files("parent").is_empty());
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+    assert!(unchecked::is_marked(t.local(), "child").unwrap());
+    assert!(!written.id.is_empty());
+}

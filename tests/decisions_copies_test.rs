@@ -1,8 +1,9 @@
 //! `koto decisions copies`: the reader of a session's reserved area
 //! (issue 1046). A child's records leave copies in its parent's
 //! `ctx/koto/children/`; the command lists them through the membership
-//! check against the parent's own children pointer, shows the child's
-//! original while the child exists, and writes nothing.
+//! check against the parent's own children pointer or the delivery link a
+//! child's copy wrote there, shows the child's original while the child
+//! exists, and writes nothing.
 //!
 //! Every test runs the real binary with `HOME`, `KOTO_HOME`,
 //! `KOTO_SESSIONS_BASE` and `KOTO_TEST_ACCOUNT_HOME` pointed into its own
@@ -408,6 +409,92 @@ fn a_replaced_child_under_an_anchor_is_heard_by_its_parent() {
 #[test]
 fn a_replaced_child_no_anchor_holds_is_heard_by_its_parent() {
     assert_the_replacement_is_heard(false);
+}
+
+/// A child no anchor holds, from its question to the end: its copy is
+/// accepted, outlives it, keeps the parent until the question is
+/// dismissed, and then lets it go.
+#[test]
+fn a_child_no_anchor_holds_is_answered_for_until_its_question_is_dismissed() {
+    let env = Env::new();
+    env.init("cp", &[]);
+    env.init("cpw", &["--dispatched-by", "cp"]);
+    let id = env.raise("cpw", "q1", "session:cp");
+    let doc = env.copies("cp", &[]);
+    assert_eq!(accepted(&doc).len(), 1, "{doc}");
+    assert_eq!(accepted(&doc)[0]["record_id"], id);
+    assert_eq!(group(&doc, "unlinked").len(), 0, "{doc}");
+    let (prefix, _) = position(&accepted(&doc)[0]);
+    assert!(!env.pointer("cp", &prefix, "cpw").exists(), "{doc}");
+
+    env.remove("cpw");
+    let doc = env.copies("cp", &["--open"]);
+    assert_eq!(group(&doc, "items").len(), 1, "{doc}");
+    let identity = group(&doc, "items")[0]["identity"].as_str().unwrap();
+    let kept = env.run(&["session", "cleanup", "cp"]);
+    assert_eq!(kept.code, 2, "{}\n{}", kept.stdout, kept.stderr);
+    assert!(env.sessions().join("cp").exists());
+
+    env.ok(&[
+        "decisions",
+        "dismiss",
+        identity,
+        "--in",
+        "cp",
+        "--by",
+        "session",
+        "--disposition",
+        "obsolete",
+        "--reason",
+        "gone stale",
+    ]);
+    let doc = env.copies("cp", &["--open"]);
+    assert_eq!(group(&doc, "items").len(), 0, "{doc}");
+    env.ok(&["session", "cleanup", "cp"]);
+    assert!(!env.sessions().join("cp").exists());
+}
+
+/// A parent moved aside by `--replace-terminal` takes its links and copies
+/// with it, and still accepts them; the child's next copy goes to the new
+/// parent, which gets a link of its own.
+#[test]
+fn a_replaced_parent_keeps_its_copies_and_the_new_one_is_linked_afresh() {
+    let env = Env::new();
+    env.init("cp", &[]);
+    env.init("cpw", &["--dispatched-by", "cp"]);
+    let first = env.raise("cpw", "q1", "session:cp");
+    env.moot("cpw", &first);
+    env.ok(&[
+        "next",
+        "cp",
+        "--with-data",
+        r#"{"go":"go"}"#,
+        "--no-cleanup",
+    ]);
+    let links = |s: &str| files(&env.sessions().join(s).join("ctx/koto/child-links"));
+    let held = accepted(&env.copies("cp", &[])).len();
+    assert!(held >= 1);
+    assert_eq!(links("cp").len(), 1);
+    env.init("cp", &["--replace-terminal"]);
+
+    let moved: Vec<String> = std::fs::read_dir(env.sessions())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("cp_r"))
+        .collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(links(&moved[0]).len(), 1, "the link moved with it");
+    let doc = env.copies(&moved[0], &[]);
+    assert_eq!(accepted(&doc).len(), held, "{doc}");
+    assert!(links("cp").is_empty(), "the new parent starts with none");
+
+    let second = env.raise("cpw", "q2", "session:cp");
+    let doc = env.copies("cp", &["--open"]);
+    let items = group(&doc, "items");
+    assert_eq!(items.len(), 1, "{}", env.copies("cp", &[]));
+    let identity = items[0]["identity"].as_str().unwrap();
+    assert!(identity.ends_with(&format!("/{second}")), "{doc}");
+    assert_eq!(links("cp").len(), 1);
 }
 
 /// `cp` dispatched an anchor that dispatched the child's, and is the

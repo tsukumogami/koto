@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::*;
-use crate::decisions::children::tests::{body, is_root, read_bundle, store_hash, stored, Tree};
+use crate::decisions::children::tests::{
+    body, is_root, plant_wrong_link, read_bundle, store_hash, stored, Tree,
+};
 use crate::decisions::children::{parse_bundle, Bundle};
 use crate::decisions::store::Area;
 use crate::decisions::DecisionError;
@@ -1030,4 +1032,63 @@ fn a_run_the_deadline_cuts_off_leaves_what_it_marked_owed() {
     let mut want = vec![first.id, second.id];
     want.sort();
     assert_eq!(owed, want, "marked before the deadline, so owed after it");
+}
+
+// ===== A receiving session that doesn't accept the copy =====
+
+/// A copy in the receiving session's store that it doesn't accept isn't
+/// taken as there: the run fails and the child stays marked, on every run,
+/// until something vouches for it.
+#[test]
+fn a_refused_session_keeps_its_mark_and_fails_the_run() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let wrong = plant_wrong_link(&t, "parent", "child", &c_sid);
+    t.write("child", "settle").unwrap();
+    assert_eq!(copies_in(&t, "parent").len(), 1, "put, and not accepted");
+    for _ in 0..2 {
+        let ran = walk(&t, &Counting::new(&t.backend), &["child", "parent"], &now());
+        assert!(!ran.report.landed(), "{:?}", ran.report);
+        let (session, why) = &ran.report.failed[0];
+        assert_eq!(session, "child");
+        assert!(why.contains("isn't accepted by"), "{why}");
+        assert_eq!(kept(&t), vec!["child".to_string()]);
+    }
+
+    std::fs::remove_file(wrong).unwrap();
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(store.puts(), 0, "the copy there is accepted now");
+    assert_eq!(kept(&t), Vec::<String>::new());
+}
+
+/// A listed copy written under an earlier, never linked session id of the
+/// child's position isn't accepted, so it's written again beside it. The
+/// one before it is left as it was.
+#[test]
+fn a_listed_copy_from_an_unlinked_position_is_written_again() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let written = t.write("child", "settle").unwrap();
+    let path = t.copy_path("parent", "child", &c_sid, &written.id);
+    let mut bundle = read_bundle(&path);
+    bundle.position.session_id = "s-earlier".into();
+    let old = bundle.to_bytes().unwrap();
+    std::fs::write(&path, &old).unwrap();
+
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(std::fs::read(&path).unwrap(), old, "never overwritten");
+    let held = copies_in(&t, "parent");
+    assert_eq!(held.len(), 2, "{:?}", held.keys());
+    let again = held.keys().find(|p| **p != path).unwrap();
+    assert_eq!(read_bundle(again).position.session_id, c_sid);
+
+    let store = Counting::new(&t.backend);
+    walk(&t, &store, &["child", "parent"], &now());
+    assert_eq!(store.puts(), 0, "and only once");
 }
