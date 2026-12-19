@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Proposed
+status: Planned
 problem: |
   A session's working directory is meant to be a place commands run, but koto
   treats a change of it as a move of the session. `koto session rebind` bumps
@@ -41,7 +41,7 @@ upstream: docs/briefs/BRIEF-session-working-directory.md
 
 ## Status
 
-Proposed
+Planned
 
 ## Context and Problem Statement
 
