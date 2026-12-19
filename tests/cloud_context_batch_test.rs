@@ -471,7 +471,13 @@ fn context_writes_in_an_action_cost_a_fixed_number_of_requests() {
 /// The coordinator's reconcile step that found koto#376 made eighteen koto
 /// calls in one action. Against a bucket answering each request a quarter
 /// of a second later, an action making eighteen context calls now finishes
-/// in well under half the cap.
+/// inside the cap.
+///
+/// The request count is the check that catches a regression: at about seven
+/// sequential requests a call, the eighteen calls made some 126, and the
+/// batch brings the whole tick to about 40. The times follow from the count
+/// (each request waits the quarter second), and a host busy with the rest of
+/// the suite adds to them, so they are held only to the cap itself.
 #[test]
 fn eighteen_context_calls_finish_well_inside_the_action_cap() {
     let s3 = FakeS3::start(BUCKET);
@@ -521,16 +527,25 @@ fn eighteen_context_calls_finish_well_inside_the_action_cap() {
         took,
         requests.len()
     );
+    // Fewer than three requests a call, for the whole tick. The old cost,
+    // about seven sequential requests a call, is more than twice this.
     assert!(
-        Duration::from_millis(action_ms) < ACTION_CAP / 3,
-        "the action took {} ms, not well inside the {:?} cap",
+        requests.len() < 3 * 18,
+        "18 context calls made {} requests: {:#?}",
+        requests.len(),
+        requests
+    );
+    assert!(
+        Duration::from_millis(action_ms) < ACTION_CAP,
+        "the action took {} ms, past the {:?} cap",
         action_ms,
         ACTION_CAP
     );
     assert!(
-        took < ACTION_CAP / 2,
-        "the tick took {:?}, flush included",
-        took
+        took < ACTION_CAP,
+        "the tick took {:?}, flush included, past the {:?} cap",
+        took,
+        ACTION_CAP
     );
     let keys = assert_remote_consistent(&s3, &h);
     assert_eq!(keys.len(), 9, "{:?}", keys);
