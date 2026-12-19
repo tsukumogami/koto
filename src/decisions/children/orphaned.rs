@@ -41,8 +41,8 @@ use crate::session::{state_file_name, Backend, SessionBackend};
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// The most children one command asks the bucket about. Past it
-/// the rest are reported as unread, which keeps the holder.
+/// The most children one command asks the bucket about. Past it the rest
+/// are reported as unread, which keeps the holder.
 pub const MAX_CHILD_HEADS: usize = 64;
 
 /// The most of a state file read to compare its header's session id.
@@ -244,6 +244,15 @@ impl HeldCopies {
             ));
         }
         each.join("; ")
+    }
+
+    /// What ends it, as a clause that follows `until`.
+    pub fn until(&self) -> &'static str {
+        if self.orphaned.is_empty() {
+            "they can be read"
+        } else {
+            "each is taken over with koto decisions inherit or closed with koto decisions dismiss"
+        }
     }
 }
 

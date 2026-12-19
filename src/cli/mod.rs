@@ -3613,7 +3613,7 @@ fn run_command(app: App) -> Result<()> {
                     // whose decisions can't be read to tell, is refused before
                     // anything is stopped or removed.
                     let holds = if crate::session::validate::validate_session_id(&name).is_ok() {
-                        session::question_holds(backend.local_base_dir(), &name)
+                        session::question_holds(&backend, backend.local_base_dir(), &name)
                     } else {
                         Default::default()
                     };
@@ -3651,6 +3651,9 @@ fn run_command(app: App) -> Result<()> {
                     }
                     if !holds.unreadable.is_empty() {
                         out["decisions_unreadable"] = session::unreadable_json(&holds);
+                    }
+                    for (k, v) in crate::session::hierarchy::held_copies_json(&holds.copies) {
+                        out[k] = v;
                     }
                     if let Some(e) = live.error {
                         out["live_members_error"] = serde_json::json!(e);
@@ -6474,7 +6477,8 @@ fn terminal_retention(
     // here: read from the local store only, so the cloud backend makes no
     // request for it. The store is scanned only when the session recorded
     // a question, and a host-local note read only when it holds an answer
-    // carrying a prompt.
+    // carrying a prompt. Last, the copies it holds of removed children's
+    // undecided items, read only when it holds any.
     if let Some(base) = session_dir.parent() {
         use crate::decisions::questions::{tick_hold, TickHold};
         let local = crate::session::Backend::Local(
@@ -6490,6 +6494,10 @@ fn terminal_retention(
                 answered.dedup();
                 OPEN_QUESTIONS.with(|q| *q.borrow_mut() = answered);
                 return (Some(next_types::RetentionReason::PersonAnswer), guard);
+            }
+            Some(TickHold::Copies(held)) => {
+                HELD_COPIES.with(|h| *h.borrow_mut() = held);
+                return (Some(next_types::RetentionReason::OrphanedCopy), guard);
             }
             None => {}
         }
@@ -6511,12 +6519,18 @@ fn terminal_retention(
         // only the bucket holds: the bucket's answer about the continues
         // relation is asked here, at the one point the tick would remove
         // it, after the pin guard, whose listing it shares. It keeps the
-        // session as `hierarchy`, and the report names the keepers.
+        // session as `hierarchy`, and the report names the keepers. The
+        // same answer names the removed children's items only the bucket
+        // holds copies of, which keep it as `orphaned_copy`.
         let related = crate::session::continues_bucket::bucket_keepers(
             backend,
             name,
             &crate::session::continues_bucket::Clock::configured(),
         );
+        if related.copies.keeps() && !related.kept_by_relation() {
+            HELD_COPIES.with(|h| *h.borrow_mut() = related.copies);
+            return (Some(next_types::RetentionReason::OrphanedCopy), guard);
+        }
         if related.keeps() {
             BUCKET_RELATION.with(|r| *r.borrow_mut() = Some(related));
             return (Some(next_types::RetentionReason::Hierarchy), guard);
@@ -6531,6 +6545,13 @@ thread_local! {
     /// it raised, or those its verified person's answers answer.
     static OPEN_QUESTIONS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The copies a session this tick keeps for them holds, from
+    /// [`terminal_retention`] to the report it prints.
+    static HELD_COPIES: std::cell::RefCell<crate::decisions::children::orphaned::HeldCopies> =
+        const { std::cell::RefCell::new(crate::decisions::children::orphaned::HeldCopies::EMPTY) };
 }
 
 thread_local! {
@@ -6564,6 +6585,12 @@ fn terminal_retention_report(
         Some(RetentionReason::PersonAnswer) => OPEN_QUESTIONS.with(|q| q.take()),
         _ => Vec::new(),
     };
+    let copies = match reason {
+        Some(RetentionReason::OrphanedCopy) => {
+            crate::session::hierarchy::held_copies_json(&HELD_COPIES.with(|h| h.take()))
+        }
+        _ => Default::default(),
+    };
     let kept_children = if matches!(
         reason,
         Some(
@@ -6571,6 +6598,7 @@ fn terminal_retention_report(
                 | RetentionReason::Pinned
                 | RetentionReason::OpenQuestion
                 | RetentionReason::PersonAnswer
+                | RetentionReason::OrphanedCopy
         )
     ) {
         workspace::kept_children(backend, name, compiled)
@@ -6587,6 +6615,7 @@ fn terminal_retention_report(
         relation,
         open_questions,
         answered_questions,
+        copies,
         kept_children,
     }
 }
@@ -11875,7 +11904,7 @@ fn handle_cancel(
         // So is one holding what an open question depends on: the message
         // names `koto session cleanup <name> --force`, which removes it.
         // Or whose decisions can't be read to tell.
-        let holds = session::question_holds(sessions_base, name);
+        let holds = session::question_holds(backend, sessions_base, name);
         if holds.refuses() {
             session::refuse_holds(backend, name, &holds);
         }

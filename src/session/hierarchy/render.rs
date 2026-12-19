@@ -10,7 +10,7 @@ use super::judge::{Judgment, Keeper, Member, MemberKind, Retention, Unreadable, 
 use super::relation::{RelationKeeper, RelationVerdict};
 use super::settings::RetentionSettings;
 use crate::config::session_env::Origin;
-use crate::decisions::children::orphaned::{orphaned_text, Orphaned};
+use crate::decisions::children::orphaned::{orphaned_text, HeldCopies, Orphaned};
 use crate::session::anchor::{valid_token, AuthorityRecord};
 use crate::session::pin::{Pin, PinFact, ReleaseRecord};
 
@@ -180,10 +180,11 @@ fn relation_keeper_json(k: &RelationKeeper) -> Value {
 /// name) and `relation_unreadable` (`holder` and `reason`), each omitted
 /// when empty. Empty for a session the relation doesn't keep, so its entry
 /// is the one it was before the relation existed (R23). A merged bucket
-/// verdict renders through this unchanged.
+/// verdict renders through this unchanged, with the fields of the copies it
+/// found ([`held_copies_json`]), which alone don't set `kept_by_relation`.
 pub fn relation_json(r: &RelationVerdict) -> serde_json::Map<String, Value> {
     let mut fields = relation_report_json(r);
-    if r.keeps() {
+    if r.kept_by_relation() {
         fields.insert("kept_by_relation".to_string(), json!(true));
     }
     fields
@@ -229,6 +230,7 @@ pub fn relation_report_json(r: &RelationVerdict) -> serde_json::Map<String, Valu
             }),
         );
     }
+    fields.extend(held_copies_json(&r.copies));
     fields
 }
 
@@ -268,6 +270,9 @@ pub fn relation_text(r: &RelationVerdict) -> Vec<String> {
             u.error.as_str()
         )
     }));
+    if r.copies.keeps() {
+        lines.push(format!("kept: it {}", r.copies.text()));
+    }
     lines
 }
 
@@ -338,7 +343,7 @@ pub fn keeper_json(k: &Keeper) -> Value {
 /// The removed children's undecided items a session holds the only copies
 /// of, as every report lists them: each `identity`, its `kind` (`question`
 /// or `need`) and the `child` it came from.
-pub fn orphaned_copies_json(copies: &[Orphaned]) -> Value {
+fn orphaned_copies_json(copies: &[Orphaned]) -> Value {
     copies
         .iter()
         .map(|o| {
@@ -349,6 +354,27 @@ pub fn orphaned_copies_json(copies: &[Orphaned]) -> Value {
             })
         })
         .collect()
+}
+
+/// The fields an entry carries for a session kept for the copies it holds:
+/// `orphaned_copies`, the removed children's undecided items, and
+/// `copies_unreadable`, what couldn't be read to tell, each omitted when
+/// empty.
+pub fn held_copies_json(held: &HeldCopies) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    if !held.orphaned.is_empty() {
+        fields.insert(
+            "orphaned_copies".to_string(),
+            orphaned_copies_json(&held.orphaned),
+        );
+    }
+    if !held.unreadable.is_empty() {
+        fields.insert(
+            "copies_unreadable".to_string(),
+            held.unreadable.iter().map(|u| sanitize(u)).collect(),
+        );
+    }
+    fields
 }
 
 /// The removed children's undecided items a keeper holds, for a reason

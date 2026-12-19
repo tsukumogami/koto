@@ -1213,8 +1213,9 @@ impl DescendantVisitor for Sweep<'_> {
             self.pinned.push(kept);
             return true;
         }
-        // So does an open question it raised, and like a pinned child it
-        // keeps nothing above it.
+        // So does an open question it raised, or a removed child's open item
+        // it holds the only copy of, and like a pinned child it keeps
+        // nothing above it.
         if let Some(kept) = question_kept_child(backend, child) {
             self.pinned.push(kept);
             return true;
@@ -1230,12 +1231,7 @@ impl DescendantVisitor for Sweep<'_> {
             Ok(crate::session::pin::Removal::KeptByRelation(related)) => {
                 #[cfg(unix)]
                 super::forget_finished_record(backend, child);
-                self.pinned.push(KeptChild {
-                    name: child.to_string(),
-                    reason: "relation",
-                    detail: hierarchy::relation_text(&related).join("; "),
-                    pin: hierarchy::relation_json(&related),
-                });
+                self.pinned.push(kept_by_verdict(child, &related));
                 true
             }
             Ok(crate::session::pin::Removal::Kept(guard)) => {
@@ -1253,6 +1249,23 @@ impl DescendantVisitor for Sweep<'_> {
                 false
             }
         }
+    }
+}
+
+/// The `kept_children` entry for a child `related` keeps: reason
+/// `relation`, or `orphaned_copy` when nothing continues it and only the
+/// copies the bucket check found keep it.
+fn kept_by_verdict(child: &str, related: &hierarchy::RelationVerdict) -> KeptChild {
+    use super::next_types::RetentionReason;
+    KeptChild {
+        name: child.to_string(),
+        reason: if related.kept_by_relation() {
+            "relation"
+        } else {
+            RetentionReason::OrphanedCopy.as_str()
+        },
+        detail: hierarchy::relation_text(related).join("; "),
+        pin: hierarchy::relation_json(related),
     }
 }
 
@@ -1277,12 +1290,7 @@ fn relation_kept_child(backend: &dyn SessionBackend, child: &str) -> Option<Kept
         pin: fields,
     };
     let report = |related: crate::session::hierarchy::RelationVerdict| {
-        related.keeps().then(|| {
-            kept(
-                hierarchy::relation_text(&related).join("; "),
-                hierarchy::relation_json(&related),
-            )
-        })
+        related.keeps().then(|| kept_by_verdict(child, &related))
     };
     if !hierarchy::relation_probe(base, child) {
         return report(relation_with_bucket(
@@ -1424,8 +1432,11 @@ fn children_linked_to(
 /// a question that is still open (`crate::decisions::questions::is_open`):
 /// reason `open_question`, with the questions' identities; or because it
 /// holds a person's answer that reads verified here: reason
-/// `person_answer`, with the identities of the questions answered. `None`
-/// for a child holding neither, at the cost of a read of its own decisions.
+/// `person_answer`, with the identities of the questions answered; or
+/// because it holds the only copies of a removed child's undecided items:
+/// reason `orphaned_copy`, with those items. `None` for a child holding
+/// none of them, at the cost of a read of its own decisions and a look for
+/// the copies' directory.
 fn question_kept_child(backend: &dyn SessionBackend, child: &str) -> Option<KeptChild> {
     use super::next_types::RetentionReason;
     use crate::decisions::questions::{sweep_hold, TickHold};
@@ -1459,6 +1470,15 @@ fn question_kept_child(backend: &dyn SessionBackend, child: &str) -> Option<Kept
             );
             fields.insert("answered_questions".to_string(), serde_json::json!(shown));
             (RetentionReason::PersonAnswer, detail)
+        }
+        TickHold::Copies(held) => {
+            fields.extend(hierarchy::held_copies_json(&held));
+            let detail = format!(
+                "kept: it {}; it is kept until {}",
+                held.text(),
+                held.until()
+            );
+            (RetentionReason::OrphanedCopy, detail)
         }
     };
     Some(KeptChild {

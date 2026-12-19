@@ -751,6 +751,14 @@ pub enum RetentionReason {
     /// `answered_questions`, the identities of the questions answered.
     /// Checked after a pin and an open question, and before the hierarchy.
     PersonAnswer,
+    /// The session holds the only copy of a removed child's undecided
+    /// question or need (`crate::decisions::children::orphaned`), or copies
+    /// that couldn't be read to tell. Kept with no expiry until each item
+    /// is inherited or dismissed. The report carries `orphaned_copies` and
+    /// `copies_unreadable`. Checked after a pin, an open question and a
+    /// person's answer, and before the hierarchy; under the cloud backend
+    /// the bucket's copies are asked about last, before the removal.
+    OrphanedCopy,
     /// The tick removed nothing it couldn't confirm: its own write was
     /// confirmed in the bucket, but the removal after it failed (the
     /// bucket's delete, or its listing, didn't succeed), so both copies,
@@ -769,6 +777,7 @@ impl RetentionReason {
             RetentionReason::BucketUnchecked => "bucket_unchecked",
             RetentionReason::OpenQuestion => "open_question",
             RetentionReason::PersonAnswer => "person_answer",
+            RetentionReason::OrphanedCopy => "orphaned_copy",
             RetentionReason::RemovalUnconfirmed => "removal_unconfirmed",
         }
     }
@@ -823,6 +832,10 @@ pub struct Retention {
     /// (`<session id>/<decision id>`), printed as `answered_questions`.
     /// Empty, and absent from the JSON, for every other session.
     pub answered_questions: Vec<String>,
+    /// For a session kept for the copies it holds of removed children's
+    /// undecided items: `orphaned_copies` and `copies_unreadable`. Empty,
+    /// and absent from the JSON, for every other session.
+    pub copies: serde_json::Map<String, serde_json::Value>,
     pub kept_children: Vec<KeptChild>,
 }
 
@@ -832,6 +845,7 @@ impl Serialize for Retention {
             1 + usize::from(self.reason.is_some())
                 + usize::from(!self.open_questions.is_empty())
                 + usize::from(!self.answered_questions.is_empty())
+                + self.copies.len()
                 + self.pin.len()
                 + self.relation.len(),
         ))?;
@@ -845,7 +859,7 @@ impl Serialize for Retention {
         if !self.answered_questions.is_empty() {
             map.serialize_entry("answered_questions", &self.answered_questions)?;
         }
-        for (k, v) in self.pin.iter().chain(&self.relation) {
+        for (k, v) in self.copies.iter().chain(&self.pin).chain(&self.relation) {
             map.serialize_entry(k, v)?;
         }
         map.end()

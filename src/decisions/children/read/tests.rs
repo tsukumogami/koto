@@ -91,7 +91,13 @@ pub(in crate::decisions::children) fn pointer_bytes(holder: &str) -> Vec<u8> {
     serde_json::to_vec(&pointer_body(holder)).unwrap()
 }
 
-fn record(name: &str, sid: &str, id: &str, kind: &str, subject: Value) -> DecisionBody {
+pub(in crate::decisions::children) fn record(
+    name: &str,
+    sid: &str,
+    id: &str,
+    kind: &str,
+    subject: Value,
+) -> DecisionBody {
     DecisionBody {
         v: crate::decisions::FORMAT_VERSION,
         id: id.into(),
@@ -210,13 +216,13 @@ pub(in crate::decisions::children) fn copy_of(
 }
 
 /// A host for the open-state reads: an empty local store in a temp dir.
-pub(in crate::decisions::children) struct Host {
+pub(crate) struct Host {
     _tmp: tempfile::TempDir,
-    pub(in crate::decisions::children) backend: Backend,
+    pub(crate) backend: Backend,
 }
 
 impl Host {
-    pub(in crate::decisions::children) fn new() -> Host {
+    pub(crate) fn new() -> Host {
         let tmp = tempfile::TempDir::new().unwrap();
         let local = LocalBackend::with_base_dir(tmp.path().join("sessions"));
         Host {
@@ -233,12 +239,12 @@ impl Host {
         }
     }
 
-    pub(in crate::decisions::children) fn local(&self) -> &LocalBackend {
+    pub(crate) fn local(&self) -> &LocalBackend {
         local_of(&self.backend)
     }
 
     /// A session `name` with an anchor header, and its session id.
-    pub(in crate::decisions::children) fn anchor(&self, name: &str) -> String {
+    pub(crate) fn anchor(&self, name: &str) -> String {
         let mut header: StateFileHeader = serde_json::from_value(json!({
             "schema_version": 1,
             "workflow": name,

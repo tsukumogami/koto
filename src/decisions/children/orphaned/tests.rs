@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use super::super::read::tests::{
-    bundle_of, copy_of, holder, key_of, note, pointer_body, pointer_bytes, question, Host, CP,
-    DEC_SID, POS_SID,
+    bundle_of, copy_of, holder, key_of, note, pointer_body, pointer_bytes, question, record, Host,
+    CP, DEC_SID, POS_SID,
 };
 use super::super::{Envelope, CARRIED};
 use super::*;
@@ -29,18 +29,69 @@ fn put(ctx: &Path, key: &str, bytes: &[u8]) {
 pub(crate) fn plant_copy(ctx: &Path, child: &str, id: &str) -> String {
     let mut body = question(id, "q1");
     body.session.name = child.to_string();
-    let (key, bytes) = copy_of(child, &body);
-    put(ctx, &key, &bytes);
+    plant(ctx, child, &body)
+}
+
+/// Put `child`'s accepted copy of `body`, whose owner chain is the session
+/// `parent`, under the session files at `ctx`; its identity.
+fn plant(ctx: &Path, child: &str, body: &DecisionBody) -> String {
+    let mut bundle = bundle_of(child, body);
+    bundle.decider.owner_chain = vec![holder(CP, "parent", "s-parent")];
+    put(
+        ctx,
+        &key_of(child, &body.session.id, &body.id),
+        &bundle.to_bytes().unwrap(),
+    );
     put(
         ctx,
         &format!("{DISPATCHED_AREA}/{CP}/{child}"),
         &pointer_bytes(POS_SID),
     );
-    format!("{DEC_SID}/{id}")
+    format!("{}/{}", body.session.id, body.id)
+}
+
+/// [`plant_copy`] of an open `action` need addressed to a person.
+pub(crate) fn plant_need(ctx: &Path, child: &str, id: &str) -> String {
+    let body = record(
+        child,
+        DEC_SID,
+        id,
+        "escalate",
+        serde_json::json!({
+            "question": "q1", "text": "run it?", "recipient": "person:owner",
+            "need_kind": "action",
+        }),
+    );
+    plant(ctx, child, &body)
+}
+
+/// Record in `parent`, whose files are at `ctx`, a dismissal of the item
+/// `id` that [`plant_copy`] planted.
+pub(crate) fn dismiss(host: &Host, ctx: &Path, id: &str) {
+    let sid = super::super::session_id_of(&host.backend, "parent").unwrap();
+    let mut moot = record(
+        "parent",
+        &sid,
+        "000000000099",
+        "moot",
+        serde_json::json!({"disposition": "obsolete", "reason": "gone stale"}),
+    );
+    moot.outcome = "moot".to_string();
+    moot.written_by = Some("parent".to_string());
+    moot.target = Some(crate::decisions::body::Target {
+        name: "child".to_string(),
+        id: DEC_SID.to_string(),
+        decision: id.to_string(),
+    });
+    put(
+        ctx,
+        &format!("{}/{DEC_SID}/{}", crate::decisions::AIMED_AREA, moot.id),
+        &serde_json::to_vec(&moot).unwrap(),
+    );
 }
 
 /// A host whose store holds the session `parent`, and its `ctx/`.
-fn parent() -> (Host, std::path::PathBuf) {
+pub(crate) fn parent() -> (Host, std::path::PathBuf) {
     let host = Host::new();
     host.anchor("parent");
     let ctx = host.local().ctx_path("parent");
@@ -104,6 +155,16 @@ fn orphaned_open_leaves_out_notes_and_copies_that_fail_membership() {
     let (key, bytes) = copy_of("stranger", &question("000000000002", "q2"));
     put(&ctx, &key, &bytes);
     assert_eq!(orphaned_open(&host.backend, "parent"), HeldCopies::EMPTY);
+}
+
+#[test]
+fn orphaned_open_leaves_out_a_dismissed_item_and_keeps_the_one_beside_it() {
+    let (host, ctx) = parent();
+    plant_copy(&ctx, "child", ID);
+    let other = plant_copy(&ctx, "child", "000000000002");
+    dismiss(&host, &ctx, ID);
+    let held = orphaned_open(&host.backend, "parent");
+    assert_eq!(held.identities(), vec![other], "{held:?}");
 }
 
 #[test]

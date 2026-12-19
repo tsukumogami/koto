@@ -11,6 +11,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::{is_not_found, listing_error, without_url_userinfo, CloudBackend, MIGRATED_MARKER};
+use crate::decisions::children::orphaned::{HeldCopies, OrphanedCopies};
 use crate::session::continues_bucket::{
     self, in_backref_area, is_backref_key, is_workspace_prefix, owed_pointer, pointer_body,
     pointer_key, wanted_pointer, BucketReads, BucketRemovalFacts, Clock, CtxListing, Listed,
@@ -34,6 +35,11 @@ pub(super) struct WalkState {
     /// check of the same removal (`koto session prune`'s rule g), which
     /// reads the same objects.
     prefix_stash: HashMap<String, Vec<ListedObject>>,
+    /// The reader of the children's copies a removal check finds in the
+    /// bucket, so one pass looks each child up once. Never shared with a
+    /// reader of local files alone, which takes a child this host doesn't
+    /// hold for gone.
+    copies: Option<OrphanedCopies>,
 }
 
 fn unchecked_of(e: BucketError) -> UncheckedError {
@@ -329,6 +335,11 @@ impl CloudBackend {
     /// before a delete: only the pointers the pass's judgment of `pred`
     /// didn't see are walked, from the pin guard's fresh listing; with no
     /// judgment in this pass, every pointer is.
+    ///
+    /// When nothing continues `pred` and the same listing shows copies of
+    /// its children's decisions, those are read too
+    /// ([`Self::orphaned_in_bucket`]): an open item whose child is gone
+    /// keeps `pred`. A session without copies pays no request for this.
     pub(crate) fn relation_walk(
         &self,
         pred: &str,
@@ -345,18 +356,49 @@ impl CloudBackend {
             .then(|| self.walk_state().memo.judged(&self.prefix, pred).cloned())
             .flatten();
         let facts = self.removal_facts(pred, judged.is_none());
-        let mut state = self.walk_state();
-        let walked = continues_bucket::walk(
+        let mut verdict = continues_bucket::walk(
             self,
-            &mut state.memo,
+            &mut self.walk_state().memo,
             &Start {
                 facts: &facts,
                 skip: judged.as_ref(),
                 extra: &[],
             },
             clock,
-        );
-        walked.verdict
+        )
+        .verdict;
+        let holds_copies = facts.ctx.is_ok_and(|ctx| ctx.holds_child_copies);
+        if holds_copies && !verdict.keeps() {
+            verdict.copies = self.orphaned_in_bucket(&facts.prefix, pred);
+        }
+        verdict
+    }
+
+    /// The open items of removed children `holder` has the only copies of
+    /// in the bucket, under workspace prefix `prefix`, and what couldn't be
+    /// read to tell. The area is read afresh; each child is looked up once
+    /// in a pass.
+    fn orphaned_in_bucket(&self, prefix: &str, holder: &str) -> HeldCopies {
+        // Taken out for the read, so no request is made under the lock.
+        let mut copies = self
+            .walk_state()
+            .copies
+            .take()
+            .unwrap_or_else(|| OrphanedCopies::new(self.local.base_dir()));
+        let held = copies.orphaned_open_in(self, prefix, holder, true);
+        self.walk_state().copies = Some(copies);
+        held
+    }
+
+    /// What an explicit removal of `holder` would lose of its removed
+    /// children's open items, as the bucket tells it: one listing of the
+    /// area, whatever this host's files say. `None` when this process sends
+    /// no request for the session (`--offline`, or another store's).
+    pub(crate) fn orphaned_at_removal(&self, holder: &str) -> Option<HeldCopies> {
+        if crate::session::store_context::offline_for(holder) {
+            return None;
+        }
+        Some(self.orphaned_in_bucket(&self.home(holder), holder))
     }
 
     /// The walk from `pred` under `pred_prefix` with `extra` passed in as
@@ -402,13 +444,14 @@ impl CloudBackend {
         .verdict
     }
 
-    /// Start a judgment pass: forget the memo's reads and every stashed
-    /// listing.
+    /// Start a judgment pass: forget the memo's reads, every stashed
+    /// listing and every child looked up.
     pub(crate) fn begin_relation_pass(&self) {
         let mut state = self.walk_state();
         state.memo.begin_pass();
         state.stash.clear();
         state.prefix_stash.clear();
+        state.copies = None;
     }
 
     /// The whole listing of `id`'s prefix the removal check just made, as
@@ -795,6 +838,7 @@ mod tests {
         cloud_backend_at, cloud_backend_under, serve, Endpoint, PREFIX,
     };
     use super::*;
+    use crate::decisions::children::orphaned::tests::plant_copy;
 
     const PRED_WS: &str = "0123456789abcdef";
 
@@ -870,6 +914,94 @@ mod tests {
         let requests = endpoint.requests();
         assert!(!requests.is_empty());
         assert!(requests.iter().all(|r| r.method == "GET"), "{requests:?}");
+    }
+
+    /// Bucket objects under session `v1`: its `ctx/` as
+    /// [`plant_copy`] writes it for a copy of each child's open question.
+    fn copies_in_the_bucket(children: &[&str]) -> Vec<(String, Vec<u8>)> {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for (i, child) in children.iter().enumerate() {
+            plant_copy(tmp.path(), child, &format!("{:012}", i + 1));
+        }
+        let mut objects = Vec::new();
+        let mut dirs = vec![tmp.path().to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let key = path.strip_prefix(tmp.path()).unwrap().to_str().unwrap();
+                    let bytes = std::fs::read(&path).unwrap();
+                    objects.push((format!("/{PREFIX}/v1/ctx/{key}"), bytes));
+                }
+            }
+        }
+        objects
+    }
+
+    fn heads(endpoint: &Endpoint) -> usize {
+        let requests = endpoint.requests();
+        requests.iter().filter(|r| r.method == "HEAD").count()
+    }
+
+    /// Copies only the bucket holds keep the session at the removal check,
+    /// each child looked up once in a pass, and again in the next. The test
+    /// endpoint answers every HEAD 200, so each child's state is then read,
+    /// and found missing.
+    #[test]
+    fn a_removal_check_keeps_a_session_for_the_copies_the_bucket_holds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let endpoint = serve(copies_in_the_bucket(&["gone"]));
+        let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
+        let clock = Clock::configured();
+        for guard in [false, true] {
+            let verdict = backend.relation_walk("v1", &clock, guard);
+            assert!(!verdict.kept_by_relation(), "{verdict:?}");
+            assert!(verdict.copies.unreadable.is_empty(), "{verdict:?}");
+            assert_eq!(verdict.copies.identities(), vec!["s-dec/000000000001"]);
+        }
+        assert_eq!(heads(&endpoint), 1);
+        let held = backend.orphaned_at_removal("v1").unwrap();
+        assert_eq!(held.identities(), vec!["s-dec/000000000001"]);
+        assert_eq!(heads(&endpoint), 1);
+
+        backend.begin_relation_pass();
+        assert!(backend.relation_walk("v1", &clock, false).copies.keeps());
+        assert_eq!(heads(&endpoint), 2);
+        assert!(endpoint
+            .requests()
+            .iter()
+            .all(|r| r.method == "GET" || r.method == "HEAD"));
+    }
+
+    /// A child whose state the bucket holds under its recorded prefix still
+    /// has the live record, so its copy keeps nothing.
+    #[test]
+    fn a_removal_check_leaves_a_child_the_bucket_still_holds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut objects = copies_in_the_bucket(&["there"]);
+        let file = crate::session::state_file_name("there");
+        objects.push((
+            format!("/{PRED_WS}/there/{file}"),
+            b"{\"schema_version\":1,\"session_id\":\"s-dec\"}\n".to_vec(),
+        ));
+        let endpoint = serve(objects);
+        let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
+        let verdict = backend.relation_walk("v1", &Clock::configured(), false);
+        assert!(!verdict.keeps(), "{verdict:?}");
+        assert_eq!(heads(&endpoint), 1);
+    }
+
+    /// A session without copies is asked about no child.
+    #[test]
+    fn a_removal_check_sends_no_head_without_copies() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let endpoint = serve(vec![(format!("/{PREFIX}/v1/ctx/koto/x"), b"{}".to_vec())]);
+        let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
+        let verdict = backend.relation_walk("v1", &Clock::configured(), false);
+        assert!(!verdict.copies.keeps(), "{verdict:?}");
+        assert_eq!(heads(&endpoint), 0);
     }
 
     #[test]

@@ -2035,6 +2035,49 @@ fn the_relation_renders_its_fields_and_lines() {
     assert!(relation_text(&RelationVerdict::default()).is_empty());
 }
 
+/// A verdict only the copies keep renders them without claiming a
+/// relation, and one a relation keeps as well renders both.
+#[test]
+fn a_verdict_kept_for_copies_renders_them_without_a_relation() {
+    use crate::decisions::children::orphaned::{HeldCopies, Orphaned};
+    let copies = HeldCopies {
+        orphaned: vec![Orphaned {
+            identity: "s-1/000000000001".to_string(),
+            what: "need",
+            child: "worker".to_string(),
+            child_prefix: "0123456789abcdef".to_string(),
+        }],
+        unreadable: vec!["copy k can't be read".to_string()],
+    };
+    let only = RelationVerdict {
+        copies: copies.clone(),
+        ..RelationVerdict::default()
+    };
+    assert!(only.keeps() && !only.kept_by_relation());
+    let fields = relation_json(&only);
+    assert!(!fields.contains_key("kept_by_relation"), "{fields:?}");
+    assert_eq!(
+        fields["orphaned_copies"],
+        json!([{"identity": "s-1/000000000001", "kind": "need", "child": "worker"}])
+    );
+    assert_eq!(fields["copies_unreadable"], json!(["copy k can't be read"]));
+    let lines = relation_text(&only);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("open need s-1/000000000001 from removed child worker"),
+        "{lines:?}"
+    );
+
+    let s = store();
+    s.chain();
+    let mut both = s.relation("v1", 10, 1000);
+    both.merge(only);
+    let fields = relation_json(&both);
+    assert_eq!(fields["kept_by_relation"], json!(true));
+    assert!(fields.contains_key("orphaned_copies"));
+    assert_eq!(relation_text(&both).len(), 2);
+}
+
 /// A random store with continues links among its koto sessions (some by
 /// name with no id, some with a malformed body, some naming absent names),
 /// over [`random_store`]'s.
