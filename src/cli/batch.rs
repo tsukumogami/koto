@@ -1324,7 +1324,26 @@ pub fn run_batch_scheduler_with(
         &spawned_this_tick,
         |task| registration.name_of(parent_name, task),
     );
-    let orphan_candidates = build_orphan_candidates(backend, parent_name, events, &name_to_task);
+    // Orphans come from the log as this tick left it. A parent with no
+    // registrations before this tick is not on the child list in `events`,
+    // and listing the store would report a child this tick spawned under a
+    // suffixed name (`<parent>.<task>-2`) as an orphan; once this tick has
+    // registered a child, read the log again so the list is used.
+    let after_registration;
+    let orphan_events: &[Event] =
+        if registration.registered_this_tick && !crate::cli::child_list::uses_child_list(events) {
+            match backend.read_events(parent_name) {
+                Ok((_, ev)) => {
+                    after_registration = ev;
+                    &after_registration
+                }
+                Err(_) => events,
+            }
+        } else {
+            events
+        };
+    let orphan_candidates =
+        build_orphan_candidates(backend, parent_name, orphan_events, &name_to_task);
     let feedback = SchedulerFeedback {
         entries: feedback_entries,
         orphan_candidates,
@@ -1863,10 +1882,11 @@ impl TickReads {
 
 /// The scheduler's view of the parent's registrations during one tick: the
 /// epoch it registers in and the name and id each task's latest
-/// registration names.
+/// registration names, and whether this tick wrote a registration.
 struct Registration {
     epoch: u64,
     children: HashMap<String, (String, String)>,
+    registered_this_tick: bool,
 }
 
 impl Registration {
@@ -1879,6 +1899,7 @@ impl Registration {
         Registration {
             epoch: crate::cli::child_list::current_epoch(events),
             children,
+            registered_this_tick: false,
         }
     }
 
@@ -1941,6 +1962,7 @@ impl Registration {
                 ),
             )
         })?;
+        self.registered_this_tick = true;
         self.children
             .insert(task_name.to_string(), (child_name.clone(), id.clone()));
         Ok((child_name, id))
