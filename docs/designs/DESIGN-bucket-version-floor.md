@@ -652,7 +652,46 @@ on every host that should keep writing.
 
 ## Security Considerations
 
-Not written yet: a later /design phase replaces this line.
+**Bucket text.** The floor comes from key names, which anyone with write
+access to the bucket controls. Keys parse only as `koto-floor.v1.` and three
+bounded decimal parts with no leading zeros; anything else fails closed and
+is named through the escaped, capped printer the index commands already use
+(`index_audit::shown`). The listing reads one page with a fixed key limit,
+and a truncated page fails closed. The gate never reads a key's body. The
+worst a crafted key can do is stop floor-aware writes, which write access
+can already do.
+
+**Permissions.** Writers need ListBucket on the `koto-floor.` prefix, which
+is new for credentials that stop at a workspace prefix. `raise` and `lower`
+need PutObject and DeleteObject on that prefix. The memo is a user-only file
+under the koto home, written by temp-file rename. `lower`'s exemption is a
+handle that accepts only `koto-floor.` keys and keeps the read-only and
+offline refusals, so it can't become a general bypass.
+
+**What's printed.** The refusal's upgrade command is a compiled-in constant,
+the README's install line, never built from bucket text, so a bucket can't
+point a user at another installer. It prints the bucket name and two
+versions, already in the host's configuration, and no endpoint, credential
+or bucket reply. `raise` stores the machine name and release in the key's
+body, as the name-index declaration does, readable by anyone who can read
+the bucket.
+
+**The floor is unauthenticated.** Anyone with write access can delete the
+keys, letting older floor-aware builds write again, or plant a high key,
+stopping every floor-aware writer. Write access is already full trust over
+every session in the bucket, since it can rewrite logs, fences and decisions
+directly, so the floor gives an attacker nothing new; it gives a mistake
+something new to break. `lower` is the only koto verb that removes keys, and
+it says what it gives up and asks first. Replace reads the floor live on
+every run, so a lowered floor stops new seals at once. Operators who want
+more can turn on bucket versioning or object lock for the `koto-floor.`
+prefix.
+
+**Residual risk.** A deleted floor quietly lets older floor-aware builds
+write again until someone notices, and seals already written are then
+exposed to them. Closing that would mean signing the floor, and nothing else
+in the bucket is signed either. Builds older than the floor-aware release
+are never refused at all.
 
 ## Consequences
 
