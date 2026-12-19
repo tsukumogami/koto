@@ -205,4 +205,18 @@ mod write_once_tests {
         assert!(!is_write_once_key("koto/childrenx/a"));
         assert!(!is_write_once_key("notes/koto/children/a"));
     }
+
+    #[test]
+    fn is_write_once_key_covers_adopted_area() {
+        assert!(is_adopted_area_key(
+            "koto/adopted/000000000003/history.json"
+        ));
+        assert!(is_adopted_area_key(
+            "KOTO/Adopted/000000000003/history.json"
+        ));
+        assert!(is_write_once_key("koto/adopted/000000000003/history.json"));
+        assert!(is_write_once_key("Koto/ADOPTED/x"));
+        assert!(!is_write_once_key("koto/adoptedx/a"));
+        assert!(!is_write_once_key("notes/koto/adopted/a"));
+    }
 }
