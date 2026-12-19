@@ -1743,12 +1743,22 @@ fn escalates_run_at_once_at_nineteen_record_only_one() {
     raise_many(&env, "worker", 19, "person:owner");
     let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
     let packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
-    let children: Vec<std::process::Child> = (0..6)
-        .map(|i| {
+    // Every attempt is recorded before any escalate starts. Recording one
+    // while earlier escalates are running in the same session would queue it
+    // on the session's manifest lock, and a slow host can run that queue past
+    // the lock wait, refusing the attempt rather than testing the cap.
+    let bases: Vec<String> = (0..6).map(|_| env.tried("worker", &[])).collect();
+    // The six escalates do contend on that lock, one after another. A wait
+    // far longer than six of them take keeps the lock from refusing any, so
+    // the only refusal left is the cap's.
+    let wait = [("KOTO_TEST_DECISION_LOCK_WAIT_MS", "120000")];
+    let children: Vec<std::process::Child> = bases
+        .iter()
+        .enumerate()
+        .map(|(i, basis)| {
             let q = format!("question=race-{i}");
-            let basis = env.tried("worker", &[]);
             env.command(
-                &[],
+                &wait,
                 &[
                     "decisions",
                     "record",
@@ -1766,7 +1776,7 @@ fn escalates_run_at_once_at_nineteen_record_only_one() {
                     "--subject",
                     &packet,
                     "--basis",
-                    &basis,
+                    basis,
                     "--by",
                     "session",
                 ],
