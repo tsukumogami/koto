@@ -246,6 +246,38 @@ here gets this. A session's answer, and a person's answer that reads
 rule for answers below: held only while it's the answer in effect on an open
 question whose raiser remains.
 
+**A removed child's open items keep the session holding their copies.** When
+a child records a question or need, koto puts a copy in the session
+responsible for the child. While the child is in the store, its own record
+keeps it and the copy keeps nothing. Once the child is removed, the copy is
+the only record left of an item nobody has decided, so the session holding it
+is a keeper of its hierarchy, alive or not, with no expiry. At its terminal
+tick it's kept with or without `--no-cleanup`:
+
+```json
+"retention": {"retained": true, "reason": "orphaned_copy",
+              "orphaned_copies": [{"identity": "58eabc99-.../000000000001",
+                                   "kind": "question", "child": "B"}]}
+```
+
+`orphaned_copies` lists each item's identity, whether it's a `question` or a
+`need`, and the removed child it came from. A copy that can't be read keeps
+the session too, and is listed in `copies_unreadable` with the reason. The
+check comes after a person's answer and before the hierarchy, and a session
+holding no copies pays only for a look at an absent directory. `koto session
+hierarchy` gives the keeper the same `orphaned_copies`, and its reason reads
+`kept: a removed child's undecided item is held in its hierarchy: <name>
+holds the only copy of open question <id> from removed child <child>`. `koto
+session prune` and `koto workspace prune --root` keep the hierarchy under that
+verdict. A parent's sweep keeps a finished child holding such a copy and lists
+it in `kept_children` with `"reason": "orphaned_copy"`.
+
+The copy stops keeping the session once its item is decided: taken over with
+`koto decisions inherit <id> --in <session>`, closed with `koto decisions
+dismiss <id> --in <session>`, or answered by a person in an accepted copy. An
+inherit makes the item the session's own, so that session is then kept for its
+own open item until that one is closed. No prune or age removes the copy.
+
 **Prunes that take part of a hierarchy.** `koto workspace prune --root`,
 `koto session prune --older-than` and `koto session prune --execution-dir`
 can remove some members of a hierarchy and leave others. None of them
@@ -278,7 +310,11 @@ of `{"question": "<identity>", "held": "raised" | "answer" | "pass_up" |
 "person_answer"}`, and `force_command`, the command that removes it anyway.
 A `person_answer` entry also carries `answer`, the answer's identity (the
 holding session's id and the answer's decision id), and the message names
-both the answer and the question it answered. A pin is refused
+both the answer and the question it answered. A session holding the only copy
+of a removed child's open item is refused with the same code; the error
+carries `orphaned_copies` (and `copies_unreadable`), and the message says to
+take each item over with `koto decisions inherit` or close it with `koto
+decisions dismiss` first. A pin is refused
 first, with code `pinned`, whatever the flags. `koto cancel <name> --cleanup`
 is refused the same way before the cancel is written.
 
@@ -300,7 +336,8 @@ koto session cleanup A --force
 objects, beside `live_members`, with one warning on stderr per question. A
 cleanup of a session that holds nothing prints what it printed before, with
 or without `--force`; `orphaned_questions` appears only when a forced removal
-orphaned something. Holds are matched by identity and read from the same
+orphaned something. Forcing out the only copy of a removed child's item adds
+`orphaned_copies` instead, with a warning that no record of it is left. Holds are matched by identity and read from the same
 judgment `koto decisions show` prints, so these hold nothing:
 
 - a withdrawn or settled question, and so its raiser;
@@ -321,10 +358,10 @@ answer always needs it.
 **Replacing one under the same name.** `koto init <name> --replace-terminal`
 doesn't move such a session aside the way it moves other kept predecessors.
 When the finished predecessor raised an open question, holds the answer in
-effect for one, holds a pass-up an open question rests on or holds a person's
-verified answer, or when its decisions can't be read, the replace exits 2
-with code `holds_question`,
-the same `questions` list and the same `force_command` as cleanup, and
+effect for one, holds a pass-up an open question rests on, holds a person's
+verified answer or holds the only copy of a removed child's open item, or when
+its decisions can't be read, the replace exits 2 with code `holds_question`,
+the same lists and the same `force_command` as cleanup, and
 leaves the predecessor where it is. To replace it anyway, remove it first:
 
 ```bash
@@ -340,8 +377,12 @@ addressee it had before it. Removing the raiser drops the question from every
 open read, while the answers and pass-ups aimed at it still list in their own
 sessions.
 
-**Under the cloud backend** the refusal works out what a session holds from
-the local store only. The pin check cleanup runs first is unchanged and
+**Under the cloud backend** the refusal works out which questions a session
+holds from the local store only. Copies are the exception: the cloud backend
+writes them to the bucket, so a removal asks the bucket for them, and looks up
+each child this host doesn't hold once, at the workspace prefix its copy
+records. A child found there is still present, so its copy keeps nothing; a
+lookup that fails keeps the session. The pin check cleanup runs first is unchanged and
 consults the bucket as cleanup always has. A host
 that has the answering session locally but not the asker sees no hold: as far
 as its store knows, the answer's raiser is gone, so the answer holds nothing.

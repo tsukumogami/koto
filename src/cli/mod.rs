@@ -797,6 +797,9 @@ pub enum SessionCommand {
     /// `holds_question`, and nothing removed, unless `--force` is passed.
     /// So is one holding a person's answer that reads `verified` on this
     /// host, whatever became of its question (held `person_answer`).
+    /// So is one holding the only copy of a removed child's undecided
+    /// question or need, listed in `orphaned_copies`: take each over with
+    /// `koto decisions inherit` or close it with `koto decisions dismiss`.
     /// So is one whose own decisions can't be read, or that answered or
     /// passed up a question whose session is here but can't be read: the
     /// refusal lists them in `decisions_unreadable`.
@@ -805,8 +808,10 @@ pub enum SessionCommand {
         name: String,
 
         /// Remove the session even when it holds an open question, its
-        /// answer or a pass-up, or its decisions can't be read. Prints
-        /// `orphaned_questions` (and `decisions_unreadable`) and warns on
+        /// answer or a pass-up, or the only copy of a removed child's open
+        /// item, or its decisions can't be read. Prints
+        /// `orphaned_questions` and `orphaned_copies` (and
+        /// `decisions_unreadable` and `copies_unreadable`) and warns on
         /// stderr for each. A pin still refuses it.
         #[arg(long)]
         force: bool,
