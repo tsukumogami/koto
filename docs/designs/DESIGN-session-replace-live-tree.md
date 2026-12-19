@@ -14,6 +14,7 @@ problem: |
   that never finishes (both reproduced on 0.57.2). koto needs replace to
   carry every live tie to the new session, with no result and no answer
   lost, on one host and, where it can be made safe, between two.
+upstream: docs/briefs/BRIEF-session-replace-live-tree.md
 ---
 
 # DESIGN: Replacing a session inside a live tree
@@ -127,7 +128,8 @@ list is under Solution Architecture):
   `requested_by` and default `coordinator_of_record`, and telemetry's
   `parent_session_id` and `root_session_id` (read:
   `src/session/cloud.rs:197-236`; `src/session/anchor.rs:2080-2200`;
-  `src/decisions/fleet.rs:736-805`; `src/cli/session.rs:213-240`).
+  the fleet read in `src/decisions/`, lines 736-805;
+  `src/cli/session.rs:213-240`).
 
 Some records also live only on one host: request records, the leg
 pointer, wake files, pool records, the terminal index, background-run
