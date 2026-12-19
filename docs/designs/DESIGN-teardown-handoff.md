@@ -822,12 +822,12 @@ start-copy is retried on S's next tick and by `koto session ensure`.
 holder with the flag set, the judge, `tick_hold`, `sweep_hold`, cleanup's `orphans` and `needed` all
 call `orphaned_open`, and keep the holder while an accepted undecided copy's child is gone. Under the
 cloud backend, `bucket_keepers` judges a child in another prefix by its session id before the
-delete, with one listing and a header read per candidate. A stopped holder whose area holds entries past its `koto/children-carried` mark, with a reachable
-responsible session, is kept by the carry-pending keeper until ensure, its own terminal tick or
-anchor close carries it up. `cleanup` without `--force` carries first and refuses if that fails.
-`--force` tries once and names what it couldn't carry. `deletable_keys` is unchanged, so the area
-goes with its session once nothing keeps it. A top-level line has no responsible session, so its
-area ends with its last run.
+delete, with one listing and a header read per candidate. A stopped holder whose area holds entries
+past its `koto/children-carried` mark, with a reachable responsible session, is kept by the
+carry-pending keeper until ensure, its own terminal tick or anchor close carries it up. `cleanup`
+without `--force` carries first and refuses if that fails. `--force` tries once and names what it
+couldn't carry. `deletable_keys` is unchanged, so the area goes with its session once nothing keeps
+it. A top-level line has no responsible session, so its area ends with its last run.
 
 ### No reachable session
 

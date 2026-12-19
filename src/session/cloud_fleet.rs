@@ -70,16 +70,6 @@ fn get(bucket: &GatedBucket, key: &str, max: usize) -> Result<Option<Vec<u8>>, S
     }
 }
 
-fn head(bucket: &GatedBucket, key: &str) -> Result<bool, String> {
-    match bucket.head_object(key) {
-        Ok((_, code)) if (200..300).contains(&code) => Ok(true),
-        Ok((_, 404)) => Ok(false),
-        Ok((_, code)) => Err(format!("the bucket answered {code}")),
-        Err(e) if is_not_found(&e) => Ok(false),
-        Err(e) => Err(without_url_userinfo(&e.to_string())),
-    }
-}
-
 /// Ask `request` on a thread of its own and wait at most `wait` for its
 /// answer. A request koto stopped waiting for ends by its bucket's own
 /// timeout.
@@ -130,16 +120,6 @@ impl FleetBucket for CloudBackend {
                 without_url_userinfo(&e.to_string())
             )),
         }
-    }
-
-    fn fleet_head(&self, key: &str) -> Result<bool, String> {
-        head(&self.bucket, key)
-    }
-
-    fn fleet_head_within(&self, key: &str, wait: Duration) -> Result<bool, String> {
-        let bucket = self.bucket_within(wait)?;
-        let key = key.to_string();
-        within(wait, move || head(&bucket, &key))
     }
 
     fn fleet_list_within(&self, prefix: &str, wait: Duration) -> Result<Vec<Listed>, String> {

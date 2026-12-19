@@ -69,10 +69,6 @@ impl FleetBucket for Mem {
     fn fleet_create(&self, _key: &str, _bytes: &[u8]) -> Result<bool, String> {
         panic!("a lookup writes nothing")
     }
-
-    fn fleet_head(&self, _key: &str) -> Result<bool, String> {
-        panic!("a lookup sends no HEAD")
-    }
 }
 
 // ===== This host's store =====

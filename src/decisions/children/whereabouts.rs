@@ -118,9 +118,10 @@ fn id_in(path: &Path) -> Option<Result<String, ()>> {
 ///
 /// One listing of the names that start with `name`'s first segment, without
 /// what a rename added to it, then one read of the header of each that
-/// [`name_before_moves`] can't tell from `name`, the recorded name first. Both renames koto makes (`--replace-terminal` and a
-/// rewind) keep the prefix and the start of the name. A session migrated to
-/// another workspace is found only while its source copy is there.
+/// [`name_before_moves`] can't tell from `name`, the recorded name first.
+/// Both renames koto makes (`--replace-terminal` and a rewind) keep the
+/// prefix and the start of the name. A session migrated to another
+/// workspace is found only while its source copy is there.
 pub(crate) fn in_bucket(
     bucket: &dyn FleetBucket,
     prefix: &str,

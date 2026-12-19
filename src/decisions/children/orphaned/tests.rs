@@ -391,10 +391,6 @@ impl FleetBucket for Counting {
     fn fleet_create(&self, _key: &str, _bytes: &[u8]) -> Result<bool, String> {
         panic!("the read writes nothing")
     }
-
-    fn fleet_head(&self, _key: &str) -> Result<bool, String> {
-        panic!("a child is looked up by a listing")
-    }
 }
 
 #[test]
