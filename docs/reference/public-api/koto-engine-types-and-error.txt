@@ -356,6 +356,9 @@ koto::engine::types::EventPayload::DocSectionRecorded::0: field: DocSectionRecor
 koto::engine::types::EventPayload::EnvironmentAdopted: variant struct
 koto::engine::types::EventPayload::EnvironmentAdopted::dropped: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<String>
 koto::engine::types::EventPayload::EnvironmentAdopted::environment: field: CommandEnvironment
+koto::engine::types::EventPayload::EnvironmentRefreshed: variant struct
+koto::engine::types::EventPayload::EnvironmentRefreshed::changed: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<String>
+koto::engine::types::EventPayload::EnvironmentRefreshed::dropped: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<String>
 koto::engine::types::EventPayload::EnvironmentRerecorded: variant tuple
 koto::engine::types::EventPayload::EnvironmentRerecorded::0: field: EnvironmentRerecorded
 koto::engine::types::EventPayload::EvidenceSubmitted: variant struct

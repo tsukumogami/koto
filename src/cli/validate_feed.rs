@@ -354,6 +354,16 @@ Body text.
         let result = validate_feed_with_spec(log.path().to_str().unwrap(), &shipped_spec());
         assert!(result.is_ok(), "shipped spec rejected: {:?}", result.err());
 
+        // A refreshed command environment, with both lists and with neither.
+        let log = write_temp(&format!(
+            "{}\n{}\n{}\n",
+            anchored_header_line(),
+            r#"{"seq":1,"timestamp":"2024-01-01T00:00:00Z","type":"environment_refreshed","payload":{"changed":["PATH","HOME"],"dropped":["","bin"]}}"#,
+            r#"{"seq":2,"timestamp":"2024-01-01T00:00:01Z","type":"environment_refreshed","payload":{}}"#,
+        ));
+        let result = validate_feed_with_spec(log.path().to_str().unwrap(), &shipped_spec());
+        assert!(result.is_ok(), "shipped spec rejected: {:?}", result.err());
+
         // The decider's event, in each shape the engine writes: applied with
         // every key, and an error with the optional keys absent or null.
         let log = write_temp(&format!(

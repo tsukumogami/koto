@@ -2026,6 +2026,22 @@ pub enum EventPayload {
         from: Option<PathBuf>,
         to: PathBuf,
     },
+    /// Appended by `koto session update --refresh-environment` when the
+    /// session's recorded command environment is recorded again from the
+    /// invoking shell. The header's `command_environment` holds the new
+    /// record; the event carries no value of any variable.
+    ///
+    /// `changed` names the recorded variables (`PATH`, `HOME`,
+    /// `XDG_CONFIG_HOME`) whose value changed, and `dropped` the entries of
+    /// the shell's `PATH` that weren't recorded, as in
+    /// [`EnvironmentAdopted`](EventPayload::EnvironmentAdopted). Several can
+    /// appear in one log.
+    EnvironmentRefreshed {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped: Vec<String>,
+    },
     /// Appended by `koto session import` after the source session's events,
     /// which the import copies verbatim, so the log says where everything
     /// before it came from: the workspace path and session name given to
@@ -2795,6 +2811,7 @@ impl EventPayload {
             EventPayload::EnvironmentAdopted { .. } => "environment_adopted",
             EventPayload::ExecutionAnchorRebound { .. } => "execution_anchor_rebound",
             EventPayload::ExecutionDirChanged { .. } => "execution_dir_changed",
+            EventPayload::EnvironmentRefreshed { .. } => "environment_refreshed",
             EventPayload::SessionImported { .. } => "session_imported",
             EventPayload::SessionSuperseded { .. } => "session_superseded",
             EventPayload::VariableCaptured { .. } => "variable_captured",
@@ -3223,6 +3240,14 @@ impl<'de> Deserialize<'de> for Event {
                 EventPayload::ExecutionDirChanged {
                     from: p.from,
                     to: p.to,
+                }
+            }
+            "environment_refreshed" => {
+                let p: EnvironmentRefreshedPayload = serde_json::from_value(payload_val.clone())
+                    .map_err(serde::de::Error::custom)?;
+                EventPayload::EnvironmentRefreshed {
+                    changed: p.changed,
+                    dropped: p.dropped,
                 }
             }
             "session_imported" => {
@@ -3845,6 +3870,14 @@ struct ExecutionAnchorAdoptedPayload {
 #[derive(Deserialize)]
 struct EnvironmentAdoptedPayload {
     environment: CommandEnvironment,
+    #[serde(default)]
+    dropped: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct EnvironmentRefreshedPayload {
+    #[serde(default)]
+    changed: Vec<String>,
     #[serde(default)]
     dropped: Vec<String>,
 }
@@ -5794,6 +5827,30 @@ mod tests {
         assert!(matches!(
             back.payload,
             EventPayload::ExecutionDirChanged { .. }
+        ));
+    }
+
+    #[test]
+    fn environment_refreshed_roundtrips() {
+        let json = r#"{"seq":1,"timestamp":"2026-01-01T00:00:00Z","type":"environment_refreshed","payload":{"changed":["PATH"],"dropped":["bin"]}}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        match &event.payload {
+            EventPayload::EnvironmentRefreshed { changed, dropped } => {
+                assert_eq!(changed, &vec!["PATH".to_string()]);
+                assert_eq!(dropped, &vec!["bin".to_string()]);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        assert_eq!(event.payload.type_name(), "environment_refreshed");
+        let back: Event = serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert_eq!(back.payload, event.payload);
+        let empty: Event = serde_json::from_str(
+            r#"{"seq":2,"timestamp":"2026-01-01T00:00:00Z","type":"environment_refreshed","payload":{}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            empty.payload,
+            EventPayload::EnvironmentRefreshed { ref changed, ref dropped } if changed.is_empty() && dropped.is_empty()
         ));
     }
 

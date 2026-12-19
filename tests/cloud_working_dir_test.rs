@@ -428,6 +428,44 @@ fn a_directory_that_does_not_resolve_is_refused_and_nothing_is_written() {
     assert_eq!(host.state_lines(NAME), lines, "nothing was written");
 }
 
+/// A refreshed command environment goes up with the header, so the next
+/// pull doesn't put the old record back.
+#[test]
+fn a_refreshed_environment_reaches_the_session_s_copy_in_the_bucket() {
+    let s3 = FakeS3::start(BUCKET);
+    let root = tempfile::TempDir::new().unwrap();
+    let host = cloud_host(&s3, root.path());
+    let ws = host.ws.clone();
+    init_in(&host, root.path(), &ws);
+    let key = state_key(&ws);
+
+    let path = "/opt/refreshed/bin:/usr/bin:/bin";
+    let output = host
+        .cmd()
+        .current_dir(&ws)
+        .env("PATH", path)
+        .args(["session", "update", NAME, "--refresh-environment"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        remote_header(&s3, &key)["command_environment"]["path"],
+        path
+    );
+    assert_eq!(events_of(&host, "environment_refreshed").len(), 1);
+
+    // A read pulls the bucket's copy; the record stays the refreshed one.
+    let run = koto_in(&host, &ws, &["status", NAME]);
+    assert!(run.ok(), "{}", run.describe());
+    let header: serde_json::Value = serde_json::from_str(&host.state_lines(NAME)[0]).unwrap();
+    assert_eq!(header["command_environment"]["path"], path);
+}
+
 /// `koto session rebind` is gone.
 #[test]
 fn session_rebind_no_longer_exists() {

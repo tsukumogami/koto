@@ -497,7 +497,8 @@ cleared environment: the live values of koto's default list of names and the nam
 template declares in `pass_env:`, the `PATH`, `HOME` and `XDG_CONFIG_HOME` recorded when the
 session was created, `KOTO_TICK_SESSION` and `KOTO_SESSIONS_BASE`, and any `KOTO_SESSION_*`
 variable that set the session's backend or credentials, so a `koto` command a gate runs
-reaches the same backend. No command replaces the record once it's there.
+reaches the same backend. Only `koto session update <name> --refresh-environment` replaces the
+record, from the shell it runs in.
 None of the three messages below is an error envelope or changes `action`, and none
 of them alters gate evidence or action output. Keep dispatching on `action` as usual.
 
@@ -506,7 +507,7 @@ exists or the failure looks like a missing command (exit code 127, or the shell'
 found` or `command not found` on stderr), `directive` opens with:
 
 ```
-[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH /home/dev/.nvm/versions/node/v20.1.0/bin. The recorded values don't change; to run with different values, start a new session: `koto init <new> --continues demo --supersede`, or `koto cancel --cleanup demo` then `koto init` again.
+[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH /home/dev/.nvm/versions/node/v20.1.0/bin. To record this shell's values instead, run `koto session update demo --refresh-environment`.
 ```
 
 When nothing is missing it says instead that the command ran under the session's recorded
@@ -515,11 +516,12 @@ value that's gone with nothing failing gets a shorter notice. A `--to` refused b
 non-overridable gate (`gate_blocked`) carries the same note inside its error message.
 
 Don't re-tick hoping it clears; it won't. Exporting a different `PATH` in your shell doesn't
-help either, since commands use the recorded one. Either put the tool back where the note
-says, or start a new session with the right environment: `koto cancel --cleanup <name>`, then
-`koto init` again from a shell where the tool is on `PATH`. Ask the user before discarding a
-session that holds work. `koto init <new> --template <path> --continues <name> --supersede`
-keeps the old run's context readable and fences it, so it's a takeover rather than a refresh.
+help on its own either, since commands use the recorded one. Either put the tool back where the
+note says, or run `koto session update <name> --refresh-environment` from a shell where the
+tool is on `PATH`: it records that shell's `PATH`, `HOME` and `XDG_CONFIG_HOME`, keeps the
+session's state and context, and the next tick runs with them. A session created with
+`--legacy-environment` has no record; it's refused, and its commands already use your shell's
+environment.
 
 **The adoption notice.** A session created by an earlier koto has no record. Its first
 `koto next` records one from your process and opens `directive` once with `[koto] Session
