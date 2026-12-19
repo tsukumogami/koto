@@ -1,0 +1,146 @@
+---
+schema: plan/v2
+status: Active
+execution_mode: multi-pr
+split_mode_source: default
+split_rationale: |
+  Incremental Value. Each step lands one behaviour a reader can run alone: the
+  directory change itself with the fence gone, the environment refresh, the
+  by-name open from the new directory, and the children carried along. The
+  design asks for one pull request per step, and keeping each small lets it
+  rebase over the parent-child list work that touches the same session and
+  advance code in parallel.
+tracking_level: none
+upstream: docs/designs/DESIGN-session-working-directory.md
+milestone: "A session's working directory is a setting"
+step_count: 4
+---
+
+# PLAN: A session's working directory is a setting
+
+## Status
+
+Active
+
+## Scope Summary
+
+`koto session rebind` goes, and `koto session update` takes its place with
+`--execution-dir DIR` and `--refresh-environment`. Changing a session's
+directory leaves its id, name and place in the bucket alone and refuses
+nothing: the session's bucket prefix is recorded the first time it is updated
+if it wasn't at creation, and the rebind fence (epoch, retired anchors,
+`session_rebound`), the whole-move leftovers and the context carry are
+deleted. A directory change on the cloud backend also writes a pointer under
+the new directory's prefix so a second host running there finds the session by
+name, and `--children` carries live children along.
+
+The resolver that turns a name into its home is shaped so the replace-in-a-live-tree
+design (`docs/designs/DESIGN-session-replace-live-tree.md`) can call it rather
+than copy it. shirabe's callers of `koto session rebind` change to the new verb
+in their own pull request in that repository.
+
+## Decomposition Strategy
+
+Walking skeleton. Step 1 crosses the whole path a directory change takes: the
+command line, the prefix backfill, the event, the header rewrite pushed through
+the cloud backend, and the next tick reading the new directory, on a parent and
+batch child in the in-process S3 test endpoint. It also deletes the fence, since
+the move back that the fence refuses is part of what step 1 shows. Later steps
+each add one behaviour on top of it, in the order of the design's
+Implementation Approach.
+
+## Steps
+
+### Step 1: a session's directory changes with `session update --execution-dir` and nothing is refused
+
+**Goal**: `koto session update NAME --execution-dir DIR` moves a session's
+working directory, on the local and cloud backends, without changing its id,
+name or bucket prefix, and without any later write from any directory being
+refused. `koto session rebind`, the rebind fence and the context carry are gone.
+
+**Acceptance Criteria**:
+
+- [ ] On the fake S3 endpoint, a parent and batch child are created in A;
+  `koto session update CHILD --execution-dir B` and then `--execution-dir A`
+  both exit 0, the child's header keeps the same `session_id`, and a
+  `koto context add` on the child from A and from B each exits 0 with no
+  `session_rebound` anywhere in their output.
+- [ ] The set of bucket keys under every prefix is the same before and after
+  the two updates, apart from the session's own log and context objects
+  changing in place (the run appears under one prefix).
+- [ ] With the creation directory deleted, `koto session update NAME
+  --execution-dir NEW` run from NEW and again from a third directory exits 0,
+  and `koto next` from NEW runs the state's action in NEW (its marker file
+  appears there) from the state the session was in.
+- [ ] A session whose header has its prefix stripped (the existing
+  `drop_recorded_prefix` helper) gets `origin.store.prefix` recorded by the
+  update, equal to its home before the update, and its bucket keys don't move.
+- [ ] The log records an `execution_dir_changed` event with `from` and `to`;
+  logs that hold `execution_anchor_rebound` still read.
+- [ ] An update to a directory that doesn't exist or isn't a directory exits
+  non-zero naming the path, and writes nothing; one during a `background: true`
+  run refuses with `background_run_in_flight` as before; one while a tick holds
+  the tick lock waits for it, bounded the way `koto next` waits for another.
+- [ ] `koto session rebind` is not a command (`koto session rebind --help`
+  fails), and no error message, doc or skill under `src/`, `docs/` or
+  `plugins/` names it; `cargo test --test doc_names` passes.
+
+**Check**: Run `cargo test --test cloud_working_dir_test`: the scenario tests
+for the move away and back, the deleted creation directory and the stripped
+prefix pass. Then `cargo test` and
+`cargo clippy --all-targets -- -D warnings` exit 0.
+
+**Dependencies**: None
+
+**Files**: `src/cli/mod.rs`, `src/cli/session.rs`, `src/session/cloud.rs`,
+`src/session/local.rs`, `src/session/rebind_fence.rs`,
+`src/session/fence_state.rs`, `koto-session-reader/src/engine/types.rs`,
+`tests/cloud_rebind_test.rs`, `tests/tick_lock_test.rs`
+
+### Step 2: `session update --refresh-environment` re-records the command environment
+
+**Goal**: A session whose recorded `PATH`, `HOME` or `XDG_CONFIG_HOME` has gone
+stale (koto#971) can be repaired in place by `koto session update NAME
+--refresh-environment`, run from the shell whose environment should be
+recorded, instead of starting a new session.
+
+**Acceptance Criteria**:
+
+- [ ] After a `PATH` entry the session recorded is removed from the invoking
+  shell's `PATH`, `koto session update NAME --refresh-environment` exits 0,
+  the header's `command_environment` holds the new `PATH`, and the next
+  `koto next` runs its command with it.
+- [ ] The log gains an `environment_refreshed` event listing the names that
+  changed and the dropped `PATH` entries, and no other value; a credential-like
+  variable in the invoking shell never appears in the header or the event.
+- [ ] The `pass` list is unchanged by a refresh.
+- [ ] A session created with `--legacy-environment` refuses the refresh,
+  saying it records no environment, and writes nothing.
+- [ ] `--execution-dir DIR --refresh-environment` in one call applies both and
+  appends both events; either alone leaves the other's field untouched.
+- [ ] The remedy printed by `command_environment_note` for a missing recorded
+  `PATH` entry names `koto session update NAME --refresh-environment`.
+
+**Check**: Run `cargo test refresh_environment`: the tests that drop a `PATH`
+entry, refresh, and run a tick with the new value pass, as do the legacy and
+credential cases. `cargo test --test doc_names` passes.
+
+**Dependencies**: Step 1
+
+**Files**: `src/cli/session.rs`, `src/engine/command_env.rs`,
+`src/cli/next_types.rs`, `koto-session-reader/src/engine/types.rs`
+
+### Step 3: a second host opens a moved session by name from the new directory
+
+A directory change writes `<newPrefix>/<name>/koto/home`, and `status`, `context get` and `--workspace` from that prefix read the session's home through it, refusing a same-named session with another id.
+
+### Step 4: `session update --children` carries live children, and without it the output names them
+
+Without `--children` the output lists live children whose directory differs from the new one as `left`; with it each is updated with its own event.
+
+## Implementation Sequence
+
+The steps run in order, each in its own pull request. Step 4 shares code with
+the parent-child list (`docs/designs/DESIGN-parent-child-list.md`); if that
+work lands first, step 4 reads the parent's list of children instead of the
+name-prefix walk.

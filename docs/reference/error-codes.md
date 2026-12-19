@@ -83,7 +83,7 @@ A last tick whose push failed keeps the session on this host instead of removing
 
 A write checks the bucket's version record and migration marker before it lands. When either can't be read (the request fails, or the version record doesn't parse), the answer is unknown rather than "none": the write is kept on this host, nothing is sent to the bucket, and the command exits 3 with `push_owed`, `reason: unreachable` and `applied: true`. When the bucket's version is ahead of the one this host's copy was last synced at, the write is refused before it lands: `session_conflict` with `applied: false`. When the migration marker appears after the write landed here (another host imported the session in between), the bucket refuses the push: the command exits 2 with `session_migrated` in place of its answer (`koto next` in its error envelope on stdout, other commands with the message on stderr), and the write stays on this host only. Commands on one host update a session's version record one at a time; a command that waits more than ten seconds for another koto process to finish with it fails, saying the session's version record is locked and nothing was written. Run it again.
 
-A command that moves objects in the bucket reports each object it couldn't move rather than reading the move as done. `koto session resolve <name> --keep remote` fetches every object of the bucket's copy before it writes anything here; when one fetch fails it exits 3 with `applied: false` and `objects` naming the keys it couldn't fetch, and this host's copy is left as it was. `koto session rebind` and `koto rewind` finish their move on this host; an object the bucket didn't take under the new name is owed there, and the command exits 3 with `push_owed`, `applied: true`, naming it in `owed`. Run `koto session flush <name>` once the bucket answers.
+A command that moves objects in the bucket reports each object it couldn't move rather than reading the move as done. `koto session resolve <name> --keep remote` fetches every object of the bucket's copy before it writes anything here; when one fetch fails it exits 3 with `applied: false` and `objects` naming the keys it couldn't fetch, and this host's copy is left as it was. `koto rewind`, when it renames the children of a rewound state, finishes its move on this host; an object the bucket didn't take under the new name is owed there, and the command exits 3 with `push_owed`, `applied: true`, naming it in `owed`. Run `koto session flush <name>` once the bucket answers.
 
 ### removal_unconfirmed and session_lookup_failed
 
@@ -110,7 +110,7 @@ A last tick run with `--offline` or `--allow-store-mismatch` sends no request, s
 
 | Code | Exit | Meaning | Next step |
 |------|:----:|---------|-----------|
-| `invalid_usage` | 2 | Either flag on a verb that only reads, on `koto session cleanup`, `koto session flush`, `koto session resolve`, `koto session rebind` or `koto workspace prune`, on a verb that names no existing session, with `--workspace`, or `--offline` on `koto session prune`. Nothing was read or changed. | Run the command without the flag. |
+| `invalid_usage` | 2 | Either flag on a verb that only reads, on `koto session cleanup`, `koto session flush`, `koto session resolve` or `koto workspace prune`, on a verb that names no existing session, with `--workspace`, or `--offline` on `koto session prune`. Nothing was read or changed. | Run the command without the flag. |
 
 ## Error conditions by command
 
@@ -207,18 +207,17 @@ The `details` array is empty when the error isn't field-specific. The fourteen e
 |------|:----:|---------|
 | `gate_blocked` | 1 | One or more command gates failed or timed out, or `koto next --to` was refused because the edge to its target depends on an `overridable: false` gate whose current result doesn't satisfy that edge (the message and `details` name the gate; nothing is appended). Transient -- may resolve on retry. |
 | `integration_unavailable` | 1 | The state declares an integration but no runner is available. Transient. |
-| `concurrent_access` | 1 | Another koto command holds the session's `tick.lock` exclusive (a move or an import of the session), and still held it when the tick's 30-second wait ran out. Nothing was written. Transient -- wait and retry. Two `koto next` calls on one session share the lock and don't refuse each other. |
+| `concurrent_access` | 1 | Another koto command holds the session's `tick.lock` exclusive (a directory change, a move or an import of the session), and still held it when the tick's 30-second wait ran out. Nothing was written. Transient -- wait and retry. Two `koto next` calls on one session share the lock and don't refuse each other. |
 | `invalid_submission` | 2 | The `--with-data` payload is malformed, too large, or fails schema validation. Caller must fix the payload. |
 | `precondition_failed` | 2 | A logical precondition wasn't met: `--with-data` and `--to` used together, `--to` targets an invalid state, or the state has no `accepts` block. |
 | `terminal_state` | 2 | Evidence was submitted to a terminal state. The workflow is already done. |
 | `workflow_not_initialized` | 2 | No state file found for the given workflow name. |
 | `template_error` | 3 | A structural template problem: cycle detected, chain limit reached, ambiguous transition, dead-end state, unresolvable transition, or unknown state. |
 | `persistence_error` | 3 | A disk I/O failure while reading or writing the state file. |
-| `execution_anchor_mismatch` | 2 | The tick ran from a directory that is neither the session's execution anchor nor beneath it. The message names the bound directory. Run `koto next` from there, or rebind the session. |
-| `execution_anchor_unresolvable` | 3 | The session's recorded execution anchor names nothing on this machine -- the checkout was deleted or the session moved machines. Rebind the session to where the tree is now. |
+| `execution_anchor_mismatch` | 2 | The tick ran from a directory that is neither the session's execution anchor nor beneath it. The message names the bound directory. Run `koto next` from there, or, if the checkout moved, `koto session update <name> --execution-dir <dir>`. |
+| `execution_anchor_unresolvable` | 3 | The session's recorded execution anchor names nothing on this machine -- the checkout was deleted or the session moved machines. Point the session at where the tree is now with `koto session update <name> --execution-dir <dir>`. |
 | `capture_unset` | 3 | A state's instruction text, or a field of one of its gates, reads a `capture_stdout_as` name that no state delivered on this run. That includes a non-overridable gate `koto next --to` evaluates. The message names the value and the state that produces it. |
 | `nested_invocation` | 2 | The tick was started from inside a command koto is running. Take the `koto next` call out of the command. |
-| `session_rebound` | 2 | A whole-binding move fenced the session off from this tick: the tick ran from under an anchor the move retired, deeper than the current anchor it is also under. Nothing was written. Run `koto next` from the anchor the message names. |
 
 Exit code 1 means transient -- the agent can retry without changing its behavior. Exit code 2 means the agent must change something (fix the payload, pick a different target, etc.).
 
@@ -228,7 +227,7 @@ Exit code 1 means transient -- the agent can retry without changing its behavior
 |:---------:|----------|------|
 | 0 | Success | Normal response (any variant) |
 | 1 | Transient | `gate_blocked`, `integration_unavailable`, engine I/O errors |
-| 2 | Caller error | `invalid_submission`, `precondition_failed`, `terminal_state`, `workflow_not_initialized`, `execution_anchor_mismatch`, `nested_invocation`, `session_rebound` |
+| 2 | Caller error | `invalid_submission`, `precondition_failed`, `terminal_state`, `workflow_not_initialized`, `execution_anchor_mismatch`, `nested_invocation` |
 | 3 | Infrastructure | Corrupt state file, template hash mismatch, template parse failure, `execution_anchor_unresolvable`, `capture_unset` |
 
 #### Execution anchoring
@@ -238,7 +237,7 @@ A session records the directory it was created in and every tick is checked agai
 **Wrong tree (exit code 2)** -- the tick ran from a directory that is neither the anchor nor beneath it:
 
 ```json
-{"error":{"code":"execution_anchor_mismatch","message":"workflow 'my-workflow' is bound to /home/dev/repo; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session rebind my-workflow --to <dir>` if the checkout moved","details":[]}}
+{"error":{"code":"execution_anchor_mismatch","message":"workflow 'my-workflow' is bound to /home/dev/repo; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
 ```
 
 Standing in a subdirectory of the anchor is fine -- the tick is accepted and its commands still run at the anchor itself, so a command means the same thing from anywhere in the tree.
@@ -246,12 +245,12 @@ Standing in a subdirectory of the anchor is fine -- the tick is accepted and its
 **Anchor does not resolve (exit code 3)** -- the recorded directory names nothing on this machine:
 
 ```json
-{"error":{"code":"execution_anchor_unresolvable","message":"workflow 'my-workflow' is bound to /home/dev/repo, which does not resolve on this machine (host-7); run `koto session rebind my-workflow --to <dir>` if the checkout moved","details":[]}}
+{"error":{"code":"execution_anchor_unresolvable","message":"workflow 'my-workflow' is bound to /home/dev/repo, which does not resolve on this machine (host-7); run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
 ```
 
-The two codes are separate because the repairs differ: change directory for the first, rebind for the second.
+The two codes are separate because the repairs differ: change directory for the first, point the session at the tree's new location for the second.
 
-Both messages name `koto session rebind <session> --to <dir>`, which moves the session's anchor to the directory you name (or, with `--to` omitted, to the directory you run it from). It's the only verb that changes an anchor, and it records the move as an `execution_anchor_rebound` event. The wrong-tree refusal can also be repaired by simply running from the anchor; the unresolvable one cannot, so rebinding is its only repair short of restoring the tree. Route on the code rather than the message text.
+Both messages name `koto session update <session> --execution-dir <dir>`, which sets the directory the session runs in. It's the only verb that changes it, it runs from any directory, and it records the change as an `execution_dir_changed` event. The wrong-tree refusal can also be repaired by simply running from the anchor; the unresolvable one cannot, so the update is its only repair short of restoring the tree. Route on the code rather than the message text.
 
 Anchor comparison is byte-exact over `fs::canonicalize` output. That resolves `.`, `..`, and symlinks and strips trailing slashes, so a symlinked path and a trailing-slash variant of the anchor both satisfy it. It does not case-fold: a path differing only in case names a different directory and is refused, on every platform including case-insensitive filesystems.
 
@@ -366,23 +365,23 @@ Reinitialize the workflow to pick up the new template.
 
 ---
 
-### session rebind
+### session update
 
-`koto session rebind` refuses a missing target directory, a file, or an unknown session on stderr with exit 1. While a `background: true` run of the session is in flight it refuses on stdout, exit 2, with the run's id beside the code; keep ticking until its result is delivered, or cancel it, then rebind:
+`koto session update` needs `--intent`, `--execution-dir` or both; with neither, clap refuses it as a usage error, exit 2. An unknown session, an `--execution-dir` that names nothing or names a file, or an intent over 1024 characters is refused on stderr with exit 1, and nothing is written.
+
+While a `background: true` run of the session is in flight, `--execution-dir` refuses on stdout, exit 2, with the run's id beside the code; wait for the run to end, or `koto cancel` the session, then run the update again:
 
 ```json
-{"error":{"code":"background_run_in_flight","message":"...","run_id":"..."},"command":"session rebind"}
+{"error":{"code":"background_run_in_flight","message":"...","run_id":"..."},"command":"session update"}
 ```
 
-`--workspace` refuses first, with `workspace_read_only`, and `session_migrated` keeps its flat shape.
+A tick in progress is waited for, within the same bound a tick waits for another. Past that bound the update refuses on stdout with `concurrent_access`, exit 1, and nothing is written; run it again once the tick finishes:
 
-**`session_rebound`** is the fence a rebind leaves behind, and it reaches other commands, not only rebind. Every message starts `session_rebound:` and names the anchor the session is bound to now; nothing was written. `koto next` reports it as a structured `session_rebound` code, exit 2. Other verbs fail non-zero with it on stderr. It fires in these cases:
+```json
+{"error":{"code":"concurrent_access","message":"session 'deploy' has a tick in progress, ..."},"command":"session update"}
+```
 
-- **Plain rebind, cloud backend.** A write ran from the exact anchor a rebind retired (its bucket prefix is a retired anchor's and not the current one's), or from a command whose latest read of the session came before the rebind.
-- **A session an older koto moved whole, either backend.** An older koto could move a session's whole binding (its held-by links, publish location and command environment along with the anchor); such a header records `origin.whole_epoch`. A write to it is refused when the process's first read of the session came before that move, wherever it runs and even if it read the session again afterwards. It's also refused when the process runs under a retired anchor and its directory is either outside the current anchor, or inside it but under a retired anchor deeper than the current one. A directory under no retired anchor passes the directory rule, and so does a process whose working directory can't be read (it was removed, say): with no directory there's nothing to compare. The read rule still applies to it.
-- **A push the bucket is ahead of.** Under the cloud backend, a push whose bucket copy records a higher `anchor_epoch`, or retired the anchor the pushed header names, is refused rather than replaced, and so is `koto session resolve --keep local` over such a copy. `--children=accept-local` checks each child the same way: a child moved past this host's copy is reported `errored` with the `session_rebound` message and left as the move wrote it. This covers a refused conditional PUT, a bucket that answers conditional writes `501` (read from the bucket's header just before an unconditional PUT, which leaves a small window), and a flush that meets the `version.json` an older koto's whole move uploaded.
-
-Stop writing from the old place. If this process owns the session now, run the command again from the directory the message names; otherwise the session has a new holder and this process is done with it.
+Under the cloud backend, a session an older koto created that koto can't locate refuses with `session_unlocated`, exit 2, before anything is written. A push the bucket doesn't confirm exits 3 with `push_owed`, the update having finished on this host. `--workspace` refuses first, with `workspace_read_only`, and `session_migrated` keeps its flat shape.
 
 ---
 

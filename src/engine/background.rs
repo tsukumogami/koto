@@ -871,12 +871,13 @@ pub fn run_in_flight(session_dir: &Path) -> Option<String> {
     })
 }
 
-/// The message of a move refused while run `run_id` is in flight.
+/// The message of a rename or directory change refused while run `run_id`
+/// is in flight.
 pub fn in_flight_refusal(session: &str, run_id: &str) -> String {
     format!(
         "background_run_in_flight: session '{session}' has background run '{run_id}' in flight \
-         on this machine; wait for it to end (or `koto cancel {session}`) before moving the \
-         session"
+         on this machine; wait for it to end (or `koto cancel {session}`) and run the command \
+         again"
     )
 }
 

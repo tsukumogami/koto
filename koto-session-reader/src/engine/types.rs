@@ -229,39 +229,6 @@ pub struct SessionOrigin {
     pub anchor: PathBuf,
     /// The session store the session was created in.
     pub store: SessionStoreIdentity,
-    /// How many times `koto session rebind` has moved the anchor: the
-    /// rebind's fence (koto#477). A cloud write from a process that read a
-    /// lower epoch refuses with `session_rebound` instead of forking the log.
-    /// `0`, and omitted, until the first rebind; an origin written before the
-    /// field existed reads as `0`, and an older koto ignores the field.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub anchor_epoch: u64,
-    /// The anchors a rebind moved the session away from, canonical. A cloud
-    /// write run from one of them (and not from the current anchor) refuses
-    /// with `session_rebound`, so a predecessor still working in the old
-    /// anchor gets an error rather than a second history. A rebind back to
-    /// one of them takes it off the list.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retired_anchors: Vec<PathBuf>,
-    /// The `anchor_epoch` the last whole-binding move wrote, `0` (and
-    /// omitted) for a session no such move has touched. While it is above
-    /// `0`, every write of the session on either backend refuses with
-    /// `session_rebound` when the writer read a lower epoch, or when it runs
-    /// from under a retired anchor that is deeper than the current anchor it
-    /// is also under. A session without it keeps the plain rebind's fence.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub whole_epoch: u64,
-    /// Set by a whole-binding move's commit and cleared by its last write,
-    /// once the held-by links, the publish location and the command
-    /// environment are moved. A move that stopped after its commit leaves it
-    /// set until the move is run again. Omitted when false; an older koto
-    /// drops it.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub whole_parts_owed: bool,
-}
-
-fn is_zero_u64(n: &u64) -> bool {
-    *n == 0
 }
 
 /// Which session store holds a session: the backend kind and its
@@ -2045,6 +2012,20 @@ pub enum EventPayload {
         from: Option<PathBuf>,
         to: PathBuf,
     },
+    /// Appended by `koto session update --execution-dir` when a session's
+    /// working directory, the one every tick runs its gates and actions in,
+    /// changes. The change is a setting: the session's id, name and stored
+    /// location stay as they were. Several can appear in one log.
+    ///
+    /// `from` is absent when the session recorded no directory. Logs
+    /// written by an older koto record the same change as
+    /// [`ExecutionAnchorRebound`](EventPayload::ExecutionAnchorRebound),
+    /// which still reads.
+    ExecutionDirChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<PathBuf>,
+        to: PathBuf,
+    },
     /// Appended by `koto session import` after the source session's events,
     /// which the import copies verbatim, so the log says where everything
     /// before it came from: the workspace path and session name given to
@@ -2813,6 +2794,7 @@ impl EventPayload {
             EventPayload::ExecutionAnchorAdopted { .. } => "execution_anchor_adopted",
             EventPayload::EnvironmentAdopted { .. } => "environment_adopted",
             EventPayload::ExecutionAnchorRebound { .. } => "execution_anchor_rebound",
+            EventPayload::ExecutionDirChanged { .. } => "execution_dir_changed",
             EventPayload::SessionImported { .. } => "session_imported",
             EventPayload::SessionSuperseded { .. } => "session_superseded",
             EventPayload::VariableCaptured { .. } => "variable_captured",
@@ -3233,6 +3215,14 @@ impl<'de> Deserialize<'de> for Event {
                             to: p.to,
                         }
                     }
+                }
+            }
+            "execution_dir_changed" => {
+                let p: ExecutionAnchorReboundPayload = serde_json::from_value(payload_val.clone())
+                    .map_err(serde::de::Error::custom)?;
+                EventPayload::ExecutionDirChanged {
+                    from: p.from,
+                    to: p.to,
                 }
             }
             "session_imported" => {
@@ -5402,37 +5392,6 @@ mod tests {
         assert_eq!(parsed.session_id, "");
     }
 
-    /// The origin keeps `whole_parts_owed` through a read and a write when
-    /// it is true, and writes no such key when it is false or absent.
-    #[test]
-    fn session_origin_keeps_whole_parts_owed_and_omits_it_when_false() {
-        let with = |owed: &str| {
-            format!(
-                r#"{{"schema_version":1,"workflow":"wf","template_hash":"h","created_at":"t","origin":{{"anchor":"/a","store":{{"kind":"local","base":"/s"}},"anchor_epoch":1,"whole_epoch":1{owed}}}}}"#
-            )
-        };
-        let written = |json: &str| -> serde_json::Value {
-            let parsed: StateFileHeader = serde_json::from_str(json).unwrap();
-            serde_json::to_value(&parsed).unwrap()
-        };
-
-        let v = written(&with(r#","whole_parts_owed":true"#));
-        assert_eq!(
-            v["origin"]["whole_parts_owed"], true,
-            "the mark was dropped on write: {v}"
-        );
-        assert_eq!(v["origin"]["whole_epoch"], 1, "{v}");
-
-        for owed in [r#","whole_parts_owed":false"#, ""] {
-            let v = written(&with(owed));
-            assert!(
-                v["origin"].get("whole_parts_owed").is_none(),
-                "a false mark was written: {v}"
-            );
-            assert_eq!(v["origin"]["whole_epoch"], 1, "{v}");
-        }
-    }
-
     #[test]
     fn generate_session_id_format() {
         let id = generate_session_id();
@@ -5815,6 +5774,27 @@ mod tests {
         let serialized = serde_json::to_string(&event).unwrap();
         assert!(serialized.contains("intent_updated"));
         assert!(serialized.contains("test goal"));
+    }
+
+    #[test]
+    fn execution_dir_changed_roundtrips() {
+        let json = r#"{"seq":1,"timestamp":"2026-01-01T00:00:00Z","type":"execution_dir_changed","payload":{"from":"/old/checkout","to":"/new/checkout"}}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        match &event.payload {
+            EventPayload::ExecutionDirChanged { from, to } => {
+                assert_eq!(from.as_deref(), Some(std::path::Path::new("/old/checkout")));
+                assert_eq!(to, std::path::Path::new("/new/checkout"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        assert_eq!(event.payload.type_name(), "execution_dir_changed");
+        let serialized = serde_json::to_string(&event).unwrap();
+        assert!(serialized.contains("execution_dir_changed"), "{serialized}");
+        let back: Event = serde_json::from_str(&serialized).unwrap();
+        assert!(matches!(
+            back.payload,
+            EventPayload::ExecutionDirChanged { .. }
+        ));
     }
 
     #[test]

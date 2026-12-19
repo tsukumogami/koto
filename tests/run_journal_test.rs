@@ -1114,7 +1114,7 @@ fn stdin_and_session_start_sessions_write_session_started() {
 }
 
 #[test]
-fn rebind_writes_no_session_started() {
+fn a_directory_change_writes_no_session_started() {
     let env = Env::new();
     let t = env.template("simple.md", SIMPLE);
     env.init("moved", &t);
@@ -1123,9 +1123,9 @@ fn rebind_writes_no_session_started() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     env.ok(&[
         "session",
-        "rebind",
+        "update",
         "moved",
-        "--to",
+        "--execution-dir",
         elsewhere.to_str().unwrap(),
     ]);
     assert_eq!(env.raw_journal(), before);
@@ -1171,7 +1171,7 @@ fn session_update_appends_only_its_event_and_leaves_the_header_untouched() {
     assert_eq!(env.raw_journal(), journal_before);
 }
 
-/// `handle_update` appends through `SessionBackend::append_event`, the
+/// `record_intent` appends through `SessionBackend::append_event`, the
 /// store's commit funnel, not to the state file directly.
 #[test]
 fn session_update_appends_through_the_session_backend() {
@@ -1179,7 +1179,7 @@ fn session_update_appends_through_the_session_backend() {
     let t = env.template("simple.md", SIMPLE);
     env.init("described", &t);
     let backend = FunnelBackend::new(&env.sessions());
-    koto::cli::session::handle_update(&backend, "described", "a new intent").unwrap();
+    koto::cli::session::record_intent(&backend, "described", "a new intent").unwrap();
     assert_eq!(
         backend.appended(),
         vec![("described".to_string(), "intent_updated".to_string())]

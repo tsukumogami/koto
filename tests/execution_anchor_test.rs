@@ -295,8 +295,11 @@ fn a_tick_from_a_different_tree_is_refused_and_names_the_anchor() {
         "refusal must name the bound directory, got {}",
         message
     );
-    // The way forward removes nothing: move to the anchor, or rebind.
-    assert!(message.contains("koto session rebind wf"), "{message}");
+    // The way forward removes nothing: move to the anchor, or change it.
+    assert!(
+        message.contains("koto session update wf --execution-dir"),
+        "{message}"
+    );
     for removal in [
         "session cleanup",
         "--cleanup",
@@ -411,8 +414,8 @@ fn an_anchor_that_no_longer_resolves_is_a_distinct_refusal() {
     let message = run.json["error"]["message"].as_str().unwrap();
     assert!(message.contains(anchor.to_str().unwrap()));
     assert!(
-        message.contains("rebind"),
-        "the refusal must point at the rebind verb, got {}",
+        message.contains("koto session update wf --execution-dir"),
+        "the refusal must point at the verb that changes the directory, got {}",
         message
     );
     assert_eq!(
@@ -423,26 +426,26 @@ fn an_anchor_that_no_longer_resolves_is_a_distinct_refusal() {
 }
 
 // ---------------------------------------------------------------------------
-// R13: rebinding a session whose checkout moved
+// R13: changing the directory a session whose checkout moved
 //
-// Both refusals above name `koto session rebind` as the repair, so
+// Both refusals above name `koto session update --execution-dir` as the repair, so
 // these cases are the other half of those: a refusal a developer can
 // actually act on, and a move that lands in the log rather than
 // happening quietly.
 // ---------------------------------------------------------------------------
 
-/// The `execution_anchor_rebound` payloads in a session's log, oldest
+/// The `execution_dir_changed` payloads in a session's log, oldest
 /// first.
-fn rebound_events(home: &Path, name: &str) -> Vec<serde_json::Value> {
+fn dir_change_events(home: &Path, name: &str) -> Vec<serde_json::Value> {
     events(home, name)
         .into_iter()
-        .filter(|e| e["type"] == "execution_anchor_rebound")
+        .filter(|e| e["type"] == "execution_dir_changed")
         .map(|e| e["payload"].clone())
         .collect()
 }
 
 #[test]
-fn a_moved_checkout_is_repaired_by_rebinding_and_ticks_from_the_new_tree() {
+fn a_moved_checkout_is_repaired_by_a_directory_change_and_ticks_from_the_new_tree() {
     let home = TempDir::new().unwrap();
     let old = dir(home.path(), "checkout");
     let moved = dir(home.path(), "moved-checkout");
@@ -455,19 +458,28 @@ fn a_moved_checkout_is_repaired_by_rebinding_and_ticks_from_the_new_tree() {
     assert_eq!(refused.json["error"]["code"], "execution_anchor_mismatch");
 
     // The one command the refusal names.
-    let rebind = run_koto(
+    let update = run_koto(
         home.path(),
         &moved,
-        &["session", "rebind", "wf", "--to", moved.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "wf",
+            "--execution-dir",
+            moved.to_str().unwrap(),
+        ],
     );
-    assert!(rebind.success, "rebind failed: {}", rebind.stdout);
-    assert_eq!(rebind.json["rebound"], serde_json::json!(true));
+    assert!(update.success, "session update failed: {}", update.stdout);
     assert_eq!(
-        rebind.json["from"],
+        update.json["execution_dir"]["changed"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        update.json["execution_dir"]["from"],
         serde_json::json!(old.to_str().unwrap())
     );
     assert_eq!(
-        rebind.json["to"],
+        update.json["execution_dir"]["to"],
         serde_json::json!(moved.to_str().unwrap())
     );
 
@@ -479,20 +491,20 @@ fn a_moved_checkout_is_repaired_by_rebinding_and_ticks_from_the_new_tree() {
 
     // ...and the move is in the log, with both ends of it.
     assert_eq!(
-        rebound_events(home.path(), "wf"),
+        dir_change_events(home.path(), "wf"),
         vec![serde_json::json!({
             "from": old.to_str().unwrap(),
             "to": moved.to_str().unwrap(),
         })]
     );
 
-    // Anchor rebinding moves the anchor and nothing else: it never
+    // Anchor changing the directory moves the anchor and nothing else: it never
     // re-applies a template variable, which only an accepted attach does.
     assert!(
         !event_types(home.path(), "wf")
             .iter()
             .any(|t| t == "variables_rebound"),
-        "session rebind must not append variables_rebound"
+        "session update must not append variables_rebound"
     );
 
     // The tick that was refused now runs, and it runs in the new tree.
@@ -510,31 +522,9 @@ fn a_moved_checkout_is_repaired_by_rebinding_and_ticks_from_the_new_tree() {
 }
 
 #[test]
-fn rebind_defaults_to_the_directory_it_runs_in() {
-    let home = TempDir::new().unwrap();
-    let old = dir(home.path(), "checkout");
-    let moved = dir(home.path(), "moved-checkout");
-    init_at(home.path(), &old, "wf", PLAIN_TEMPLATE);
-
-    // No `--to`: stand in the checkout you moved to and rebind.
-    let rebind = run_koto(home.path(), &moved, &["session", "rebind", "wf"]);
-    assert!(rebind.success, "rebind failed: {}", rebind.stdout);
-    assert_eq!(
-        rebind.json["to"],
-        serde_json::json!(moved.to_str().unwrap())
-    );
-    assert_eq!(
-        header(home.path(), "wf")["execution_dir"],
-        serde_json::json!(moved.to_str().unwrap())
-    );
-
-    assert!(run_koto(home.path(), &moved, &["next", "wf"]).success);
-}
-
-#[test]
-fn rebind_repairs_an_anchor_that_no_longer_resolves() {
+fn a_directory_change_repairs_an_anchor_that_no_longer_resolves() {
     // The other refusal: the recorded directory is gone, so there is
-    // nowhere to change to. Rebinding is the only way out.
+    // nowhere to change to. Changing the directory is the only way out.
     let home = TempDir::new().unwrap();
     let old = dir(home.path(), "checkout");
     let moved = dir(home.path(), "moved-checkout");
@@ -547,12 +537,18 @@ fn rebind_repairs_an_anchor_that_no_longer_resolves() {
         "execution_anchor_unresolvable"
     );
 
-    let rebind = run_koto(
+    let update = run_koto(
         home.path(),
         &moved,
-        &["session", "rebind", "wf", "--to", moved.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "wf",
+            "--execution-dir",
+            moved.to_str().unwrap(),
+        ],
     );
-    assert!(rebind.success, "rebind failed: {}", rebind.stdout);
+    assert!(update.success, "session update failed: {}", update.stdout);
 
     let tick = run_koto(home.path(), &moved, &["next", "wf"]);
     assert!(
@@ -563,7 +559,7 @@ fn rebind_repairs_an_anchor_that_no_longer_resolves() {
 }
 
 #[test]
-fn rebind_is_symlink_and_trailing_slash_insensitive() {
+fn a_directory_change_is_symlink_and_trailing_slash_insensitive() {
     // What lands on the header is canonical, because that is the form
     // the per-tick check compares against.
     let home = TempDir::new().unwrap();
@@ -573,18 +569,18 @@ fn rebind_is_symlink_and_trailing_slash_insensitive() {
     std::os::unix::fs::symlink(&moved, &link).unwrap();
     init_at(home.path(), &old, "wf", PLAIN_TEMPLATE);
 
-    let rebind = run_koto(
+    let update = run_koto(
         home.path(),
         &old,
         &[
             "session",
-            "rebind",
+            "update",
             "wf",
-            "--to",
+            "--execution-dir",
             &format!("{}/", link.to_str().unwrap()),
         ],
     );
-    assert!(rebind.success, "rebind failed: {}", rebind.stdout);
+    assert!(update.success, "session update failed: {}", update.stdout);
     assert_eq!(
         header(home.path(), "wf")["execution_dir"],
         serde_json::json!(moved.to_str().unwrap()),
@@ -593,22 +589,28 @@ fn rebind_is_symlink_and_trailing_slash_insensitive() {
 }
 
 #[test]
-fn rebinding_to_the_directory_already_bound_appends_nothing() {
+fn setting_the_directory_already_set_appends_nothing() {
     let home = TempDir::new().unwrap();
     let anchor = dir(home.path(), "checkout");
     init_at(home.path(), &anchor, "wf", PLAIN_TEMPLATE);
     let before = event_types(home.path(), "wf");
 
-    let rebind = run_koto(
+    let update = run_koto(
         home.path(),
         &anchor,
-        &["session", "rebind", "wf", "--to", anchor.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "wf",
+            "--execution-dir",
+            anchor.to_str().unwrap(),
+        ],
     );
-    assert!(rebind.success);
+    assert!(update.success);
     assert_eq!(
-        rebind.json["rebound"],
+        update.json["execution_dir"]["changed"],
         serde_json::json!(false),
-        "an anchor that did not move is reported as not rebound"
+        "an anchor that did not move is reported as not changed"
     );
     assert_eq!(
         event_types(home.path(), "wf"),
@@ -618,9 +620,9 @@ fn rebinding_to_the_directory_already_bound_appends_nothing() {
 }
 
 #[test]
-fn rebind_works_on_a_session_created_by_another_session() {
+fn a_directory_change_works_on_a_session_created_by_another_session() {
     // R16: a child is anchored to its parent's tree, and nothing about
-    // rebinding cares how the session was created.
+    // changing the directory cares how the session was created.
     let home = TempDir::new().unwrap();
     let old = dir(home.path(), "checkout");
     let moved = dir(home.path(), "moved-checkout");
@@ -642,24 +644,24 @@ fn rebind_works_on_a_session_created_by_another_session() {
     );
     assert!(created.success, "child init failed: {}", created.stdout);
 
-    let rebind = run_koto(
+    let update = run_koto(
         home.path(),
         &moved,
         &[
             "session",
-            "rebind",
+            "update",
             "parent.child",
-            "--to",
+            "--execution-dir",
             moved.to_str().unwrap(),
         ],
     );
-    assert!(rebind.success, "rebind failed: {}", rebind.stdout);
+    assert!(update.success, "session update failed: {}", update.stdout);
     assert_eq!(
         header(home.path(), "parent.child")["execution_dir"],
         serde_json::json!(moved.to_str().unwrap())
     );
 
-    // The child moved; the parent did not. Rebinding is per session.
+    // The child moved; the parent did not. Changing the directory is per session.
     assert_eq!(
         header(home.path(), "parent")["execution_dir"],
         serde_json::json!(old.to_str().unwrap())
@@ -671,7 +673,7 @@ fn rebind_works_on_a_session_created_by_another_session() {
 }
 
 #[test]
-fn a_session_with_no_recorded_anchor_can_be_rebound_before_it_adopts_one() {
+fn a_session_with_no_recorded_anchor_can_have_its_directory_set_before_it_adopts_one() {
     // A log written before anchoring existed carries no anchor to move
     // away from, so the event records only where it landed.
     let home = TempDir::new().unwrap();
@@ -680,16 +682,25 @@ fn a_session_with_no_recorded_anchor_can_be_rebound_before_it_adopts_one() {
     init_at(home.path(), &old, "wf", PLAIN_TEMPLATE);
     strip_anchor(home.path(), "wf");
 
-    let rebind = run_koto(
+    let update = run_koto(
         home.path(),
         &old,
-        &["session", "rebind", "wf", "--to", moved.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "wf",
+            "--execution-dir",
+            moved.to_str().unwrap(),
+        ],
     );
-    assert!(rebind.success, "rebind failed: {}", rebind.stdout);
-    assert_eq!(rebind.json["from"], serde_json::Value::Null);
+    assert!(update.success, "session update failed: {}", update.stdout);
+    assert_eq!(
+        update.json["execution_dir"]["from"],
+        serde_json::Value::Null
+    );
 
     assert_eq!(
-        rebound_events(home.path(), "wf"),
+        dir_change_events(home.path(), "wf"),
         vec![serde_json::json!({"to": moved.to_str().unwrap()})],
         "with nothing to move away from, the payload carries only `to`"
     );
@@ -701,12 +712,12 @@ fn a_session_with_no_recorded_anchor_can_be_rebound_before_it_adopts_one() {
         !event_types(home.path(), "wf")
             .iter()
             .any(|t| t == "execution_anchor_adopted"),
-        "a rebind ahead of the first tick is what bound it, so nothing adopts"
+        "a directory change ahead of the first tick is what bound it, so nothing adopts"
     );
 }
 
 #[test]
-fn rebinding_to_a_directory_that_does_not_exist_leaves_the_anchor_alone() {
+fn setting_a_directory_that_does_not_exist_leaves_the_anchor_alone() {
     let home = TempDir::new().unwrap();
     let anchor = dir(home.path(), "checkout");
     init_at(home.path(), &anchor, "wf", PLAIN_TEMPLATE);
@@ -717,9 +728,9 @@ fn rebinding_to_a_directory_that_does_not_exist_leaves_the_anchor_alone() {
         &anchor,
         &[
             "session",
-            "rebind",
+            "update",
             "wf",
-            "--to",
+            "--execution-dir",
             "/definitely/not/a/directory/koto",
         ],
     );
@@ -728,13 +739,13 @@ fn rebinding_to_a_directory_that_does_not_exist_leaves_the_anchor_alone() {
     assert_eq!(
         header(home.path(), "wf")["execution_dir"],
         serde_json::json!(anchor.to_str().unwrap()),
-        "a refused rebind must not move the anchor"
+        "a refused update must not move the anchor"
     );
     assert_eq!(event_types(home.path(), "wf"), before);
 }
 
 #[test]
-fn rebinding_to_a_file_rather_than_a_directory_is_refused() {
+fn setting_a_file_rather_than_a_directory_is_refused() {
     let home = TempDir::new().unwrap();
     let anchor = dir(home.path(), "checkout");
     init_at(home.path(), &anchor, "wf", PLAIN_TEMPLATE);
@@ -744,7 +755,13 @@ fn rebinding_to_a_file_rather_than_a_directory_is_refused() {
     let run = run_koto(
         home.path(),
         &anchor,
-        &["session", "rebind", "wf", "--to", file.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "wf",
+            "--execution-dir",
+            file.to_str().unwrap(),
+        ],
     );
     assert!(!run.success);
     assert_eq!(
@@ -754,7 +771,7 @@ fn rebinding_to_a_file_rather_than_a_directory_is_refused() {
 }
 
 #[test]
-fn rebinding_a_session_that_does_not_exist_is_refused() {
+fn setting_the_directory_of_a_session_that_does_not_exist_is_refused() {
     let home = TempDir::new().unwrap();
     let anchor = dir(home.path(), "checkout");
 
@@ -763,9 +780,9 @@ fn rebinding_a_session_that_does_not_exist_is_refused() {
         &anchor,
         &[
             "session",
-            "rebind",
+            "update",
             "nope",
-            "--to",
+            "--execution-dir",
             anchor.to_str().unwrap(),
         ],
     );

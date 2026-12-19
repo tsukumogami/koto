@@ -557,7 +557,7 @@ fn a_child_of_an_unrecorded_parent_records_from_its_own_process() {
 }
 
 #[test]
-fn rebind_leaves_the_record_unchanged() {
+fn a_directory_change_leaves_the_record_unchanged() {
     let env = Env::new();
     let tpl = env.template("simple.md", SIMPLE);
     assert!(env.run(&[], &["init", "wf", "--template", &tpl]).success);
@@ -568,9 +568,9 @@ fn rebind_leaves_the_record_unchanged() {
         &[],
         &[
             "session",
-            "rebind",
+            "update",
             "wf",
-            "--to",
+            "--execution-dir",
             elsewhere.to_str().unwrap(),
         ],
     );

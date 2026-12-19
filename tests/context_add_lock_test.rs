@@ -2,11 +2,11 @@
 //! whole (koto#728).
 //!
 //! An anchor adoption (the first `koto next` of a session with no anchor)
-//! and a `koto session rebind` each rewrite the log's header by replacing
+//! and a `koto session update --execution-dir` each rewrite the log's header by replacing
 //! the file. `context add` reads the header, stores the content, then
 //! appends its `context_added` event; it holds the log's append lock across
 //! the three, so a rewrite can't land in between. Every round here runs
-//! several adds, an adoption and several rebinds at once against one
+//! several adds, an adoption and several directory changes at once against one
 //! session and checks that no add was lost: an add that succeeded has its
 //! event, and an add that failed did so as busy and stored nothing.
 //!
@@ -172,11 +172,10 @@ fn context_adds_racing_header_rewrites_lose_no_append() {
 
         // Spawned, not run one by one, so the processes overlap. The adds
         // are interleaved with the rewrites rather than all started first.
-        // The rebinds alternate between two directories so each one really
-        // rewrites the header (a rebind to where the session already is
-        // writes nothing), and they and the adds run from a directory that
-        // is neither, so no rebind leaves them working from a retired
-        // anchor.
+        // The directory changes alternate between two directories so each
+        // one really rewrites the header (a change to the directory the
+        // session already has writes nothing), and they and the adds run
+        // from a directory that is neither.
         let other = dir(home.path(), "other");
         let targets = [
             other.to_str().unwrap().to_string(),
@@ -214,7 +213,13 @@ fn context_adds_racing_header_rewrites_lose_no_append() {
                     koto_cmd(
                         home.path(),
                         &neutral,
-                        &["session", "rebind", "wf", "--to", &targets[i % 2]],
+                        &[
+                            "session",
+                            "update",
+                            "wf",
+                            "--execution-dir",
+                            &targets[i % 2],
+                        ],
                     )
                     .spawn()
                     .unwrap(),

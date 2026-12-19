@@ -203,7 +203,6 @@ fn append_under_lock<H: LogHeader>(
     // Checked on the bytes read under the lock, so no write slips in after
     // a fence another process just appended.
     refuse_if_fenced(path, &tail.content, payload)?;
-    refuse_if_rebound(path, &tail.content, payload)?;
     refuse_if_store_mismatch(path, &tail.content, payload)?;
 
     let event = Event {
@@ -472,7 +471,6 @@ pub fn append_event_idempotent_in<H: LogHeader>(
     // under the lock taken above.
     let tail = prepare_append::<H>(path)?;
     refuse_if_fenced(path, &tail.content, payload)?;
-    refuse_if_rebound(path, &tail.content, payload)?;
     let next_seq = tail.next_seq;
 
     // Scan for a prior event with the same hash. A malformed line in the
@@ -1067,33 +1065,9 @@ fn refuse_if_fenced(path: &Path, content: &str, payload: &EventPayload) -> anyho
 }
 
 /// Refuse appending `payload` to a log whose header (the first line of
-/// `content`, read under the append lock) records a whole-binding move that
-/// fences this process off (`crate::session::fence_state::check`). A
-/// `context_read` passes, as it does [`refuse_if_fenced`]: it records a
-/// read, and reads of a session keep working wherever they run from.
-///
-/// Only `content`'s first line is read; `path` names the log whose first
-/// read this process recorded, and is never opened. The cloud backend asks
-/// it of the bucket's copy of a run it closes, as [`append_close`] asks it
-/// of a local log.
-pub(crate) fn refuse_if_rebound(
-    path: &Path,
-    content: &str,
-    payload: &EventPayload,
-) -> anyhow::Result<()> {
-    if matches!(payload, EventPayload::ContextRead { .. }) {
-        return Ok(());
-    }
-    let line = content.lines().next().unwrap_or_default();
-    crate::session::fence_state::check(&extract_session_id_from_path(path), path, line)?;
-    Ok(())
-}
-
-/// Refuse appending `payload` to a log whose header (the first line of
 /// `content`, read under the append lock) records a session store other than
 /// the one this process resolved (`crate::session::store_context`). A
-/// `context_read` passes, as it does the fences: reads keep working from any
-/// process. Costs no read beyond the bytes the append already holds.
+/// `context_read` passes: reads keep working from any process. Costs no read beyond the bytes the append already holds.
 fn refuse_if_store_mismatch(
     path: &Path,
     content: &str,
