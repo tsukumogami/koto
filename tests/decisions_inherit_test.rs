@@ -653,3 +653,519 @@ fn decisions_late_entry_a_verified_answer_beats_a_dismissal() {
 fn decisions_late_entry_a_verified_answer_beats_a_plain_moot() {
     late_answer_beats(Close::Moot);
 }
+
+/// `--owner-ended` is a flag only: variables a caller might reach for to
+/// say the same thing change nothing.
+#[test]
+fn decisions_inherit_owner_ended_is_never_read_from_the_environment() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    let args = [
+        "decisions",
+        "inherit",
+        identity.as_str(),
+        "--in",
+        "cp",
+        "--by",
+        "session",
+    ];
+    for var in [
+        "KOTO_OWNER_ENDED",
+        "KOTO_DECISIONS_OWNER_ENDED",
+        "OWNER_ENDED",
+    ] {
+        let out = env.run_env(&[(var, "1")], &args);
+        assert_ne!(out.code, 0, "{var}: {}", out.stdout);
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert!(text.contains("still running"), "{var}: {text}");
+    }
+    assert_eq!(env.history(&identity)["open"], true);
+}
+
+/// An identity that isn't `<session id>/<decision id>`, or one naming a
+/// record that isn't a question, is refused before anything is written.
+#[test]
+fn decisions_inherit_refuses_a_malformed_identity_and_a_non_question() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.finish("cpw");
+    for bad in ["nope", "a/b/c", "/0001"] {
+        let text = env.refused(&["decisions", "inherit", bad, "--in", "cp", "--by", "session"]);
+        assert!(
+            text.contains("<raiser's session id>/<decision id>"),
+            "{bad}: {text}"
+        );
+    }
+
+    let args = ["--disposition", "obsolete", "--reason", "stale"];
+    let moot = ok_json(env.dismiss(&identity, "cp", &args))["moot"].clone();
+    let moot_identity = format!(
+        "{}/{}",
+        moot["session"]["id"].as_str().unwrap(),
+        moot["id"].as_str().unwrap()
+    );
+    let text = env.refused(&[
+        "decisions",
+        "inherit",
+        &moot_identity,
+        "--in",
+        "cp",
+        "--by",
+        "session",
+    ]);
+    assert!(text.contains("'moot'"), "names the record's kind: {text}");
+}
+
+/// The four checks run in order: where two would fail, the earlier one's
+/// message is the one shown.
+#[test]
+fn decisions_inherit_checks_run_in_order() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.init("other");
+
+    // The child still runs (check 4) and `other` isn't responsible (check
+    // 3): check 3 speaks.
+    let text = env.refused(&[
+        "decisions",
+        "inherit",
+        &identity,
+        "--in",
+        "other",
+        "--by",
+        "session",
+    ]);
+    assert!(text.contains("'cp' is responsible"), "{text}");
+    assert!(!text.contains("still running"), "{text}");
+
+    // Closed already (check 2) and `other` isn't responsible: check 2
+    // speaks, naming the closing entry and its disposition.
+    let args = ["--disposition", "answered_elsewhere", "--reason", "settled"];
+    let moot = ok_json(env.dismiss(
+        &identity,
+        "cp",
+        &["--owner-ended", args[0], args[1], args[2], args[3]],
+    ))["moot"]
+        .clone();
+    let text = env.refused(&[
+        "decisions",
+        "dismiss",
+        &identity,
+        "--in",
+        "other",
+        "--disposition",
+        "obsolete",
+        "--reason",
+        "x",
+        "--by",
+        "session",
+    ]);
+    let closing = format!("cp:{}", moot["id"].as_str().unwrap());
+    assert!(text.contains("already closed by"), "{text}");
+    assert!(text.contains(&closing), "names {closing}: {text}");
+    assert!(text.contains("disposition answered_elsewhere"), "{text}");
+    assert!(!text.contains("is responsible"), "{text}");
+}
+
+/// An adopted history over the cap refuses the inherit with nothing
+/// written. A debug build's seam shrinks the cap so the test needn't build
+/// 64 KiB of entries.
+#[test]
+fn decisions_inherit_refuses_a_history_past_the_cap() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.finish("cpw");
+    let cp_before = files(&env.sessions().join("cp"));
+    let out = env.run_env(
+        &[("KOTO_TEST_DECISIONS_FAULT", "adopted_cap_small")],
+        &[
+            "decisions",
+            "inherit",
+            &identity,
+            "--in",
+            "cp",
+            "--by",
+            "session",
+        ],
+    );
+    assert_ne!(out.code, 0, "{}", out.stdout);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(text.contains("64 KiB cap"), "{text}");
+    assert!(text.contains("nothing was written"), "{text}");
+    assert_eq!(
+        files(&env.sessions().join("cp")),
+        cp_before,
+        "the recorder's directory changed"
+    );
+    assert_eq!(env.history(&identity)["open"], true);
+}
+
+/// The frozen history is write-once, matched without regard to case, and
+/// the packet is copied byte for byte.
+#[test]
+fn decisions_inherit_freezes_its_history_and_copies_the_packet() {
+    let env = Env::new();
+    let (identity, id, _header, _lines) = raise_with_content(&env);
+    let content = std::fs::read(env.root.join("content")).unwrap();
+    let _ = id;
+    env.finish("cpw");
+    let out = ok_json(env.inherit(&identity, "cp", &[]));
+    let new_id = out["item"]["id"].as_str().unwrap().to_string();
+
+    let packet = env.ok(&["context", "get", "cp", &format!("koto/packets/{new_id}")]);
+    assert_eq!(packet.stdout.as_bytes(), content.as_slice());
+
+    let frozen = env.ok(&["context", "get", "cp", &format!("koto/adopted/{new_id}")]);
+    let hash = out["item"]["subject"]["adopted_history"].as_str().unwrap();
+    let file = env.root.join("frozen");
+    std::fs::write(&file, frozen.stdout.as_bytes()).unwrap();
+    let digest = sha256_hex(frozen.stdout.as_bytes());
+    assert_eq!(hash, format!("sha256:{digest}"));
+
+    let other = env.root.join("other");
+    std::fs::write(&other, b"changed").unwrap();
+    for key in [
+        format!("koto/adopted/{new_id}"),
+        format!("KOTO/Adopted/{new_id}"),
+        "koto/ADOPTED/anything".to_string(),
+    ] {
+        let text = env.refused(&[
+            "context",
+            "add",
+            "cp",
+            &key,
+            "--from-file",
+            other.to_str().unwrap(),
+        ]);
+        assert!(
+            text.contains("write-once") || text.contains("koto/"),
+            "{key}: {text}"
+        );
+        let text = env.refused(&["context", "remove", "cp", &key]);
+        assert!(
+            text.contains("write-once") || text.contains("koto/"),
+            "{key}: {text}"
+        );
+    }
+    let again = env.ok(&["context", "get", "cp", &format!("koto/adopted/{new_id}")]);
+    assert_eq!(again.stdout, frozen.stdout, "the frozen history changed");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Two inherits of one question run at once in one session give one item
+/// and one moot.
+#[test]
+fn decisions_inherit_concurrent_runs_in_one_session_write_one_item() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.finish("cpw");
+    let spawn = || {
+        let mut cmd = koto_command::koto_std();
+        for name in CLEARED_ENV {
+            cmd.env_remove(name);
+        }
+        cmd.current_dir(env.root.join("ws"))
+            .env("HOME", env.root.join("home"))
+            .env("KOTO_HOME", env.root.join("home"))
+            .env("KOTO_SESSIONS_BASE", env.sessions())
+            .env("KOTO_TEST_ACCOUNT_HOME", env.root.join("account"))
+            .args([
+                "decisions",
+                "inherit",
+                identity.as_str(),
+                "--in",
+                "cp",
+                "--by",
+                "session",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (a, b) = (spawn(), spawn());
+    let mut items = Vec::new();
+    let mut moots = Vec::new();
+    for child in [a, b] {
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let v: Value = serde_json::from_str(stdout.trim()).unwrap();
+        items.push(v["item"]["id"].clone());
+        moots.push(v["moot"]["id"].clone());
+    }
+    assert_eq!(items[0], items[1], "two items: {items:?}");
+    assert_eq!(moots[0], moots[1], "two moots: {moots:?}");
+    let adopted: Vec<_> = files(&env.sessions().join("cp"))
+        .keys()
+        .filter(|p| p.to_string_lossy().contains("koto/adopted/"))
+        .cloned()
+        .collect();
+    assert_eq!(adopted.len(), 1, "{adopted:?}");
+}
+
+/// Another session's close written before this one's: an inherit that
+/// loses withdraws its own item, and a dismissal that loses leaves an inert
+/// moot. Both stay in history. A debug build's seam hides the other close
+/// from check 2, as a session that judged before it was written saw it.
+#[test]
+fn decisions_handoff_a_losing_inherit_or_dismissal_is_inert() {
+    for inherit in [true, false] {
+        let env = Env::new();
+        let identity = parent_and_child(&env);
+        let id = identity.split_once('/').unwrap().1.to_string();
+        env.ok(&[
+            "decisions",
+            "moot",
+            "--in",
+            "cpw",
+            "--by",
+            "session",
+            "--reason",
+            "the child closed it first",
+            "--",
+            "cpw",
+            &id,
+        ]);
+        env.finish("cpw");
+        let mut args = vec![
+            "decisions",
+            if inherit { "inherit" } else { "dismiss" },
+            identity.as_str(),
+            "--in",
+            "cp",
+            "--by",
+            "session",
+        ];
+        if !inherit {
+            args.extend_from_slice(&["--disposition", "obsolete", "--reason", "stale"]);
+        }
+        let out = env.run_env(
+            &[("KOTO_TEST_DECISIONS_FAULT", "handoff_closed_unseen")],
+            &args,
+        );
+        let v = ok_json(out);
+        assert_eq!(v["counts"], false, "{v}");
+        assert_eq!(v["lost_to"]["session"], "cpw", "{v}");
+        let h = env.history(&identity);
+        assert_eq!(h["open"], false, "{h}");
+        assert_eq!(
+            h["closed_by"]["session"], "cpw",
+            "the first close wins: {h}"
+        );
+        let text = h.to_string();
+        let moot_id = v["moot"]["id"].as_str().unwrap();
+        assert!(
+            text.contains(moot_id),
+            "the loser's moot stays in history: {h}"
+        );
+        if inherit {
+            assert_eq!(v["withdrawn"], true, "{v}");
+            let adopted = env.history(v["item_identity"].as_str().unwrap());
+            assert_eq!(
+                adopted["open"], false,
+                "the withdrawn item is closed: {adopted}"
+            );
+        }
+    }
+}
+
+/// How `cp` reads the copy of `identity` it holds: its standing and whether
+/// it is open, as `koto decisions copies` judges it (the read rule over the
+/// copies and `cp`'s own entries, the owner chain read from the copy).
+fn copy_reads(env: &Env, identity: &str) -> (String, bool) {
+    let doc = env
+        .ok(&["decisions", "copies", "--in", "cp", "--json"])
+        .json();
+    let item = doc["accepted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["identity"] == identity)
+        .unwrap_or_else(|| panic!("no copy of {identity}: {doc}"))
+        .clone();
+    (
+        item["standing"].as_str().unwrap_or_default().to_string(),
+        item["open"].as_bool().unwrap(),
+    )
+}
+
+/// A gone child's questions are dismissed and inherited from their
+/// accepted copies, and the responsible session's moot counts under the
+/// read rule, which reads the gone child's owner chain from its copy: each
+/// reads closed, while the one left alone stays open.
+#[test]
+fn decisions_handoff_reads_a_gone_childs_owner_chain_from_its_copy() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    let sid = env.session_id("cpw");
+    let second = format!("{sid}/{}", env.raise("cpw", "q2", "session:cp", &[]));
+    let third = format!("{sid}/{}", env.raise("cpw", "q3", "session:cp", &[]));
+    env.finish("cpw");
+    env.remove("cpw");
+    assert!(copy_reads(&env, &identity).1, "open before the dismissal");
+
+    let args = ["--disposition", "invalid", "--reason", "malformed ask"];
+    let out = ok_json(env.dismiss(&identity, "cp", &args));
+    assert_eq!(out["moot"]["subject"]["released"], "gone", "{out}");
+    let (standing, open) = copy_reads(&env, &identity);
+    assert!(!open, "the dismissal closes it: {standing}");
+
+    let out = ok_json(env.inherit(&second, "cp", &[]));
+    assert!(!copy_reads(&env, &second).1, "the inherit closes it");
+    let adopted = env.history(out["item_identity"].as_str().unwrap());
+    assert_eq!(adopted["open"], true, "{adopted}");
+
+    assert!(
+        copy_reads(&env, &third).1,
+        "the question left alone stays open"
+    );
+}
+
+/// A moot written by a session off the raiser's owner chain closes nothing:
+/// the question stays open and its history shows the moot as not counting.
+#[test]
+fn decisions_lifecycle_an_off_chain_moot_closes_nothing() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    let id = identity.split_once('/').unwrap().1.to_string();
+    env.finish("cpw");
+    env.init("other");
+    let moot = env.run(&[
+        "decisions",
+        "moot",
+        "--in",
+        "other",
+        "--by",
+        "session",
+        "--reason",
+        "not mine to close",
+        "--",
+        "cpw",
+        &id,
+    ]);
+    assert_eq!(
+        moot.code, 0,
+        "the moot is written: {}\n{}",
+        moot.stdout, moot.stderr
+    );
+    let h = env.history(&identity);
+    assert_eq!(h["open"], true, "an off-chain moot closes nothing: {h}");
+    assert!(
+        h.to_string().contains("not mine to close"),
+        "the moot stays in history: {h}"
+    );
+
+    let out = ok_json(env.inherit(&identity, "cp", &[]));
+    assert_eq!(
+        out["counts"], true,
+        "the responsible session's close counts: {out}"
+    );
+    let h = env.history(&identity);
+    assert_eq!(h["open"], false, "{h}");
+    assert_eq!(h["closed_by"]["disposition"], "inherited", "{h}");
+}
+
+/// With the child gone, the adopted item reads open before the person's
+/// answer to the original and closed after it.
+#[test]
+fn decisions_inherit_adopted_item_closes_through_its_original_with_the_child_gone() {
+    let env = Env::new();
+    let (identity, id, header, lines) = raise_with_content(&env);
+    env.finish("cpw");
+    let out = ok_json(env.inherit(&identity, "cp", &[]));
+    let item = out["item_identity"].as_str().unwrap().to_string();
+    let answer = person_answers(&env, &id, &header, &lines);
+    env.remove("cpw");
+
+    let a = env.history(&item);
+    assert_eq!(a["open"], false, "{a}");
+    assert_eq!(a["through_original"]["original"], identity, "{a}");
+    assert_eq!(a["through_original"]["id"], answer, "{a}");
+}
+
+/// An answer written before an inherit or a dismissal closes the question,
+/// so check 2 refuses the later act.
+#[test]
+fn decisions_handoff_an_earlier_answer_refuses_the_later_act() {
+    let env = Env::new();
+    let (identity, id, header, lines) = raise_with_content(&env);
+    let answer = person_answers(&env, &id, &header, &lines);
+    env.finish("cpw");
+    let closing = format!("cp:{answer}");
+    let text = env.refused(&[
+        "decisions",
+        "inherit",
+        &identity,
+        "--in",
+        "cp",
+        "--by",
+        "session",
+    ]);
+    assert!(text.contains("already closed by"), "{text}");
+    assert!(text.contains(&closing), "{text}");
+    let text = env.refused(&[
+        "decisions",
+        "dismiss",
+        &identity,
+        "--in",
+        "cp",
+        "--disposition",
+        "obsolete",
+        "--reason",
+        "x",
+        "--by",
+        "session",
+    ]);
+    assert!(text.contains(&closing), "{text}");
+}
+
+/// A session's close ordered after an inherit reads as late, naming the
+/// inherit's new item, and leaves the inherit in effect. Only a race gets
+/// one written, so a debug build's seam hides the inherit from check 2.
+#[test]
+fn decisions_lifecycle_a_session_close_after_an_inherit_is_late() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.finish("cpw");
+    let out = ok_json(env.inherit(&identity, "cp", &[]));
+    let successor = out["moot"]["subject"]["superseded_by"].clone();
+    let dismissed = ok_json(env.run_env(
+        &[("KOTO_TEST_DECISIONS_FAULT", "handoff_closed_unseen")],
+        &[
+            "decisions",
+            "dismiss",
+            &identity,
+            "--in",
+            "cp",
+            "--by",
+            "session",
+            "--disposition",
+            "obsolete",
+            "--reason",
+            "closed again later",
+        ],
+    ));
+    assert_eq!(dismissed["counts"], false, "{dismissed}");
+    let h = env.history(&identity);
+    assert_eq!(h["closed_by"]["disposition"], "inherited", "{h}");
+    let late = h["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no entries: {h}"))
+        .iter()
+        .find(|e| e.to_string().contains("closed again later"))
+        .unwrap_or_else(|| panic!("the later close is in history: {h}"));
+    assert_eq!(late["late"], true, "{late}");
+    assert_eq!(late["late_after"]["successor"], successor, "{late}");
+}

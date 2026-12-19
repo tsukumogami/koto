@@ -1211,7 +1211,7 @@ pub struct ReverseArgs {
 /// check made before the reversal is written.
 const FAULT_ENV: &str = "KOTO_TEST_DECISIONS_FAULT";
 
-fn fault(point: &str) -> bool {
+pub(crate) fn fault(point: &str) -> bool {
     cfg!(debug_assertions) && std::env::var(FAULT_ENV).as_deref() == Ok(point)
 }
 

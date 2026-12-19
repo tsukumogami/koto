@@ -288,7 +288,10 @@ fn run(
     // 2. Closed some other way.
     let reads = Reads::take(backend, &source, recorder, sid);
     let judged = reads.judge(&question);
-    if let Some(c) = &judged.in_effect {
+    // A debug build's race tests hide the other close from this check, as a
+    // session that judged before the other wrote would have seen it.
+    let hidden = super::decisions::fault("handoff_closed_unseen");
+    if let Some(c) = judged.in_effect.as_ref().filter(|_| !hidden) {
         let how = questions::subject_str(c, "disposition")
             .map(|d| format!("disposition {d}"))
             .unwrap_or_else(|| format!("kind {}", judged.kind));
@@ -890,11 +893,33 @@ fn frozen_history(
     identity: &str,
     command: &str,
 ) -> Vec<u8> {
+    // A live child's history is the one `koto decisions history` prints.
+    // A gone child's has no history command to print it, so the copy's
+    // record and aimed entries are frozen as the copy holds them.
     let doc = match source {
-        Source::Live(_) => crate::decisions::history::history(backend, sid, did).ok(),
-        Source::Copy(_) => None,
-    };
-    let doc = doc.unwrap_or_else(|| match source {
+        Source::Live(_) => match crate::decisions::history::history(backend, sid, did) {
+            Ok(doc) => doc,
+            Err(e) => {
+                let why = match e {
+                    crate::decisions::history::Refusal::NotFound => {
+                        "no session holds it".to_string()
+                    }
+                    crate::decisions::history::Refusal::NotQuestion(k) => {
+                        format!("it reads as a '{k}', not a question")
+                    }
+                };
+                refuse(
+                    command,
+                    &DecisionError::invalid(
+                        "identity",
+                        format!(
+                            "{identity}'s history can't be read ({why}), so it can't be \
+                             frozen for the new item; nothing was written"
+                        ),
+                    ),
+                )
+            }
+        },
         Source::Copy(item) => json!({
             "v": FORMAT_VERSION,
             "identity": identity,
@@ -902,10 +927,16 @@ fn frozen_history(
             "question": item.copy.record,
             "entries": item.copy.bundle.aimed,
         }),
-        Source::Live(_) => json!({"v": FORMAT_VERSION, "identity": identity}),
-    });
+    };
     let bytes = serde_json::to_vec(&doc).unwrap_or_default();
-    if bytes.len() > MAX_ADOPTED_BYTES {
+    // A debug build's tests shrink the cap to reach it without 64 KiB of
+    // entries; a release build never reads the seam.
+    let cap = if super::decisions::fault("adopted_cap_small") {
+        1024
+    } else {
+        MAX_ADOPTED_BYTES
+    };
+    if bytes.len() > cap {
         refuse(
             command,
             &DecisionError::invalid(
