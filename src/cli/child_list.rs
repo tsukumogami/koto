@@ -8,7 +8,9 @@
 //! accept a session only when its header carries the registered id. A log
 //! that holds neither a registration nor the backfill marker keeps the old
 //! header scan, so a parent that never ran a batch under this koto loses no
-//! child it already has.
+//! child it already has. The scan takes a session only when [`ParentIds`]
+//! accepts the parent id its header records, so a parent started under a
+//! name an earlier one held doesn't take the earlier one's children.
 //!
 //! A parent that was running a batch when the list shipped gets its
 //! registrations from [`backfill_if_needed`]: one store listing, then a
@@ -341,6 +343,67 @@ impl CompletionFilter {
                     && completion_is_current(&self.ids, task_name, session_id)
             }
         }
+    }
+}
+
+/// The session ids whose children a parent reads as its own while its log
+/// isn't on the child list: its header's id, and the id of each earlier
+/// session whose run its log carries on.
+///
+/// A `koto session replace` and a `koto session import` each make a new
+/// session, with a new id, that goes on from a copy of the earlier log, so
+/// the earlier session's children are the new one's. `replace --restart`
+/// starts the work again in a fresh log: nothing before it counts, though
+/// the header still names every session it absorbed. That is why the ids
+/// come from the log and not from the header's `absorbed`.
+#[derive(Debug, Clone)]
+pub struct ParentIds(HashSet<String>);
+
+impl ParentIds {
+    /// The ids of the parent whose header and log these are.
+    pub fn of(header: &StateFileHeader, events: &[Event]) -> Self {
+        let mut ids: HashSet<String> = HashSet::new();
+        for e in events {
+            match &e.payload {
+                EventPayload::SessionAbsorbed(a) if a.restart => ids.clear(),
+                EventPayload::SessionAbsorbed(a) => {
+                    ids.insert(a.entry.session_id.clone());
+                }
+                EventPayload::SessionImported {
+                    from_session_id, ..
+                } => {
+                    ids.insert(from_session_id.clone());
+                }
+                _ => {}
+            }
+        }
+        ids.insert(header.session_id.clone());
+        ParentIds(ids)
+    }
+
+    /// [`ParentIds::of`] the session named `parent_name`.
+    pub fn read(backend: &dyn SessionBackend, parent_name: &str) -> anyhow::Result<Self> {
+        let (header, events) = backend.read_events(parent_name)?;
+        Ok(Self::of(&header, &events))
+    }
+
+    /// Whether a session that names this parent by name is its child. One
+    /// made before headers recorded `parent_session_id` has none, and its
+    /// name decides.
+    pub fn accept(&self, child: &StateFileHeader) -> bool {
+        child
+            .parent_session_id
+            .as_deref()
+            .is_none_or(|id| self.0.contains(id))
+    }
+
+    /// [`ParentIds::accept`] for the session named `child_name`. One whose
+    /// header can't be read is accepted, so the caller reports it as a child
+    /// it couldn't read rather than passing over it.
+    pub fn accept_named(&self, backend: &dyn SessionBackend, child_name: &str) -> bool {
+        backend
+            .read_header(child_name)
+            .map_or(true, |h| self.accept(&h))
     }
 }
 
@@ -796,7 +859,7 @@ pub enum Backfill {
 /// Runs only when the parent's log holds no registration and no marker and
 /// its current epoch shows spawned children. It then lists the store once
 /// and registers each session whose header names this parent and whose
-/// `parent_session_id`, when present, is the parent's own id. The
+/// `parent_session_id`, when present, is one of the parent's [`ParentIds`]. The
 /// registrations carry each child's own header id. One `child_list_begun`
 /// marker follows, so the listing never runs again.
 ///
@@ -830,6 +893,7 @@ fn backfill(
     parent_name: &str,
 ) -> anyhow::Result<Vec<RegisteredChild>> {
     let (parent_header, events) = backend.read_events(parent_name)?;
+    let parent_ids = ParentIds::of(&parent_header, &events);
     let epoch = current_epoch(&events);
     let prefix = format!("{}.", parent_name);
     let mut sessions = backend.list()?;
@@ -852,10 +916,8 @@ fn backfill(
         if header.parent_workflow.as_deref() != Some(parent_name) {
             continue;
         }
-        if let Some(pid) = header.parent_session_id.as_deref() {
-            if pid != parent_header.session_id {
-                continue;
-            }
+        if !parent_ids.accept(&header) {
+            continue;
         }
         let child = RegisteredChild {
             session_id: header.session_id.clone(),
@@ -992,6 +1054,70 @@ mod tests {
         let tasks = task_of_name(&events);
         assert_eq!(tasks.get("p.a").map(String::as_str), Some("a"));
         assert!(!tasks.contains_key("p.extra"));
+    }
+
+    fn absorbed(seq: u64, id: &str, restart: bool) -> Event {
+        let payload = serde_json::json!({
+            "seq": seq,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "type": "session_absorbed",
+            "payload": {"name": "p", "session_id": id, "kind": "replaced", "restart": restart},
+        });
+        serde_json::from_value(payload).unwrap()
+    }
+
+    fn imported(seq: u64, id: &str) -> Event {
+        ev(
+            seq,
+            EventPayload::SessionImported {
+                from_workspace: "/ws".to_string(),
+                from_session: "p".to_string(),
+                from_session_id: id.to_string(),
+                machine_id: "m".to_string(),
+                machine_name: None,
+            },
+        )
+    }
+
+    /// A replace and an import carry the earlier log on, so the earlier
+    /// ids count; a restart drops every id before it, and a replace after
+    /// the restart adds the restarted session's.
+    #[test]
+    fn a_parent_accepts_the_ids_its_log_carries_on() {
+        let header = |id: &str, parent: Option<&str>| -> StateFileHeader {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "workflow": "p",
+                "template_hash": "h",
+                "created_at": "2026-01-01T00:00:00Z",
+                "session_id": id,
+                "parent_session_id": parent,
+            }))
+            .unwrap()
+        };
+        let accepted = |events: &[Event]| -> Vec<&'static str> {
+            let ids = ParentIds::of(&header("own", None), events);
+            assert!(ids.accept(&header("c", None)), "no id: the name decides");
+            ["own", "a", "b", "c"]
+                .into_iter()
+                .filter(|id| ids.accept(&header("child", Some(id))))
+                .collect()
+        };
+        assert_eq!(accepted(&[]), ["own"]);
+        assert_eq!(
+            accepted(&[absorbed(1, "a", false), absorbed(2, "b", false)]),
+            ["own", "a", "b"]
+        );
+        assert_eq!(accepted(&[imported(1, "a")]), ["own", "a"]);
+        assert_eq!(accepted(&[absorbed(3, "a", true)]), ["own"]);
+        assert_eq!(
+            accepted(&[
+                absorbed(1, "a", false),
+                absorbed(3, "b", true),
+                absorbed(4, "c", false)
+            ]),
+            ["own", "c"]
+        );
     }
 
     #[test]

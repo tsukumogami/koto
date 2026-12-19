@@ -2126,3 +2126,184 @@ fn an_advance_of_a_large_batch_reads_only_its_open_children() {
     assert_eq!(output["total"], 200);
     assert_eq!(output["all_complete"], true);
 }
+
+// ---------------------------------------------------------------------------
+// A parent whose log isn't on the child list yet reads only its own children:
+// not those of an earlier session that held its name, and still those of a
+// session whose run it carries on.
+// ---------------------------------------------------------------------------
+
+/// Spawn the batch, finish every child and have the parent collect them.
+fn finish_batch(dir: &Path) {
+    spawn_batch(dir);
+    for t in TASKS {
+        finish_child(dir, &format!("parent.{}", t), "done");
+    }
+    let (ok, _, stderr) = run_koto(dir, &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+}
+
+/// The three children's state files, byte for byte.
+fn child_logs(dir: &Path) -> Vec<Vec<u8>> {
+    TASKS
+        .iter()
+        .map(|t| std::fs::read(state_path(dir, &format!("parent.{}", t))).unwrap())
+        .collect()
+}
+
+/// The parent, new under a name whose earlier holder's finished children are
+/// still in the store, sees none of them, spawns its own under the next free
+/// names, and waits for those.
+fn assert_runs_its_own_children(dir: &Path) {
+    let earlier = child_logs(dir);
+    let backend = CountingBackend::new(&sessions_base(dir));
+    let before = gate_output(&backend);
+    assert_eq!(before["total"], 0, "{}", before);
+
+    // The earlier run's tasks didn't wait on each other. Taking its children
+    // for this parent's would refuse this submission as a changed task.
+    let payload = serde_json::json!({"tasks": [
+        {"name": "alpha", "waits_on": [], "vars": {}},
+        {"name": "beta", "waits_on": [], "vars": {}},
+        {"name": "gamma", "waits_on": ["alpha"], "vars": {}},
+    ]});
+    let (ok, json, stderr) = run_koto(
+        dir,
+        &["next", "parent", "--with-data", &payload.to_string()],
+    );
+    assert!(ok, "batch submission failed: {} {}", json, stderr);
+
+    let regs = registrations(dir);
+    for task in ["alpha", "beta"] {
+        let name = format!("parent.{}-2", task);
+        assert_eq!(regs[task], (name.clone(), header_session_id(dir, &name)));
+    }
+    assert!(!regs.contains_key("gamma"), "gamma waits on alpha");
+    assert!(events_of_type(dir, "parent", "child_completed").is_empty());
+    let output = gate_output(&backend);
+    assert_eq!(output["all_complete"], false, "{}", output);
+    assert_eq!(output["completed"], 0, "{}", output);
+
+    finish_child(dir, "parent.alpha-2", "done");
+    finish_child(dir, "parent.beta-2", "done");
+    let (ok, _, stderr) = run_koto(dir, &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert_eq!(registrations(dir)["gamma"].0, "parent.gamma-2");
+    finish_child(dir, "parent.gamma-2", "done");
+    let (ok, _, stderr) = run_koto(dir, &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    let output = gate_output(&backend);
+    assert_eq!(output["all_complete"], true, "{}", output);
+    assert_eq!(output["total"], 3, "{}", output);
+    assert_eq!(
+        child_logs(dir),
+        earlier,
+        "the earlier children are untouched"
+    );
+}
+
+/// A parent removed and started again under its name runs its own batch.
+#[test]
+fn a_parent_started_again_under_its_name_runs_its_own_children() {
+    let tmp = TempDir::new().unwrap();
+    finish_batch(tmp.path());
+    let (ok, stderr) = cleanup(tmp.path(), "parent");
+    assert!(ok, "removing the parent failed: {}", stderr);
+    init_parent(tmp.path());
+    assert_runs_its_own_children(tmp.path());
+}
+
+/// `koto session replace --restart` starts the work again, so its successor
+/// doesn't take the replaced session's children.
+#[test]
+fn a_restarted_parent_runs_its_own_children() {
+    let tmp = TempDir::new().unwrap();
+    finish_batch(tmp.path());
+    let (ok, out, stderr) = run_koto(tmp.path(), &["session", "replace", "parent", "--restart"]);
+    assert!(ok, "the replace failed: {} {}", out, stderr);
+    assert_runs_its_own_children(tmp.path());
+}
+
+/// The same when the replaced parent was itself a plain replace's successor:
+/// the header names both earlier sessions, and neither one's children are
+/// the restarted parent's.
+#[test]
+fn a_restart_after_a_plain_replace_runs_its_own_children() {
+    let tmp = TempDir::new().unwrap();
+    finish_batch(tmp.path());
+    strip_child_list(tmp.path());
+    for args in [
+        vec!["session", "replace", "parent"],
+        vec!["session", "replace", "parent", "--restart"],
+    ] {
+        let (ok, out, stderr) = run_koto(tmp.path(), &args);
+        assert!(ok, "{:?} failed: {} {}", args, out, stderr);
+    }
+    assert_runs_its_own_children(tmp.path());
+}
+
+/// A parent that ran its batch before the child list, replaced before any
+/// tick of this koto registered its children, keeps them: the gate reads
+/// them, and the first advance registers them under their own ids.
+#[test]
+fn a_replaced_legacy_parent_keeps_its_children() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    for t in TASKS {
+        finish_child(tmp.path(), &format!("parent.{}", t), "done");
+    }
+    strip_child_list(tmp.path());
+    let old_id = header_session_id(tmp.path(), "parent");
+    // Twice, so the children name a session two replaces back.
+    for _ in 0..2 {
+        let (ok, out, stderr) = run_koto(tmp.path(), &["session", "replace", "parent"]);
+        assert!(ok, "the replace failed: {} {}", out, stderr);
+    }
+    assert_ne!(header_session_id(tmp.path(), "parent"), old_id);
+    assert!(registrations(tmp.path()).is_empty());
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let before = gate_output(&backend);
+    assert_eq!(before["total"], 3, "{}", before);
+    assert_eq!(before["success"], 3, "{}", before);
+
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    let regs = registrations(tmp.path());
+    assert_eq!(regs.len(), 3, "{:?}", regs);
+    for t in TASKS {
+        let name = format!("parent.{}", t);
+        assert_eq!(
+            regs[t],
+            (name.clone(), header_session_id(tmp.path(), &name))
+        );
+    }
+    let after = gate_output(&backend);
+    assert_eq!(after["success"], 3, "{}", after);
+    assert_eq!(after["all_complete"], true, "{}", after);
+}
+
+/// A child left with a header and no events is cleared so its task can spawn
+/// again, but only when it is this parent's. One an earlier holder of the
+/// parent's name left is kept, and the task takes the next free name.
+#[test]
+fn a_half_made_child_of_an_earlier_parent_is_not_removed() {
+    let tmp = TempDir::new().unwrap();
+    finish_batch(tmp.path());
+    let (ok, stderr) = cleanup(tmp.path(), "parent");
+    assert!(ok, "removing the parent failed: {}", stderr);
+    let alpha = state_path(tmp.path(), "parent.alpha");
+    let header = std::fs::read_to_string(&alpha)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string()
+        + "\n";
+    std::fs::write(&alpha, &header).unwrap();
+
+    init_parent(tmp.path());
+    submit_tasks(tmp.path(), &["alpha"]);
+    assert_eq!(registrations(tmp.path())["alpha"].0, "parent.alpha-2");
+    assert_eq!(std::fs::read_to_string(&alpha).unwrap(), header);
+}

@@ -671,7 +671,7 @@ fn repair_half_initialized_children_with(
     submitted_child_names: &[String],
     mut tick_reads: Option<&mut TickReads>,
 ) -> Vec<TaskSpawnError> {
-    use crate::cli::child_list::ChildRead;
+    use crate::cli::child_list::{ChildRead, ParentIds};
     let mut kept = Vec::new();
     // --- (1) Half-init detection ------------------------------------
     //
@@ -692,7 +692,15 @@ fn repair_half_initialized_children_with(
                 if !backend.exists(child_name) {
                     continue;
                 }
-                matches!(backend.read_events(child_name), Ok((_, events)) if events.is_empty())
+                // The name may be held by a child of an earlier session
+                // that held the parent's name: that one isn't removed.
+                matches!(
+                    backend.read_events(child_name),
+                    Ok((header, events)) if events.is_empty()
+                        && (header.parent_session_id.is_none()
+                            || ParentIds::read(backend, parent_name)
+                                .is_ok_and(|ids| ids.accept(&header)))
+                )
             }
         };
         match half_init {
@@ -1414,7 +1422,7 @@ fn build_feedback_entries(
     out
 }
 
-/// Scan the parent's session backend for children whose short name is
+/// Scan the parent's session backend for its children whose short name is
 /// not present in `name_to_task`. These are `orphan_candidates` —
 /// children on disk that the current submission dropped by omission.
 fn build_orphan_candidates(
@@ -1451,6 +1459,9 @@ fn build_orphan_candidates(
         out.dedup_by(|a, b| a.name == b.name);
         return out;
     }
+    let Ok(parent_ids) = crate::cli::child_list::ParentIds::read(backend, parent_name) else {
+        return Vec::new();
+    };
     let sessions = match backend.list() {
         Ok(s) => s,
         Err(_) => return Vec::new(),
@@ -1467,6 +1478,9 @@ fn build_orphan_candidates(
         }
         let short_name = info.id[child_prefix.len()..].to_string();
         if name_to_task.contains_key(short_name.as_str()) {
+            continue;
+        }
+        if !parent_ids.accept_named(backend, &info.id) {
             continue;
         }
         if !seen.insert(short_name.clone()) {
@@ -1755,6 +1769,8 @@ fn snapshot_existing_children(
         }
         return Ok((snapshots, missing));
     }
+    let parent_ids = child_list::ParentIds::read(backend, parent_name)
+        .map_err(|e| format!("failed to read the parent's log: {}", e))?;
     let sessions = backend
         .list()
         .map_err(|e| format!("failed to list sessions: {}", e))?;
@@ -1771,10 +1787,13 @@ fn snapshot_existing_children(
         if !name_to_task.contains_key(task_name.as_str()) {
             continue;
         }
-        let (_, child_events) = match backend.read_events(&info.id) {
+        let (child_header, child_events) = match backend.read_events(&info.id) {
             Ok(x) => x,
             Err(_) => continue,
         };
+        if !parent_ids.accept(&child_header) {
+            continue;
+        }
         if let Some(snapshot) = child_snapshot_from_events(&child_events) {
             snapshots.insert(task_name, snapshot);
         }
@@ -2433,29 +2452,33 @@ pub(crate) fn build_existing_children_snapshot(
     parent_name: &str,
 ) -> HashMap<String, Option<SpawnEntrySnapshot>> {
     let mut snapshot: HashMap<String, Option<SpawnEntrySnapshot>> = HashMap::new();
-    if let Ok((_, parent_events)) = backend.read_events(parent_name) {
-        if crate::cli::child_list::uses_child_list(&parent_events) {
-            for child in crate::cli::child_list::registered_children(&parent_events) {
-                match crate::cli::child_list::read_registered(backend, &child) {
-                    crate::cli::child_list::ChildRead::Child(_, child_events) => {
-                        let spawn_entry = child_events.iter().find_map(|e| match &e.payload {
-                            EventPayload::WorkflowInitialized { spawn_entry, .. } => {
-                                spawn_entry.clone()
-                            }
-                            _ => None,
-                        });
-                        snapshot.insert(child.task_name, spawn_entry);
-                    }
-                    crate::cli::child_list::ChildRead::Unreadable(_) => {
-                        snapshot.insert(child.task_name, None);
-                    }
-                    crate::cli::child_list::ChildRead::Absent
-                    | crate::cli::child_list::ChildRead::OtherSession => {}
+    // The caller has just read the parent's log; with none to read there is
+    // no telling whose children these are.
+    let Ok((parent_header, parent_events)) = backend.read_events(parent_name) else {
+        return snapshot;
+    };
+    if crate::cli::child_list::uses_child_list(&parent_events) {
+        for child in crate::cli::child_list::registered_children(&parent_events) {
+            match crate::cli::child_list::read_registered(backend, &child) {
+                crate::cli::child_list::ChildRead::Child(_, child_events) => {
+                    let spawn_entry = child_events.iter().find_map(|e| match &e.payload {
+                        EventPayload::WorkflowInitialized { spawn_entry, .. } => {
+                            spawn_entry.clone()
+                        }
+                        _ => None,
+                    });
+                    snapshot.insert(child.task_name, spawn_entry);
                 }
+                crate::cli::child_list::ChildRead::Unreadable(_) => {
+                    snapshot.insert(child.task_name, None);
+                }
+                crate::cli::child_list::ChildRead::Absent
+                | crate::cli::child_list::ChildRead::OtherSession => {}
             }
-            return snapshot;
         }
+        return snapshot;
     }
+    let parent_ids = crate::cli::child_list::ParentIds::of(&parent_header, &parent_events);
     let sessions = match backend.list() {
         Ok(s) => s,
         Err(_) => return snapshot,
@@ -2469,7 +2492,7 @@ pub(crate) fn build_existing_children_snapshot(
             continue;
         }
         let task_name = info.id[child_prefix.len()..].to_string();
-        let (_, child_events) = match backend.read_events(&info.id) {
+        let (child_header, child_events) = match backend.read_events(&info.id) {
             Ok(x) => x,
             Err(_) => {
                 // Child exists on disk but we can't read it. Record the
@@ -2479,6 +2502,9 @@ pub(crate) fn build_existing_children_snapshot(
                 continue;
             }
         };
+        if !parent_ids.accept(&child_header) {
+            continue;
+        }
         let spawn_entry = child_events.iter().find_map(|e| match &e.payload {
             EventPayload::WorkflowInitialized { spawn_entry, .. } => spawn_entry.clone(),
             _ => None,
@@ -2696,7 +2722,8 @@ struct GateCandidates {
 /// collected child is known from the parent's own `child_completed` and is
 /// not read. `reads` hands over what the advance's collection already read,
 /// so no child is read twice in one advance. Any other parent lists the
-/// store and keeps each session whose header names it.
+/// store and keeps each session whose header names it, by name and by one
+/// of its [`crate::cli::child_list::ParentIds`].
 fn gate_child_candidates(
     backend: &dyn SessionBackend,
     parent_name: &str,
@@ -2753,6 +2780,7 @@ fn gate_child_candidates(
         }
         return Ok(out);
     }
+    let parent_ids = child_list::ParentIds::read(backend, parent_name)?;
     let child_prefix = format!("{}.", parent_name);
     let mut out = GateCandidates::default();
     for info in backend.list()? {
@@ -2766,7 +2794,13 @@ fn gate_child_candidates(
             Some(rest) => rest.to_string(),
             None => info.id.clone(),
         };
-        let read = backend.read_events(&info.id).ok().map(|(_, ev)| ev);
+        let read = match backend.read_events(&info.id) {
+            Ok((header, _)) if !parent_ids.accept(&header) => continue,
+            Ok((_, child_events)) => Some(child_events),
+            // Its log can't be read; its header may still name another parent.
+            Err(_) if !parent_ids.accept_named(backend, &info.id) => continue,
+            Err(_) => None,
+        };
         out.read.push((info.id, task_name, read));
     }
     Ok(out)

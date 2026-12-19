@@ -354,7 +354,9 @@ each session where all of these hold:
    (`.<child name>`), so a `koto init --parent` child named outside the
    parent's prefix keeps its parent without taking a batch slot;
 3. its header's `parent_session_id`, when present, equals this parent's
-   `session_id`.
+   `session_id`, or the id of an earlier session whose run this parent's log
+   carries on: one `koto session replace` replaced without `--restart`, or
+   one `koto session import` copied.
 
 It then appends a `ChildListBegun { epoch, source: "backfill" }` marker. A
 parent whose log holds the marker never lists again. The registrations
