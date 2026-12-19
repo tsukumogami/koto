@@ -152,8 +152,9 @@ impl Env {
         assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     }
 
-    /// A child of `parent`: an anchor dispatched by it, holding `session`.
-    fn child(&self, parent: &str, session: &str) {
+    /// A child of `parent`: an anchor dispatched by it, holding `session`;
+    /// the anchor's name.
+    fn child(&self, parent: &str, session: &str) -> String {
         let by = format!("--dispatched-by={parent}");
         let opened = self.ok(&[
             "session",
@@ -172,6 +173,7 @@ impl Env {
             .unwrap_or_else(|| panic!("no anchor: {}", opened.stdout))
             .to_string();
         self.init_env(&[("KOTO_ANCHOR", anchor.as_str())], session);
+        anchor
     }
 
     /// Raise a question in `raiser` to `recipient`, with `extra` subject
@@ -1168,4 +1170,471 @@ fn decisions_lifecycle_a_session_close_after_an_inherit_is_late() {
         .unwrap_or_else(|| panic!("the later close is in history: {h}"));
     assert_eq!(late["late"], true, "{late}");
     assert_eq!(late["late_after"]["successor"], successor, "{late}");
+}
+
+/// The files under `session`'s decision areas (its records, its aimed
+/// entries and its adopted histories), by path.
+fn decision_files(env: &Env, session: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+    let koto = env.sessions().join(session).join("ctx/koto");
+    let mut out = BTreeMap::new();
+    for area in ["decisions", "aimed", "adopted", "packets"] {
+        out.extend(files(&koto.join(area)));
+    }
+    out
+}
+
+/// Raise a typed need from `raiser` to the owner; its decision id.
+fn raise_need(env: &Env, raiser: &str) -> String {
+    let need = serde_json::json!({
+        "need_kind": "action",
+        "context": "The release is cut from main tonight.",
+        "problem": "The new default changes every user's cache path.",
+        "options": [
+            {"label": "yes", "meaning": "done", "reason": "The migration note covers it."},
+            {"label": "no", "meaning": "declined", "reason": "Users would lose their caches."}
+        ]
+    });
+    let file = env.root.join("need.json");
+    std::fs::write(&file, serde_json::to_vec(&need).unwrap()).unwrap();
+    env.ok(&[
+        "decisions",
+        "record",
+        raiser,
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        "question=Ship the new cache default?",
+        "--subject",
+        "text=cache default",
+        "--subject",
+        "recipient=person:owner",
+        "--need-file",
+        file.to_str().unwrap(),
+        "--by",
+        "session",
+    ])
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A typed need is inherited whole: the new item carries the original's
+/// subject unchanged (the need's kind and options, its addressee, its
+/// content hash) and the same question content byte for byte; another
+/// typed need is dismissed like any question.
+#[test]
+fn decisions_inherit_and_dismiss_take_a_typed_need() {
+    let env = Env::new();
+    parent_and_child(&env);
+    let sid = env.session_id("cpw");
+    let id = raise_need(&env, "cpw");
+    let second = format!("{sid}/{}", raise_need(&env, "cpw"));
+    let identity = format!("{sid}/{id}");
+    env.finish("cpw");
+    let stored = std::fs::read(env.sessions().join("cpw/ctx/koto/decisions").join(&id)).unwrap();
+    let original = serde_json::from_slice::<Value>(&stored).unwrap()["subject"].clone();
+    assert_eq!(original["need_kind"], "action", "a typed need: {original}");
+    assert!(original.get("options").is_some(), "{original}");
+    assert!(original.get("packet").is_some(), "{original}");
+
+    let out = ok_json(env.inherit(&identity, "cp", &[]));
+    let subject = out["item"]["subject"].as_object().unwrap().clone();
+    for (field, value) in original.as_object().unwrap() {
+        assert_eq!(subject.get(field), Some(value), "{field}: {out}");
+    }
+    let mut extra: Vec<&str> = subject
+        .keys()
+        .filter(|k| original.get(k.as_str()).is_none())
+        .map(String::as_str)
+        .collect();
+    extra.sort();
+    assert_eq!(extra, ["adopted_from", "adopted_history"], "{out}");
+    assert_eq!(subject["recipient"], "person:owner", "{out}");
+
+    let new_id = out["item"]["id"].as_str().unwrap();
+    let copied = env.ok(&["context", "get", "cp", &format!("koto/packets/{new_id}")]);
+    let held = env.ok(&["context", "get", "cpw", &format!("koto/packets/{id}")]);
+    assert!(!held.stdout.is_empty(), "the need has question content");
+    assert_eq!(copied.stdout, held.stdout, "the content is copied whole");
+    assert_eq!(env.history(&identity)["open"], false);
+
+    let args = ["--disposition", "obsolete", "--reason", "shipped already"];
+    let out = ok_json(env.dismiss(&second, "cp", &args));
+    assert_eq!(out["moot"]["subject"]["disposition"], "obsolete", "{out}");
+    assert_eq!(env.history(&second)["open"], false);
+}
+
+/// `koto decisions --help` lists both verbs.
+#[test]
+fn decisions_help_lists_inherit_and_dismiss() {
+    let env = Env::new();
+    let out = env.ok(&["decisions", "--help"]);
+    for verb in ["inherit", "dismiss"] {
+        assert!(
+            out.stdout.lines().any(|l| l.trim_start().starts_with(verb)),
+            "{verb} isn't listed:\n{}",
+            out.stdout
+        );
+    }
+}
+
+/// With the child gone, an inherit or a dismissal reads the original only
+/// from an accepted copy: a copy whose pointer is gone (unlinked) or whose
+/// bytes don't read is refused, naming the copy, and nothing is written.
+#[test]
+fn decisions_handoff_refuses_an_unlinked_or_unreadable_copy() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.finish("cpw");
+    env.remove("cpw");
+    let doc = env
+        .ok(&["decisions", "copies", "--in", "cp", "--json"])
+        .json();
+    let copy = doc["accepted"][0].clone();
+    let key = copy["key"].as_str().unwrap().to_string();
+    let pointer = env
+        .sessions()
+        .join("cp/ctx/koto/dispatched")
+        .join(copy["child"]["prefix"].as_str().unwrap())
+        .join(copy["child"]["name"].as_str().unwrap());
+    let held = std::fs::read(&pointer).unwrap();
+    let copy_path = env.sessions().join("cp/ctx").join(&key);
+    let bundle = std::fs::read(&copy_path).unwrap();
+    let before = decision_files(&env, "cp");
+    let dismiss = ["--disposition", "obsolete", "--reason", "stale"];
+
+    std::fs::remove_file(&pointer).unwrap();
+    for out in [
+        env.inherit(&identity, "cp", &[]),
+        env.dismiss(&identity, "cp", &dismiss),
+    ] {
+        assert_ne!(out.code, 0, "{}", out.stdout);
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert!(text.contains("can't be used"), "{text}");
+        assert!(text.contains(&key), "names the copy: {text}");
+    }
+    std::fs::write(&pointer, &held).unwrap();
+
+    std::fs::write(&copy_path, b"not a bundle").unwrap();
+    for out in [
+        env.inherit(&identity, "cp", &[]),
+        env.dismiss(&identity, "cp", &dismiss),
+    ] {
+        assert_ne!(out.code, 0, "{}", out.stdout);
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert!(text.contains("can't be used"), "{text}");
+        assert!(text.contains(&key), "names the copy: {text}");
+    }
+    assert_eq!(decision_files(&env, "cp"), before, "something was written");
+
+    std::fs::write(&copy_path, &bundle).unwrap();
+    assert!(copy_reads(&env, &identity).1, "still open");
+}
+
+/// Both verbs write the session named by `--in`, so `--workspace`, which
+/// only reads, refuses them before anything is read or written.
+#[test]
+fn decisions_handoff_verbs_refuse_workspace() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.finish("cpw");
+    let before = decision_files(&env, "cp");
+    for verb in [
+        vec!["inherit", identity.as_str()],
+        vec![
+            "dismiss",
+            identity.as_str(),
+            "--disposition",
+            "obsolete",
+            "--reason",
+            "stale",
+        ],
+    ] {
+        let mut args = vec!["--workspace", "0123456789abcdef", "decisions"];
+        args.extend(verb);
+        args.extend_from_slice(&["--in", "cp", "--by", "session"]);
+        let out = env.run(&args);
+        assert_eq!(out.code, 2, "{args:?}: {}\n{}", out.stdout, out.stderr);
+        let text = format!("{}{}", out.stdout, out.stderr);
+        assert!(text.contains("workspace_read_only"), "{args:?}: {text}");
+    }
+    assert_eq!(decision_files(&env, "cp"), before);
+    assert_eq!(env.history(&identity)["open"], true);
+}
+
+/// A verified person's answer written before a session's close stays in
+/// effect whatever the session writes after it: an inherit or a dismissal
+/// written after it (only a race gets one past check 2, so a debug build's
+/// seam hides the answer from it) closes nothing and withdraws nothing, and
+/// a plain moot after it is refused. One test per close, so each has its
+/// own prompt record.
+fn answer_holds_against(act: Close) {
+    {
+        let env = Env::new();
+        let (identity, id, header, lines) = raise_with_content(&env);
+        let answer = person_answers(&env, &id, &header, &lines);
+        env.finish("cpw");
+        let unseen = [("KOTO_TEST_DECISIONS_FAULT", "handoff_closed_unseen")];
+        let session = ["--in", "cp", "--by", "session"];
+        match act {
+            Close::Inherit => {
+                let mut args = vec!["decisions", "inherit", identity.as_str()];
+                args.extend_from_slice(&session);
+                let out = ok_json(env.run_env(&unseen, &args));
+                assert!(out.get("withdrawn").is_none(), "{out}");
+                let item = env.history(out["item_identity"].as_str().unwrap());
+                assert_eq!(item["open"], false, "{item}");
+                assert_eq!(item["through_original"]["id"], answer, "{item}");
+            }
+            Close::Dismiss => {
+                let mut args = vec!["decisions", "dismiss", identity.as_str()];
+                args.extend_from_slice(&session);
+                args.extend_from_slice(&["--disposition", "obsolete", "--reason", "stale"]);
+                ok_json(env.run_env(&unseen, &args));
+            }
+            Close::Moot => {
+                let out = env.run(&[
+                    "decisions",
+                    "moot",
+                    "--in",
+                    "cpw",
+                    "--by",
+                    "session",
+                    "--reason",
+                    "no longer needed",
+                    "--",
+                    "cpw",
+                    &id,
+                ]);
+                assert_ne!(out.code, 0, "{}", out.stdout);
+            }
+        }
+        let h = env.history(&identity);
+        assert_eq!(h["open"], false, "{h}");
+        assert_eq!(h["answer"]["id"], answer, "{h}");
+        assert_eq!(h["answer"]["reading"], "verified", "{h}");
+        assert_eq!(h["standing"], "answered", "the answer is in effect: {h}");
+        assert_eq!(h["status"], "in-effect", "{h}");
+        if !matches!(act, Close::Moot) {
+            assert_eq!(h["overtaken"]["by"]["id"], answer, "{h}");
+        }
+    }
+}
+
+#[test]
+fn decisions_late_entry_a_verified_answer_holds_against_a_later_inherit() {
+    answer_holds_against(Close::Inherit);
+}
+
+#[test]
+fn decisions_late_entry_a_verified_answer_holds_against_a_later_dismissal() {
+    answer_holds_against(Close::Dismiss);
+}
+
+#[test]
+fn decisions_late_entry_a_verified_answer_holds_against_a_later_moot() {
+    answer_holds_against(Close::Moot);
+}
+
+/// An inherit stopped between its two writes leaves the new item without
+/// its moot; the next run finds the item, writes only the moot, and
+/// reports the same item. A debug build's fault point stops the writer
+/// there as a killed process would.
+#[test]
+fn decisions_inherit_finishes_an_item_left_without_its_moot() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.finish("cpw");
+    let out = env.run_env(
+        &[("KOTO_TEST_DECISION_FAULT", "sequence-after-step")],
+        &[
+            "decisions",
+            "inherit",
+            &identity,
+            "--in",
+            "cp",
+            "--by",
+            "session",
+        ],
+    );
+    assert_eq!(out.code, 86, "{}\n{}", out.stdout, out.stderr);
+    let adopted = || -> Vec<String> {
+        files(&env.sessions().join("cp/ctx/koto/adopted"))
+            .keys()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    let left = adopted();
+    assert_eq!(left.len(), 1, "the item and its history: {left:?}");
+    assert_eq!(env.history(&identity)["open"], true, "no moot yet");
+
+    let out = ok_json(env.inherit(&identity, "cp", &[]));
+    assert_eq!(out["item"]["id"], left[0].as_str(), "the same item: {out}");
+    assert_eq!(out["moot"]["subject"]["disposition"], "inherited", "{out}");
+    assert_eq!(adopted(), left, "no second item");
+    let h = env.history(&identity);
+    assert_eq!(h["open"], false, "{h}");
+    assert_eq!(h["closed_by"]["disposition"], "inherited", "{h}");
+
+    let again = ok_json(env.inherit(&identity, "cp", &[]));
+    assert_eq!(again["earlier"], true, "{again}");
+    assert_eq!(again["moot"]["id"], out["moot"]["id"]);
+}
+
+/// Raise `question` in `cpw` to `cp` with `text`; its decision id.
+fn raise_text(env: &Env, question: &str, text: &str) -> String {
+    let q = format!("question={question}");
+    let t = format!("text={text}");
+    env.ok(&[
+        "decisions",
+        "record",
+        "cpw",
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        &q,
+        "--subject",
+        &t,
+        "--subject",
+        "recipient=session:cp",
+        "--by",
+        "session",
+    ])
+    .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A question that holds what looks like a secret isn't raised again: the
+/// inherit is refused and nothing is written in the recorder. A dispatched
+/// child's record already refuses one, through its copy's check, so the
+/// child's stored body is altered after the record to reach this check.
+#[test]
+fn decisions_inherit_refuses_a_question_holding_a_secret() {
+    let env = Env::new();
+    parent_and_child(&env);
+    let id = raise_text(&env, "q2", "use XXXXXXXXXXXXXXXXXXXX to reach it");
+    let stored = env.sessions().join("cpw/ctx/koto/decisions").join(&id);
+    let body = std::fs::read_to_string(&stored).unwrap();
+    assert!(body.contains("XXXXXXXXXXXXXXXXXXXX"), "{body}");
+    std::fs::write(
+        &stored,
+        body.replace("XXXXXXXXXXXXXXXXXXXX", "AKIAABCDEFGHIJKLMNOP"),
+    )
+    .unwrap();
+    let identity = format!("{}/{id}", env.session_id("cpw"));
+    env.finish("cpw");
+    let before = decision_files(&env, "cp");
+    let out = env.inherit(&identity, "cp", &[]);
+    assert_ne!(out.code, 0, "{}", out.stdout);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(text.contains("looks like a secret"), "{text}");
+    assert!(text.contains("nothing was written"), "{text}");
+    assert!(
+        !text.contains("AKIAABCDEFGHIJKLMNOP"),
+        "echoes the secret: {text}"
+    );
+    assert_eq!(decision_files(&env, "cp"), before);
+    assert_eq!(env.history(&identity)["open"], true);
+}
+
+/// A new item that would be past the 16 KiB cap on a decision body is
+/// refused with nothing written: the original sits just under the cap,
+/// and the fields an inherit adds take it over.
+#[test]
+fn decisions_inherit_refuses_an_item_past_the_body_cap() {
+    let env = Env::new();
+    parent_and_child(&env);
+    let body_len = |id: &str| -> usize {
+        std::fs::metadata(env.sessions().join("cpw/ctx/koto/decisions").join(id))
+            .unwrap_or_else(|e| panic!("no body for {id}: {e}"))
+            .len() as usize
+    };
+    let probe = raise_text(&env, "probe", &"x".repeat(1000));
+    // The new item's body runs about a dozen bytes longer than the
+    // original's, so the original is filled to within 4 bytes of the cap.
+    let fill = 1000 + 16 * 1024 - body_len(&probe) - 4;
+    let id = raise_text(&env, "probe", &"y".repeat(fill));
+    assert!(body_len(&id) <= 16 * 1024 && body_len(&id) > 16 * 1024 - 10);
+    let identity = format!("{}/{id}", env.session_id("cpw"));
+    env.finish("cpw");
+    let before = decision_files(&env, "cp");
+    let out = env.inherit(&identity, "cp", &[]);
+    assert_ne!(out.code, 0, "{}", out.stdout);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        text.contains("too large") || text.contains("larger than"),
+        "{text}"
+    );
+    assert_eq!(decision_files(&env, "cp"), before, "something was written");
+    assert_eq!(env.history(&identity)["open"], true);
+}
+
+/// Check 4 records what released the child: `cancelled` for a cancelled
+/// run and `anchor-closed` for a live run whose every anchor ended. A
+/// child whose state can't be read is refused, naming it: its compiled
+/// template is what can't be read here, since a log that can't be read
+/// already stops check 3, which reads the child's place.
+#[test]
+fn decisions_handoff_release_values_and_an_unreadable_child() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.ok(&["cancel", "cpw"]);
+    let out = ok_json(env.inherit(&identity, "cp", &[]));
+    assert_eq!(out["moot"]["subject"]["released"], "cancelled", "{out}");
+
+    let env = Env::new();
+    env.init("cp");
+    let anchor = env.child("cp", "cpw");
+    let id = env.raise("cpw", "q1", "session:cp", &[]);
+    let identity = format!("{}/{id}", env.session_id("cpw"));
+    let anchor_arg = format!("--anchor={anchor}");
+    let harness = format!("--harness-session={HARNESS_A}");
+    env.ok(&["session", "anchor", "observe", &anchor_arg, "--key=k1"]);
+    env.ok(&["session", "anchor", "close", "--key=k1", &harness]);
+    let args = ["--disposition", "obsolete", "--reason", "stale"];
+    let out = ok_json(env.dismiss(&identity, "cp", &args));
+    assert_eq!(out["moot"]["subject"]["released"], "anchor-closed", "{out}");
+
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    let log = std::fs::read_dir(env.sessions().join("cpw"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with(".state.jsonl"))
+        .expect("cpw's state log");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let marker = "\"template_path\":\"";
+    let at = text.find(marker).expect("the log names its template") + marker.len();
+    let template = &text[at..at + text[at..].find('"').unwrap()];
+    std::fs::write(template, b"not a template").unwrap();
+    let before = decision_files(&env, "cp");
+    let out = env.inherit(&identity, "cp", &["--owner-ended"]);
+    assert_ne!(out.code, 0, "{}", out.stdout);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(text.contains("can't be read"), "{text}");
+    assert!(text.contains("still deciding"), "{text}");
+    assert_eq!(decision_files(&env, "cp"), before);
+}
+
+/// A dismissal, like an inherit, writes nothing in the child's directory.
+#[test]
+fn decisions_dismiss_leaves_the_childs_directory_unchanged() {
+    let env = Env::new();
+    let identity = parent_and_child(&env);
+    env.finish("cpw");
+    let child_before = files(&env.sessions().join("cpw"));
+    let args = ["--disposition", "invalid", "--reason", "malformed ask"];
+    ok_json(env.dismiss(&identity, "cp", &args));
+    assert_eq!(
+        files(&env.sessions().join("cpw")),
+        child_before,
+        "the child's directory changed"
+    );
 }

@@ -455,6 +455,9 @@ pub fn write_sequence<T>(
             }
             bodies.push(body.clone());
             prepared_all.push((body, prepared));
+            // A writer killed between two steps leaves the earlier ones
+            // published and the later ones not; the next run repairs it.
+            crash_at("sequence-after-step");
         }
         Ok(Ok(Ok((bodies, prepared_all))))
     })?;

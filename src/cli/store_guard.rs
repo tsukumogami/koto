@@ -485,6 +485,42 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
+    /// `inherit` and `dismiss` write the session named by `--in`, the
+    /// recorder, and never the raiser named in the identity.
+    #[test]
+    fn inherit_and_dismiss_guard_the_recorder() {
+        use clap::Parser;
+        for argv in [
+            vec![
+                "koto",
+                "decisions",
+                "inherit",
+                "sid/000000000001",
+                "--in",
+                "cp",
+            ],
+            vec![
+                "koto",
+                "decisions",
+                "dismiss",
+                "sid/000000000001",
+                "--in",
+                "cp",
+                "--disposition",
+                "obsolete",
+                "--reason",
+                "stale",
+            ],
+        ] {
+            let app = App::try_parse_from(&argv).unwrap();
+            assert_eq!(
+                classify(&app.command),
+                Guard::Writes("cp".into()),
+                "{argv:?}"
+            );
+        }
+    }
+
     /// Verbs that write the session they name and still refuse both
     /// exception flags: each needs the bucket to do its work.
     const WRITES_WITHOUT_FLAGS: &[&str] = &[

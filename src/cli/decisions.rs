@@ -1208,7 +1208,9 @@ pub struct ReverseArgs {
 /// other `KOTO_TEST_*` hooks: a debug build reads it, a release build never
 /// does. `hide_competitors` hides every other reversal of the same decision
 /// from `reverse`; `hide_competitors_before_write` hides them only from the
-/// check made before the reversal is written.
+/// check made before the reversal is written. For `inherit` and `dismiss`,
+/// `handoff_closed_unseen` hides another close from check 2, and
+/// `adopted_cap_small` lowers the frozen-history cap to 1024 bytes.
 const FAULT_ENV: &str = "KOTO_TEST_DECISIONS_FAULT";
 
 pub(crate) fn fault(point: &str) -> bool {
