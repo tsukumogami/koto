@@ -146,7 +146,7 @@ pub fn fold_keys(events: &[Event]) -> BTreeMap<String, FoldedKey> {
 pub fn carries_key(key: &str) -> bool {
     !crate::session::context::is_host_local_key(key)
         && !crate::session::import_links::dropped_on_import(key)
-        && key != crate::cli::init_supersede::CARRY_COMPLETE_KEY
+        && key != crate::session::CARRY_COMPLETE_KEY
         && !key.starts_with("koto/anchor")
 }
 

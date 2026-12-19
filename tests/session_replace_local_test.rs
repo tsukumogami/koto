@@ -143,7 +143,7 @@ impl Env {
     }
 
     fn std_cmd(&self) -> std::process::Command {
-        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("koto"));
+        let mut cmd = koto_command::koto_std();
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("KOTO_") {
                 cmd.env_remove(name);

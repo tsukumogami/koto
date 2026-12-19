@@ -82,9 +82,7 @@ use crate::session::links::{self, is_reserved_key, supersede_fence, MAX_SUPERSED
 use crate::session::remote_feed::FailureClass;
 use crate::session::{state_file_name, Backend, SessionBackend};
 
-/// The key `koto init --supersede` writes in the successor once the carry
-/// is complete. A re-run that finds it carries nothing.
-pub const CARRY_COMPLETE_KEY: &str = "koto/superseded-carry-complete";
+pub use crate::session::CARRY_COMPLETE_KEY;
 
 /// A cloud carry that stopped after the fence and the create, before its
 /// marker reached the bucket: how far it got and what stopped it. It renders

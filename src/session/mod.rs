@@ -664,6 +664,12 @@ pub use koto_session_reader::session::{state_file_name, SessionInfo};
 /// empty with the session's state file; never removed by a tick.
 pub const TICK_LOCK_FILE: &str = "tick.lock";
 
+/// The key `koto init --supersede` writes in the successor once the carry
+/// is complete. A re-run that finds it carries nothing. It lives here, not
+/// beside the supersede command, so the session layer (replace's package
+/// reader skips it) needs nothing from the CLI.
+pub const CARRY_COMPLETE_KEY: &str = "koto/superseded-carry-complete";
+
 /// Abstraction over where session artifacts are stored.
 ///
 /// All backends produce a local filesystem path that agents can use
