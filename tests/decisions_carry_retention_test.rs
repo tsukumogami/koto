@@ -455,10 +455,10 @@ fn a_closed_question_releases_both_ends_of_the_hop() {
     let q = old_lane_carry(&env);
     env.moot(&q);
 
-    env.prune();
+    let kept = env.prune();
 
     for name in ["d", "d2", "l2", "w2"] {
-        assert!(!env.exists(name), "{name} was kept");
+        assert!(!env.exists(name), "{name} was kept: {kept:?}");
     }
     assert!(env.exists("l"), "the pinned lane was removed");
 }
@@ -513,4 +513,52 @@ fn old_lane_carry_unpinned(env: &Env) -> Question {
         env.finish(name);
     }
     q
+}
+
+/// Every regular file under `name`'s `ctx/koto/children/`, by path.
+fn children_area(env: &Env, name: &str) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &std::path::Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if !path.to_string_lossy().ends_with(".lock") {
+                out.insert(path.clone(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(
+        &env.sessions().join(name).join("ctx/koto/children"),
+        &mut out,
+    );
+    out
+}
+
+/// A child's records leave copies in its parent's children area. Prune
+/// reads the parent's hierarchy past them, removes the child once nothing
+/// keeps it, and leaves the kept parent's copies byte for byte: keeping a
+/// holder for its undecided copies is a later rule, not this one.
+#[test]
+fn prune_leaves_a_kept_parents_children_area_untouched() {
+    let env = Env::new();
+    env.init("cp", &[]);
+    env.init("cpw", &["--dispatched-by", "cp"]);
+    let q = env.raise("cpw", "q1", "session:cp");
+    env.moot(&q);
+    env.pin("cp");
+    env.finish("cpw");
+    env.finish("cp");
+    let before = children_area(&env, "cp");
+    assert_eq!(before.len(), 2, "the raise and the moot each leave a copy");
+
+    let kept = env.prune();
+
+    assert!(env.exists("cp"), "the pinned parent was removed: {kept:?}");
+    // A hierarchy prune can't read keeps every member, the child included.
+    assert!(!env.exists("cpw"), "the finished child was kept: {kept:?}");
+    assert_eq!(children_area(&env, "cp"), before);
 }

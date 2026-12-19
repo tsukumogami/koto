@@ -602,6 +602,12 @@ impl SessionFacts {
             if key == PIN_KEY {
                 continue;
             }
+            // The children area holds copies of other sessions' decisions,
+            // keyed deeper than any relation, and no relation: the graph
+            // reads nothing from it.
+            if key == crate::decisions::children::AREA {
+                continue;
+            }
             let path = entry.path();
             // The entry's own type, which never follows a symlink.
             match entry.file_type() {
