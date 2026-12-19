@@ -4383,6 +4383,30 @@ fn stored_json(text: &str) -> serde_json::Value {
     serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
 }
 
+/// How a person's answer read from a copy is shown: attested. The record's
+/// prompt mark is the writing host's own reading of a harness record this
+/// reader can't check, so a mark the child wrote as verified is shown as
+/// attested, never verified, in the copy and in the child's original alike.
+fn attested_record(record: &mut serde_json::Value) {
+    if let Some(mark) = record
+        .get_mut("prompt")
+        .and_then(|p| p.get_mut("mark"))
+        .and_then(|m| m.as_object_mut())
+    {
+        mark.insert("value".into(), serde_json::json!("attested"));
+        mark.insert("source".into(), serde_json::json!("copy"));
+    }
+}
+
+/// Which level the membership check covered: the child itself for a
+/// direct copy, only the carrier for a carried envelope.
+fn membership_of(a: &crate::decisions::children::Accepted) -> &'static str {
+    match a.carried {
+        None => "direct",
+        Some(_) => "carrier",
+    }
+}
+
 /// One accepted copy as `koto decisions copies` prints it. The child's
 /// original is shown in place of the copy's record while the child exists.
 fn copy_json(
@@ -4416,6 +4440,7 @@ fn copy_json(
         "first_copy_at": b.first_copy_at,
         "source": source,
         "record": stored_json(text),
+        "membership": membership_of(a),
     });
     if let Some(i) = item {
         if let Some(s) = i.standing {
@@ -4424,6 +4449,7 @@ fn copy_json(
         }
     }
     if is_person_answer(&a.record) {
+        attested_record(&mut out["record"]);
         out["person_answer"] = serde_json::json!("attested");
     }
     if let Some(c) = &a.carried {
@@ -4500,7 +4526,7 @@ fn print_copy_text(backend: &Backend, item: &crate::decisions::children::Item) {
         shown(&b.koto_version)
     );
     let state = match item.standing {
-        Some(s) if item.open => format!(" [{s}, open]"),
+        Some(s) if item.open && s != "open" => format!(" [{s}, open]"),
         Some(s) => format!(" [{s}]"),
         None => String::new(),
     };
@@ -4508,12 +4534,27 @@ fn print_copy_text(backend: &Backend, item: &crate::decisions::children::Item) {
     if is_person_answer(&a.record) {
         println!("    person answer: attested");
     }
-    if let Some(c) = &a.carried {
-        println!(
-            "    carried by {} ({}); {VOUCHED_NOTE}",
-            shown(&c.carrier.name),
-            shown(&c.carrier.session_id)
-        );
+    match &a.carried {
+        None => println!(
+            "    membership: checked against this session's pointer to {}",
+            shown(&a.child.name)
+        ),
+        Some(c) => {
+            println!(
+                "    membership: checked at the carrier {} ({}) only",
+                shown(&c.carrier.name),
+                shown(&c.carrier.session_id)
+            );
+            let levels: Vec<String> = c
+                .vouched
+                .iter()
+                .map(|h| format!("{} ({})", shown(&h.name), shown(&h.session_id)))
+                .collect();
+            println!(
+                "    vouched for by the carrier: {}; {VOUCHED_NOTE}",
+                levels.join(", ")
+            );
+        }
     }
 }
 
@@ -4584,11 +4625,14 @@ pub fn handle_copies(backend: &Backend, args: &CopiesArgs) -> Result<()> {
         if args.json {
             println!("{}", serde_json::to_string(&doc)?);
         } else {
-            println!("{}", a.key);
-            println!("{}", shown(&children::render_label(&a.bundle)));
-            if children::read::is_person_answer(&a.record) {
-                println!("person answer: attested");
-            }
+            print_copy_text(
+                backend,
+                &children::Item {
+                    copy: a,
+                    standing: None,
+                    open: false,
+                },
+            );
             println!("{}", serde_json::to_string_pretty(&doc)?);
         }
         return Ok(());
