@@ -140,7 +140,7 @@ replaced seal.
 `koto-session-reader/src/engine/persistence.rs`,
 `koto-session-reader/src/decisions/entry.rs`, `src/decisions/read.rs`,
 `src/decisions/questions.rs`, `src/cli/session_chain.rs`,
-`src/session/inventory.rs`, `src/session/fence_state.rs`,
+`src/session/inventory.rs`, `src/session/id_check.rs`,
 `src/session/index_audit.rs`, `src/session/remote_feed.rs`,
 `src/cli/init_supersede.rs`, `src/session/cloud.rs`
 

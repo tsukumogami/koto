@@ -292,9 +292,9 @@ swapping directories:
    a stopped Replaced session.
 
 Every local writer records the header's session id when it first reads it,
-and refuses when the header under its lock names another id. That follows
-the existing first-read pattern in `src/session/fence_state.rs` and needs no
-extra I/O. Without it, a process waiting on the old lock would append to the
+and refuses when the header under its lock names another id. The record of
+first reads lives in `src/session/id_check.rs`, and the check needs no extra
+I/O. Without it, a process waiting on the old lock would append to the
 successor (inferred). Under cloud, the replacing host swaps its mirror the
 same way but drops the old mirror instead of renaming it. A renamed mirror
 would work out `<P>/N_r<k>/` as its home, and cloud move-aside deletes old
@@ -1116,8 +1116,8 @@ answered:
   supersede chains (Decision 5).
 - **Writer checks.**
   - Every local writer records the header's session id at first read and
-    refuses when the header under its lock names another. That follows the
-    first-read pattern in `src/session/fence_state.rs`, and includes
+    refuses when the header under its lock names another. The record of
+    first reads lives in `src/session/id_check.rs`, and the check includes
     `fence_locally`.
   - Decision verbs make one fresh listing after their create-only PUT, then
     handle a seal they find there (Decision 1).
