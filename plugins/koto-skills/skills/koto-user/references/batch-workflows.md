@@ -380,8 +380,6 @@ koto session cleanup parent.task-b
 ```
 
 A pinned child refuses cleanup (exit 2, code `pinned`). Read its pin's reason, and unpin it first with `koto session unpin <name>` only if the record can go.
-</content>
-</invoke>
 
 ## A parent made by an older koto
 
