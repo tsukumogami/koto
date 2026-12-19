@@ -65,7 +65,7 @@ nothing rewritten. That design refuses every live tie by name
 (`replace_not_alone`), because moving ties was left to a later design. This
 is that design.
 
-`docs/designs/DESIGN-parent-child-list.md` (koto#1034) is the other half
+`docs/designs/current/DESIGN-parent-child-list.md` (koto#1034) is the other half
 it builds on. A parent records each child in its own log
 (`ChildRegistered`, with a session id the parent mints), reads its
 uncollected children by name on each advance, checks each one's header id

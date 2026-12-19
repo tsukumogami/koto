@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Planned
+status: Current
 problem: |
   A koto batch parent finds its children by listing every session in the
   store and keeping the ones whose header names it, and it learns a child
@@ -49,7 +49,7 @@ upstream: docs/briefs/BRIEF-parent-child-list.md
 
 ## Status
 
-Planned
+Current
 
 ## Context and Problem Statement
 

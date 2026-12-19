@@ -29,7 +29,7 @@ rationale: |
 
 Current
 
-Superseded in part by `docs/designs/DESIGN-parent-child-list.md`. The
+Superseded in part by `docs/designs/current/DESIGN-parent-child-list.md`. The
 relocation this design chose, renaming each child to `parent~N.task` on
 rewind, is gone: a parent now holds the list of its children in its own log,
 and a rewind opens a new epoch that renames nothing. The earlier epoch's
