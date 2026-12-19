@@ -9,7 +9,7 @@ split_rationale: |
   and dismiss verbs, the removal check's item rule, the ensure command, the orphaned-copy keeper, the
   successor start-copy, carry-up and the docs. Ten such changes in one pull request would be beyond
   review, and the niwa removal hook that depends on the ensure command lands in another repository.
-tracking_level: none
+tracking_level: issues
 upstream: docs/designs/DESIGN-teardown-handoff.md
 milestone: "Teardown hands a child's decisions to its parent"
 issue_count: 10
@@ -66,6 +66,34 @@ Several of the design's decisions fix where an issue sits:
 
 Docs coverage: Issue 10 (`**Type**: docs`) carries the user-facing command docs and the change to the
 decision-record design.
+
+## Implementation Issues
+
+The outlines below keep the plan's own numbering: Issue N is filed as #(1044 + N), so Issue 1 is #1045
+and Issue 10 is #1054. The filed issues carry the same goal and acceptance criteria.
+
+| Issue | Dependencies | Complexity |
+|-------|--------------|------------|
+| [#1045: feat(decisions): copy each child decision into its parent's reserved area](https://github.com/tsukumogami/koto/issues/1045) | None | critical |
+| _Every decision record is also written, create-only, as a copy bundle under `koto/children/` in the receiving session, spooled before the record commits so a failed put leaves the copy owed. It also writes the local children pointer, the owner-chain record and the carried-envelope format later issues reuse._ | | |
+| [#1046: feat(decisions): list a child's copied decisions with a membership check](https://github.com/tsukumogami/koto/issues/1046) | [#1045](https://github.com/tsukumogami/koto/issues/1045) | testable |
+| _`koto decisions copies` reads the area and accepts a copy only when the holder's children pointer names its child as dispatched from there; unlinked and unread groups are listed apart._ | | |
+| [#1047: feat(decisions): send copies to the nearest reachable session](https://github.com/tsukumogami/koto/issues/1047) | [#1045](https://github.com/tsukumogami/koto/issues/1045) | testable |
+| _`responsible_for` replaces `live_owner` at the copy writer and the spool re-aim, climbing to the nearest reachable session or reporting `Unreached`. It reads the owner-chain record and writes nothing._ | | |
+| [#1048: feat(decisions): inherit or dismiss a child's open item](https://github.com/tsukumogami/koto/issues/1048) | [#1046](https://github.com/tsukumogami/koto/issues/1046), [#1047](https://github.com/tsukumogami/koto/issues/1047) | testable |
+| _`koto decisions inherit` and `dismiss` let only the responsible session take an item on or close it with a disposition and reason, and refuse while the raiser is live._ | | |
+| [#1049: feat(session): keep a path while any session under it has an undecided item](https://github.com/tsukumogami/koto/issues/1049) | [#1046](https://github.com/tsukumogami/koto/issues/1046), [#1047](https://github.com/tsukumogami/koto/issues/1047), [#1048](https://github.com/tsukumogami/koto/issues/1048) | testable |
+| _`koto session needed` gains the item rule: a path is kept while an open item or owed copy sits under it, with a kept line naming the responsible session._ | | |
+| [#1050: feat(session): land owed copies with koto session ensure](https://github.com/tsukumogami/koto/issues/1050) | [#1045](https://github.com/tsukumogami/koto/issues/1045), [#1049](https://github.com/tsukumogami/koto/issues/1049) | testable |
+| _`koto session ensure` writes owed and missing copies before the removal check runs, and `backfill-copies` fills in records written before the feature existed._ | | |
+| [#1051: feat(session): keep a holder while a removed child's copies are undecided](https://github.com/tsukumogami/koto/issues/1051) | [#1046](https://github.com/tsukumogami/koto/issues/1046), [#1048](https://github.com/tsukumogami/koto/issues/1048), [#1049](https://github.com/tsukumogami/koto/issues/1049) | testable |
+| _The orphaned-copy keeper holds a session while it still holds accepted open copies whose child is gone, at all five removal sites._ | | |
+| [#1052: feat(decisions): carry copies to a successor coordinator](https://github.com/tsukumogami/koto/issues/1052) | [#1045](https://github.com/tsukumogami/koto/issues/1045), [#1050](https://github.com/tsukumogami/koto/issues/1050) | testable |
+| _A successor coordinator gets its predecessor's area through a start-copy that `ensure` retries, and the predecessor is kept until it lands._ | | |
+| [#1053: feat(session): carry a sub-coordinator's copies up at teardown](https://github.com/tsukumogami/koto/issues/1053) | [#1045](https://github.com/tsukumogami/koto/issues/1045), [#1050](https://github.com/tsukumogami/koto/issues/1050), [#1051](https://github.com/tsukumogami/koto/issues/1051) | testable |
+| _When a holder is torn down, its area is carried up to the next holder in the carried envelope, keeping a flat key at any depth._ | | |
+| [#1054: docs(decisions): document the copy area, inherit, dismiss and ensure](https://github.com/tsukumogami/koto/issues/1054) | [#1048](https://github.com/tsukumogami/koto/issues/1048), [#1049](https://github.com/tsukumogami/koto/issues/1049), [#1050](https://github.com/tsukumogami/koto/issues/1050), [#1052](https://github.com/tsukumogami/koto/issues/1052), [#1053](https://github.com/tsukumogami/koto/issues/1053) | simple |
+| _The CLI guide documents the new commands and the kept line, and the decision-record design gains the one-writer exception and the new fields._ | | |
 
 ## Issue Outlines
 
@@ -555,46 +583,46 @@ Regression and wiring
 
 ```mermaid
 graph TD
-    I1["1: copy writer and spool"]
-    I2["2: reader with membership check"]
-    I3["3: nearest reachable session"]
-    I4["4: inherit and dismiss"]
-    I5["5: removal keeps undecided items"]
-    I6["6: koto session ensure"]
-    I7["7: orphaned-copy keeper"]
-    I8["8: successor start-copy"]
-    I9["9: carry-up at teardown"]
-    I10["10: docs"]
+    I1045["#1045: copy writer and spool"]
+    I1046["#1046: reader with membership check"]
+    I1047["#1047: nearest reachable session"]
+    I1048["#1048: inherit and dismiss"]
+    I1049["#1049: removal keeps undecided items"]
+    I1050["#1050: koto session ensure"]
+    I1051["#1051: orphaned-copy keeper"]
+    I1052["#1052: successor start-copy"]
+    I1053["#1053: carry-up at teardown"]
+    I1054["#1054: docs"]
 
-    I1 --> I2
-    I1 --> I3
-    I2 --> I4
-    I3 --> I4
-    I2 --> I5
-    I3 --> I5
-    I4 --> I5
-    I1 --> I6
-    I5 --> I6
-    I2 --> I7
-    I4 --> I7
-    I5 --> I7
-    I1 --> I8
-    I6 --> I8
-    I1 --> I9
-    I6 --> I9
-    I7 --> I9
-    I4 --> I10
-    I5 --> I10
-    I6 --> I10
-    I8 --> I10
-    I9 --> I10
+    I1045 --> I1046
+    I1045 --> I1047
+    I1046 --> I1048
+    I1047 --> I1048
+    I1046 --> I1049
+    I1047 --> I1049
+    I1048 --> I1049
+    I1045 --> I1050
+    I1049 --> I1050
+    I1046 --> I1051
+    I1048 --> I1051
+    I1049 --> I1051
+    I1045 --> I1052
+    I1050 --> I1052
+    I1045 --> I1053
+    I1050 --> I1053
+    I1051 --> I1053
+    I1048 --> I1054
+    I1049 --> I1054
+    I1050 --> I1054
+    I1052 --> I1054
+    I1053 --> I1054
 
     classDef done fill:#c8e6c9
     classDef ready fill:#bbdefb
     classDef blocked fill:#fff9c4
 
-    class I1 ready
-    class I2,I3,I4,I5,I6,I7,I8,I9,I10 blocked
+    class I1045 ready
+    class I1046,I1047,I1048,I1049,I1050,I1051,I1052,I1053,I1054 blocked
 ```
 
 **Legend**: Green = done, Blue = ready, Yellow = blocked
