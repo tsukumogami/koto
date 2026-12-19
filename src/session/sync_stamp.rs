@@ -339,6 +339,10 @@ pub struct Probe {
     pub state_etag: Option<String>,
     /// The bucket's ETag for the manifest; `None` when it has none.
     pub manifest_etag: Option<String>,
+    /// The listing holds a home pointer (`<prefix>/<name>/koto/home`): a
+    /// session whose home is another prefix was set to run in a directory
+    /// with this one.
+    pub pointer: bool,
 }
 
 /// One listing of a session, as this host last made it, which other koto
@@ -355,6 +359,8 @@ struct SharedCheck {
     marker: bool,
     state_etag: Option<String>,
     manifest_etag: Option<String>,
+    #[serde(default)]
+    pointer: bool,
 }
 
 fn now_ms(now: std::time::SystemTime) -> u64 {
@@ -390,6 +396,7 @@ pub fn load_check(
         marker: check.marker,
         state_etag: check.state_etag,
         manifest_etag: check.manifest_etag,
+        pointer: check.pointer,
     })
 }
 
@@ -409,6 +416,7 @@ pub fn save_check(
         marker: probe.marker,
         state_etag: probe.state_etag.clone(),
         manifest_etag: probe.manifest_etag.clone(),
+        pointer: probe.pointer,
     };
     if let Ok(bytes) = serde_json::to_vec(&check) {
         write_replacing(dir, CHECK_FILE, &bytes);
@@ -683,6 +691,7 @@ mod tests {
             marker: false,
             state_etag: Some("s1".into()),
             manifest_etag: Some("m1".into()),
+            pointer: true,
         };
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let window = Duration::from_secs(5);

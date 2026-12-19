@@ -820,6 +820,7 @@ koto::engine::types::SessionOrigin: impl Serialize
 koto::engine::types::SessionOrigin: impl StructuralPartialEq
 koto::engine::types::SessionOrigin: struct plain
 koto::engine::types::SessionOrigin::anchor: field: std::path::PathBuf
+koto::engine::types::SessionOrigin::pointers: #[serde(default, skip_serializing_if = "Vec::is_empty")] field: Vec<String>
 koto::engine::types::SessionOrigin::store: field: SessionStoreIdentity
 koto::engine::types::SessionStoreIdentity: impl Clone
 koto::engine::types::SessionStoreIdentity: impl Debug
