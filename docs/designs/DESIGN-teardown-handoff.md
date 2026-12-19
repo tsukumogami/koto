@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Accepted
+status: Planned
 problem: |
   When a session is removed, its open questions and needs go with it or are
   left stranded. koto's removal check releases an unfinished run whatever it
@@ -42,7 +42,7 @@ rationale: |
 
 ## Status
 
-Accepted
+Planned
 
 ## Context and Problem Statement
 
@@ -860,7 +860,8 @@ Proves:
 
 This phase builds `children::put_copy`, the bundle and its cap, the spool, the
 spool-then-event-then-publish order in `write_area`, the hash-suffixed key, the secret check over the bundle, the owed refusal
-and retry, the first-copy time, and `koto/children/` in `is_write_once_key`. Receiving sessions come
+and retry, the child's two own records (its owner chain, rewritten at each copy write, and its
+first-copy time), and `koto/children/` in `is_write_once_key`. Receiving sessions come
 from `live_owner` until phase 4. It depends on phase 1. Every later writer reuses this routine.
 
 Proves:
@@ -883,8 +884,8 @@ Proves:
 
 ### Phase 4: The resolver
 
-This phase adds `responsible_for` and the owner-chain record in the child's store. The record
-writer and the spool re-aim switch to it. It depends on phase 2, which writes the chain. Inherit,
+This phase adds `responsible_for`, which reads the owner-chain record phase 2 writes and writes
+nothing itself. The record writer and the spool re-aim switch to it. It depends on phase 2. Inherit,
 dismiss, the check and ensure all need it.
 
 Proves:
