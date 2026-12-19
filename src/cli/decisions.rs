@@ -1208,10 +1208,12 @@ pub struct ReverseArgs {
 /// other `KOTO_TEST_*` hooks: a debug build reads it, a release build never
 /// does. `hide_competitors` hides every other reversal of the same decision
 /// from `reverse`; `hide_competitors_before_write` hides them only from the
-/// check made before the reversal is written.
+/// check made before the reversal is written. For `inherit` and `dismiss`,
+/// `handoff_closed_unseen` hides another close from check 2, and
+/// `adopted_cap_small` lowers the frozen-history cap to 1024 bytes.
 const FAULT_ENV: &str = "KOTO_TEST_DECISIONS_FAULT";
 
-fn fault(point: &str) -> bool {
+pub(crate) fn fault(point: &str) -> bool {
     cfg!(debug_assertions) && std::env::var(FAULT_ENV).as_deref() == Ok(point)
 }
 
@@ -3163,6 +3165,14 @@ fn closed_now(
     use crate::decisions::questions;
     let runs = questions::Runs::new(backend);
     let c = questions::resolve(index, &runs, question).in_effect?;
+    // A verified person's answer counts wherever it falls in order: a
+    // session's moot (an inherit, a dismissal or a plain moot) doesn't keep
+    // the person's prompt or typed answer out, and reads as overtaken by
+    // it. A program's answer isn't a verified one, and gets no such pass.
+    let by_person = matches!(what, "a typed reply" | "a person's later answer");
+    if by_person && c.kind == "moot" {
+        return None;
+    }
     Some(DecisionError::invalid(
         "id",
         format!(

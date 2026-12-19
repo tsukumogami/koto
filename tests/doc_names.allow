@@ -28,8 +28,6 @@
 # The budget is fifteen records and five intentional ones. If you are about to
 # exceed either, the thing to question is the finding, not the budget.
 #
-command	decisions inherit	promised	tsukumogami/koto#1048	-	`koto decisions copies --open` prints, for each open item it lists, the command that takes the item over into the receiving session. The verb lands with #1048; remove this record when it does.
-command	decisions dismiss	promised	tsukumogami/koto#1048	-	`koto decisions copies --open` prints, for each open item it lists, the command that closes the item with a disposition. The verb lands with #1048; remove this record when it does.
 command	migrate	intentional	-	9588e0cd	docs/STABILITY.md commits koto to publishing a migration tool "as `koto migrate` or under a similar discoverable subcommand". The sentence is a forward commitment in a published contract, not a claim that the verb exists today. If a `migrate` subcommand ever ships, this record stops matching and must be removed.
 path	.github/workflows/check-templates.yml	intentional	-	0dcb77c1	docs/guides/template-freshness-ci.md tells the reader to add this workflow to THEIR repository; the sentence says "in your repo". It is not a citation of a file in this tree. `.github` is deliberately not an excluded leading segment, because excluding it would blind three live citations of koto's own workflow files to buy this one suppression.
 path	docs/diagrams	intentional	-	16f4660c	An output directory in an example workflow configuration in docs/guides/template-freshness-ci.md, created by the job the reader is being shown how to write. A destination, not a citation.
