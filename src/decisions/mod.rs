@@ -42,6 +42,7 @@ pub mod fleet;
 pub mod gate_pass;
 pub mod history;
 pub mod marker;
+pub mod owner_chain;
 pub mod packets;
 pub mod precedent;
 pub mod prompt;

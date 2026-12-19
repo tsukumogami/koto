@@ -545,6 +545,10 @@ fn responsible_for_stops_after_max_climb() {
         f.chains.insert(p("worker"), chain);
         f
     };
+    // The gone session and each ended entry take one name of the budget
+    // each: with MAX_CLIMB - 2 entries, 1 + (MAX_CLIMB - 2) = MAX_CLIMB - 1
+    // names are spent, so the live entry is still read. With MAX_CLIMB
+    // entries the budget runs out before it.
     assert_eq!(
         responsible(&build(MAX_CLIMB - 2), "worker"),
         reached("live")

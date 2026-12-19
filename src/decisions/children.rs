@@ -27,14 +27,20 @@
 //! The child keeps two records of its own beside its state file, outside
 //! `ctx/`, so no context-store write reaches them: its owner chain
 //! ([`owner_chain`]), rewritten at each copy write, and its first-copy time,
-//! written once and carried in every bundle as `first_copy_at`.
+//! written once and carried in every bundle as `first_copy_at`. The owner
+//! chain's entry type ([`Holder`]) and its read live in
+//! [`super::owner_chain`], below both this module and routing; the write is
+//! here.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+
+pub(crate) use super::owner_chain::read_bounded;
+pub use super::owner_chain::Holder;
 
 use super::body::DecisionBody;
 use super::route::{self, Place, Responsible, RouteError, StoreReads, TreeReads};
@@ -70,14 +76,8 @@ pub const MAX_ENVELOPE_BYTES: usize = 72 * 1024;
 /// How many hex digits of the bundle's sha256 a suffixed key carries.
 const SUFFIX_HEX: usize = 16;
 
-/// The owner-chain record's file, in the child's session directory.
-const OWNER_CHAIN_FILE: &str = "children-owner-chain.json";
-
 /// The first-copy-time record's file, in the child's session directory.
 const FIRST_COPY_FILE: &str = "children-first-copy-at";
-
-/// The largest owner-chain record read.
-const MAX_CHAIN_BYTES: u64 = 16 * 1024;
 
 /// The error codes a copy refusal carries.
 pub mod codes {
@@ -90,31 +90,6 @@ pub mod codes {
 }
 
 // ===== Format =====
-
-/// One session in a bundle or an envelope: its workspace prefix (16
-/// lowercase hex digits), its name and its session id.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Holder {
-    pub prefix: String,
-    pub name: String,
-    pub session_id: String,
-}
-
-impl Holder {
-    /// Why this holder can't name a key segment, or `None` when it can.
-    pub fn problem(&self) -> Option<&'static str> {
-        if !is_workspace_prefix(&self.prefix) {
-            Some("a prefix isn't 16 lowercase hex digits")
-        } else if !is_session_name(&self.name) {
-            Some("a session name fails the session-name rule")
-        } else if !is_target_id(&self.session_id) {
-            Some("a session id can't name a key segment")
-        } else {
-            None
-        }
-    }
-}
 
 /// The deciding session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,33 +527,6 @@ fn create_local(
     }
 }
 
-/// Read a regular file at `path` without following a symlink, refusing
-/// more than `max` bytes.
-pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("can't be opened as a regular file: {e}"))?;
-    let meta = file.metadata().map_err(|e| format!("can't be read: {e}"))?;
-    if !meta.is_file() {
-        return Err("isn't a regular file".to_string());
-    }
-    let mut bytes = Vec::new();
-    file.take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("can't be read: {e}"))?;
-    if bytes.len() as u64 > max {
-        return Err(format!("is larger than {max} bytes"));
-    }
-    Ok(bytes)
-}
-
 // ===== The receiving session =====
 
 /// Who receives a session's copies, and the chain above it.
@@ -663,15 +611,10 @@ fn record_path(local: &LocalBackend, session: &str, file: &str) -> PathBuf {
 }
 
 /// `session`'s recorded owner chain, nearest first: empty before its first
-/// copy. Reads only; the resolver follows it past a gone session.
+/// copy. Reads only ([`super::owner_chain::read`]); the resolver follows it
+/// past a gone session.
 pub fn owner_chain(local: &LocalBackend, session: &str) -> Result<Vec<Holder>, String> {
-    let path = record_path(local, session, OWNER_CHAIN_FILE);
-    match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        _ => {}
-    }
-    let bytes = read_bounded(&path, MAX_CHAIN_BYTES).map_err(|e| format!("the owner chain {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("the owner chain doesn't parse: {e}"))
+    super::owner_chain::read(local, session)
 }
 
 /// `session`'s first-copy time, when it has one.
@@ -704,7 +647,7 @@ fn remember(
 ) -> Result<(), String> {
     let chain_bytes = serde_json::to_vec(chain)
         .map_err(|e| format!("the owner chain can't be serialized: {e}"))?;
-    replace_file(&record_path(local, session, OWNER_CHAIN_FILE), &chain_bytes)
+    replace_file(&super::owner_chain::path(local, session), &chain_bytes)
         .map_err(|e| format!("the owner chain can't be written: {e}"))?;
     if first_copy_at(local, session).is_none() {
         replace_file(

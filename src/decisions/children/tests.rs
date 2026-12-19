@@ -1019,10 +1019,23 @@ fn a_re_aimed_spool_keeps_its_bytes_and_changes_the_target_key() {
         spooled.bytes,
         "the same bytes"
     );
-    let reaimed = spooled.target.reaimed(local_place("grand")).unwrap();
-    assert_eq!(reaimed.receiver(), &local_place("grand"));
-    assert!(spooled.target.reaimed(local_place("a/b")).is_none());
     assert!(spool::list(t.local(), &c_sid).is_empty());
+}
+
+#[test]
+fn a_reaimed_target_rechecks_its_receiver() {
+    let position = Holder {
+        prefix: "0123456789abcdef".into(),
+        name: "child".into(),
+        session_id: "s-1".into(),
+    };
+    let target = Target::copy(local_place("parent"), &position, "s-1", "000000000001").unwrap();
+    let reaimed = target.reaimed(local_place("grand")).unwrap();
+    assert_eq!(reaimed.receiver(), &local_place("grand"));
+    assert_eq!(reaimed.key(), target.key());
+    assert_eq!(reaimed.kind(), target.kind());
+    assert!(target.reaimed(local_place("a/b")).is_none());
+    assert!(target.reaimed(Place::new("XYZ", "grand")).is_none());
 }
 
 #[test]
@@ -1044,16 +1057,11 @@ fn an_unreached_chain_writes_the_record_with_no_spool() {
             climbed: vec!["parent".to_string(), "grand".to_string()]
         })
     );
+    // The write returning Ok is the check that the child isn't refused.
     let second = t.write("child", "settle").unwrap();
-    assert!(
-        stored(&t, "child", &second.id).len() > 2,
-        "the record is written"
-    );
+    let held: DecisionBody = serde_json::from_slice(&stored(&t, "child", &second.id)).unwrap();
+    assert_eq!(held.id, second.id, "the record is written");
     assert!(!spool::dir(t.local(), &c_sid).exists(), "no spool");
-    assert!(
-        t.write("child", "settle").is_ok(),
-        "the child isn't refused"
-    );
 }
 
 // ===== The envelope =====
