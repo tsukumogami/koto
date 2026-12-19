@@ -4,7 +4,7 @@
 //! koto finds a session's `/workflows` folder from `CLAUDE_CODE_SESSION_ID`
 //! on its first commit and stores it under `workflows/publish-location`.
 //! When a different Claude Code session takes over the run (a resume, or a
-//! rebind to another checkout with a new agent session), the next commit
+//! move to another checkout with a new agent session), the next commit
 //! writes into the new session's folder, the stored key names that folder,
 //! and the old folder's file stops changing. A location set with
 //! `koto workflows publish` stays put.
@@ -259,10 +259,10 @@ fn a_resumed_run_renders_into_the_new_sessions_folder() {
     assert_eq!(std::fs::read(&one_file).unwrap(), one_bytes);
 }
 
-/// The rebind shape: the run moves to another checkout, picked up by a new
+/// The directory change shape: the run moves to another checkout, picked up by a new
 /// Claude Code session whose transcript lives under another project folder.
 #[test]
-fn a_rebound_run_renders_into_the_new_sessions_project_folder() {
+fn a_run_with_a_changed_directory_renders_into_the_new_sessions_project_folder() {
     let env = Env::new();
     env.transcript("proj-a", "sess-one");
     env.transcript("proj-b", "sess-two");
@@ -277,7 +277,17 @@ fn a_rebound_run_renders_into_the_new_sessions_project_folder() {
     let one_file = rendered(&one).unwrap();
     let one_bytes = std::fs::read(&one_file).unwrap();
 
-    env.ok(&ws_b, Some("sess-two"), &["session", "rebind", NAME]);
+    env.ok(
+        &ws_b,
+        Some("sess-two"),
+        &[
+            "session",
+            "update",
+            NAME,
+            "--execution-dir",
+            ws_b.to_str().unwrap(),
+        ],
+    );
     env.advance(&ws_b, Some("sess-two"));
 
     assert_eq!(state_in(&two).as_deref(), Some("three"));
@@ -285,7 +295,7 @@ fn a_rebound_run_renders_into_the_new_sessions_project_folder() {
     assert_eq!(
         std::fs::read(&one_file).unwrap(),
         one_bytes,
-        "sess-one's file changed after the rebind"
+        "sess-one's file changed after the directory change"
     );
 }
 

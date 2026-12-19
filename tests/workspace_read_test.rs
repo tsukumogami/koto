@@ -638,7 +638,6 @@ fn write_and_removal_verbs_refuse_workspace() {
         vec!["session", "prune", "--migrated-from", &a_ws],
         vec!["workspace", "prune", "--root", NAME, "--yes"],
         vec!["session", "import", NAME, "--from", &a_ws],
-        vec!["session", "rebind", NAME],
         vec!["session", "resolve", NAME, "--keep", "local"],
         vec!["session", "update", NAME, "--intent", "x"],
         vec!["decisions", "record", NAME, "--with-data", "{}"],

@@ -1440,7 +1440,7 @@ fn trust_template_takes_the_bucket_copy_only_when_asked() {
 /// `exists` answer from the copy the source left in the bucket; all of them
 /// leave its copy as it was.
 #[test]
-fn a_migrated_source_refuses_context_writes_and_rebind_and_serves_reads() {
+fn a_migrated_source_refuses_context_writes_and_a_directory_change_and_serves_reads() {
     let s3 = FakeS3::start(BUCKET);
     let root = tempfile::TempDir::new().unwrap();
     let cloud = cloud(&s3);
@@ -1486,11 +1486,12 @@ fn a_migrated_source_refuses_context_writes_and_rebind_and_serves_reads() {
             run.describe()
         );
     }
-    let run = a.koto(&["session", "rebind", "wf"]);
-    assert!(!run.ok(), "rebind: {}", run.describe());
+    let ws = a.ws_str();
+    let run = a.koto(&["session", "update", "wf", "--execution-dir", &ws]);
+    assert!(!run.ok(), "session update: {}", run.describe());
     assert!(
-        run.stderr.contains("session_migrated:"),
-        "rebind: {}",
+        run.stderr.contains("session_migrated:") || run.stdout.contains("session_migrated:"),
+        "session update: {}",
         run.describe()
     );
 

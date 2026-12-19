@@ -206,7 +206,13 @@ fn koto_v0_33_rewrites_the_header_and_the_machine_stays() {
     s.run(
         std::process::Command::new(&old),
         &s.work,
-        &["session", "rebind", "wf", "--to", moved.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "wf",
+            "--execution-dir",
+            moved.to_str().unwrap(),
+        ],
         "v0.33.0",
     );
     let after = s.lines("wf");

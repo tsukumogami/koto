@@ -541,7 +541,7 @@ fn probe_appends_in_process_under_a_hosting_session() {
         }
     }
     let backend = LocalBackend::with_base_dir(sessions);
-    koto::cli::session::handle_update(&backend, WORKFLOW, "probe intent").unwrap();
+    koto::cli::session::record_intent(&backend, WORKFLOW, "probe intent").unwrap();
 }
 
 /// One run of the probe in a child of this binary, with the hosting

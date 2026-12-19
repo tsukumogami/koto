@@ -1199,7 +1199,6 @@ fn write_verbs(src: &str) -> Vec<Vec<String>> {
             "r",
         ],
         vec!["session", "link", "v2", "--dispatched-by", "other"],
-        vec!["session", "rebind", "v2"],
         vec!["session", "resolve", "v2", "--keep", "local"],
         vec!["session", "resolve", "v2", "--keep", "remote"],
         vec!["session", "update", "v2", "--intent", "x"],

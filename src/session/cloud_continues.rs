@@ -497,8 +497,7 @@ impl CloudBackend {
 
     /// PUT the pointer session `id`'s relation calls for when it is owed
     /// (none confirmed, or one for another name), before the session's next
-    /// cloud write or push, and record it as confirmed. A rebind fence that
-    /// refuses the session's writes refuses this one too. A failed PUT
+    /// cloud write or push, and record it as confirmed. A failed PUT
     /// warns: the relation stays out of the session's pushes until a later
     /// command writes the pointer, and the session's other writes go on.
     pub(crate) fn ensure_backref(&self, id: &str) {
@@ -538,8 +537,7 @@ impl CloudBackend {
         let previous = continues_bucket::confirmed_pointer(&dir)
             .filter(|p| *p != owed.key && continues_bucket::is_own_pointer_key(p, id));
         let result = self
-            .check_fence(id)
-            .and_then(|()| self.put_backref(&owed))
+            .put_backref(&owed)
             .and_then(|()| match &previous {
                 Some(_) => crate::session::sync::try_push_context_key(
                     &self.local,
@@ -604,15 +602,13 @@ impl CloudBackend {
     /// key, the log and the session's version strictly. When the relation
     /// can't be written, or the bucket doesn't confirm its push, what was
     /// written is taken back: the local key, the mark, the relation's
-    /// object and the pointer. A writer the rebind fence refuses writes no
-    /// pointer.
+    /// object and the pointer.
     pub(crate) fn record_continues_with_pointer(
         &self,
         successor: &str,
         owed: &OwedPointer,
         write: impl FnOnce() -> anyhow::Result<crate::session::links::LinkWrite>,
     ) -> anyhow::Result<crate::session::links::LinkWrite> {
-        self.check_fence(successor)?;
         let dir = self.local.session_dir(successor);
         self.put_backref(owed)?;
         if let Err(e) = continues_bucket::mark_confirmed(&dir, &owed.key) {
