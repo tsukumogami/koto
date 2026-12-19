@@ -529,7 +529,11 @@ The records these reads use, promised as the items above are:
    body. A report counts only when `C`'s header carries
    `holder_session_id` and `C` holds a dispatched-by link naming `D`'s
    id. A session whose `ctx/koto/dispatched/` directory doesn't exist
-   reads `state: "predates_record"`.
+   reads `state: "predates_record"`. The delivery links beside them,
+   `<D>/ctx/koto/child-links/<Cp>/<C>/<C's id>`, aren't reports and this
+   read ignores them. They only say whose decision copies `D` accepts.
+   A koto older than the links doesn't read them, and lists a copy
+   accepted through one as unlinked.
 7. **The successor stamp.** `<sessions dir>/.continued-by-since`, a JSON
    object with `v: 1` and `at`, the `created_at` of the first successor
    koto recorded beside its predecessor in this store. A stretch whose

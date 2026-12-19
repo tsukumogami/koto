@@ -987,6 +987,23 @@ pub enum SessionCommand {
         #[arg(long, requires = "execution_dir")]
         children: bool,
     },
+    /// Deprecated: use `koto session update --execution-dir`. Set the
+    /// directory a session's commands run in.
+    ///
+    /// Does what `koto session update <NAME> --execution-dir <DIR>` does,
+    /// with the same checks, and will be removed in a later release. It
+    /// prints `{"name", "rebound", "from", "to"}`, `rebound` being false when
+    /// the session already had the directory, and logs the change as an
+    /// `execution_anchor_rebound` event. Each run prints one line on stderr
+    /// naming the command to use instead.
+    Rebind {
+        /// Session name
+        name: String,
+        /// Directory to bind the session to. Defaults to the current
+        /// working directory
+        #[arg(long = "to")]
+        to: Option<String>,
+    },
 
     /// Record that another session dispatched this one, or that an anchor
     /// adopted it.
@@ -1903,8 +1920,9 @@ pub enum DecisionsSubcommand {
     },
     /// List and search the copies a session's children wrote into its
     /// reserved area (`ctx/koto/children/`). A copy is accepted only when
-    /// the session's own children pointer for the child names the copy's
-    /// holder; the rest are listed apart as unlinked, unread, unreadable,
+    /// the session's own children pointer for the child, or a delivery link
+    /// koto wrote for it, names the session the copy came from; the rest
+    /// are listed apart as unlinked, unread, unreadable,
     /// conflicting or invalid. The child's original is shown in place of
     /// the copy while the child exists. Records nothing
     Copies {
@@ -2057,6 +2075,28 @@ fn refuse_if_migrated(backend: &Backend, session: &str, command: &str) {
                 serde_json::json!({ "error": e.to_string(), "command": command }),
                 EXIT_CALLER_ERROR,
             );
+        }
+    }
+}
+
+/// Print what a session update returned, or refuse as `command`: exit 3 for
+/// a lookup that couldn't finish, exit 2 for a session koto can't locate.
+/// Any other error returns.
+fn finish_update(result: Result<serde_json::Value>, command: &str) -> Result<()> {
+    match result {
+        Ok(out) => {
+            write_contract::emit_value(&out);
+            Ok(())
+        }
+        Err(e) => {
+            refuse_if_lookup_failed(&e, command);
+            if e.downcast_ref::<crate::session::Unlocated>().is_some() {
+                exit_with_error_code(
+                    serde_json::json!({ "error": e.to_string(), "command": command }),
+                    EXIT_CALLER_ERROR,
+                );
+            }
+            Err(e)
         }
     }
 }
@@ -3900,30 +3940,27 @@ fn run_command(app: App) -> Result<()> {
                 } => {
                     refuse_if_migrated(&backend, &name, "session update");
                     let request = session::UpdateRequest {
+                        verb: session::UpdateVerb::Update,
                         intent: intent.as_deref(),
                         execution_dir: execution_dir.as_deref(),
                         refresh_environment,
                         children,
                     };
-                    match session::handle_update(&backend, &name, &request) {
-                        Ok(out) => {
-                            write_contract::emit_value(&out);
-                            Ok(())
-                        }
-                        Err(e) => {
-                            refuse_if_lookup_failed(&e, "session update");
-                            if e.downcast_ref::<crate::session::Unlocated>().is_some() {
-                                exit_with_error_code(
-                                    serde_json::json!({
-                                        "error": e.to_string(),
-                                        "command": "session update"
-                                    }),
-                                    EXIT_CALLER_ERROR,
-                                );
-                            }
-                            Err(e)
-                        }
-                    }
+                    finish_update(
+                        session::handle_update(&backend, &name, &request),
+                        "session update",
+                    )
+                }
+                SessionCommand::Rebind { name, to } => {
+                    eprintln!(
+                        "koto: `koto session rebind` is deprecated and will be removed in a later \
+                         release; use `koto session update {name} --execution-dir <dir>`"
+                    );
+                    refuse_if_migrated(&backend, &name, "session rebind");
+                    finish_update(
+                        session::handle_rebind(&backend, &name, to.as_deref()),
+                        "session rebind",
+                    )
                 }
                 SessionCommand::Link {
                     session,

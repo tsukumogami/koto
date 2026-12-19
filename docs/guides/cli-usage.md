@@ -308,7 +308,7 @@ Then koto decides whether to keep the session, and says so in the response's `re
 | `{"retained": true, "reason": "open_question", "open_questions": ["<session id>/<decision id>"]}` | The session raised a question (`koto decisions record --kind escalate` with a typed recipient), an ask rather than an `action`, `check` or `review` need, that is still open: in effect, with no answer, settle or withdrawal that counts closing it (see [decisions answer](#decisions-answer)). Kept with or without `--no-cleanup`, with no expiry, until the question is closed, reversed or fenced; a question its raiser withdrew or settled keeps nothing. `open_questions` lists each open question's identity. |
 | `{"retained": true, "reason": "person_answer", "answered_questions": ["<session id>/<decision id>"]}` | The session holds a person's answer (`koto decisions answer --by person:<handle>`) whose `reading` is `verified` on this host, as `koto decisions show` prints it. Kept with or without `--no-cleanup`, with no expiry, whether or not the question is still open or its raiser still in the store, until it is removed with `koto session cleanup <name> --force`: the answer is the precedent a later settle cites, and removing a replacing answer would make the one it replaced look current again. A session's answer, or a person's answer that reads remote here, keeps nothing this way. `answered_questions` lists the identities of the questions those answers answered. |
 | `{"retained": true, "reason": "orphaned_copy", "orphaned_copies": [{"identity": "<session id>/<decision id>", "kind": "question", "child": "<name>"}]}` | The session holds the only copy of an undecided question or need (`kind` `question` or `need`) whose child has been removed. Kept with or without `--no-cleanup`, with no expiry, until each item is taken over with `koto decisions inherit`, closed with `koto decisions dismiss`, or answered by a person in an accepted copy. A copy whose child is still there keeps nothing. Copies that can't be read keep the session too, listed in `copies_unreadable`. |
-| `{"retained": true, "reason": "owed_copy", "owed_copies": ["<session id>/<decision id>"], "copies_unchecked": true, "ensure_command": "koto session ensure <path>"}` | The session owes its parent copies of the decisions in `owed_copies`, or carries the mark saying its copies were never checked (`copies_unchecked`); each field appears only when it applies. The tick tried each owed copy once more first. Kept with or without `--no-cleanup`, with no expiry, until `ensure_command` delivers them. The command is absent when the session records no directory. A session that also holds a removed child's item reads `orphaned_copy` and carries these fields beside `orphaned_copies`. |
+| `{"retained": true, "reason": "owed_copy", "owed_copies": ["<session id>/<decision id>"], "copies_unchecked": true, "ensure_command": "koto session ensure <path>"}` | The session owes its parent copies of the decisions in `owed_copies`, or carries the mark saying its copies were never checked or one was refused by the session it was sent to (`copies_unchecked`); each field appears only when it applies. The tick tried each owed copy once more first. Kept with or without `--no-cleanup`, with no expiry, until `ensure_command` delivers them. The command is absent when the session records no directory. A session that also holds a removed child's item reads `orphaned_copy` and carries these fields beside `orphaned_copies`. |
 | `{"retained": true, "reason": "bucket_unchecked", "bucket_unchecked": {"error"}}` | Under the cloud backend only: the session would have been removed, and the bucket couldn't be checked for a pin (`unreachable` or `unparseable`). |
 | `{"retained": true, "reason": "hierarchy"}` | The session has a link or lineage: a link of its own (`koto/links/`), a `parent_workflow`, a `chain/parent`, or another session naming it through one of those, a link's session-id hint included. An answer or pass-up is an edge too: one the session holds aimed at another session's question, or one another session holds aimed at a question this session raised (matched by session id). Kept with or without `--no-cleanup`; `koto session prune` reclaims it once its hierarchy is released (see [session hierarchy](#session-hierarchy)). |
 | `{"retained": true, "reason": "no_cleanup"}` | Any other terminal, ticked with `--no-cleanup`. |
@@ -1331,15 +1331,23 @@ Under the cloud backend, a session whose header doesn't record its bucket prefix
 
 `environment` appears only when `--refresh-environment` was given. Both flags in one call apply the directory change first and the refresh second, each with its own event; either alone leaves the other's field as it was.
 
-`--refresh-environment` records the command environment again, from the shell you run it in. Use it when a recorded `PATH` directory, `HOME` or `XDG_CONFIG_HOME` went stale, or the session should run with different values. It records `PATH`, `HOME` and `XDG_CONFIG_HOME` under the same rules as `koto init` (relative and empty `PATH` entries dropped, a value carrying a credential recorded unset) and keeps the record's `pass` list. An `environment_refreshed` event names the variables whose value changed and the dropped `PATH` entries, never a value, and it's written before the header's `command_environment`. A record that comes out the same appends nothing. A session created with `--legacy-environment` has no record to refresh and is refused, exit 2, with nothing written. The tick lock is waited for as for a directory change.
+#### session rebind
 
-```json
-{"name":"deploy","updated":true,"environment":{"changed":["PATH"],"dropped_path_entries":["node_modules/.bin"],"unset":[]}}
+Deprecated: use [`koto session update --execution-dir`](#session-update). It will be removed in a later release.
+
+```bash
+koto session rebind <name> [--to <dir>]
 ```
 
-`environment` appears only when `--refresh-environment` was given. Both flags in one call apply the directory change first and the refresh second, each with its own event; either alone leaves the other's field as it was.
+`koto session rebind <name> --to <dir>` does what `koto session update <name> --execution-dir <dir>` does, with the same checks, refusals and exit codes; a refusal's `command` is `"session rebind"`. Without `--to` it takes the current directory. It prints the object it always has, where `rebound` is false when the session already had the directory and nothing was written:
 
-A log written by an older koto may hold `execution_anchor_rebound` events from its `rebind` verb, which this koto no longer has. They read as the same directory change (see the [session feed](../reference/session-feed.md)).
+```json
+{"name":"deploy","rebound":true,"from":"/home/dev/repo","to":"/home/dev/work/repo"}
+```
+
+It logs the change as an `execution_anchor_rebound` event, not `execution_dir_changed`, because callers of the old command find a session's directory by the latest of those events. Both events record the same change (see the [session feed](../reference/session-feed.md#execution_anchor_rebound)). Live children left in another directory aren't named, and there is no `--children`; use `session update` for those.
+
+Each run prints one line on stderr naming the command to use instead, which changes neither stdout nor the exit code, and is recorded for [`koto old-forms`](#old-forms).
 
 #### session cleanup
 
@@ -1384,7 +1392,7 @@ A pinned session is refused for its pin first, with code `pinned`, with or witho
 
 A session holding the only copy of a removed child's undecided question or need is refused with the same code, by cleanup, `cancel --cleanup` and `--replace-terminal` alike. The error carries `orphaned_copies`, each `{"identity", "kind", "child"}`, and its message names each item and says to take it over with `koto decisions inherit` or close it with `koto decisions dismiss` first. Copies that can't be read refuse too, listed in `copies_unreadable`. `--force` removes the session, adds the same fields to the output, and warns on stderr that no record of the items is left.
 
-So is a session that owes its parent a copy of one of its decisions, or whose copies were never checked. The error carries `owed_copies` (the decisions' identities), `copies_unchecked` and `ensure_command`, each only when it applies, and its message names the owed copy and says to deliver it with `koto session ensure <path>` first. `--force` removes the session anyway, adds the same fields, and warns that nothing was delivered.
+So is a session that owes its parent a copy of one of its decisions, or whose copies were never checked or were refused. The error carries `owed_copies` (the decisions' identities), `copies_unchecked` and `ensure_command`, each only when it applies, and its message names the owed copy and says to deliver it with `koto session ensure <path>` first. `--force` removes the session anyway, adds the same fields, and warns that nothing was delivered.
 
 When koto can't tell, it refuses too. If the session's own decisions can't be read, or a question one of its answers or pass-ups points at can't be read in the raiser's session, both commands refuse without `--force` with code `holds_question` and exit 2, and the message names what couldn't be read: the session's decisions, or the raiser and the question's identity. `--force` removes it as below. `koto init <name> --replace-terminal` makes the same check on a finished predecessor and refuses with the same error instead of moving it aside (see [entry flags](#entry-flags)).
 
@@ -2601,6 +2609,7 @@ Some forms still work but are due to be removed once nothing runs them:
 - `koto session link --adopted-by`
 - `koto session anchor correct`
 - `koto session chain`
+- `koto session rebind`
 
 Each run of one, whether it succeeds or not, appends a JSON line to `<koto root>/_old_forms.jsonl` (`~/.koto/_old_forms.jsonl` by default; see [Session storage](#session-storage) for the root). The file is mode 0600. The write is best effort and never fails the command it records. A line carries `v`, `at`, `forms` (every old form the run used, such as `["init --supersede", "init --carry"]`), `koto` (the version), `cwd`, and `caller`:
 

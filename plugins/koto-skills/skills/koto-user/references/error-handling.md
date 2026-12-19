@@ -159,8 +159,7 @@ The two codes differ because the repair differs: change directory for the first,
 checkout back or point the session at its new location for the second.
 
 `koto session update <session> --execution-dir <dir>` sets the directory the session runs
-in. It works from any directory, the old one needn't exist, and it's the only verb that
-changes the directory; it records the change as an `execution_dir_changed` event. Use it
+in. It works from any directory, and the old one needn't exist; it records the change as an `execution_dir_changed` event. Use it
 when the checkout genuinely moved; for a mismatch on a checkout that did not move, changing
 directory is the right repair, not changing the session. Route on `error.code`, not on the
 message text.

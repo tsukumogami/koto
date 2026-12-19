@@ -29,6 +29,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session prune` | Runner and operator — removing finished sessions in bulk |
 | `koto session recover` | Operator — lists sessions the old-layout migration set aside; reports only |
 | `koto session update` | Runner — recording intent, changing the session's directory after a checkout moves, or re-recording its command environment |
+| `koto session rebind` | Nobody new — a deprecated alias of `koto session update --execution-dir` |
 | `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or an owner adopting an anchor with `--adopted-by` (an old form) |
 | `koto session anchor open/observe/correct/close` | Hooks and operators — an agent session's start hook, its watcher, a launcher fixing a wrong dispatcher, and a workspace's reap command |
 | `koto session mode set/launch/lease/activity/get` | Agents and workspace commands — whether a session counts as interactive now and why; a launcher, a window or a person recording the mode and presence it reads |
@@ -1038,7 +1039,7 @@ A session holding something an open question depends on is refused before anythi
 
 So is a session holding the only copy of a removed child's undecided question or need: the same code, with `orphaned_copies` listing each `{"identity", "kind": "question" | "need", "child"}`, and `copies_unreadable` naming copies that couldn't be read. Don't force it as a first resort, since no other record of the item is left: run `koto decisions inherit <identity> --in <name>` to take it over (the session then holds it as its own open item) or `koto decisions dismiss <identity> --in <name>` to close it, then clean up again. `--force` removes the session and adds the same fields to the output, with a stderr warning.
 
-So is a session that still owes its parent a copy of one of its decisions: the same code, with `owed_copies` listing the decisions' identities, `copies_unchecked: true` when its copies were never checked, and `ensure_command`, the `koto session ensure <path>` that delivers them. Run that command and clean up again; `--force` removes the session with the copies undelivered.
+So is a session that still owes its parent a copy of one of its decisions: the same code, with `owed_copies` listing the decisions' identities, `copies_unchecked: true` when its copies were never checked or one was refused by the session it was sent to, and `ensure_command`, the `koto session ensure <path>` that delivers them. Run that command and clean up again. If it exits 1 saying a copy isn't accepted, the parent still has no usable record of that decision: report the reason it prints rather than forcing. `--force` removes the session with the copies undelivered.
 
 **A finished child the parent hasn't collected.** When the named session is a finished child its parent registered and hasn't collected yet, cleanup first appends that child's `child_completed` to the parent's log, under the parent's lock, the same record the parent's own advance would write, and then removes the child, so the parent's gate still reports its result. A running child, one the parent already collected, and a session no parent registered are removed as before, with nothing written to any parent. When the parent can't be written, the child is still removed and the command exits 0 with a warning on stderr naming the parent; the parent's gate then reports that child with `child_missing: true` and `result_lost: true`.
 
@@ -1185,7 +1186,15 @@ Which refusal you are repairing matters. On the same host, `execution_anchor_unr
 
 A change appends an `environment_refreshed` event (the changed names and the dropped entries, never a value) before rewriting the header's `command_environment`. A session created with `--legacy-environment` is refused, `{"error", "command": "session update"}` on stdout, exit 2, with nothing written. With `--execution-dir` in the same call both apply, the directory first, each with its own event.
 
-A log written by an older koto may hold `execution_anchor_rebound` events from its `rebind` verb, which this koto no longer has; they record the same change.
+---
+
+## koto session rebind
+
+```
+koto session rebind <name> [--to <dir>]
+```
+
+Deprecated: use `koto session update <name> --execution-dir <dir>`. It will be removed in a later release. It makes the same change with the same checks, refusals and exit codes, and takes the current directory when `--to` is omitted. It prints `{"name", "rebound", "from", "to"}`, `rebound` being `false` when the session already had the directory, and one line on stderr naming the new command. It logs the change as an `execution_anchor_rebound` event, which records what `execution_dir_changed` does; a log can hold both types, one event per change.
 
 ---
 
@@ -1948,7 +1957,7 @@ Flags:
 koto old-forms [--json]
 ```
 
-Lists the old command forms this host has run, and what ran each. These forms still work but are due to be removed once nothing runs them: `init --supersede` (with `--continues`), `init --expect-state`, `init --carry`, `session import` (and its `--as` and `--trust-template`), `session link --adopted-by`, `session anchor correct` and `session chain`.
+Lists the old command forms this host has run, and what ran each. These forms still work but are due to be removed once nothing runs them: `init --supersede` (with `--continues`), `init --expect-state`, `init --carry`, `session import` (and its `--as` and `--trust-template`), `session link --adopted-by`, `session anchor correct`, `session chain` and `session rebind`.
 
 Each run of one, successful or not, appends a JSON line to `<koto root>/_old_forms.jsonl` (mode 0600): `v`, `at`, `forms`, `koto` (the version), `cwd`, and `caller` with `kind`, `ran_by` (the parent process's command line, cut to 400 bytes) and `anchor` (`KOTO_ANCHOR`, only when set). The write is best effort and never fails the command. `kind` is judged from the parent process, and is a hint, not proof:
 

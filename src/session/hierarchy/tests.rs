@@ -947,6 +947,30 @@ fn holds_child_copies_is_set_without_reading_a_copy_or_changing_another_fact() {
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
 
+/// A delivery link sits at the deepest level the walk accepts, so a level
+/// more in its key would make every receiving session read as broken, in
+/// this koto and in the releases before links that walk the same depth.
+#[test]
+fn a_delivery_link_changes_no_fact_and_a_level_deeper_would_be_a_problem() {
+    let s = store();
+    s.finished("a", 10);
+    let before = SessionFacts::read(&s.base, "a");
+    let key = crate::session::fleet::child_link_key("0123456789abcdef", "c", "s-1").unwrap();
+    put_copy_file(&s, "a", &key, b"{}");
+    let after = SessionFacts::read(&s.base, "a");
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+
+    put_copy_file(&s, "a", &format!("{key}-dir/deeper"), b"{}");
+    let deeper = SessionFacts::read(&s.base, "a");
+    assert!(
+        deeper
+            .problems
+            .iter()
+            .any(|p| p.contains("nested too deep")),
+        "{deeper:?}"
+    );
+}
+
 #[test]
 fn holds_child_copies_is_false_for_empty_directories_and_true_for_a_carried_key() {
     let s = store();

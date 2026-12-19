@@ -1,8 +1,9 @@
 //! `koto decisions copies`: the reader of a session's reserved area
 //! (issue 1046). A child's records leave copies in its parent's
 //! `ctx/koto/children/`; the command lists them through the membership
-//! check against the parent's own children pointer, shows the child's
-//! original while the child exists, and writes nothing.
+//! check against the parent's own children pointer or the delivery link a
+//! child's copy wrote there, shows the child's original while the child
+//! exists, and writes nothing.
 //!
 //! Every test runs the real binary with `HOME`, `KOTO_HOME`,
 //! `KOTO_SESSIONS_BASE` and `KOTO_TEST_ACCOUNT_HOME` pointed into its own
@@ -340,6 +341,204 @@ fn decisions_copies_show_the_original_then_the_copy_once_the_child_is_removed() 
     assert_eq!(list[0]["record_id"], copy["record_id"]);
     assert_eq!(list[0]["record"], copy["record"]);
     assert_eq!(list[0]["identity"], copy["identity"]);
+}
+
+/// A child `cpw` of `cp` that raised a question, settled it, finished, and
+/// was then replaced under its name with `--replace-terminal` while `cp`
+/// lived; the new child raised a question of its own. `held` opens both
+/// under one anchor `cp` dispatched; else `cp` dispatched each directly.
+/// Returns the two children's session ids and the new question's id.
+fn replaced_child_asks(env: &Env, held: bool) -> (String, String, String) {
+    env.init("cp", &[]);
+    let anchor = if held {
+        Some(env.child("cp", HARNESS_A, "cpw"))
+    } else {
+        env.init("cpw", &["--dispatched-by", "cp"]);
+        None
+    };
+    let session_id = || -> String {
+        let status = env.ok(&["session", "dir", "cpw"]);
+        let dir = PathBuf::from(status.stdout.trim());
+        let state = std::fs::read_to_string(dir.join("koto-cpw.state.jsonl")).unwrap();
+        let header: Value = serde_json::from_str(state.lines().next().unwrap()).unwrap();
+        header["session_id"].as_str().unwrap().to_string()
+    };
+    let old = session_id();
+    let first = env.raise("cpw", "q1", "session:cp");
+    env.moot("cpw", &first);
+    env.ok(&[
+        "next",
+        "cpw",
+        "--with-data",
+        r#"{"go":"go"}"#,
+        "--no-cleanup",
+    ]);
+    match &anchor {
+        Some(a) => env.init_env(
+            &[("KOTO_ANCHOR", a.as_str())],
+            "cpw",
+            &["--replace-terminal"],
+        ),
+        None => env.init("cpw", &["--replace-terminal", "--dispatched-by", "cp"]),
+    }
+    let new = session_id();
+    assert_ne!(old, new, "the replacement is a session of its own");
+    let second = env.raise("cpw", "q2", "session:cp");
+    (old, new, second)
+}
+
+/// `cp` takes the new child's question under its own session id, and is
+/// the one left holding it once that child is gone.
+fn assert_the_replacement_is_heard(held: bool) {
+    let env = Env::new();
+    let (_, new, id) = replaced_child_asks(&env, held);
+    let doc = env.copies("cp", &["--open"]);
+    let items = group(&doc, "items");
+    assert_eq!(items.len(), 1, "{}", env.copies("cp", &[]));
+    assert_eq!(items[0]["identity"], format!("{new}/{id}"), "{doc}");
+    env.remove("cpw");
+    let out = env.run(&["session", "cleanup", "cp"]);
+    assert_ne!(out.code, 0, "cp is kept for it: {}", out.stdout);
+}
+
+#[test]
+fn a_replaced_child_under_an_anchor_is_heard_by_its_parent() {
+    assert_the_replacement_is_heard(true);
+}
+
+#[test]
+fn a_replaced_child_no_anchor_holds_is_heard_by_its_parent() {
+    assert_the_replacement_is_heard(false);
+}
+
+/// A child no anchor holds, from its question to the end: its copy is
+/// accepted, outlives it, keeps the parent until the question is
+/// dismissed, and then lets it go.
+#[test]
+fn a_child_no_anchor_holds_is_answered_for_until_its_question_is_dismissed() {
+    let env = Env::new();
+    env.init("cp", &[]);
+    env.init("cpw", &["--dispatched-by", "cp"]);
+    let id = env.raise("cpw", "q1", "session:cp");
+    let doc = env.copies("cp", &[]);
+    assert_eq!(accepted(&doc).len(), 1, "{doc}");
+    assert_eq!(accepted(&doc)[0]["record_id"], id);
+    assert_eq!(group(&doc, "unlinked").len(), 0, "{doc}");
+    let (prefix, _) = position(&accepted(&doc)[0]);
+    assert!(!env.pointer("cp", &prefix, "cpw").exists(), "{doc}");
+
+    env.remove("cpw");
+    let doc = env.copies("cp", &["--open"]);
+    assert_eq!(group(&doc, "items").len(), 1, "{doc}");
+    let identity = group(&doc, "items")[0]["identity"].as_str().unwrap();
+    let kept = env.run(&["session", "cleanup", "cp"]);
+    assert_eq!(kept.code, 2, "{}\n{}", kept.stdout, kept.stderr);
+    assert!(env.sessions().join("cp").exists());
+
+    env.ok(&[
+        "decisions",
+        "dismiss",
+        identity,
+        "--in",
+        "cp",
+        "--by",
+        "session",
+        "--disposition",
+        "obsolete",
+        "--reason",
+        "gone stale",
+    ]);
+    let doc = env.copies("cp", &["--open"]);
+    assert_eq!(group(&doc, "items").len(), 0, "{doc}");
+    env.ok(&["session", "cleanup", "cp"]);
+    assert!(!env.sessions().join("cp").exists());
+}
+
+/// A parent moved aside by `--replace-terminal` takes its links and copies
+/// with it, and still accepts them; the child's next copy goes to the new
+/// parent, which gets a link of its own.
+#[test]
+fn a_replaced_parent_keeps_its_copies_and_the_new_one_is_linked_afresh() {
+    let env = Env::new();
+    env.init("cp", &[]);
+    env.init("cpw", &["--dispatched-by", "cp"]);
+    let first = env.raise("cpw", "q1", "session:cp");
+    env.moot("cpw", &first);
+    env.ok(&[
+        "next",
+        "cp",
+        "--with-data",
+        r#"{"go":"go"}"#,
+        "--no-cleanup",
+    ]);
+    let links = |s: &str| files(&env.sessions().join(s).join("ctx/koto/child-links"));
+    let held = accepted(&env.copies("cp", &[])).len();
+    assert!(held >= 1);
+    assert_eq!(links("cp").len(), 1);
+    env.init("cp", &["--replace-terminal"]);
+
+    let moved: Vec<String> = std::fs::read_dir(env.sessions())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("cp_r"))
+        .collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(links(&moved[0]).len(), 1, "the link moved with it");
+    let doc = env.copies(&moved[0], &[]);
+    assert_eq!(accepted(&doc).len(), held, "{doc}");
+    assert!(links("cp").is_empty(), "the new parent starts with none");
+
+    let second = env.raise("cpw", "q2", "session:cp");
+    let doc = env.copies("cp", &["--open"]);
+    let items = group(&doc, "items");
+    assert_eq!(items.len(), 1, "{}", env.copies("cp", &[]));
+    let identity = items[0]["identity"].as_str().unwrap();
+    assert!(identity.ends_with(&format!("/{second}")), "{doc}");
+    assert_eq!(links("cp").len(), 1);
+}
+
+/// `cp` dispatched an anchor that dispatched the child's, and is the
+/// nearest session left once the one between them is removed: the copy goes
+/// to it, it accepts it, and it is kept for it after the child is gone.
+#[test]
+fn a_child_past_a_removed_parent_is_heard_by_its_parents_parent() {
+    let env = Env::new();
+    env.init("cp", &[]);
+    let between = env.child("cp", HARNESS_A, "midw");
+    let own = env.child(&between, HARNESS_B, "cpw");
+    // The first copy is what records the chain the next one climbs.
+    env.raise("cpw", "q0", "session:cp");
+    env.remove("midw");
+    env.remove(&between);
+    let id = env.raise("cpw", "q1", &format!("session:{own}"));
+    let doc = env.copies("cp", &["--open"]);
+    let items = group(&doc, "items");
+    assert_eq!(items.len(), 1, "{}", env.copies("cp", &[]));
+    let identity = items[0]["identity"].as_str().unwrap();
+    assert!(identity.ends_with(&format!("/{id}")), "{doc}");
+    env.remove("cpw");
+    let out = env.run(&["session", "cleanup", "cp"]);
+    assert_ne!(out.code, 0, "cp is kept for it: {}", out.stdout);
+}
+
+/// An anchor removed and opened again for the same harness session keeps
+/// its name and gets a new session id, while the pointer it wrote under its
+/// parent still names the old one.
+#[test]
+fn a_child_under_a_reopened_anchor_is_heard_by_its_parent() {
+    let env = Env::new();
+    env.init("cp", &[]);
+    let first = env.child("cp", HARNESS_A, "cpw");
+    env.remove("cpw");
+    env.remove(&first);
+    let again = env.child("cp", HARNESS_A, "cpw");
+    assert_eq!(first, again, "the reopened anchor takes the same name");
+    let id = env.raise("cpw", "q1", "session:cp");
+    let doc = env.copies("cp", &["--open"]);
+    let items = group(&doc, "items");
+    assert_eq!(items.len(), 1, "{}", env.copies("cp", &[]));
+    let identity = items[0]["identity"].as_str().unwrap();
+    assert!(identity.ends_with(&format!("/{id}")), "{doc}");
 }
 
 /// `--open` keeps the open questions only, and `--open --json` gives each
