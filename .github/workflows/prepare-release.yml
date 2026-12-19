@@ -16,6 +16,11 @@ on:
         required: true
         type: string
         default: main
+      commit:
+        description: 'Full sha of the commit to release; must be on ref. Empty releases the tip of ref'
+        required: false
+        type: string
+        default: ''
       dry-run:
         description: 'Skip push and tag creation'
         required: false
@@ -38,6 +43,7 @@ jobs:
       version: ${{ inputs.version }}
       tag: ${{ inputs.tag }}
       ref: ${{ inputs.ref }}
+      commit: ${{ inputs.commit }}
       dry-run: ${{ inputs.dry-run }}
       # The checks that must be green on the release commit before anything
       # is stamped, tagged or pushed. One already green there is reused and
