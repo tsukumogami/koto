@@ -152,6 +152,32 @@ fn writer(dir: &Path, i: usize) -> StdCommand {
     cmd
 }
 
+/// Fails the test when writer `i` didn't succeed, saying what it ran, how it
+/// ended (its exit code, or the signal that killed it) and everything it
+/// printed. koto prints many command errors as JSON on stdout, so a failure
+/// with nothing on stderr still says what went wrong.
+fn assert_writer_ok(i: usize, out: &std::process::Output) {
+    use std::os::unix::process::ExitStatusExt as _;
+    if out.status.success() {
+        return;
+    }
+    let ended = match (out.status.code(), out.status.signal()) {
+        (Some(code), _) => format!("exit code {code}"),
+        (None, Some(signal)) => format!("killed by signal {signal}"),
+        (None, None) => format!("{:?}", out.status),
+    };
+    let args: Vec<String> = writer(Path::new("."), i)
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    panic!(
+        "writer {i} (koto {}) failed: {ended}\nstdout: {}\nstderr: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Under coverage, an instrumented koto writes its profile on exit, and one
 /// SIGKILLed while writing it leaves a corrupt file that fails the whole
 /// report's merge. A process this file may kill sends its profile nowhere.
@@ -218,13 +244,8 @@ fn parallel_writers_of_different_sizes_never_share_a_line() {
         let children: Vec<Child> = (0..WRITERS)
             .map(|i| writer(dir, i).spawn().unwrap())
             .collect();
-        for child in children {
-            let out = child.wait_with_output().unwrap();
-            assert!(
-                out.status.success(),
-                "a writer failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        for (i, child) in children.into_iter().enumerate() {
+            assert_writer_ok(i, &child.wait_with_output().unwrap());
         }
     }
 
@@ -311,13 +332,8 @@ fn an_event_left_without_its_newline_still_gets_a_line_of_its_own() {
     std::fs::write(&log, content.strip_suffix('\n').unwrap()).unwrap();
 
     let children: Vec<Child> = (0..20).map(|i| writer(dir, i).spawn().unwrap()).collect();
-    for child in children {
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "a writer failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for (i, child) in children.into_iter().enumerate() {
+        assert_writer_ok(i, &child.wait_with_output().unwrap());
     }
     let events = assert_one_event_per_line(&log);
     assert_eq!(events.len(), content.lines().count() - 1 + 20);
