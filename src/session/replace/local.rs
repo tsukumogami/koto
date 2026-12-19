@@ -1,0 +1,1278 @@
+//! `koto session replace` on the local backend (DESIGN-session-replace.md,
+//! Decisions 1 to 4).
+//!
+//! The order, and why each step sits where it does:
+//!
+//! 1. Read N's log (the cut), then take the per-name lock
+//!    `<sessions>/.replace-<N>.lock`, waiting up to `--wait`. Reading the cut
+//!    first lets a second run that lost the race tell, once it holds the
+//!    lock, whether the winner replaced the same cut (it exits 0 naming the
+//!    winner) or a later one (it refuses).
+//! 2. Under the per-name lock, finish or remove every earlier attempt on N
+//!    (`.replace-<N>-<sid>/`). An attempt whose seal is in N's log is
+//!    finished, since N already refuses every write; one with no seal is
+//!    dead and removed.
+//! 3. Refuse the states (sealed, superseded, `--expect-state`, a taken
+//!    `--as` name) and every tie the command finds, all before anything is
+//!    written.
+//! 4. Build the successor in `.replace-<N>-<sid>/<target>/`: carried keys,
+//!    decision areas, copies of other sessions' entries aimed at N's ids, a
+//!    manifest, and its log last, at the pending schema version. Then check
+//!    every placed part against the package index.
+//! 5. Take N's tick lock (waiting up to `--wait`), its state lock and its
+//!    manifest lock; under them check the log still holds exactly the cut's
+//!    bytes and the same session id, and seal it with a `replaced` fence.
+//!    The packs marker follows, written by the finishing step so a re-run
+//!    after a kill between the fence and the marker writes it.
+//! 6. Swap the successor into N's directory with one exchange, so the name
+//!    is never empty; move the sealed source aside to `N_r<k>`; carry
+//!    entries recorded aimed at N since the cut; release the successor's
+//!    header to the current schema version; remove the staging directory.
+//!
+//! The package is built without N's locks and checked byte for byte under
+//! them, so a large copy never holds up N's ticks. A kill before the seal
+//! leaves N as it was; a kill after it leaves an attempt the next run
+//! finishes, reporting `resumed: true`.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::package::{self, Contents, Cut};
+use super::{
+    fault, mint_session_id, pause, progress, ReplaceError, ReplaceErrorCode, ReplaceOutcome,
+    ReplaceRequest,
+};
+use crate::engine::persistence::SupersedeFence;
+use crate::engine::types::{
+    AbsorbedSession, SessionAbsorbedEvent, SessionPlace, SessionStoreIdentity, SupersedeActor,
+    CURRENT_SCHEMA_VERSION, PENDING_SCHEMA_VERSION,
+};
+use crate::session::local::LocalBackend;
+use crate::session::{state_file_name, SessionBackend, SessionError};
+
+/// The place prefix a local session's place carries.
+pub const LOCAL_PREFIX: &str = "local";
+
+/// The attempt record in a staging directory's root.
+const ATTEMPT_FILE: &str = "attempt.json";
+
+/// The package index in a staging directory's root.
+const PACKAGE_FILE: &str = "package.json";
+
+/// The highest `k` tried for the sealed source's `N_r<k>`.
+const MAX_SUFFIX: u32 = 10_000;
+
+/// Everything a replace takes from the command beyond the request: who runs
+/// it, and the checks only the command can make (ties held by other
+/// sessions, migration).
+pub struct Context<'a> {
+    pub actor: SupersedeActor,
+    /// Called under the per-name lock once the source's own states pass;
+    /// refuses with every tie it finds.
+    pub check: &'a dyn Fn(&Cut) -> Result<(), ReplaceError>,
+}
+
+fn staging_name(name: &str, sid: &str) -> String {
+    format!(".replace-{name}-{sid}")
+}
+
+fn place(name: &str) -> SessionPlace {
+    SessionPlace {
+        prefix: LOCAL_PREFIX.to_string(),
+        name: name.to_string(),
+    }
+}
+
+fn place_json(name: &str) -> Value {
+    json!({"prefix": LOCAL_PREFIX, "name": name})
+}
+
+fn log_of(dir: &Path, name: &str) -> PathBuf {
+    dir.join(state_file_name(name))
+}
+
+/// The header of the log at `path`, as JSON, or `None` when it can't be
+/// read.
+fn header_of(path: &Path) -> Option<Value> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(file).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+/// The fence in the log at `path`, when it holds one.
+fn fence_of(path: &Path) -> Option<SupersedeFence> {
+    let (_, events) = crate::engine::persistence::read_events(path).ok()?;
+    crate::engine::persistence::superseded_by(&events)
+}
+
+fn now() -> String {
+    koto_session_reader::engine::types::now_iso8601()
+}
+
+fn io_failed(
+    stage: &'static str,
+    sealed: bool,
+    what: &str,
+    e: impl std::fmt::Display,
+) -> ReplaceError {
+    ReplaceError::failed(stage, sealed, format!("{what}: {e}"))
+}
+
+/// The per-name lock, held for the whole run.
+struct NameLock {
+    _file: std::fs::File,
+}
+
+fn lock_name(base: &Path, name: &str, wait: Duration) -> Result<NameLock, ReplaceError> {
+    let path = base.join(format!(".replace-{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| io_failed("checking", false, "the replace lock can't be opened", e))?;
+    match crate::session::tick_lock::flock_within(&file, wait, Instant::now()) {
+        Ok(Some(_)) => Ok(NameLock { _file: file }),
+        Ok(None) => Err(busy(
+            name,
+            format!(
+                "another replace of '{name}' is still running after {} seconds; nothing was \
+                 written",
+                wait.as_secs()
+            ),
+        )),
+        Err(e) => Err(io_failed(
+            "checking",
+            false,
+            "the replace lock can't be taken",
+            e,
+        )),
+    }
+}
+
+fn busy(name: &str, message: String) -> ReplaceError {
+    ReplaceError::new(ReplaceErrorCode::SessionBusy, message)
+        .next(format!("koto session replace {name}"))
+}
+
+/// The source's locks, held from the re-check through the swap. Each lock
+/// belongs to an open file inside N's directory, so it moves with the
+/// directory and a writer waiting on it wakes to find another session at
+/// the path (step 1's session-id check refuses it).
+struct SourceLocks {
+    _tick: Option<std::fs::File>,
+    _state: crate::session::SessionLock,
+}
+
+fn lock_source(
+    local: &LocalBackend,
+    name: &str,
+    wait: Duration,
+) -> Result<SourceLocks, ReplaceError> {
+    let dir = local.base_dir().join(name);
+    let tick = crate::session::tick_lock::open(&dir)
+        .map_err(|e| io_failed("sealing", false, "the tick lock can't be opened", e))?;
+    if let Some(file) = &tick {
+        match crate::session::tick_lock::flock_within(file, wait, Instant::now()) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(busy(
+                    name,
+                    format!(
+                        "'{name}' is mid-tick: its tick lock stayed held for {} seconds; \
+                         nothing was written. Run the replace again once the tick ends",
+                        wait.as_secs()
+                    ),
+                )
+                .stage("sealing"))
+            }
+            Err(e) => {
+                return Err(io_failed(
+                    "sealing",
+                    false,
+                    "the tick lock can't be taken",
+                    e,
+                ))
+            }
+        }
+    }
+    let state = match local.lock_state_file(name) {
+        Ok(lock) => lock,
+        Err(SessionError::Locked { .. }) => {
+            return Err(busy(
+                name,
+                format!("'{name}''s state log is locked by another command; nothing was written"),
+            )
+            .stage("sealing"))
+        }
+        Err(e) => {
+            return Err(io_failed(
+                "sealing",
+                false,
+                "the state log can't be locked",
+                e,
+            ))
+        }
+    };
+    Ok(SourceLocks {
+        _tick: tick,
+        _state: state,
+    })
+}
+
+/// Replace `req.name` on `local`.
+pub fn replace(
+    local: &LocalBackend,
+    req: &ReplaceRequest,
+    ctx: &Context<'_>,
+) -> Result<ReplaceOutcome, ReplaceError> {
+    let base = local.base_dir().to_path_buf();
+    let name = req.name.as_str();
+    let target = req.target().to_string();
+    progress("checking");
+
+    if name.starts_with(crate::session::anchor::ANCHOR_PREFIX) {
+        return Err(ReplaceError::new(
+            ReplaceErrorCode::SourceIsAnchor,
+            format!("'{name}' is an anchor, which records an agent session and is never replaced"),
+        ));
+    }
+    if req.as_name.is_none() && !crate::engine::atomic_fs::exchange_supported(&base) {
+        return Err(ReplaceError::new(
+            ReplaceErrorCode::Unsupported,
+            format!(
+                "the filesystem holding {} can't swap two directories in one step, which \
+                 replacing a session under its own name needs; replace it under another name \
+                 with --as",
+                base.display()
+            ),
+        ));
+    }
+
+    // The cut, read before the per-name lock (see the module doc). A name
+    // whose header is still pending holds an earlier run's successor: the
+    // sweep below finishes it.
+    let dir = base.join(name);
+    let log = log_of(&dir, name);
+    let early = match header_of(&log) {
+        Some(h) if h["schema_version"].as_u64() == Some(PENDING_SCHEMA_VERSION as u64) => None,
+        Some(_) => Some(package::read_cut(&log)?),
+        None if dir.is_dir() => Some(package::read_cut(&log)?),
+        None => None,
+    };
+    pause("cut");
+
+    let _name_lock = lock_name(&base, name, req.wait)?;
+
+    progress("sweeping");
+    let mut swept = 0;
+    for (staging, attempt) in attempts(&base, name) {
+        match finish_attempt(local, &staging, &attempt)? {
+            Some(outcome) => {
+                return Ok(ReplaceOutcome { swept, ..outcome });
+            }
+            None => {
+                std::fs::remove_dir_all(&staging).map_err(|e| {
+                    io_failed("sweeping", false, "a dead attempt can't be removed", e)
+                })?;
+                swept += 1;
+            }
+        }
+    }
+
+    if !dir.is_dir() {
+        return Err(ReplaceError::new(
+            ReplaceErrorCode::NotFound,
+            format!("no session named '{name}'"),
+        ));
+    }
+    let cut = package::read_cut(&log)?;
+
+    // Another run replaced N while this one waited for the lock.
+    if let Some(early) = &early {
+        if early.session_id() != cut.session_id() {
+            let absorbed = cut.header["absorbed"].as_array();
+            let same_cut = absorbed.and_then(|a| a.last()).is_some_and(|e| {
+                e["session_id"] == early.session_id()
+                    && e["through_seq"].as_u64() == Some(early.through_seq)
+            });
+            if same_cut && req.as_name.is_none() {
+                return Ok(ReplaceOutcome {
+                    successor_name: name.to_string(),
+                    successor_id: cut.session_id().to_string(),
+                    place: place_json(name),
+                    source_name: name.to_string(),
+                    source_id: early.session_id().to_string(),
+                    sealed_at: String::new(),
+                    restart: req.restart,
+                    template: "unchanged".to_string(),
+                    resumed: false,
+                    swept,
+                    winner: true,
+                });
+            }
+            return Err(ReplaceError::new(
+                ReplaceErrorCode::SourceSealed,
+                format!(
+                    "'{name}' was replaced by another run while this one waited, from a later \
+                     point of its log; the session at '{name}' is now its successor"
+                ),
+            )
+            .successor(name));
+        }
+    }
+
+    refuse_states(&base, name, req, &cut)?;
+    (ctx.check)(&cut)?;
+
+    // ---- the package ----
+    progress("copying");
+    let sid = mint_session_id()?;
+    let staging = base.join(staging_name(name, &sid));
+    std::fs::create_dir(&staging)
+        .map_err(|e| io_failed("copying", false, "the staging directory can't be made", e))?;
+    let attempt = Attempt {
+        source: name.to_string(),
+        target: target.clone(),
+        sid: sid.clone(),
+        source_id: cut.session_id().to_string(),
+        restart: req.restart,
+    };
+    write(
+        &staging.join(ATTEMPT_FILE),
+        &serde_json::to_vec(&attempt.to_json()).unwrap(),
+        "copying",
+    )?;
+
+    let built = match build(local, req, &cut, &attempt, &staging, ctx) {
+        Ok(built) => built,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+
+    // ---- the seal, under N's locks ----
+    progress("sealing");
+    let locks = match lock_source(local, name, req.wait) {
+        Ok(locks) => locks,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    // Everything from the re-check through the release runs under N's
+    // manifest lock (and the tick and state locks taken above), so a
+    // writer queued on any of them wakes to a released successor at the
+    // path and is refused by session id.
+    use crate::engine::persistence::FenceOutcome;
+    let done = local.with_manifest_lock_within(name, req.wait, || {
+        pause("locked");
+        // The log must still be the cut: the package was built from it.
+        let now_bytes = std::fs::read(&log)?;
+        if now_bytes != cut.log_bytes {
+            return Ok(Err(busy(
+                name,
+                format!(
+                    "'{name}' moved on while it was being copied (its log changed after the \
+                     cut); nothing was sealed. Run the replace again"
+                ),
+            )
+            .stage("sealing")));
+        }
+        if let Err(e) = crate::session::id_check::check_id_log(name, &log) {
+            return Ok(Err(busy(name, e.to_string()).stage("sealing")));
+        }
+        let outcome = crate::engine::persistence::append_supersede_fence(
+            &log,
+            &built.fence,
+            &built.fence.at,
+            req.wait,
+        )?;
+        match outcome {
+            FenceOutcome::Fenced { .. } | FenceOutcome::AlreadyOurs => {}
+            FenceOutcome::SupersededByOther(other) => return Ok(Err(sealed_refusal(name, &other))),
+            FenceOutcome::Unavailable => {
+                return Ok(Err(busy(
+                    name,
+                    format!(
+                        "'{name}''s log stayed locked for {} seconds; nothing was sealed",
+                        req.wait.as_secs()
+                    ),
+                )
+                .stage("sealing")))
+            }
+        }
+        // finish_sealed writes the packs marker first, so a kill between
+        // the fence and the marker is repaired by the re-run.
+        fault("after-fence");
+        Ok(finish_sealed(local, &staging, &attempt))
+    });
+    drop(locks);
+    let outcome = match done {
+        Ok(Some(Ok(outcome))) => outcome,
+        Ok(Some(Err(e))) => {
+            if !attempt_sealed(local.base_dir(), &staging, &attempt) {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            return Err(e);
+        }
+        Ok(None) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(busy(
+                name,
+                format!(
+                    "'{name}''s context manifest stayed locked for {} seconds; nothing was \
+                     sealed",
+                    req.wait.as_secs()
+                ),
+            )
+            .stage("sealing"));
+        }
+        Err(e) => {
+            // An error before the seal leaves N as it was; one after it
+            // leaves an attempt the next run finishes.
+            let sealed = attempt_sealed(local.base_dir(), &staging, &attempt);
+            if !sealed {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            return Err(io_failed(
+                "sealing",
+                sealed,
+                "the replace failed",
+                format!("{e:#}"),
+            ));
+        }
+    };
+    Ok(ReplaceOutcome {
+        resumed: false,
+        swept,
+        restart: req.restart,
+        template: built.template,
+        ..outcome
+    })
+}
+
+/// The states that refuse a replace, each under its own code.
+fn refuse_states(
+    base: &Path,
+    name: &str,
+    req: &ReplaceRequest,
+    cut: &Cut,
+) -> Result<(), ReplaceError> {
+    if let Some(fence) = crate::engine::persistence::superseded_by(&cut.events) {
+        return Err(sealed_refusal(name, &fence));
+    }
+    if let Some(expected) = &req.expect_state {
+        let current = crate::engine::persistence::derive_state_from_log(&cut.events);
+        if current.as_deref() != Some(expected.as_str()) {
+            return Err(ReplaceError::new(
+                ReplaceErrorCode::StaleState,
+                format!(
+                    "'{name}' is at state '{}', not '{expected}'; nothing was written",
+                    current.unwrap_or_default()
+                ),
+            ));
+        }
+    }
+    if let Some(new) = &req.as_name {
+        if base.join(new).exists() {
+            return Err(ReplaceError::new(
+                ReplaceErrorCode::NameTaken,
+                format!("a session named '{new}' already exists; pick another name for --as"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sealed_refusal(name: &str, fence: &SupersedeFence) -> ReplaceError {
+    if fence.is_replace_seal() {
+        ReplaceError::new(
+            ReplaceErrorCode::SourceSealed,
+            format!(
+                "'{name}' was already replaced; its successor is '{}' (session id {})",
+                fence.by, fence.by_session_id
+            ),
+        )
+        .successor(fence.by.clone())
+        .sealed()
+    } else {
+        ReplaceError::new(
+            ReplaceErrorCode::SourceSuperseded,
+            format!(
+                "'{name}' was superseded by '{}'; replace that session instead",
+                fence.by
+            ),
+        )
+        .successor(fence.by.clone())
+        .sealed()
+    }
+}
+
+fn write(path: &Path, bytes: &[u8], stage: &'static str) -> Result<(), ReplaceError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            io_failed(
+                stage,
+                false,
+                &format!("{} can't be made", parent.display()),
+                e,
+            )
+        })?;
+    }
+    crate::engine::atomic_fs::write_file_synced(path, bytes).map_err(|e| {
+        io_failed(
+            stage,
+            false,
+            &format!("{} can't be written", path.display()),
+            e,
+        )
+    })
+}
+
+/// The attempt record a staging directory carries in its root.
+#[derive(Debug, Clone)]
+struct Attempt {
+    source: String,
+    target: String,
+    sid: String,
+    source_id: String,
+    restart: bool,
+}
+
+impl Attempt {
+    fn to_json(&self) -> Value {
+        json!({
+            "source": self.source,
+            "target": self.target,
+            "sid": self.sid,
+            "source_id": self.source_id,
+            "restart": self.restart,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            source: v["source"].as_str()?.to_string(),
+            target: v["target"].as_str()?.to_string(),
+            sid: v["sid"].as_str()?.to_string(),
+            source_id: v["source_id"].as_str().unwrap_or_default().to_string(),
+            restart: v["restart"].as_bool().unwrap_or(false),
+        })
+    }
+}
+
+/// Every earlier attempt on `name`: its staging directory and its record.
+/// A directory with no readable record holds nothing a run can finish and
+/// reads as dead.
+fn attempts(base: &Path, name: &str) -> Vec<(PathBuf, Attempt)> {
+    let prefix = format!(".replace-{name}-");
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(sid) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        // `.replace-a-<sid>` must not be taken for an attempt on `a-b`.
+        if sid.len() != 36 || !entry.path().is_dir() {
+            continue;
+        }
+        let attempt = std::fs::read(entry.path().join(ATTEMPT_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| Attempt::from_json(&v))
+            .filter(|a| a.source == name && a.sid == sid)
+            .unwrap_or(Attempt {
+                source: name.to_string(),
+                target: String::new(),
+                sid: sid.to_string(),
+                source_id: String::new(),
+                restart: false,
+            });
+        out.push((entry.path(), attempt));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Whether `attempt`'s seal is in place: in N's log, in the sealed source
+/// the swap moved into staging, or past the swap with the successor at its
+/// name. Before that, the attempt is dead and N is as it was.
+fn attempt_sealed(base: &Path, staging: &Path, attempt: &Attempt) -> bool {
+    let ours = |path: &Path| fence_of(path).is_some_and(|f| f.by_session_id == attempt.sid);
+    ours(&log_of(&base.join(&attempt.source), &attempt.source))
+        || ours(&log_of(&staging.join(&attempt.source), &attempt.source))
+        || header_of(&log_of(&base.join(&attempt.target), &attempt.target))
+            .is_some_and(|h| h["session_id"] == attempt.sid.as_str())
+}
+
+/// Finish an earlier attempt whose seal is in place, or `None` when it
+/// holds none (a dead attempt the caller removes).
+fn finish_attempt(
+    local: &LocalBackend,
+    staging: &Path,
+    attempt: &Attempt,
+) -> Result<Option<ReplaceOutcome>, ReplaceError> {
+    if attempt.target.is_empty() {
+        return Ok(None);
+    }
+    if !attempt_sealed(local.base_dir(), staging, attempt) {
+        return Ok(None);
+    }
+    eprintln!(
+        "koto session replace: finishing the replace of '{}' an earlier run sealed",
+        attempt.source
+    );
+    let outcome = finish_sealed(local, staging, attempt)?;
+    Ok(Some(ReplaceOutcome {
+        resumed: true,
+        restart: attempt.restart,
+        template: "unchanged".to_string(),
+        ..outcome
+    }))
+}
+
+/// Everything after the seal: swap the successor in (or move it to the
+/// `--as` name), move the sealed source aside, carry late entries, release
+/// the successor and remove the staging directory. Each step checks what is
+/// already done, so a re-run after a kill at any point finishes the rest.
+fn finish_sealed(
+    local: &LocalBackend,
+    staging: &Path,
+    attempt: &Attempt,
+) -> Result<ReplaceOutcome, ReplaceError> {
+    let base = local.base_dir().to_path_buf();
+    let name = attempt.source.as_str();
+    let target = attempt.target.as_str();
+    let staged = staging.join(target);
+    let at_target = base.join(target);
+    let is_successor = |dir: &Path| {
+        header_of(&log_of(dir, target)).is_some_and(|h| h["session_id"] == attempt.sid.as_str())
+    };
+
+    // The packs marker, in the sealed source wherever it is now: decision
+    // verbs meet it through the listing they already make. It travels with
+    // the directory, so writing it before any move covers every later step,
+    // and a re-run after a kill between the fence and the marker writes it.
+    let source_dir = if target == name {
+        [&at_target, &staged]
+            .into_iter()
+            .find(|d| d.is_dir() && !is_successor(d) && log_of(d, name).exists())
+            .cloned()
+    } else {
+        Some(base.join(name)).filter(|d| log_of(d, name).exists())
+    };
+    if let Some(dir) = source_dir {
+        let marker = dir
+            .join("ctx")
+            .join(koto_session_reader::decisions::REPLACED_MARKER);
+        if !marker.exists() {
+            if let Some(parent) = marker.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    io_failed("sealing", true, "the packs marker can't be written", e)
+                })?;
+            }
+            write(&marker, b"{}", "sealing").map_err(|e| e.sealed())?;
+        }
+    }
+    fault("after-seal");
+
+    let mut sealed_at = name.to_string();
+    if target == name {
+        // The swap: the successor takes N's directory and the sealed
+        // source lands in staging, in one step.
+        if staged.is_dir() && is_successor(&staged) && !is_successor(&at_target) {
+            crate::engine::atomic_fs::exchange_dirs(&staged, &at_target)
+                .map_err(|e| io_failed("carrying", true, "the successor can't be swapped in", e))?;
+            fault("after-exchange");
+        }
+        // The sealed source, now in staging, moves aside to N_r<k>.
+        if staged.is_dir() && !is_successor(&staged) {
+            let k = (1..=MAX_SUFFIX)
+                .find(|k| !base.join(format!("{name}_r{k}")).exists())
+                .ok_or_else(|| {
+                    ReplaceError::failed(
+                        "carrying",
+                        true,
+                        format!("no free name {name}_r<k> below {MAX_SUFFIX}"),
+                    )
+                })?;
+            let aside = format!("{name}_r{k}");
+            if log_of(&staged, name).exists() {
+                crate::session::local::rename_state_file(&staged, name, &aside).map_err(|e| {
+                    io_failed(
+                        "carrying",
+                        true,
+                        "the sealed source can't be renamed",
+                        format!("{e:#}"),
+                    )
+                })?;
+            }
+            crate::session::local::rewrite_header_identity(&staged, &aside).map_err(|e| {
+                io_failed(
+                    "carrying",
+                    true,
+                    "the sealed source can't be renamed",
+                    format!("{e:#}"),
+                )
+            })?;
+            crate::engine::atomic_fs::atomic_rename_dir(&staged, &base.join(&aside)).map_err(
+                |e| {
+                    io_failed(
+                        "carrying",
+                        true,
+                        "the sealed source can't be moved aside",
+                        e,
+                    )
+                },
+            )?;
+            sealed_at = aside;
+        } else if let Some(found) = sealed_source_name(&base, name, &attempt.sid) {
+            sealed_at = found;
+        }
+    } else if staged.is_dir() && !at_target.exists() {
+        crate::engine::atomic_fs::atomic_rename_dir(&staged, &at_target).map_err(|e| {
+            io_failed(
+                "carrying",
+                true,
+                "the successor can't be moved to its name",
+                e,
+            )
+        })?;
+    }
+
+    // Late entries: anything recorded aimed at N's ids since the cut.
+    progress("carrying");
+    carry_late(local, name, target, &attempt.source_id, &sealed_at);
+
+    progress("releasing");
+    release(&log_of(&at_target, target))?;
+    std::fs::remove_dir_all(staging).map_err(|e| {
+        io_failed(
+            "releasing",
+            true,
+            "the staging directory can't be removed",
+            e,
+        )
+    })?;
+
+    eprintln!(
+        "koto session replace: successor {target} {} at local:{target}",
+        attempt.sid
+    );
+    Ok(ReplaceOutcome {
+        successor_name: target.to_string(),
+        successor_id: attempt.sid.clone(),
+        place: place_json(target),
+        source_name: name.to_string(),
+        source_id: attempt.source_id.clone(),
+        sealed_at,
+        restart: attempt.restart,
+        template: "unchanged".to_string(),
+        resumed: false,
+        swept: 0,
+        winner: false,
+    })
+}
+
+/// The `N_r<k>` holding the source an attempt sealed, when an earlier run
+/// already moved it aside.
+fn sealed_source_name(base: &Path, name: &str, sid: &str) -> Option<String> {
+    (1..=MAX_SUFFIX)
+        .map(|k| format!("{name}_r{k}"))
+        .take_while(|aside| base.join(aside).exists())
+        .find(|aside| {
+            fence_of(&log_of(&base.join(aside), aside)).is_some_and(|f| f.by_session_id == sid)
+        })
+}
+
+/// Copy into the successor's copies area every entry another session
+/// recorded aimed at the source's id that it doesn't hold yet.
+fn carry_late(local: &LocalBackend, source: &str, target: &str, source_id: &str, sealed_at: &str) {
+    if source_id.is_empty() {
+        return;
+    }
+    let base = local.base_dir();
+    let copies = base.join(target).join("ctx/koto/copies");
+    for (dir, recorder_id) in other_sessions(local, &[source, target, sealed_at]) {
+        let aimed = dir.join("ctx/koto/aimed").join(source_id);
+        let Ok(entries) = std::fs::read_dir(&aimed) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if file_name.ends_with(".lock") || file_name.starts_with('.') {
+                continue;
+            }
+            let to = copies.join(&recorder_id).join(&file_name);
+            if to.exists() {
+                continue;
+            }
+            // Best effort: the source is already sealed and the run can't
+            // turn back, and an entry that fails to copy stays readable in
+            // the sealed source under its move-aside name.
+            if let Ok(bytes) = std::fs::read(entry.path()) {
+                let _ = write(&to, &bytes, "carrying");
+            }
+        }
+    }
+}
+
+/// Every session in the store but `except`: its directory and its header's
+/// session id.
+pub fn other_sessions(local: &LocalBackend, except: &[&str]) -> Vec<(PathBuf, String)> {
+    let base = local.base_dir();
+    local
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !except.contains(&s.id.as_str()))
+        .filter_map(|s| Some((base.join(&s.id), s.session_id?)))
+        .collect()
+}
+
+/// Set the successor's header from the pending schema version to the
+/// current one: from here on every command reads it.
+fn release(log: &Path) -> Result<(), ReplaceError> {
+    let failed = |e: String| io_failed("releasing", true, "the successor can't be released", e);
+    crate::engine::persistence::with_log_replace_lock(
+        log,
+        crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
+        || {
+            let bytes = std::fs::read(log)?;
+            let newline = bytes
+                .iter()
+                .position(|b| *b == b'\n')
+                .ok_or_else(|| anyhow::anyhow!("the successor's log has no header line"))?;
+            let mut header: Value = serde_json::from_slice(&bytes[..newline])?;
+            if header["schema_version"].as_u64() != Some(PENDING_SCHEMA_VERSION as u64) {
+                return Ok(());
+            }
+            header["schema_version"] = json!(CURRENT_SCHEMA_VERSION);
+            let mut out = serde_json::to_vec(&header)?;
+            out.extend_from_slice(&bytes[newline..]);
+            crate::engine::atomic_fs::write_file_synced(log, &out)?;
+            Ok(())
+        },
+    )
+    .map_err(|e| failed(format!("{e:#}")))
+}
+
+/// What [`build`] made.
+struct Built {
+    fence: SupersedeFence,
+    template: String,
+}
+
+/// Build the successor in `staging/<target>/` and check it against the
+/// package index.
+fn build(
+    local: &LocalBackend,
+    req: &ReplaceRequest,
+    cut: &Cut,
+    attempt: &Attempt,
+    staging: &Path,
+    ctx: &Context<'_>,
+) -> Result<Built, ReplaceError> {
+    let base = local.base_dir();
+    let name = attempt.source.as_str();
+    let target = attempt.target.as_str();
+    let source_dir = base.join(name);
+    let succ = staging.join(target);
+
+    // The source's own ids: the header's, then every absorbed one.
+    let absorbed: Vec<AbsorbedSession> = cut
+        .header
+        .get("absorbed")
+        .and_then(|a| serde_json::from_value(a.clone()).ok())
+        .unwrap_or_default();
+    let mut own_ids = vec![cut.session_id().to_string()];
+    own_ids.extend(absorbed.iter().map(|a| a.session_id.clone()));
+
+    let (template_path, template_bytes) = package::checked_template(cut)?;
+    let others = other_sessions(local, &[name]);
+    let contents = package::gather(&source_dir, cut, &own_ids, &others)?;
+
+    let index = package::index(name, cut, &contents, req.restart);
+    let index_bytes = serde_json::to_vec_pretty(&index).unwrap();
+    let digest = format!(
+        "sha256:{}",
+        crate::session::sync_stamp::sha256_hex(&index_bytes)
+    );
+    write(&staging.join(PACKAGE_FILE), &index_bytes, "copying")?;
+
+    // The parts, each through a temp file, fsync and rename.
+    let half = contents.parts.len() / 2;
+    for (i, part) in contents.parts.iter().enumerate() {
+        if i == half {
+            fault("during-copy");
+        }
+        let bytes = std::fs::read(&part.from).map_err(|e| {
+            ReplaceError::new(
+                ReplaceErrorCode::Unreadable,
+                format!("{} can't be read: {e}", part.rel),
+            )
+            .stage("copying")
+        })?;
+        write(&succ.join(&part.rel), &bytes, "copying")?;
+    }
+    if contents.parts.is_empty() {
+        fault("during-copy");
+    }
+    write_manifest(local, name, &succ, &contents)?;
+
+    // The absorbed entry, the header and the log.
+    let at = now();
+    let root = cut
+        .header
+        .get("root")
+        .filter(|r| r.is_object())
+        .cloned()
+        .unwrap_or_else(|| place_json(name));
+    let held_by = contents.keys.keys().find_map(|k| {
+        k.strip_prefix(&crate::session::links::link_key(
+            crate::session::links::LinkKind::HeldBy,
+            "",
+        ))
+        .map(str::to_string)
+    });
+    let store: Option<SessionStoreIdentity> = local.store_identity();
+    let entry = AbsorbedSession {
+        name: name.to_string(),
+        session_id: cut.session_id().to_string(),
+        kind: crate::engine::types::ABSORBED_KIND_REPLACED.to_string(),
+        store: store.clone(),
+        from: cut.typed.created_at.clone(),
+        until: at.clone(),
+        through_seq: cut.through_seq,
+        held_by,
+        replaced_by: Some(ctx.actor.clone()),
+        package: Some(digest.clone()),
+    };
+    let mut absorbed_out = absorbed.clone();
+    if let Some((from_session, from_id)) = &contents.imported_from {
+        if !absorbed_out.iter().any(|a| &a.session_id == from_id) {
+            absorbed_out.push(AbsorbedSession {
+                name: from_session.clone(),
+                session_id: from_id.clone(),
+                kind: "imported".to_string(),
+                store: None,
+                from: String::new(),
+                until: cut.typed.created_at.clone(),
+                through_seq: 0,
+                held_by: None,
+                replaced_by: None,
+                package: None,
+            });
+        }
+    }
+    absorbed_out.push(entry.clone());
+
+    let mut header = cut.header.clone();
+    header["schema_version"] = json!(PENDING_SCHEMA_VERSION);
+    header["workflow"] = json!(target);
+    // The successor's own stretch starts at the cut, so the next replace's
+    // absorbed entry runs from here.
+    header["created_at"] = json!(at);
+    header["session_id"] = json!(attempt.sid);
+    header["absorbed"] = serde_json::to_value(&absorbed_out).unwrap();
+    header["root"] = root.clone();
+    match target.rsplit_once('.') {
+        Some((parent, _)) => header["parent_workflow"] = json!(parent),
+        None => {
+            if let Some(h) = header.as_object_mut() {
+                h.remove("parent_workflow");
+            }
+        }
+    }
+    let exec_dir = std::fs::canonicalize(&req.execution_dir).unwrap_or(req.execution_dir.clone());
+    header["execution_dir"] = json!(exec_dir);
+    if let Some(store) = &store {
+        header["origin"] = json!({"anchor": exec_dir, "store": store});
+    }
+    let (env, _) = crate::engine::command_env::record_from_process(false);
+    header["command_environment"] = serde_json::to_value(&env).unwrap_or(Value::Null);
+
+    let mut absorbed_event = SessionAbsorbedEvent {
+        entry,
+        from_workspace: Some(String::new()),
+        from_execution_dir: cut.typed.execution_dir.clone(),
+        command_environment: cut
+            .header
+            .get("command_environment")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        restart: req.restart,
+        archived_log: None,
+        archived_log_sha256: None,
+    };
+
+    let (log_bytes, template) = if req.restart {
+        restart_log(
+            req,
+            cut,
+            &contents,
+            &succ,
+            &template_path,
+            &template_bytes,
+            &mut header,
+            &mut absorbed_event,
+        )?
+    } else {
+        let mut bytes = serde_json::to_vec(&header).unwrap();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&cut.event_bytes);
+        bytes.extend_from_slice(&event_line(
+            cut.through_seq + 1,
+            &at,
+            "session_absorbed",
+            serde_json::to_value(&absorbed_event).unwrap(),
+        ));
+        (bytes, "unchanged".to_string())
+    };
+    write(&log_of(&succ, target), &log_bytes, "copying")?;
+
+    // ---- the check ----
+    progress("verifying");
+    verify(&succ, target, &contents, &log_bytes)?;
+
+    let fence = SupersedeFence {
+        by: target.to_string(),
+        by_session_id: attempt.sid.clone(),
+        actor: ctx.actor.clone(),
+        at,
+        replaced: true,
+        place: Some(place(target)),
+        root: serde_json::from_value(root).ok(),
+        attempt: Some(attempt.sid.clone()),
+        package: Some(digest),
+    };
+    Ok(Built { fence, template })
+}
+
+fn event_line(seq: u64, at: &str, kind: &str, payload: Value) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&json!({
+        "seq": seq,
+        "timestamp": at,
+        "type": kind,
+        "payload": payload,
+    }))
+    .unwrap();
+    line.push(b'\n');
+    line
+}
+
+/// The successor's manifest: the source's entry for each carried key, or
+/// one built from the key's last add when the source's manifest lacks it.
+fn write_manifest(
+    local: &LocalBackend,
+    name: &str,
+    succ: &Path,
+    contents: &Contents,
+) -> Result<(), ReplaceError> {
+    let source = local.read_manifest(name).unwrap_or_default();
+    let mut manifest = crate::session::context::Manifest::default();
+    for (key, last) in &contents.keys {
+        let meta = source
+            .keys
+            .get(key)
+            .filter(|m| m.hash == last.hash && m.size == last.size)
+            .cloned()
+            .unwrap_or(crate::session::context::KeyMeta {
+                created_at: last.at.clone(),
+                size: last.size,
+                hash: last.hash.clone(),
+                writer: last.writer.clone(),
+            });
+        manifest.keys.insert(key.clone(), meta);
+    }
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    write(&succ.join("ctx/manifest.json"), &bytes, "copying")
+}
+
+/// A `--restart` log: a fresh header and initial events at the template's
+/// first state (or `--template`'s), the replace event naming the archived
+/// log, and an add for each carried key so the successor's own fold lists
+/// them. The source's log and compiled template are kept whole under
+/// `archive/<old id>/`.
+#[allow(clippy::too_many_arguments)]
+fn restart_log(
+    req: &ReplaceRequest,
+    cut: &Cut,
+    contents: &Contents,
+    succ: &Path,
+    old_template_path: &Path,
+    old_template_bytes: &[u8],
+    header: &mut Value,
+    absorbed_event: &mut SessionAbsorbedEvent,
+) -> Result<(Vec<u8>, String), ReplaceError> {
+    let old_id = cut.session_id();
+    let archive = format!("archive/{old_id}");
+    let archived_log = format!("{archive}/{}", state_file_name(&cut.typed.workflow));
+    write(&succ.join(&archived_log), &cut.log_bytes, "copying")?;
+    write(
+        &succ.join(format!("{archive}/template.json")),
+        old_template_bytes,
+        "copying",
+    )?;
+    absorbed_event.archived_log = Some(archived_log);
+    absorbed_event.archived_log_sha256 =
+        Some(crate::session::sync_stamp::sha256_hex(&cut.log_bytes));
+
+    let (template_path, template_bytes, template) = match &req.template {
+        Some(path) => {
+            let (cache_path, hash) = crate::cache::compile_cached(path, false).map_err(|e| {
+                ReplaceError::new(
+                    ReplaceErrorCode::Unreadable,
+                    format!("the template {} doesn't compile: {e:#}", path.display()),
+                )
+                .stage("copying")
+            })?;
+            let bytes = std::fs::read(&cache_path).map_err(|e| {
+                io_failed("copying", false, "the compiled template can't be read", e)
+            })?;
+            header["template_hash"] = json!(hash);
+            let canon = std::fs::canonicalize(path).unwrap_or(path.clone());
+            if let Some(dir) = canon.parent() {
+                header["template_source_dir"] = json!(dir);
+            }
+            if let Some(file) = canon.file_name() {
+                header["template_source_file"] = json!(file.to_string_lossy());
+            }
+            (cache_path.clone(), bytes, cache_path.display().to_string())
+        }
+        None => (
+            old_template_path.to_path_buf(),
+            old_template_bytes.to_vec(),
+            "unchanged".to_string(),
+        ),
+    };
+    let compiled: Value = serde_json::from_slice(&template_bytes).map_err(|e| {
+        ReplaceError::new(
+            ReplaceErrorCode::Unreadable,
+            format!(
+                "the compiled template {} isn't JSON: {e}",
+                template_path.display()
+            ),
+        )
+        .stage("copying")
+    })?;
+    if let Some(n) = compiled["name"].as_str() {
+        header["template_name"] = json!(n);
+    }
+    let initial = compiled["initial_state"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let variables = cut
+        .events
+        .iter()
+        .find_map(|e| match &e.payload {
+            crate::engine::types::EventPayload::WorkflowInitialized { variables, .. } => {
+                Some(variables.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let at = now();
+    header["created_at"] = json!(at);
+    let mut bytes = serde_json::to_vec(&*header).unwrap();
+    bytes.push(b'\n');
+    let mut seq = 1;
+    bytes.extend_from_slice(&event_line(
+        seq,
+        &at,
+        "workflow_initialized",
+        json!({"template_path": template_path, "variables": variables}),
+    ));
+    seq += 1;
+    bytes.extend_from_slice(&event_line(
+        seq,
+        &at,
+        "transitioned",
+        json!({"from": null, "to": initial, "condition_type": "auto"}),
+    ));
+    seq += 1;
+    bytes.extend_from_slice(&event_line(
+        seq,
+        &at,
+        "session_absorbed",
+        serde_json::to_value(&*absorbed_event).unwrap(),
+    ));
+    for (key, last) in &contents.keys {
+        seq += 1;
+        let mut payload = json!({"key": key, "hash": last.hash, "size": last.size});
+        if let Some(w) = &last.writer {
+            payload["writer"] = json!(w);
+        }
+        bytes.extend_from_slice(&event_line(seq, &at, "context_added", payload));
+    }
+    Ok((bytes, template))
+}
+
+/// Check the placed successor against the package: every part hashes to
+/// the index, nothing else is there but the manifest, the log and (under
+/// `--restart`) the archive, and the log is what was written.
+fn verify(
+    succ: &Path,
+    target: &str,
+    contents: &Contents,
+    log_bytes: &[u8],
+) -> Result<(), ReplaceError> {
+    let mismatch = |what: String| {
+        ReplaceError::new(
+            ReplaceErrorCode::Unreadable,
+            format!("the copy doesn't match the package: {what}; nothing was sealed"),
+        )
+        .stage("verifying")
+    };
+    for part in &contents.parts {
+        let bytes = std::fs::read(succ.join(&part.rel))
+            .map_err(|e| mismatch(format!("{} can't be read back ({e})", part.rel)))?;
+        if crate::session::sync_stamp::sha256_hex(&bytes) != part.sha256 {
+            return Err(mismatch(format!("{} reads back different", part.rel)));
+        }
+    }
+    let expected: std::collections::BTreeSet<String> = contents
+        .parts
+        .iter()
+        .map(|p| p.rel.clone())
+        .chain(["ctx/manifest.json".to_string(), state_file_name(target)])
+        .collect();
+    let mut found = Vec::new();
+    list_rel(succ, succ, &mut found);
+    for rel in found {
+        if !expected.contains(&rel) && !rel.starts_with("archive/") {
+            return Err(mismatch(format!("{rel} is there but not in the package")));
+        }
+    }
+    let back = std::fs::read(log_of(succ, target))
+        .map_err(|e| mismatch(format!("the log can't be read back ({e})")))?;
+    if back != log_bytes {
+        return Err(mismatch("the log reads back different".to_string()));
+    }
+    Ok(())
+}
+
+fn list_rel(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            list_rel(root, &path, out);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().into_owned());
+        }
+    }
+}

@@ -1,0 +1,1042 @@
+//! `koto session replace` on the local backend (DESIGN-session-replace.md,
+//! Decisions 1 to 4): the successor keeps the name and carries the work,
+//! the source is sealed and moved aside, every tie refuses at once, and a
+//! kill at any point leaves a usable source or a re-run that finishes.
+//!
+//! Every koto process runs under a scratch `HOME`, `KOTO_HOME`,
+//! `KOTO_WORKFLOWS_DIR` and `XDG_CACHE_HOME` inside the test's temporary
+//! directory, with every inherited `KOTO_*` variable removed, so nothing
+//! reaches the real store, the real Claude projects folder or a bucket.
+
+#![cfg(unix)]
+
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use assert_cmd::Command;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+const TEMPLATE: &str = r#"---
+name: replace-test
+version: "1.0"
+initial_state: start
+states:
+  start:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: ["yes"]
+    transitions:
+      - target: middle
+        when:
+          go: "yes"
+  middle:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: ["yes"]
+    transitions:
+      - target: done
+        when:
+          go: "yes"
+  done:
+    terminal: true
+---
+
+## start
+
+Start.
+
+## middle
+
+Middle.
+
+## done
+
+Done.
+"#;
+
+/// A second template for `--restart --template`.
+const OTHER: &str = r#"---
+name: replace-other
+version: "1.0"
+initial_state: first
+states:
+  first:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: ["yes"]
+    transitions:
+      - target: end
+        when:
+          go: "yes"
+  end:
+    terminal: true
+---
+
+## first
+
+First.
+
+## end
+
+End.
+"#;
+
+struct Env {
+    _tmp: TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    koto_home: PathBuf,
+    workflows: PathBuf,
+    cache: PathBuf,
+    work: PathBuf,
+    template: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let koto_home = root.join("koto-home");
+        let workflows = root.join("workflows");
+        let cache = root.join("cache");
+        let work = root.join("work");
+        for d in [&home, &koto_home, &workflows, &cache, &work] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let template = root.join("replace-test.md");
+        std::fs::write(&template, TEMPLATE).unwrap();
+        let env = Env {
+            _tmp: tmp,
+            root,
+            home,
+            koto_home,
+            workflows,
+            cache,
+            work,
+            template,
+        };
+        env.assert_scratch_store();
+        env
+    }
+
+    /// koto resolves its store to this test's `KOTO_HOME`, inside its own
+    /// temporary directory, so no command here reaches a real store.
+    fn assert_scratch_store(&self) {
+        let out = self.cmd().args(["session", "dir"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let resolved = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+        assert_eq!(resolved, self.koto_home);
+        assert!(resolved.starts_with(&self.root));
+        assert!(self.workflows.starts_with(&self.root));
+    }
+
+    fn std_cmd(&self) -> std::process::Command {
+        let mut cmd = koto_command::koto_std();
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("KOTO_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.current_dir(&self.work)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("HOME", &self.home)
+            .env("KOTO_HOME", &self.koto_home)
+            .env("KOTO_WORKFLOWS_DIR", &self.workflows)
+            .env("XDG_CACHE_HOME", &self.cache);
+        cmd
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = koto_command::koto();
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("KOTO_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.current_dir(&self.work)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env("HOME", &self.home)
+            .env("KOTO_HOME", &self.koto_home)
+            .env("KOTO_WORKFLOWS_DIR", &self.workflows)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .timeout(Duration::from_secs(90));
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        self.cmd().args(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> std::process::Output {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "koto {args:?} failed ({:?}): {}\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let out = self.ok(args);
+        parse(&out)
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        self.koto_home.join("sessions").join(name)
+    }
+
+    fn log(&self, name: &str) -> PathBuf {
+        self.dir(name).join(format!("koto-{name}.state.jsonl"))
+    }
+
+    fn init(&self, name: &str) {
+        self.ok(&["init", name, "--template", self.template.to_str().unwrap()]);
+    }
+
+    fn header(&self, name: &str) -> Value {
+        let text = std::fs::read_to_string(self.log(name)).unwrap();
+        serde_json::from_str(text.lines().next().unwrap()).unwrap()
+    }
+
+    fn events(&self, name: &str) -> Vec<Value> {
+        let text = std::fs::read_to_string(self.log(name)).unwrap();
+        text.lines()
+            .skip(1)
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn id(&self, name: &str) -> String {
+        self.header(name)["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn state(&self, name: &str) -> String {
+        self.json(&["status", name])["current_state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn add(&self, name: &str, key: &str, value: &str) {
+        let out = self
+            .cmd()
+            .args(["context", "add", name, key])
+            .write_stdin(value.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
+
+    fn get(&self, name: &str, key: &str) -> String {
+        String::from_utf8(self.ok(&["context", "get", name, key]).stdout).unwrap()
+    }
+
+    fn advance(&self, name: &str) {
+        self.ok(&[
+            "next",
+            name,
+            "--no-cleanup",
+            "--with-data",
+            r#"{"go":"yes"}"#,
+        ]);
+    }
+
+    /// Record a session-decided judgment in `name`; returns its id.
+    fn judgment(&self, name: &str, what: &str) -> String {
+        let v = self.json(&[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            &format!("what={what}"),
+            "--by",
+            "session",
+            "--reason",
+            "r",
+        ]);
+        v["decision"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// Raise a question in `name` addressed to session `to`; returns its id.
+    fn ask(&self, name: &str, to: &str) -> String {
+        let v = self.json(&[
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=which one",
+            "--subject",
+            "text=which one",
+            "--subject",
+            &format!("recipient=session:{to}"),
+            "--by",
+            "session",
+            "--reason",
+            "r",
+        ]);
+        v["decision"]["id"].as_str().unwrap().to_string()
+    }
+
+    fn listed(&self, name: &str) -> Vec<Value> {
+        let v = self.json(&["decisions", "list", name, "--format", "v1"]);
+        v["decisions"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn replace(&self, args: &[&str]) -> std::process::Output {
+        let mut all = vec!["session", "replace"];
+        all.extend_from_slice(args);
+        self.run(&all)
+    }
+
+    /// Replace and expect success; returns the printed object.
+    fn replaced(&self, args: &[&str]) -> Value {
+        let out = self.replace(args);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        parse(&out)
+    }
+
+    /// Every file under the store, with its bytes, for a nothing-written
+    /// comparison. Lock files and koto's own listing caches are left out.
+    fn snapshot(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        walk(&self.koto_home, &self.koto_home, &mut out);
+        out.retain(|(rel, _)| {
+            !rel.ends_with(".lock")
+                && !rel.contains(".path-index")
+                && !rel.starts_with("_")
+                && !rel.contains("coordinators/")
+        });
+        out.sort();
+        out
+    }
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(root, &path, out);
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            out.push((rel, std::fs::read(&path).unwrap_or_default()));
+        }
+    }
+}
+
+fn text(out: &std::process::Output) -> String {
+    format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn parse(out: &std::process::Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("no JSON ({e}): {}", text(out)))
+}
+
+fn refusal(out: &std::process::Output, code: &str, exit: i32) -> Value {
+    assert_eq!(out.status.code(), Some(exit), "{}", text(out));
+    let v = parse(out);
+    assert_eq!(v["error"]["code"], code, "{v:#}");
+    assert_eq!(v["command"], "session replace", "{v:#}");
+    v
+}
+
+/// Wait for `file` to appear (a pause point reached), up to 60 seconds.
+fn wait_for(file: &Path) {
+    let started = Instant::now();
+    while !file.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{file:?} never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_replaced_session_continues_from_the_same_state_with_its_keys_and_decisions() {
+    let env = Env::new();
+    env.init("n");
+    env.init("m");
+    env.advance("n");
+    env.add("n", "notes/a", "alpha");
+    let decision = env.judgment("n", "first");
+    // A question n raised and m answered: the answer sits in m's area,
+    // aimed at n's id, and is carried into n's successor.
+    let q = env.ask("n", "m");
+    env.ok(&[
+        "decisions",
+        "answer",
+        "n",
+        &q,
+        "--in",
+        "m",
+        "--by",
+        "session",
+        "--text",
+        "yes",
+    ]);
+    let old_id = env.id("n");
+    let m_id = env.id("m");
+
+    let out = env.replace(&["n"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let v = parse(&out);
+    assert_eq!(v["replaced"], true, "{v:#}");
+    assert_eq!(v["successor"]["name"], "n", "{v:#}");
+    assert_eq!(
+        v["successor"]["place"],
+        json!({"prefix": "local", "name": "n"})
+    );
+    let new_id = v["successor"]["id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, old_id);
+    assert_eq!(v["source"]["id"], old_id.as_str(), "{v:#}");
+    assert_eq!(v["resumed"], false);
+
+    // stderr: one progress line per stage, then the successor line.
+    let err = String::from_utf8_lossy(&out.stderr);
+    for (i, stage) in [
+        "checking",
+        "sweeping",
+        "copying",
+        "verifying",
+        "sealing",
+        "carrying",
+        "releasing",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            err.contains(&format!("koto session replace: {stage} {}/7", i + 1)),
+            "{err}"
+        );
+    }
+    assert!(
+        err.contains(&format!("successor n {new_id} at local:n")),
+        "{err}"
+    );
+
+    assert_eq!(env.id("n"), new_id);
+    assert_eq!(env.state("n"), "middle");
+    assert_eq!(env.get("n", "notes/a"), "alpha");
+    let listed = env.listed("n");
+    assert!(
+        listed
+            .iter()
+            .any(|e| e["id"] == decision.as_str() && e["status"] == "in-effect"),
+        "{listed:#?}"
+    );
+    // The answer m holds was copied in, so it reads with m's record and
+    // the sealed source both gone.
+    assert!(env.dir("n").join("ctx/koto/copies").join(&m_id).is_dir());
+    std::fs::remove_dir_all(env.dir("m").join("ctx/koto/aimed").join(&old_id)).unwrap();
+    std::fs::remove_dir_all(env.dir("n_r1")).unwrap();
+    let raised = env.json(&["decisions", "raised", "n"]);
+    assert_eq!(
+        raised["needs"][0]["identity"],
+        json!(format!("{old_id}/{q}"))
+    );
+    assert_eq!(raised["needs"][0]["state"], "settled", "{raised:#}");
+
+    // The run goes on from the same state.
+    env.advance("n");
+    assert_eq!(env.state("n"), "done");
+}
+
+#[test]
+fn the_sealed_source_refuses_writes_naming_the_successor() {
+    let env = Env::new();
+    env.init("n");
+    let v = env.replaced(&["n"]);
+    let new_id = v["successor"]["id"].as_str().unwrap();
+    assert_eq!(v["source"]["sealed_at"], "n_r1");
+
+    let out = env
+        .cmd()
+        .args(["context", "add", "n_r1", "notes/x"])
+        .write_stdin("x")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let err = parse(&out);
+    assert_eq!(err["superseded_by"], "n", "{err:#}");
+    assert_eq!(err["superseded_by_session_id"], new_id, "{err:#}");
+    let out = env.run(&[
+        "next",
+        "n_r1",
+        "--no-cleanup",
+        "--with-data",
+        r#"{"go":"yes"}"#,
+    ]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("'n'"), "{}", text(&out));
+}
+
+#[test]
+fn a_writer_waiting_on_the_old_lock_is_refused_by_session_id() {
+    let env = Env::new();
+    env.init("n");
+    let pause = env.root.join("pause-locked");
+    let mut replace = env.std_cmd();
+    replace
+        .args(["session", "replace", "n"])
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("locked:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let replace = replace.spawn().unwrap();
+    wait_for(&pause);
+
+    // The writer read the old header and now waits on the old manifest
+    // lock, which the replace holds.
+    let mut writer = env.std_cmd();
+    writer
+        .args(["context", "add", "n", "notes/late"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut writer = writer.spawn().unwrap();
+    {
+        use std::io::Write as _;
+        writer.stdin.take().unwrap().write_all(b"late").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    std::fs::remove_file(&pause).unwrap();
+
+    let replaced = replace.wait_with_output().unwrap();
+    assert_eq!(replaced.status.code(), Some(0), "{}", text(&replaced));
+    let wrote = writer.wait_with_output().unwrap();
+    assert_ne!(wrote.status.code(), Some(0), "{}", text(&wrote));
+    // It is refused, never appended: the lock it waited on moved away with
+    // the sealed source, or (past that) the header under the lock names
+    // another session id.
+    let said = text(&wrote);
+    assert!(
+        said.contains("was replaced while waiting for its lock") || said.contains("session id"),
+        "{said}"
+    );
+    // Nothing reached the successor.
+    let out = env.run(&["context", "exists", "n", "notes/late"]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(!env
+        .events("n")
+        .iter()
+        .any(|e| e["payload"]["key"] == "notes/late"));
+}
+
+#[test]
+fn three_replaces_keep_every_decision_and_the_chain_lists_every_id() {
+    let env = Env::new();
+    env.init("n");
+    // An agent session's anchor holds n, so each cut has a holder.
+    let opened = env
+        .cmd()
+        .args([
+            "session",
+            "anchor",
+            "open",
+            "--harness-session",
+            "h1",
+            "--source",
+            "startup",
+        ])
+        .output()
+        .unwrap();
+    assert!(opened.status.success(), "{}", text(&opened));
+    let held = env
+        .cmd()
+        .args(["next", "n"])
+        .env("KOTO_ANCHOR", "anchor-h1")
+        .output()
+        .unwrap();
+    assert!(held.status.success(), "{}", text(&held));
+    let mut ids = vec![env.id("n")];
+    let mut decisions = Vec::new();
+    for k in 1..=3 {
+        decisions.push(env.judgment("n", &format!("d{k}")));
+        let v = env.replaced(&["n"]);
+        assert_eq!(v["source"]["sealed_at"], format!("n_r{k}"));
+        ids.push(v["successor"]["id"].as_str().unwrap().to_string());
+    }
+    for k in 1..=3 {
+        std::fs::remove_dir_all(env.dir(&format!("n_r{k}"))).unwrap();
+    }
+
+    let listed = env.listed("n");
+    for d in &decisions {
+        assert!(
+            listed
+                .iter()
+                .any(|e| e["id"] == d.as_str() && e["status"] == "in-effect"),
+            "{d}: {listed:#?}"
+        );
+    }
+    let chain = env.json(&["session", "chain", "n", "--json"]);
+    let members = chain["stretches"][0]["members"].as_array().unwrap();
+    let listed_ids: Vec<&str> = members
+        .iter()
+        .map(|m| m["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed_ids,
+        ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    // Each earlier member carries its holder and its from and until times,
+    // read from the header; the live session carries none of them.
+    for (i, m) in members.iter().enumerate().take(3) {
+        assert_eq!(
+            m["joined_by"],
+            if i == 0 {
+                json!(null)
+            } else {
+                json!("replace")
+            }
+        );
+        assert_eq!(m["held_by"], "anchor-h1", "{m:#}");
+        assert!(m["from"].as_str().is_some_and(|s| !s.is_empty()), "{m:#}");
+        assert!(m["until"].as_str().is_some_and(|s| !s.is_empty()), "{m:#}");
+    }
+    assert_eq!(members[3]["joined_by"], "replace");
+    for field in ["held_by", "from", "until"] {
+        assert!(members[3].get(field).is_none(), "{:#}", members[3]);
+    }
+
+    // The header holds each earlier id with its times, in order; each
+    // stretch starts where the one before it ended.
+    let absorbed = env.header("n")["absorbed"].as_array().unwrap().clone();
+    assert_eq!(absorbed.len(), 3);
+    for (i, a) in absorbed.iter().enumerate() {
+        assert_eq!(a["session_id"], ids[i].as_str());
+        assert_eq!(a["kind"], "replaced");
+        assert!(a["from"].as_str().is_some_and(|s| !s.is_empty()), "{a:#}");
+        assert!(a["until"].as_str().is_some_and(|s| !s.is_empty()), "{a:#}");
+        assert!(a["replaced_by"].is_object(), "{a:#}");
+        assert_eq!(a["held_by"], "anchor-h1", "{a:#}");
+        assert_eq!(members[i]["from"], a["from"]);
+        assert_eq!(members[i]["until"], a["until"]);
+        assert!(
+            a["package"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("sha256:")),
+            "{a:#}"
+        );
+        if i > 0 {
+            assert!(a["from"].as_str() >= absorbed[i - 1]["until"].as_str());
+        }
+    }
+}
+
+#[test]
+fn every_tie_refuses_at_once_and_nothing_is_written() {
+    let env = Env::new();
+    env.init("n");
+    env.init("m");
+    env.init("w");
+    // A running child.
+    env.ok(&[
+        "init",
+        "n.c",
+        "--template",
+        env.template.to_str().unwrap(),
+        "--parent",
+        "n",
+    ]);
+    // An open question n raised.
+    env.ask("n", "m");
+    // An open request n asked for and coordinates.
+    let created = env
+        .cmd()
+        .args([
+            "request",
+            "create",
+            "--requested-by",
+            "n",
+            "--coordinator-of-record",
+            "n",
+            "--role",
+            "review",
+            "--template",
+            env.template.to_str().unwrap(),
+            "--inputs",
+            "{}",
+        ])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{}", text(&created));
+    let request_id = String::from_utf8_lossy(&created.stdout).to_string();
+    // A waiter: w waits on n.
+    env.ok(&[
+        "wait",
+        "set",
+        "w",
+        "--items",
+        r#"[{"kind":"session","sessions":["n"]}]"#,
+    ]);
+    // A background run that never settled.
+    let seq = env.events("n").last().unwrap()["seq"].as_u64().unwrap() + 1;
+    let line = json!({
+        "seq": seq,
+        "timestamp": "2026-12-19T08:00:00.000Z",
+        "type": "background_started",
+        "payload": {"state": "start", "run_id": "run-1", "machine": "m"},
+    });
+    let mut log = std::fs::read_to_string(env.log("n")).unwrap();
+    log.push_str(&serde_json::to_string(&line).unwrap());
+    log.push('\n');
+    std::fs::write(env.log("n"), log).unwrap();
+
+    let before = env.snapshot();
+    let out = env.replace(&["n"]);
+    let v = refusal(&out, "replace_not_alone", 2);
+    let kinds: Vec<&str> = v["error"]["ties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["kind"].as_str().unwrap())
+        .collect();
+    for kind in ["child", "question", "request_leg", "waiter", "background"] {
+        assert!(kinds.contains(&kind), "{kind} missing: {v:#}");
+    }
+    assert!(
+        v["error"]["ties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["kind"] == "child" && t["session"] == "n.c"),
+        "{v:#}"
+    );
+    assert!(
+        v["error"]["ties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["kind"] == "waiter" && t["session"] == "w"),
+        "{v:#}"
+    );
+    assert!(
+        v["error"]["ties"].as_array().unwrap().iter().any(|t| {
+            t["kind"] == "request_leg"
+                && t["request"]
+                    .as_str()
+                    .is_some_and(|r| !r.is_empty() && request_id.contains(r))
+        }),
+        "{request_id}: {v:#}"
+    );
+    assert_eq!(env.snapshot(), before, "a refused replace wrote something");
+
+    // The child itself has a parent.
+    let v = refusal(&env.replace(&["n.c"]), "replace_not_alone", 2);
+    assert!(
+        v["error"]["ties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["kind"] == "parent" && t["session"] == "n"),
+        "{v:#}"
+    );
+}
+
+#[test]
+fn sealed_superseded_and_stale_sources_refuse_under_their_own_codes() {
+    let env = Env::new();
+    env.init("n");
+    env.replaced(&["n"]);
+    let v = refusal(&env.replace(&["n_r1"]), "replace_source_sealed", 2);
+    assert_eq!(v["error"]["successor"], "n", "{v:#}");
+
+    // A supersede leaves its own fence.
+    env.init("s");
+    env.ok(&[
+        "init",
+        "s2",
+        "--template",
+        env.template.to_str().unwrap(),
+        "--supersede",
+        "--continues",
+        "s",
+    ]);
+    let v = refusal(&env.replace(&["s"]), "replace_source_superseded", 2);
+    assert_eq!(v["error"]["successor"], "s2", "{v:#}");
+
+    // An import's half-done takeover.
+    env.init("t");
+    std::fs::create_dir_all(env.koto_home.join("sessions/.takeover-t")).unwrap();
+    refusal(&env.replace(&["t"]), "replace_source_migrated", 2);
+
+    env.init("e");
+    let v = refusal(
+        &env.replace(&["e", "--expect-state", "middle"]),
+        "stale_state",
+        2,
+    );
+    assert!(v["error"]["message"].as_str().unwrap().contains("start"));
+    env.replaced(&["e", "--expect-state", "start"]);
+}
+
+#[test]
+fn a_busy_tick_lock_past_wait_refuses_session_busy() {
+    let env = Env::new();
+    env.init("n");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(env.dir("n").join("tick.lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let before = env.snapshot();
+    let started = Instant::now();
+    let v = refusal(&env.replace(&["n", "--wait", "1"]), "session_busy", 1);
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(v["error"]["sealed"], false);
+    assert_eq!(env.snapshot(), before);
+    drop(lock);
+    env.replaced(&["n"]);
+}
+
+#[test]
+fn a_key_that_does_not_match_its_last_add_refuses_and_a_cleared_key_is_not_carried() {
+    let env = Env::new();
+    env.init("n");
+    env.add("n", "notes/a", "alpha");
+    std::fs::write(env.dir("n").join("ctx/notes/a"), "tampered").unwrap();
+    let v = refusal(&env.replace(&["n"]), "replace_unreadable", 3);
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("notes/a"),
+        "{v:#}"
+    );
+    std::fs::remove_file(env.dir("n").join("ctx/notes/a")).unwrap();
+    let v = refusal(&env.replace(&["n"]), "replace_unreadable", 3);
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("notes/a"),
+        "{v:#}"
+    );
+
+    // A key the log cleared is not carried, even with its file left behind.
+    let env = Env::new();
+    env.init("n");
+    env.add("n", "notes/a", "alpha");
+    env.add("n", "notes/b", "beta");
+    let seq = env.events("n").last().unwrap()["seq"].as_u64().unwrap() + 1;
+    let line = json!({
+        "seq": seq,
+        "timestamp": "2026-12-19T08:00:00.000Z",
+        "type": "context_cleared",
+        "payload": {"state": "start", "keys": ["notes/a"], "entry_seq": seq},
+    });
+    let mut log = std::fs::read_to_string(env.log("n")).unwrap();
+    log.push_str(&serde_json::to_string(&line).unwrap());
+    log.push('\n');
+    std::fs::write(env.log("n"), log).unwrap();
+    env.replaced(&["n"]);
+    assert!(!env.dir("n").join("ctx/notes/a").exists());
+    assert_eq!(env.get("n", "notes/b"), "beta");
+}
+
+#[test]
+fn as_new_puts_the_successor_elsewhere_and_restart_starts_fresh_with_the_old_log_archived() {
+    let env = Env::new();
+    env.init("n");
+    env.add("n", "notes/a", "alpha");
+    let v = env.replaced(&["n", "--as", "fresh"]);
+    assert_eq!(v["successor"]["name"], "fresh");
+    assert_eq!(env.get("fresh", "notes/a"), "alpha");
+    assert_eq!(env.id("fresh"), v["successor"]["id"].as_str().unwrap());
+    // N is sealed in place, naming its successor.
+    let out = env
+        .cmd()
+        .args(["context", "add", "n", "notes/x"])
+        .write_stdin("x")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert_eq!(parse(&out)["superseded_by"], "fresh");
+    refusal(
+        &env.replace(&["fresh", "--as", "fresh"]),
+        "replace_name_taken",
+        2,
+    );
+
+    // --restart: the successor starts at the first state.
+    let env = Env::new();
+    env.init("r");
+    env.advance("r");
+    env.add("r", "notes/a", "alpha");
+    let d = env.judgment("r", "kept");
+    let old_id = env.id("r");
+    let old_log = std::fs::read(env.log("r")).unwrap();
+    let v = env.replaced(&["r", "--restart"]);
+    assert_eq!(v["restart"], true);
+    assert_eq!(env.state("r"), "start");
+    assert_eq!(env.get("r", "notes/a"), "alpha");
+    assert!(env
+        .listed("r")
+        .iter()
+        .any(|e| e["id"] == d.as_str() && e["status"] == "in-effect"));
+    let archive = env.dir("r").join("archive").join(&old_id);
+    assert_eq!(
+        std::fs::read(archive.join("koto-r.state.jsonl")).unwrap(),
+        old_log
+    );
+    assert!(archive.join("template.json").exists());
+    let absorbed = env
+        .events("r")
+        .into_iter()
+        .find(|e| e["type"] == "session_absorbed")
+        .unwrap();
+    assert_eq!(absorbed["payload"]["restart"], true, "{absorbed:#}");
+    assert_eq!(
+        absorbed["payload"]["archived_log"],
+        format!("archive/{old_id}/koto-r.state.jsonl")
+    );
+    env.advance("r");
+    assert_eq!(env.state("r"), "middle");
+
+    // --restart --template PATH starts at that template's first state.
+    let other = env.root.join("other.md");
+    std::fs::write(&other, OTHER).unwrap();
+    let v = env.replaced(&["r", "--restart", "--template", other.to_str().unwrap()]);
+    assert_eq!(v["restart"], true);
+    assert_eq!(env.state("r"), "first");
+    assert_eq!(env.get("r", "notes/a"), "alpha");
+}
+
+#[test]
+fn a_kill_during_the_copy_leaves_the_source_and_one_after_the_seal_is_finished_by_a_rerun() {
+    let env = Env::new();
+    env.init("n");
+    env.add("n", "notes/a", "alpha");
+    env.add("n", "notes/b", "beta");
+    let id = env.id("n");
+    let out = env
+        .cmd()
+        .args(["session", "replace", "n"])
+        .env("KOTO_TEST_REPLACE_FAULT", "during-copy")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    assert_eq!(env.id("n"), id);
+    env.add("n", "notes/c", "gamma");
+    env.advance("n");
+    assert_eq!(env.state("n"), "middle");
+
+    // The next run sweeps the dead attempt and replaces.
+    let v = env.replaced(&["n"]);
+    assert_eq!(v["swept"], 1, "{v:#}");
+    assert_eq!(env.get("n", "notes/c"), "gamma");
+
+    for point in ["after-fence", "after-seal", "after-exchange"] {
+        let env = Env::new();
+        env.init("n");
+        env.add("n", "notes/a", "alpha");
+        let out = env
+            .cmd()
+            .args(["session", "replace", "n"])
+            .env("KOTO_TEST_REPLACE_FAULT", point)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(86), "{point}: {}", text(&out));
+        let v = env.replaced(&["n"]);
+        assert_eq!(v["resumed"], true, "{point}: {v:#}");
+        assert_eq!(env.get("n", "notes/a"), "alpha");
+        assert_eq!(env.header("n")["schema_version"], 1, "{point}");
+        assert!(env.dir("n_r1").is_dir(), "{point}");
+        // The sealed source carries the packs marker whatever point the
+        // first run died at, so decision verbs on it are stopped.
+        assert!(
+            env.dir("n_r1").join("ctx/koto/packs/replaced").is_file(),
+            "{point}: the sealed source has no packs marker"
+        );
+        let staged: Vec<_> = std::fs::read_dir(env.koto_home.join("sessions"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".replace-n-"))
+            .collect();
+        assert!(staged.is_empty(), "{point}: staging left behind");
+        env.advance("n");
+    }
+}
+
+#[test]
+fn two_replaces_of_one_name_one_waits_and_refuses_busy_or_names_the_winner() {
+    // The loser waits on the per-name lock past --wait.
+    let env = Env::new();
+    env.init("n");
+    let pause = env.root.join("pause-a");
+    let mut a = env.std_cmd();
+    a.args(["session", "replace", "n"])
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("locked:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let a = a.spawn().unwrap();
+    wait_for(&pause);
+    refusal(&env.replace(&["n", "--wait", "1"]), "session_busy", 1);
+    std::fs::remove_file(&pause).unwrap();
+    let a = a.wait_with_output().unwrap();
+    assert_eq!(a.status.code(), Some(0), "{}", text(&a));
+
+    // The loser read the same cut before the winner sealed it: it exits 0
+    // naming the winner.
+    let env = Env::new();
+    env.init("n");
+    let pause = env.root.join("pause-b");
+    let mut b = env.std_cmd();
+    b.args(["session", "replace", "n"])
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("cut:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let b = b.spawn().unwrap();
+    wait_for(&pause);
+    let won = env.replaced(&["n"]);
+    std::fs::remove_file(&pause).unwrap();
+    let b = b.wait_with_output().unwrap();
+    assert_eq!(b.status.code(), Some(0), "{}", text(&b));
+    let v = parse(&b);
+    assert_eq!(v["winner"]["id"], won["successor"]["id"], "{v:#}");
+    assert!(!env.dir("n_r2").exists(), "the loser replaced again");
+}

@@ -1131,7 +1131,7 @@ koto session chain <name> [--json]
 
 The walk goes backward through each member's continues link and forward through each member's supersede records: the `koto/superseded-by` marker, or the `session_superseded` fence in the member's log when the marker is gone. A member with neither is followed forward through the pointer its successor left beside it, `ctx/koto/continued-by/<prefix>/<successor>`, which koto writes under the local backend when a session is started with `--continues`. The hop counts only when the pointer's id is the successor's own id and the successor's continues link records this member's id. It reads only the chain's own members under the local sessions directory, and the store's `.continued-by-since` stamp once. It never lists the directory and writes nothing, so its cost grows with the chain and not with the store. It builds no backend, so it never migrates or renames anything in the store. It reads this host's local store only: under the cloud backend that is this host's local mirror, the directory `koto session dir --json` reports as `sessions`, and it doesn't ask the bucket.
 
-`--json` prints `{"v": 1, "store": "local", "stretches": [...]}`. Each stretch has `complete`, `stop` and `members`, and each member has `name`, `session_id`, `joined_by` (`supersede`, `continues`, or `null` for the oldest) and `newest`. Text prints one line per member (name, join, `newest` on the last) and a `stop:` line when the stretch has one.
+`--json` prints `{"v": 1, "store": "local", "stretches": [...]}`. Each stretch has `complete`, `stop` and `members`, and each member has `name`, `session_id`, `joined_by` (`supersede`, `continues`, `replace`, or `null` for the oldest) and `newest`. A member read from the header's absorbed list (an earlier session a `koto session replace` took over, listed whether or not it still exists) also has `held_by` when an agent session's anchor held it, and `from` and `until`: when it was created and when its package was cut. Text prints one line per member (name, join, `newest` on the last) and a `stop:` line when the stretch has one.
 
 `stop` says why a stretch isn't known to be complete, and `complete` is `false` whenever it is set:
 
@@ -1256,6 +1256,39 @@ The command reads the store directly and writes nothing: this host's sessions di
 | 4 | No anchor was opened for `<id>` |
 
 Every refusal prints nothing on stdout and one JSON object on stderr, `{"error": "...", "command": "session workflows"}`, with `"unknown": ["<id>"]` added for exit 4. That differs from the older `koto session` reads such as `session origin`, which print their refusals on stdout. A workflow that can't be read never fails the command; its entry says what's missing.
+
+#### session replace
+
+Replaces a session with a successor that carries its work. The successor takes the session's name and a new session id; the old session is sealed and kept beside it as `<name>_r<k>`, the lowest `k` free.
+
+```bash
+koto session replace OLD [--as NEW] [--restart [--template PATH]]
+    [--expect-state STATE] [--execution-dir DIR] [--wait SECS]
+```
+
+OLD must stand alone. Before writing anything the command looks for every tie and refuses with all of them at once, as `replace_not_alone` (exit 2) with a `ties` array, one `{kind, session?, detail}` per tie:
+
+- `child`: a session below OLD is running, or waits to promote its result to a request leg;
+- `dispatched`: a session OLD dispatched is still running;
+- `parent`: OLD is itself a child;
+- `request_leg`: OLD is bound to a request leg that is still open, or opened a request that is still open;
+- `question`: OLD raised an open question or holds something of one, or an open question waits on it;
+- `waiter`: OLD has a wait in effect, or another session's wait in effect names it;
+- `background`: a background run is in flight or never settled, or OLD is queued on a pool.
+
+The successor gets OLD's context keys, each checked against the last `context_added` the log holds for it (a key the log cleared isn't carried), OLD's decisions, and a copy of every entry another session recorded aimed at OLD's ids, under `ctx/koto/copies/<recorder id>/`. Host-local keys, continues and closes links, anchor keys and the supersede-carry marker stay behind. Its header lists OLD in `absorbed`, after whatever OLD had absorbed itself, with `from` and `until` times, the `through_seq` of the cut, the holder at the cut, who ran the replace and the package digest; `koto session chain` lists those ids in order, and every earlier session's decisions and answers read in the successor with the earlier sessions gone. The successor runs in the current directory, or `--execution-dir DIR`.
+
+Without `--restart` the successor's log is OLD's events followed by a `session_absorbed` event, so `koto next` continues from the same state. With `--restart` it starts fresh at the template's first state, or at `--template PATH`'s, with OLD's variables; OLD's whole log and compiled template are kept under `archive/<old id>/` and named on the `session_absorbed` event. `--as NEW` puts the successor at NEW instead and leaves OLD sealed under its own name.
+
+The copy is built in `.replace-<name>-<id>/` beside the store's sessions and checked part by part against its index. Only then does the command take OLD's tick lock, state lock and context-manifest lock, waiting up to `--wait` seconds (default 10), check that OLD's log is still exactly the copied one, and seal it with a `session_superseded` event marked `replaced: true`. From then on every write to the sealed session is refused with `session_superseded` naming the successor, and a writer that was queued on one of its locks is refused rather than writing into the successor. The successor is swapped into the name in one step, so the name never goes missing. A kill before the seal leaves OLD as it was, and the next run removes the dead copy (`swept`); a kill after it leaves an attempt the next `koto session replace OLD` finishes, reporting `resumed: true`. Two replaces of one name on one host run one at a time: the second waits up to `--wait` and refuses `session_busy`, or, when the first replaced the same point of the log it read, exits 0 with `winner` naming the successor.
+
+stderr shows one line per stage, `koto session replace: <stage> <n>/7` (`checking`, `sweeping`, `copying`, `verifying`, `sealing`, `carrying`, `releasing`), then `koto session replace: successor <name> <id> at local:<name>`. stdout prints:
+
+```json
+{"replaced":true,"successor":{"name":"n","id":"...","place":{"prefix":"local","name":"n"}},"source":{"name":"n","id":"...","sealed_at":"n_r1"},"restart":false,"template":"unchanged","resumed":false,"swept":0}
+```
+
+A refusal prints `{"error":{"code","message","sealed","stage",...},"command":"session replace"}`, with `successor`, `next` or `ties` where they apply; [the error-code reference](../reference/error-codes.md#session-replace) lists the codes. This build replaces sessions on the local backend only: under the cloud backend, and with `--from` or `--trust-template`, it refuses `replace_unsupported`.
 
 #### session update
 

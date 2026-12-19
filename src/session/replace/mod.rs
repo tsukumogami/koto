@@ -1,0 +1,340 @@
+//! `koto session replace` (DESIGN-session-replace.md): copy a session into
+//! a successor with a fresh session id, check the copy against a package
+//! index, seal the source with a `replaced` fence and hand the name to the
+//! successor.
+//!
+//! [`package`] cuts and checks the package; [`local`] places it on the
+//! local backend, seals the source under its locks and swaps the successor
+//! into the source's directory. The ties that keep a session from standing
+//! alone are found by the command (`src/cli/session_replace.rs`), which
+//! reads the other sessions of the store to find them.
+
+pub mod local;
+pub mod package;
+
+use std::path::PathBuf;
+
+/// The test fault seam: under a debug build, set to a point name the run
+/// stops dead at that point with exit 86, as a kill would leave it. The
+/// points are `during-copy` (part of the successor written, nothing
+/// sealed), `after-fence` (the fence appended, the packs marker not yet
+/// written), `after-seal` (the source sealed and marked, nothing swapped) and
+/// `after-exchange` (the successor at the name, the sealed source not yet
+/// moved aside).
+pub const FAULT_ENV: &str = "KOTO_TEST_REPLACE_FAULT";
+
+/// The test pause seam: under a debug build, `<point>:<file>` makes the run
+/// write `<file>` on reaching `<point>` and wait while it exists (at most 60
+/// seconds), so a test can overlap a second command with it. The points
+/// are `cut` (the source read, no lock taken) and `locked` (the source's
+/// locks held, nothing sealed).
+pub const PAUSE_ENV: &str = "KOTO_TEST_REPLACE_PAUSE";
+
+/// Stop dead at `point` when [`FAULT_ENV`] names it (debug builds only).
+pub(crate) fn fault(point: &str) {
+    if cfg!(debug_assertions) && std::env::var(FAULT_ENV).ok().as_deref() == Some(point) {
+        crate::exit::crash(86);
+    }
+}
+
+/// Pause at `point` when [`PAUSE_ENV`] names it (debug builds only).
+pub(crate) fn pause(point: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(spec) = std::env::var(PAUSE_ENV) else {
+        return;
+    };
+    let Some((at, file)) = spec.split_once(':') else {
+        return;
+    };
+    if at != point {
+        return;
+    }
+    let file = PathBuf::from(file);
+    if std::fs::write(&file, point).is_err() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    while file.exists() && started.elapsed() < std::time::Duration::from_secs(60) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The stages a replace reports on stderr, in order.
+pub const STAGES: [&str; 7] = [
+    "checking",
+    "sweeping",
+    "copying",
+    "verifying",
+    "sealing",
+    "carrying",
+    "releasing",
+];
+
+/// Print `koto session replace: <stage> <n>/<total>` on stderr.
+pub(crate) fn progress(stage: &str) {
+    let n = STAGES.iter().position(|s| *s == stage).map_or(0, |i| i + 1);
+    eprintln!("koto session replace: {stage} {n}/{}", STAGES.len());
+}
+
+/// A replace refusal's code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceErrorCode {
+    NotAlone,
+    SourceSealed,
+    SourceSuperseded,
+    SourceMigrated,
+    SourceIsAnchor,
+    NameTaken,
+    StaleState,
+    SessionBusy,
+    /// A part couldn't be read, or doesn't match the log. Exit 3: the
+    /// object is corrupt or missing, and a retry alone won't clear it.
+    Unreadable,
+    /// A flag or backend this build's replace doesn't take.
+    Unsupported,
+    /// No session has the name.
+    NotFound,
+    /// The filesystem refused a step after the checks passed.
+    Failed,
+}
+
+impl ReplaceErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAlone => "replace_not_alone",
+            Self::SourceSealed => "replace_source_sealed",
+            Self::SourceSuperseded => "replace_source_superseded",
+            Self::SourceMigrated => "replace_source_migrated",
+            Self::SourceIsAnchor => "replace_source_is_anchor",
+            Self::NameTaken => "replace_name_taken",
+            Self::StaleState => "stale_state",
+            Self::SessionBusy => "session_busy",
+            Self::Unreadable => "replace_unreadable",
+            Self::Unsupported => "replace_unsupported",
+            Self::NotFound => "session_not_found",
+            Self::Failed => "persistence_error",
+        }
+    }
+
+    /// 2 for a refusal the caller acts on, 1 for a busy session a retry
+    /// can clear, 3 for a corrupt or missing part or a failed write.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::SessionBusy => 1,
+            Self::Unreadable | Self::Failed => 3,
+            _ => 2,
+        }
+    }
+}
+
+/// Why a replace refused, and how far it got.
+#[derive(Debug, Clone)]
+pub struct ReplaceError {
+    pub code: ReplaceErrorCode,
+    pub message: String,
+    /// Whether the source was sealed before the refusal.
+    pub sealed: bool,
+    /// The stage the refusal came from.
+    pub stage: &'static str,
+    /// The session holding the name now, for `replace_source_sealed`.
+    pub successor: Option<String>,
+    /// What to run next, when there is one thing to run.
+    pub next: Option<String>,
+    /// Every tie, for `replace_not_alone`.
+    pub ties: Vec<serde_json::Value>,
+}
+
+impl ReplaceError {
+    pub fn new(code: ReplaceErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            sealed: false,
+            stage: "checking",
+            successor: None,
+            next: None,
+            ties: Vec::new(),
+        }
+    }
+
+    pub fn stage(mut self, stage: &'static str) -> Self {
+        self.stage = stage;
+        self
+    }
+
+    pub fn sealed(mut self) -> Self {
+        self.sealed = true;
+        self
+    }
+
+    pub fn successor(mut self, name: impl Into<String>) -> Self {
+        self.successor = Some(name.into());
+        self
+    }
+
+    pub fn next(mut self, next: impl Into<String>) -> Self {
+        self.next = Some(next.into());
+        self
+    }
+
+    pub fn failed(stage: &'static str, sealed: bool, message: impl Into<String>) -> Self {
+        let mut e = Self::new(ReplaceErrorCode::Failed, message).stage(stage);
+        e.sealed = sealed;
+        e
+    }
+
+    /// The refusal object the command prints.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut error = serde_json::json!({
+            "code": self.code.as_str(),
+            "message": self.message,
+            "sealed": self.sealed,
+            "stage": self.stage,
+        });
+        if let Some(s) = &self.successor {
+            error["successor"] = s.clone().into();
+        }
+        if let Some(n) = &self.next {
+            error["next"] = n.clone().into();
+        }
+        if !self.ties.is_empty() {
+            error["ties"] = serde_json::Value::Array(self.ties.clone());
+        }
+        serde_json::json!({ "error": error, "command": "session replace" })
+    }
+}
+
+impl std::fmt::Display for ReplaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.message)
+    }
+}
+
+impl std::error::Error for ReplaceError {}
+
+/// What the caller asked for.
+#[derive(Debug, Clone)]
+pub struct ReplaceRequest {
+    /// The session to replace.
+    pub name: String,
+    /// The name the successor takes; the source's own when `None`.
+    pub as_name: Option<String>,
+    pub restart: bool,
+    /// The template a restart starts from; the source's when `None`.
+    pub template: Option<PathBuf>,
+    pub expect_state: Option<String>,
+    /// The successor's execution directory.
+    pub execution_dir: PathBuf,
+    /// How long to wait for the source's tick lock and the per-name lock.
+    pub wait: std::time::Duration,
+}
+
+impl ReplaceRequest {
+    /// The name the successor takes.
+    pub fn target(&self) -> &str {
+        self.as_name.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// What a replace did.
+#[derive(Debug, Clone)]
+pub struct ReplaceOutcome {
+    pub successor_name: String,
+    pub successor_id: String,
+    pub place: serde_json::Value,
+    pub source_name: String,
+    pub source_id: String,
+    /// Where the sealed source now sits.
+    pub sealed_at: String,
+    pub restart: bool,
+    /// The template the successor runs under: `unchanged`, or the path a
+    /// restart compiled.
+    pub template: String,
+    /// Whether this run finished an earlier run's replace.
+    pub resumed: bool,
+    /// How many dead attempts this run removed.
+    pub swept: usize,
+    /// Set when another run already replaced the same cut: this run wrote
+    /// nothing and names that run's successor.
+    pub winner: bool,
+}
+
+impl ReplaceOutcome {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut out = serde_json::json!({
+            "replaced": true,
+            "successor": {
+                "name": self.successor_name,
+                "id": self.successor_id,
+                "place": self.place,
+            },
+            "source": {
+                "name": self.source_name,
+                "id": self.source_id,
+                "sealed_at": self.sealed_at,
+            },
+            "restart": self.restart,
+            "template": self.template,
+            "resumed": self.resumed,
+            "swept": self.swept,
+        });
+        if self.winner {
+            out["winner"] = serde_json::json!({
+                "name": self.successor_name,
+                "id": self.successor_id,
+            });
+        }
+        out
+    }
+}
+
+/// A fresh random session id (UUID v4) from the system's random source.
+/// Refuses rather than fall back: a successor's id must never repeat one
+/// the store has held.
+pub fn mint_session_id() -> Result<String, ReplaceError> {
+    use std::io::Read as _;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| {
+            ReplaceError::failed(
+                "checking",
+                false,
+                format!("no random source to mint the successor's session id: {e}"),
+            )
+        })?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_minted_id_is_a_v4_uuid_and_differs_each_time() {
+        let a = mint_session_id().unwrap();
+        let b = mint_session_id().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+        assert_eq!(&a[14..15], "4");
+    }
+
+    #[test]
+    fn exit_codes_follow_the_cause() {
+        assert_eq!(ReplaceErrorCode::NotAlone.exit_code(), 2);
+        assert_eq!(ReplaceErrorCode::SessionBusy.exit_code(), 1);
+        assert_eq!(ReplaceErrorCode::Unreadable.exit_code(), 3);
+    }
+}
