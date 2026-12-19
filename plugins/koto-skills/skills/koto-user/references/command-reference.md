@@ -1130,7 +1130,7 @@ koto used to namespace sessions by repository (`~/.koto/sessions/<repo-id>/<name
 ## koto session update
 
 ```
-koto session update <name> [--intent <text>] [--execution-dir <dir>] [--refresh-environment]
+koto session update <name> [--intent <text>] [--execution-dir <dir> [--children]] [--refresh-environment]
 ```
 
 Changes a session's settings. Give at least one flag; with none, clap refuses the command, exit 2. `--intent` appends an `intent_updated` event (see "Updating session intent" in the koto-user skill). `--execution-dir` sets the directory every tick runs its gates and actions in, the one `koto next` refuses from anywhere outside. Use it when a checkout genuinely moved, or was deleted and recreated elsewhere. It runs from any directory, and the old directory needn't exist.
@@ -1146,14 +1146,16 @@ Changes a session's settings. Give at least one flag; with none, clap refuses th
 | `execution_dir.from` | The directory the session ran in before. `null` when it recorded none. |
 | `execution_dir.to` | The canonical absolute directory the session runs in now. |
 | `execution_dir.changed` | `false` when the session already had that directory — an idempotent success that appends nothing. |
+| `execution_dir.left` | The live children (not terminal) whose directory isn't the new one, sorted: the ones left running where they were. Empty when there are none, and always empty with `--children`. |
+| `execution_dir.children` | Present only with `--children`: each child it changed, `{"name", "from", "to", "changed"}`. |
 
-A real change appends an `execution_dir_changed` event before rewriting the header's `execution_dir`, so the log shows every directory the session has run in. It's a setting, not a move: the session keeps its id, its name and its place in the bucket, and no later write from any directory is refused because the directory changed. `origin.anchor` stays as it was; it names where the session was created. It works on any session, including one created by another session; changing a child's directory doesn't change its parent's.
+A real change appends an `execution_dir_changed` event before rewriting the header's `execution_dir`, so the log shows every directory the session has run in. It's a setting, not a move: the session keeps its id, its name and its place in the bucket, and no later write from any directory is refused because the directory changed. `origin.anchor` stays as it was; it names where the session was created. It works on any session, including one created by another session; changing a child's directory doesn't change its parent's. Changing a parent's leaves its children where they were unless you pass `--children`, which changes each live direct child's too, each with its own event; grandchildren and terminal children are left alone. `--children` needs `--execution-dir` (exit 2 otherwise), and a carried child's `background: true` run in flight refuses the whole update with nothing written.
 
 The target is canonicalized before it is recorded, so what lands on the header is the form the per-tick check compares against. An `--execution-dir` that names nothing, or names a file, is refused and nothing is written. So is an unknown session name. These refusals go to stderr with exit 1, not to a JSON error envelope.
 
 A `background: true` run of the session still in flight refuses the change on stdout, `{"error": {"code": "background_run_in_flight", "message", "run_id"}, "command": "session update"}`, exit 2; keep ticking until the run's result lands, or cancel it, then run the update again. A tick in progress is waited for, within the bound one tick waits for another; past it the update refuses with `concurrent_access`, exit 1, having written nothing.
 
-Under the cloud backend the header and the event go up to the session's own copy. A session an older koto created without recording its prefix has the prefix it lives under now recorded first, so the change can't move it; when koto can't locate that copy, the update refuses with `session_unlocated` (exit 2, error JSON on stdout) and writes nothing. A push the bucket doesn't confirm exits 3 with `push_owed`; the update finished on this host, so flush rather than run it again. Like other writing verbs it accepts `--offline` and `--allow-store-mismatch`.
+Under the cloud backend the header and the event go up to the session's own copy. A session an older koto created without recording its prefix has the prefix it lives under now recorded first, so the change can't move it; when koto can't locate that copy, the update refuses with `session_unlocated` (exit 2, error JSON on stdout) and writes nothing. When the new directory's bucket prefix isn't the session's own, the update writes a home pointer there (`<prefix>/<name>/koto/home`, listed in the header's `origin.pointers`), so a host with no copy of the session that runs from the new directory reads and writes it by name; `koto session cleanup` removes it. A push the bucket doesn't confirm exits 3 with `push_owed`; the update finished on this host, so flush rather than run it again. Like other writing verbs it accepts `--offline` and `--allow-store-mismatch`.
 
 Which refusal you are repairing matters. On the same host, `execution_anchor_unresolvable` leaves this update as the only way out short of restoring the tree. `execution_anchor_mismatch` on a checkout that did *not* move means you are simply standing in the wrong place — change directory instead, or you will point the session at the wrong tree.
 

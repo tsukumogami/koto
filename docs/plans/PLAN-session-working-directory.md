@@ -160,10 +160,10 @@ the session was created under.
 - [ ] `koto session cleanup NAME` removes the pointer under every prefix the
   header's `origin.pointers` names.
 - [ ] The lookup is one named function in the cloud backend, which takes a
-  session name and an optional expected session id and answers the home or
-  `Unlocated`. The recorded prefix wins, then a pointer under the caller's
-  prefix, then the candidates an unrecorded session is located among. The
-  replace-in-a-live-tree design's resolver calls it.
+  session name and answers its home, confirmed against the bucket without
+  pulling, or the refusal. The recorded prefix wins, then a pointer under the
+  caller's prefix, then the candidates an unrecorded session is located among.
+  The replace-in-a-live-tree design's resolver calls it.
 
 **Check**: Run `cargo test --test cloud_working_dir_test`: the two-host tests
 on one in-process S3 endpoint (status, context get, context add and
@@ -179,11 +179,45 @@ session, the forged pointer, the third directory, and cleanup) pass.
 
 ### Step 4: `session update --children` carries live children, and without it the output names them
 
-Without `--children` the output lists live children whose directory differs from the new one as `left`; with it each is updated with its own event.
+**Goal**: A parent whose directory changes no longer leaves its running
+children behind without a word: the update names them, and `--children`
+changes theirs too (koto#698).
+
+**Acceptance Criteria**:
+
+- [ ] A directory change of a parent with live (non-terminal) children whose
+  `execution_dir` differs from the new directory, run without `--children`,
+  changes only the parent and lists those children by name under
+  `execution_dir.left`. A child already in the new directory, and a terminal
+  child, isn't listed. With no such child, `left` is an empty array.
+- [ ] With `--children`, each such child gets its own `execution_dir_changed`
+  event and its header's `execution_dir` set to the new directory, on the
+  cloud backend with its own home pointer, and the output lists them under
+  `execution_dir.children`; `left` is empty. Terminal children are left as
+  they were.
+- [ ] Only direct children count: a live grandchild is neither changed nor
+  listed.
+- [ ] `--children` without `--execution-dir` is a usage error (exit 2) and
+  writes nothing.
+- [ ] A child with a `background: true` run in flight refuses the whole
+  update with `background_run_in_flight` before anything is written.
+
+**Check**: Run `cargo test --test session_update_children_test`: a parent with
+three children (one live in the old directory, one live already in the new
+directory, one terminal) and a live grandchild is updated with and without
+`--children` on the local backend, and the output, events and headers match
+each criterion. `cargo test --test cloud_working_dir_test` carries a child on
+the in-process S3 endpoint and finds it by name from a second host through its
+own pointer. `cargo test --test doc_names` passes.
+
+**Dependencies**: Step 3
+
+**Files**: `src/cli/mod.rs`, `src/cli/session.rs`,
+`tests/session_update_children_test.rs`, `tests/cloud_working_dir_test.rs`
 
 ## Implementation Sequence
 
 The steps run in order, each in its own pull request. Step 4 shares code with
-the parent-child list (`docs/designs/DESIGN-parent-child-list.md`); if that
-work lands first, step 4 reads the parent's list of children instead of the
-name-prefix walk.
+the parent-child list (`docs/designs/DESIGN-parent-child-list.md`); step 4
+finds a parent's children by listing the sessions whose header names it as
+parent, and if that work lands first it reads the parent's list instead.

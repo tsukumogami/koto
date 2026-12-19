@@ -670,6 +670,7 @@ pub(crate) fn origin_record(
     Some(crate::engine::types::SessionOrigin {
         anchor: anchor?.to_path_buf(),
         store: backend.store_identity()?,
+        pointers: Vec::new(),
     })
 }
 
