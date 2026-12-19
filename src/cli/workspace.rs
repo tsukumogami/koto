@@ -1207,6 +1207,9 @@ impl DescendantVisitor for Sweep<'_> {
         if !below_cleared || !is_terminal_session(backend, child) {
             return false;
         }
+        // A copy it owes is tried once more before anything asks whether it
+        // must stay.
+        crate::decisions::children::retry_before_removal(backend, child);
         // A later session continuing it has standing: kept, and, like a
         // pinned child, it keeps nothing above it.
         if let Some(kept) = relation_kept_child(backend, child) {
@@ -1253,8 +1256,8 @@ impl DescendantVisitor for Sweep<'_> {
 }
 
 /// The `kept_children` entry for a child `related` keeps: reason
-/// `relation`, or `orphaned_copy` when nothing continues it and only the
-/// copies the bucket check found keep it.
+/// `relation`, or `orphaned_copy` or `owed_copy` when nothing continues it
+/// and only the copies the bucket check found keep it.
 fn kept_by_verdict(child: &str, related: &hierarchy::RelationVerdict) -> KeptChild {
     use super::next_types::RetentionReason;
     KeptChild {
@@ -1262,7 +1265,7 @@ fn kept_by_verdict(child: &str, related: &hierarchy::RelationVerdict) -> KeptChi
         reason: if related.kept_by_relation() {
             "relation"
         } else {
-            RetentionReason::OrphanedCopy.as_str()
+            RetentionReason::for_copies(&related.copies).as_str()
         },
         detail: hierarchy::relation_text(related).join("; "),
         pin: hierarchy::relation_json(related),
@@ -1434,9 +1437,10 @@ fn children_linked_to(
 /// holds a person's answer that reads verified here: reason
 /// `person_answer`, with the identities of the questions answered; or
 /// because it holds the only copies of a removed child's undecided items:
-/// reason `orphaned_copy`, with those items. `None` for a child holding
-/// none of them, at the cost of a read of its own decisions and a look for
-/// the copies' directory.
+/// reason `orphaned_copy`, with those items; or because it still owes a
+/// copy: reason `owed_copy`, with the command that delivers it. `None` for a
+/// child holding none of them, at the cost of a read of its own decisions
+/// and a look for the copies' directory and for what it owes.
 fn question_kept_child(backend: &dyn SessionBackend, child: &str) -> Option<KeptChild> {
     use super::next_types::RetentionReason;
     use crate::decisions::questions::{sweep_hold, TickHold};
@@ -1478,7 +1482,7 @@ fn question_kept_child(backend: &dyn SessionBackend, child: &str) -> Option<Kept
                 held.text(),
                 held.until()
             );
-            (RetentionReason::OrphanedCopy, detail)
+            (RetentionReason::for_copies(&held), detail)
         }
     };
     Some(KeptChild {
@@ -2002,6 +2006,57 @@ mod tests {
             .unwrap();
         sweep_if_parent(&backend, &backend.inner, "leaf", &leaf_template());
         assert_eq!(backend.lists.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The sweep tries a copy a child owes once more before it judges the
+    /// child: delivered, the child goes; still refused, the copy keeps it.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_delivers_an_owed_copy_and_keeps_the_child_only_while_it_is_refused() {
+        use crate::decisions::children::tests::{is_root, Tree};
+        use std::os::unix::fs::PermissionsExt;
+        if is_root() {
+            return;
+        }
+        let t = Tree::new();
+        t.anchor("parent", None);
+        let sid = t.anchor("child", Some("parent"));
+        let takes = |mode| {
+            let ctx = t.ctx("parent");
+            std::fs::create_dir_all(&ctx).unwrap();
+            std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        takes(0o500);
+        let id = t.write("child", "settle").unwrap().id;
+        let cancelled = EventPayload::WorkflowCancelled {
+            state: "work".to_string(),
+            reason: "done".to_string(),
+            replaced_by: None,
+            replaced_by_session_id: None,
+        };
+        t.backend
+            .append_event("child", &cancelled, "2026-12-01T00:00:01Z")
+            .unwrap();
+        let leave = || {
+            let mut sweep = Sweep {
+                backend: &t.backend,
+                context_store: &t.backend,
+                pinned: Vec::new(),
+            };
+            assert!(sweep.leave("child", true));
+            sweep.pinned
+        };
+
+        let kept = leave();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].reason, "owed_copy", "{}", kept[0].detail);
+        assert!(kept[0].detail.contains(&id), "{}", kept[0].detail);
+        assert!(t.backend.exists("child"));
+
+        takes(0o700);
+        assert!(leave().is_empty());
+        assert!(!t.backend.exists("child"));
+        assert!(t.copy_path("parent", "child", &sid, &id).exists());
     }
 
     /// Prune removes descendants in reverse, deepest first, which is only

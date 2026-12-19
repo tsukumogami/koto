@@ -1039,6 +1039,275 @@ impl Env {
     }
 }
 
+// ===== A copy still owed, every place that keeps a session =====
+
+impl Env {
+    /// Raise a question in `raiser` to `cp` with a writer that stops before
+    /// it puts the copy, so the copy stays owed; its identity.
+    fn raise_owed(&self, raiser: &str) -> String {
+        let before = self.spooled(raiser);
+        let out = self.run_env(
+            &[("KOTO_TEST_DECISION_FAULT", "after-publish")],
+            &[
+                "decisions",
+                "record",
+                raiser,
+                "--kind",
+                "escalate",
+                "--outcome",
+                "escalated",
+                "--subject",
+                "question=q1",
+                "--subject",
+                "text=what about q1?",
+                "--subject",
+                "recipient=session:cp",
+                "--by",
+                "session",
+            ],
+        );
+        assert_ne!(out.code, 0, "the fault stops the writer");
+        let mut after = self.spooled(raiser);
+        after.retain(|id| !before.contains(id));
+        assert_eq!(after.len(), 1, "{}", out.stderr);
+        format!("{}/{}", self.session_id(raiser), after[0])
+    }
+
+    /// Dismiss in `recorder` the question a running child raised.
+    fn dismiss_running(&self, identity: &str, recorder: &str) {
+        self.ok(&[
+            "decisions",
+            "dismiss",
+            identity,
+            "--in",
+            recorder,
+            "--by",
+            "session",
+            "--disposition",
+            "obsolete",
+            "--reason",
+            "gone stale",
+            "--owner-ended",
+        ]);
+    }
+
+    /// Make `name` refuse any copy (`open` false), or take them again.
+    fn takes_copies(&self, name: &str, open: bool) {
+        let area = self.sessions().join(name).join("ctx/koto/children");
+        std::fs::create_dir_all(&area).unwrap();
+        let mode = if open { 0o700 } else { 0o500 };
+        std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The command a session under the workspace is told to deliver with.
+    fn ensure_command(&self) -> String {
+        format!("koto session ensure {}", self.ws().to_str().unwrap())
+    }
+}
+
+/// `cpw`, finished, owing `cp` the copy of a question `cp` has dismissed,
+/// so nothing but the owed copy can keep it; `cp` refuses copies. The
+/// copy's identity and the terminal tick's answer.
+fn finished_owing(env: &Env) -> (String, Value) {
+    env.init("cp");
+    env.child("cp", "cpw");
+    let identity = env.raise_owed("cpw");
+    env.dismiss_running(&identity, "cp");
+    env.takes_copies("cp", false);
+    let tick = env
+        .ok(&["next", "cpw", "--with-data", r#"{"go":"go"}"#])
+        .json();
+    (identity, tick)
+}
+
+/// Which of the places that keep a session keep `cpw` for what it owes:
+/// the copies each names, and whether it names the unchecked mark.
+fn owing_at_every_site(env: &Env) -> BTreeMap<&'static str, (Vec<String>, bool)> {
+    use koto::decisions::questions::{orphans, sweep_hold, tick_hold, TickHold};
+    let backend = koto::session::Backend::Local(koto::session::local::LocalBackend::with_base_dir(
+        env.sessions(),
+    ));
+    let owed = |hold: Option<TickHold>| match hold {
+        Some(TickHold::Copies(held)) => (held.owed.copies, held.owed.unchecked),
+        None => (Vec::new(), false),
+        Some(other) => panic!("held for something else: {other:?}"),
+    };
+    let removal = orphans(&backend, "cpw").copies.owed;
+    let report = env.ok(&["session", "hierarchy", "cpw", "--json"]).json();
+    let judged = report["keepers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|k| k["name"] == "cpw")
+        .map(|k| {
+            let copies = k["owed_copies"].as_array().cloned().unwrap_or_default();
+            let copies = copies.iter().map(|c| c.as_str().unwrap().to_string());
+            (copies.collect(), k["copies_unchecked"] == true)
+        })
+        .unwrap_or_default();
+    let (_, line) = env.answer(&["--owner-ended"]);
+    let sid = env.session_id("cpw");
+    let spooled = env.spooled("cpw").into_iter();
+    let needed = spooled
+        .filter(|id| line.contains(id.as_str()))
+        .map(|id| format!("{sid}/{id}"))
+        .collect();
+    BTreeMap::from([
+        ("judge", judged),
+        ("tick", owed(tick_hold(&backend, "cpw"))),
+        ("sweep", owed(sweep_hold(&backend, "cpw"))),
+        ("cleanup", (removal.copies, removal.unchecked)),
+        ("needed", (needed, line.contains(".copies-unchecked"))),
+    ])
+}
+
+fn owing_everywhere(
+    copies: &[&str],
+    unchecked: bool,
+) -> BTreeMap<&'static str, (Vec<String>, bool)> {
+    let copies: Vec<String> = copies.iter().map(|c| c.to_string()).collect();
+    ["judge", "tick", "sweep", "cleanup", "needed"]
+        .into_iter()
+        .map(|site| (site, (copies.clone(), unchecked)))
+        .collect()
+}
+
+/// A copy that fails its one retry at the terminal tick keeps the session
+/// at every place, each naming the copy and the command that delivers it;
+/// once `ensure` delivers it, every one releases the session.
+#[test]
+fn an_owed_copy_keeps_its_session_at_every_site_until_ensure_delivers_it() {
+    if nix_is_root() {
+        return;
+    }
+    let env = Env::new();
+    let (identity, tick) = finished_owing(&env);
+    let id = identity.as_str();
+    let command = env.ensure_command();
+    assert_eq!(
+        tick["retention"],
+        serde_json::json!({
+            "retained": true, "reason": "owed_copy", "owed_copies": [id],
+            "ensure_command": command,
+        }),
+        "{tick}"
+    );
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[id], false));
+
+    let out = env.run(&["session", "cleanup", "cpw"]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let err = &out.json()["error"];
+    assert_eq!(err["code"], "holds_question", "{err}");
+    assert_eq!(err["owed_copies"], serde_json::json!([id]), "{err}");
+    assert_eq!(err["ensure_command"], command.as_str(), "{err}");
+    let message = err["message"].as_str().unwrap();
+    let deliver = message.find(&command).expect(message);
+    let force = message.find("--force").expect(message);
+    assert!(message.contains(id) && deliver < force, "{message}");
+
+    let template = env.root.join("work.md");
+    let out = env.run(&[
+        "init",
+        "cpw",
+        "--template",
+        template.to_str().unwrap(),
+        "--replace-terminal",
+    ]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["owed_copies"], serde_json::json!([id]));
+    assert!(env.sessions().join("cpw").exists());
+
+    env.takes_copies("cp", true);
+    assert_eq!(env.ensure(&[]).code, 0);
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
+    env.ok(&["session", "cleanup", "cpw"]);
+    assert!(!env.sessions().join("cpw").exists());
+}
+
+/// The mark of copies never checked keeps the session at the same places
+/// until a run of `ensure` has checked them.
+#[test]
+fn copies_never_checked_keep_their_session_at_every_site_until_ensure_checks_them() {
+    let env = Env::new();
+    env.init("cp");
+    env.child("cp", "cpw");
+    env.ok(&[
+        "next",
+        "cpw",
+        "--with-data",
+        r#"{"go":"go"}"#,
+        "--no-cleanup",
+    ]);
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
+    std::fs::write(env.sessions().join("cpw/.copies-unchecked"), b"").unwrap();
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], true));
+    let out = env.run(&["session", "cleanup", "cpw"]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let err = &out.json()["error"];
+    assert_eq!(err["copies_unchecked"], true, "{err}");
+    assert_eq!(
+        err["ensure_command"],
+        env.ensure_command().as_str(),
+        "{err}"
+    );
+
+    assert_eq!(env.ensure(&[]).code, 0);
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
+    env.ok(&["session", "cleanup", "cpw"]);
+}
+
+/// The terminal tick delivers an owed copy itself, so one put that never
+/// happened doesn't hold the finished session.
+#[test]
+fn the_terminal_tick_delivers_an_owed_copy_and_lets_the_session_go() {
+    let env = Env::new();
+    env.init("cp");
+    env.child("cp", "cpw");
+    let identity = env.raise_owed("cpw");
+    env.dismiss_running(&identity, "cp");
+    let tick = env
+        .ok(&["next", "cpw", "--with-data", r#"{"go":"go"}"#])
+        .json();
+    assert_ne!(tick["retention"]["reason"], "owed_copy", "{tick}");
+    assert!(env.spooled("cpw").is_empty(), "{tick}");
+    assert!(copy_in(&env, "cp", &identity), "the copy never arrived");
+    assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
+    env.ok(&["session", "cleanup", "cpw"]);
+}
+
+/// `--force` still removes a session that owes a copy, and warns that the
+/// copy wasn't delivered.
+#[test]
+fn an_owed_copy_goes_with_force() {
+    if nix_is_root() {
+        return;
+    }
+    let env = Env::new();
+    let (identity, _) = finished_owing(&env);
+    let out = env.ok(&["session", "cleanup", "cpw", "--force"]);
+    assert!(
+        out.stderr.contains(&identity) && out.stderr.contains("nothing was delivered"),
+        "{}",
+        out.stderr
+    );
+    assert!(!env.sessions().join("cpw").exists());
+}
+
+/// Whether `holder`'s reserved area holds the copy of `identity`.
+fn copy_in(env: &Env, holder: &str, identity: &str) -> bool {
+    let mut dirs = vec![env.sessions().join(holder).join("ctx/koto/children")];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                dirs.push(e.path());
+            } else if e.path().ends_with(identity) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A record whose writer stopped after publishing it, before its copy was
 /// put, leaves the copy owed and the path needed. `ensure` puts it and
 /// clears the spool, `needed` then names only the open question, and a
@@ -1072,7 +1341,6 @@ fn ensure_pays_a_copy_a_stopped_writer_left_owed() {
     let stopped = env.run_env(&fault, &args);
     assert_ne!(stopped.code, 0, "the fault stops the writer");
     assert_eq!(env.spooled("cpw").len(), 1, "{}", stopped.stderr);
-    env.finish("cpw");
     // The open question, and the copy still owed for it.
     let (code, line) = env.answer(&[]);
     assert_eq!(code, 1, "{line}");

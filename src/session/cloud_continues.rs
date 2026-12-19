@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::{is_not_found, listing_error, without_url_userinfo, CloudBackend, MIGRATED_MARKER};
 use crate::decisions::children::orphaned::{HeldCopies, OrphanedCopies};
+use crate::decisions::children::owed;
 use crate::session::continues_bucket::{
     self, in_backref_area, is_backref_key, is_workspace_prefix, owed_pointer, pointer_body,
     pointer_key, wanted_pointer, BucketReads, BucketRemovalFacts, Clock, CtxListing, Listed,
@@ -339,7 +340,8 @@ impl CloudBackend {
     /// When nothing continues `pred` and the same listing shows copies of
     /// its children's decisions, those are read too
     /// ([`Self::orphaned_in_bucket`]): an open item whose child is gone
-    /// keeps `pred`. A session without copies pays no request for this.
+    /// keeps `pred`. A session without copies pays no request for this. So
+    /// does a copy `pred` owes, read on this host.
     pub(crate) fn relation_walk(
         &self,
         pred: &str,
@@ -368,8 +370,13 @@ impl CloudBackend {
         )
         .verdict;
         let holds_copies = facts.ctx.is_ok_and(|ctx| ctx.holds_child_copies);
-        if holds_copies && !verdict.keeps() {
-            verdict.copies = self.orphaned_in_bucket(&facts.prefix, pred);
+        if !verdict.keeps() {
+            verdict.copies = owed::held(&self.local, pred);
+            if holds_copies {
+                verdict
+                    .copies
+                    .merge(self.orphaned_in_bucket(&facts.prefix, pred));
+            }
         }
         verdict
     }
@@ -392,13 +399,15 @@ impl CloudBackend {
 
     /// What an explicit removal of `holder` would lose of its removed
     /// children's open items, as the bucket tells it: one listing of the
-    /// area, whatever this host's files say. `None` when this process sends
+    /// area, whatever this host's files say, with the copies it owes. `None` when this process sends
     /// no request for the session (`--offline`, or another store's).
     pub(crate) fn orphaned_at_removal(&self, holder: &str) -> Option<HeldCopies> {
         if crate::session::store_context::offline_for(holder) {
             return None;
         }
-        Some(self.orphaned_in_bucket(&self.home(holder), holder))
+        let mut held = owed::held(&self.local, holder);
+        held.merge(self.orphaned_in_bucket(&self.home(holder), holder));
+        Some(held)
     }
 
     /// The walk from `pred` under `pred_prefix` with `extra` passed in as
@@ -973,6 +982,24 @@ mod tests {
             .requests()
             .iter()
             .all(|r| r.method == "GET" || r.method == "HEAD"));
+    }
+
+    /// What a session owes is this host's to know: the removal check keeps
+    /// it for that with no copy in the bucket and no lookup of a child.
+    #[test]
+    fn a_removal_check_keeps_a_session_for_the_copies_it_owes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let endpoint = serve(vec![(format!("/{PREFIX}/v1/ctx/koto/x"), b"{}".to_vec())]);
+        let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
+        backend.local.create("v1").unwrap();
+        crate::decisions::children::unchecked::mark(&backend.local, "v1").unwrap();
+        for guard in [false, true] {
+            let verdict = backend.relation_walk("v1", &Clock::configured(), guard);
+            assert!(!verdict.kept_by_relation(), "{verdict:?}");
+            assert!(verdict.copies.owed.unchecked, "{verdict:?}");
+        }
+        assert!(backend.orphaned_at_removal("v1").unwrap().owed.unchecked);
+        assert_eq!(heads(&endpoint), 0);
     }
 
     /// A child whose state the bucket holds under its recorded prefix still

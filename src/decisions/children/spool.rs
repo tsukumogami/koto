@@ -67,13 +67,18 @@ fn koto_root(local: &LocalBackend) -> PathBuf {
         .unwrap_or_else(|| local.base_dir().to_path_buf())
 }
 
-/// The directory `decider`'s spooled copies sit in.
-pub(crate) fn dir(local: &LocalBackend, decider: &str) -> PathBuf {
+/// The directory every session's spool directory sits in.
+pub(crate) fn root(local: &LocalBackend) -> PathBuf {
     let mut p = koto_root(local);
     for part in ROOT {
         p.push(part);
     }
-    p.join(decider)
+    p
+}
+
+/// The directory `decider`'s spooled copies sit in.
+pub(crate) fn dir(local: &LocalBackend, decider: &str) -> PathBuf {
+    root(local).join(decider)
 }
 
 /// The spool file of `decider`'s record `record`.

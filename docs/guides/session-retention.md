@@ -278,6 +278,36 @@ dismiss <id> --in <session>`, or answered by a person in an accepted copy. An
 inherit makes the item the session's own, so that session is then kept for its
 own open item until that one is closed. No prune or age removes the copy.
 
+**A copy a session still owes keeps it too.** A copy is written to a spool on
+this host, `fleet/owed-copies/`, before its record is committed, and removed
+from it once the copy is in place. When the put fails, the copy stays there,
+owed, and removing the session would lose its way to the parent. The same
+places keep a session marked `.copies-unchecked`, the mark `koto session
+ensure` leaves until it has checked that every copy of the session arrived.
+At the session's terminal tick:
+
+```json
+"retention": {"retained": true, "reason": "owed_copy",
+              "owed_copies": ["58eabc99-.../000000000001"],
+              "ensure_command": "koto session ensure /work/repo"}
+```
+
+`owed_copies` lists the decisions whose copies are owed, and
+`copies_unchecked` is `true` under the mark. Running `ensure_command` delivers
+them, and the session is then judged like any other. The field is absent when
+the session records no directory, since `koto session ensure` finds sessions by
+theirs. A session that also holds a removed child's item reads
+`orphaned_copy` and carries both lists. `koto session hierarchy` gives the
+keeper the same fields, and its reason reads `kept: an undelivered copy is
+owed in its hierarchy: <name> owes its parent a copy of <id> (deliver with:
+koto session ensure <path>)`. `koto session needed` judges the same two facts.
+
+The terminal tick and a parent's sweep try each owed copy once more before
+they judge the session, so one put that failed doesn't hold it. They don't
+check a marked session's copies: only `koto session ensure` does. The prunes,
+`koto session cleanup`, `koto cancel --cleanup` and `--replace-terminal` retry
+nothing.
+
 **Prunes that take part of a hierarchy.** `koto workspace prune --root`,
 `koto session prune --older-than` and `koto session prune --execution-dir`
 can remove some members of a hierarchy and leave others. None of them
@@ -314,8 +344,10 @@ both the answer and the question it answered. A session holding the only copy
 of a removed child's open item is refused with the same code; the error
 carries `orphaned_copies` (and `copies_unreadable`), and the message says to
 take each item over with `koto decisions inherit` or close it with `koto
-decisions dismiss` first. A pin is refused
-first, with code `pinned`, whatever the flags. `koto cancel <name> --cleanup`
+decisions dismiss` first. So is a session that owes a copy or carries
+`.copies-unchecked`: the error carries `owed_copies`, `copies_unchecked` and
+`ensure_command`, and the message says to run that command first. A pin is
+refused first, with code `pinned`, whatever the flags. `koto cancel <name> --cleanup`
 is refused the same way before the cancel is written.
 
 koto refuses when it can't tell, too. If the session's own decisions can't
@@ -337,8 +369,11 @@ objects, beside `live_members`, with one warning on stderr per question. A
 cleanup of a session that holds nothing prints what it printed before, with
 or without `--force`; `orphaned_questions` appears only when a forced removal
 orphaned something. Forcing out the only copy of a removed child's item adds
-`orphaned_copies` instead, with a warning that no record of it is left. Holds are matched by identity and read from the same
-judgment `koto decisions show` prints, so these hold nothing:
+`orphaned_copies` instead, with a warning that no record of it is left.
+Forcing out a session that owes a copy adds `owed_copies` and
+`copies_unchecked`, with a warning that nothing was delivered. Holds are
+matched by identity and read from the same judgment `koto decisions show`
+prints, so these hold nothing:
 
 - a withdrawn or settled question, and so its raiser;
 - an answer that reads `counted` false, such as a session's answer from a
@@ -359,8 +394,8 @@ answer always needs it.
 doesn't move such a session aside the way it moves other kept predecessors.
 When the finished predecessor raised an open question, holds the answer in
 effect for one, holds a pass-up an open question rests on, holds a person's
-verified answer or holds the only copy of a removed child's open item, or when
-its decisions can't be read, the replace exits 2 with code `holds_question`,
+verified answer, holds the only copy of a removed child's open item or still
+owes a copy, or when its decisions can't be read, the replace exits 2 with code `holds_question`,
 the same lists and the same `force_command` as cleanup, and
 leaves the predecessor where it is. To replace it anyway, remove it first:
 

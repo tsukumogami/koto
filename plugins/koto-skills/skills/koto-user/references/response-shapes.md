@@ -542,7 +542,11 @@ agents encounter today for any state that uses `integration:`.
   kept with no expiry until each is taken over with `koto decisions inherit`,
   closed with `koto decisions dismiss` or answered by a person in an accepted
   copy; `copies_unreadable` names copies that couldn't be read, which keep it
-  too), `{"retained": true,
+  too), `{"retained": true, "reason": "owed_copy", "owed_copies":
+  ["<session id>/<decision id>"], "copies_unchecked": true, "ensure_command":
+  "koto session ensure <path>"}` (the session owes its parent those copies, or
+  its copies were never checked; each field appears only when it applies; run
+  `ensure_command` to deliver them, then clean up), `{"retained": true,
   "reason": "hierarchy"}` (the session has a
   link or lineage: a dispatcher, a koto parent, a `chain/parent`, another
   session naming it, or an answer or pass-up aimed at a question in another
@@ -560,9 +564,11 @@ agents encounter today for any state that uses `integration:`.
   parent kept for `hierarchy` also carries `kept_children`, beside `retention`:
   each terminal child it would once have removed, as `{"name", "reason",
   "detail"}`, with `detail` naming the links and lineage that keep it; a child
-  kept for an open question, a person's verified answer or a removed child's
-  open item reads `open_question`, `person_answer` or `orphaned_copy` and
-  carries `open_questions`, `answered_questions` or `orphaned_copies`. The field is absent when there is none. A kept session can still be read with `koto status`
+  kept for an open question, a person's verified answer, a removed child's
+  open item or a copy it owes reads `open_question`, `person_answer`,
+  `orphaned_copy` or `owed_copy` and carries `open_questions`,
+  `answered_questions`, `orphaned_copies` or `owed_copies`. The field is
+  absent when there is none. A kept session can still be read with `koto status`
   and `koto context get`, rewound with `koto rewind`, and retried by its parent's
   `retry_failed`; ticking it again returns `done` with the same `result`. Keeping a
   session never withholds its result: the parent's gate and a bound request leg get

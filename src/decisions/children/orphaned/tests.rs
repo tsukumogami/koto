@@ -130,7 +130,7 @@ fn holds_child_copies_only_with_a_key_under_the_area() {
 fn orphaned_open_names_the_item_its_kind_and_the_removed_child() {
     let (host, ctx) = parent();
     let identity = plant_copy(&ctx, "child", ID);
-    let held = orphaned_open(&host.backend, "parent");
+    let held = held(&host.backend, "parent");
     assert!(held.keeps());
     assert_eq!(held.unreadable, Vec::<String>::new());
     assert_eq!(held.identities(), vec![identity.clone()]);
@@ -154,7 +154,7 @@ fn orphaned_open_leaves_out_notes_and_copies_that_fail_membership() {
     // No pointer names this one's child.
     let (key, bytes) = copy_of("stranger", &question("000000000002", "q2"));
     put(&ctx, &key, &bytes);
-    assert_eq!(orphaned_open(&host.backend, "parent"), HeldCopies::EMPTY);
+    assert_eq!(held(&host.backend, "parent"), HeldCopies::EMPTY);
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn orphaned_open_leaves_out_a_dismissed_item_and_keeps_the_one_beside_it() {
     plant_copy(&ctx, "child", ID);
     let other = plant_copy(&ctx, "child", "000000000002");
     dismiss(&host, &ctx, ID);
-    let held = orphaned_open(&host.backend, "parent");
+    let held = super::held(&host.backend, "parent");
     assert_eq!(held.identities(), vec![other], "{held:?}");
 }
 
@@ -180,16 +180,16 @@ fn orphaned_open_leaves_out_a_present_child_but_not_a_later_one_of_its_name() {
         &format!("{DISPATCHED_AREA}/{CP}/child"),
         &pointer_bytes(POS_SID),
     );
-    assert!(!orphaned_open(&host.backend, "parent").keeps());
+    assert!(!held(&host.backend, "parent").keeps());
 
     host.local().cleanup("child").unwrap();
     assert_eq!(
-        orphaned_open(&host.backend, "parent").identities(),
+        held(&host.backend, "parent").identities(),
         vec![format!("{sid}/{ID}")]
     );
     host.anchor("child");
     assert!(
-        orphaned_open(&host.backend, "parent").keeps(),
+        held(&host.backend, "parent").keeps(),
         "another session under the name isn't the child"
     );
 }
@@ -217,11 +217,11 @@ fn orphaned_open_asks_about_the_carrier_of_a_carried_copy() {
         &pointer_bytes(&mid),
     );
     assert!(
-        !orphaned_open(&host.backend, "parent").keeps(),
+        !held(&host.backend, "parent").keeps(),
         "the carrier still holds the item"
     );
     host.local().cleanup("mid").unwrap();
-    let held = orphaned_open(&host.backend, "parent");
+    let held = held(&host.backend, "parent");
     assert_eq!(held.identities(), vec![format!("{DEC_SID}/{ID}")]);
     assert_eq!(held.orphaned[0].child, "mid");
 }
@@ -231,7 +231,7 @@ fn orphaned_open_a_copy_that_cant_be_read_keeps_the_holder_and_says_why() {
     let (host, ctx) = parent();
     plant_copy(&ctx, "child", ID);
     put(&ctx, &key_of("child", DEC_SID, ID), b"not a bundle");
-    let held = orphaned_open(&host.backend, "parent");
+    let held = super::held(&host.backend, "parent");
     assert!(held.orphaned.is_empty());
     assert_eq!(held.unreadable.len(), 1, "{held:?}");
     assert!(held.keeps());
@@ -240,7 +240,7 @@ fn orphaned_open_a_copy_that_cant_be_read_keeps_the_holder_and_says_why() {
     let area = key_path(&ctx, AREA);
     std::fs::remove_dir_all(&area).unwrap();
     std::fs::write(&area, b"a file").unwrap();
-    let held = orphaned_open(&host.backend, "parent");
+    let held = super::held(&host.backend, "parent");
     assert!(held.keeps());
     assert!(
         held.unreadable[0].contains("can't be read"),

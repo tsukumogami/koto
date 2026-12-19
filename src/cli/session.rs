@@ -2114,7 +2114,8 @@ pub(crate) fn holds_reasons(orphans: &crate::decisions::questions::Orphans) -> S
 /// What a `holds_question` refusal of `name` tells the caller to do, ending
 /// in `koto session cleanup <name> --force`. With holds: the way out
 /// [`crate::decisions::questions::way_out`] names, and the inherit or
-/// dismissal that settles a removed child's item, then `alternative` (how
+/// dismissal that settles a removed child's item, and the command that
+/// delivers the copies it owes, then `alternative` (how
 /// the command is introduced) and the command, after a sentence that
 /// `--force` doesn't check what couldn't be read when something couldn't.
 /// With nothing but decisions that couldn't be read there is nothing to
@@ -2131,13 +2132,17 @@ pub(crate) fn holds_way_out(
     );
     let mut first = Vec::new();
     if !orphans.holds.is_empty() {
-        first.push(crate::decisions::questions::way_out(&orphans.holds));
+        first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
     }
     if !orphans.copies.orphaned.is_empty() {
         first.push(
             "Take each removed child's item over with koto decisions inherit or close it with \
-             koto decisions dismiss first",
+             koto decisions dismiss first"
+                .to_string(),
         );
+    }
+    if let Some(command) = orphans.copies.owed.command() {
+        first.push(format!("Deliver the copies it owes with {command} first"));
     }
     if first.is_empty() {
         return format!("--force removes the session without checking what it holds: {command}");
@@ -2219,6 +2224,13 @@ pub(crate) fn warn_orphaned(name: &str, orphans: &crate::decisions::questions::O
             "warning: removed '{}' with --force; it {}, and no record of them is left",
             sanitize(name),
             crate::decisions::children::orphaned::orphaned_text(&orphans.copies.orphaned)
+        );
+    }
+    if orphans.copies.owed.keeps() {
+        eprintln!(
+            "warning: removed '{}' with --force; it {}, and nothing was delivered",
+            sanitize(name),
+            orphans.copies.owed.clause()
         );
     }
 }

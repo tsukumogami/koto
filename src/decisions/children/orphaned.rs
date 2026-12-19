@@ -21,12 +21,16 @@
 //! for a carried one it is the carrier, whose own area holds the item. A
 //! session is told apart from a later one under its name by its session id.
 //!
+//! The same sites keep a session for what it owes ([`super::owed`]), so
+//! [`HeldCopies`] carries both, and [`held`] reads both.
+//!
 //! Whatever can't be read keeps the holder, with the reason: a failed read
 //! is never taken for "nothing here".
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::owed::{self, Owed};
 use super::read::{self, Accepted, BucketSource, CopySource, LocalSource, Standing, MAX_KEY_DEPTH};
 use super::{local_of, AREA};
 use crate::decisions::body::DecisionBody;
@@ -190,11 +194,13 @@ pub struct Orphaned {
     pub child_prefix: String,
 }
 
-/// What a session's reserved area keeps it for.
+/// What a session is kept for among the copies it holds and owes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeldCopies {
     /// The orphaned open items, by identity.
     pub orphaned: Vec<Orphaned>,
+    /// The copies it owes the session responsible for it.
+    pub owed: Owed,
     /// What couldn't be read to tell, one line each.
     pub unreadable: Vec<String>,
 }
@@ -202,12 +208,13 @@ pub struct HeldCopies {
 impl HeldCopies {
     pub const EMPTY: HeldCopies = HeldCopies {
         orphaned: Vec::new(),
+        owed: Owed::EMPTY,
         unreadable: Vec::new(),
     };
 
     /// Whether the session is kept for them.
     pub fn keeps(&self) -> bool {
-        !self.orphaned.is_empty() || !self.unreadable.is_empty()
+        !self.orphaned.is_empty() || self.owed.keeps() || !self.unreadable.is_empty()
     }
 
     /// The orphaned items' identities.
@@ -218,6 +225,7 @@ impl HeldCopies {
     /// Add `other`'s, each once, in order.
     pub fn merge(&mut self, other: HeldCopies) {
         self.orphaned.extend(other.orphaned);
+        self.owed.merge(other.owed);
         self.unreadable.extend(other.unreadable);
         self.normalize();
     }
@@ -236,10 +244,13 @@ impl HeldCopies {
         if !self.orphaned.is_empty() {
             each.push(orphaned_text(&self.orphaned));
         }
+        if self.owed.keeps() {
+            each.push(self.owed.text());
+        }
         if !self.unreadable.is_empty() {
             let lines: Vec<String> = self.unreadable.iter().map(|u| shown(u)).collect();
             each.push(format!(
-                "may hold a removed child's undecided items, since {}",
+                "may hold a removed child's undecided items or owe a copy, since {}",
                 lines.join("; ")
             ));
         }
@@ -247,12 +258,21 @@ impl HeldCopies {
     }
 
     /// What ends it, as a clause that follows `until`.
-    pub fn until(&self) -> &'static str {
-        if self.orphaned.is_empty() {
-            "they can be read"
-        } else {
-            "each is taken over with koto decisions inherit or closed with koto decisions dismiss"
+    pub fn until(&self) -> String {
+        let mut each = Vec::new();
+        if !self.orphaned.is_empty() {
+            each.push(
+                "each is taken over with koto decisions inherit or closed with koto decisions \
+                 dismiss",
+            );
         }
+        if self.owed.keeps() {
+            each.push("koto session ensure has delivered what it owes");
+        }
+        if each.is_empty() {
+            each.push("they can be read");
+        }
+        each.join(" and ")
     }
 }
 
@@ -365,6 +385,14 @@ pub struct OrphanedCopies {
 }
 
 impl OrphanedCopies {
+    /// What `holder` is kept for on this host:
+    /// [`OrphanedCopies::orphaned_open`] with what it owes.
+    pub fn held(&mut self, holder: &str, holds_child_copies: bool) -> HeldCopies {
+        let mut held = self.orphaned_open(holder, holds_child_copies);
+        held.merge(owed::held(local_of(&self.host), holder));
+        held
+    }
+
     /// A reader over the session store at `base`.
     pub fn new(base: &Path) -> Self {
         OrphanedCopies {
@@ -491,12 +519,12 @@ fn responsible_entries(host: &Backend, holder: &str) -> Vec<Entry> {
     }
 }
 
-/// [`OrphanedCopies::orphaned_open`] for one question about `holder`, with
-/// the flag read from its files on this host. Under the cloud backend
+/// [`OrphanedCopies::held`] for one question about `holder`, with the flag
+/// read from its files on this host. Under the cloud backend
 /// copies are written to the bucket only, so the bucket check asks about
 /// those ([`OrphanedCopies::orphaned_open_in`]).
-pub fn orphaned_open(backend: &Backend, holder: &str) -> HeldCopies {
+pub fn held(backend: &Backend, holder: &str) -> HeldCopies {
     let local = local_of(backend);
     let flag = holds_child_copies(&local.ctx_path(holder));
-    OrphanedCopies::new(local.base_dir()).orphaned_open(holder, flag)
+    OrphanedCopies::new(local.base_dir()).held(holder, flag)
 }

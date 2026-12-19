@@ -1120,6 +1120,14 @@ pub trait SessionBackend: Send + Sync {
 
     /// # Stability: additive-only
     ///
+    /// The command's [`Backend`] this is, for a write that takes one (the
+    /// retry of an owed copy); `None` for any other implementation.
+    fn as_backend(&self) -> Option<&Backend> {
+        None
+    }
+
+    /// # Stability: additive-only
+    ///
     /// Where `id`'s own copy lives, asked of the local copy alone with no
     /// request: its [`Home`], or [`Unlocated`] when no copy can be taken as
     /// its own.
@@ -1684,6 +1692,10 @@ impl SessionBackend for Backend {
             Backend::Local(b) => b.bucket_removal_facts(id),
             Backend::Cloud(b) => b.bucket_removal_facts(id),
         }
+    }
+
+    fn as_backend(&self) -> Option<&Backend> {
+        Some(self)
     }
 
     fn as_cloud(&self) -> Option<&cloud::CloudBackend> {

@@ -14,6 +14,7 @@ use super::relation::{Reason, RelationKeeper, RelationVerdict, Standing};
 use super::settings::RetentionSettings;
 use super::FUTURE_TOLERANCE;
 use crate::decisions::children::orphaned::{HeldCopies, Orphaned, OrphanedCopies};
+use crate::decisions::children::owed::Owed;
 use crate::engine::types::{iso8601_at, SessionKind, ANCHOR_ACTIVITY, ANCHOR_STARTED};
 use crate::session::anchor::{self, CloseCheck, CloseRecord, CLOSE_RECORD_KEY, OBSERVED_KEY};
 use crate::session::context::ContextStore;
@@ -87,7 +88,8 @@ impl CloseKind {
 /// A member that keeps its hierarchy: one that is alive, or one that holds
 /// an open question (DESIGN-session-retention.md, "Questions"), a person's
 /// answer that reads verified here, or the only copy left of a removed
-/// child's undecided item. Each of the three keeps it with no expiry.
+/// child's undecided item, or one that owes a copy. Each keeps it with no
+/// expiry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keeper {
     pub name: String,
@@ -111,6 +113,10 @@ pub struct Keeper {
     /// (`crate::decisions::children::orphaned::OrphanedCopies`). Always
     /// empty for a live member, which is kept anyway and isn't read.
     pub copies: Vec<Orphaned>,
+    /// The copies a stopped member owes the session responsible for it
+    /// (`crate::decisions::children::owed`). Empty for a live member, like
+    /// `copies`.
+    pub owed: Owed,
     /// For an anchor, whether it holds an observed marker.
     pub observed: bool,
     /// An observed anchor past its last activity plus the stale threshold.
@@ -530,7 +536,7 @@ impl<'g> Judge<'g> {
                 HeldCopies::EMPTY
             } else {
                 let flag = self.graph.facts(m).is_some_and(|f| f.holds_child_copies);
-                self.copies.orphaned_open(m, flag)
+                self.copies.held(m, flag)
             };
             for reason in copies.unreadable {
                 unreadable.insert(Unreadable {
@@ -542,6 +548,7 @@ impl<'g> Judge<'g> {
                 || !questions.is_empty()
                 || !answered.is_empty()
                 || !copies.orphaned.is_empty()
+                || copies.owed.keeps()
             {
                 keepers.push(Keeper {
                     name: m.clone(),
@@ -550,6 +557,7 @@ impl<'g> Judge<'g> {
                     questions,
                     answered,
                     copies: copies.orphaned,
+                    owed: copies.owed,
                     observed: state.observed,
                     stale: state.stale,
                     close_command: state.close_command.clone(),

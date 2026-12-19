@@ -800,6 +800,9 @@ pub enum SessionCommand {
     /// So is one holding the only copy of a removed child's undecided
     /// question or need, listed in `orphaned_copies`: take each over with
     /// `koto decisions inherit` or close it with `koto decisions dismiss`.
+    /// So is one that owes its parent a copy of one of its decisions, listed
+    /// in `owed_copies`, or whose copies were never checked
+    /// (`copies_unchecked`): run the `ensure_command` it gives.
     /// So is one whose own decisions can't be read, or that answered or
     /// passed up a question whose session is here but can't be read: the
     /// refusal lists them in `decisions_unreadable`.
@@ -809,8 +812,9 @@ pub enum SessionCommand {
 
         /// Remove the session even when it holds an open question, its
         /// answer or a pass-up, or the only copy of a removed child's open
-        /// item, or its decisions can't be read. Prints
-        /// `orphaned_questions` and `orphaned_copies` (and
+        /// item, or owes its parent a copy, or its decisions can't be read.
+        /// Prints `orphaned_questions`, `orphaned_copies` and `owed_copies`
+        /// (and `copies_unchecked`,
         /// `decisions_unreadable` and `copies_unreadable`) and warns on
         /// stderr for each. A pin still refuses it.
         #[arg(long)]
@@ -6536,7 +6540,9 @@ fn terminal_retention(
     // request for it. The store is scanned only when the session recorded
     // a question, and a host-local note read only when it holds an answer
     // carrying a prompt. Last, the copies it holds of removed children's
-    // undecided items, read only when it holds any.
+    // undecided items, read only when it holds any, and the copies it owes,
+    // each tried once more first.
+    crate::decisions::children::retry_before_removal(backend, name);
     if let Some(base) = session_dir.parent() {
         use crate::decisions::questions::{tick_hold, TickHold};
         let local = crate::session::Backend::Local(
@@ -6554,8 +6560,9 @@ fn terminal_retention(
                 return (Some(next_types::RetentionReason::PersonAnswer), guard);
             }
             Some(TickHold::Copies(held)) => {
+                let reason = next_types::RetentionReason::for_copies(&held);
                 HELD_COPIES.with(|h| *h.borrow_mut() = held);
-                return (Some(next_types::RetentionReason::OrphanedCopy), guard);
+                return (Some(reason), guard);
             }
             None => {}
         }
@@ -6586,8 +6593,9 @@ fn terminal_retention(
             &crate::session::continues_bucket::Clock::configured(),
         );
         if related.copies.keeps() && !related.kept_by_relation() {
+            let reason = next_types::RetentionReason::for_copies(&related.copies);
             HELD_COPIES.with(|h| *h.borrow_mut() = related.copies);
-            return (Some(next_types::RetentionReason::OrphanedCopy), guard);
+            return (Some(reason), guard);
         }
         if related.keeps() {
             BUCKET_RELATION.with(|r| *r.borrow_mut() = Some(related));
@@ -6644,7 +6652,7 @@ fn terminal_retention_report(
         _ => Vec::new(),
     };
     let copies = match reason {
-        Some(RetentionReason::OrphanedCopy) => {
+        Some(RetentionReason::OrphanedCopy | RetentionReason::OwedCopy) => {
             crate::session::hierarchy::held_copies_json(&HELD_COPIES.with(|h| h.take()))
         }
         _ => Default::default(),
@@ -6657,6 +6665,7 @@ fn terminal_retention_report(
                 | RetentionReason::OpenQuestion
                 | RetentionReason::PersonAnswer
                 | RetentionReason::OrphanedCopy
+                | RetentionReason::OwedCopy
         )
     ) {
         workspace::kept_children(backend, name, compiled)

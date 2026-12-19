@@ -11,6 +11,7 @@ use super::relation::{RelationKeeper, RelationVerdict};
 use super::settings::RetentionSettings;
 use crate::config::session_env::Origin;
 use crate::decisions::children::orphaned::{orphaned_text, HeldCopies, Orphaned};
+use crate::decisions::children::owed::Owed;
 use crate::session::anchor::{valid_token, AuthorityRecord};
 use crate::session::pin::{Pin, PinFact, ReleaseRecord};
 
@@ -337,6 +338,15 @@ pub fn keeper_json(k: &Keeper) -> Value {
         }
         v["orphaned_copies"] = orphaned_copies_json(&k.copies);
     }
+    // And one kept for the copies it owes.
+    if k.owed.keeps() {
+        if !k.alive {
+            v["alive"] = json!(false);
+        }
+        for (key, value) in owed_json(&k.owed) {
+            v[key] = value;
+        }
+    }
     v
 }
 
@@ -357,9 +367,9 @@ fn orphaned_copies_json(copies: &[Orphaned]) -> Value {
 }
 
 /// The fields an entry carries for a session kept for the copies it holds:
-/// `orphaned_copies`, the removed children's undecided items, and
-/// `copies_unreadable`, what couldn't be read to tell, each omitted when
-/// empty.
+/// `orphaned_copies`, the removed children's undecided items, what
+/// [`owed_json`] lists, and `copies_unreadable`, what couldn't be read to
+/// tell, each omitted when empty.
 pub fn held_copies_json(held: &HeldCopies) -> serde_json::Map<String, Value> {
     let mut fields = serde_json::Map::new();
     if !held.orphaned.is_empty() {
@@ -368,11 +378,33 @@ pub fn held_copies_json(held: &HeldCopies) -> serde_json::Map<String, Value> {
             orphaned_copies_json(&held.orphaned),
         );
     }
+    fields.extend(owed_json(&held.owed));
     if !held.unreadable.is_empty() {
         fields.insert(
             "copies_unreadable".to_string(),
             held.unreadable.iter().map(|u| sanitize(u)).collect(),
         );
+    }
+    fields
+}
+
+/// The copies a session owes, as every report lists them: `owed_copies`,
+/// the records' identities, `copies_unchecked` when its copies were never
+/// checked, and `ensure_command`, the command that delivers them, each
+/// omitted when there is none.
+fn owed_json(owed: &Owed) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    if !owed.copies.is_empty() {
+        fields.insert(
+            "owed_copies".to_string(),
+            owed.copies.iter().map(|c| sanitize(c)).collect(),
+        );
+    }
+    if owed.unchecked {
+        fields.insert("copies_unchecked".to_string(), json!(true));
+    }
+    if let Some(command) = owed.command() {
+        fields.insert("ensure_command".to_string(), json!(command));
     }
     fields
 }
@@ -592,14 +624,17 @@ fn keeper_text(k: &Keeper) -> String {
 }
 
 /// One line naming a keeper, live or stopped, the removed children's items
-/// it holds the only copies of, and for a stale anchor the command that
-/// closes it by hand (or why there is none): the detail a prune gives a
-/// session that is itself alive.
+/// it holds the only copies of, the copies it owes, and for a stale anchor
+/// the command that closes it by hand (or why there is none): the detail a
+/// prune gives a session that is itself alive.
 pub fn keeper_line(k: &Keeper) -> String {
     let standing = if k.alive { "alive" } else { "stopped" };
     let mut text = format!("{standing}: {}", keeper_text(k));
     if !k.copies.is_empty() {
         text.push_str(&format!("; {}", orphaned_text(&k.copies)));
+    }
+    if k.owed.keeps() {
+        text.push_str(&format!("; {}", k.owed.text()));
     }
     if k.stale {
         match &k.close_command {
@@ -657,6 +692,11 @@ pub fn reason_text(verdict: &Verdict) -> String {
                     .filter(|k| !k.copies.is_empty())
                     .map(copy_keeper_text)
                     .collect();
+                let owing: Vec<String> = keepers
+                    .iter()
+                    .filter(|k| k.owed.keeps())
+                    .map(|k| format!("{} {}", sanitize(&k.name), k.owed.text()))
+                    .collect();
                 // The first part says "its hierarchy"; each later one is
                 // joined with "; and" and says "it".
                 let mut parts: Vec<(&str, String)> = Vec::new();
@@ -674,6 +714,9 @@ pub fn reason_text(verdict: &Verdict) -> String {
                         "a removed child's undecided item is held in",
                         copied.join("; "),
                     ));
+                }
+                if !owing.is_empty() {
+                    parts.push(("an undelivered copy is owed in", owing.join("; ")));
                 }
                 let mut text = String::from("kept: ");
                 for (i, (what, list)) in parts.iter().enumerate() {

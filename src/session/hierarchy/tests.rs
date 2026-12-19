@@ -993,6 +993,30 @@ fn a_stopped_member_is_kept_for_a_removed_childs_open_copy() {
 }
 
 #[test]
+fn a_stopped_member_is_kept_for_the_copies_it_owes() {
+    use crate::decisions::children::unchecked;
+    let s = store();
+    s.finished("a", 10);
+    assert!(released(&s.judge("a", 5, 10, 100, 10 * DAY)));
+    let local = crate::session::local::LocalBackend::with_base_dir(s.base.clone());
+    unchecked::mark(&local, "a").unwrap();
+    let j = s.judge("a", 5, 10, 100, 10 * DAY);
+    assert_eq!(keepers(&j), vec!["a"]);
+    let k = keeper(&j, "a");
+    assert!(!k.alive && k.copies.is_empty() && k.owed.unchecked);
+    let v = keeper_json(k);
+    assert_eq!(v["alive"], false);
+    assert_eq!(v["copies_unchecked"], true);
+    assert!(v.get("owed_copies").is_none() && v.get("orphaned_copies").is_none());
+    for line in [keeper_line(k), reason_text(&j.verdict)] {
+        assert!(line.contains(unchecked::MARK), "{line}");
+    }
+
+    unchecked::clear(&local, "a").unwrap();
+    assert!(released(&s.judge("a", 5, 10, 100, 10 * DAY)));
+}
+
+#[test]
 fn a_stopped_member_whose_copies_cant_be_read_is_kept_and_says_why() {
     let s = store();
     s.finished("a", 10);
@@ -2040,6 +2064,7 @@ fn the_relation_renders_its_fields_and_lines() {
 #[test]
 fn a_verdict_kept_for_copies_renders_them_without_a_relation() {
     use crate::decisions::children::orphaned::{HeldCopies, Orphaned};
+    use crate::decisions::children::owed::Owed;
     let copies = HeldCopies {
         orphaned: vec![Orphaned {
             identity: "s-1/000000000001".to_string(),
@@ -2047,6 +2072,11 @@ fn a_verdict_kept_for_copies_renders_them_without_a_relation() {
             child: "worker".to_string(),
             child_prefix: "0123456789abcdef".to_string(),
         }],
+        owed: Owed {
+            copies: vec!["s-2/000000000002".to_string()],
+            unchecked: true,
+            anchor: Some("/work/a b".to_string()),
+        },
         unreadable: vec!["copy k can't be read".to_string()],
     };
     let only = RelationVerdict {
@@ -2061,8 +2091,13 @@ fn a_verdict_kept_for_copies_renders_them_without_a_relation() {
         json!([{"identity": "s-1/000000000001", "kind": "need", "child": "worker"}])
     );
     assert_eq!(fields["copies_unreadable"], json!(["copy k can't be read"]));
+    assert_eq!(fields["owed_copies"], json!(["s-2/000000000002"]));
+    assert_eq!(fields["copies_unchecked"], json!(true));
+    let ensure = "koto session ensure '/work/a b'";
+    assert_eq!(fields["ensure_command"], json!(ensure));
     let lines = relation_text(&only);
     assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(ensure), "{lines:?}");
     assert!(
         lines[0].contains("open need s-1/000000000001 from removed child worker"),
         "{lines:?}"
