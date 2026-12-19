@@ -1762,7 +1762,14 @@ fn import_requests_grow_by_one_get_and_one_put_per_key() {
         // The source's keys, plus the `koto/imported-from` and the relation
         // the import writes.
         assert_eq!(per_key("PUT", &b), n + 2, "PUTs of {name}'s keys");
-        totals.push(requests.len());
+        // The version floor's listing is made once per cold host, not per
+        // key, so it stays out of the totals.
+        totals.push(
+            requests
+                .iter()
+                .filter(|r| r.list_prefix.as_deref() != Some("koto-floor."))
+                .count(),
+        );
     }
     assert_eq!(
         totals[1] - totals[0],

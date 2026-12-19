@@ -34,6 +34,7 @@ pub mod run_action;
 pub mod session;
 pub mod session_anchor;
 pub mod session_chain;
+pub mod session_floor;
 pub mod session_index;
 pub(crate) mod session_inventory;
 pub mod session_mode;
@@ -1234,6 +1235,17 @@ pub enum SessionCommand {
     Index {
         #[command(subcommand)]
         action: session_index::IndexCommand,
+    },
+
+    /// The bucket's minimum koto version: `show` prints it, `raise` sets
+    /// it to at least a version this build meets, and `lower` brings it
+    /// down from a host a mistaken floor locked out. Cloud backend only:
+    /// under the local backend or `--offline` each refuses, exit 2, with no
+    /// request. `raise` and `lower` print what they will write and ask
+    /// `[y/N]` unless given `--yes`.
+    Floor {
+        #[command(subcommand)]
+        action: session_floor::FloorCommand,
     },
 
     /// Build, or check, the index `koto session needed` reads.
@@ -2816,7 +2828,7 @@ fn mark_write_target(command: &Command) {
     match store_guard::classify(command) {
         store_guard::Guard::Writes(name) => write_contract::set_target(&name),
         store_guard::Guard::ReadOnly => crate::session::store_context::set_read_only_process(),
-        store_guard::Guard::Unguarded => {}
+        store_guard::Guard::Unguarded | store_guard::Guard::Unfloored => {}
     }
 }
 
@@ -2872,6 +2884,9 @@ fn run_command(app: App) -> Result<()> {
     if !excepted {
         store_guard::refuse_if_store_mismatch(&app.command);
     }
+    // A build below the bucket's version floor is refused before it writes
+    // anything, here or in the bucket.
+    session_floor::refuse_if_below_floor(&app.command);
     mark_write_target(&app.command);
     // A raise (`decisions record --kind escalate`) or a pass-up
     // (`decisions readdress`) refuses on an owed children pointer rather
@@ -3383,6 +3398,9 @@ fn run_command(app: App) -> Result<()> {
             subcommand: SessionCommand::Index { action },
         } => session_index::handle(action),
         Command::Session {
+            subcommand: SessionCommand::Floor { action },
+        } => session_floor::handle(action),
+        Command::Session {
             subcommand: SessionCommand::PathIndex { action },
         } => session_path_index::handle(action),
         // Reads the store directly, so it needs no backend: refusing before
@@ -3520,6 +3538,7 @@ fn run_command(app: App) -> Result<()> {
                 }
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Index { .. } => unreachable!("handled before the backend"),
+                SessionCommand::Floor { .. } => unreachable!("handled before the backend"),
                 SessionCommand::PathIndex { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Workflows { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Reports { .. } => unreachable!("handled before the backend"),

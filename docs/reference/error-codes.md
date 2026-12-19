@@ -40,6 +40,26 @@ Reads still work from such a process. `koto status` then adds a `store` object, 
 
 `koto --allow-store-mismatch <verb> ...` lets one write through on this host's copy (see [The two exception flags](#the-two-exception-flags)). It is for a person who knows why the stores differ, never an automatic next step.
 
+### version_floor_unmet, version_floor_unreadable and version_floor_denied
+
+A cloud bucket can carry a minimum koto version, its floor: keys `koto-floor.v1.<X.Y.Z>` at the bucket's root, the highest of which is the floor (`koto session floor show` prints it). Under the cloud backend every command that can write the bucket checks the floor before it writes anything, here or in the bucket. Reads, and the verbs that write only host-local files (`koto config`, `koto template`, `koto session mode set` and the other mode writes, `koto session path-index rebuild`), never check it. A refused command prints one JSON object on stdout and exits 3.
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `version_floor_unmet` | 3 | This koto is older than the bucket's floor. | `running`, `floor`, `bucket`, `upgrade` (the install command) | Upgrade koto with the `upgrade` command and run the command again. |
+| `version_floor_unreadable` | 3 | The bucket holds a key under `koto-floor.` this koto can't read (another format, or a malformed version), so it can't tell whether it meets the floor and writes nothing there. | `key`, `bucket`, `upgrade` | A newer koto may read it; otherwise an operator removes the key with `koto session floor lower`. |
+| `version_floor_denied` | 3 | The bucket refused these credentials the listing of `koto-floor.` (401 or 403), so koto can't read the floor and writes nothing there. | `bucket` | Grant the credentials ListBucket on prefix `koto-floor.` and GetObject on its keys. |
+
+```json
+{"error":"version_floor_unmet: this koto is 0.57.2 and bucket team-sessions only accepts writes from 0.58.0 or later; nothing was written. Upgrade koto and run the command again (koto session floor show prints the floor); reads still work","code":"version_floor_unmet","applied":false,"running":"0.57.2","floor":"0.58.0","bucket":"team-sessions","upgrade":"curl -fsSL https://raw.githubusercontent.com/tsukumogami/koto/main/install.sh | bash"}
+```
+
+`applied` is `false` when the refusal came before the command wrote anything, which is the usual case. A floor raised while the command ran is caught when the command pushes: then `applied` is `true`, this host keeps what it wrote, and nothing reached the bucket. A koto at or above the floor pushes it later. Running the same koto again only meets the same refusal.
+
+A host reads the floor once per process and remembers it for five minutes in `cloud-floor.json` in the koto home, so a raised floor reaches every host within that window. When the floor listing gets no answer, nothing is refused: the command runs on this host, holds back every bucket write and ends `push_owed`, exit 3, as on an unreachable bucket. Under `--offline` only the remembered floor is read; the command is refused only when it says this koto is below the floor.
+
+`koto session floor raise` has one refusal of its own: `floor_above_build`, exit 2, with `running` and `floor`, when this koto doesn't meet the version it was asked to raise the floor to. Run the raise from a koto at that version or later.
+
 ### push_owed and session_conflict
 
 Under the cloud backend a write lands on this host first and is pushed to the bucket before the command prints its answer. When the bucket doesn't confirm a required object (the state log, the template, a context key, the context manifest or the version record), the command prints one of these objects on stdout in place of its answer and exits 3. A command that finds writes an earlier command left owed pushes them before it makes its own; if that push fails too, it changes nothing and prints the same object with `applied: false`.
