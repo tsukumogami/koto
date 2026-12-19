@@ -649,20 +649,6 @@ fn the_run_deadline_is_inside_the_teardown_budget() {
     assert!(RUN_DEADLINE < Duration::from_secs(10));
 }
 
-#[test]
-fn the_help_text_names_the_run_deadline_and_its_value() {
-    use clap::CommandFactory;
-    let mut app = crate::cli::App::command();
-    let session = app.find_subcommand_mut("session").unwrap();
-    let help = session
-        .find_subcommand_mut("ensure")
-        .unwrap()
-        .render_long_help()
-        .to_string();
-    let named = format!("{} seconds (`RUN_DEADLINE`)", RUN_DEADLINE.as_secs());
-    assert!(help.contains(&named), "{help}");
-}
-
 // ===== Scale =====
 
 /// 50 sessions holding 500 open items between them, each copied at

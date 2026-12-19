@@ -494,6 +494,23 @@ mod tests {
         // leaves alike count, so the deepest path is 5.
         assert_eq!(json_max_depth(&v), 5);
     }
+
+    /// Lives here, not beside `RUN_DEADLINE`, because the session layer
+    /// may not name the CLI.
+    #[test]
+    fn the_ensure_help_text_names_the_run_deadline_and_its_value() {
+        use crate::session::ensure::RUN_DEADLINE;
+        use clap::CommandFactory;
+        let mut app = crate::cli::App::command();
+        let session = app.find_subcommand_mut("session").unwrap();
+        let help = session
+            .find_subcommand_mut("ensure")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let named = format!("{} seconds (`RUN_DEADLINE`)", RUN_DEADLINE.as_secs());
+        assert!(help.contains(&named), "{help}");
+    }
 }
 
 /// Append an `IntentUpdated` event to the named session's log: the part of
@@ -1334,7 +1351,8 @@ pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
 /// Handle `koto session ensure <PATH> [--owner-ended]`: land the copies the
 /// sessions under `path` owe ([`crate::session::ensure`]), print the run's
 /// summary as one JSON object, and exit 0 when everything landed, 1 when
-/// anything is left, 2 when the sessions under `path` can't be found.
+/// anything is left, 2 when the sessions under `path` can't be found, and 3
+/// (`store_mismatch`) when one of them belongs to another session store.
 pub fn handle_ensure(backend: &Backend, path: &str, owner_ended: bool) -> Result<()> {
     use crate::session::ensure::{self, Deadline, SystemClock, RUN_DEADLINE};
     use crate::session::needed::items;
