@@ -26,8 +26,9 @@ mod tests;
 /// The most of a state file read to compare its header's session id.
 const MAX_HEADER_BYTES: usize = 256 * 1024;
 
-/// The most names one lookup reads a header under. Past it the lookup
-/// fails.
+/// The most names the lookup of one child reads a header under. Past it the
+/// lookup fails. How many children a command looks up is a limit of its own,
+/// [`MAX_CHILD_LOOKUPS`](super::orphaned::MAX_CHILD_LOOKUPS).
 pub(crate) const MAX_CANDIDATES: usize = 64;
 
 // ===== This host's store =====
@@ -115,9 +116,9 @@ fn id_in(path: &Path) -> Option<Result<String, ()>> {
 /// prefix `prefix`; `None` once it answered that it holds it under no name
 /// a rename could have given it. `Err` for a failed or late read.
 ///
-/// One listing of the names that start as `name` does, then one read of the
-/// header of each that [`name_before_moves`] can't tell from it, the
-/// recorded name first. Both renames koto makes (`--replace-terminal` and a
+/// One listing of the names that start with `name`'s first segment, without
+/// what a rename added to it, then one read of the header of each that
+/// [`name_before_moves`] can't tell from `name`, the recorded name first. Both renames koto makes (`--replace-terminal` and a
 /// rewind) keep the prefix and the start of the name. A session migrated to
 /// another workspace is found only while its source copy is there.
 pub(crate) fn in_bucket(

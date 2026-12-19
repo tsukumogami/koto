@@ -50,7 +50,8 @@ use crate::session::{Backend, SessionBackend};
 pub(crate) mod tests;
 
 /// The most children one command asks the bucket about. Past it the rest
-/// are reported as unread, which keeps the holder.
+/// are reported as unread, which keeps the holder. How many names are tried
+/// for each child is a limit of its own, `whereabouts::MAX_CANDIDATES`.
 pub const MAX_CHILD_LOOKUPS: usize = 64;
 
 // ===== The flag =====

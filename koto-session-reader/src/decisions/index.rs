@@ -76,6 +76,12 @@ pub fn entered_through(decider: &Decider) -> &str {
 /// `decisions_through` is below its id, or is `null` (R37). Decision ids
 /// are fixed-width digits, so their byte order is the order a session
 /// recorded them in. `cutoffs` is keyed as [`Maps::cutoffs`] says.
+///
+/// A body an import or a replace carried in has an older session id, so it
+/// finds no cutoff here. It needs none: it was there when the session was
+/// fenced, so `decisions_through` covers it, and an import refuses a source
+/// that is already fenced. A command that carries decisions out of a fenced
+/// session would have to add the cutoff under their id too.
 fn past_cutoff(cutoffs: &BTreeMap<String, Option<String>>, body: &DecisionBody) -> bool {
     cutoffs
         .get(&body.session.id)
