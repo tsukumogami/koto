@@ -659,7 +659,9 @@ where it requires `--supersede`. It doesn't change.
   refusals. `handle_answer` lets a verified person answer through after a session's close. `handle_history` prints
   `late: true` with the successor or disposition, and `overtaken` and `through_original`. The new `handle_copies` and
   `handle_backfill_copies` also live here.
-- `src/cli/decisions_lifecycle.rs`: `handle_inherit` and `handle_dismiss` beside `handle_moot`.
+- `src/cli/decisions_handoff.rs`: `handle_inherit` and `handle_dismiss`, kept apart from
+  `handle_moot` in `src/cli/decisions_lifecycle.rs` because the four checks, the release read and
+  the frozen history are theirs alone.
 - `src/cli/init_supersede.rs` and `src/cli/session_anchor.rs`, as above.
 
 ### Key Interfaces
