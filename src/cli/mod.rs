@@ -2,6 +2,7 @@ pub mod batch;
 pub mod batch_error;
 pub mod batch_view;
 pub mod check_evaluator;
+pub mod child_list;
 pub mod context;
 pub mod dashboard;
 pub mod dashboard_data;
@@ -5812,6 +5813,7 @@ fn append_child_completed_to_parent(
         final_state: final_state.to_string(),
         result: Some(result.clone()),
         failure_reason: failure_reason.map(str::to_string),
+        session_id: Some(child_header.session_id.clone()),
     };
     match backend.append_event(parent_name, &payload, &now_iso8601()) {
         Ok(_) => ChildCompletedAppend::Notified,
@@ -9091,6 +9093,22 @@ fn handle_next(
         } else {
             None
         };
+
+    // A batch parent that was already running a batch when the child list
+    // shipped registers the children it has, once, under the batch lock and
+    // before this tick reads its log (DESIGN-parent-child-list.md). A parent
+    // already on the list, or with no children spawned, reads nothing here.
+    if _batch_lock.is_some() && !crate::cli::child_list::uses_child_list(&events) {
+        if let Err(e) = crate::cli::child_list::backfill_if_needed(backend, &name) {
+            let ne = NextError {
+                code: NextErrorCode::PersistenceError,
+                message: format!("failed to register the parent's children: {}", e),
+                details: vec![],
+            };
+            let json = serde_json::json!({"error": ne});
+            exit_with_error_code(json, ne.code.exit_code());
+        }
+    }
 
     // 7. Register signal handlers for clean shutdown.
     let shutdown = Arc::new(AtomicBool::new(false));

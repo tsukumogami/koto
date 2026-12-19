@@ -481,6 +481,69 @@ pub fn init_child_as_skip_marker_from_parent(
     .map(|_| ())
 }
 
+/// [`init_child_from_parent`] with the child's header `session_id` chosen by
+/// the caller: a batch parent mints it and registers the child in its own log
+/// before it creates the child (DESIGN-parent-child-list.md).
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)]
+pub fn init_child_from_parent_with_id(
+    backend: &dyn SessionBackend,
+    parent_name: Option<&str>,
+    child_name: &str,
+    template_path: &Path,
+    vars: &[String],
+    cache: &mut TemplateCompileCache,
+    spawn_entry: Option<SpawnEntrySnapshot>,
+    session_id: &str,
+) -> Result<(), TaskSpawnError> {
+    init_child_core(
+        backend,
+        parent_name,
+        child_name,
+        template_path,
+        vars,
+        cache,
+        spawn_entry,
+        None,
+        None,
+        false,
+        Some(session_id),
+    )
+    .map(|_| ())
+}
+
+/// [`init_child_as_skip_marker_from_parent`] with the child's header
+/// `session_id` chosen by the caller, as for
+/// [`init_child_from_parent_with_id`].
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)]
+pub fn init_child_as_skip_marker_from_parent_with_id(
+    backend: &dyn SessionBackend,
+    parent_name: Option<&str>,
+    child_name: &str,
+    template_path: &Path,
+    vars: &[String],
+    cache: &mut TemplateCompileCache,
+    spawn_entry: Option<SpawnEntrySnapshot>,
+    skipped_state_name: &str,
+    session_id: &str,
+) -> Result<(), TaskSpawnError> {
+    init_child_core(
+        backend,
+        parent_name,
+        child_name,
+        template_path,
+        vars,
+        cache,
+        spawn_entry,
+        Some(skipped_state_name),
+        None,
+        false,
+        Some(session_id),
+    )
+    .map(|_| ())
+}
+
 /// Canonical form of `path`, falling back to the path as given when it
 /// cannot be canonicalized.
 ///

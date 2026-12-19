@@ -566,6 +566,26 @@ fn retry_respawn_shadows_stale_child_completed_event() {
         child_session_dir(tmp.path(), "parent.A").exists(),
         "post-condition: respawned child must be on disk"
     );
+    // The respawn paths register the child they create in the parent's
+    // log, with its id, and a parent on the child list reads only the
+    // child its registration names (DESIGN-parent-child-list.md). `koto
+    // init --parent` doesn't register yet, so register the re-init's id
+    // here, as those paths do.
+    {
+        use koto::session::SessionBackend;
+        let backend = koto::session::local::LocalBackend::with_base_dir(sessions_base(tmp.path()));
+        let header = backend.read_header("parent.A").unwrap();
+        let (_, parent_events) = backend.read_events("parent").unwrap();
+        koto::cli::child_list::register_child(
+            &backend,
+            "parent",
+            koto::cli::child_list::current_epoch(&parent_events),
+            "parent.A",
+            "A",
+            &header.session_id,
+        )
+        .unwrap();
+    }
 
     // Sanity: the respawned child is at its initial (non-terminal)
     // state `work`.

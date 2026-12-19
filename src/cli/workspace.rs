@@ -1954,6 +1954,7 @@ mod tests {
                     final_state: "done".to_string(),
                     result: None,
                     failure_reason: None,
+                    session_id: None,
                 },
                 "2026-01-01T00:00:01Z",
             )

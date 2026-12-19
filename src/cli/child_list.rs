@@ -1,0 +1,387 @@
+//! The list of a batch parent's children, held in the parent's own log
+//! (DESIGN-parent-child-list.md).
+//!
+//! A parent appends a `child_registered` event before it creates each
+//! child, carrying the session id it minted for the child, the child's
+//! name, its task and the epoch. The scheduler and the `children-complete`
+//! gate read a parent's children from those registrations, by name, and
+//! accept a session only when its header carries the registered id. A log
+//! that holds neither a registration nor the backfill marker keeps the old
+//! header scan, so a parent that never ran a batch under this koto loses no
+//! child it already has.
+//!
+//! A parent that was running a batch when the list shipped gets its
+//! registrations from [`backfill_if_needed`]: one store listing, then a
+//! `child_list_begun` marker, after which the parent is never listed again.
+
+use std::collections::HashMap;
+
+use crate::engine::types::{
+    generate_session_id, now_iso8601, ChildListBegun, ChildRegistered, Event, EventPayload,
+    StateFileHeader,
+};
+use crate::session::SessionBackend;
+
+/// The `source` a backfill records on its `child_list_begun` marker.
+pub const BACKFILL_SOURCE: &str = "backfill";
+
+/// One child the parent registered, as its latest registration for the
+/// task in the current epoch states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredChild {
+    pub session_id: String,
+    pub name: String,
+    pub task_name: String,
+    pub epoch: u64,
+}
+
+/// The parent's current epoch: the number of `rewound` events in its log.
+pub fn current_epoch(events: &[Event]) -> u64 {
+    events
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::Rewound { .. }))
+        .count() as u64
+}
+
+/// True when the parent's children are read from its registrations: the
+/// log holds a `child_registered` or a `child_list_begun`.
+pub fn uses_child_list(events: &[Event]) -> bool {
+    events.iter().any(|e| {
+        matches!(
+            e.payload,
+            EventPayload::ChildRegistered(_) | EventPayload::ChildListBegun(_)
+        )
+    })
+}
+
+/// The children registered for the current epoch, one per task. The latest
+/// registration for a task wins (a respawn registers again with its new id,
+/// and a retry that rewinds a child in place registers the same id again);
+/// the list keeps the order in which each task was first registered.
+pub fn registered_children(events: &[Event]) -> Vec<RegisteredChild> {
+    let epoch = current_epoch(events);
+    let mut order: Vec<String> = Vec::new();
+    let mut latest: HashMap<String, RegisteredChild> = HashMap::new();
+    for e in events {
+        let EventPayload::ChildRegistered(r) = &e.payload else {
+            continue;
+        };
+        if r.epoch != epoch {
+            continue;
+        }
+        if !latest.contains_key(&r.task_name) {
+            order.push(r.task_name.clone());
+        }
+        latest.insert(
+            r.task_name.clone(),
+            RegisteredChild {
+                session_id: r.session_id.clone(),
+                name: r.name.clone(),
+                task_name: r.task_name.clone(),
+                epoch: r.epoch,
+            },
+        );
+    }
+    order
+        .into_iter()
+        .filter_map(|task| latest.remove(&task))
+        .collect()
+}
+
+/// The registered id of each task in the current epoch, or an empty map
+/// when the log doesn't use the child list.
+pub fn registered_ids(events: &[Event]) -> HashMap<String, String> {
+    if !uses_child_list(events) {
+        return HashMap::new();
+    }
+    registered_children(events)
+        .into_iter()
+        .map(|c| (c.task_name, c.session_id))
+        .collect()
+}
+
+/// False when a `child_completed` record names a child id other than its
+/// task's registered one: the record belongs to a child the parent has
+/// since replaced. A record without an id, or a task with no registration,
+/// is current.
+pub fn completion_is_current(
+    ids: &HashMap<String, String>,
+    task_name: &str,
+    session_id: Option<&str>,
+) -> bool {
+    match (session_id, ids.get(task_name)) {
+        (Some(id), Some(registered)) => id == registered,
+        _ => true,
+    }
+}
+
+/// What reading a registered child by its name found.
+#[derive(Debug)]
+pub enum ChildRead {
+    /// The session at the name carries the registered id.
+    Child(Box<StateFileHeader>, Vec<Event>),
+    /// No session holds the name.
+    Absent,
+    /// A session holds the name, but its header carries another id: it is
+    /// not the registered child.
+    OtherSession,
+    /// A session holds the name and couldn't be read.
+    Unreadable(String),
+}
+
+/// Read a registered child by its name and check its header id.
+pub fn read_registered(backend: &dyn SessionBackend, child: &RegisteredChild) -> ChildRead {
+    match backend.read_events(&child.name) {
+        Ok((header, events)) => {
+            if header.session_id == child.session_id {
+                ChildRead::Child(Box::new(header), events)
+            } else {
+                ChildRead::OtherSession
+            }
+        }
+        Err(e) => {
+            if backend.exists(&child.name) {
+                ChildRead::Unreadable(e.to_string())
+            } else {
+                ChildRead::Absent
+            }
+        }
+    }
+}
+
+/// True when the session at the child's name carries the registered id,
+/// read from its header alone.
+pub fn holds_registered(backend: &dyn SessionBackend, child: &RegisteredChild) -> bool {
+    backend
+        .read_header(&child.name)
+        .map(|h| h.session_id == child.session_id)
+        .unwrap_or(false)
+}
+
+/// Append a `child_registered` event to the parent's log.
+pub fn register_child(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    epoch: u64,
+    child_name: &str,
+    task_name: &str,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let payload = EventPayload::ChildRegistered(ChildRegistered {
+        session_id: session_id.to_string(),
+        name: child_name.to_string(),
+        task_name: task_name.to_string(),
+        epoch,
+    });
+    backend.append_event(parent_name, &payload, &now_iso8601())
+}
+
+/// Mint a session id for a child and register it in the parent's log. The
+/// caller creates the child with the returned id; a crash between the two
+/// leaves a registration with no session behind it, which reads as
+/// [`ChildRead::Absent`].
+pub fn mint_and_register(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    epoch: u64,
+    child_name: &str,
+    task_name: &str,
+) -> anyhow::Result<String> {
+    let session_id = generate_session_id();
+    register_child(
+        backend,
+        parent_name,
+        epoch,
+        child_name,
+        task_name,
+        &session_id,
+    )?;
+    Ok(session_id)
+}
+
+/// The `rewound` event's seq that opened the current epoch, if any.
+fn epoch_start_seq(events: &[Event]) -> Option<u64> {
+    events
+        .iter()
+        .rev()
+        .find(|e| matches!(e.payload, EventPayload::Rewound { .. }))
+        .map(|e| e.seq)
+}
+
+/// True when the current epoch shows children were spawned: a
+/// `scheduler_ran` that spawned any, or a `child_completed`.
+fn epoch_spawned_children(events: &[Event]) -> bool {
+    let start = epoch_start_seq(events);
+    events
+        .iter()
+        .filter(|e| start.is_none_or(|s| e.seq > s))
+        .any(|e| match &e.payload {
+            EventPayload::SchedulerRan { tick_summary, .. } => tick_summary.spawned_count > 0,
+            EventPayload::ChildCompleted { .. } => true,
+            _ => false,
+        })
+}
+
+/// What [`backfill_if_needed`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backfill {
+    /// The log already uses the child list, or shows no spawned children:
+    /// nothing was listed or written.
+    NotNeeded,
+    /// The store was listed once, these children were registered, and the
+    /// marker was appended.
+    Registered(Vec<RegisteredChild>),
+}
+
+/// Register the children of a batch the parent was already running when the
+/// child list shipped (DESIGN-parent-child-list.md, Decision 5).
+///
+/// Runs only when the parent's log holds no registration and no marker and
+/// its current epoch shows spawned children. It then lists the store once
+/// and registers each session whose header names this parent, whose name is
+/// `<parent>.<something>`, and whose `parent_session_id`, when present, is
+/// the parent's own id. The registrations carry each child's own header id.
+/// One `child_list_begun` marker follows, so the listing never runs again.
+///
+/// The caller holds the parent's batch lock.
+pub fn backfill_if_needed(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+) -> anyhow::Result<Backfill> {
+    let (parent_header, events) = backend.read_events(parent_name)?;
+    if uses_child_list(&events) || !epoch_spawned_children(&events) {
+        return Ok(Backfill::NotNeeded);
+    }
+    let epoch = current_epoch(&events);
+    let prefix = format!("{}.", parent_name);
+    let mut sessions = backend.list()?;
+    sessions.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut registered = Vec::new();
+    for info in sessions {
+        if info.parent_workflow.as_deref() != Some(parent_name) {
+            continue;
+        }
+        let Some(task_name) = info.id.strip_prefix(&prefix) else {
+            continue;
+        };
+        if task_name.is_empty() {
+            continue;
+        }
+        let header = match backend.read_header(&info.id) {
+            Ok(h) => h,
+            Err(_) => continue,
+        };
+        if header.parent_workflow.as_deref() != Some(parent_name) {
+            continue;
+        }
+        if let Some(pid) = header.parent_session_id.as_deref() {
+            if pid != parent_header.session_id {
+                continue;
+            }
+        }
+        let child = RegisteredChild {
+            session_id: header.session_id.clone(),
+            name: info.id.clone(),
+            task_name: task_name.to_string(),
+            epoch,
+        };
+        register_child(
+            backend,
+            parent_name,
+            epoch,
+            &child.name,
+            &child.task_name,
+            &child.session_id,
+        )?;
+        registered.push(child);
+    }
+    let marker = EventPayload::ChildListBegun(ChildListBegun {
+        epoch,
+        source: BACKFILL_SOURCE.to_string(),
+    });
+    backend.append_event(parent_name, &marker, &now_iso8601())?;
+    Ok(Backfill::Registered(registered))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(seq: u64, payload: EventPayload) -> Event {
+        Event {
+            seq,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            event_type: payload.type_name().to_string(),
+            payload,
+            idempotency_hash: None,
+        }
+    }
+
+    fn reg(seq: u64, task: &str, id: &str, epoch: u64) -> Event {
+        ev(
+            seq,
+            EventPayload::ChildRegistered(ChildRegistered {
+                session_id: id.to_string(),
+                name: format!("p.{}", task),
+                task_name: task.to_string(),
+                epoch,
+            }),
+        )
+    }
+
+    fn rewound(seq: u64) -> Event {
+        ev(
+            seq,
+            EventPayload::Rewound {
+                from: "b".to_string(),
+                to: "a".to_string(),
+                rationale: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_log_without_registrations_keeps_the_scan() {
+        assert!(!uses_child_list(&[]));
+        assert!(registered_children(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_latest_registration_for_a_task_wins_in_first_order() {
+        let events = vec![
+            reg(1, "a", "id-a", 0),
+            reg(2, "b", "id-b", 0),
+            reg(3, "a", "id-a2", 0),
+        ];
+        assert!(uses_child_list(&events));
+        let list = registered_children(&events);
+        let pairs: Vec<(&str, &str)> = list
+            .iter()
+            .map(|c| (c.task_name.as_str(), c.session_id.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![("a", "id-a2"), ("b", "id-b")]);
+    }
+
+    #[test]
+    fn a_rewind_leaves_the_earlier_epochs_registrations_out() {
+        let events = vec![reg(1, "a", "id-a", 0), rewound(2), reg(3, "b", "id-b", 1)];
+        assert_eq!(current_epoch(&events), 1);
+        let list = registered_children(&events);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].task_name, "b");
+        assert_eq!(list[0].epoch, 1);
+    }
+
+    #[test]
+    fn the_marker_alone_puts_the_log_on_the_list() {
+        let events = vec![ev(
+            1,
+            EventPayload::ChildListBegun(ChildListBegun {
+                epoch: 0,
+                source: BACKFILL_SOURCE.to_string(),
+            }),
+        )];
+        assert!(uses_child_list(&events));
+        assert!(registered_children(&events).is_empty());
+    }
+}
