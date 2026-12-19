@@ -50,10 +50,17 @@ use crate::session::fleet::{is_session_name, is_workspace_prefix, FleetBucket, P
 use crate::session::local::LocalBackend;
 use crate::session::{Backend, SessionBackend};
 
+pub mod read;
 pub mod spool;
 
 #[cfg(test)]
 mod tests;
+
+pub use read::{
+    enumerate, enumerate_in, original_in, read_copy, read_copy_in, source_for, Accepted,
+    BucketSource, Carried, Conflict, Copies, CopyKey, CopySource, Filters, Item, LocalSource,
+    MayBeMissing, PointerRead, Refusal, Refused, Standing,
+};
 
 /// The reserved area's root, under the receiving session's `ctx/`.
 pub const AREA: &str = "koto/children";
@@ -87,6 +94,12 @@ pub mod codes {
     pub const COPY_UNRESOLVED: &str = "decision_copy_unresolved";
     /// The copy couldn't be spooled, so nothing was written.
     pub const COPY_SPOOL_FAILED: &str = "decision_copy_spool_failed";
+    /// The copy asked for isn't accepted: its key failed its checks, it is
+    /// unlinked, or its key and bundle disagree.
+    pub const COPY_NOT_ACCEPTED: &str = "decision_copy_not_accepted";
+    /// The reserved area or a children pointer couldn't be read, so nothing
+    /// is reported as accepted or as missing.
+    pub const COPIES_UNREAD: &str = "decision_copies_unread";
 }
 
 // ===== Format =====
