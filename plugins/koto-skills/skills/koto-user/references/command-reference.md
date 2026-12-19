@@ -1798,6 +1798,7 @@ Configuration commands are primarily used during environment setup. Most agents 
 
 ```
 koto config get <key>            # Print the value of a dotted key; exit 1 if unset
+koto config get --show-secret <key>  # Real value of session.cloud.access_key/secret_key (they print <set> without it)
 koto config set <key> <value>    # Write to project config (.koto/config.toml)
 koto config set <key> <value> --user   # Write to user config (~/.koto/config.toml)
 koto config unset <key>          # Remove from project config
