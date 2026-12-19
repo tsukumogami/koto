@@ -204,18 +204,20 @@ changes theirs too (koto#698).
 
 **Check**: Run `cargo test --test session_update_children_test`: a parent with
 three children (one live in the old directory, one live already in the new
-directory, one terminal) is updated with and without `--children`, on the
-local backend and on the in-process S3 endpoint, and the output, events and
-headers match each criterion. `cargo test --test doc_names` passes.
+directory, one terminal) and a live grandchild is updated with and without
+`--children` on the local backend, and the output, events and headers match
+each criterion. `cargo test --test cloud_working_dir_test` carries a child on
+the in-process S3 endpoint and finds it by name from a second host through its
+own pointer. `cargo test --test doc_names` passes.
 
 **Dependencies**: Step 3
 
 **Files**: `src/cli/mod.rs`, `src/cli/session.rs`,
-`tests/session_update_children_test.rs`
+`tests/session_update_children_test.rs`, `tests/cloud_working_dir_test.rs`
 
 ## Implementation Sequence
 
 The steps run in order, each in its own pull request. Step 4 shares code with
-the parent-child list (`docs/designs/DESIGN-parent-child-list.md`); if that
-work lands first, step 4 reads the parent's list of children instead of the
-name-prefix walk.
+the parent-child list (`docs/designs/DESIGN-parent-child-list.md`); step 4
+finds a parent's children by listing the sessions whose header names it as
+parent, and if that work lands first it reads the parent's list instead.

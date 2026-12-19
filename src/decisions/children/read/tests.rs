@@ -20,10 +20,10 @@ use serde_json::{json, Value};
 
 // ===== Harness =====
 
-const CP: &str = "0123456789abcdef";
+pub(in crate::decisions::children) const CP: &str = "0123456789abcdef";
 const OTHER: &str = "fedcba9876543210";
-const POS_SID: &str = "s-pos";
-const DEC_SID: &str = "s-dec";
+pub(in crate::decisions::children) const POS_SID: &str = "s-pos";
+pub(in crate::decisions::children) const DEC_SID: &str = "s-dec";
 
 /// An in-memory reserved area that counts the reads made of it.
 #[derive(Default)]
@@ -78,7 +78,7 @@ impl CopySource for Mem {
     }
 }
 
-fn pointer_body(holder: &str) -> PointerBody {
+pub(in crate::decisions::children) fn pointer_body(holder: &str) -> PointerBody {
     PointerBody {
         v: POINTER_VERSION,
         holder_session_id: holder.into(),
@@ -87,11 +87,17 @@ fn pointer_body(holder: &str) -> PointerBody {
     }
 }
 
-fn pointer_bytes(holder: &str) -> Vec<u8> {
+pub(in crate::decisions::children) fn pointer_bytes(holder: &str) -> Vec<u8> {
     serde_json::to_vec(&pointer_body(holder)).unwrap()
 }
 
-fn record(name: &str, sid: &str, id: &str, kind: &str, subject: Value) -> DecisionBody {
+pub(in crate::decisions::children) fn record(
+    name: &str,
+    sid: &str,
+    id: &str,
+    kind: &str,
+    subject: Value,
+) -> DecisionBody {
     DecisionBody {
         v: crate::decisions::FORMAT_VERSION,
         id: id.into(),
@@ -138,7 +144,7 @@ fn record(name: &str, sid: &str, id: &str, kind: &str, subject: Value) -> Decisi
     }
 }
 
-fn note(id: &str) -> DecisionBody {
+pub(in crate::decisions::children) fn note(id: &str) -> DecisionBody {
     record(
         "child",
         DEC_SID,
@@ -148,7 +154,7 @@ fn note(id: &str) -> DecisionBody {
     )
 }
 
-fn question(id: &str, name: &str) -> DecisionBody {
+pub(in crate::decisions::children) fn question(id: &str, name: &str) -> DecisionBody {
     record(
         "child",
         DEC_SID,
@@ -158,7 +164,7 @@ fn question(id: &str, name: &str) -> DecisionBody {
     )
 }
 
-fn holder(prefix: &str, name: &str, sid: &str) -> Holder {
+pub(in crate::decisions::children) fn holder(prefix: &str, name: &str, sid: &str) -> Holder {
     Holder {
         prefix: prefix.into(),
         name: name.into(),
@@ -168,7 +174,7 @@ fn holder(prefix: &str, name: &str, sid: &str) -> Holder {
 
 /// A bundle of `body` from the child `child` at prefix [`CP`], whose
 /// copying started when this bundle was written.
-fn bundle_of(child: &str, body: &DecisionBody) -> Bundle {
+pub(in crate::decisions::children) fn bundle_of(child: &str, body: &DecisionBody) -> Bundle {
     Bundle {
         v: BUNDLE_VERSION,
         koto_version: "test".into(),
@@ -194,12 +200,15 @@ fn bundle_of(child: &str, body: &DecisionBody) -> Bundle {
     }
 }
 
-fn key_of(child: &str, decider_sid: &str, id: &str) -> String {
+pub(in crate::decisions::children) fn key_of(child: &str, decider_sid: &str, id: &str) -> String {
     format!("{AREA}/{CP}/{child}/{decider_sid}/{id}")
 }
 
 /// The child `child`'s copy of `body`: its key and bytes.
-fn copy_of(child: &str, body: &DecisionBody) -> (String, Vec<u8>) {
+pub(in crate::decisions::children) fn copy_of(
+    child: &str,
+    body: &DecisionBody,
+) -> (String, Vec<u8>) {
     (
         key_of(child, &body.session.id, &body.id),
         bundle_of(child, body).to_bytes().unwrap(),
@@ -207,13 +216,13 @@ fn copy_of(child: &str, body: &DecisionBody) -> (String, Vec<u8>) {
 }
 
 /// A host for the open-state reads: an empty local store in a temp dir.
-struct Host {
+pub(crate) struct Host {
     _tmp: tempfile::TempDir,
-    backend: Backend,
+    pub(crate) backend: Backend,
 }
 
 impl Host {
-    fn new() -> Host {
+    pub(crate) fn new() -> Host {
         let tmp = tempfile::TempDir::new().unwrap();
         let local = LocalBackend::with_base_dir(tmp.path().join("sessions"));
         Host {
@@ -230,12 +239,12 @@ impl Host {
         }
     }
 
-    fn local(&self) -> &LocalBackend {
+    pub(crate) fn local(&self) -> &LocalBackend {
         local_of(&self.backend)
     }
 
     /// A session `name` with an anchor header, and its session id.
-    fn anchor(&self, name: &str) -> String {
+    pub(crate) fn anchor(&self, name: &str) -> String {
         let mut header: StateFileHeader = serde_json::from_value(json!({
             "schema_version": 1,
             "workflow": name,

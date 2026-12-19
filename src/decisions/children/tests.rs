@@ -13,13 +13,13 @@ use serde_json::json;
 
 // ===== Harness =====
 
-struct Tree {
-    _tmp: tempfile::TempDir,
-    backend: Backend,
+pub(crate) struct Tree {
+    pub(crate) _tmp: tempfile::TempDir,
+    pub(crate) backend: Backend,
 }
 
 impl Tree {
-    fn new() -> Tree {
+    pub(crate) fn new() -> Tree {
         let tmp = tempfile::TempDir::new().unwrap();
         let local = LocalBackend::with_base_dir(tmp.path().join("sessions"));
         Tree {
@@ -28,12 +28,12 @@ impl Tree {
         }
     }
 
-    fn local(&self) -> &LocalBackend {
+    pub(crate) fn local(&self) -> &LocalBackend {
         local_of(&self.backend)
     }
 
     /// An anchor named `name`, dispatched by `parent` when given.
-    fn anchor(&self, name: &str, parent: Option<&str>) -> String {
+    pub(crate) fn anchor(&self, name: &str, parent: Option<&str>) -> String {
         let mut header: StateFileHeader = serde_json::from_value(json!({
             "schema_version": 1,
             "workflow": name,
@@ -68,7 +68,7 @@ impl Tree {
         header.session_id
     }
 
-    fn reparent(&self, name: &str, old: &str, new: &str) {
+    pub(crate) fn reparent(&self, name: &str, old: &str, new: &str) {
         self.local()
             .append_event(
                 name,
@@ -83,11 +83,11 @@ impl Tree {
             .unwrap();
     }
 
-    fn prefix(&self) -> String {
+    pub(crate) fn prefix(&self) -> String {
         crate::session::fleet::local_store_prefix(self.local()).unwrap()
     }
 
-    fn holder(&self, name: &str, sid: &str) -> Holder {
+    pub(crate) fn holder(&self, name: &str, sid: &str) -> Holder {
         Holder {
             prefix: self.prefix(),
             name: name.to_string(),
@@ -95,20 +95,26 @@ impl Tree {
         }
     }
 
-    fn ctx(&self, session: &str) -> PathBuf {
+    pub(crate) fn ctx(&self, session: &str) -> PathBuf {
         self.local().ctx_path(session)
     }
 
     /// The copy of `decider`'s record `id` in `receiver`, for the child
     /// at `position`.
-    fn copy_path(&self, receiver: &str, position: &str, decider_sid: &str, id: &str) -> PathBuf {
+    pub(crate) fn copy_path(
+        &self,
+        receiver: &str,
+        position: &str,
+        decider_sid: &str,
+        id: &str,
+    ) -> PathBuf {
         key_path(
             &self.ctx(receiver),
             &format!("{AREA}/{}/{position}/{decider_sid}/{id}", self.prefix()),
         )
     }
 
-    fn children_files(&self, receiver: &str) -> Vec<PathBuf> {
+    pub(crate) fn children_files(&self, receiver: &str) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut stack = vec![self.ctx(receiver).join("koto").join("children")];
         while let Some(d) = stack.pop() {
@@ -126,25 +132,25 @@ impl Tree {
         out
     }
 
-    fn write(&self, session: &str, kind: &str) -> Result<DecisionBody, DecisionError> {
+    pub(crate) fn write(&self, session: &str, kind: &str) -> Result<DecisionBody, DecisionError> {
         store::write(&self.backend, session, |id| {
             Ok(body(session, id, kind, "x"))
         })
     }
 
     /// Tear `name` down: its whole session directory goes.
-    fn remove(&self, name: &str) {
+    pub(crate) fn remove(&self, name: &str) {
         std::fs::remove_dir_all(SessionBackend::session_dir(self.local(), name)).unwrap();
     }
 
-    fn session_dir(&self, name: &str) -> PathBuf {
+    pub(crate) fn session_dir(&self, name: &str) -> PathBuf {
         SessionBackend::session_dir(self.local(), name)
     }
 }
 
 /// A hash of every path and every file's bytes under the tree's root,
 /// walked in sorted order.
-fn store_hash(t: &Tree) -> u64 {
+pub(crate) fn store_hash(t: &Tree) -> u64 {
     use std::hash::{Hash, Hasher};
     let root = t._tmp.path();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -169,7 +175,7 @@ fn store_hash(t: &Tree) -> u64 {
     hasher.finish()
 }
 
-fn body(session: &str, id: &str, kind: &str, text: &str) -> DecisionBody {
+pub(crate) fn body(session: &str, id: &str, kind: &str, text: &str) -> DecisionBody {
     DecisionBody {
         v: crate::decisions::FORMAT_VERSION,
         id: id.into(),
@@ -216,11 +222,11 @@ fn body(session: &str, id: &str, kind: &str, text: &str) -> DecisionBody {
     }
 }
 
-fn read_bundle(path: &Path) -> Bundle {
+pub(crate) fn read_bundle(path: &Path) -> Bundle {
     parse_bundle(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn stored(tree: &Tree, session: &str, id: &str) -> Vec<u8> {
+pub(crate) fn stored(tree: &Tree, session: &str, id: &str) -> Vec<u8> {
     std::fs::read(key_path(&tree.ctx(session), &Area::Decisions.key(id))).unwrap()
 }
 
@@ -233,7 +239,7 @@ fn pointer() -> PointerBody {
     }
 }
 
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     #[cfg(unix)]
     {
         // SAFETY: geteuid has no preconditions.

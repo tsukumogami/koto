@@ -70,6 +70,12 @@ pub(super) fn classify(command: &Command) -> Guard {
             // from another store itself, before it stores a plan or removes
             // anything.
             SessionCommand::Prune { .. } => Unguarded,
+            // Writes copies for every session under a path, so there is no
+            // one session to guard: when any of them records another store,
+            // `handle_ensure` marks this store's sessions unchecked and
+            // refuses the run. The walk skips a receiver that does, as prune
+            // checks each candidate itself.
+            SessionCommand::Ensure { .. } => Unguarded,
             SessionCommand::Resolve { name, .. } => w(name),
             SessionCommand::Flush { name } => w(name),
             SessionCommand::Update { name, .. } => w(name),
@@ -132,6 +138,7 @@ pub(super) fn classify(command: &Command) -> Guard {
             | DecisionsSubcommand::Carry { name, .. }
             | DecisionsSubcommand::Moot { name, .. }
             | DecisionsSubcommand::SettleOnIntent { name, .. } => w(name),
+            DecisionsSubcommand::BackfillCopies { session } => w(session),
             DecisionsSubcommand::Inherit { inherit, .. } => w(&inherit.in_session),
             DecisionsSubcommand::Dismiss { dismiss, .. } => w(&dismiss.in_session),
             DecisionsSubcommand::Content { action } => match action {
@@ -421,6 +428,7 @@ mod tests {
         "template validate-feed",
         "template export",
         "session prune",
+        "session ensure",
         "session index audit",
         "session index declare",
         "session index revoke",

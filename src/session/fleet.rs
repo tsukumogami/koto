@@ -340,6 +340,19 @@ pub trait FleetBucket: Sync {
     /// left as it is.
     fn fleet_create(&self, key: &str, bytes: &[u8]) -> Result<bool, String>;
 
+    /// HEAD `key`: whether an object is there. `Err` for any answer that
+    /// settles neither, so a failed request never reads as absent.
+    fn fleet_head(&self, key: &str) -> Result<bool, String> {
+        Ok(self.fleet_get(key, 0)?.is_some())
+    }
+
+    /// [`FleetBucket::fleet_head`], waiting at most `wait` for the answer,
+    /// as [`FleetBucket::fleet_list_within`] does.
+    fn fleet_head_within(&self, key: &str, wait: std::time::Duration) -> Result<bool, String> {
+        let _ = wait;
+        self.fleet_head(key)
+    }
+
     /// [`FleetBucket::fleet_list`], waiting at most `wait` for the answer:
     /// past it the read fails and its request is left to end by itself.
     /// A store with no network (a test's) may ignore `wait`.

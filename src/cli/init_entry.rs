@@ -671,15 +671,16 @@ fn refuse_replaced(backend: &Backend, entry: &EntryFlags, name: &str, events: &[
 
 /// Refuse `--replace-terminal` over finished session `name` when it holds
 /// what an open question depends on (the open question itself, the answer
-/// in effect for one, or a pass-up its current addressee rests on), or when
-/// its decisions can't be read to tell: code `holds_question`, exit 2,
-/// nothing judged, moved or removed. Either way the replace would lose it:
-/// moving the session aside renames it, and its decisions, which name the
-/// session, stop reading; removing it loses them outright. Read from the
-/// local store only, so the cloud backend makes no request for it.
+/// in effect for one, or a pass-up its current addressee rests on) or the
+/// only copy of a removed child's open item, or when its decisions can't be
+/// read to tell: code `holds_question`, exit 2, nothing judged, moved or
+/// removed. Either way the replace would lose it: moving the session aside
+/// renames it, and its decisions, which name the session, stop reading;
+/// removing it loses them outright. Under the cloud backend the copies cost
+/// one listing ([`super::session::question_holds`]).
 fn refuse_question_holder(backend: &Backend, entry: &EntryFlags, name: &str) {
     use crate::session::hierarchy::display_text;
-    let orphans = super::session::question_holds(backend.local_base_dir(), name);
+    let orphans = super::session::question_holds(backend, backend.local_base_dir(), name);
     if !orphans.refuses() {
         return;
     }

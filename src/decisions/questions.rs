@@ -42,6 +42,7 @@ use serde_json::{json, Value};
 
 use super::body::{DecisionBody, Recipient, Target};
 use super::chain;
+use super::children::orphaned::{self, HeldCopies};
 use super::read::{self, Entry};
 use super::standing::{self, Index, QuestionIndex};
 use super::FORMAT_VERSION;
@@ -1290,14 +1291,19 @@ pub enum TickHold {
     Open(Vec<String>),
     /// The person's answers it holds whose reading is `verified` here.
     PersonAnswers(Vec<VerifiedAnswer>),
+    /// The undecided items of removed children it holds the only copies
+    /// of, the copies it owes, or what couldn't be read to tell.
+    Copies(HeldCopies),
 }
 
 /// What keeps session `session` at its terminal tick for its questions:
 /// the open questions it raised, else the person's answers it holds that
-/// read verified here, else nothing. One read of its own decisions: the
-/// store is scanned only when it raised a question, and a host-local note
-/// is read only when it holds an answer carrying a prompt, so a session
-/// with neither pays that read alone.
+/// read verified here, else the copies it holds of removed children's
+/// undecided items ([`orphaned::held`]), else nothing. One read of its own
+/// decisions: the store is scanned only when it raised a question, a
+/// host-local note is read only when it holds an answer carrying a prompt,
+/// and the copies only when it holds any, so a session with none of them
+/// pays that read and one look for the copies' directory.
 ///
 /// A raiser holding a counted program answer to its own question keeps it
 /// as [`TickHold::PersonAnswers`] (retention `person_answer`), never as an
@@ -1306,7 +1312,9 @@ pub enum TickHold {
 /// Only the open asks it raised hold it ([`counts_as_question`]): an open
 /// `action`, `check` or `review` need leaves its raiser's terminal tick as
 /// though it weren't there. A parent's sweep of its finished children asks
-/// [`sweep_hold`] instead, which keeps a child for every open need.
+/// [`sweep_hold`] instead, which keeps a child for every open need. A copy
+/// of a removed child's item holds it whatever the item's kind, at both:
+/// no other record of it is left to settle.
 pub fn tick_hold(backend: &Backend, session: &str) -> Option<TickHold> {
     hold_for(backend, session, true)
 }
@@ -1334,7 +1342,11 @@ fn hold_for(backend: &Backend, session: &str, asks_only: bool) -> Option<TickHol
         }
     }
     let answers = verified_among(backend, session, own_decisions(&own));
-    (!answers.is_empty()).then_some(TickHold::PersonAnswers(answers))
+    if !answers.is_empty() {
+        return Some(TickHold::PersonAnswers(answers));
+    }
+    let copies = orphaned::held(backend, session);
+    copies.keeps().then_some(TickHold::Copies(copies))
 }
 
 /// What an explicit removal of a session would orphan, and what couldn't
@@ -1349,12 +1361,16 @@ pub struct Orphans {
     /// read. Either could hide a hold, so an explicit removal is refused
     /// for them as it is for a hold.
     pub unreadable: Vec<String>,
+    /// The undecided items of removed children the session holds the only
+    /// copies of and the copies it owes ([`orphaned::held`]), and what
+    /// couldn't be read to tell.
+    pub copies: HeldCopies,
 }
 
 impl Orphans {
     /// Whether an explicit removal is refused without `--force`.
     pub fn refuses(&self) -> bool {
-        !self.holds.is_empty() || !self.unreadable.is_empty()
+        !self.holds.is_empty() || !self.unreadable.is_empty() || self.copies.keeps()
     }
 }
 
@@ -1396,9 +1412,10 @@ fn session_with_id(
 
 /// What an explicit removal of session `session` would orphan
 /// ([`holds_of`]) and what couldn't be read to tell, from the local store
-/// only: nothing, at the cost of a read of its own decisions, when every
-/// entry of its own reads and none is a question or an aimed answer or
-/// pass-up.
+/// only: nothing, at the cost of a read of its own decisions and a look
+/// for the copies' directory, when every entry of its own reads, none is a
+/// question or an aimed answer or pass-up, and it holds no copy of a
+/// child's record.
 pub fn orphans(backend: &Backend, session: &str) -> Orphans {
     let own = read::read_session_with(backend, session, false);
     let mut out = Orphans {
@@ -1411,6 +1428,7 @@ pub fn orphans(backend: &Backend, session: &str) -> Orphans {
                 Entry::Decision(_) => None,
             })
             .collect(),
+        copies: orphaned::held(backend, session),
         ..Orphans::default()
     };
     let counts = own.iter().any(|e| match e {
@@ -1760,6 +1778,95 @@ fn run_of(backend: &Backend, session: &str) -> Vec<String> {
         run.extend(chain::run_predecessors(backend, session));
     }
     run
+}
+
+#[cfg(test)]
+mod orphaned_copy_tests {
+    use super::*;
+    use crate::decisions::children::orphaned::tests::{dismiss, parent, plant_copy, plant_need};
+
+    const ID: &str = "000000000001";
+
+    fn copies_of(hold: Option<TickHold>) -> HeldCopies {
+        match hold {
+            Some(TickHold::Copies(held)) => held,
+            other => panic!("not held for its copies: {other:?}"),
+        }
+    }
+
+    /// A removed child's open question or need keeps a holder with no open
+    /// decision of its own at its tick and at a parent's sweep, and an
+    /// explicit removal names it, until the item is dismissed.
+    #[test]
+    fn a_removed_childs_open_item_holds_at_the_tick_the_sweep_and_cleanup() {
+        for plant in [plant_copy, plant_need] {
+            let (host, ctx) = parent();
+            assert!(tick_hold(&host.backend, "parent").is_none());
+            assert!(sweep_hold(&host.backend, "parent").is_none());
+            assert!(!orphans(&host.backend, "parent").refuses());
+
+            let identity = plant(&ctx, "child", ID);
+            let want = vec![identity];
+            let tick = copies_of(tick_hold(&host.backend, "parent"));
+            assert_eq!(tick.identities(), want);
+            let sweep = copies_of(sweep_hold(&host.backend, "parent"));
+            assert_eq!(sweep.identities(), want);
+            let removal = orphans(&host.backend, "parent");
+            assert!(removal.refuses());
+            assert_eq!(removal.copies.identities(), want);
+            assert!(removal.holds.is_empty() && removal.unreadable.is_empty());
+
+            dismiss(&host, &ctx, ID);
+            assert!(tick_hold(&host.backend, "parent").is_none());
+            assert!(sweep_hold(&host.backend, "parent").is_none());
+            assert!(!orphans(&host.backend, "parent").refuses());
+        }
+    }
+
+    /// A copy the session owes, and the mark of copies never checked, hold
+    /// it at all three, with no undecided item of its own or anyone's.
+    #[test]
+    fn what_a_session_owes_holds_at_the_tick_the_sweep_and_cleanup() {
+        use crate::decisions::children::owed::tests::plant_owed;
+        use crate::decisions::children::unchecked;
+        for mark in [false, true] {
+            let (host, _) = parent();
+            let want = if mark {
+                unchecked::mark(host.local(), "parent").unwrap();
+                Vec::new()
+            } else {
+                vec![plant_owed(host.local(), "parent", ID)]
+            };
+            let removal = orphans(&host.backend, "parent");
+            assert!(removal.refuses());
+            for held in [
+                copies_of(tick_hold(&host.backend, "parent")),
+                copies_of(sweep_hold(&host.backend, "parent")),
+                removal.copies,
+            ] {
+                assert!(held.orphaned.is_empty() && held.unreadable.is_empty());
+                assert_eq!(held.owed.copies, want);
+                assert_eq!(held.owed.unchecked, mark);
+            }
+        }
+    }
+
+    /// Copies that can't be read keep the holder at all three, saying why.
+    #[test]
+    fn copies_that_cant_be_read_hold_too() {
+        let (host, ctx) = parent();
+        let area = ctx.join(crate::decisions::children::AREA);
+        std::fs::create_dir_all(area.parent().unwrap()).unwrap();
+        std::fs::write(&area, b"a file").unwrap();
+        for held in [
+            copies_of(tick_hold(&host.backend, "parent")),
+            copies_of(sweep_hold(&host.backend, "parent")),
+            orphans(&host.backend, "parent").copies,
+        ] {
+            assert!(held.orphaned.is_empty(), "{held:?}");
+            assert!(held.unreadable[0].contains("can't be read"), "{held:?}");
+        }
+    }
 }
 
 #[cfg(test)]
