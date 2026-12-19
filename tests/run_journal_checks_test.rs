@@ -2050,13 +2050,13 @@ Wait for the children.
 Done.
 "#;
 
-/// A child's terminal tick under a held journal lock still notifies its
-/// parent: with one child finishing with the lock free and its twin with
-/// the lock held, the parent's log gets a `child_completed` for each, and
-/// both children are removed. The held tick skips its journal records with
-/// one warning and exits as the free one does.
+/// A child's terminal tick under a held journal lock finishes as one with
+/// the lock free: with one child finishing with the lock free and its twin
+/// with the lock held, neither writes to the parent's log, and both
+/// children are kept. The held tick skips its journal records with one
+/// warning and exits as the free one does.
 #[test]
-fn a_terminal_tick_still_notifies_its_parent_while_the_journal_lock_is_held() {
+fn a_terminal_tick_finishes_alike_while_the_journal_lock_is_held() {
     if !seams_available() {
         return;
     }
@@ -2105,7 +2105,7 @@ fn a_terminal_tick_still_notifies_its_parent_while_the_journal_lock_is_held() {
         .filter(|e| e["type"] == "child_completed")
         .map(|e| e["payload"]["child_name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(notices, vec!["kid-free", "kid-held"]);
+    assert!(notices.is_empty(), "a child writes nothing to its parent");
     // Both are kept the same way: a child has lineage to its parent.
     for name in ["kid-free", "kid-held"] {
         assert!(env.session_dir(name).exists(), "{name} was removed");

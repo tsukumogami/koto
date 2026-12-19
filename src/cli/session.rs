@@ -124,9 +124,7 @@ pub fn handle_start(
     inputs: Option<&str>,
     coordinator_of_record: Option<&str>,
 ) -> Result<()> {
-    use crate::engine::types::{
-        generate_session_id, now_iso8601, Event, EventPayload, StateFileHeader,
-    };
+    use crate::engine::types::{now_iso8601, Event, EventPayload, StateFileHeader};
 
     // -- Companion-flag contract (Decision 1) --
     //
@@ -334,7 +332,8 @@ pub fn handle_start(
         template_source_file: None,
         origin: None,
         execution_dir: None,
-        session_id: generate_session_id(),
+        // Set from the child's registration, just before it is created.
+        session_id: String::new(),
         intent: None,
         template_name,
         needs_agent: if needs_agent { Some(true) } else { None },
@@ -394,6 +393,23 @@ pub fn handle_start(
         payload: init_payload,
         idempotency_hash: None,
     }];
+
+    // The child registers in its parent's log, under the parent's lock,
+    // before it exists, and is not created when that write fails
+    // (DESIGN-parent-child-list.md). The registration's id is the header's.
+    let session_id =
+        crate::cli::child_list::register_unbatched(backend, validated_parent.as_str(), name)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "the child was not created: registering it in parent '{}''s log failed: {}",
+                    validated_parent,
+                    e
+                )
+            })?;
+    let header = StateFileHeader {
+        session_id,
+        ..header
+    };
 
     backend
         .create(name)
@@ -2666,11 +2682,30 @@ pub fn handle_cleanup(backend: &dyn SessionBackend, name: &str) -> Result<()> {
             let _ = super::stop_session_pool_work(backend, name, &events);
         }
     }
+    // A finished child its parent hasn't collected yet is collected now,
+    // while its log can still be read (DESIGN-parent-child-list.md,
+    // Decision 4). When the parent can't be written the removal goes ahead,
+    // and the uncollected record is what tells the parent's gate the child
+    // finished and its result was lost.
+    #[cfg(unix)]
+    let lost_record = if had_session
+        && crate::session::pin::guard_removal(backend, name)
+            .refusal(name)
+            .is_none()
+    {
+        collect_before_cleanup(backend, name)
+    } else {
+        false
+    };
     // Through the pin guard: a pinned session is refused with exit 2 and
     // nothing removed, naming the pin and saying to unpin first.
-    if let crate::session::pin::Removal::Kept(guard) =
-        crate::session::pin::remove_guarded(backend, name)?
-    {
+    let removal = crate::session::pin::remove_guarded(backend, name);
+    #[cfg(unix)]
+    if lost_record && !matches!(removal, Ok(crate::session::pin::Removal::Removed)) {
+        // The child is still there, so its parent can collect it.
+        forget_uncollected_record(backend, name);
+    }
+    if let crate::session::pin::Removal::Kept(guard) = removal? {
         let refusal = guard
             .refusal(name)
             .expect("a guard that keeps has a refusal");
@@ -2684,6 +2719,57 @@ pub fn handle_cleanup(backend: &dyn SessionBackend, name: &str) -> Result<()> {
         super::forget_finished_record(backend, name);
     }
     Ok(())
+}
+
+/// Run the parent's collection of `name` before cleanup removes it. Returns
+/// true when the child is finished and uncollected and its parent couldn't
+/// be written: then a warning naming the parent is on stderr and the
+/// uncollected record is written (or a second warning says it couldn't be).
+#[cfg(unix)]
+fn collect_before_cleanup(backend: &dyn SessionBackend, name: &str) -> bool {
+    use crate::cli::child_list::{collect_before_removal, RemovalCollection};
+    use crate::session::uncollected;
+    let RemovalCollection::Lost {
+        parent,
+        child,
+        reason,
+    } = collect_before_removal(backend, name)
+    else {
+        return false;
+    };
+    eprintln!(
+        "warning: {name} finished but its parent {parent} couldn't record its result, \
+         so the result is not collected; the parent will report it as lost: {reason}"
+    );
+    let session_dir = backend.session_dir(name);
+    let Some(base) = crate::session::finished::base_of(&session_dir) else {
+        return false;
+    };
+    let record = uncollected::UncollectedRecord {
+        v: uncollected::RECORD_VERSION,
+        name: name.to_string(),
+        session_id: child.session_id,
+        parent,
+        task_name: child.task_name,
+        removed_at: crate::engine::types::now_iso8601(),
+    };
+    if let Err(e) = uncollected::write(base, &record) {
+        eprintln!("warning: could not write the uncollected record for {name}: {e:#}");
+        return false;
+    }
+    true
+}
+
+/// Delete the uncollected record under `name`, after a removal that didn't
+/// happen.
+#[cfg(unix)]
+fn forget_uncollected_record(backend: &dyn SessionBackend, name: &str) {
+    let session_dir = backend.session_dir(name);
+    if let Some(base) = crate::session::finished::base_of(&session_dir) {
+        if let Err(e) = crate::session::uncollected::remove(base, name) {
+            eprintln!("warning: could not remove the uncollected record for {name}: {e:#}");
+        }
+    }
 }
 
 /// Resolve a session version conflict by keeping either the local or

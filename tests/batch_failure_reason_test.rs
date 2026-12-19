@@ -447,7 +447,9 @@ fn a_cleaned_up_failed_child_keeps_its_reason() {
         "parent.A",
         serde_json::json!({"status": "fail_assign", "failure_reason": "flaky network"}),
     );
-    // With the child's log gone, the parent's `child_completed` copy answers.
+    // The parent's advance collects A; with the child's log gone, the
+    // parent's `child_completed` copy answers.
+    run_ok(dir, &["next", "parent"]);
     run_ok(dir, &["session", "cleanup", "parent.A"]);
     assert_reason(&gate_entry_for_a(dir), "flaky network", "failure_reason");
 }

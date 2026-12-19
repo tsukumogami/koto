@@ -4,8 +4,9 @@
 //! that lands the session there, into the `WorkflowResult`'s `payload`. These
 //! tests drive the real binary because what the feature promises is about
 //! places a result is read from after the tick: the `koto next` response, the
-//! child's own log, a bound request leg, the parent's `ChildCompleted`, and
+//! child's own log (which a parent reads it from), a bound request leg, and
 //! `koto status` on a retained session. They must all carry the same value.
+//! The child's tick writes nothing to its parent's log.
 
 #![cfg(unix)]
 
@@ -303,16 +304,15 @@ fn expected_done_payload() -> Value {
     })
 }
 
-// ===== The five carriers =====
+// ===== The carriers =====
 
 /// One session, one template, every place a result is read from. The first
 /// tick parks the terminal (`--no-cleanup`), which keeps the child's own log
-/// and `koto status` readable, and already delivers the parent's
-/// `ChildCompleted`; the second tick, without the flag, still keeps the
-/// child, which has lineage to its parent. Both ticks report the value
-/// recorded on the first.
+/// and `koto status` readable; the second tick, without the flag, still
+/// keeps the child, which has lineage to its parent. Both ticks report the
+/// value recorded on the first, and neither writes to the parent's log.
 #[test]
-fn the_declared_payload_rides_all_five_carriers() {
+fn the_declared_payload_rides_every_carrier() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     setup(dir, "child-1", CHILD_TEMPLATE);
@@ -353,23 +353,17 @@ fn the_declared_payload_rides_all_five_carriers() {
     assert_eq!(status["is_terminal"], true);
     assert_eq!(status["result"], result);
 
-    // 4. `ChildCompleted` on the parent, emitted on the arrival even though
-    // the session is kept. A later tick without the flag still keeps the
-    // child (it has lineage to its parent), so it sends nothing more.
-    assert_eq!(
-        child_completed_results(dir, "coord-a"),
-        vec![result.clone()]
-    );
+    // The parent's log holds nothing from the child. A later tick without
+    // the flag still keeps the child (it has lineage to its parent).
+    assert!(child_completed_results(dir, "coord-a").is_empty());
     let final_tick = run_ok(dir, &["next", "child-1"]);
     assert_eq!(
         final_tick["result"], result,
         "a later tick reports the record"
     );
     assert_eq!(final_tick["retention"]["reason"], "hierarchy");
-    assert_eq!(
-        child_completed_results(dir, "coord-a"),
-        vec![result.clone()]
-    );
+    assert!(child_completed_results(dir, "coord-a").is_empty());
+    assert_eq!(recorded_results(dir, "child-1"), vec![result.clone()]);
     assert!(session_dir(dir, "child-1").exists());
 }
 
@@ -511,10 +505,9 @@ fn a_parked_terminal_records_once_and_later_context_writes_change_nothing() {
         1,
         "no further result events on the child's log"
     );
-    assert_eq!(
-        child_completed_results(dir, "coord-a"),
-        vec![result.clone()],
-        "a parked terminal child notifies its parent once, on the arrival"
+    assert!(
+        child_completed_results(dir, "coord-a").is_empty(),
+        "a parked terminal child writes nothing to its parent"
     );
     assert_eq!(
         terminal_index_entries(dir, "child-1"),
@@ -591,16 +584,13 @@ fn a_terminal_without_a_map_keeps_the_evidence_derived_payload() {
         })
     );
     // A parked terminal without a map records its result once, like any
-    // other terminal, and notifies its parent once: `--no-cleanup` keeps the
-    // session and withholds nothing.
+    // other terminal, on its own log: `--no-cleanup` keeps the session and
+    // withholds nothing, and the parent's log gets nothing.
     assert_eq!(
         recorded_results(dir, "child-1"),
         vec![next["result"].clone()]
     );
-    assert_eq!(
-        child_completed_results(dir, "coord-a"),
-        vec![next["result"].clone()]
-    );
+    assert!(child_completed_results(dir, "coord-a").is_empty());
     let status = run_ok(dir, &["status", "child-1"]);
     assert_eq!(status["result"], next["result"]);
 }

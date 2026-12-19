@@ -618,18 +618,6 @@ pub(super) fn exit_owed(
     finish_with(object);
 }
 
-/// Exit 3 with the push object for `session`, `applied: true`, listing
-/// what its copy in `base` still owes: for a command whose own write landed
-/// on this host but left objects of another session it moved (a rewind's
-/// renamed children) unconfirmed in the bucket. Those
-/// objects were marked owed where they failed, so `koto session flush`
-/// pushes them and the list names each one.
-pub(super) fn exit_push_owed_for(base: &std::path::Path, session: &str) -> ! {
-    let owed = owed::owed(&base.join(session));
-    let object = push_object(session, base, true, None, &owed);
-    finish_with(object);
-}
-
 /// The object `koto session cleanup` and `koto session prune` print, exit
 /// 3, when a removal couldn't be confirmed ([`RemovalUnconfirmed`]): this
 /// host's copy was kept. `reason` is `owed` (nothing was deleted; `koto
