@@ -376,7 +376,6 @@ fn write_area(
     mut commit: Option<Commit<'_>>,
     content: Option<&[u8]>,
 ) -> Result<DecisionBody, DecisionError> {
-    use super::children;
     if let Area::Aimed(target) = area {
         if !is_target_id(target) {
             return Err(DecisionError::invalid(
@@ -386,6 +385,106 @@ fn write_area(
         }
     }
     let (body, prepared) = under_session_lock(backend, session, || {
+        let mut locked = match Locked::open(backend, session)? {
+            Ok(l) => l,
+            Err(e) => return Ok(Err(e)),
+        };
+        locked.write_one(area, build, commit.as_mut(), content)
+    })?;
+    send_prepared(backend, session, &body, prepared);
+    Ok(body)
+}
+
+/// An extra create-only key written beside a [`Step`]'s record: its key,
+/// named from the record's id, and its bytes.
+pub type Extra<'a> = (Box<dyn Fn(&str) -> String + 'a>, Vec<u8>);
+
+/// One step of [`write_sequence`]: a record built for its id, given the
+/// records the earlier steps wrote, with the question content it carries
+/// and the extra create-only keys written beside it, each named from the
+/// record's id.
+pub struct Step<'a> {
+    pub area: Area,
+    #[allow(clippy::type_complexity)]
+    pub build: Box<dyn FnOnce(&str, &[DecisionBody]) -> Result<DecisionBody, DecisionError> + 'a>,
+    pub content: Option<&'a [u8]>,
+    /// `(key for the record's id, bytes)`, published create-only after
+    /// the record, under the same lock.
+    pub extras: Vec<Extra<'a>>,
+}
+
+/// Write `steps` in `session` under one hold of its manifest lock, with
+/// consecutive ids, each as [`write_in`] writes a record (its copy
+/// included). `before` runs first under the lock, after repair: it returns
+/// `Some` to write nothing and hand that value back (the same act already
+/// done, read under the lock so a concurrent run can't slip past it).
+pub fn write_sequence<T>(
+    backend: &Backend,
+    session: &str,
+    before: impl FnOnce() -> Result<Option<T>, DecisionError>,
+    steps: Vec<Step<'_>>,
+) -> Result<Result<Vec<DecisionBody>, T>, DecisionError> {
+    let written = under_session_lock(backend, session, || {
+        let mut locked = match Locked::open(backend, session)? {
+            Ok(l) => l,
+            Err(e) => return Ok(Err(e)),
+        };
+        match before() {
+            Ok(Some(earlier)) => return Ok(Ok(Err(earlier))),
+            Ok(None) => {}
+            Err(e) => return Ok(Err(e)),
+        }
+        let mut bodies: Vec<DecisionBody> = Vec::new();
+        let mut prepared_all = Vec::new();
+        for step in steps {
+            let prior = bodies.clone();
+            let build = step.build;
+            let (body, prepared) = match locked.write_one(
+                &step.area,
+                move |id| build(id, &prior),
+                None,
+                step.content,
+            )? {
+                Ok(w) => w,
+                Err(e) => return Ok(Err(e)),
+            };
+            for (key_of, bytes) in &step.extras {
+                if let Err(e) = publish_both(backend, session, &key_of(&body.id), bytes)? {
+                    return Ok(Err(e));
+                }
+            }
+            bodies.push(body.clone());
+            prepared_all.push((body, prepared));
+            // A writer killed between two steps leaves the earlier ones
+            // published and the later ones not; the next run repairs it.
+            crash_at("sequence-after-step");
+        }
+        Ok(Ok(Ok((bodies, prepared_all))))
+    })?;
+    match written {
+        Err(earlier) => Ok(Err(earlier)),
+        Ok((bodies, prepared_all)) => {
+            for (body, prepared) in prepared_all {
+                send_prepared(backend, session, &body, prepared);
+            }
+            Ok(Ok(bodies))
+        }
+    }
+}
+
+/// A session's write state under its manifest lock: where its copies go
+/// and the next id.
+struct Locked<'b> {
+    backend: &'b Backend,
+    session: &'b str,
+    receiving: Option<super::children::Receiving>,
+    next: u64,
+}
+
+impl<'b> Locked<'b> {
+    /// Repair the session, retry owed copies and read the next id.
+    fn open(backend: &'b Backend, session: &'b str) -> anyhow::Result<Result<Self, DecisionError>> {
+        use super::children;
         repair_locked(backend, session)?;
         let owed = match children::session_id_of(backend, session) {
             Ok(sid) => children::retry_spooled(backend, session, &sid),
@@ -426,7 +525,27 @@ fn write_area(
             .max()
             .unwrap_or(0)
             + 1;
-        let id = super::format_id(next);
+        Ok(Ok(Locked {
+            backend,
+            session,
+            receiving,
+            next,
+        }))
+    }
+
+    /// Build, check, spool, commit and publish one record at the next id.
+    #[allow(clippy::type_complexity)]
+    fn write_one(
+        &mut self,
+        area: &Area,
+        build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
+        commit: Option<&mut Commit<'_>>,
+        content: Option<&[u8]>,
+    ) -> anyhow::Result<Result<(DecisionBody, Option<super::children::Prepared>), DecisionError>>
+    {
+        use super::children;
+        let (backend, session) = (self.backend, self.session);
+        let id = super::format_id(self.next);
         let body = match build(&id) {
             Ok(b) => b,
             Err(e) => return Ok(Err(e)),
@@ -438,7 +557,7 @@ fn write_area(
                 format!("the decision body is larger than {MAX_BODY_BYTES} bytes"),
             )));
         }
-        let prepared = match &receiving {
+        let prepared = match &self.receiving {
             Some(r) => match children::prepare(backend, session, area, &body, &bytes, content, r) {
                 Ok(p) => Some(p),
                 Err(e) => return Ok(Err(e)),
@@ -451,18 +570,31 @@ fn write_area(
             }
             crash_at("after-spool");
         }
-        if let Some(commit) = commit.as_mut() {
+        if let Some(commit) = commit {
             if let Err(e) = commit(&body) {
                 return Ok(Err(e));
             }
             crash_at("after-event");
         }
         let key = area.key(&id);
-        Ok(publish_both(backend, session, &key, &bytes)?.map(|()| (body, prepared)))
-    })?;
+        let published = publish_both(backend, session, &key, &bytes)?;
+        if published.is_ok() {
+            self.next += 1;
+        }
+        Ok(published.map(|()| (body, prepared)))
+    }
+}
+
+/// Put a record's copy once the lock is released.
+fn send_prepared(
+    backend: &Backend,
+    session: &str,
+    body: &DecisionBody,
+    prepared: Option<super::children::Prepared>,
+) {
     if let Some(p) = prepared {
         crash_at("after-publish");
-        if let Err(e) = children::send_after_lock(backend, &p) {
+        if let Err(e) = super::children::send_after_lock(backend, &p) {
             eprintln!(
                 "warning: decision {} is recorded, but its copy at {} isn't put yet ({e}); \
                  the next decision command in '{session}' retries it",
@@ -471,7 +603,6 @@ fn write_area(
             );
         }
     }
-    Ok(body)
 }
 
 /// Run `f` under `session`'s manifest lock, the lock every decision and

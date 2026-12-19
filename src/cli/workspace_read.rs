@@ -67,6 +67,8 @@ pub(super) fn read_verb(command: &Command) -> Option<(&'static str, &str)> {
             | DecisionsSubcommand::Readdress { .. }
             | DecisionsSubcommand::Carry { .. }
             | DecisionsSubcommand::Moot { .. }
+            | DecisionsSubcommand::Inherit { .. }
+            | DecisionsSubcommand::Dismiss { .. }
             | DecisionsSubcommand::SettleOnIntent { .. }
             | DecisionsSubcommand::Open { .. }
             | DecisionsSubcommand::Attempts { .. }
