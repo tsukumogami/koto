@@ -17,20 +17,33 @@
 //! segments ([`is_workspace_prefix`], [`is_session_name`], [`is_target_id`],
 //! [`is_decision_id`]); none is ever taken from a bundle.
 //!
+//! The receiving session is the one responsible for the child
+//! ([`route::responsible_for`]): the nearest reachable session up its chain,
+//! past a gone session along the child's recorded owner chain. When none is
+//! reachable the record is written with no copy and no spool. A spooled
+//! copy is re-aimed at the session responsible when it is retried, with the
+//! same bytes and the same key.
+//!
 //! The child keeps two records of its own beside its state file, outside
 //! `ctx/`, so no context-store write reaches them: its owner chain
 //! ([`owner_chain`]), rewritten at each copy write, and its first-copy time,
-//! written once and carried in every bundle as `first_copy_at`.
+//! written once and carried in every bundle as `first_copy_at`. The owner
+//! chain's entry type ([`Holder`]) and its read live in
+//! [`super::owner_chain`], below both this module and routing; the write is
+//! here.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+pub(crate) use super::owner_chain::read_bounded;
+pub use super::owner_chain::Holder;
+
 use super::body::DecisionBody;
-use super::route::{self, Place, RouteError, Seen, StoreReads, TreeReads};
+use super::route::{self, Place, Responsible, RouteError, StoreReads, TreeReads};
 use super::store::{is_target_id, key_path, Area};
 use super::{is_decision_id, DecisionError, DECISIONS_AREA};
 use crate::session::fleet::{is_session_name, is_workspace_prefix, FleetBucket, PointerBody};
@@ -63,14 +76,8 @@ pub const MAX_ENVELOPE_BYTES: usize = 72 * 1024;
 /// How many hex digits of the bundle's sha256 a suffixed key carries.
 const SUFFIX_HEX: usize = 16;
 
-/// The owner-chain record's file, in the child's session directory.
-const OWNER_CHAIN_FILE: &str = "children-owner-chain.json";
-
 /// The first-copy-time record's file, in the child's session directory.
 const FIRST_COPY_FILE: &str = "children-first-copy-at";
-
-/// The largest owner-chain record read.
-const MAX_CHAIN_BYTES: u64 = 16 * 1024;
 
 /// The error codes a copy refusal carries.
 pub mod codes {
@@ -83,31 +90,6 @@ pub mod codes {
 }
 
 // ===== Format =====
-
-/// One session in a bundle or an envelope: its workspace prefix (16
-/// lowercase hex digits), its name and its session id.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Holder {
-    pub prefix: String,
-    pub name: String,
-    pub session_id: String,
-}
-
-impl Holder {
-    /// Why this holder can't name a key segment, or `None` when it can.
-    pub fn problem(&self) -> Option<&'static str> {
-        if !is_workspace_prefix(&self.prefix) {
-            Some("a prefix isn't 16 lowercase hex digits")
-        } else if !is_session_name(&self.name) {
-            Some("a session name fails the session-name rule")
-        } else if !is_target_id(&self.session_id) {
-            Some("a session id can't name a key segment")
-        } else {
-            None
-        }
-    }
-}
 
 /// The deciding session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -545,33 +527,6 @@ fn create_local(
     }
 }
 
-/// Read a regular file at `path` without following a symlink, refusing
-/// more than `max` bytes.
-pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("can't be opened as a regular file: {e}"))?;
-    let meta = file.metadata().map_err(|e| format!("can't be read: {e}"))?;
-    if !meta.is_file() {
-        return Err("isn't a regular file".to_string());
-    }
-    let mut bytes = Vec::new();
-    file.take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("can't be read: {e}"))?;
-    if bytes.len() as u64 > max {
-        return Err(format!("is larger than {max} bytes"));
-    }
-    Ok(bytes)
-}
-
 // ===== The receiving session =====
 
 /// Who receives a session's copies, and the chain above it.
@@ -580,12 +535,6 @@ pub(crate) struct Receiving {
     pub receiver: Place,
     pub position: Holder,
     pub owner_chain: Vec<Holder>,
-}
-
-/// The one call the receiving-session lookup makes to decide who owns a
-/// position. A later resolver replaces this call.
-fn owner_of<R: TreeReads>(reads: &R, position: &Place, seen: &Seen) -> Result<Place, RouteError> {
-    route::live_owner(reads, position, seen)
 }
 
 /// The workspace prefix of `place` as a key segment: the store's prefix
@@ -599,10 +548,11 @@ pub(crate) fn hex_prefix(backend: &Backend, place: &Place) -> Option<String> {
     is_workspace_prefix(&prefix).then_some(prefix)
 }
 
-/// The session that receives copies of `session`'s records, with the
-/// session's position and owner chain; `None` when no live session is
-/// responsible for it, so nothing is copied. `Err` when a read failed and
-/// nothing was decided.
+/// The session that receives copies of `session`'s records, the session
+/// responsible for it ([`route::responsible_from`]), with the session's
+/// position and owner chain; `None` when no session up its chain is
+/// reachable, so nothing is copied. `Err` when a read failed and nothing
+/// was decided.
 pub(crate) fn receiving_session(
     backend: &Backend,
     session: &str,
@@ -614,10 +564,9 @@ pub(crate) fn receiving_session(
         Err(RouteError::Unreadable(e)) => return Err(e),
         Err(_) => return Ok(None),
     };
-    let receiver = match owner_of(&reads, &position, &seen) {
-        Ok(p) => p,
-        Err(RouteError::Unreadable(e)) => return Err(e),
-        Err(_) => return Ok(None),
+    let receiver = match route::responsible_from(&reads, &me, &position, &seen)? {
+        Responsible::Reached(p) => p,
+        Responsible::Unreached { .. } => return Ok(None),
     };
     let holder_of = |place: &Place, sid: String| -> Result<Holder, String> {
         let prefix = hex_prefix(backend, place)
@@ -643,17 +592,16 @@ pub(crate) fn receiving_session(
     }))
 }
 
-/// The receiving session for a spooled copy whose position is `position`,
-/// asked again before a retry: the re-aim step's one call to decide who
-/// owns the position. A later resolver replaces this call.
-pub(crate) fn reaim_receiver(backend: &Backend, position: &Holder) -> Option<Place> {
+/// The receiving session for `session`'s spooled copies, asked again
+/// before a retry: the session responsible for it
+/// ([`route::responsible_for`]). `None` when none is reachable or a read
+/// failed, so the spooled target is kept.
+pub(crate) fn reaim_receiver(backend: &Backend, session: &str) -> Option<Place> {
     let reads = StoreReads::new(backend);
-    let place = match backend {
-        Backend::Local(_) => Place::new("", position.name.clone()),
-        Backend::Cloud(_) => Place::new(position.prefix.clone(), position.name.clone()),
-    };
-    let seen = reads.read(&place).ok()??;
-    route::live_owner(&reads, &place, &seen).ok()
+    match route::responsible_for(&reads, &reads.local_place(session)) {
+        Ok(Responsible::Reached(p)) => Some(p),
+        _ => None,
+    }
 }
 
 // ===== The child's own records =====
@@ -663,15 +611,10 @@ fn record_path(local: &LocalBackend, session: &str, file: &str) -> PathBuf {
 }
 
 /// `session`'s recorded owner chain, nearest first: empty before its first
-/// copy. Reads only; the resolver follows it past a gone session.
+/// copy. Reads only ([`super::owner_chain::read`]); the resolver follows it
+/// past a gone session.
 pub fn owner_chain(local: &LocalBackend, session: &str) -> Result<Vec<Holder>, String> {
-    let path = record_path(local, session, OWNER_CHAIN_FILE);
-    match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        _ => {}
-    }
-    let bytes = read_bounded(&path, MAX_CHAIN_BYTES).map_err(|e| format!("the owner chain {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("the owner chain doesn't parse: {e}"))
+    super::owner_chain::read(local, session)
 }
 
 /// `session`'s first-copy time, when it has one.
@@ -704,7 +647,7 @@ fn remember(
 ) -> Result<(), String> {
     let chain_bytes = serde_json::to_vec(chain)
         .map_err(|e| format!("the owner chain can't be serialized: {e}"))?;
-    replace_file(&record_path(local, session, OWNER_CHAIN_FILE), &chain_bytes)
+    replace_file(&super::owner_chain::path(local, session), &chain_bytes)
         .map_err(|e| format!("the owner chain can't be written: {e}"))?;
     if first_copy_at(local, session).is_none() {
         replace_file(
@@ -992,7 +935,7 @@ fn record_matches(local: &LocalBackend, session: &str, bundle: &Bundle) -> bool 
 
 /// Retry `session`'s spooled copies, under its lock and after repair:
 /// a spool whose record was committed with its bytes is put (to the
-/// position's current receiving session, when that changed) and removed;
+/// session now responsible for it, when that changed) and removed;
 /// one whose record never committed is discarded, and so is one whose id
 /// a later record committed with other bytes: that spool came from a
 /// failed attempt, and the record now at the id was written with its own
@@ -1028,7 +971,7 @@ pub(crate) fn retry_spooled(
                 continue;
             }
         }
-        let target = match reaim_receiver(backend, &spooled.holder) {
+        let target = match reaim_receiver(backend, session) {
             Some(now) if &now != spooled.target.receiver() => spooled
                 .target
                 .reaimed(now)
