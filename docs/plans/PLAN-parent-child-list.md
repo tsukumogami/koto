@@ -257,7 +257,57 @@ fail once under full-suite load).
 
 ### Step 5: rewind opens a new epoch and renames nothing
 
-`koto rewind` on a batch parent leaves every old child where it is, reports `epoch` instead of `superseded_branch` and `children_relocated`, and `koto workflows --children <parent> --epoch <N>` lists an earlier epoch.
+**Goal**: `koto rewind` on a batch parent appends `Rewound` and moves no
+child. `rewind_relocate_children` in `src/cli/mod.rs` and its rename to
+`<parent>~<N>.<task>` go, with the header rewrite, bucket copy-then-delete
+and rollback that serve it. The old epoch's registrations stay in the
+parent's log and its children stay at their names with `parent_workflow`
+untouched; `child_list::registered_children`, `uncollected_children` and
+the gate already read only the current epoch, so the new epoch's spawn
+finds the old child at `<parent>.<task>` and takes the first free name
+through `child_list::free_name` (`<parent>.<task>-2`). The rewind response
+drops `superseded_branch` and `children_relocated` and reports `epoch`, the
+new epoch number. `koto workflows --children <parent>` lists the current
+epoch's registered children, and `--epoch <N>` lists an earlier epoch's from
+its registrations. The `ChildCompleted` epoch filter on `last_rewind_seq`
+gives way to the registration's epoch wherever the log uses the child list;
+the header-scan path for a log with no registrations keeps today's filter.
+`derive_superseded_branches` and the `superseded_branches` field of
+`workflows --children` are checked against the new rule: with no rename
+there is no `~<N>` branch to report for a child-list parent. An uncollected
+record (`src/session/uncollected.rs`, written by step 4's cleanup) from an
+earlier epoch is matched on the registered id, so it never marks a new
+epoch's child `result_lost`.
+
+**Acceptance Criteria**:
+
+- [ ] A three-task batch where two children finished, rewound to the
+  batching state and resubmitted, renames no session (the sessions
+  directory listing before the rewind is a subset of the one after), leaves
+  all three old children at `parent.<task>` with byte-identical state files and spawns
+  `parent.<task>-2` for each task, registered with epoch 1.
+- [ ] The `rewind` response carries `epoch: 1` and has no
+  `superseded_branch` or `children_relocated` field.
+- [ ] The gate after the resubmit lists only the epoch-1 children, all
+  pending; a `child_completed` from epoch 0 doesn't count toward epoch 1.
+- [ ] `koto workflows --children parent` lists the three epoch-1 children,
+  and `koto workflows --children parent --epoch 0` lists the three epoch-0
+  children with their states.
+- [ ] A second rewind gives `epoch: 2` and spawns names that skip both
+  earlier epochs' (`-3`).
+
+**Check**: `cargo test --test batch_rewind_test` and
+`cargo test --test batch_child_list_test` pass their epoch cases alongside
+steps 1 to 4, and `cargo test` passes in full (the
+`workflows_surface::materialize` tests race on HOME in parallel and pass
+with `--test-threads=1`; `tests/pool_background.rs`,
+`session_pin_test::pinning_changes_no_hierarchy` and
+`decisions_wake_test::the_wake_file_stays_bounded_across_two_thousand_answers`
+have timing tests that can fail once under full-suite load).
+
+**Dependencies**: Step 4
+
+**Files**: `src/cli/mod.rs`, `src/cli/child_list.rs`, `src/cli/batch.rs`, `src/cli/workspace.rs`, `tests/batch_rewind_test.rs`, `tests/batch_child_list_test.rs`
 
 ### Step 6: the sweep compares a child against the parent's registration
 
