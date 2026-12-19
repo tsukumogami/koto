@@ -193,8 +193,9 @@ const UNBATCHED_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// child exists, and return the id to create it with
 /// (DESIGN-parent-child-list.md, Decision 1). The append runs under the
 /// parent's state lock. A parent whose log isn't on the child list yet
-/// first registers the children it already has, from one listing, so none
-/// of them drops out of its list when this registration puts it on it.
+/// first registers the `<parent>.<task>` children it already has, from one
+/// listing, so none of them drops out of its list when this registration
+/// puts it on it.
 ///
 /// The caller refuses to create the child when this fails.
 pub fn register_unbatched(
@@ -772,7 +773,11 @@ pub fn backfill_if_needed(
 /// log shows: list the store once, register each session that is this
 /// parent's child, and append one `child_list_begun`. A child named
 /// `<parent>.<task>` is registered under `<task>`, as the header scan read
-/// it; any other child under [`unbatched_task`].
+/// it. Only those names are registered (the design's condition 2): a
+/// session an older koto's rewind moved to `<parent>~<N>.<task>` still
+/// names this parent in its header, but it is an earlier epoch's child and
+/// joins none of the current epoch's, and a session of any other name was
+/// never one of this parent's batch children.
 ///
 /// The caller holds the parent's lock.
 fn backfill(
@@ -790,9 +795,8 @@ fn backfill(
             continue;
         }
         let task_name = match info.id.strip_prefix(&prefix) {
-            Some("") => continue,
-            Some(task) => task.to_string(),
-            None => unbatched_task(&info.id),
+            Some(task) if !task.is_empty() => task.to_string(),
+            _ => continue,
         };
         let header = match backend.read_header(&info.id) {
             Ok(h) => h,

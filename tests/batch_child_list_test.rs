@@ -1673,3 +1673,96 @@ fn a_legacy_parent_is_registered_before_its_rewind() {
     names.sort();
     assert_eq!(names, vec!["parent.alpha", "parent.beta", "parent.gamma"]);
 }
+
+/// After a rewind and a resubmit, the tick that spawns the new epoch's
+/// children reports none of them as orphans, nor the earlier epoch's
+/// children still at `parent.<task>`.
+#[test]
+fn the_spawning_tick_after_a_rewind_reports_no_orphans() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_rewindable_batch(dir);
+    let rewound = rewind_to_plan(dir);
+    assert_eq!(rewound["epoch"], 1, "{}", rewound);
+
+    let json = submit_tasks(dir, &TASKS);
+    let spawned: Vec<String> = json["scheduler"]["spawned_this_tick"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no spawned_this_tick: {}", json))
+        .iter()
+        .map(|n| n.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(spawned.len(), 3, "{}", json);
+    assert!(spawned.iter().all(|n| n.ends_with("-2")), "{}", json);
+    let orphans = json["scheduler"]["feedback"]["orphan_candidates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no orphan_candidates: {}", json));
+    assert!(orphans.is_empty(), "{}", json);
+    for task in TASKS {
+        assert!(state_path(dir, &format!("parent.{}", task)).exists());
+    }
+}
+
+/// A parent an older koto rewound left its earlier epoch's child at
+/// `parent~1.<task>`. The move rewrites the child's header to name the
+/// branch, but a copy whose header still names the parent (a move whose
+/// header rewrite didn't land, or a session restored from before it) is
+/// left out too: the backfill registers only `parent.<task>` sessions (the
+/// design's condition 2), so that leftover isn't registered in the current
+/// epoch and the gate doesn't count it.
+#[test]
+fn the_backfill_leaves_an_older_rewinds_branch_out() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_batch(dir);
+    strip_child_list(dir);
+
+    // An older koto's rewind moved alpha to its epoch branch; its header is
+    // put back to name the parent.
+    let base = sessions_base(dir);
+    let local = koto::session::local::LocalBackend::with_base_dir(base.clone());
+    local.relocate("parent.alpha", "parent~1.alpha").unwrap();
+    let moved = state_path(dir, "parent~1.alpha");
+    let mut lines: Vec<serde_json::Value> = std::fs::read_to_string(&moved)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    lines[0]["parent_workflow"] = serde_json::json!("parent");
+    let text: String = lines
+        .iter()
+        .map(|v| format!("{}\n", serde_json::to_string(v).unwrap()))
+        .collect();
+    std::fs::write(&moved, text).unwrap();
+    let header = local.read_header("parent~1.alpha").unwrap();
+    assert_eq!(header.parent_workflow.as_deref(), Some("parent"));
+
+    let backend = CountingBackend::new(&base);
+    let outcome = koto::cli::child_list::backfill_if_needed(&backend, "parent").unwrap();
+    let koto::cli::child_list::Backfill::Registered(children) = outcome else {
+        panic!("the legacy parent backfills");
+    };
+    let mut names: Vec<String> = children.into_iter().map(|c| c.name).collect();
+    names.sort();
+    assert_eq!(names, vec!["parent.beta", "parent.gamma"]);
+    assert!(!registrations(dir)
+        .values()
+        .any(|(n, _)| n == "parent~1.alpha"));
+
+    // The gate doesn't count the leftover: alpha's task has no child in
+    // this epoch, which leaves it pending with no state.
+    let output = gate_output(&backend);
+    let gated = gate_children(&output);
+    assert!(
+        !gated.iter().any(|(n, _)| n.starts_with("parent~")),
+        "{}",
+        output
+    );
+    assert!(
+        gated.contains(&("parent.alpha".to_string(), String::new())),
+        "{}",
+        output
+    );
+    assert_eq!(output["completed"], 0, "{}", output);
+}
