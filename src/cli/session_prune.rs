@@ -1559,7 +1559,7 @@ fn remove_member(
     if entry.session_kind.is_none()
         && !matches!(
             seen.status,
-            SessionStatus::Terminal | SessionStatus::Cancelled
+            SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced
         )
     {
         return Err(Refusal::Skipped(format!(
@@ -1629,6 +1629,13 @@ fn remove_member(
         }
         let dir = base.join(name);
         crate::telemetry::before_session_removal(&dir);
+        if crate::session::tombstone::is_replaced(&dir, name) {
+            return crate::session::tombstone::strip(&dir, name).map_err(|e| {
+                Refusal::Failed(format!(
+                    "the replaced session wasn't cut to its tombstone: {e}"
+                ))
+            });
+        }
         std::fs::remove_dir_all(&dir)
             .map_err(|e| Refusal::Failed(format!("the local directory wasn't removed: {e}")))
     })?;
@@ -1670,6 +1677,7 @@ fn status_word(status: SessionStatus) -> &'static str {
         SessionStatus::Running => "running",
         SessionStatus::Terminal => "terminal",
         SessionStatus::Cancelled => "cancelled",
+        SessionStatus::Replaced => "replaced",
         SessionStatus::Unreadable => "unreadable",
     }
 }

@@ -1080,3 +1080,48 @@ fn audit_backfills_a_session_named_ctx() {
     h.index_ok(&["audit", "--yes"]);
     assert!(entry_puts(&s3).is_empty(), "{:?}", entry_puts(&s3));
 }
+
+/// A prefix whose one session's summary names a replace's `root` is that
+/// session's place, not a workspace: the audit counts it under the root's
+/// prefix, says so, and still keeps both index entries, since both
+/// prefixes hold a state object.
+#[test]
+fn the_audit_counts_a_replaced_sessions_place_under_its_root() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    plant(&s3, P1, "wf");
+    plant(&s3, P2, "wf");
+    s3.put(
+        &format!("{P2}/wf/summary.json"),
+        serde_json::json!({"root": {"prefix": P1, "name": "wf"}})
+            .to_string()
+            .as_bytes(),
+    );
+    plant(&s3, P3, "other");
+    s3.put(&format!("{P3}/other/summary.json"), b"{}");
+
+    let out = h.index_ok(&["audit", "--yes"]);
+    assert!(
+        out.stdout
+            .contains("walked 2 workspace prefixes, 3 sessions"),
+        "{}",
+        out.describe()
+    );
+    assert!(
+        out.stdout.contains(&format!("  {P2} (root {P1})")),
+        "{}",
+        out.describe()
+    );
+    assert!(
+        out.stdout.contains("prefixes 2, sessions 3"),
+        "{}",
+        out.describe()
+    );
+    let mut written = entry_puts(&s3);
+    written.sort();
+    assert_eq!(
+        written,
+        vec![entry("other", P3), entry("wf", P1), entry("wf", P2)]
+    );
+    assert_eq!(audit_record(&s3)["prefixes"], 2);
+}

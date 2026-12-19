@@ -961,6 +961,11 @@ fn frozen_history(
                     crate::decisions::history::Refusal::NotQuestion(k) => {
                         format!("it reads as a '{k}', not a question")
                     }
+                    crate::decisions::history::Refusal::Contested(names) => format!(
+                        "more than one session claims it ({}), and koto can't tell which \
+                         holds it",
+                        names.join(", ")
+                    ),
                 };
                 refuse(
                     command,

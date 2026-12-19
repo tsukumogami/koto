@@ -68,6 +68,7 @@ use crate::session::path_index;
 use crate::session::state_file_name;
 
 mod bucket;
+pub mod items;
 
 /// The longest line the verb prints, in bytes.
 pub const MAX_LINE_BYTES: usize = 200;
@@ -183,8 +184,12 @@ pub fn needed_noted(
     // Anchors read for the index route are real header reads, so they stay
     // valid if the call falls back to the full scan.
     let mut anchors: BTreeMap<String, Anchor> = BTreeMap::new();
+    let mut waits: Vec<path_index::Wait> = Vec::new();
     let (graph, notice) = match indexed_graph(base, &target, &mut anchors) {
-        Ok(graph) => (graph, None),
+        Ok((graph, rows)) => {
+            waits = rows;
+            (graph, None)
+        }
         Err(why) => {
             let notice = format!(
                 "koto: the path index can't be used ({why}), so this answer comes from a full \
@@ -205,7 +210,7 @@ pub fn needed_noted(
         }
     };
     (
-        judge(&graph, anchors, base, &target, bucket, owner_ended),
+        judge(&graph, anchors, &waits, base, &target, bucket, owner_ended),
         notice,
     )
 }
@@ -219,10 +224,10 @@ fn indexed_graph(
     base: &Path,
     target: &Path,
     anchors: &mut BTreeMap<String, Anchor>,
-) -> Result<Graph, String> {
+) -> Result<(Graph, Vec<path_index::Wait>), String> {
     let found = path_index::candidates(base, target)?;
     anchors.extend(read_anchors(base, &found.candidates)?);
-    Ok(Graph::scan_names(base, found.closure))
+    Ok((Graph::scan_names(base, found.closure), found.waits))
 }
 
 /// The real anchor of each of `names`, read from its header. `Err` names the
@@ -249,6 +254,7 @@ pub(crate) fn read_anchors(
 fn judge(
     graph: &Graph,
     mut anchors: BTreeMap<String, Anchor>,
+    waits: &[path_index::Wait],
     base: &Path,
     target: &Path,
     bucket: &Bucket<'_>,
@@ -262,6 +268,21 @@ fn judge(
     // Sorted, so the line names the session whose name sorts first.
     let mut names: Vec<String> = graph.names().map(str::to_string).collect();
     names.sort();
+
+    // Every session anchored under the path, whatever its kind or status,
+    // is read for items. A header that can't be read is undecided below.
+    let under: Vec<String> = names
+        .iter()
+        .filter(|n| matches!(anchor_of(&mut anchors, base, n), Ok(Some(dir)) if under_dir(&dir, target)))
+        .cloned()
+        .collect();
+    let backend = crate::session::Backend::Local(
+        crate::session::local::LocalBackend::with_base_dir(base.to_path_buf()),
+    );
+    let (items, responsibles) = items::judge_items(&backend, &under, &names, waits, &mut |s| {
+        items::responsible_name(&backend, s)
+    });
+
     for name in &names {
         if graph
             .facts(name)
@@ -282,7 +303,7 @@ fn judge(
             continue;
         }
         match inventory::inspect(base, name, &mut cache).status {
-            SessionStatus::Terminal | SessionStatus::Cancelled => {}
+            SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced => {}
             SessionStatus::Unreadable => slots.push(Slot::Needs(name.clone(), Why::Unreadable)),
             SessionStatus::Running => {
                 let Some(why) = held(graph, &mut anchors, base, name, target) else {
@@ -341,6 +362,16 @@ fn judge(
         }
     }
 
+    // An undecided item comes first, whatever `--owner-ended` says: the
+    // line names who can act on it.
+    if let Some(first) = items.kept.first() {
+        let responsible = responsibles
+            .get(&first.session)
+            .cloned()
+            .unwrap_or(Ok(None));
+        return Answer::Needed(items::kept_line(&items.kept, &responsible));
+    }
+
     // The count comes before the names, so a cut at
     // MAX_LINE_BYTES never drops it.
     if let Some((first, why)) = needing.first() {
@@ -356,6 +387,14 @@ fn judge(
              unknown",
             count_note(undecided.len())
         ));
+    }
+    if let Some(why) = items.unread {
+        let count = if items.unread_count > 1 {
+            format!(" ({} reads)", items.unread_count)
+        } else {
+            String::new()
+        };
+        return Answer::Undecided(format!("can't decide{count}: {why}"));
     }
     Answer::NotNeeded
 }

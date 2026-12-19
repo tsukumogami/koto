@@ -205,7 +205,7 @@ impl Index {
                 (s, entries)
             })
             .collect();
-        Self::from_sessions_cut(sessions, cutoffs)
+        Self::from_sessions_cut(sessions, cutoffs).with_local_claims(backend)
     }
 
     /// [`Self::scan`] with `remote` unset, plus the sessions `more` adds
@@ -229,7 +229,7 @@ impl Index {
         for (name, entries) in more(&sessions) {
             sessions.entry(name).or_insert(entries);
         }
-        Self::from_sessions_cut(sessions, cutoffs)
+        Self::from_sessions_cut(sessions, cutoffs).with_local_claims(backend)
     }
 
     /// The index one question's writers read, with no store-wide read: the
@@ -278,7 +278,7 @@ impl Index {
             let entries = read::read_session_with(backend, &s, false);
             read_in.insert(s, entries);
         }
-        Self::from_sessions_cut(read_in, cutoffs)
+        Self::from_sessions_cut(read_in, cutoffs).with_local_claims(backend)
     }
 
     /// What `print` makes of the index [`Self::scan`] with `remote` set
@@ -430,7 +430,8 @@ impl Index {
                 .iter()
                 .map(|s| (s.clone(), read_in_full.get(s).cloned().unwrap_or_default()))
                 .collect();
-            let mut index = Self::from_sessions_cut(sessions, cutoffs.clone());
+            let mut index =
+                Self::from_sessions_cut(sessions, cutoffs.clone()).with_local_claims(backend);
             index.extra = read_in_full
                 .iter()
                 .filter(|(s, _)| !local_set.contains(s.as_str()))
@@ -546,7 +547,8 @@ impl Index {
                 (s.clone(), read(s, &chunks))
             })
             .collect();
-        let mut index = Self::from_sessions_cut(sessions, cutoffs.clone());
+        let mut index =
+            Self::from_sessions_cut(sessions, cutoffs.clone()).with_local_claims(backend);
         index.extra = got
             .full
             .iter()
@@ -616,6 +618,24 @@ impl Index {
             extra: BTreeMap::new(),
             lazy: None,
         }
+    }
+
+    /// This index with the claims to absorbed ids that the local copies of
+    /// its sessions make (DESIGN-session-replace.md, Security
+    /// Considerations).
+    fn with_local_claims(mut self, backend: &Backend) -> Self {
+        let names: Vec<String> = self.maps.sessions.keys().cloned().collect();
+        let claims = koto_session_reader::decisions::claims::resolve_logs(
+            &names,
+            |n| {
+                backend
+                    .session_dir(n)
+                    .join(crate::session::state_file_name(n))
+            },
+            |_| {},
+        );
+        self.maps.claims = claims;
+        self
     }
 
     /// `session`'s entries: from the scan, or read now (bucket included)

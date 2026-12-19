@@ -54,12 +54,13 @@ pub mod store;
 pub mod typed;
 
 pub use koto_session_reader::decisions::{
-    is_decision_area_key, is_decision_id, is_write_once_key, AIMED_AREA, DECISIONS_AREA,
-    FORMAT_VERSION, ID_WIDTH, MAX_AREA_ENTRIES, PACKS_AREA,
+    is_decision_area_key, is_decision_id, is_write_once_key, AIMED_AREA, COPIES_AREA,
+    DECISIONS_AREA, FORMAT_VERSION, ID_WIDTH, MAX_AREA_ENTRIES, PACKS_AREA, REPLACED_MARKER,
+    REPLACED_PROBLEM,
 };
 
-/// The three areas, as context-key prefixes without the trailing slash.
-pub const AREAS: [&str; 3] = [DECISIONS_AREA, AIMED_AREA, PACKS_AREA];
+/// The four areas, as context-key prefixes without the trailing slash.
+pub const AREAS: [&str; 4] = [DECISIONS_AREA, AIMED_AREA, COPIES_AREA, PACKS_AREA];
 
 /// The question content area: one write-once file per question, keyed by
 /// the escalate's decision id, holding the bytes a person was shown

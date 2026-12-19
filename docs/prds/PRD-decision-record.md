@@ -759,7 +759,9 @@ to an id-shaped value, and both say so.
   naming the rule as one of the codes `not_addressee`, `waits_on_person`, `not_raiser`,
   `person_decider`, `no_reason`, `need_not_settleable`, `settle_basis`, `no_question`,
   `after_fence`, `destination` and `skipped`; an unreadable entry lists the code `integrity` as
-  its `reason` and the failed check as free text in `detail`. To every closing entry they add `governs`, true on the one entry in effect
+  its `reason` and the failed check as free text in `detail`, or the code `replaced` when the
+  session was sealed by a replace and its successor holds its decisions, with `detail` naming the
+  successor. To every closing entry they add `governs`, true on the one entry in effect
   (R74) and false on every other. A pass-up counts when it is in the question's addressee history.
   The stored status of an entry is unchanged by this judgment.
 - **R74.** Of a question's closing entries that count, one is in effect. A person's answer counted

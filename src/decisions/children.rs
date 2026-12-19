@@ -204,6 +204,9 @@ pub fn area_of_root(root: &str) -> Option<Area> {
         && match &area {
             Area::Decisions => true,
             Area::Aimed(t) => is_target_id(t),
+            // Only a replace files a record under `koto/copies/`; a child's
+            // copy never comes from there.
+            Area::Copies(_) => false,
         };
     ok.then_some(area)
 }
@@ -212,7 +215,7 @@ pub fn area_of_root(root: &str) -> Option<Area> {
 pub fn area_root(area: &Area) -> String {
     match area {
         Area::Decisions => DECISIONS_AREA.to_string(),
-        Area::Aimed(_) => area
+        Area::Aimed(_) | Area::Copies(_) => area
             .key("x")
             .strip_suffix("/x")
             .expect("an area key ends in its id")

@@ -63,6 +63,8 @@ fn state_file_header_resolves_and_constructs() {
         agent_config: None,
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id: None,
         parent_session_id: None,
     };
@@ -228,6 +230,8 @@ fn path_buf_used_for_template_source_dir_field() {
         agent_config: None,
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id: None,
         parent_session_id: None,
     };

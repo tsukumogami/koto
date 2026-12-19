@@ -20,6 +20,7 @@
 
 pub mod body;
 pub mod chain;
+pub mod claims;
 pub mod decider;
 pub mod entry;
 pub mod index;
@@ -34,8 +35,33 @@ pub const DECISIONS_AREA: &str = "koto/decisions";
 /// directory per target session id.
 pub const AIMED_AREA: &str = "koto/aimed";
 
-/// Reserved for a later bulk format; guarded and held empty.
+/// The area holding entries another session recorded aimed at an id this
+/// session absorbed, copied in by `koto session replace`, one directory per
+/// recorder's session id: `koto/copies/<recorder id>/<record id>`. Kept
+/// apart from `koto/aimed/` so a copied record's id never collides with an
+/// id of the session's own.
+pub const COPIES_AREA: &str = "koto/copies";
+
+/// Reserved for a later bulk format; guarded and held empty, but for
+/// [`REPLACED_MARKER`].
 pub const PACKS_AREA: &str = "koto/packs";
+
+/// The marker `koto session replace` writes in the session it replaced,
+/// create-only, after the seal. Decision verbs meet it through the listing
+/// they already make and refuse; readers say the session was replaced
+/// instead of reading its areas as damaged.
+pub const REPLACED_MARKER: &str = "koto/packs/replaced";
+
+/// How every replaced session's problem starts. A reader tells a replaced
+/// session's areas from damaged ones by it, so every detail koto writes for
+/// one, [`REPLACED_PROBLEM`] and the one naming the successor alike, begins
+/// with it.
+pub const REPLACED_DETAIL_PREFIX: &str = "the session was replaced";
+
+/// The listing problem a session holding [`REPLACED_MARKER`] reads with.
+/// koto names the successor after it, from the session's seal.
+pub const REPLACED_PROBLEM: &str =
+    "the session was replaced, so its decisions are read in its successor";
 
 /// How many digits a decision id has.
 pub const ID_WIDTH: usize = 12;
@@ -59,7 +85,7 @@ pub fn is_decision_area_key(key: &str) -> bool {
     let first = parts.next().unwrap_or("");
     let second = parts.next().unwrap_or("");
     first.eq_ignore_ascii_case("koto")
-        && ["decisions", "aimed", "packs", "packets"]
+        && ["decisions", "aimed", "copies", "packs", "packets"]
             .iter()
             .any(|area| second.eq_ignore_ascii_case(area))
 }

@@ -13,6 +13,7 @@ pub mod fleet;
 pub mod floor;
 pub mod gated;
 pub mod hierarchy;
+pub mod id_check;
 pub mod import_links;
 pub mod index_audit;
 pub mod inventory;
@@ -39,6 +40,7 @@ pub mod summary;
 pub mod sync;
 pub mod sync_stamp;
 pub mod tick_lock;
+pub mod tombstone;
 pub use koto_session_reader::session::validate;
 pub mod version;
 

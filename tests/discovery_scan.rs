@@ -70,6 +70,8 @@ fn make_header(workflow: &str) -> StateFileHeader {
         agent_config: None,
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id: None,
         parent_session_id: None,
         respawn_generation: None,
