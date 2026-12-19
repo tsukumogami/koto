@@ -759,6 +759,22 @@ pub fn repair(backend: &Backend, session: &str) -> Result<(), DecisionError> {
     })
 }
 
+/// Run `f` under `session`'s manifest lock once [`repair`]'s work has run,
+/// as a decision write opens. `koto session ensure` retries and backfills
+/// copies through here: without the repair, a record whose writer stopped
+/// between its event and its key would read as never committed, and its
+/// spooled copy would be discarded rather than put.
+pub(crate) fn under_lock_repaired<T>(
+    backend: &Backend,
+    session: &str,
+    f: impl FnOnce() -> T,
+) -> Result<T, DecisionError> {
+    under_session_lock(backend, session, || {
+        repair_locked(backend, session)?;
+        Ok(Ok(f()))
+    })
+}
+
 /// [`repair`]'s work, run with the manifest lock already held.
 fn repair_locked(backend: &Backend, session: &str) -> anyhow::Result<()> {
     use crate::session::SessionBackend;

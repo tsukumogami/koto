@@ -1149,6 +1149,29 @@ pub fn handle_backfill_aimed_index(backend: &Backend) -> Result<()> {
     }
 }
 
+/// `koto decisions backfill-copies <session>`: write the copies `session`'s
+/// records are missing in the session responsible for it
+/// ([`crate::session::ensure::backfill_copies`]), print the run's summary as
+/// one JSON object, and exit 0 when every copy landed, 1 otherwise.
+pub fn handle_backfill_copies(backend: &Backend, session: &str) -> Result<()> {
+    use crate::session::ensure::{self, BackendStore, Deadline, SystemClock, RUN_DEADLINE};
+    if !chain::session_present(backend, session) {
+        refuse(
+            "decisions backfill-copies",
+            &DecisionError::new(
+                "session_not_found",
+                format!("session '{session}' doesn't exist on this host"),
+            ),
+        );
+    }
+    let clock = SystemClock;
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let report = ensure::backfill_copies(backend, &BackendStore(backend), session, &deadline);
+    report.complain("decisions backfill-copies");
+    println!("{}", report.summary());
+    crate::exit::exit(report.exit_code());
+}
+
 /// `koto decisions chain <name>`: print the chain read
 /// ([`chain::read`]), `{"v", "session", "marker", "links", "incomplete"}`,
 /// recording nothing. The read reaches only the sessions this host holds a
