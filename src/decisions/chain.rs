@@ -709,9 +709,15 @@ fn taken_over_chains(local: &crate::session::local::LocalBackend, sessions: &[St
 /// handed over, from the first hop to the newest, and the anchor holding
 /// each, which is the writer koto stamps on an entry that run records. A
 /// member a later hand-over superseded keeps standing for the anchor, so an
-/// answer or carry it recorded still counts after the lane moves on; a
-/// superseded run is refused at write, so this grants it nothing new. The
-/// old anchor still answers for itself, as for any question waiting on it.
+/// answer or carry it recorded still counts after the lane moves on. That
+/// grants a superseded run nothing new, since koto refuses its writes. It
+/// does grant the anchors in the set something, as an anchor isn't fenced:
+/// after a second hand-over the middle anchor can still record an answer
+/// that counts for the first anchor's question. And since koto names a
+/// held run's anchor as the writer of its carry, a carry by any run under
+/// one of these anchors counts, one outside the succession included; such
+/// a run's answer or pass-up is still refused. The old anchor still
+/// answers for itself, as for any question waiting on it.
 /// `now` uses [`taken_over`]'s rule, the read's own, so the read and the
 /// writers agree on it. Reads only.
 pub fn takeovers(

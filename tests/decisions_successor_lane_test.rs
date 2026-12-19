@@ -1023,3 +1023,52 @@ fn acting_for_a_taken_over_anchor_lists_the_store_no_more_than_the_read_does() {
         assert_eq!(n, 1, "{args:?} listed the store {n} times");
     }
 }
+
+/// The new anchor's copies of its children's records read the takeover as
+/// the open read does: a worker dispatched under the new anchor asks the
+/// old one, the new anchor answers, and the copy the new anchor holds
+/// closes too, so it doesn't keep the anchor once the worker is gone.
+#[test]
+fn an_answer_for_a_taken_over_anchor_closes_the_question_in_the_new_anchors_copies() {
+    let l = handed_over_lane();
+    let late_anchor = l.env.anchor("late", Some(&l.new_anchor));
+    l.env.held("laterun", &late_anchor, &[]);
+    let to_old = format!("anchor:{}", l.old_anchor);
+    let q = l.env.raise("laterun", "which port?", &to_old);
+    let open_copies = || {
+        let na = l.new_anchor.as_str();
+        let (n, out) = l
+            .env
+            .listings(&["decisions", "copies", "--in", na, "--open", "--json"]);
+        assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+        assert!(n <= 1, "the copies read listed the store {n} times");
+        let doc = out.json();
+        let mut ids = Vec::new();
+        for copy in doc["items"].as_array().unwrap() {
+            ids.push(copy["identity"].as_str().unwrap().to_string());
+        }
+        ids
+    };
+    assert_eq!(open_copies(), [q.as_str()]);
+    let out = l.env.answer("laterun", &q, &l.new_anchor);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(l.env.listed_at(&l.new_anchor, &q).is_none());
+    assert!(open_copies().is_empty(), "the copy still reads open");
+
+    l.env
+        .run(&[], &["session", "cleanup", "laterun", "--force"]);
+    l.env
+        .run(&[], &["session", "cleanup", &late_anchor, "--force"]);
+    assert!(
+        open_copies().is_empty(),
+        "the copy reads open with the worker gone"
+    );
+    let out = l.env.try_run(&["session", "cleanup", &l.new_anchor]);
+    assert!(
+        !out.stderr.contains("holds_question") && !out.stdout.contains("holds_question"),
+        "{}\n{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+}

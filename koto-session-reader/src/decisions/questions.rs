@@ -79,8 +79,13 @@ pub struct Takeovers {
     pub now: BTreeMap<String, BTreeSet<String>>,
     /// Each anchor some run of which was ever handed, through confirmed
     /// hops, to a run under another anchor, with the later members of that
-    /// run and the anchors holding them: the part of `now`'s rule that
-    /// never turns false, since it reads only supersede markers and links.
+    /// run and the anchors holding them. It reads only supersede markers
+    /// and links, so unlike `now` it holds through a later hand-over or a
+    /// live run opened under the old anchor. It lasts only while the
+    /// sessions it reads are in the store: removing the superseded run, or
+    /// a later member between it and the writer, ends it, and a question
+    /// closed only by a stamped entry then reads open again, as one
+    /// answered for a `session:` addressee does when that run is removed.
     /// A [`STOOD_FOR`] stamp is honoured by it. It is looser than `now`: it
     /// skips the single-newest and no-live-run checks, so a stamp written
     /// by hand would count for either of two runs an anchor's runs were
@@ -92,9 +97,9 @@ pub struct Takeovers {
 /// The subject field koto stamps on an answer, pass-up or carry it
 /// accepted because its writer's run took over an anchor
 /// ([`Runs::took_over`]): `anchor:<name>`. The entry keeps counting while
-/// [`Takeovers::once`] holds for the writer and that anchor,
-/// whatever the lane did since: another hand-over, or a live run opened
-/// under the old anchor. koto refuses these kinds through `decisions
+/// [`Takeovers::once`] holds for the writer and that anchor: through
+/// another hand-over or a live run opened under the old anchor, but not
+/// past the superseded run's removal. koto refuses these kinds through `decisions
 /// record`, so only its own writers set the field.
 pub const STOOD_FOR: &str = "stood_for";
 

@@ -875,6 +875,13 @@ impl QuestionHost for CopyHost<'_> {
         self.inner.run_predecessors(session)
     }
 
+    // Anchors are taken over in this host's store, whoever holds the copy,
+    // so a copied question a successor answered closes here as it does in
+    // the open read (koto#1007).
+    fn takeovers(&self) -> questions::Takeovers {
+        self.inner.takeovers()
+    }
+
     // A person's answer in a copy reads as attested: it counts toward
     // closing the question it answers, the way the child could close it by
     // withdrawing, and it is never shown as verified.
