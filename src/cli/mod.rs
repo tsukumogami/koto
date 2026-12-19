@@ -804,6 +804,12 @@ pub enum SessionCommand {
     /// `holds_question`, and nothing removed, unless `--force` is passed.
     /// So is one holding a person's answer that reads `verified` on this
     /// host, whatever became of its question (held `person_answer`).
+    /// So is one holding the only copy of a removed child's undecided
+    /// question or need, listed in `orphaned_copies`: take each over with
+    /// `koto decisions inherit` or close it with `koto decisions dismiss`.
+    /// So is one that owes its parent a copy of one of its decisions, listed
+    /// in `owed_copies`, or whose copies were never checked
+    /// (`copies_unchecked`): run the `ensure_command` it gives.
     /// So is one whose own decisions can't be read, or that answered or
     /// passed up a question whose session is here but can't be read: the
     /// refusal lists them in `decisions_unreadable`.
@@ -812,8 +818,11 @@ pub enum SessionCommand {
         name: String,
 
         /// Remove the session even when it holds an open question, its
-        /// answer or a pass-up, or its decisions can't be read. Prints
-        /// `orphaned_questions` (and `decisions_unreadable`) and warns on
+        /// answer or a pass-up, or the only copy of a removed child's open
+        /// item, or owes its parent a copy, or its decisions can't be read.
+        /// Prints `orphaned_questions`, `orphaned_copies` and `owed_copies`
+        /// (and `copies_unchecked`,
+        /// `decisions_unreadable` and `copies_unreadable`) and warns on
         /// stderr for each. A pin still refuses it.
         #[arg(long)]
         force: bool,
@@ -1272,6 +1281,44 @@ pub enum SessionCommand {
         owner_ended: bool,
     },
 
+    /// Land the decision copies the sessions under a directory still owe,
+    /// before `koto session needed` judges it.
+    ///
+    /// Walks the sessions `needed` reads for PATH, children before the
+    /// sessions they report to. For each it retries the copies owed in
+    /// `<koto root>/fleet/owed-copies/<session id>/`, then lists the
+    /// receiving session's area once and writes the copies its records are
+    /// missing. Copies go to the session responsible for it: the parent,
+    /// or, when the parent is gone, the nearest live session up the chain.
+    /// Nothing is written under a gone parent. A session from which no
+    /// session can be reached gets one line on stderr and nothing written;
+    /// `needed` keeps the path for its open items, its owed copies and a
+    /// `.copies-unchecked` an earlier run left.
+    ///
+    /// Every copy is spooled first, put create-only, then taken off the
+    /// spool. Before it reads any other session, the run leaves an empty
+    /// `.copies-unchecked` in the directory of each session that holds a
+    /// decision or whose decisions it can't list, and removes it once that
+    /// session's copies are all in place or spooled; `needed` keeps the path
+    /// while it is there. The run starts no put after 6 seconds
+    /// (`RUN_DEADLINE`); what it didn't write or check stays owed.
+    /// Exits 0 when every copy it tried landed, 1 when something is still
+    /// owed, couldn't be read, or the deadline stopped it, 2 when PATH or
+    /// the sessions directory can't be read, and 3 when a session under PATH
+    /// belongs to another session store. That run puts nothing and leaves
+    /// the other store's sessions alone, but leaves `.copies-unchecked` in
+    /// this store's sessions that hold decisions, so `needed` keeps the path
+    /// for them. A second run puts nothing.
+    Ensure {
+        /// The directory whose sessions to walk
+        path: String,
+
+        /// Say the path's owner has ended, as `needed --owner-ended` does.
+        /// The copy steps don't depend on it.
+        #[arg(long)]
+        owner_ended: bool,
+    },
+
     /// Audit, declare or revoke the cloud bucket's name index.
     ///
     /// The bucket keeps one empty entry per session name and workspace
@@ -1608,6 +1655,14 @@ pub enum DecisionsSubcommand {
     /// pointer in the bucket's index of aimed records, then mark the index
     /// complete. Create-only; a second run writes nothing new
     BackfillAimedIndex,
+    /// Write the decision copies a session's records are missing in the
+    /// session responsible for it, after one listing of that session's
+    /// area: records written before copies existed, or while no session
+    /// was responsible. Create-only; a second run writes nothing
+    BackfillCopies {
+        /// Session name
+        session: String,
+    },
     /// Reverse a decision, by session name and id, recording the reversal
     /// in the session named by `--in` or its anchor
     Reverse {
@@ -3618,6 +3673,9 @@ fn run_command(app: App) -> Result<()> {
                     unreachable!("handled before the backend")
                 }
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
+                SessionCommand::Ensure { path, owner_ended } => {
+                    session::handle_ensure(&backend, &path, owner_ended)
+                }
                 SessionCommand::Index { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Floor { .. } => unreachable!("handled before the backend"),
                 SessionCommand::PathIndex { .. } => unreachable!("handled before the backend"),
@@ -3636,7 +3694,7 @@ fn run_command(app: App) -> Result<()> {
                     // whose decisions can't be read to tell, is refused before
                     // anything is stopped or removed.
                     let holds = if crate::session::validate::validate_session_id(&name).is_ok() {
-                        session::question_holds(backend.local_base_dir(), &name)
+                        session::question_holds(&backend, backend.local_base_dir(), &name)
                     } else {
                         Default::default()
                     };
@@ -3674,6 +3732,9 @@ fn run_command(app: App) -> Result<()> {
                     }
                     if !holds.unreadable.is_empty() {
                         out["decisions_unreadable"] = session::unreadable_json(&holds);
+                    }
+                    for (k, v) in crate::session::hierarchy::held_copies_json(&holds.copies) {
+                        out[k] = v;
                     }
                     if let Some(e) = live.error {
                         out["live_members_error"] = serde_json::json!(e);
@@ -4289,6 +4350,10 @@ fn run_command(app: App) -> Result<()> {
                 }
                 DecisionsSubcommand::BackfillAimedIndex => {
                     decisions::handle_backfill_aimed_index(&backend)
+                }
+                DecisionsSubcommand::BackfillCopies { session } => {
+                    refuse_if_unlocated(&backend, &session, "decisions backfill-copies");
+                    decisions::handle_backfill_copies(&backend, &session)
                 }
                 DecisionsSubcommand::Reverse { name, id, reversal } => {
                     let reverser = reversal.in_session.clone();
@@ -6243,7 +6308,10 @@ fn terminal_retention(
     // here: read from the local store only, so the cloud backend makes no
     // request for it. The store is scanned only when the session recorded
     // a question, and a host-local note read only when it holds an answer
-    // carrying a prompt.
+    // carrying a prompt. Last, the copies it holds of removed children's
+    // undecided items, read only when it holds any, and the copies it owes,
+    // each tried once more first.
+    crate::decisions::children::retry_before_removal(backend, name);
     if let Some(base) = session_dir.parent() {
         use crate::decisions::questions::{tick_hold, TickHold};
         let local = crate::session::Backend::Local(
@@ -6259,6 +6327,11 @@ fn terminal_retention(
                 answered.dedup();
                 OPEN_QUESTIONS.with(|q| *q.borrow_mut() = answered);
                 return (Some(next_types::RetentionReason::PersonAnswer), guard);
+            }
+            Some(TickHold::Copies(held)) => {
+                let reason = next_types::RetentionReason::for_copies(&held);
+                HELD_COPIES.with(|h| *h.borrow_mut() = held);
+                return (Some(reason), guard);
             }
             None => {}
         }
@@ -6280,12 +6353,19 @@ fn terminal_retention(
         // only the bucket holds: the bucket's answer about the continues
         // relation is asked here, at the one point the tick would remove
         // it, after the pin guard, whose listing it shares. It keeps the
-        // session as `hierarchy`, and the report names the keepers.
+        // session as `hierarchy`, and the report names the keepers. The
+        // same answer names the removed children's items only the bucket
+        // holds copies of, which keep it as `orphaned_copy`.
         let related = crate::session::continues_bucket::bucket_keepers(
             backend,
             name,
             &crate::session::continues_bucket::Clock::configured(),
         );
+        if related.copies.keeps() && !related.kept_by_relation() {
+            let reason = next_types::RetentionReason::for_copies(&related.copies);
+            HELD_COPIES.with(|h| *h.borrow_mut() = related.copies);
+            return (Some(reason), guard);
+        }
         if related.keeps() {
             BUCKET_RELATION.with(|r| *r.borrow_mut() = Some(related));
             return (Some(next_types::RetentionReason::Hierarchy), guard);
@@ -6300,6 +6380,13 @@ thread_local! {
     /// it raised, or those its verified person's answers answer.
     static OPEN_QUESTIONS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The copies a session this tick keeps for them holds, from
+    /// [`terminal_retention`] to the report it prints.
+    static HELD_COPIES: std::cell::RefCell<crate::decisions::children::orphaned::HeldCopies> =
+        const { std::cell::RefCell::new(crate::decisions::children::orphaned::HeldCopies::EMPTY) };
 }
 
 thread_local! {
@@ -6333,6 +6420,12 @@ fn terminal_retention_report(
         Some(RetentionReason::PersonAnswer) => OPEN_QUESTIONS.with(|q| q.take()),
         _ => Vec::new(),
     };
+    let copies = match reason {
+        Some(RetentionReason::OrphanedCopy | RetentionReason::OwedCopy) => {
+            crate::session::hierarchy::held_copies_json(&HELD_COPIES.with(|h| h.take()))
+        }
+        _ => Default::default(),
+    };
     let kept_children = if matches!(
         reason,
         Some(
@@ -6340,6 +6433,8 @@ fn terminal_retention_report(
                 | RetentionReason::Pinned
                 | RetentionReason::OpenQuestion
                 | RetentionReason::PersonAnswer
+                | RetentionReason::OrphanedCopy
+                | RetentionReason::OwedCopy
         )
     ) {
         workspace::kept_children(backend, name, compiled)
@@ -6356,6 +6451,7 @@ fn terminal_retention_report(
         relation,
         open_questions,
         answered_questions,
+        copies,
         kept_children,
     }
 }
@@ -11806,7 +11902,7 @@ fn handle_cancel(
         // So is one holding what an open question depends on: the message
         // names `koto session cleanup <name> --force`, which removes it.
         // Or whose decisions can't be read to tell.
-        let holds = session::question_holds(sessions_base, name);
+        let holds = session::question_holds(backend, sessions_base, name);
         if holds.refuses() {
             session::refuse_holds(backend, name, &holds);
         }

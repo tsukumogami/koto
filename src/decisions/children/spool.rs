@@ -67,13 +67,18 @@ fn koto_root(local: &LocalBackend) -> PathBuf {
         .unwrap_or_else(|| local.base_dir().to_path_buf())
 }
 
-/// The directory `decider`'s spooled copies sit in.
-pub(crate) fn dir(local: &LocalBackend, decider: &str) -> PathBuf {
+/// The directory every session's spool directory sits in.
+pub(crate) fn root(local: &LocalBackend) -> PathBuf {
     let mut p = koto_root(local);
     for part in ROOT {
         p.push(part);
     }
-    p.join(decider)
+    p
+}
+
+/// The directory `decider`'s spooled copies sit in.
+pub(crate) fn dir(local: &LocalBackend, decider: &str) -> PathBuf {
+    root(local).join(decider)
 }
 
 /// The spool file of `decider`'s record `record`.
@@ -173,6 +178,27 @@ pub(crate) fn write(
     target: &Target,
     bytes: &[u8],
 ) -> Result<(), String> {
+    write_unsynced(local, decider, target, bytes)?;
+    sync_dir(local, decider);
+    Ok(())
+}
+
+/// Sync `decider`'s spool directory, so the spool files written or removed
+/// in it since are durable.
+pub(crate) fn sync_dir(local: &LocalBackend, decider: &str) {
+    if let Ok(d) = std::fs::File::open(dir(local, decider)) {
+        let _ = d.sync_all();
+    }
+}
+
+/// [`write`] with the file synced and its directory not: a caller spooling
+/// several copies runs [`sync_dir`] once, before it puts any of them.
+pub(crate) fn write_unsynced(
+    local: &LocalBackend,
+    decider: &str,
+    target: &Target,
+    bytes: &[u8],
+) -> Result<(), String> {
     if !is_target_id(decider) {
         return Err("the deciding session's id can't name a spool".to_string());
     }
@@ -210,23 +236,24 @@ pub(crate) fn write(
             let _ = std::fs::remove_file(&p);
             format!("{} can't be written: {e}", p.display())
         })?;
-    if let Ok(dfile) = std::fs::File::open(&d) {
-        let _ = dfile.sync_all();
-    }
     Ok(())
 }
 
 /// Remove the spool of `decider`'s record `record`, once its copy is put or
 /// discarded.
 pub(crate) fn remove(local: &LocalBackend, decider: &str, record: &str) {
-    if is_target_id(decider) && is_decision_id(record) {
-        let p = path(local, decider, record);
-        if std::fs::remove_file(&p).is_ok() {
-            if let Ok(d) = std::fs::File::open(dir(local, decider)) {
-                let _ = d.sync_all();
-            }
-        }
+    if remove_unsynced(local, decider, record) {
+        sync_dir(local, decider);
     }
+}
+
+/// [`remove`] without the directory's sync; whether a file was removed. A
+/// removal lost to a crash leaves a spool whose copy is already put, which
+/// the next retry finds in place and clears.
+pub(crate) fn remove_unsynced(local: &LocalBackend, decider: &str, record: &str) -> bool {
+    is_target_id(decider)
+        && is_decision_id(record)
+        && std::fs::remove_file(path(local, decider, record)).is_ok()
 }
 
 /// Read one spool file: its head checked and its target rebuilt, its bytes

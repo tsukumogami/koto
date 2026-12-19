@@ -1374,7 +1374,7 @@ fn workspace_prune_names_the_idle_close_that_released_its_root() {
         ("KOTO_RETENTION_IDLE_PERIOD", "1s"),
         ("KOTO_RETENTION_KEEP", "1s"),
     ];
-    env.ok(&[
+    let open = [
         "session",
         "anchor",
         "open",
@@ -1382,9 +1382,16 @@ fn workspace_prune_names_the_idle_close_that_released_its_root() {
         "S1",
         "--source",
         "startup",
-    ]);
+    ];
+    env.ok(&open);
     env.init_with("r", &[], &[("KOTO_ANCHOR", "anchor-S1")]);
     env.tick("r", true);
+    // The release is the latest stop among the members, so the anchor's idle
+    // stop has to fall after r's terminal stop. Re-opening the anchor once r
+    // has ticked puts its last activity after that stop, however long the
+    // init and the tick took on a loaded host. The re-open continues
+    // anchor-S1, which the release's member below confirms.
+    env.ok(&open);
     std::thread::sleep(Duration::from_millis(2300));
 
     let out = env.workspace_prune("r", &idle);

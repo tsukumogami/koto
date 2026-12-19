@@ -178,6 +178,13 @@ pub struct SessionFacts {
     /// Whether the session holds any file under `koto/decisions/`, so it
     /// may have raised a question the retention engine must ask about.
     pub holds_decisions: bool,
+    /// Whether the session's local files hold any key under
+    /// `koto/children/`, so it may hold a removed child's undecided copies
+    /// ([`crate::decisions::children`]). An area that can't be looked into
+    /// counts, so the copy reader says why instead of this walk losing it.
+    /// Under the cloud backend copies are written to the bucket only, so
+    /// `false` here says nothing about the bucket.
+    pub holds_child_copies: bool,
     /// What makes this session's own component unreadable: a malformed
     /// link or `chain/parent`, a symlink or special file under `ctx/koto/`.
     pub problems: Vec<String>,
@@ -604,8 +611,10 @@ impl SessionFacts {
             }
             // The children area holds copies of other sessions' decisions,
             // keyed deeper than any relation, and no relation: the graph
-            // reads nothing from it.
+            // reads nothing from it but whether it holds a key.
             if key == crate::decisions::children::AREA {
+                self.holds_child_copies =
+                    crate::decisions::children::orphaned::holds_a_key(&entry.path(), 1);
                 continue;
             }
             let path = entry.path();

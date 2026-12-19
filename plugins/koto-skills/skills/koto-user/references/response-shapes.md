@@ -536,7 +536,17 @@ agents encounter today for any state that uses `integration:`.
   expiry whether or not the question is open or its raiser still exists, so
   the person isn't asked again; no prune removes it, and only `koto session
   cleanup <name> --force` does; a session's answer, or a person's answer
-  reading remote, isn't kept this way), `{"retained": true,
+  reading remote, isn't kept this way), `{"retained": true, "reason":
+  "orphaned_copy", "orphaned_copies": [{"identity", "kind", "child"}]}` (the
+  session holds the only copy of a removed child's undecided question or need;
+  kept with no expiry until each is taken over with `koto decisions inherit`,
+  closed with `koto decisions dismiss` or answered by a person in an accepted
+  copy; `copies_unreadable` names copies that couldn't be read, which keep it
+  too), `{"retained": true, "reason": "owed_copy", "owed_copies":
+  ["<session id>/<decision id>"], "copies_unchecked": true, "ensure_command":
+  "koto session ensure <path>"}` (the session owes its parent those copies, or
+  its copies were never checked; each field appears only when it applies; run
+  `ensure_command` to deliver them, then clean up), `{"retained": true,
   "reason": "hierarchy"}` (the session has a
   link or lineage: a dispatcher, a koto parent, a `chain/parent`, another
   session naming it, or an answer or pass-up aimed at a question in another
@@ -554,9 +564,11 @@ agents encounter today for any state that uses `integration:`.
   parent kept for `hierarchy` also carries `kept_children`, beside `retention`:
   each terminal child it would once have removed, as `{"name", "reason",
   "detail"}`, with `detail` naming the links and lineage that keep it; a child
-  kept for an open question or a person's verified answer reads
-  `open_question` or `person_answer` and carries `open_questions` or
-  `answered_questions`. The field is absent when there is none. A kept session can still be read with `koto status`
+  kept for an open question, a person's verified answer, a removed child's
+  open item or a copy it owes reads `open_question`, `person_answer`,
+  `orphaned_copy` or `owed_copy` and carries `open_questions`,
+  `answered_questions`, `orphaned_copies` or `owed_copies`. The field is
+  absent when there is none. A kept session can still be read with `koto status`
   and `koto context get`, rewound with `koto rewind`, and retried by its parent's
   `retry_failed`; ticking it again returns `done` with the same `result`. Keeping a
   session never withholds its result: the parent's gate and a bound request leg get

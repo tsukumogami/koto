@@ -120,6 +120,21 @@ impl Env {
         Env { tmp, home, work }
     }
 
+    /// [`Env::new`] for a test that counts on the decider stub's answers,
+    /// with the decider's request timeout at the longest koto takes. At the
+    /// 2 s default a loaded host can make an answer late; koto then asks
+    /// again, and every later request gets the wrong scripted reply.
+    fn for_decider() -> Self {
+        let env = Self::new();
+        std::fs::create_dir_all(env.koto_home()).unwrap();
+        std::fs::write(
+            env.koto_home().join("config.toml"),
+            "[decider]\ntimeout_ms = 10000\n",
+        )
+        .unwrap();
+        env
+    }
+
     fn koto_home(&self) -> PathBuf {
         self.home.join(".koto")
     }
@@ -2623,7 +2638,7 @@ fn hold_decider_lock(env: &Env, name: &str) -> std::fs::File {
 /// `busy`.
 #[test]
 fn a_decider_check_writes_one_decider_checked_per_criterion_before_its_evaluation() {
-    let env = Env::new();
+    let env = Env::for_decider();
     let stub = DeciderStub::start();
     decider_scenario(&env, "dc", &stub);
 
@@ -2797,7 +2812,7 @@ fn a_decider_check_writes_one_decider_checked_per_criterion_before_its_evaluatio
 /// new evaluation and its rule record, and no `decider_checked`.
 #[test]
 fn reused_verdicts_write_no_decider_checked() {
-    let env = Env::new();
+    let env = Env::for_decider();
     let stub = DeciderStub::start();
     let dir = decider_dir(
         &env,
@@ -2841,7 +2856,7 @@ fn reused_verdicts_write_no_decider_checked() {
 /// the session log, summed over both decider kinds.
 #[test]
 fn the_journal_alone_sums_decider_tokens_per_model() {
-    let env = Env::new();
+    let env = Env::for_decider();
     let stub = DeciderStub::start();
     let dir = decider_dir(&env, "spend", &decider_template(true, SCENARIO_CRITERIA));
     env.ok_in(&dir, &["init", "spend", "--template", "template.md"]);
@@ -2902,7 +2917,7 @@ fn the_journal_alone_sums_decider_tokens_per_model() {
 /// visit; without usage in the answer, the token fields are left out.
 #[test]
 fn a_consultation_writes_decider_consulted_with_the_events_values() {
-    let env = Env::new();
+    let env = Env::for_decider();
     for (name, usage) in [
         (
             "routed",
@@ -2971,7 +2986,7 @@ fn a_consultation_writes_decider_consulted_with_the_events_values() {
 /// `decider_checked` and on the rule record of the evaluation it failed.
 #[test]
 fn an_odd_criterion_id_is_written_as_its_digest() {
-    let env = Env::new();
+    let env = Env::for_decider();
     let stub = DeciderStub::start();
     let odd = "no reason [x]";
     let dir = decider_dir(&env, "oddc", &decider_template(false, &[(odd, "veto")]));
@@ -3123,7 +3138,7 @@ fn an_override_with_no_earlier_evaluation_joins_to_nothing() {
 /// names the failed criterion through its rule record.
 #[test]
 fn a_decider_check_override_is_one_record_and_its_join_names_the_failed_criterion() {
-    let env = Env::new();
+    let env = Env::for_decider();
     let stub = DeciderStub::start();
     let dir = decider_scenario(&env, "dco", &stub);
     let out = decider_in(
@@ -3377,7 +3392,7 @@ fn an_unwritable_journal_changes_nothing_for_decider_and_override_commands() {
         eprintln!("skipped: permissions don't bind this user");
         return;
     }
-    let good = Env::new();
+    let good = Env::for_decider();
     let expected = decider_outcome(&good);
     assert!(
         expected.steps.iter().all(|(_, _, w)| *w == 0),
@@ -3425,7 +3440,7 @@ fn an_unwritable_journal_changes_nothing_for_decider_and_override_commands() {
         "the override let the session finish"
     );
 
-    let read_only = Env::new();
+    let read_only = Env::for_decider();
     std::fs::create_dir_all(read_only.koto_home().join("sessions")).unwrap();
     std::fs::set_permissions(
         read_only.koto_home(),
@@ -3441,7 +3456,7 @@ fn an_unwritable_journal_changes_nothing_for_decider_and_override_commands() {
     assert!(!read_only.journal_path().exists());
     assert_eq!(got.ledger, None, "the read-only home holds the ledger too");
 
-    let read_only_file = Env::new();
+    let read_only_file = Env::for_decider();
     std::fs::create_dir_all(read_only_file.koto_home()).unwrap();
     std::fs::write(read_only_file.journal_path(), "").unwrap();
     std::fs::set_permissions(
@@ -3455,7 +3470,7 @@ fn an_unwritable_journal_changes_nothing_for_decider_and_override_commands() {
         ""
     );
 
-    let linked = Env::new();
+    let linked = Env::for_decider();
     std::fs::create_dir_all(linked.koto_home()).unwrap();
     let target = linked.tmp.path().join("not-the-journal.txt");
     std::fs::write(&target, "untouched\n").unwrap();
