@@ -394,6 +394,7 @@ mod tests {
                 from: "gather".to_string(),
                 to: "start".to_string(),
                 rationale: None,
+                opens_epoch: None,
             },
             "2026-01-01T00:00:02Z",
         )
@@ -476,6 +477,7 @@ mod tests {
                     from: "b".to_string(),
                     to: "a".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
                 Some(6),
                 Some(9),
@@ -496,6 +498,7 @@ mod tests {
                     from: "c".to_string(),
                     to: "c".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
                 Some(11),
                 Some(12),

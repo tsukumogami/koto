@@ -296,19 +296,28 @@ fn delivery_records(dir: &Path, name: &str) -> usize {
         .count()
 }
 
-/// The result the parent's `ChildCompleted` event carries.
+/// The result the child's own `request_store.result` event carries.
 ///
-/// The parent's log outlives the child's session, and the completion
-/// path synthesizes the envelope once — so this is exactly the value the
-/// promotion should have written, read from an independent place.
-fn child_completed_result(dir: &Path, parent: &str) -> serde_json::Value {
-    let log = std::fs::read_to_string(state_path(dir, parent)).unwrap();
+/// The terminal tick synthesizes the envelope once and records it on the
+/// child's log, which a parent reads it from -- so this is exactly the
+/// value the promotion should have written, read from an independent place.
+fn recorded_result(dir: &Path, child: &str) -> serde_json::Value {
+    let log = std::fs::read_to_string(state_path(dir, child)).unwrap();
     let line = log
         .lines()
-        .find(|l| l.contains("child_completed"))
-        .unwrap_or_else(|| panic!("no ChildCompleted on the parent's log:\n{log}"));
+        .find(|l| l.contains("\"type\":\"request_store.result\""))
+        .unwrap_or_else(|| panic!("no result on the child's log:\n{log}"));
     let event: serde_json::Value = serde_json::from_str(line).unwrap();
     event["payload"]["result"].clone()
+}
+
+/// Whether the parent's log holds a `child_completed` event. A child's
+/// terminal tick writes nothing there; only the parent's own advance
+/// collects a child.
+fn parent_has_child_completed(dir: &Path, parent: &str) -> bool {
+    std::fs::read_to_string(state_path(dir, parent))
+        .unwrap()
+        .contains("\"type\":\"child_completed\"")
 }
 
 // ===== Issue 10: the leg pointer =====
@@ -473,13 +482,14 @@ fn a_bound_childs_terminal_tick_resolves_its_leg() {
     assert_eq!(leg["result_source"], "promoted");
     assert_eq!(leg["result"]["status"], "success");
     // The envelope is synthesized once and shared, so the leg's result
-    // is byte-for-byte what the parent's ChildCompleted carries — same
-    // status, same summary, same payload.
+    // is byte-for-byte what the child's own log records, which is what a
+    // parent reads -- same status, same summary, same payload.
     assert_eq!(
         leg["result"],
-        child_completed_result(tmp.path(), "coord-a"),
-        "the promotion and the parent notification must not be able to disagree"
+        recorded_result(tmp.path(), "child-1"),
+        "the promotion and the child's record must not be able to disagree"
     );
+    assert!(!parent_has_child_completed(tmp.path(), "coord-a"));
 }
 
 #[test]
@@ -511,7 +521,7 @@ fn a_failing_child_promotes_a_failing_result() {
         "a failure is still an answer; the leg resolves either way"
     );
     assert_eq!(leg["result"]["status"], "failure");
-    assert_eq!(leg["result"], child_completed_result(tmp.path(), "coord-a"));
+    assert_eq!(leg["result"], recorded_result(tmp.path(), "child-1"));
 }
 
 #[test]
@@ -580,15 +590,17 @@ fn a_parked_terminal_session_promotes_once_and_then_says_nothing() {
         "no further appends on the request log"
     );
 
-    // The parent notice is delivered once, on the arrival, and the repeat
-    // ticks add no more: `--no-cleanup` keeps the session without
-    // withholding the result from the parent.
-    let parent_log = std::fs::read_to_string(state_path(tmp.path(), "coord-a")).unwrap();
+    // The result is recorded once, on the arrival, and the repeat ticks
+    // add no more; none of them writes to the parent's log.
+    let child_log = std::fs::read_to_string(state_path(tmp.path(), "child-1")).unwrap();
     assert_eq!(
-        parent_log.matches("\"type\":\"child_completed\"").count(),
+        child_log
+            .matches("\"type\":\"request_store.result\"")
+            .count(),
         1,
-        "one parent notice for one arrival: {parent_log}"
+        "one result for one arrival: {child_log}"
     );
+    assert!(!parent_has_child_completed(tmp.path(), "coord-a"));
 }
 
 #[test]
@@ -698,10 +710,10 @@ fn an_unbound_child_completes_exactly_as_before() {
     assert_eq!(terminal["action"], "done");
     assert!(terminal.get("leg").is_none());
     assert_eq!(terminal["retention"]["reason"], "hierarchy");
-    let parent_log = std::fs::read_to_string(state_path(tmp.path(), "coord-a")).unwrap();
+    assert_eq!(recorded_result(tmp.path(), "child-1")["status"], "success");
     assert!(
-        parent_log.contains("child_completed"),
-        "the parent notification is unchanged: {parent_log}"
+        !parent_has_child_completed(tmp.path(), "coord-a"),
+        "the child writes nothing to its parent"
     );
 }
 
@@ -852,10 +864,9 @@ fn the_audit_record_is_not_promoted_as_the_childs_result() {
         ],
     );
 
-    // The synthesized envelope is the same value the child's own log,
-    // the index done-bit and the parent notification all carry; read it
-    // back from the parent's log, which outlives the child's session.
-    let result = child_completed_result(tmp.path(), "coord-a");
+    // The synthesized envelope is the same value the child's own log and
+    // the index done-bit carry; read it back from the child's log.
+    let result = recorded_result(tmp.path(), "child-1");
     assert_eq!(result["status"], "success");
     let encoded = result.to_string();
     assert!(

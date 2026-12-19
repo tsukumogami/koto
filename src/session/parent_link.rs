@@ -98,17 +98,47 @@ pub fn parent_of_bytes(bytes: &[u8]) -> Option<ParentLink> {
     Some(link)
 }
 
+/// What a walked session's header says about it, as a parent link is
+/// judged against it: its name, its header `session_id` (empty for none),
+/// and when it was created.
+#[derive(Debug, Clone, Copy)]
+pub struct ParentSide<'a> {
+    pub name: &'a str,
+    pub session_id: &'a str,
+    pub created_at: &'a str,
+}
+
 impl ParentLink {
-    /// Whether this link names the session `name` whose header records
-    /// `session_id` (empty for none): the name matches, and so does the id
-    /// when both sides recorded one. A session that took the name later,
-    /// under another id, isn't this child's parent.
-    pub fn names(&self, name: &str, session_id: &str) -> bool {
-        self.session == name
-            && match &self.session_id {
-                Some(id) if !session_id.is_empty() => id == session_id,
-                _ => true,
+    /// Whether this link, held by a child whose own header recorded
+    /// `child_parent_id` as its parent's id, names the session `parent`.
+    ///
+    /// The name must match. The parent's id the child recorded is the
+    /// link's `session_id`, or, when the link holds none, the child header's
+    /// `parent_session_id`; when that and the parent's header id are both
+    /// present they must match. When no id can be compared, the child must
+    /// not predate the parent: a child created before the session now
+    /// holding the name belongs to an earlier session of that name, so a
+    /// session that took a cleaned-up parent's name claims none of its
+    /// children (koto#951). A time that doesn't parse decides nothing.
+    pub fn names(&self, parent: ParentSide<'_>, child_parent_id: Option<&str>) -> bool {
+        if self.session != parent.name {
+            return false;
+        }
+        let recorded = self
+            .session_id
+            .as_deref()
+            .or(child_parent_id)
+            .filter(|id| !id.is_empty());
+        match recorded {
+            Some(id) if !parent.session_id.is_empty() => id == parent.session_id,
+            _ => {
+                use crate::engine::types::parse_timestamp_to_systemtime as at;
+                match (at(&self.at), at(parent.created_at)) {
+                    (Some(child), Some(parent)) => child >= parent,
+                    _ => true,
+                }
             }
+        }
     }
 }
 
@@ -144,18 +174,33 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&link).unwrap();
         assert_eq!(parent_of_bytes(&bytes), Some(link.clone()));
-        // The parent it was created under, or one whose header has no id.
-        assert!(link.names("X", "id-1"));
-        assert!(link.names("X", ""));
+        let side = |name, session_id, created_at| ParentSide {
+            name,
+            session_id,
+            created_at,
+        };
+        let before = "2026-12-12T00:00:00.000Z";
+        let after = "2026-12-14T00:00:00.000Z";
+        // The parent it was created under, or one whose header has no id
+        // and that is older than the child.
+        assert!(link.names(side("X", "id-1", before), None));
+        assert!(link.names(side("X", "", before), None));
         // A later session under the same name, or another name.
-        assert!(!link.names("X", "id-2"));
-        assert!(!link.names("Y", "id-1"));
-        // A link written without the parent's id names any X.
+        assert!(!link.names(side("X", "id-2", before), None));
+        assert!(!link.names(side("Y", "id-1", before), None));
+        // The link's id wins over the child header's.
+        assert!(link.names(side("X", "id-1", after), Some("id-2")));
+        // A link written without the parent's id falls back to the child
+        // header's parent id, then to the times.
         let no_id = ParentLink {
             session_id: None,
             ..link
         };
-        assert!(no_id.names("X", "id-2"));
+        assert!(no_id.names(side("X", "id-2", before), Some("id-2")));
+        assert!(!no_id.names(side("X", "id-2", before), Some("id-1")));
+        assert!(no_id.names(side("X", "id-2", before), None));
+        assert!(!no_id.names(side("X", "id-2", after), None));
+        assert!(no_id.names(side("X", "id-2", "not a time"), None));
         assert_eq!(parent_of_bytes(b"garbage"), None);
         assert_eq!(
             parent_of_bytes(br#"{"v":1,"session":"../x","at":""}"#),

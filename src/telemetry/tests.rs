@@ -204,6 +204,7 @@ fn commits_map_to_records_and_other_payloads_write_nothing() {
             from: "c".into(),
             to: "b".into(),
             rationale: None,
+            opens_epoch: None,
         },
         &ts,
     )
@@ -1421,6 +1422,7 @@ fn the_visit_seq_follows_arrivals_and_survives_a_self_transition() {
             from: "b".into(),
             to: "a".into(),
             rationale: None,
+            opens_epoch: None,
         },
     ); // 8
     check(&f, "a"); // 9, visit 8
@@ -1632,6 +1634,7 @@ fn a_response_shares_the_visit_rule_with_the_check_records() {
             from: "b".into(),
             to: "a".into(),
             rationale: None,
+            opens_epoch: None,
         },
     ); // 7
     respond(&f, "a");
@@ -4100,6 +4103,7 @@ fn rewound(from: &str, to: &str) -> EventPayload {
         from: from.into(),
         to: to.into(),
         rationale: None,
+        opens_epoch: None,
     }
 }
 

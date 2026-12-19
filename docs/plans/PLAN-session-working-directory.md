@@ -218,6 +218,6 @@ own pointer. `cargo test --test doc_names` passes.
 ## Implementation Sequence
 
 The steps run in order, each in its own pull request. Step 4 shares code with
-the parent-child list (`docs/designs/DESIGN-parent-child-list.md`); step 4
+the parent-child list (`docs/designs/current/DESIGN-parent-child-list.md`); step 4
 finds a parent's children by listing the sessions whose header names it as
 parent, and if that work lands first it reads the parent's list instead.

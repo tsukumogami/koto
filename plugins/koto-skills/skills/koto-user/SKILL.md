@@ -343,7 +343,7 @@ If you're in the wrong state (for example, a prior action completed outside the 
 koto rewind <name>
 ```
 
-`koto rewind` walks back one state. Repeated calls walk back further. It can't go past the initial state.
+`koto rewind` walks back one state. Repeated calls walk back further. It can't go past the initial state. On a batch parent it moves no child. Out of the state that spawned the batch it opens a new epoch: the earlier children keep their names and the next submission spawns new ones at `-2` names. Out of any later state the epoch, the children and their results stay current. The response carries `epoch`. See [batch-workflows.md](references/batch-workflows.md#recovering-from-a-bad-task-submission).
 
 ## Hierarchy
 
@@ -357,7 +357,7 @@ Link a child to its parent at init time:
 koto init <child-name> --parent <parent-name> --template <path>
 ```
 
-The `--parent` flag validates that the parent workflow exists and records the link in the child's state file. The naming convention `parent.child` is recommended but not enforced — the metadata link is what matters.
+The `--parent` flag validates that the parent workflow exists, registers the child in the parent's own log, and only then creates the child with the link in its state file. When the registration can't be written (the parent is busy past a short wait, or read-only), the command fails, says the child was not created, and creates nothing. The naming convention `parent.child` is recommended but not enforced — the registration and the link are what matter. A child made this way is registered outside any batch, so it never takes a batch task's slot.
 
 ### Requesting agent dispatch on a new child
 
@@ -376,6 +376,7 @@ koto session start <child-name> \
 - `--inputs` is a JSON blob (max 1 MiB, max 128 nesting levels).
 - `--coordinator-of-record <c>` is optional; it defaults to the parent's effective coordinator.
 - `--needs-agent` is required. A plain child session without a dispatch marker, launched in-process by the same agent, is opened with `koto init <child> --parent <parent>` instead.
+- It registers the child in the parent's log first, exactly as `koto init --parent` does, and creates nothing when that fails.
 
 The session id (`--parent`) and coordinator id (`--coordinator-of-record`) are validated against `^[a-zA-Z0-9][a-zA-Z0-9._-]*$` (max 255 chars) before any path operation, so paths like `../etc/passwd` or shell-metacharacter ids are rejected up front.
 
@@ -441,14 +442,18 @@ When a parent has a `children-complete` gate, `koto next` returns `gate_blocked`
 }
 ```
 
+The parent collects its children itself. A child's terminal tick writes only the child's own log; on each advance the parent reads each child it registered and hasn't collected yet, by name, and records the finished ones in its own log. So a child that just finished counts once the parent ticks again. `koto session cleanup` on a finished, uncollected child collects it into the parent before removing it, so its result isn't lost.
+
+A batch child's `name` is the one the parent registered: usually `<parent>.<task>`, but `<parent>.<task>-2` (then `-3`) when that name was already held by a session that isn't the task's child, or after a rewind. Take the name from these entries or from `koto workflows --children <parent>`; never compose it.
+
 Route on the derived booleans rather than raw counts:
 
 - `all_complete` — `pending == 0 AND blocked == 0 AND spawn_failed == 0`. Passes the gate.
 - `all_success` — every child finished successfully; the clean "no retries needed" branch.
 - `any_failed`, `any_skipped`, `any_spawn_failed` — individual signals for templates that need finer control.
-- `needs_attention` — `any_failed OR any_skipped OR any_spawn_failed`. One boolean routes the parent into its retry/escalation branch.
+- `needs_attention` — `any_failed OR any_skipped OR any_spawn_failed`, or any child reported missing or unreadable. One boolean routes the parent into its retry/escalation branch.
 
-Per-child entries carry an `outcome` enum (`success | failure | skipped | pending | blocked | spawn_failed`). Failed children include a `reason` string (the `failure_reason` context key the child wrote during its current run, else its failure state's name) and `failure_mode` (the failure state's name); skipped children include a `skipped_because` name and `skipped_because_chain` listing the failed ancestors; blocked children include `blocked_by` with the non-terminal `waits_on` names. A `reason_source` field (`failure_reason | state_name | skipped | not_spawned`) tells agents where the failure explanation came from.
+Per-child entries carry an `outcome` enum (`success | failure | skipped | pending | blocked | spawn_failed`). Failed children include a `reason` string (the `failure_reason` context key the child wrote during its current run, else its failure state's name) and `failure_mode` (the failure state's name); skipped children include a `skipped_because` name and `skipped_because_chain` listing the failed ancestors; blocked children include `blocked_by` with the non-terminal `waits_on` names. A `reason_source` field (`failure_reason | state_name | skipped | not_spawned`) tells agents where the failure explanation came from. A registered child whose session is gone or replaced adds `child_missing: true` (and `result_lost: true` when it was removed while the parent couldn't be written): it stays pending, isn't respawned, and doesn't come back by itself. A child that couldn't be read on this advance adds `unreadable: true` and is read again next advance. See [error-handling.md](references/error-handling.md#a-missing-lost-or-unreadable-batch-child).
 
 Temporal blocks with `needs_attention: false` resolve on their own — poll `koto next` periodically. When `needs_attention: true` the parent's template typically routes to a retry or analysis state.
 
@@ -651,6 +656,8 @@ Cloud-backend freshness indicators (`sync_status`, `machine_id`) are **not** att
 The canonical rule for worker dispatch:
 
 > Dispatch a worker for every entry in `scheduler.materialized_children` where `ready_to_drive == true AND outcome != "spawn_failed"`, excluding children already dispatched this session.
+
+Dispatch each worker against the entry's `name`, which may carry a `-<N>` suffix; never compose `<parent>.<task>` yourself.
 
 Full coverage lives in [**batch-workflows.md**](references/batch-workflows.md). Read it when the SKILL.md you're following mentions `materialize_children`, task submission via `--with-data @tasks.json`, or `retry_failed`.
 

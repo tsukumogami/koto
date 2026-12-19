@@ -1,6 +1,6 @@
 ---
 schema: brief/v1
-status: Accepted
+status: Done
 problem: |
   A batch parent finds its children by listing the store and matching names,
   and learns a child finished from a notice the child writes into the
@@ -16,11 +16,11 @@ outcome: |
 
 ## Status
 
-Accepted
+Done
 
 This brief frames koto#409 (a child's terminal tick writes into its parent's
 log) together with koto#951 and koto#702 for the design that answers them,
-`docs/designs/DESIGN-parent-child-list.md`. It adds no requirement beyond
+`docs/designs/current/DESIGN-parent-child-list.md`. It adds no requirement beyond
 those issues; the open questions are about where the list lives, what the
 parent reads and how running batches cross over.
 
@@ -75,4 +75,4 @@ session that has running children, and the cleanup command's refusal rules.
 ## References
 
 - koto#409, koto#951, koto#702, the issues this brief restates.
-- `docs/designs/DESIGN-parent-child-list.md`, the design that answers it.
+- `docs/designs/current/DESIGN-parent-child-list.md`, the design that answers it.

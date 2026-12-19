@@ -765,6 +765,7 @@ mod tests {
                             from: "work".to_string(),
                             to: "review".to_string(),
                             rationale: None,
+                            opens_epoch: None,
                         },
                     ),
                 ],
