@@ -4378,24 +4378,91 @@ fn holder_json(h: &crate::decisions::children::Holder) -> serde_json::Value {
     })
 }
 
-/// A part of a copy as stored text, parsed back to JSON when it is JSON.
-fn stored_json(text: &str) -> serde_json::Value {
-    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
+/// What a mark capped at attested says in place of the reading it held.
+/// The reading itself isn't named, so no part of a copy shows one stronger
+/// than attested.
+const CAPPED_NOTE: &str = "shown as attested: read through a copy";
+
+/// What a part of a copy that isn't JSON says in its place.
+const WITHHELD_NOTE: &str =
+    "this part isn't JSON, so its marks can't be capped at attested; it isn't shown";
+
+/// Cap one prompt mark at attested, with `provenance` ("original" or
+/// "copy") as its source. A mark that held another reading gets the capped
+/// note; whether it did is returned. A missing or null mark is left alone.
+fn cap_mark(mark: &mut serde_json::Value, provenance: &str) -> bool {
+    let held = match mark {
+        serde_json::Value::Object(m) => m.get("value").and_then(|v| v.as_str()).map(str::to_string),
+        serde_json::Value::String(s) => Some(s.clone()),
+        _ => return false,
+    };
+    let stronger = held.as_deref() != Some("attested");
+    let mut capped = serde_json::json!({"value": "attested", "source": provenance});
+    if stronger {
+        capped["capped"] = serde_json::json!(true);
+        capped["note"] = serde_json::json!(CAPPED_NOTE);
+    }
+    *mark = capped;
+    stronger
 }
 
-/// How a person's answer read from a copy is shown: attested. The record's
-/// prompt mark is the writing host's own reading of a harness record this
-/// reader can't check, so a mark the child wrote as verified is shown as
-/// attested, never verified, in the copy and in the child's original alike.
-fn attested_record(record: &mut serde_json::Value) {
-    if let Some(mark) = record
-        .get_mut("prompt")
-        .and_then(|p| p.get_mut("mark"))
-        .and_then(|m| m.as_object_mut())
-    {
-        mark.insert("value".into(), serde_json::json!("attested"));
-        mark.insert("source".into(), serde_json::json!("copy"));
+/// Cap every prompt mark in `part`, at any depth, at attested. A mark is
+/// the writing host's own reading of a harness record this reader can't
+/// check, so a person's answer read through `decisions copies` shows as
+/// attested, never verified: in the record, the child's original, the
+/// aimed entries and the cited events alike. Whether any mark was capped.
+fn cap_marks(part: &mut serde_json::Value, provenance: &str) -> bool {
+    let mut capped = false;
+    match part {
+        serde_json::Value::Object(o) => {
+            if let Some(mark) = o.get_mut("prompt").and_then(|p| p.get_mut("mark")) {
+                capped |= cap_mark(mark, provenance);
+            }
+            for v in o.values_mut() {
+                capped |= cap_marks(v, provenance);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for v in a {
+                capped |= cap_marks(v, provenance);
+            }
+        }
+        _ => {}
     }
+    capped
+}
+
+/// A part of a copy as shown: its stored text parsed back to JSON with
+/// every mark capped, and whether one was. Text that isn't JSON is
+/// withheld, since a mark inside it couldn't be capped.
+fn shown_part(text: &str, provenance: &str) -> (serde_json::Value, bool) {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(mut v) => {
+            let capped = cap_marks(&mut v, provenance);
+            (v, capped)
+        }
+        Err(_) => (
+            serde_json::json!({"withheld": true, "bytes": text.len(), "note": WITHHELD_NOTE}),
+            false,
+        ),
+    }
+}
+
+/// The record a copy shows: the child's original while the child exists
+/// and its original is JSON, the copy's record otherwise. Its source, the
+/// record with its marks capped, and whether one was.
+fn shown_record(
+    backend: &Backend,
+    b: &crate::decisions::children::Bundle,
+) -> (&'static str, serde_json::Value, bool) {
+    if let Some(text) = crate::decisions::children::original_in(backend, b) {
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
+            let capped = cap_marks(&mut v, "original");
+            return ("original", v, capped);
+        }
+    }
+    let (v, capped) = shown_part(&b.record.body, "copy");
+    ("copy", v, capped)
 }
 
 /// Which level the membership check covered: the child itself for a
@@ -4417,11 +4484,7 @@ fn copy_json(
 ) -> serde_json::Value {
     use crate::decisions::children::{self, read::is_person_answer};
     let b = &a.bundle;
-    let original = children::original_in(backend, b);
-    let (source, text) = match &original {
-        Some(t) => ("original", t.as_str()),
-        None => ("copy", b.record.body.as_str()),
-    };
+    let (source, record, _) = shown_record(backend, b);
     let mut out = serde_json::json!({
         "key": a.key,
         "kind": a.kind,
@@ -4439,7 +4502,7 @@ fn copy_json(
         "written_at": b.written_at,
         "first_copy_at": b.first_copy_at,
         "source": source,
-        "record": stored_json(text),
+        "record": record,
         "membership": membership_of(a),
     });
     if let Some(i) = item {
@@ -4449,7 +4512,6 @@ fn copy_json(
         }
     }
     if is_person_answer(&a.record) {
-        attested_record(&mut out["record"]);
         out["person_answer"] = serde_json::json!("attested");
     }
     if let Some(c) = &a.carried {
@@ -4464,10 +4526,15 @@ fn copy_json(
         out["aimed"] = serde_json::Value::Array(
             b.aimed
                 .iter()
-                .map(|x| serde_json::json!({"area": x.area, "id": x.id, "body": stored_json(&x.body)}))
+                .map(|x| {
+                    let (body, _) = shown_part(&x.body, "copy");
+                    serde_json::json!({"area": x.area, "id": x.id, "body": body})
+                })
                 .collect(),
         );
-        out["events"] = serde_json::Value::Array(b.events.clone());
+        let mut events = serde_json::Value::Array(b.events.clone());
+        cap_marks(&mut events, "copy");
+        out["events"] = events;
     }
     out
 }
@@ -4511,7 +4578,8 @@ fn print_copy_text(backend: &Backend, item: &crate::decisions::children::Item) {
     use crate::decisions::children::{self, read::is_person_answer};
     let a = &item.copy;
     let b = &a.bundle;
-    let source = if children::original_in(backend, b).is_some() {
+    let (from, _, capped) = shown_record(backend, b);
+    let source = if from == "original" {
         "from the child's original"
     } else {
         "from the copy"
@@ -4533,6 +4601,9 @@ fn print_copy_text(backend: &Backend, item: &crate::decisions::children::Item) {
     println!("    {}{state}", copy_summary(&a.record));
     if is_person_answer(&a.record) {
         println!("    person answer: attested");
+    }
+    if capped {
+        println!("    {CAPPED_NOTE}");
     }
     match &a.carried {
         None => println!(

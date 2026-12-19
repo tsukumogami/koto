@@ -785,13 +785,20 @@ fn assert_no_verified(value: &Value, what: &str) {
 }
 
 /// A person's verified answer recorded in the child `cpw` (held by an
-/// anchor `cp` dispatched) to a question raised in `rz`, through the real
-/// answer path and a harness record of the prompt call. Its copy lands in
-/// `cp`. Returns the answer's id.
-fn person_answer_in_child(env: &Env) -> String {
+/// anchor `cp` dispatched) to a question raised in `rz`. Its copy lands in
+/// `cp`. Returns the answer's id and its record.
+fn person_answer_in_child(env: &Env) -> (String, Value) {
     env.init("cp", &[]);
     env.child("cp", HARNESS_A, "cpw");
+    person_answer(env, "cpw")
+}
+
+/// A person's verified answer recorded in `answerer` to a question raised
+/// in a new session `rz`, through the real answer path and a harness record
+/// of the prompt call. Returns the answer's id and its record.
+fn person_answer(env: &Env, answerer: &str) -> (String, Value) {
     env.init("rz", &[]);
+    let recipient = format!("recipient=session:{answerer}");
 
     let lines = prompt_fixture::lines("accepted");
     let (question, labels) = prompt_fixture::shown(&lines, 1);
@@ -811,7 +818,7 @@ fn person_answer_in_child(env: &Env) -> String {
             "--subject",
             "text=which way?",
             "--subject",
-            "recipient=session:cpw",
+            &recipient,
             "--subject",
             &packet,
             "--by",
@@ -852,7 +859,7 @@ fn person_answer_in_child(env: &Env) -> String {
             "rz",
             &q,
             "--in",
-            "cpw",
+            answerer,
             "--by",
             "person:owner",
             "--prompt",
@@ -864,20 +871,66 @@ fn person_answer_in_child(env: &Env) -> String {
     // The child's original is verified on this host.
     assert_eq!(answer["decision"]["prompt"]["mark"]["value"], "verified");
     let id = answer["id"].as_str().unwrap().to_string();
-    let shown = env.ok(&["decisions", "show", "cpw", &id]).json();
+    let shown = env.ok(&["decisions", "show", answerer, &id]).json();
     assert_eq!(shown["reading"], "verified", "{shown}");
-    id
+    (id, answer["decision"].clone())
+}
+
+/// The note a capped mark carries, and the line the text view prints.
+const CAPPED: &str = "shown as attested: read through a copy";
+
+/// Rewrite the copy at `key` in `holder` so its aimed entries and cited
+/// events hold the child's verified answer too, beside an aimed entry that
+/// isn't JSON and names the reading, and store it at its plain key (a
+/// suffixed key is a hash of the bytes). Returns the key it is stored at.
+fn plant_verified_parts(env: &Env, holder: &str, key: &str, answer: &Value) -> String {
+    use koto::decisions::children::{parse_bundle, RecordPart};
+    let ctx = env.sessions().join(holder).join("ctx");
+    let old = ctx.join(key);
+    let mut bundle = parse_bundle(&std::fs::read(&old).unwrap()).unwrap();
+    bundle.aimed.push(RecordPart {
+        area: bundle.record.area.clone(),
+        id: "000000000901".to_string(),
+        body: answer.to_string(),
+    });
+    bundle.aimed.push(RecordPart {
+        area: bundle.record.area.clone(),
+        id: "000000000902".to_string(),
+        body: "not json: prompt mark verified".to_string(),
+    });
+    bundle.events.push(serde_json::json!({
+        "seq": 901,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "type": "decider_check_answered",
+        "payload": {"decision": answer},
+    }));
+    let plain = key.split('~').next().unwrap().to_string();
+    std::fs::remove_file(&old).unwrap();
+    std::fs::write(ctx.join(&plain), bundle.to_bytes().unwrap()).unwrap();
+    plain
 }
 
 /// A person's answer read from a copy shows as attested in the listing, in
 /// `--show` and in `--json`, while the child's verified original is there
 /// and after the child is removed. No "verified" appears on the item: not
-/// in its text block, not anywhere in its JSON.
+/// in its text block, not anywhere in its JSON. The mark names where it was
+/// read from and carries the capped note. `--show` caps the verified answer
+/// inside the copy's aimed entries and cited events too, and withholds an
+/// aimed entry that isn't JSON.
 #[test]
 fn decisions_copies_a_persons_answer_shows_attested_never_verified() {
     let _records = prompt_fixture::Records::new();
     let env = Env::new();
-    let id = person_answer_in_child(&env);
+    let (id, answer) = person_answer_in_child(&env);
+    let doc = env.copies("cp", &[]);
+    let first = accepted(&doc)
+        .iter()
+        .find(|c| c["record_id"] == id.as_str())
+        .unwrap_or_else(|| panic!("no copy of the answer: {doc}"))["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let key = plant_verified_parts(&env, "cp", &first, &answer);
 
     for phase in ["child present", "child removed"] {
         if phase == "child removed" {
@@ -886,7 +939,7 @@ fn decisions_copies_a_persons_answer_shows_attested_never_verified() {
         let doc = env.copies("cp", &[]);
         let item = accepted(&doc)
             .iter()
-            .find(|c| c["record_id"] == id.as_str())
+            .find(|c| c["key"] == key.as_str())
             .unwrap_or_else(|| panic!("{phase}: no copy of the answer: {doc}"))
             .clone();
         let source = if phase == "child present" {
@@ -897,9 +950,12 @@ fn decisions_copies_a_persons_answer_shows_attested_never_verified() {
         assert_eq!(item["source"], source, "{phase}: {item}");
         assert_eq!(item["record"]["kind"], "answer", "{phase}");
         assert_eq!(item["person_answer"], "attested", "{phase}: {item}");
-        assert_eq!(item["record"]["prompt"]["mark"]["value"], "attested");
+        let mark = &item["record"]["prompt"]["mark"];
+        assert_eq!(mark["value"], "attested", "{phase}: {mark}");
+        assert_eq!(mark["source"], source, "{phase}: {mark}");
+        assert_eq!(mark["capped"], true, "{phase}: {mark}");
+        assert_eq!(mark["note"], CAPPED, "{phase}: {mark}");
         assert_no_verified(&item, phase);
-        let key = item["key"].as_str().unwrap().to_string();
 
         let text = env.ok(&["decisions", "copies", "--in", "cp"]).stdout;
         let lines = block(&text, &key);
@@ -907,10 +963,37 @@ fn decisions_copies_a_persons_answer_shows_attested_never_verified() {
             lines.contains("person answer: attested"),
             "{phase}:\n{lines}"
         );
+        assert!(
+            lines.contains(&format!("    {CAPPED}")),
+            "{phase}:\n{lines}"
+        );
         assert!(!lines.contains("verified"), "{phase}:\n{lines}");
 
         let full = env.copies("cp", &["--show", &key]);
         assert_eq!(full["person_answer"], "attested", "{phase}: {full}");
+        let aimed = full["aimed"].as_array().unwrap();
+        let planted = aimed
+            .iter()
+            .find(|x| x["id"] == "000000000901")
+            .unwrap_or_else(|| panic!("{phase}: no planted aimed entry: {full}"));
+        let aimed_mark = &planted["body"]["prompt"]["mark"];
+        assert_eq!(aimed_mark["value"], "attested", "{phase}: {aimed_mark}");
+        assert_eq!(aimed_mark["source"], "copy", "{phase}: {aimed_mark}");
+        assert_eq!(aimed_mark["capped"], true, "{phase}: {aimed_mark}");
+        let raw = aimed
+            .iter()
+            .find(|x| x["id"] == "000000000902")
+            .unwrap_or_else(|| panic!("{phase}: no raw aimed entry: {full}"));
+        assert_eq!(raw["body"]["withheld"], true, "{phase}: {raw}");
+        let event = full["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["seq"] == 901)
+            .unwrap_or_else(|| panic!("{phase}: no planted event: {full}"));
+        let event_mark = &event["payload"]["decision"]["prompt"]["mark"];
+        assert_eq!(event_mark["value"], "attested", "{phase}: {event_mark}");
+        assert_eq!(event_mark["capped"], true, "{phase}: {event_mark}");
         assert_no_verified(&full, phase);
 
         let shown_text = env
@@ -920,54 +1003,48 @@ fn decisions_copies_a_persons_answer_shows_attested_never_verified() {
             shown_text.contains("person answer: attested"),
             "{phase}:\n{shown_text}"
         );
+        assert!(
+            shown_text.contains(&format!("    {CAPPED}")),
+            "{phase}:\n{shown_text}"
+        );
         assert!(!shown_text.contains("verified"), "{phase}:\n{shown_text}");
     }
 }
 
-/// A carried envelope, at the key a carrier writes
-/// (`koto/children/<P-prefix>/<P>/<P-sid>/carried/<D>/<record>`), is
-/// accepted on its outer level against the receiving session's pointer to
-/// the carrier. Its inner levels show as vouched for by the carrier in the
-/// listing and in `--json`, never as verified and never as checked
-/// against a pointer of the receiver's own.
-#[test]
-fn decisions_copies_a_carried_envelope_is_checked_at_the_carrier_and_vouched_inside() {
+/// An envelope carried into `cg`, as [`carry_to_cg`] wrote it.
+struct Carried {
+    key: String,
+    envelope: Vec<u8>,
+    p_level: koto::decisions::children::Holder,
+    m_level: koto::decisions::children::Holder,
+}
+
+/// In the tree cg <- P <- M <- G, wrap G's copy `bundle_bytes` (which landed
+/// in M) as M carried it to P and P carries it to cg, the way the unit
+/// fixtures do, each level with the pointer the session above it holds, and
+/// write it into cg at the key a carrier writes.
+fn carry_to_cg(env: &Env, p: &str, m: &str, g: &str, bundle_bytes: &[u8]) -> Carried {
     use koto::decisions::children::{parse_bundle, Envelope, Holder};
     use koto::session::fleet::parse_pointer_body;
-
-    // cg <- P <- M <- G: G's session raises, and its real copy lands in M.
-    let env = Env::new();
-    env.init("cg", &[]);
-    let p = env.child("cg", HARNESS_A, "cpp");
-    let m = env.child(&p, HARNESS_B, "cpm");
-    let g = env.child(&m, HARNESS_C, "cgc");
-    env.raise("cgc", "q9", "session:cpm");
-
-    let m_ctx = env.sessions().join(&m).join("ctx");
-    let found: Vec<PathBuf> = files(&m_ctx.join("koto/children")).into_keys().collect();
-    assert_eq!(found.len(), 1, "{found:?}");
-    let bundle_bytes = std::fs::read(&found[0]).unwrap();
-    let bundle = parse_bundle(&bundle_bytes).unwrap();
+    let bundle = parse_bundle(bundle_bytes).unwrap();
     assert_eq!(bundle.position.name, g);
     let prefix = bundle.position.prefix.clone();
 
-    // Each level's pointer, as each session holds it.
     let read_pointer = |holder: &str, child: &str| {
         parse_pointer_body(&std::fs::read(env.pointer(holder, &prefix, child)).unwrap()).unwrap()
     };
-    let m_to_g = read_pointer(&m, &g);
-    let p_to_m = read_pointer(&p, &m);
-    let cg_to_p = read_pointer("cg", &p);
+    let m_to_g = read_pointer(m, g);
+    let p_to_m = read_pointer(p, m);
+    let cg_to_p = read_pointer("cg", p);
     let level = |name: &str, sid: &str| Holder {
         prefix: prefix.clone(),
         name: name.to_string(),
         session_id: sid.to_string(),
     };
-    let m_level = level(&m, &p_to_m.holder_session_id);
-    let p_level = level(&p, &cg_to_p.holder_session_id);
+    let m_level = level(m, &p_to_m.holder_session_id);
+    let p_level = level(p, &cg_to_p.holder_session_id);
 
-    // M carried it to P, and P carries it to cg.
-    let envelope = Envelope::wrap(&bundle_bytes, m_level.clone(), m_to_g)
+    let envelope = Envelope::wrap(bundle_bytes, m_level.clone(), m_to_g)
         .unwrap()
         .rewrap(p_level.clone(), p_to_m)
         .unwrap()
@@ -980,6 +1057,41 @@ fn decisions_copies_a_carried_envelope_is_checked_at_the_carrier_and_vouched_ins
     let path = env.sessions().join("cg/ctx").join(&key);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, &envelope).unwrap();
+    Carried {
+        key,
+        envelope,
+        p_level,
+        m_level,
+    }
+}
+
+/// A carried envelope, at the key a carrier writes
+/// (`koto/children/<P-prefix>/<P>/<P-sid>/carried/<D>/<record>`), is
+/// accepted on its outer level against the receiving session's pointer to
+/// the carrier. Its inner levels show as vouched for by the carrier in the
+/// listing and in `--json`, never as verified and never as checked
+/// against a pointer of the receiver's own.
+#[test]
+fn decisions_copies_a_carried_envelope_is_checked_at_the_carrier_and_vouched_inside() {
+    // cg <- P <- M <- G: G's session raises, and its real copy lands in M.
+    let env = Env::new();
+    env.init("cg", &[]);
+    let p = env.child("cg", HARNESS_A, "cpp");
+    let m = env.child(&p, HARNESS_B, "cpm");
+    let g = env.child(&m, HARNESS_C, "cgc");
+    env.raise("cgc", "q9", "session:cpm");
+
+    let found: Vec<PathBuf> = files(&env.sessions().join(&m).join("ctx/koto/children"))
+        .into_keys()
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let bundle_bytes = std::fs::read(&found[0]).unwrap();
+    let Carried {
+        key,
+        envelope,
+        p_level,
+        m_level,
+    } = carry_to_cg(&env, &p, &m, &g, &bundle_bytes);
 
     let doc = env.copies("cg", &[]);
     let item = accepted(&doc)
@@ -1050,4 +1162,97 @@ fn decisions_copies_a_carried_envelope_is_checked_at_the_carrier_and_vouched_ins
         accepted(&doc).iter().all(|c| c["key"] != other.as_str()),
         "{doc}"
     );
+}
+
+/// A carried envelope whose inner record is a person's verified answer
+/// shows as attested and vouched for by the carrier, never verified: in the
+/// listing, in `--json`, and in `--show` text and JSON, while the answering
+/// child exists and after it is removed.
+#[test]
+fn decisions_copies_a_carried_persons_answer_shows_attested_and_vouched_never_verified() {
+    let _records = prompt_fixture::Records::new();
+    let env = Env::new();
+    env.init("cg", &[]);
+    let p = env.child("cg", HARNESS_A, "cpp");
+    let m = env.child(&p, HARNESS_B, "cpm");
+    let g = env.child(&m, HARNESS_C, "cgc");
+    let (id, _) = person_answer(&env, "cgc");
+
+    let bundle_bytes = files(&env.sessions().join(&m).join("ctx/koto/children"))
+        .into_values()
+        .find(|b| koto::decisions::children::parse_bundle(b).is_ok_and(|b| b.record.id == id))
+        .unwrap_or_else(|| panic!("no copy of the answer in {m}"));
+    let Carried {
+        key,
+        p_level,
+        m_level,
+        ..
+    } = carry_to_cg(&env, &p, &m, &g, &bundle_bytes);
+    let membership = format!(
+        "membership: checked at the carrier {p} ({}) only",
+        p_level.session_id
+    );
+    let vouched = format!("vouched for by the carrier: {m} ({})", m_level.session_id);
+
+    for phase in ["child present", "child removed"] {
+        if phase == "child removed" {
+            env.remove("cgc");
+        }
+        let source = if phase == "child present" {
+            "original"
+        } else {
+            "copy"
+        };
+        let doc = env.copies("cg", &[]);
+        let item = accepted(&doc)
+            .iter()
+            .find(|c| c["key"] == key.as_str())
+            .unwrap_or_else(|| panic!("{phase}: the envelope isn't accepted: {doc}"))
+            .clone();
+        for (what, v) in [
+            ("listing", &item),
+            ("show", &env.copies("cg", &["--show", &key])),
+        ] {
+            let at = format!("{phase}, {what}");
+            assert_eq!(v["kind"], "envelope", "{at}: {v}");
+            assert_eq!(v["membership"], "carrier", "{at}: {v}");
+            assert_eq!(v["source"], source, "{at}: {v}");
+            assert_eq!(v["record"]["kind"], "answer", "{at}");
+            assert_eq!(v["person_answer"], "attested", "{at}: {v}");
+            let mark = &v["record"]["prompt"]["mark"];
+            assert_eq!(mark["value"], "attested", "{at}: {mark}");
+            assert_eq!(mark["source"], source, "{at}: {mark}");
+            assert_eq!(mark["capped"], true, "{at}: {mark}");
+            let carried = &v["carried"];
+            assert_eq!(carried["carrier"]["name"], p.as_str(), "{at}");
+            let levels = carried["vouched"].as_array().unwrap();
+            assert_eq!(levels.len(), 1, "{at}: {carried}");
+            assert_eq!(levels[0]["name"], m.as_str(), "{at}");
+            assert!(
+                carried["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("vouched for by the carrier"),
+                "{at}: {carried}"
+            );
+            assert_no_verified(v, &at);
+        }
+
+        let text = env.ok(&["decisions", "copies", "--in", "cg"]).stdout;
+        let shown = env
+            .ok(&["decisions", "copies", "--in", "cg", "--show", &key])
+            .stdout;
+        for (what, lines) in [("listing", block(&text, &key)), ("show", shown)] {
+            let at = format!("{phase}, {what} text");
+            assert!(lines.contains("person answer: attested"), "{at}:\n{lines}");
+            assert!(lines.contains(&format!("    {CAPPED}")), "{at}:\n{lines}");
+            assert!(lines.contains(&membership), "{at}:\n{lines}");
+            assert!(lines.contains(&vouched), "{at}:\n{lines}");
+            assert!(
+                !lines.contains("checked against this session's pointer"),
+                "{at}:\n{lines}"
+            );
+            assert!(!lines.contains("verified"), "{at}:\n{lines}");
+        }
+    }
 }
