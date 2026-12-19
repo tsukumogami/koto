@@ -25,6 +25,20 @@
 //!
 //! The pointer is written directly, never through the context store, so no
 //! manifest lists it and no push deletes it.
+//!
+//! A pointer names one session, the first anchor opened under that name, so
+//! it can't vouch for a child no anchor opened, one opened again under a
+//! name already used, or one whose own dispatcher is gone. A session that
+//! delivers a decision copy to a receiver whose pointer doesn't name it
+//! writes a delivery link there instead, one object for each child session
+//! id and with the pointer's own body shape:
+//!
+//! ```text
+//! <R-prefix>/<R>/ctx/koto/child-links/<C-prefix>/<C>/<C's session id>
+//! ```
+//!
+//! A link is create-only too. It vouches for copies and nothing else: no
+//! walk reads it, and it never says who dispatched the child.
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +49,12 @@ pub mod record;
 
 /// Where a dispatcher's children pointers sit, under its `ctx/`.
 pub const DISPATCHED_AREA: &str = "koto/dispatched";
+
+/// Where the delivery links of a receiving session's children sit, under
+/// its `ctx/`: `<child-prefix>/<child>/<child session id>`. The depth is as
+/// far as the hierarchy scan descends under `koto/`, so a link's key takes
+/// no further level.
+pub const CHILD_LINKS_AREA: &str = "koto/child-links";
 
 /// The pointer body's format version.
 pub const POINTER_VERSION: u32 = 1;
@@ -199,6 +219,16 @@ pub fn pointer_key(
             dispatched_root(dispatcher_prefix, dispatcher)
         )
     })
+}
+
+/// The key, relative to the receiving session's `ctx/`, of the delivery
+/// link for the child session `session_id` named `child` at `child_prefix`,
+/// built from checked parts only.
+pub fn child_link_key(child_prefix: &str, child: &str, session_id: &str) -> Option<String> {
+    (is_workspace_prefix(child_prefix)
+        && is_session_name(child)
+        && crate::decisions::store::is_target_id(session_id))
+    .then(|| format!("{CHILD_LINKS_AREA}/{child_prefix}/{child}/{session_id}"))
 }
 
 /// Why a pointer's key or body wasn't taken. Each is a fixed text.
@@ -459,7 +489,7 @@ pub fn local_store_prefix(local: &crate::session::local::LocalBackend) -> Option
 }
 
 /// The children pointer body for the anchor whose session id is `sid`.
-fn pointer_bytes(sid: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn pointer_bytes(sid: &str) -> Result<Vec<u8>, String> {
     let body = PointerBody {
         v: POINTER_VERSION,
         holder_session_id: sid.to_string(),
