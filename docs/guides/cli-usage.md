@@ -601,12 +601,12 @@ koto rewind <name>
 **Output (JSON):**
 
 ```json
-{"name":"my-workflow","state":"assess","children":[],"epoch":1}
+{"name":"my-workflow","state":"assess","children":[],"epoch":0}
 ```
 
 The `rewound` event payload contains `from` (the current state) and `to` (the state being rewound to). Exits non-zero if the workflow is already at the initial state (only one state-changing event exists). Rewind is non-destructive -- it appends a new event rather than truncating history, so the full event log is preserved.
 
-`epoch` is the workflow's epoch after the rewind: the number of rewinds in its log, this one included. On a batch parent a rewind renames no child. The earlier epoch's children keep their names and stay registered in the epoch they ran in; the next task submission spawns each task's new child at the first free name (`<parent>.<task>-2`, then `-3` after a second rewind). The `children-complete` gate and `koto workflows --children <parent>` read only the current epoch's children, and `koto workflows --children <parent> --epoch <N>` lists an earlier epoch's. `children` lists every session linked to the workflow, earlier epochs included. An older koto renamed a rewound batch's children aside to `<parent>~<N>.<task>` and reported `superseded_branch` and `children_relocated`; this koto reports neither.
+`epoch` is the workflow's epoch after the rewind: the number of its rewinds that left a state with `materialize_children`, so 0 for a workflow with no batch. Only such a rewind opens an epoch; after any other, the epoch, its children and their collected results stay current. The event's `opens_epoch` records which it was. A rewind renames no child. The earlier epoch's children keep their names and stay registered in the epoch they ran in; the next task submission spawns each task's new child at the first free name (`<parent>.<task>-2`, then `-3` after a second rewind). The `children-complete` gate and `koto workflows --children <parent>` read only the current epoch's children, and `koto workflows --children <parent> --epoch <N>` lists an earlier epoch's. `children` lists every session linked to the workflow, earlier epochs included. An older koto renamed a rewound batch's children aside to `<parent>~<N>.<task>` and reported `superseded_branch` and `children_relocated`; this koto reports neither.
 
 ### workflows
 

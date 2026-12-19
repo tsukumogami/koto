@@ -349,7 +349,7 @@ Multiple surfaces expose batch state. Use the right one for the question you're 
 
 If the coordinator submitted an incorrect task list (wrong names, wrong dependencies, wrong template), use `koto rewind <parent>` to go back to the state before the submission.
 
-When the rewind crosses a `materialize_children` state, koto opens a new epoch and moves no child. For example, if `parent` has children `parent.task-a` and `parent.task-b`:
+When the state you rewind out of has `materialize_children`, koto opens a new epoch and moves no child. A rewind out of any later state opens none: the same children and their results are still current when the parent returns to the batch. For example, if `parent` has children `parent.task-a` and `parent.task-b`:
 
 ```bash
 koto rewind parent
@@ -360,7 +360,7 @@ After rewind:
 - The old children stay at `parent.task-a` and `parent.task-b`, registered in epoch 0. They remain fully queryable.
 - The next submission spawns each task's new child at the first free name: `parent.task-a-2` and `parent.task-b-2`. A second rewind's spawns skip both earlier names (`-3`).
 - The gate and `koto workflows --children parent` count only the current epoch's children; a late completion from an old child doesn't count toward the new epoch.
-- The rewind response's `epoch` field is the parent's epoch after the rewind (the number of rewinds in its log). An older koto renamed the old children aside to `parent~<N>.<task>` and reported `superseded_branch` and `children_relocated`; this koto renames nothing and reports neither.
+- The rewind response's `epoch` field is the parent's epoch after the rewind (the number of its rewinds that left a `materialize_children` state). An older koto renamed the old children aside to `parent~<N>.<task>` and reported `superseded_branch` and `children_relocated`; this koto renames nothing and reports neither.
 
 To inspect what happened in a prior attempt:
 

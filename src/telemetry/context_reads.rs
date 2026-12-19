@@ -616,6 +616,7 @@ mod tests {
                     from: "b".into(),
                     to: "b".into(),
                     rationale: None,
+                    opens_epoch: None,
                 }
             ),
             read(8, "after", true)

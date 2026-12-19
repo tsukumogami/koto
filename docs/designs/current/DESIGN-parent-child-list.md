@@ -153,8 +153,9 @@ Consequences.
 ```
 
 The parent appends it before creating the child, under the tick lock it
-already holds on a batching state. `epoch` is the number of `Rewound`
-events in the parent's log at that moment. A registration with no child
+already holds on a batching state. `epoch` is the number of rewinds in the
+parent's log at that moment that left a state with `materialize_children`;
+a rewind out of any other state doesn't count (Decision 3). A registration with no child
 behind it (a crash between the append and the create) is harmless: the next
 tick finds the name free or occupied by a session whose id differs, and
 treats the task as not spawned (see Decision 3).
@@ -254,7 +255,8 @@ Alternatives for the read:
 ### Decision 3: What happens when the name is taken, and what rewind does
 
 **Chosen: a child's name is a label, taken at spawn from the first free
-one; rewind opens a new epoch and moves nothing.**
+one; a rewind out of the batching state opens a new epoch, and no rewind
+moves anything.**
 
 When the parent spawns a task it tries `<parent>.<task>`. If that name is
 occupied by any session other than the child already registered for that
@@ -265,7 +267,15 @@ name. Because the parent reads by the registered name and checks the id,
 the suffix carries no meaning and can't collide with another task: a task
 literally named `task-b-2` goes through the same free-name search.
 
-Rewind appends `Rewound` (as it does) and then nothing else: the old
+Only a rewind out of a state with `materialize_children` opens an epoch.
+Any other rewind leaves the epoch, its registrations and its collected
+results current, so a parent rewound toward its batch from a later state
+finds the same children. The log doesn't carry the template, so the
+`Rewound` event records which it was in `opens_epoch`. An event without the
+field, from an older koto, opened an epoch when an earlier `SchedulerRan` or
+`BatchFinalized` names the state it left.
+
+Such a rewind appends `Rewound` (as it does) and then nothing else: the old
 epoch's registrations stay in the log, the old children stay where they
 are, with their names and `parent_workflow` untouched, and the gate and
 scheduler read only the current epoch's registrations. The epoch filter on
@@ -388,7 +398,8 @@ authority for what its children are. The parent mints each child's id,
 records it before creating the child, and from then on identifies the child
 by that id, not by its name. A child writes only its own log, including its
 result. The parent reads its uncollected children and writes its own record
-of what it read. A rewind starts a new epoch in the same list. A lookalike
+of what it read. A rewind out of the batching state starts a new epoch in
+the same list. A lookalike
 has no registration, so no read, relocation or result belongs to it. A
 running batch gets one backfill and then follows the same rules.
 

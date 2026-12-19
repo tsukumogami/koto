@@ -5252,12 +5252,6 @@ fn handle_rewind(
     // before rewind).
     let from_state = current_state;
 
-    let rewind_payload = EventPayload::Rewound {
-        from: from_state.clone(),
-        to: prev_state.clone(),
-        rationale,
-    };
-
     // A wait the state being rewound out of recorded ends `transition`
     // before the rewind is recorded (crate::engine::wait_on_entry).
     let rewind_template = crate::engine::persistence::derive_machine_state(
@@ -5267,23 +5261,40 @@ fn handle_rewind(
     )
     .and_then(|m| load_compiled_template(&m.template_path).ok());
 
-    // A rewind renames no child, so a batch parent still read by the header
-    // scan has its children registered first, in the epoch they belong to;
-    // the new epoch then starts with none of them. Nothing is written when
-    // that fails.
-    let rewinding_a_batch = rewind_template
+    // Only a rewind out of a state that materializes children opens a new
+    // epoch (DESIGN-parent-child-list.md, Decision 3). Any other leaves the
+    // epoch, the registered children and their collected results current, so
+    // a parent rewound toward its batch from a later state finds them again.
+    // The event records which it was, since the log doesn't carry the
+    // template; with no template to read, the log's batch records decide, as
+    // they do for an event an older koto wrote.
+    let has_hook = rewind_template
         .as_ref()
-        .is_some_and(|t| crate::cli::batch::state_has_materialize_children(t, &from_state));
-    if let Err(e) =
-        crate::cli::child_list::backfill_before_rewind(backend, name, &events, rewinding_a_batch)
-    {
-        exit_with_error(serde_json::json!({
-            "error": format!(
-                "the rewind was not recorded: registering the parent's children first failed: {:#}",
-                e
-            ),
-            "command": "rewind"
-        }));
+        .map(|t| crate::cli::batch::state_has_materialize_children(t, &from_state));
+    let opens_epoch =
+        has_hook.unwrap_or_else(|| crate::cli::child_list::ran_a_batch(&events, &from_state));
+    let rewind_payload = EventPayload::Rewound {
+        from: from_state,
+        to: prev_state.clone(),
+        rationale,
+        opens_epoch: has_hook,
+    };
+
+    // A rewind renames no child, so when it opens an epoch, a batch parent
+    // still read by the header scan has its children registered first, in the
+    // epoch they belong to; the new epoch then starts with none of them.
+    // Nothing is written when that fails.
+    if opens_epoch {
+        if let Err(e) = crate::cli::child_list::backfill_before_rewind(backend, name, &events) {
+            exit_with_error(serde_json::json!({
+                "error": format!(
+                    "the rewind was not recorded: registering the parent's children first \
+                     failed: {:#}",
+                    e
+                ),
+                "command": "rewind"
+            }));
+        }
     }
 
     if let Err(e) = crate::engine::wait_on_entry::end_before_leaving(
@@ -5306,7 +5317,7 @@ fn handle_rewind(
     }
 
     // Clear the rewound-to state's `clear_on_entry` keys before the response
-    // goes out. A rewind always opens a new epoch, so it owes a clearing
+    // goes out. A rewind always enters the state again, so it owes a clearing
     // whenever the state declares keys. A failure leaves no record, and the
     // state's next tick clears them before anything reads context.
     clear_after_rewind(backend, context_store, name, &header, &events, &prev_state);
@@ -5314,12 +5325,11 @@ fn handle_rewind(
     // A waiter rewound out of its pool state leaves the queue now.
     release_left_pool_waits(backend, name, &events);
 
-    // A rewind opens a new epoch and moves no child
-    // (DESIGN-parent-child-list.md, Decision 3): the old epoch's children
-    // stay at their names, registered in the epoch they ran in, and the new
-    // epoch's spawns take the first free name. The epoch is the count of
-    // rewinds, this one included.
-    let epoch = crate::cli::child_list::current_epoch(&events) + 1;
+    // A rewind moves no child. When it opened an epoch, the old epoch's
+    // children stay at their names, registered in the epoch they ran in, and
+    // the new epoch's spawns take the first free name. `epoch` is the one
+    // the workflow is in now.
+    let epoch = crate::cli::child_list::current_epoch(&events) + u64::from(opens_epoch);
 
     // Every session linked to the parent, as before: the old epoch's
     // children are still linked, since nothing moved them.

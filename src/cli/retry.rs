@@ -591,10 +591,17 @@ fn write_rewound_event(
         .current_state
         .clone()
         .unwrap_or_else(|| "unknown".to_string());
+    let template = child_template(snapshot.template_path.as_deref());
+    // The child may be a batch parent itself: as for `koto rewind`, only
+    // leaving a state that materializes children opens an epoch of its own.
+    let opens_epoch = template
+        .as_ref()
+        .map(|t| crate::cli::batch::state_has_materialize_children(t, &from));
     let payload = EventPayload::Rewound {
         from,
         to: target,
         rationale: None,
+        opens_epoch,
     };
     // A wait the state being left recorded ends `transition` before the
     // rewind is recorded, as for every other rewind
@@ -603,7 +610,7 @@ fn write_rewound_event(
         backend,
         &snapshot.composed,
         &payload,
-        child_template(snapshot.template_path.as_deref()).as_ref(),
+        template.as_ref(),
     )?;
     backend.append_event(&snapshot.composed, &payload, &now_iso8601())?;
     Ok(())

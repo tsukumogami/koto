@@ -340,7 +340,7 @@ If you're in the wrong state (for example, a prior action completed outside the 
 koto rewind <name>
 ```
 
-`koto rewind` walks back one state. Repeated calls walk back further. It can't go past the initial state. On a batch parent it opens a new epoch and moves no child: the earlier children keep their names, the next submission spawns new ones at `-2` names, and the response carries `epoch`. See [batch-workflows.md](references/batch-workflows.md#recovering-from-a-bad-task-submission).
+`koto rewind` walks back one state. Repeated calls walk back further. It can't go past the initial state. On a batch parent it moves no child. Out of the state that spawned the batch it opens a new epoch: the earlier children keep their names and the next submission spawns new ones at `-2` names. Out of any later state the epoch, the children and their results stay current. The response carries `epoch`. See [batch-workflows.md](references/batch-workflows.md#recovering-from-a-bad-task-submission).
 
 ## Hierarchy
 

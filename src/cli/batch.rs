@@ -992,7 +992,7 @@ pub fn run_batch_scheduler_with(
     //
     // Epoch filter: a ChildCompleted from an earlier epoch's child doesn't
     // count (`child_list::CompletionFilter`).
-    let epoch_boundary = last_rewind_seq(events);
+    let epoch_boundary = crate::cli::child_list::epoch_start_seq(events);
     augment_snapshots_with_child_completed(&mut snapshots, events, &name_to_task, epoch_boundary);
 
     let failure_policy = hook.failure_policy;
@@ -1638,21 +1638,6 @@ enum RespawnTarget {
 
 /// On-disk always wins over event — relied on by retry paths that
 /// respawn (or leave Rewound) the child on disk after a prior
-/// Return the `seq` number of the most recent `Rewound` event, or
-/// `None` if no rewind has occurred. `ChildCompleted` events with
-/// `seq <= boundary` belong to a superseded epoch, so a log off the child
-/// list ignores them; on the child list the registration's epoch decides
-/// ([`crate::cli::child_list::CompletionFilter`]).
-pub(crate) fn last_rewind_seq(events: &[Event]) -> Option<u64> {
-    events.iter().rev().find_map(|e| {
-        if matches!(e.payload, EventPayload::Rewound { .. }) {
-            Some(e.seq)
-        } else {
-            None
-        }
-    })
-}
-
 /// terminal+cleanup.
 ///
 /// Issue #134: add synthetic [`ChildSnapshot`] entries for tasks whose
@@ -1666,7 +1651,8 @@ pub(crate) fn last_rewind_seq(events: &[Event]) -> Option<u64> {
 /// in `snapshots`, the event is ignored for that task — the on-disk
 /// state is fresher (e.g., a post-retry respawn).
 ///
-/// `epoch_boundary_seq`: the last rewind's seq. A record of a superseded
+/// `epoch_boundary_seq`: the seq the current epoch began at
+/// ([`crate::cli::child_list::epoch_start_seq`]). A record of a superseded
 /// epoch is skipped: on the child list when its id isn't a registration of
 /// the current epoch, otherwise when `ev.seq <= seq`.
 fn augment_snapshots_with_child_completed(
@@ -1679,7 +1665,7 @@ fn augment_snapshots_with_child_completed(
     // order; a simple overwrite keyed by task_name yields that.
     let mut latest: HashMap<String, (TerminalOutcome, String)> = HashMap::new();
     // Records from superseded epochs are skipped: on the child list by the
-    // registration's epoch, otherwise by the last rewind's seq.
+    // registration's epoch, otherwise by the seq the epoch began at.
     let current = crate::cli::child_list::CompletionFilter::new(events, epoch_boundary_seq);
     for ev in events {
         if let EventPayload::ChildCompleted {
@@ -2323,11 +2309,17 @@ fn canonical_paths_tried(
 /// `state` whose fields contain `field`. Returns `None` when no such
 /// event is found.
 /// Extract the task list from the latest `EvidenceSubmitted` event for
-/// the given state and field. Epoch-aware: ignores events at or before
-/// the last `Rewound` boundary so that a stale pre-rewind submission
-/// does not leak into the current epoch.
+/// the given state and field. Ignores events at or before the last
+/// `Rewound`, whether or not it opened an epoch: a rewound parent submits
+/// its task list again, and until it does the scheduler spawns and
+/// reclassifies nothing. The children themselves stay current unless the
+/// rewind opened an epoch (`child_list::epoch_start_seq`).
 fn extract_tasks(events: &[Event], state: &str, field: &str) -> Option<Vec<TaskEntry>> {
-    let boundary = last_rewind_seq(events).unwrap_or(0);
+    let boundary = events
+        .iter()
+        .rev()
+        .find(|e| matches!(e.payload, EventPayload::Rewound { .. }))
+        .map_or(0, |e| e.seq);
     for event in events.iter().rev() {
         if event.seq <= boundary {
             // All remaining events are from a prior epoch — stop.
@@ -3013,7 +3005,7 @@ pub fn build_children_complete_output_with(
     //
     // Epoch filter: a ChildCompleted from an earlier epoch's child doesn't
     // count (`CompletionFilter`, below).
-    let epoch_boundary = last_rewind_seq(events);
+    let epoch_boundary = crate::cli::child_list::epoch_start_seq(events);
     let mut event_snapshots: HashMap<String, (TerminalOutcome, String, String)> = HashMap::new();
     // Walking-skeleton converge read: the auto-promoted result copy
     // carried on the parent's own `ChildCompleted.result`, keyed by the
@@ -4056,7 +4048,8 @@ fn is_batch_invalidator(e: &Event) -> bool {
 
 /// Whether `e` starts over the batch whose task names are `batch_tasks`: a
 /// `retry_failed` submission naming at least one of them, or any `Rewound`
-/// on the parent (a rewind resets the epoch for every state).
+/// on the parent: one that opened an epoch left the batch behind, and one
+/// that didn't may re-enter it, so it is recorded again when it completes.
 fn restarts_batch(e: &Event, batch_tasks: &[String]) -> bool {
     match &e.payload {
         EventPayload::EvidenceSubmitted { fields, .. } => fields
@@ -5403,6 +5396,7 @@ mod tests {
                 from: "analyze".to_string(),
                 to: "plan".to_string(),
                 rationale: None,
+                opens_epoch: None,
             },
             idempotency_hash: None,
         });
@@ -7363,84 +7357,6 @@ mod tests {
         assert_eq!(v["payload"]["final_state"], "done");
         let back: Event = serde_json::from_str(&json).unwrap();
         assert_eq!(back, ev);
-    }
-
-    // --------- last_rewind_seq tests --------
-
-    #[test]
-    fn last_rewind_seq_returns_none_when_no_rewinds() {
-        let events = vec![Event {
-            seq: 1,
-            timestamp: "2026-01-01T00:00:00Z".to_string(),
-            event_type: "transitioned".to_string(),
-            payload: EventPayload::Transitioned {
-                from: Some("a".to_string()),
-                to: "b".to_string(),
-                condition_type: "gate".to_string(),
-                skip_if_matched: None,
-                context_assignments: None,
-                vars_matched: None,
-            },
-            idempotency_hash: None,
-        }];
-        assert_eq!(last_rewind_seq(&events), None);
-    }
-
-    #[test]
-    fn last_rewind_seq_returns_seq_of_last_rewind() {
-        let events = vec![
-            Event {
-                seq: 1,
-                timestamp: "2026-01-01T00:00:00Z".to_string(),
-                event_type: "transitioned".to_string(),
-                payload: EventPayload::Transitioned {
-                    from: Some("a".to_string()),
-                    to: "b".to_string(),
-                    condition_type: "gate".to_string(),
-                    skip_if_matched: None,
-                    context_assignments: None,
-                    vars_matched: None,
-                },
-                idempotency_hash: None,
-            },
-            Event {
-                seq: 2,
-                timestamp: "2026-01-01T00:00:01Z".to_string(),
-                event_type: "rewound".to_string(),
-                payload: EventPayload::Rewound {
-                    from: "b".to_string(),
-                    to: "a".to_string(),
-                    rationale: None,
-                },
-                idempotency_hash: None,
-            },
-            Event {
-                seq: 3,
-                timestamp: "2026-01-01T00:00:02Z".to_string(),
-                event_type: "transitioned".to_string(),
-                payload: EventPayload::Transitioned {
-                    from: Some("a".to_string()),
-                    to: "b".to_string(),
-                    condition_type: "gate".to_string(),
-                    skip_if_matched: None,
-                    context_assignments: None,
-                    vars_matched: None,
-                },
-                idempotency_hash: None,
-            },
-            Event {
-                seq: 4,
-                timestamp: "2026-01-01T00:00:03Z".to_string(),
-                event_type: "rewound".to_string(),
-                payload: EventPayload::Rewound {
-                    from: "b".to_string(),
-                    to: "a".to_string(),
-                    rationale: None,
-                },
-                idempotency_hash: None,
-            },
-        ];
-        assert_eq!(last_rewind_seq(&events), Some(4));
     }
 
     #[test]

@@ -300,14 +300,14 @@ koto rewind <name>
 
 Rolls back the workflow to the previous state by appending a `Rewound` event. Non-destructive — the event log is preserved.
 
-**Batch parent behavior:** A rewind renames no child. It opens a new epoch: the earlier epoch's children stay at their names (`<parent>.<task>`), registered in the epoch they ran in, and the next batch submission spawns each task's new child at the first free name (`<parent>.<task>-2`, then `-3` after a second rewind). The gate and `koto workflows --children <parent>` read only the current epoch's children; `koto workflows --children <parent> --epoch <N>` lists an earlier epoch's.
+**Batch parent behavior:** A rewind renames no child. Out of a state with `materialize_children` it opens a new epoch; out of any other state the epoch, its children and their collected results stay current. In a new epoch, the earlier epoch's children stay at their names (`<parent>.<task>`), registered in the epoch they ran in, and the next batch submission spawns each task's new child at the first free name (`<parent>.<task>-2`, then `-3` after a second rewind). The gate and `koto workflows --children <parent>` read only the current epoch's children; `koto workflows --children <parent> --epoch <N>` lists an earlier epoch's.
 
 **Success output:**
 ```json
 {"name": "my-workflow", "state": "previous_state_name", "children": [], "epoch": 1}
 ```
 
-`epoch` is the epoch the rewind opened: the number of rewinds the workflow has had, this one included. `children` lists the sessions linked to the workflow, an earlier epoch's included, since nothing moved them.
+`epoch` is the workflow's epoch after the rewind: the number of its rewinds that left a state with `materialize_children`, so 0 for a workflow with no batch. `children` lists the sessions linked to the workflow, an earlier epoch's included, since nothing moved them.
 
 **Older rewinds:** an older koto renamed a batch parent's children to `<parent>~N.<task>` and reported `superseded_branch` and `children_relocated`. `koto status <parent>` still lists any such branches under `superseded_branches`, and `koto workflows --children <parent>~N` still reads them.
 
@@ -328,7 +328,7 @@ Lists active workflows in the current directory as a JSON array.
 |---|---|
 | `--roots` | Show only workflows with no parent (top-level workflows) |
 | `--children <name>` | Show only children of the named parent workflow |
-| `--epoch <N>` | With `--children`, list the children the parent registered in epoch `N` (0 before its first rewind) instead of the current epoch. Refused for a parent that registers no children |
+| `--epoch <N>` | With `--children`, list the children the parent registered in epoch `N` (0 before its first rewind out of a batching state) instead of the current epoch. Refused for a parent that registers no children |
 | `--orphaned` | Show only workflows whose parent no longer exists |
 
 Flags are mutually exclusive. When none are provided, all workflows are listed.

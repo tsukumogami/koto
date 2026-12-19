@@ -2233,6 +2233,7 @@ mod tests {
                     from: "plan".to_string(),
                     to: "plan".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
                 "2026-01-01T00:00:02Z",
             )

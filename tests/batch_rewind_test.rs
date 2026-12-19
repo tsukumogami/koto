@@ -467,9 +467,9 @@ fn non_batch_rewind_unchanged() {
         serde_json::to_string_pretty(&json).unwrap_or_default()
     );
 
-    // The response reports the epoch the rewind opened, and no
-    // relocation fields.
-    assert_eq!(json["epoch"].as_u64(), Some(1), "{}", json);
+    // A workflow with no batch to leave behind stays in epoch 0, and the
+    // response carries no relocation fields.
+    assert_eq!(json["epoch"].as_u64(), Some(0), "{}", json);
     assert!(
         json.get("superseded_branch").is_none() && json.get("children_relocated").is_none(),
         "no relocation fields: {}",
@@ -716,4 +716,242 @@ fn workflows_epoch_is_refused_for_a_parent_with_no_registrations() {
 
 fn state_path_exists(dir: &Path, name: &str) -> bool {
     session_state_path(dir, name).exists()
+}
+
+// -----------------------------------------------------------------------
+// Test 6: a rewind from a state after the batch keeps the epoch
+// -----------------------------------------------------------------------
+
+/// A parent that leaves its batching state `plan` for `waiting_record` and
+/// ends at the failure terminal `done_waiting`; from `waiting_record` it can
+/// go back to `plan`.
+const WAITING_PARENT: &str = r#"---
+name: waiting-parent
+version: "1.0"
+initial_state: plan
+states:
+  plan:
+    accepts:
+      tasks:
+        type: tasks
+        required: true
+      park:
+        type: enum
+        required: false
+        values: [yes]
+    gates:
+      done:
+        type: children-complete
+    materialize_children:
+      from_field: tasks
+      default_template: child.md
+    transitions:
+      - target: waiting_record
+        when:
+          park: yes
+  waiting_record:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: [stop, back]
+    transitions:
+      - target: done_waiting
+        when:
+          go: stop
+      - target: plan
+        when:
+          go: back
+  done_waiting:
+    terminal: true
+    failure: true
+---
+
+## plan
+
+Plan.
+
+## waiting_record
+
+Record.
+
+## done_waiting
+
+Waiting.
+"#;
+
+fn step(dir: &Path, args: &[&str]) -> serde_json::Value {
+    let (ok, json, stderr) = run_koto(dir, args);
+    assert!(ok, "{:?}: {} {}", args, stderr, json);
+    json
+}
+
+/// Spawn the batch, finish `finished`, let the parent collect them, and take
+/// the parent on to `done_waiting`.
+fn park_parent(dir: &Path, finished: &[&str]) {
+    write_batch_templates(dir);
+    let parent = dir.join("waiting.md");
+    std::fs::write(&parent, WAITING_PARENT).unwrap();
+    step(
+        dir,
+        &["init", "orch", "--template", parent.to_str().unwrap()],
+    );
+    step(dir, &["next", "orch", "--with-data", &tasks_payload()]);
+    for task in finished {
+        step(
+            dir,
+            &[
+                "next",
+                &format!("orch.{}", task),
+                "--with-data",
+                r#"{"marker":"done"}"#,
+                "--no-cleanup",
+            ],
+        );
+    }
+    step(dir, &["next", "orch", "--no-cleanup"]);
+    let park = tasks_payload().replacen('{', r#"{"park":"yes","#, 1);
+    step(dir, &["next", "orch", "--with-data", &park, "--no-cleanup"]);
+    let stopped = step(
+        dir,
+        &[
+            "next",
+            "orch",
+            "--with-data",
+            r#"{"go":"stop"}"#,
+            "--no-cleanup",
+        ],
+    );
+    assert_eq!(stopped["state"], "done_waiting", "{}", stopped);
+}
+
+/// Rewind the parked parent, go back to `plan` and submit the same tasks.
+/// Asserts the epoch and the listed children are as they were, and returns
+/// the resubmission's response.
+fn rewind_and_go_back(dir: &Path, listed: &[&str]) -> serde_json::Value {
+    let before = session_names(dir);
+    let rewound = step(dir, &["rewind", "orch"]);
+    assert_eq!(rewound["state"], "waiting_record", "{}", rewound);
+    assert_eq!(rewound["epoch"].as_u64(), Some(0), "{}", rewound);
+    step(
+        dir,
+        &[
+            "next",
+            "orch",
+            "--with-data",
+            r#"{"go":"back"}"#,
+            "--no-cleanup",
+        ],
+    );
+    let resubmitted = step(
+        dir,
+        &[
+            "next",
+            "orch",
+            "--with-data",
+            &tasks_payload(),
+            "--no-cleanup",
+        ],
+    );
+    assert_eq!(session_names(dir), before, "nothing was spawned");
+    let names = names_of(&step(dir, &["workflows", "--children", "orch"]));
+    assert_eq!(names, listed, "the children are still the current epoch's");
+    assert!(registrations(dir, "orch").iter().all(|(_, _, e)| *e == 0));
+    resubmitted
+}
+
+/// Each task's outcome in the response's `scheduler.materialized_children`.
+fn outcomes(json: &serde_json::Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = json["scheduler"]["materialized_children"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no materialized children in {}", json))
+        .iter()
+        .map(|c| {
+            (
+                c["task"].as_str().unwrap().to_string(),
+                c["outcome"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+const CHILDREN: [&str; 3] = ["orch.task-a", "orch.task-b", "orch.task-c"];
+
+/// Drop the parent's registrations and marker and its records' child ids:
+/// the log an older koto left.
+fn make_legacy(dir: &Path) {
+    let path = session_state_path(dir, "orch");
+    let mut out = String::new();
+    let mut seq = 0u64;
+    for (i, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+        let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if i > 0 {
+            if v["type"] == "child_registered" || v["type"] == "child_list_begun" {
+                continue;
+            }
+            if v["type"] == "child_completed" {
+                v["payload"].as_object_mut().unwrap().remove("session_id");
+            }
+            seq += 1;
+            v["seq"] = serde_json::json!(seq);
+        }
+        out.push_str(&format!("{}\n", v));
+    }
+    std::fs::write(&path, out).unwrap();
+}
+
+fn all_success() -> Vec<(String, String)> {
+    TASKS
+        .iter()
+        .map(|t| (t.to_string(), "success".to_string()))
+        .collect()
+}
+
+#[test]
+fn a_rewind_from_a_later_state_keeps_the_children() {
+    let tmp = TempDir::new().unwrap();
+    park_parent(tmp.path(), &TASKS);
+    let json = rewind_and_go_back(tmp.path(), &CHILDREN);
+    assert_eq!(outcomes(&json), all_success(), "{}", json);
+}
+
+/// The same for a parent whose log an older koto wrote: it registers the
+/// children it has once it is back in `plan`, all in epoch 0.
+#[test]
+fn a_legacy_parent_rewound_from_a_later_state_keeps_its_children() {
+    let tmp = TempDir::new().unwrap();
+    park_parent(tmp.path(), &TASKS);
+    make_legacy(tmp.path());
+    assert!(registrations(tmp.path(), "orch").is_empty());
+    let json = rewind_and_go_back(tmp.path(), &CHILDREN);
+    assert_eq!(outcomes(&json), all_success(), "{}", json);
+    assert_eq!(registrations(tmp.path(), "orch").len(), 3);
+}
+
+/// A child collected and then cleaned up before the rewind keeps its result.
+#[test]
+fn a_collected_and_removed_child_still_counts_after_a_later_rewind() {
+    let tmp = TempDir::new().unwrap();
+    park_parent(tmp.path(), &TASKS);
+    step(tmp.path(), &["session", "cleanup", "orch.task-a"]);
+    let json = rewind_and_go_back(tmp.path(), &CHILDREN[1..]);
+    assert_eq!(outcomes(&json), all_success(), "{}", json);
+}
+
+/// A child still unfinished at the rewind is found again at its name.
+#[test]
+fn an_unfinished_child_is_found_again_after_a_later_rewind() {
+    let tmp = TempDir::new().unwrap();
+    park_parent(tmp.path(), &["task-a", "task-b"]);
+    let json = rewind_and_go_back(tmp.path(), &CHILDREN);
+    let c = json["scheduler"]["materialized_children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["task"] == "task-c")
+        .unwrap();
+    assert_eq!(c["name"], "orch.task-c", "{}", json);
+    assert_ne!(c["outcome"], "success", "{}", json);
 }

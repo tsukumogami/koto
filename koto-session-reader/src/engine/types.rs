@@ -1932,6 +1932,13 @@ pub enum EventPayload {
         /// Optional human-readable reason for this rewind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,
+        /// Whether this rewind opened a new epoch of batch children: true
+        /// when the state it left declares `materialize_children`. Absent on
+        /// an event an older koto wrote, or when the template couldn't be
+        /// read; the parent then reads it from the rest of its log
+        /// (DESIGN-parent-child-list.md, Decision 3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opens_epoch: Option<bool>,
     },
     /// Emitted when a context artifact is stored: by `koto context add`, and
     /// by koto's own writes to the store (the batch final view, the
@@ -3318,6 +3325,7 @@ impl<'de> Deserialize<'de> for Event {
                     from: p.from,
                     to: p.to,
                     rationale: p.rationale,
+                    opens_epoch: p.opens_epoch,
                 }
             }
             "context_added" => {
@@ -4030,6 +4038,8 @@ struct RewoundPayload {
     to: String,
     #[serde(default)]
     rationale: Option<String>,
+    #[serde(default)]
+    opens_epoch: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -4939,6 +4949,7 @@ mod tests {
                 from: "analyze".to_string(),
                 to: "gather".to_string(),
                 rationale: None,
+                opens_epoch: None,
             },
             idempotency_hash: None,
         };
@@ -5026,6 +5037,7 @@ mod tests {
             from: "b".to_string(),
             to: "a".to_string(),
             rationale: None,
+            opens_epoch: None,
         };
         assert_eq!(p2.type_name(), "rewound");
     }
@@ -5940,6 +5952,7 @@ mod tests {
                 from: "implementation".to_string(),
                 to: "analysis".to_string(),
                 rationale: Some("Scope changed after review".to_string()),
+                opens_epoch: None,
             },
             idempotency_hash: None,
         };
@@ -5959,6 +5972,7 @@ mod tests {
                 from: "implementation".to_string(),
                 to: "analysis".to_string(),
                 rationale: None,
+                opens_epoch: None,
             },
             idempotency_hash: None,
         };

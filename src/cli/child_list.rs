@@ -35,12 +35,68 @@ pub struct RegisteredChild {
     pub epoch: u64,
 }
 
-/// The parent's current epoch: the number of `rewound` events in its log.
-pub fn current_epoch(events: &[Event]) -> u64 {
+/// The seq of each `rewound` event that opened an epoch, in log order.
+///
+/// Only a rewind out of a state with `materialize_children` opens one
+/// (DESIGN-parent-child-list.md, Decision 3). Any other rewind leaves the
+/// epoch, its registrations and its collected results current, so a parent
+/// that moved on from its batch and is rewound back toward it finds the same
+/// children.
+///
+/// The event says which kind it was. One without `opens_epoch` (an older
+/// koto wrote it, or the template couldn't be read) is judged by the log
+/// before it, as [`ran_a_batch`] does.
+fn epoch_rewinds(events: &[Event]) -> Vec<u64> {
+    let mut batching: HashSet<&str> = HashSet::new();
+    let mut opened = Vec::new();
+    for e in events {
+        match &e.payload {
+            EventPayload::Rewound {
+                from, opens_epoch, ..
+            } => {
+                if opens_epoch.unwrap_or_else(|| batching.contains(from.as_str())) {
+                    opened.push(e.seq);
+                }
+            }
+            payload => batching.extend(batching_state(payload)),
+        }
+    }
+    opened
+}
+
+/// The state `payload` shows to be one that materializes children: the one a
+/// `scheduler_ran` or a `batch_finalized` was recorded for.
+fn batching_state(payload: &EventPayload) -> Option<&str> {
+    match payload {
+        EventPayload::SchedulerRan { state, .. } | EventPayload::BatchFinalized { state, .. } => {
+            Some(state)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the log shows `state` running a batch. This is how a rewind out
+/// of `state` is judged when nothing recorded whether `state` declares
+/// `materialize_children`. A batching state that never spawned a child shows
+/// nothing here, and has no child to leave in an earlier epoch.
+pub fn ran_a_batch(events: &[Event], state: &str) -> bool {
     events
         .iter()
-        .filter(|e| matches!(e.payload, EventPayload::Rewound { .. }))
-        .count() as u64
+        .any(|e| batching_state(&e.payload) == Some(state))
+}
+
+/// The parent's current epoch: the number of rewinds in its log that opened
+/// one.
+pub fn current_epoch(events: &[Event]) -> u64 {
+    epoch_rewinds(events).len() as u64
+}
+
+/// The seq of the `rewound` event that opened the current epoch, or `None`
+/// in the first one. What the parent's log says about its batch at or before
+/// this seq (a `child_completed` with no id, a spawn) belongs
+/// to an earlier epoch.
+pub fn epoch_start_seq(events: &[Event]) -> Option<u64> {
+    epoch_rewinds(events).last().copied()
 }
 
 /// True when the parent's children are read from its registrations: the
@@ -256,7 +312,8 @@ pub fn completion_is_current(
 /// earlier epoch's child never counts, whenever it was appended (a rewind
 /// moves no child, and an old epoch's child can still finish after it). A
 /// record with no id, or any record of a log off the child list, keeps the
-/// older rule: it counts when it was appended after the last rewind.
+/// older rule: it counts when it was appended after the rewind that opened
+/// the current epoch.
 pub struct CompletionFilter {
     on_list: bool,
     ids: HashMap<String, String>,
@@ -264,8 +321,8 @@ pub struct CompletionFilter {
 }
 
 impl CompletionFilter {
-    /// The filter for `events`, with `boundary` the seq of the last rewind
-    /// (`None` when there was none).
+    /// The filter for `events`, with `boundary` the seq the current epoch
+    /// began at ([`epoch_start_seq`]).
     pub fn new(events: &[Event], boundary: Option<u64>) -> Self {
         CompletionFilter {
             on_list: uses_child_list(events),
@@ -656,15 +713,14 @@ pub fn collect_before_removal(backend: &dyn SessionBackend, child_name: &str) ->
 }
 
 /// Register a parent's children before a rewind opens a new epoch, when its
-/// log isn't on the child list yet and it has a batch to lose.
+/// log isn't on the child list yet. The caller asks only for a rewind that
+/// opens one: after any other, the children are still the current epoch's
+/// and the parent's next advance registers them ([`backfill_if_needed`]).
 ///
 /// A rewind renames no child, so a parent still read by the header scan
 /// would find its old epoch's children at their names in the new epoch.
 /// Registering them first, in the epoch they belong to, puts the parent on
-/// the list, whose reads are by epoch. `rewinding_a_batch` is true when the
-/// state being rewound out of materializes children; a parent rewound out
-/// of any other state is registered only when its current epoch shows
-/// spawned children ([`backfill_needed`]). Returns whether it registered.
+/// the list, whose reads are by epoch. Returns whether it registered.
 ///
 /// The backfill runs under the parent's lock, waiting up to 2s for it, and
 /// re-reads the log under it. The caller refuses the rewind when this
@@ -673,12 +729,8 @@ pub fn backfill_before_rewind(
     backend: &dyn SessionBackend,
     parent_name: &str,
     events: &[Event],
-    rewinding_a_batch: bool,
 ) -> anyhow::Result<bool> {
-    let wanted = |events: &[Event]| {
-        !uses_child_list(events) && (rewinding_a_batch || epoch_spawned_children(events))
-    };
-    if !wanted(events) {
+    if uses_child_list(events) {
         return Ok(false);
     }
     let started = std::time::Instant::now();
@@ -699,20 +751,11 @@ pub fn backfill_before_rewind(
         }
     };
     let (_, events) = backend.read_events(parent_name)?;
-    if !wanted(&events) {
+    if uses_child_list(&events) {
         return Ok(false);
     }
     backfill(backend, parent_name)?;
     Ok(true)
-}
-
-/// The `rewound` event's seq that opened the current epoch, if any.
-fn epoch_start_seq(events: &[Event]) -> Option<u64> {
-    events
-        .iter()
-        .rev()
-        .find(|e| matches!(e.payload, EventPayload::Rewound { .. }))
-        .map(|e| e.seq)
 }
 
 /// True when [`backfill_if_needed`] has children to register: the log
@@ -895,13 +938,34 @@ mod tests {
         )
     }
 
-    fn rewound(seq: u64) -> Event {
+    fn rewound_from(seq: u64, from: &str, opens_epoch: Option<bool>) -> Event {
         ev(
             seq,
             EventPayload::Rewound {
-                from: "b".to_string(),
+                from: from.to_string(),
                 to: "a".to_string(),
                 rationale: None,
+                opens_epoch,
+            },
+        )
+    }
+
+    fn rewound(seq: u64) -> Event {
+        rewound_from(seq, "b", Some(true))
+    }
+
+    fn scheduler_ran(seq: u64, state: &str) -> Event {
+        ev(
+            seq,
+            EventPayload::SchedulerRan {
+                state: state.to_string(),
+                tick_summary: crate::engine::types::SchedulerTickSummary {
+                    spawned_count: 1,
+                    errored_count: 0,
+                    skipped_count: 0,
+                    reclassified: false,
+                },
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
             },
         )
     }
@@ -960,6 +1024,80 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].task_name, "b");
         assert_eq!(list[0].epoch, 1);
+    }
+
+    /// A rewind out of a state that materializes no children opens no epoch:
+    /// the registrations and the epoch's start stay as they were.
+    #[test]
+    fn a_rewind_from_a_later_state_keeps_the_epoch() {
+        let events = vec![
+            reg(1, "a", "id-a", 0),
+            rewound_from(2, "done_waiting", Some(false)),
+        ];
+        assert_eq!(current_epoch(&events), 0);
+        assert_eq!(epoch_start_seq(&events), None);
+        assert_eq!(registered_children(&events).len(), 1);
+
+        let events = vec![
+            reg(1, "a", "id-a", 0),
+            rewound(2),
+            reg(3, "a", "id-a2", 1),
+            rewound_from(4, "done_waiting", Some(false)),
+        ];
+        assert_eq!(current_epoch(&events), 1);
+        assert_eq!(epoch_start_seq(&events), Some(2));
+        assert_eq!(registered_children(&events)[0].session_id, "id-a2");
+    }
+
+    /// A `rewound` event that doesn't say whether it opened an epoch is
+    /// judged by the batches recorded before it: it opened one when the
+    /// state it left had run one.
+    #[test]
+    fn an_older_rewind_is_judged_by_the_batch_records_before_it() {
+        let events = vec![
+            scheduler_ran(1, "plan"),
+            rewound_from(2, "done_waiting", None),
+        ];
+        assert_eq!(current_epoch(&events), 0);
+        assert_eq!(epoch_start_seq(&events), None);
+        assert!(backfill_needed(&events));
+
+        let events = vec![scheduler_ran(1, "plan"), rewound_from(2, "plan", None)];
+        assert_eq!(current_epoch(&events), 1);
+        assert_eq!(epoch_start_seq(&events), Some(2));
+        assert!(!backfill_needed(&events));
+
+        // What the state did after the rewind doesn't count.
+        let events = vec![rewound_from(1, "plan", None), scheduler_ran(2, "plan")];
+        assert_eq!(current_epoch(&events), 0);
+
+        // What the event says outranks the records.
+        let events = vec![
+            scheduler_ran(1, "plan"),
+            rewound_from(2, "plan", Some(false)),
+        ];
+        assert_eq!(current_epoch(&events), 0);
+    }
+
+    #[test]
+    fn ran_a_batch_names_the_state_of_the_record() {
+        let events = vec![scheduler_ran(1, "plan")];
+        assert!(ran_a_batch(&events, "plan"));
+        assert!(!ran_a_batch(&events, "done_waiting"));
+        assert!(!ran_a_batch(&[], "plan"));
+    }
+
+    /// A collected record with no child id (an older koto's child wrote it)
+    /// still counts after a rewind that opened no epoch, and stops counting
+    /// after one that did.
+    #[test]
+    fn a_record_without_an_id_counts_until_an_epoch_opens() {
+        let kept = vec![rewound_from(5, "done_waiting", Some(false))];
+        assert!(CompletionFilter::new(&kept, epoch_start_seq(&kept)).counts(3, "a", None));
+        let opened = vec![rewound(5)];
+        let filter = CompletionFilter::new(&opened, epoch_start_seq(&opened));
+        assert!(!filter.counts(3, "a", None));
+        assert!(filter.counts(6, "a", None));
     }
 
     #[test]
