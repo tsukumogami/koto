@@ -214,6 +214,26 @@ fn facts_of(
     }
 }
 
+/// The removal check's one listing says whether the session holds copies
+/// of its children's decisions, at no request of its own, and a key beside
+/// the area isn't in it.
+#[test]
+fn the_listing_flags_holds_child_copies() {
+    let b = MemBucket::default();
+    session(&b, WS1, "v1", &id(1), "done", NOW - 9 * DAY, None);
+    b.put(&format!("{WS1}/v1/ctx/koto/childrenx/k"), b"{}");
+    b.put(&format!("{WS1}/v10/ctx/koto/children/{WS2}/c/s/1"), b"{}");
+    let flag = |b: &MemBucket| {
+        let before = b.requests.get();
+        let facts = facts_of(b, WS1, "v1", Some(&id(1)), false);
+        assert_eq!(b.requests.get(), before + 1);
+        facts.ctx.unwrap().holds_child_copies
+    };
+    assert!(!flag(&b));
+    b.put(&format!("{WS1}/v1/ctx/koto/children/{WS2}/c/s/1"), b"{}");
+    assert!(flag(&b));
+}
+
 fn run(b: &MemBucket, facts: &BucketRemovalFacts) -> RelationVerdict {
     let mut memo = Memo::default();
     walk(

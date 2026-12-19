@@ -494,6 +494,23 @@ mod tests {
         // leaves alike count, so the deepest path is 5.
         assert_eq!(json_max_depth(&v), 5);
     }
+
+    /// Lives here, not beside `RUN_DEADLINE`, because the session layer
+    /// may not name the CLI.
+    #[test]
+    fn the_ensure_help_text_names_the_run_deadline_and_its_value() {
+        use crate::session::ensure::RUN_DEADLINE;
+        use clap::CommandFactory;
+        let mut app = crate::cli::App::command();
+        let session = app.find_subcommand_mut("session").unwrap();
+        let help = session
+            .find_subcommand_mut("ensure")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let named = format!("{} seconds (`RUN_DEADLINE`)", RUN_DEADLINE.as_secs());
+        assert!(help.contains(&named), "{help}");
+    }
 }
 
 /// Append an `IntentUpdated` event to the named session's log: the part of
@@ -531,6 +548,9 @@ pub struct UpdateRequest<'a> {
     /// `--refresh-environment`: record the command environment again from
     /// this process.
     pub refresh_environment: bool,
+    /// With `execution_dir`: change the directory of the session's live
+    /// children whose directory differs, each with its own event.
+    pub children: bool,
 }
 
 /// `koto session update NAME [--intent S] [--execution-dir DIR]
@@ -572,8 +592,6 @@ pub fn handle_update(
     name: &str,
     request: &UpdateRequest<'_>,
 ) -> Result<serde_json::Value> {
-    use crate::engine::types::{now_iso8601, EventPayload};
-
     if let Some(intent) = request.intent {
         if intent.len() > 1024 {
             anyhow::bail!(
@@ -605,23 +623,22 @@ pub fn handle_update(
         record_intent(backend, name, intent)?;
     }
 
+    // The live children whose directory differs from the new one: named in
+    // the output, or, with `--children`, changed too.
+    let behind = match &target {
+        Some(target) => children_behind(backend, name, target)?,
+        None => Vec::new(),
+    };
+
     // A run in flight runs its command in the old directory and keeps its
     // locks in the session's directory; a directory change waits until it
-    // has ended.
+    // has ended, the parent's and every carried child's, before anything is
+    // written.
     #[cfg(unix)]
     if target.is_some() {
-        if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
-            super::exit_with_error_code(
-                serde_json::json!({
-                    "error": {
-                        "code": "background_run_in_flight",
-                        "message": crate::engine::background::in_flight_refusal(name, &run_id),
-                        "run_id": run_id,
-                    },
-                    "command": "session update",
-                }),
-                super::EXIT_CALLER_ERROR,
-            );
+        let carried: &[String] = if request.children { &behind } else { &[] };
+        for session in std::iter::once(name).chain(carried.iter().map(String::as_str)) {
+            refuse_if_background_run(backend, session);
         }
     }
     // A tick holds `tick.lock` shared for its whole run; taking it exclusive
@@ -633,41 +650,110 @@ pub fn handle_update(
         .flatten();
 
     if let Some(target) = target {
-        let from = backend.read_header(name)?.execution_dir;
-        let changed = from.as_deref() != Some(target.as_path());
-        if changed {
-            if let Some(cloud) = backend.as_cloud() {
-                record_home_prefix(cloud, backend, name)?;
+        let mut change = change_execution_dir(backend, name, &target)?;
+        if request.children {
+            let mut carried = Vec::new();
+            for child in &behind {
+                #[cfg(unix)]
+                let _child_tick = hold_tick_lock_exclusive(backend, child);
+                let mut one = change_execution_dir(backend, child, &target)?;
+                one["name"] = serde_json::json!(child);
+                carried.push(one);
             }
-            // Event first, header second: a crash between the two leaves a
-            // visible record of the change rather than a silent one, and
-            // running the update again finishes it.
-            let payload = EventPayload::ExecutionDirChanged {
-                from: from.clone(),
-                to: target.clone(),
-            };
-            backend.append_event(name, &payload, &now_iso8601())?;
-            backend.rewrite_header(name, &|mut h| {
-                h.execution_dir = Some(target.clone());
-                h
-            })?;
+            change["children"] = serde_json::json!(carried);
+            change["left"] = serde_json::json!([]);
+        } else {
+            change["left"] = serde_json::json!(behind);
         }
-        // Written whether or not the directory changed now, so running the
-        // update again finishes one whose pointer write failed.
-        if let Some(cloud) = backend.as_cloud() {
-            record_home_pointer(cloud, backend, name, &target)?;
-        }
-        out["execution_dir"] = serde_json::json!({
-            "from": from,
-            "to": target,
-            "changed": changed,
-        });
+        out["execution_dir"] = change;
     }
 
     if request.refresh_environment {
         out["environment"] = refresh_environment(backend, name)?;
     }
     Ok(out)
+}
+
+/// Set session `name`'s working directory to `target` and return
+/// `{"from", "to", "changed"}`. Setting the directory it already has writes
+/// nothing. On the cloud backend a session that records no home prefix has
+/// it recorded first, and the home pointer under `target`'s prefix is
+/// written whether or not the directory changed now, so running the update
+/// again finishes one whose pointer write failed.
+fn change_execution_dir(
+    backend: &Backend,
+    name: &str,
+    target: &std::path::Path,
+) -> Result<serde_json::Value> {
+    use crate::engine::types::{now_iso8601, EventPayload};
+
+    let from = backend.read_header(name)?.execution_dir;
+    let changed = from.as_deref() != Some(target);
+    if changed {
+        if let Some(cloud) = backend.as_cloud() {
+            record_home_prefix(cloud, backend, name)?;
+        }
+        // Event first, header second: a crash between the two leaves a
+        // visible record of the change rather than a silent one, and
+        // running the update again finishes it.
+        let payload = EventPayload::ExecutionDirChanged {
+            from: from.clone(),
+            to: target.to_path_buf(),
+        };
+        backend.append_event(name, &payload, &now_iso8601())?;
+        backend.rewrite_header(name, &|mut h| {
+            h.execution_dir = Some(target.to_path_buf());
+            h
+        })?;
+    }
+    if let Some(cloud) = backend.as_cloud() {
+        record_home_pointer(cloud, backend, name, target)?;
+    }
+    Ok(serde_json::json!({
+        "from": from,
+        "to": target,
+        "changed": changed,
+    }))
+}
+
+/// The direct children of `name` that a change of its directory to `target`
+/// would leave behind: every session whose parent is `name`, isn't terminal
+/// and doesn't already run in `target`, sorted by name. A child that can't
+/// be read counts as live, so it is named rather than passed over.
+fn children_behind(backend: &Backend, name: &str, target: &std::path::Path) -> Result<Vec<String>> {
+    let mut behind: Vec<String> = backend
+        .list()?
+        .into_iter()
+        .filter(|info| info.parent_workflow.as_deref() == Some(name))
+        .map(|info| info.id)
+        .filter(|id| super::workspace::terminal_session(backend, id) != Some(true))
+        .filter(|id| {
+            backend
+                .read_header(id)
+                .map_or(true, |h| h.execution_dir.as_deref() != Some(target))
+        })
+        .collect();
+    behind.sort();
+    Ok(behind)
+}
+
+/// Refuse a directory change of `name` while a `background: true` run of
+/// it is in flight, exit 2, with nothing written.
+#[cfg(unix)]
+fn refuse_if_background_run(backend: &Backend, name: &str) {
+    if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
+        super::exit_with_error_code(
+            serde_json::json!({
+                "error": {
+                    "code": "background_run_in_flight",
+                    "message": crate::engine::background::in_flight_refusal(name, &run_id),
+                    "run_id": run_id,
+                },
+                "command": "session update",
+            }),
+            super::EXIT_CALLER_ERROR,
+        );
+    }
 }
 
 /// Refuse `--refresh-environment` for a session created with
@@ -1383,6 +1469,54 @@ pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
     crate::exit::exit(answer.exit_code());
 }
 
+/// Handle `koto session ensure <PATH> [--owner-ended]`: land the copies the
+/// sessions under `path` owe ([`crate::session::ensure`]), print the run's
+/// summary as one JSON object, and exit 0 when everything landed, 1 when
+/// anything is left, 2 when the sessions under `path` can't be found, and 3
+/// (`store_mismatch`) when one of them belongs to another session store.
+pub fn handle_ensure(backend: &Backend, path: &str, owner_ended: bool) -> Result<()> {
+    use crate::session::ensure::{self, Deadline, SystemClock, RUN_DEADLINE};
+    use crate::session::needed::items;
+
+    let clock = SystemClock;
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let base = ensure::local_of(backend).base_dir().to_path_buf();
+    let sessions = match items::sessions_under(&base, std::path::Path::new(path)) {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            eprintln!("koto: session ensure: can't walk {path}: {e}");
+            crate::exit::exit(2);
+        }
+    };
+    // The store guard has no one session to check for this verb, so it
+    // checks each one here, as prune does: a session under the path whose
+    // header records another store refuses the whole run, exit 3, before
+    // anything is put. The sessions of this store are marked unchecked
+    // first, so `needed` keeps the path for them; the other store's are left
+    // as they are. A receiver outside the path is checked where its copies
+    // would be written ([`crate::session::ensure`]).
+    if let Some(resolved) = super::store_guard::resolved_store() {
+        let mut refused = None;
+        let mut ours = Vec::new();
+        for s in &sessions {
+            match super::store_guard::mismatch_for(&resolved, s) {
+                Some(mismatch) if refused.is_none() => refused = Some(mismatch),
+                Some(_) => {}
+                None => ours.push(s.clone()),
+            }
+        }
+        if let Some(mismatch) = refused {
+            ensure::mark_refused(backend, ours).complain("session ensure");
+            super::store_guard::exit_with_store_mismatch(&mismatch);
+        }
+    }
+    let enumeration = items::enumerate(backend, &sessions);
+    let report = ensure::ensure(backend, &enumeration, &deadline, owner_ended);
+    report.complain("session ensure");
+    println!("{}", report.summary());
+    crate::exit::exit(report.exit_code());
+}
+
 /// The sessions directory `koto session needed` reads, resolved the way
 /// `build_backend` resolves it, without building the backend, and the
 /// cloud configuration when the backend is the cloud one.
@@ -1834,7 +1968,11 @@ pub(crate) fn live_members(
     let mut judge = Judge::new(&graph, settings, std::time::SystemTime::now());
     match judge.judge(name, &Scope::Whole) {
         Ok(j) => {
-            let related = crate::session::continues_bucket::relation_at_removal(backend, &j, name);
+            let mut related =
+                crate::session::continues_bucket::relation_at_removal(backend, &j, name);
+            // The copies it holds are the caller's to report, with what else
+            // the removal loses ([`question_holds`]).
+            related.copies = Default::default();
             let members = match &j.verdict {
                 Verdict::Keep { keepers, .. } => keepers
                     .iter()
@@ -1893,18 +2031,26 @@ pub(crate) fn warn_live_members(name: &str, live: &LiveMembers) {
 
 /// What an explicit removal of `name` would orphan: the questions it holds
 /// something of (`crate::decisions::questions::holds_of`), and whatever
-/// couldn't be read to tell, read from the local store under `base` only,
-/// so the cloud backend makes no request.
+/// couldn't be read to tell. The questions are read from the local store
+/// under `base` only. The copies of its children's items are too, except
+/// under the cloud backend, which puts them in the bucket alone: there the
+/// bucket is asked, in one listing, and its answer, which counts this
+/// host's files as well, stands in place of the local one.
 pub(crate) fn question_holds(
+    backend: &dyn SessionBackend,
     base: &std::path::Path,
     name: &str,
 ) -> crate::decisions::questions::Orphans {
-    crate::decisions::questions::orphans(
+    let mut orphans = crate::decisions::questions::orphans(
         &Backend::Local(crate::session::local::LocalBackend::with_base_dir(
             base.to_path_buf(),
         )),
         name,
-    )
+    );
+    if let Some(held) = backend.as_cloud().and_then(|c| c.orphaned_at_removal(name)) {
+        orphans.copies = held;
+    }
+    orphans
 }
 
 /// The `orphaned_questions` a forced removal prints: one object per
@@ -1959,17 +2105,22 @@ pub(crate) fn holds_reasons(orphans: &crate::decisions::questions::Orphans) -> S
             shown.join("; ")
         ));
     }
+    if orphans.copies.keeps() {
+        each.push(format!("it {}", orphans.copies.text()));
+    }
     each.join("; ")
 }
 
 /// What a `holds_question` refusal of `name` tells the caller to do, ending
 /// in `koto session cleanup <name> --force`. With holds: the way out
-/// [`crate::decisions::questions::way_out`] names, then `alternative` (how
+/// [`crate::decisions::questions::way_out`] names, and the inherit or
+/// dismissal that settles a removed child's item, and the command that
+/// delivers the copies it owes, then `alternative` (how
 /// the command is introduced) and the command, after a sentence that
 /// `--force` doesn't check what couldn't be read when something couldn't.
-/// With nothing but decisions that couldn't be read there is no question to
-/// answer, reverse or pass, so it says only that `--force` removes the
-/// session without the check, and gives the command.
+/// With nothing but decisions that couldn't be read there is nothing to
+/// settle first, so it says only that `--force` removes the session without
+/// the check, and gives the command.
 pub(crate) fn holds_way_out(
     name: &str,
     orphans: &crate::decisions::questions::Orphans,
@@ -1979,14 +2130,25 @@ pub(crate) fn holds_way_out(
         "koto session cleanup {} --force",
         crate::session::hierarchy::display_text(name)
     );
-    if orphans.holds.is_empty() {
+    let mut first = Vec::new();
+    if !orphans.holds.is_empty() {
+        first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
+    }
+    if !orphans.copies.orphaned.is_empty() {
+        first.push(
+            "Take each removed child's item over with koto decisions inherit or close it with \
+             koto decisions dismiss first"
+                .to_string(),
+        );
+    }
+    if let Some(command) = orphans.copies.owed.command() {
+        first.push(format!("Deliver the copies it owes with {command} first"));
+    }
+    if first.is_empty() {
         return format!("--force removes the session without checking what it holds: {command}");
     }
-    let holds = format!(
-        "{}, or {alternative} with: {command}",
-        crate::decisions::questions::way_out(&orphans.holds)
-    );
-    if orphans.unreadable.is_empty() {
+    let holds = format!("{}, or {alternative} with: {command}", first.join(". "));
+    if orphans.unreadable.is_empty() && orphans.copies.unreadable.is_empty() {
         holds
     } else {
         format!("--force removes the session without checking what couldn't be read. {holds}")
@@ -2009,6 +2171,7 @@ pub(crate) fn holds_error(
     if !orphans.unreadable.is_empty() {
         err.insert("decisions_unreadable".into(), unreadable_json(orphans));
     }
+    err.extend(crate::session::hierarchy::held_copies_json(&orphans.copies));
     err.insert(
         "force_command".into(),
         format!("koto session cleanup {} --force", display_text(name)).into(),
@@ -2056,6 +2219,20 @@ pub(crate) fn warn_orphaned(name: &str, orphans: &crate::decisions::questions::O
             h.held.loss()
         );
     }
+    if !orphans.copies.orphaned.is_empty() {
+        eprintln!(
+            "warning: removed '{}' with --force; it {}, and no record of them is left",
+            sanitize(name),
+            crate::decisions::children::orphaned::orphaned_text(&orphans.copies.orphaned)
+        );
+    }
+    if orphans.copies.owed.keeps() {
+        eprintln!(
+            "warning: removed '{}' with --force; it {}, and nothing was delivered",
+            sanitize(name),
+            orphans.copies.owed.clause()
+        );
+    }
 }
 
 /// Warn on stderr, before a forced removal of `name` starts, about each
@@ -2063,7 +2240,7 @@ pub(crate) fn warn_orphaned(name: &str, orphans: &crate::decisions::questions::O
 /// first, since a removal that fails partway never reaches the report.
 pub(crate) fn warn_unreadable(name: &str, orphans: &crate::decisions::questions::Orphans) {
     use crate::session::hierarchy::sanitize;
-    for u in &orphans.unreadable {
+    for u in orphans.unreadable.iter().chain(&orphans.copies.unreadable) {
         eprintln!(
             "warning: removing '{}' with --force without checking what it holds, since this \
              couldn't be read: {}",

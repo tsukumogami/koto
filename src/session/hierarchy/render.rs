@@ -10,6 +10,8 @@ use super::judge::{Judgment, Keeper, Member, MemberKind, Retention, Unreadable, 
 use super::relation::{RelationKeeper, RelationVerdict};
 use super::settings::RetentionSettings;
 use crate::config::session_env::Origin;
+use crate::decisions::children::orphaned::{orphaned_text, HeldCopies, Orphaned};
+use crate::decisions::children::owed::Owed;
 use crate::session::anchor::{valid_token, AuthorityRecord};
 use crate::session::pin::{Pin, PinFact, ReleaseRecord};
 
@@ -179,10 +181,11 @@ fn relation_keeper_json(k: &RelationKeeper) -> Value {
 /// name) and `relation_unreadable` (`holder` and `reason`), each omitted
 /// when empty. Empty for a session the relation doesn't keep, so its entry
 /// is the one it was before the relation existed (R23). A merged bucket
-/// verdict renders through this unchanged.
+/// verdict renders through this unchanged, with the fields of the copies it
+/// found ([`held_copies_json`]), which alone don't set `kept_by_relation`.
 pub fn relation_json(r: &RelationVerdict) -> serde_json::Map<String, Value> {
     let mut fields = relation_report_json(r);
-    if r.keeps() {
+    if r.kept_by_relation() {
         fields.insert("kept_by_relation".to_string(), json!(true));
     }
     fields
@@ -228,6 +231,7 @@ pub fn relation_report_json(r: &RelationVerdict) -> serde_json::Map<String, Valu
             }),
         );
     }
+    fields.extend(held_copies_json(&r.copies));
     fields
 }
 
@@ -267,6 +271,9 @@ pub fn relation_text(r: &RelationVerdict) -> Vec<String> {
             u.error.as_str()
         )
     }));
+    if r.copies.keeps() {
+        lines.push(format!("kept: it {}", r.copies.text()));
+    }
     lines
 }
 
@@ -323,7 +330,90 @@ pub fn keeper_json(k: &Keeper) -> Value {
         }
         v["answered_questions"] = json!(k.answered.iter().map(|q| sanitize(q)).collect::<Vec<_>>());
     }
+    // And one kept for a removed child's undecided items, whose copies are
+    // the only record left.
+    if !k.copies.is_empty() {
+        if !k.alive {
+            v["alive"] = json!(false);
+        }
+        v["orphaned_copies"] = orphaned_copies_json(&k.copies);
+    }
+    // And one kept for the copies it owes.
+    if k.owed.keeps() {
+        if !k.alive {
+            v["alive"] = json!(false);
+        }
+        for (key, value) in owed_json(&k.owed) {
+            v[key] = value;
+        }
+    }
     v
+}
+
+/// The removed children's undecided items a session holds the only copies
+/// of, as every report lists them: each `identity`, its `kind` (`question`
+/// or `need`) and the `child` it came from.
+fn orphaned_copies_json(copies: &[Orphaned]) -> Value {
+    copies
+        .iter()
+        .map(|o| {
+            json!({
+                "identity": sanitize(&o.identity),
+                "kind": o.what,
+                "child": sanitize(&o.child),
+            })
+        })
+        .collect()
+}
+
+/// The fields an entry carries for a session kept for the copies it holds:
+/// `orphaned_copies`, the removed children's undecided items, what
+/// [`owed_json`] lists, and `copies_unreadable`, what couldn't be read to
+/// tell, each omitted when empty.
+pub fn held_copies_json(held: &HeldCopies) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    if !held.orphaned.is_empty() {
+        fields.insert(
+            "orphaned_copies".to_string(),
+            orphaned_copies_json(&held.orphaned),
+        );
+    }
+    fields.extend(owed_json(&held.owed));
+    if !held.unreadable.is_empty() {
+        fields.insert(
+            "copies_unreadable".to_string(),
+            held.unreadable.iter().map(|u| sanitize(u)).collect(),
+        );
+    }
+    fields
+}
+
+/// The copies a session owes, as every report lists them: `owed_copies`,
+/// the records' identities, `copies_unchecked` when its copies were never
+/// checked, and `ensure_command`, the command that delivers them, each
+/// omitted when there is none.
+fn owed_json(owed: &Owed) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    if !owed.copies.is_empty() {
+        fields.insert(
+            "owed_copies".to_string(),
+            owed.copies.iter().map(|c| sanitize(c)).collect(),
+        );
+    }
+    if owed.unchecked {
+        fields.insert("copies_unchecked".to_string(), json!(true));
+    }
+    if let Some(command) = owed.command() {
+        fields.insert("ensure_command".to_string(), json!(command));
+    }
+    fields
+}
+
+/// The removed children's undecided items a keeper holds, for a reason
+/// line: `<name> holds the only copy of open question <identity> from
+/// removed child <child>[, ...]`.
+fn copy_keeper_text(k: &Keeper) -> String {
+    format!("{} {}", sanitize(&k.name), orphaned_text(&k.copies))
 }
 
 /// The verified person's answers a keeper holds, for a reason line:
@@ -533,11 +623,19 @@ fn keeper_text(k: &Keeper) -> String {
     text
 }
 
-/// One line naming a live member, and for a stale anchor the command that
-/// closes it by hand (or why there is none): the detail a prune gives a
-/// session that is itself alive.
+/// One line naming a keeper, live or stopped, the removed children's items
+/// it holds the only copies of, the copies it owes, and for a stale anchor
+/// the command that closes it by hand (or why there is none): the detail a
+/// prune gives a session that is itself alive.
 pub fn keeper_line(k: &Keeper) -> String {
-    let mut text = format!("alive: {}", keeper_text(k));
+    let standing = if k.alive { "alive" } else { "stopped" };
+    let mut text = format!("{standing}: {}", keeper_text(k));
+    if !k.copies.is_empty() {
+        text.push_str(&format!("; {}", orphaned_text(&k.copies)));
+    }
+    if k.owed.keeps() {
+        text.push_str(&format!("; {}", k.owed.text()));
+    }
     if k.stale {
         match &k.close_command {
             Some(cmd) => text.push_str(&format!(
@@ -589,6 +687,16 @@ pub fn reason_text(verdict: &Verdict) -> String {
                     .filter(|k| !k.answered.is_empty())
                     .map(answer_keeper_text)
                     .collect();
+                let copied: Vec<String> = keepers
+                    .iter()
+                    .filter(|k| !k.copies.is_empty())
+                    .map(copy_keeper_text)
+                    .collect();
+                let owing: Vec<String> = keepers
+                    .iter()
+                    .filter(|k| k.owed.keeps())
+                    .map(|k| format!("{} {}", sanitize(&k.name), k.owed.text()))
+                    .collect();
                 // The first part says "its hierarchy"; each later one is
                 // joined with "; and" and says "it".
                 let mut parts: Vec<(&str, String)> = Vec::new();
@@ -600,6 +708,15 @@ pub fn reason_text(verdict: &Verdict) -> String {
                 }
                 if !answered.is_empty() {
                     parts.push(("a verified person answer is held in", answered.join("; ")));
+                }
+                if !copied.is_empty() {
+                    parts.push((
+                        "a removed child's undecided item is held in",
+                        copied.join("; "),
+                    ));
+                }
+                if !owing.is_empty() {
+                    parts.push(("an undelivered copy is owed in", owing.join("; ")));
                 }
                 let mut text = String::from("kept: ");
                 for (i, (what, list)) in parts.iter().enumerate() {

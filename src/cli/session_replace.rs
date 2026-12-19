@@ -278,7 +278,7 @@ fn ties(backend: &Backend, local: &LocalBackend, name: &str, cut: &Cut) -> Vec<V
 
     // Questions it raised or holds something of, and questions addressed
     // to it.
-    let holds = super::session::question_holds(base, name);
+    let holds = super::session::question_holds(backend, base, name);
     if holds.refuses() {
         ties.push(tie("question", None, super::session::holds_reasons(&holds)));
     }

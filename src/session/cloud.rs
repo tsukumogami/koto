@@ -11201,6 +11201,15 @@ pub(crate) mod test_support {
     /// rust-s3 retries a 404 once after a second's sleep, so seed every
     /// object a test GETs.
     pub(crate) fn serve(objects: Vec<(String, Vec<u8>)>) -> Endpoint {
+        serve_with(objects, "200 OK")
+    }
+
+    /// [`serve`], answering every HEAD 503.
+    pub(crate) fn serve_failing_heads(objects: Vec<(String, Vec<u8>)>) -> Endpoint {
+        serve_with(objects, "503 Service Unavailable")
+    }
+
+    fn serve_with(objects: Vec<(String, Vec<u8>)>, head_status: &'static str) -> Endpoint {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
 
@@ -11264,6 +11273,7 @@ pub(crate) mod test_support {
                         etag = Some(etag_of(&body));
                         ("200 OK", Vec::new())
                     }
+                    ("HEAD", None) => (head_status, Vec::new()),
                     _ => ("200 OK", Vec::new()),
                 };
                 let etag = etag
