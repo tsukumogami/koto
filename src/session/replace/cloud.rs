@@ -29,10 +29,13 @@
 //! 7. One listing of N's migration marker, then the floor read, the last
 //!    read before the seal.
 //! 8. The seal: N's log as read plus one `session_superseded` line, PUT
-//!    with If-Match E. A 412 is read again: this run's own fence means the
-//!    answer was lost; another fence means another run won; no fence means
-//!    N moved on and nothing was sealed. A 501 refuses; nothing is ever PUT
-//!    without the condition.
+//!    with If-Match E. A 412, or a PUT that failed with no clear answer, is
+//!    settled by reading the log again: this run's own fence means the seal
+//!    landed and its answer was lost; another fence means another run won;
+//!    no fence means nothing was sealed. After a 412 that is N moved on and
+//!    the attempt is deleted; after a failed PUT the attempt is kept for
+//!    the next run. A 501 refuses; the seal is never PUT without the
+//!    condition.
 //! 9. After the seal: the packs marker, the late records, a second listing
 //!    of the migration marker (an import that landed in between revokes the
 //!    seal), the release, this host's mirror, and the record's deletion.
@@ -1282,9 +1285,17 @@ fn finish(
         if !in_area || rel == marker_rel() || there.contains(&rel) {
             continue;
         }
-        if let Ok(Some(bytes)) = cloud.replace_get(&o.key) {
-            carried.push((rel, bytes));
-        }
+        // A record left behind would be lost without a word, since nothing
+        // reads the source's areas for the successor. The attempt stays,
+        // so the next run lists and carries again.
+        let bytes = cloud
+            .replace_get(&o.key)
+            .map_err(|e| format!("can't be read: {e:#}"))
+            .and_then(|b| b.ok_or_else(|| "was listed and is gone".to_string()))
+            .map_err(|why| {
+                sealed_err(unreadable(format!("'{}''s {rel} {why}", run.name)).stage("carrying"))
+            })?;
+        carried.push((rel, bytes));
     }
     for (recorder_id, records) in aimed_records(run, &rec.source_id) {
         for (record, bytes) in records {
@@ -1512,7 +1523,7 @@ fn download(cloud: &CloudBackend, prefix: &str, dir: &Path) -> Result<(), Replac
         let bytes = cloud
             .replace_get(&o.key)
             .map_err(|e| unreadable(format!("{rel} can't be read: {e:#}")))?
-            .unwrap_or_default();
+            .ok_or_else(|| unreadable(format!("{rel} was listed and is gone")))?;
         write(&dir.join(rel), &bytes, "releasing")?;
     }
     Ok(())

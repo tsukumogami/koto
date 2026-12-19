@@ -995,6 +995,42 @@ fn a_decision_record_written_before_the_seal_is_carried() {
 }
 
 #[test]
+fn a_late_record_that_cant_be_read_refuses_and_a_rerun_carries_it() {
+    let h = Hosts::new();
+    let (_, d) = h.source();
+    let p = h.p();
+    let area = format!("{p}/n/ctx/koto/decisions/");
+    let existing =
+        h.s3.keys_under(&area)
+            .into_iter()
+            .find(|k| k.contains(&d))
+            .unwrap();
+    let bytes = h.s3.object(&existing).unwrap();
+    let late = existing.replace(&d, "late-record");
+    // The record lands as the seal does, so only the carry reads it.
+    h.s3.put_after("PUT", &Hosts::log_key(&p, "n"), &late, &bytes);
+    h.s3.fail("GET", &late, 500);
+    let out = h.replace(&["n"]);
+    let v = refusal(&out, "replace_unreadable", 3);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("late-record"),
+        "{v:#}"
+    );
+    let sid = successor_on_stderr(&out);
+    let carried = late.replacen(&format!("{p}/"), &format!("{}/", synthetic(&sid)), 1);
+    assert!(h.s3.object(&carried).is_none());
+
+    h.s3.clear_faults();
+    let v = h.replaced(&["n"]);
+    assert_eq!(v["resumed"], true, "{v:#}");
+    assert_eq!(v["successor"]["id"], sid.as_str(), "{v:#}");
+    assert_eq!(h.s3.object(&carried), Some(bytes));
+}
+
+#[test]
 fn as_new_claims_the_name_first_and_a_held_claim_refuses() {
     let h = Hosts::new();
     h.source();
