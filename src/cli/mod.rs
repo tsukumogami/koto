@@ -932,6 +932,11 @@ pub enum SessionCommand {
     /// `execution_dir: {"from", "to", "changed"}` when the directory was
     /// given; `changed` is false when the session already had it.
     ///
+    /// A directory change of a parent names, under `execution_dir.left`, its
+    /// live children whose directory differs from the new one. With
+    /// `--children` each of them is changed the same way, with its own event,
+    /// and listed under `execution_dir.children` instead.
+    ///
     /// `--refresh-environment` records the invoking shell's `PATH`, `HOME`
     /// and `XDG_CONFIG_HOME` as the session's command environment, the way
     /// `koto init` records them, for a session whose recorded values went
@@ -958,6 +963,10 @@ pub enum SessionCommand {
         /// Re-record the command environment from this shell
         #[arg(long = "refresh-environment")]
         refresh_environment: bool,
+        /// With --execution-dir: change the directory of the session's live
+        /// children too
+        #[arg(long, requires = "execution_dir")]
+        children: bool,
     },
 
     /// Record that another session dispatched this one, or that an anchor
@@ -3740,12 +3749,14 @@ fn run_command(app: App) -> Result<()> {
                     intent,
                     execution_dir,
                     refresh_environment,
+                    children,
                 } => {
                     refuse_if_migrated(&backend, &name, "session update");
                     let request = session::UpdateRequest {
                         intent: intent.as_deref(),
                         execution_dir: execution_dir.as_deref(),
                         refresh_environment,
+                        children,
                     };
                     match session::handle_update(&backend, &name, &request) {
                         Ok(out) => {

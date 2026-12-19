@@ -728,3 +728,52 @@ fn cleanup_removes_the_session_s_pointers() {
     assert!(keys_under(&s3, &new).is_empty(), "{:?}", s3.keys());
     assert!(keys_under(&s3, &later).is_empty(), "{:?}", s3.keys());
 }
+
+/// On the cloud backend a child carried by `--children` gets its own home
+/// pointer under the new directory's prefix, so a second host finds it by
+/// name there too.
+#[test]
+fn a_carried_child_gets_its_own_home_pointer() {
+    let s3 = FakeS3::start(BUCKET);
+    let root = tempfile::TempDir::new().unwrap();
+    let host = cloud_host(&s3, root.path());
+    let old = host.ws.clone();
+    let new = sibling(&host, root.path(), "new");
+    init_in(&host, root.path(), &old);
+    let template = root.path().join("marker.md");
+    let run = koto_in(
+        &host,
+        &old,
+        &["init", "kid", "--template", s(&template), "--parent", NAME],
+    );
+    assert!(run.ok(), "child init: {}", run.describe());
+
+    let run = koto_in(
+        &host,
+        &new,
+        &[
+            "session",
+            "update",
+            NAME,
+            "--execution-dir",
+            s(&new),
+            "--children",
+        ],
+    );
+    assert!(run.ok(), "{}", run.describe());
+    assert_eq!(run.json["execution_dir"]["children"][0]["name"], "kid");
+    let kid_pointer = format!("{}/kid/koto/home", prefix_of(&new));
+    let pointer: serde_json::Value =
+        serde_json::from_slice(&s3.object(&kid_pointer).expect("the child's pointer")).unwrap();
+    assert_eq!(pointer["home"], prefix_of(&old).as_str());
+    assert_eq!(pointer["session_id"], host.header("kid")["session_id"]);
+
+    let other = cloud_host_named(&s3, root.path(), "other");
+    migration_carrier::project_trust::trust(&other.home.join(".koto"), &new);
+    let run = koto_in(&other, &new, &["status", "kid"]);
+    assert!(
+        run.ok(),
+        "status of the child on a second host: {}",
+        run.describe()
+    );
+}

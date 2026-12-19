@@ -531,6 +531,9 @@ pub struct UpdateRequest<'a> {
     /// `--refresh-environment`: record the command environment again from
     /// this process.
     pub refresh_environment: bool,
+    /// With `execution_dir`: change the directory of the session's live
+    /// children whose directory differs, each with its own event.
+    pub children: bool,
 }
 
 /// `koto session update NAME [--intent S] [--execution-dir DIR]
@@ -572,8 +575,6 @@ pub fn handle_update(
     name: &str,
     request: &UpdateRequest<'_>,
 ) -> Result<serde_json::Value> {
-    use crate::engine::types::{now_iso8601, EventPayload};
-
     if let Some(intent) = request.intent {
         if intent.len() > 1024 {
             anyhow::bail!(
@@ -605,23 +606,22 @@ pub fn handle_update(
         record_intent(backend, name, intent)?;
     }
 
+    // The live children whose directory differs from the new one: named in
+    // the output, or, with `--children`, changed too.
+    let behind = match &target {
+        Some(target) => children_behind(backend, name, target)?,
+        None => Vec::new(),
+    };
+
     // A run in flight runs its command in the old directory and keeps its
     // locks in the session's directory; a directory change waits until it
-    // has ended.
+    // has ended, the parent's and every carried child's, before anything is
+    // written.
     #[cfg(unix)]
     if target.is_some() {
-        if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
-            super::exit_with_error_code(
-                serde_json::json!({
-                    "error": {
-                        "code": "background_run_in_flight",
-                        "message": crate::engine::background::in_flight_refusal(name, &run_id),
-                        "run_id": run_id,
-                    },
-                    "command": "session update",
-                }),
-                super::EXIT_CALLER_ERROR,
-            );
+        let carried: &[String] = if request.children { &behind } else { &[] };
+        for session in std::iter::once(name).chain(carried.iter().map(String::as_str)) {
+            refuse_if_background_run(backend, session);
         }
     }
     // A tick holds `tick.lock` shared for its whole run; taking it exclusive
@@ -633,41 +633,110 @@ pub fn handle_update(
         .flatten();
 
     if let Some(target) = target {
-        let from = backend.read_header(name)?.execution_dir;
-        let changed = from.as_deref() != Some(target.as_path());
-        if changed {
-            if let Some(cloud) = backend.as_cloud() {
-                record_home_prefix(cloud, backend, name)?;
+        let mut change = change_execution_dir(backend, name, &target)?;
+        if request.children {
+            let mut carried = Vec::new();
+            for child in &behind {
+                #[cfg(unix)]
+                let _child_tick = hold_tick_lock_exclusive(backend, child);
+                let mut one = change_execution_dir(backend, child, &target)?;
+                one["name"] = serde_json::json!(child);
+                carried.push(one);
             }
-            // Event first, header second: a crash between the two leaves a
-            // visible record of the change rather than a silent one, and
-            // running the update again finishes it.
-            let payload = EventPayload::ExecutionDirChanged {
-                from: from.clone(),
-                to: target.clone(),
-            };
-            backend.append_event(name, &payload, &now_iso8601())?;
-            backend.rewrite_header(name, &|mut h| {
-                h.execution_dir = Some(target.clone());
-                h
-            })?;
+            change["children"] = serde_json::json!(carried);
+            change["left"] = serde_json::json!([]);
+        } else {
+            change["left"] = serde_json::json!(behind);
         }
-        // Written whether or not the directory changed now, so running the
-        // update again finishes one whose pointer write failed.
-        if let Some(cloud) = backend.as_cloud() {
-            record_home_pointer(cloud, backend, name, &target)?;
-        }
-        out["execution_dir"] = serde_json::json!({
-            "from": from,
-            "to": target,
-            "changed": changed,
-        });
+        out["execution_dir"] = change;
     }
 
     if request.refresh_environment {
         out["environment"] = refresh_environment(backend, name)?;
     }
     Ok(out)
+}
+
+/// Set session `name`'s working directory to `target` and return
+/// `{"from", "to", "changed"}`. Setting the directory it already has writes
+/// nothing. On the cloud backend a session that records no home prefix has
+/// it recorded first, and the home pointer under `target`'s prefix is
+/// written whether or not the directory changed now, so running the update
+/// again finishes one whose pointer write failed.
+fn change_execution_dir(
+    backend: &Backend,
+    name: &str,
+    target: &std::path::Path,
+) -> Result<serde_json::Value> {
+    use crate::engine::types::{now_iso8601, EventPayload};
+
+    let from = backend.read_header(name)?.execution_dir;
+    let changed = from.as_deref() != Some(target);
+    if changed {
+        if let Some(cloud) = backend.as_cloud() {
+            record_home_prefix(cloud, backend, name)?;
+        }
+        // Event first, header second: a crash between the two leaves a
+        // visible record of the change rather than a silent one, and
+        // running the update again finishes it.
+        let payload = EventPayload::ExecutionDirChanged {
+            from: from.clone(),
+            to: target.to_path_buf(),
+        };
+        backend.append_event(name, &payload, &now_iso8601())?;
+        backend.rewrite_header(name, &|mut h| {
+            h.execution_dir = Some(target.to_path_buf());
+            h
+        })?;
+    }
+    if let Some(cloud) = backend.as_cloud() {
+        record_home_pointer(cloud, backend, name, target)?;
+    }
+    Ok(serde_json::json!({
+        "from": from,
+        "to": target,
+        "changed": changed,
+    }))
+}
+
+/// The direct children of `name` that a change of its directory to `target`
+/// would leave behind: every session whose parent is `name`, isn't terminal
+/// and doesn't already run in `target`, sorted by name. A child that can't
+/// be read counts as live, so it is named rather than passed over.
+fn children_behind(backend: &Backend, name: &str, target: &std::path::Path) -> Result<Vec<String>> {
+    let mut behind: Vec<String> = backend
+        .list()?
+        .into_iter()
+        .filter(|info| info.parent_workflow.as_deref() == Some(name))
+        .map(|info| info.id)
+        .filter(|id| super::workspace::terminal_session(backend, id) != Some(true))
+        .filter(|id| {
+            backend
+                .read_header(id)
+                .map_or(true, |h| h.execution_dir.as_deref() != Some(target))
+        })
+        .collect();
+    behind.sort();
+    Ok(behind)
+}
+
+/// Refuse a directory change of `name` while a `background: true` run of
+/// it is in flight, exit 2, with nothing written.
+#[cfg(unix)]
+fn refuse_if_background_run(backend: &Backend, name: &str) {
+    if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
+        super::exit_with_error_code(
+            serde_json::json!({
+                "error": {
+                    "code": "background_run_in_flight",
+                    "message": crate::engine::background::in_flight_refusal(name, &run_id),
+                    "run_id": run_id,
+                },
+                "command": "session update",
+            }),
+            super::EXIT_CALLER_ERROR,
+        );
+    }
 }
 
 /// Refuse `--refresh-environment` for a session created with
