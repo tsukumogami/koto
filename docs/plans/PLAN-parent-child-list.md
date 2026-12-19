@@ -327,9 +327,24 @@ have timing tests that can fail once under full-suite load).
 
 **Files**: `src/cli/workspace.rs`, `src/session/parent_link.rs`, `src/cli/child_list.rs`, `src/cli/batch.rs`, `tests/batch_child_list_test.rs`
 
-### Step 7: an advance's reads are counted and a bucket-only child is read
+### Step 7: an advance's reads are counted, a bucket-only child is read, and older children keep their parent
 
-A counting backend shows a 200-child batch with 150 collected makes no listing call and 50 child reads, and a parent with no local copy of a child collects it from a fake bucket.
+**Goal**: Pin what one advance of a batch parent on the child list costs, and settle whether the cloud backend reads a child that exists only in the bucket (design Test Plan items 6 and 7). Steps 1 to 6 already route the gate, the scheduler and the collection through the parent's registrations, read by exact name (`child_list::uncollected_children`, `read_registered`), so this step adds tests and changes code only if a test shows a listing or an extra read. Over `tests/support/counting_backend.rs` (`CountingBackend`, `list_count`, `calls`), an advance of a 200-child batch with 150 already collected (the parent's own `child_completed` for each) makes no `list()` call and reads exactly the 50 uncollected children, once each. The cloud case uses the fake bucket in `tests/support/fake_s3.rs`, as `tests/cloud_context_batch_test.rs` does. A parent whose host has no local copy of a registered child reads that child by name from the bucket and appends its `child_completed`. If the cloud backend's `read_events` doesn't pull a bucket-only session, the test records the gap (the gate reports the child `unreadable`, pending, and it is read again) and the step says so instead of changing the backend. Step 6 narrowed the backfill to `<parent>.<task>` names, which drops a legacy parent's children made with `koto init --parent` under any other name from that parent's list the first time a new `--parent` child registers it. This step restores them: the backfill registers a `<parent>.<task>` session under its task, keeps leaving out `<parent>~<N>.<task>` sessions an older koto's rewind relocated, and registers any other session whose header names this parent (and whose `parent_session_id`, when present, matches) under `child_list::unbatched_task`, as step 1 did. Finally the step confirms that every scenario in the design's Test Plan has a test, naming each test in its summary.
+
+**Acceptance Criteria**:
+
+- [ ] A counting-backend test advances a 200-child batch with 150 collected: `list_count()` is 0, and the calls hold exactly 50 child reads, none of a collected child and none twice.
+- [ ] The same advance with the 50 uncollected children finished appends 50 `child_completed` events with each child's registered session id, and a second advance reads no child.
+- [ ] A fake-bucket test: with a registered child present only in the bucket, the parent's advance collects its result. If the backend can't read it, the test asserts `unreadable: true` and pending instead, and the step's summary names the gap.
+- [ ] A legacy parent with a child `side-job` made by `koto init side-job --parent <p>` before this change, and no registrations, keeps `side-job` in `koto workflows --children <p>` after a new `koto init <p>.extra --parent <p>` registers it; a `<p>~1.task-a` session from an older rewind is still not registered.
+- [ ] Each of the design's Test Plan scenarios (three children with one removed, both variants; parent unwritable while a child finishes; lookalike; rewind keeps names; crossover; cost; cloud read; older reader) maps to a named test that passes, and the step's summary lists the mapping.
+- [ ] No listing is reintroduced: a parent off the child list (no registrations, no `child_list_begun`) still lists as before, and the existing `batch_child_list_test` and cloud batch tests pass unchanged.
+
+**Check**: the new cases pass alongside `cargo test --test batch_child_list_test` (29 cases after step 6) and the cloud batch tests, and `cargo test` passes in full. The `workflows_surface::materialize` tests race on HOME in parallel and pass with `--test-threads=1`. `tests/pool_background.rs`, `session_pin_test::pinning_changes_no_hierarchy` and `decisions_wake_test::the_wake_file_stays_bounded_across_two_thousand_answers` have timing tests that can fail once under full-suite load.
+
+**Dependencies**: Step 6
+
+**Files**: `src/cli/child_list.rs` (the backfill), `tests/batch_child_list_test.rs` (or a new `tests/batch_child_cost_test.rs`), `tests/support/counting_backend.rs`, `tests/support/fake_s3.rs`, a cloud batch test beside `tests/cloud_context_batch_test.rs`, and `src/cli/child_list.rs` or `src/cli/batch.rs` only if a count shows an extra read.
 
 ### Step 8: docs and skills describe the child list
 
