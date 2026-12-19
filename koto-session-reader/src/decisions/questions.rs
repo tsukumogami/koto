@@ -905,6 +905,18 @@ pub fn question_of<'i>(index: &'i Index, target: &Target) -> Option<&'i Decision
             return Some(b);
         }
     }
+    // An id a replace absorbed is read from the session holding it now,
+    // and from nowhere when two claims to it can't be told apart.
+    match index.maps().claims.get(&target.id) {
+        Some(super::claims::IdClaim::Held(holder)) => {
+            return match index.find(holder, &target.decision) {
+                Some(Entry::Decision(b)) if matches(b) => Some(&**b),
+                _ => None,
+            };
+        }
+        Some(super::claims::IdClaim::Ambiguous(_)) => return None,
+        None => {}
+    }
     index.sessions().values().flatten().find_map(|e| match e {
         Entry::Decision(b) if matches(b) => Some(&**b),
         _ => None,

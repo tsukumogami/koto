@@ -120,6 +120,9 @@ pub struct Walk {
     /// The listings that still failed after their retries: the listed
     /// prefix and why.
     pub unanswered: Vec<(String, String)>,
+    /// Per prefix that is a replace's synthetic place rather than a
+    /// workspace, the root's workspace prefix its session's summary names.
+    pub places: BTreeMap<String, String>,
 }
 
 impl Walk {
@@ -137,6 +140,30 @@ impl Walk {
             audit: Record::Missing,
             skipped: Vec::new(),
             unanswered: Vec::new(),
+            places: BTreeMap::new(),
+        }
+    }
+
+    /// The prefixes the walk read as workspaces: every listed prefix but
+    /// the synthetic places of replaced sessions, which group under their
+    /// root's prefix.
+    pub fn workspace_prefixes(&self) -> Vec<&str> {
+        self.prefixes
+            .iter()
+            .filter(|p| !self.places.contains_key(*p))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Record that `prefix`'s one session carries a replace's root at
+    /// `root_prefix` in its summary `body`. A body that doesn't parse, or a
+    /// root that isn't another workspace prefix, records nothing.
+    pub fn take_summary(&mut self, prefix: &str, body: &[u8]) {
+        let root = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("root")?.get("prefix")?.as_str().map(str::to_string));
+        if let Some(root) = root.filter(|r| is_workspace_prefix(r) && r != prefix) {
+            self.places.insert(prefix.to_string(), root);
         }
     }
 
@@ -359,17 +386,36 @@ pub fn walk(bucket: &GatedBucket) -> anyhow::Result<Walk> {
                 continue;
             }
         };
+        // A replace's place holds its one session: only then is the
+        // summary read, for its `root`.
+        let alone = names.len() == 1;
         for name in names {
             let session = format!("{prefix}/{name}/");
             match list(&session, Some("/")) {
-                Ok(pages) => walk.take_session(
-                    &prefix,
-                    &name,
-                    pages
+                Ok(pages) => {
+                    let summary = format!("{session}{}", crate::session::summary::SUMMARY_FILE);
+                    let has_summary = pages
                         .iter()
                         .flat_map(|page| page.contents.iter())
-                        .map(|obj| (obj.key.as_str(), obj.last_modified.as_str())),
-                ),
+                        .any(|obj| obj.key == summary);
+                    walk.take_session(
+                        &prefix,
+                        &name,
+                        pages
+                            .iter()
+                            .flat_map(|page| page.contents.iter())
+                            .map(|obj| (obj.key.as_str(), obj.last_modified.as_str())),
+                    );
+                    if alone && has_summary {
+                        if let Ok(CappedRead::Body(body)) = name_index::get_capped_to(
+                            bucket,
+                            &summary,
+                            crate::session::summary::MAX_SUMMARY_BYTES,
+                        ) {
+                            walk.take_summary(&prefix, &body);
+                        }
+                    }
+                }
                 Err(why) => {
                     walk.session_listings
                         .insert((prefix.clone(), name.clone()), false);
@@ -567,7 +613,7 @@ pub fn audit_record(
     Audit {
         started_at,
         finished_at,
-        prefixes: walk.prefixes.len() as u64,
+        prefixes: walk.workspace_prefixes().len() as u64,
         sessions: walk.states.len() as u64,
         entries_written,
         entries_pruned,

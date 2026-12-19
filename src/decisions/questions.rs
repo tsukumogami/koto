@@ -68,8 +68,16 @@ pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subj
 /// koto's host reads for the question rules: its run chain, its
 /// host-local verified notes, and the raiser's place on the fleet tree.
 impl QuestionHost for Backend {
+    /// The run chain, then every name the session's header absorbed: a
+    /// session a replace folded in is one the session stands for.
     fn run_predecessors(&self, session: &str) -> Vec<String> {
-        chain::run_predecessors(self, session)
+        let mut out = chain::run_predecessors(self, session);
+        for (name, _) in super::read::absorbed_pairs(self, session) {
+            if name != session && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
     }
 
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
@@ -707,8 +715,7 @@ pub(crate) fn cited(index: &Index, decisions: &[&DecisionBody]) -> BTreeSet<(Str
 /// and nothing more. The read never writes, never takes a lock and makes
 /// no network call, so it never blocks the tick it rides on.
 pub fn report(backend: &Backend, session: &str) -> Option<Value> {
-    let mut run = vec![session.to_string()];
-    run.extend(chain::run_predecessors(backend, session));
+    let run = run_of(backend, session);
     let entries: Vec<Entry> = run
         .iter()
         .flat_map(|s| read::read_session_with(backend, s, false))
@@ -813,8 +820,7 @@ fn add_choice(e: &mut Value, q: &DecisionBody, answer: &DecisionBody) {
 /// Like [`report`], it reads the local store only: no write, no lock, no
 /// network call.
 pub fn raised(backend: &Backend, session: &str) -> Value {
-    let mut run = vec![session.to_string()];
-    run.extend(chain::run_predecessors(backend, session));
+    let run = run_of(backend, session);
     let entries: Vec<Entry> = run
         .iter()
         .flat_map(|s| read::read_session_with(backend, s, false))
@@ -889,8 +895,7 @@ pub fn raised(backend: &Backend, session: &str) -> Value {
 /// can't read might be an open need, so the list would be incomplete. Like
 /// [`raised`], it reads the local store only.
 pub fn open_typed_needs(backend: &Backend, session: &str) -> Result<Vec<(String, String)>, String> {
-    let mut run = vec![session.to_string()];
-    run.extend(chain::run_predecessors(backend, session));
+    let run = run_of(backend, session);
     let entries: Vec<Entry> = run
         .iter()
         .flat_map(|s| read::read_session_with(backend, s, false))
@@ -954,8 +959,7 @@ pub fn needs_standing(
     if out.is_empty() {
         return out;
     }
-    let mut run = vec![session.to_string()];
-    run.extend(chain::run_predecessors(backend, session));
+    let run = run_of(backend, session);
     let index = Index::scan(backend, false);
     let runs = Runs::new(backend);
     for q in decisions(&index) {
@@ -1370,7 +1374,7 @@ fn session_with_id(
     session_id: &str,
     except: &str,
 ) -> Option<String> {
-    index.sessions().keys().find_map(|s| {
+    let by_header = index.sessions().keys().find_map(|s| {
         if s == except {
             return None;
         }
@@ -1378,7 +1382,16 @@ fn session_with_id(
             .join(crate::session::state_file_name(s));
         let id = crate::session::links::LinkHints::from_state_file(&path).session_id;
         (id.as_deref() == Some(session_id)).then(|| s.clone())
-    })
+    });
+    // A sealed source still carries the id in its header; the session
+    // holding it under the claim rules stands for it instead.
+    match index.maps().claims.get(session_id) {
+        Some(koto_session_reader::decisions::claims::IdClaim::Held(holder)) if holder != except => {
+            Some(holder.clone())
+        }
+        Some(_) => None,
+        None => by_header,
+    }
 }
 
 /// What an explicit removal of session `session` would orphan
@@ -1735,6 +1748,18 @@ pub fn open_by_session(backend: &Backend) -> BTreeMap<String, Vec<String>> {
             (!open.is_empty()).then(|| (s.clone(), open))
         })
         .collect()
+}
+
+/// The sessions whose records stand for `session`'s run: itself, then its
+/// supersede predecessors. A session that absorbed earlier ones holds
+/// their records itself, so it is read alone, from its header
+/// (DESIGN-session-replace.md, Decision 2).
+fn run_of(backend: &Backend, session: &str) -> Vec<String> {
+    let mut run = vec![session.to_string()];
+    if read::absorbed_pairs(backend, session).is_empty() {
+        run.extend(chain::run_predecessors(backend, session));
+    }
+    run
 }
 
 #[cfg(test)]

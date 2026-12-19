@@ -247,15 +247,24 @@ pub(crate) fn get_capped(
     bucket: &GatedBucket,
     key: &str,
 ) -> Result<CappedRead, s3::error::S3Error> {
+    get_capped_to(bucket, key, MAX_DECLARATION_BYTES)
+}
+
+/// [`get_capped`] with a cap of `limit` bytes instead of
+/// [`MAX_DECLARATION_BYTES`].
+pub(crate) fn get_capped_to(
+    bucket: &GatedBucket,
+    key: &str,
+    limit: usize,
+) -> Result<CappedRead, s3::error::S3Error> {
     use crate::session::remote_feed::BoundedSink;
 
     let mut sink = BoundedSink {
         bytes: Vec::new(),
-        limit: MAX_DECLARATION_BYTES + 1,
+        limit: limit + 1,
     };
-    let answered =
-        bucket.get_object_range_to_writer(key, 0, Some(MAX_DECLARATION_BYTES as u64), &mut sink);
-    if sink.bytes.len() > MAX_DECLARATION_BYTES {
+    let answered = bucket.get_object_range_to_writer(key, 0, Some(limit as u64), &mut sink);
+    if sink.bytes.len() > limit {
         return Ok(CappedRead::Absent);
     }
     match answered {

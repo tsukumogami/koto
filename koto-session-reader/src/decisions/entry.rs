@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::body::DecisionBody;
-use super::{is_decision_id, AIMED_AREA, DECISIONS_AREA};
+use super::{is_decision_id, AIMED_AREA, COPIES_AREA, DECISIONS_AREA};
 
 /// Where a decision file sits.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -16,6 +16,9 @@ pub enum Area {
     Decisions,
     /// `koto/aimed/<target-session-id>/`.
     Aimed(String),
+    /// `koto/copies/<recorder-session-id>/`: an entry another session
+    /// recorded aimed at an id this one absorbed.
+    Copies(String),
 }
 
 impl Area {
@@ -24,6 +27,7 @@ impl Area {
         match self {
             Area::Decisions => format!("{DECISIONS_AREA}/{id}"),
             Area::Aimed(target) => format!("{AIMED_AREA}/{target}/{id}"),
+            Area::Copies(recorder) => format!("{COPIES_AREA}/{recorder}/{id}"),
         }
     }
 
@@ -32,6 +36,11 @@ impl Area {
     pub fn of_key(key: &str) -> Option<(Area, String)> {
         if let Some(name) = key.strip_prefix(&format!("{DECISIONS_AREA}/")) {
             return (!name.contains('/')).then(|| (Area::Decisions, name.to_string()));
+        }
+        if let Some(rest) = key.strip_prefix(&format!("{COPIES_AREA}/")) {
+            let (recorder, name) = rest.split_once('/')?;
+            return (!name.contains('/'))
+                .then(|| (Area::Copies(recorder.to_string()), name.to_string()));
         }
         let rest = key.strip_prefix(&format!("{AIMED_AREA}/"))?;
         let (target, name) = rest.split_once('/')?;
@@ -103,6 +112,16 @@ fn status_of(body: &DecisionBody) -> &'static str {
 /// the integrity checks [`read_session`] makes, which `detail` names.
 pub const UNREADABLE_REASON: &str = "integrity";
 
+/// The `reason` code a replaced session's areas list with: not damage, but
+/// a session `koto session replace` sealed, whose decisions its successor
+/// holds now. `detail` names the successor where koto can read it.
+pub const REPLACED_REASON: &str = "replaced";
+
+/// Whether an unreadable entry's detail is a replaced session's.
+fn is_replaced_detail(detail: &str) -> bool {
+    detail.starts_with(super::REPLACED_DETAIL_PREFIX)
+}
+
 #[derive(Debug, Clone)]
 pub enum Entry {
     Decision(Box<DecisionBody>),
@@ -132,24 +151,54 @@ impl Entry {
                 "status": "unreadable",
                 // `reason` is a code on every entry; what failed is in
                 // `detail`.
-                "reason": UNREADABLE_REASON,
+                "reason": if is_replaced_detail(reason) {
+                    REPLACED_REASON
+                } else {
+                    UNREADABLE_REASON
+                },
                 "detail": reason,
             }),
         }
     }
 }
 
-/// [`read_listed`] with the session's id from `own_id`, which is asked
-/// only when the listing holds an entry, so a caller that reads one
-/// session many times can resolve its id once, and an empty listing never
-/// reaches the bucket for it (koto#841). `imported_id` gives the session
-/// id the session's copy was imported from, asked at the same point. A
-/// file the listing didn't read is left out.
-pub fn read_listed_as(
+/// The ids a session holds as its own (DESIGN-session-replace.md,
+/// Decision 2): its header's id, every `(name, session id)` pair its
+/// header's `absorbed` list names, and the id its copy was imported from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnIds {
+    pub header: Option<String>,
+    /// `(name, session id)`, oldest first.
+    pub absorbed: Vec<(String, String)>,
+    pub imported: Option<String>,
+}
+
+impl OwnIds {
+    /// Whether `(name, id)` is an absorbed pair. The header id always beats
+    /// an absorbed claim to the same id, so a pair naming the header's own
+    /// id isn't one.
+    fn absorbs(&self, name: &str, id: &str) -> bool {
+        self.header.as_deref() != Some(id)
+            && self.absorbed.iter().any(|(n, i)| n == name && i == id)
+    }
+
+    /// Whether `id` is the header's id or an absorbed one.
+    fn holds(&self, id: &str) -> bool {
+        self.header.as_deref() == Some(id) || self.absorbed.iter().any(|(_, i)| i == id)
+    }
+}
+
+/// Read the entries a listing found, as the session `own` names. `own` is
+/// asked only when the listing holds an entry, so an empty listing never
+/// reaches the bucket for the session's ids (koto#841). A body is the session's
+/// own when it names the session with its header id, an absorbed pair, or
+/// the id its copy was imported from. An entry in `koto/copies/<r>/` must
+/// be an aimed kind recorded by session id `r` and aimed at one of the
+/// session's own ids.
+pub fn read_listed_owned(
     session: &str,
     listing: Listing,
-    own_id: impl FnOnce() -> Option<String>,
-    imported_id: impl FnOnce() -> Option<String>,
+    own: impl FnOnce() -> OwnIds,
 ) -> Vec<Entry> {
     let unreadable = |id: Option<String>, reason: String| Entry::Unreadable {
         session: session.to_string(),
@@ -162,11 +211,18 @@ pub fn read_listed_as(
     if listing.found.is_empty() {
         return Vec::new();
     }
-    let own_id = own_id();
-    let imported_id = imported_id();
+    let own = own();
+    let own_id = own.header.clone();
+    let imported_id = own.imported.clone();
 
+    // A copied record keeps the id its recorder gave it, so ids in
+    // `koto/copies/` are compared within their recorder's directory only.
     let mut seen_in: std::collections::BTreeMap<String, Vec<Area>> = Default::default();
-    for f in &listing.found {
+    for f in listing
+        .found
+        .iter()
+        .filter(|f| !matches!(f.area, Area::Copies(_)))
+    {
         seen_in
             .entry(f.name.clone())
             .or_default()
@@ -187,7 +243,9 @@ pub fn read_listed_as(
             ));
             continue;
         }
-        if seen_in.get(&f.name).is_some_and(|areas| areas.len() > 1) {
+        if !matches!(f.area, Area::Copies(_))
+            && seen_in.get(&f.name).is_some_and(|areas| areas.len() > 1)
+        {
             if seen_in[&f.name].first() == Some(&f.area) {
                 out.push(unreadable(
                     Some(f.name.clone()),
@@ -202,15 +260,49 @@ pub fn read_listed_as(
                 if body.id != f.name {
                     return Err("the body's id isn't its file name".to_string());
                 }
+                if let Area::Copies(recorder) = &f.area {
+                    // Another session's record, copied in by a replace: it
+                    // keeps its recorder's name and id, and must be aimed
+                    // at an id this session holds.
+                    if body.session.id != *recorder {
+                        return Err(
+                            "a copied entry's session id isn't the directory it is filed under"
+                                .to_string(),
+                        );
+                    }
+                    if !matches!(
+                        body.kind.as_str(),
+                        "reverse"
+                            | "answer"
+                            | "readdress"
+                            | "carried"
+                            | "moot"
+                            | "settled-on-intent"
+                    ) {
+                        return Err("a copied entry isn't an aimed decision".to_string());
+                    }
+                    if body.target.as_ref().is_none_or(|t| !own.holds(&t.id)) {
+                        return Err(
+                            "a copied entry isn't aimed at an id this session holds".to_string()
+                        );
+                    }
+                    return Ok(body);
+                }
                 // A body an import carried names the source session.
                 let carried = imported_id.as_deref() == Some(body.session.id.as_str());
-                if body.session.name != session && !carried {
+                // A body a replace carried names an absorbed pair.
+                let absorbed = own.absorbs(&body.session.name, &body.session.id);
+                if body.session.name != session && !carried && !absorbed {
                     return Err("the body names another session".to_string());
                 }
-                if !carried && own_id.as_deref().is_some_and(|id| id != body.session.id) {
+                if !carried
+                    && !absorbed
+                    && own_id.as_deref().is_some_and(|id| id != body.session.id)
+                {
                     return Err("the body's session id isn't the session's".to_string());
                 }
                 match &f.area {
+                    Area::Copies(_) => unreachable!("copied entries return above"),
                     Area::Aimed(target) => {
                         let what = match body.kind.as_str() {
                             "reverse" => "reversal",
@@ -259,4 +351,15 @@ pub fn read_listed_as(
 /// session, for an error message.
 fn sanitize(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+#[cfg(test)]
+mod replaced_detail_tests {
+    use super::is_replaced_detail;
+
+    #[test]
+    fn the_replaced_problem_reads_as_a_replaced_detail() {
+        assert!(is_replaced_detail(super::super::REPLACED_PROBLEM));
+        assert!(!is_replaced_detail("the file's id doesn't match its key"));
+    }
 }

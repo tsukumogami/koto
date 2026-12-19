@@ -67,6 +67,8 @@ pub enum CloseKind {
     Observed,
     /// An anchor with no observed marker idled past the idle period.
     Idle,
+    /// A koto session `koto session replace` sealed.
+    Replaced,
 }
 
 impl CloseKind {
@@ -76,6 +78,7 @@ impl CloseKind {
             CloseKind::Cancelled => "cancelled",
             CloseKind::Observed => "observed",
             CloseKind::Idle => "idle",
+            CloseKind::Replaced => "replaced",
         }
     }
 }
@@ -838,6 +841,7 @@ impl<'g> Judge<'g> {
             }
             SessionStatus::Terminal => CloseKind::Terminal,
             SessionStatus::Cancelled => CloseKind::Cancelled,
+            SessionStatus::Replaced => CloseKind::Replaced,
         };
         match seen
             .stopped_at

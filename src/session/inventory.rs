@@ -36,6 +36,9 @@ pub enum SessionStatus {
     /// The header, the log or the template can't be read, or the session
     /// directory is a symlink.
     Unreadable,
+    /// Its log holds the seal `koto session replace` writes: the session
+    /// was replaced and its successor holds its name now.
+    Replaced,
 }
 
 /// What [`inspect`] learned about one session.
@@ -255,8 +258,14 @@ fn read_session(
 /// from the bucket (`crate::session::continues_bucket`). A trailing cancel
 /// is `Cancelled`, stopped at that cancel; a terminal state is `Terminal`,
 /// stopped at the event that moved the session there; anything else is
-/// `Running`, with no stop.
+/// `Running`, with no stop. A log holding a replace seal is `Replaced`,
+/// stopped at the seal's `at`, before any of that is asked.
 pub fn status_of(events: &[Event], terminal: bool) -> (SessionStatus, Option<String>) {
+    // A replace seal closes the session whatever it stood in, and nothing
+    // writes after it, so it stops the session at the seal's own `at`.
+    if let Some(seal) = replace_seal(events) {
+        return (SessionStatus::Replaced, Some(seal));
+    }
     let status = if cancelled_last(events) {
         SessionStatus::Cancelled
     } else if terminal {
@@ -271,6 +280,15 @@ pub fn status_of(events: &[Event], terminal: bool) -> (SessionStatus, Option<Str
     }
     .map(|e| e.timestamp.clone());
     (status, stopped_at)
+}
+
+/// The `at` of the replace seal `events` hold, if any.
+fn replace_seal(events: &[Event]) -> Option<String> {
+    events.iter().rev().find_map(|e| {
+        crate::engine::persistence::SupersedeFence::from_payload(&e.payload)
+            .filter(|f| f.is_replace_seal())
+            .map(|f| f.at)
+    })
 }
 
 /// True when the log holds a `workflow_cancelled` that no transition,

@@ -282,7 +282,7 @@ fn judge(
             continue;
         }
         match inventory::inspect(base, name, &mut cache).status {
-            SessionStatus::Terminal | SessionStatus::Cancelled => {}
+            SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced => {}
             SessionStatus::Unreadable => slots.push(Slot::Needs(name.clone(), Why::Unreadable)),
             SessionStatus::Running => {
                 let Some(why) = held(graph, &mut anchors, base, name, target) else {

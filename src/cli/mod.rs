@@ -2034,13 +2034,22 @@ fn superseded_refusal(
     } else {
         "superseded"
     };
+    // A replace seal names the successor's session id too: under the cloud
+    // backend the successor carries the same name at another place, so the
+    // name alone doesn't say which session to continue in.
+    let id = if superseded.fence.is_replace_seal() {
+        format!(" (session {})", superseded.fence.by_session_id)
+    } else {
+        String::new()
+    };
     let message = format!(
-        "session '{session}' was {how} by '{}' (session_superseded), so nothing was \
-         written; continue in '{}'",
+        "session '{session}' was {how} by '{}'{id} (session_superseded), so nothing \
+         was written; continue in '{}'",
         superseded.fence.by, superseded.newest
     );
     let fields = serde_json::json!({
         "superseded_by": superseded.fence.by,
+        "superseded_by_session_id": superseded.fence.by_session_id,
         "newest": superseded.newest,
         "actor": superseded.fence.actor,
     });
@@ -12371,6 +12380,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -13154,6 +13165,8 @@ Done.
                     agent_config: None,
                     kind: None,
                     holds_recorded: None,
+                    absorbed: Vec::new(),
+                    root: None,
                     root_session_id: None,
                     parent_session_id: None,
                     respawn_generation: None,

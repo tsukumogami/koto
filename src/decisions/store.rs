@@ -26,7 +26,8 @@ use std::path::{Path, PathBuf};
 
 use super::body::{DecisionBody, MAX_BODY_BYTES};
 use super::{
-    codes, is_decision_id, DecisionError, AIMED_AREA, DECISIONS_AREA, MAX_AREA_ENTRIES, PACKS_AREA,
+    codes, is_decision_id, DecisionError, AIMED_AREA, COPIES_AREA, DECISIONS_AREA,
+    MAX_AREA_ENTRIES, PACKS_AREA, REPLACED_PROBLEM,
 };
 use crate::session::Backend;
 
@@ -137,48 +138,57 @@ pub fn list_local(ctx_dir: &Path) -> Listing {
         }
     }
 
-    let aimed = key_path(ctx_dir, AIMED_AREA);
-    match real_dir(&aimed) {
-        Ok(Some(())) => match entries(&aimed) {
-            Ok(targets) => {
-                for (target, path) in targets {
-                    if let Err(e) = real_dir(&path)
-                        .and_then(|d| d.ok_or_else(|| format!("{} vanished", path.display())))
-                    {
-                        listing.problem = Some(e);
-                        return listing;
-                    }
-                    if !is_target_id(&target) {
-                        listing.problem =
-                            Some(format!("aimed target '{target}' isn't a session id"));
-                        return listing;
-                    }
-                    if let Err(e) = read_area(Area::Aimed(target), &path, &mut listing) {
-                        listing.problem = Some(e);
-                        return listing;
+    for (root, by_id) in [
+        (AIMED_AREA, Area::Aimed as fn(String) -> Area),
+        (COPIES_AREA, Area::Copies as fn(String) -> Area),
+    ] {
+        let area_dir = key_path(ctx_dir, root);
+        match real_dir(&area_dir) {
+            Ok(Some(())) => match entries(&area_dir) {
+                Ok(dirs) => {
+                    for (id, path) in dirs {
+                        if let Err(e) = real_dir(&path)
+                            .and_then(|d| d.ok_or_else(|| format!("{} vanished", path.display())))
+                        {
+                            listing.problem = Some(e);
+                            return listing;
+                        }
+                        if !is_target_id(&id) {
+                            listing.problem =
+                                Some(format!("{root} directory '{id}' isn't a session id"));
+                            return listing;
+                        }
+                        if let Err(e) = read_area(by_id(id), &path, &mut listing) {
+                            listing.problem = Some(e);
+                            return listing;
+                        }
                     }
                 }
-            }
+                Err(e) => {
+                    listing.problem = Some(e);
+                    return listing;
+                }
+            },
+            Ok(None) => {}
             Err(e) => {
                 listing.problem = Some(e);
                 return listing;
             }
-        },
-        Ok(None) => {}
-        Err(e) => {
-            listing.problem = Some(e);
-            return listing;
         }
     }
 
     let packs = key_path(ctx_dir, PACKS_AREA);
     match real_dir(&packs) {
         Ok(None) => {}
-        Ok(Some(())) => {
-            if entries(&packs).map(|e| !e.is_empty()).unwrap_or(true) {
-                listing.problem = Some(format!("{PACKS_AREA}/ is reserved and holds entries"));
+        Ok(Some(())) => match entries(&packs) {
+            // The replace marker alone says the session was replaced; any
+            // other entry is the reserved area holding something.
+            Ok(e) if e.len() == 1 && e[0].0 == "replaced" => {
+                listing.problem = Some(REPLACED_PROBLEM.to_string());
             }
-        }
+            Ok(e) if e.is_empty() => {}
+            _ => listing.problem = Some(format!("{PACKS_AREA}/ is reserved and holds entries")),
+        },
         Err(e) => listing.problem = Some(e),
     }
     listing

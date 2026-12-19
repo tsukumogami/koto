@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::engine::context_assign::outstanding_assignments;
 use crate::engine::errors::EngineError;
 use crate::engine::persistence::{parse_header_bytes, parse_state_log};
-use crate::engine::types::{Event, StateFileHeader};
+use crate::engine::types::{
+    Event, StateFileHeader, PENDING_SCHEMA_VERSION, REPLACE_PENDING_MESSAGE,
+};
 use crate::fs_read::{read_store_file, read_store_first_line, ReadMode};
 use crate::koto_root::{koto_root, KOTO_ROOT_UNRESOLVED};
 use crate::session::validate::{validate_context_key, validate_session_id};
@@ -581,6 +583,9 @@ impl fmt::Display for SessionReadCategory {
             Self::PermissionDenied => f.write_str("state log is not readable: permission denied"),
             Self::Unreadable => f.write_str("state log is unreadable"),
             Self::Malformed => f.write_str("state log is malformed"),
+            Self::NewerSchema { found, .. } if *found == PENDING_SCHEMA_VERSION => {
+                f.write_str(REPLACE_PENDING_MESSAGE)
+            }
             Self::NewerSchema { found, supported } => write!(
                 f,
                 "state log has schema_version {found}; this reader supports up to {supported}"

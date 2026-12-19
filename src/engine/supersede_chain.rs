@@ -139,6 +139,10 @@ mod tests {
                 actor: SupersedeActor::default(),
                 at: "2026-01-01T00:00:00Z".to_string(),
                 replaced: false,
+                place: None,
+                root: None,
+                attempt: None,
+                package: None,
             },
             idempotency_hash: None,
         };
@@ -223,6 +227,10 @@ mod tests {
                 actor: SupersedeActor::default(),
                 at: "2026-01-01T00:00:00Z".to_string(),
                 replaced: true,
+                place: None,
+                root: None,
+                attempt: None,
+                package: None,
             },
             idempotency_hash: None,
         };
