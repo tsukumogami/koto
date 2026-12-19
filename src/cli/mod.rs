@@ -1721,7 +1721,9 @@ pub enum DecisionsSubcommand {
     /// session named by `--in`, with `adopted_from` and its history as
     /// printed, and close the original with a `moot` whose disposition is
     /// `inherited`. Allowed for the session responsible for the child once
-    /// the child is no longer deciding (or with `--owner-ended`)
+    /// the child is no longer deciding (or with `--owner-ended`), and, once
+    /// the child is gone, for another session holding a copy of the item
+    /// while the responsible one holds none
     Inherit {
         /// The question's identity: `<raiser's session id>/<decision id>`
         identity: String,

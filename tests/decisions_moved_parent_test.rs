@@ -494,6 +494,8 @@ fn a_child_renamed_with_its_parent_isnt_gone() {
             host.finish("cp.w");
             host.replace("cp");
             assert_ok(&host.run(&["status", "cp_r1.w"]), "cp.w was renamed");
+            // It still reads its own open question, and is kept for it.
+            host.kept("cp_r1.w");
 
             host.refused("dismiss", &question, "cp_r1", &[], "'cp' is responsible");
             if removed {

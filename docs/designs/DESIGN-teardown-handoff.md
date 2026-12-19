@@ -296,15 +296,25 @@ of the four), plus `responsible` and `released`. `inherited` is written only by 
    only the moot.
 2. **Closed some other way.** Refuse, naming the closing entry and its disposition or kind.
 3. **Responsible session.** Unless the recorder is the resolver's answer or a confirmed successor of
-   it, refuse, naming it or `no reachable session`.
+   it, refuse, naming it or `no reachable session`. One exception, for a raiser that is gone: a
+   recorder holding an accepted copy passes when the responsible session holds none, or none is
+   reachable. `koto init --replace-terminal` makes such a holder, since the session it moves aside
+   keeps the copy and the new one is responsible. When the responsible session holds a copy too it
+   decides, and a copy of its that can't be read refuses.
 4. **Not still deciding.** Allowed when the raiser's run is terminal or cancelled, its anchor is
    closed, `--owner-ended` is passed, or the raiser is gone. Refused when it can't be read, and
-   otherwise refused with its state. The signal is a flag, never read from the environment.
+   otherwise refused with its state. The signal is a flag, never read from the environment. Gone is
+   judged by session id, never by name: this host's store doesn't hold the id and, under the cloud
+   backend, the bucket answered that it doesn't either. A raiser only the bucket holds is judged by
+   its pushed log, and a bucket that can't be read refuses even with the flag.
 
 *Judged on read.* Responsibility and liveness are write-time facts, so the read rule stays moot's:
 the moot counts when its `written_by` stands at or above the raiser's place on its dispatcher chain,
 read from the copy's owner chain when the raiser is gone. The responsible session is always on that
-chain, so the read rule never rejects what the write check allowed.
+chain, and the session an accepted copy is read in counts as above its raiser whatever it is called
+now, so the read rule never rejects what the write check allowed. An accepted copy is also closed by
+the settlement of the session responsible for its raiser, read there and never written into the
+holder; once that session is gone the copy reads as open again.
 
 *Races.* Within a session, the lock serializes runs. Across sessions, `resolve`'s existing
 first-written order decides; each command re-judges after writing, a losing dismiss leaves an inert
@@ -486,8 +496,8 @@ re-check sees the marker or the listing sees the copy. Until the completion mark
 One function, `decisions::children::orphaned_open(holder)`, read only when the flag is set and
 cached per command, returns accepted open copies whose child is gone. The judge, `tick_hold`,
 `sweep_hold`, cleanup's `orphans` and `needed` all call it, and `bucket_keepers` judges a child in
-another prefix with one HEAD before a delete. Plain cleanup refuses such a holder; `--force` removes
-it, and a pin still refuses.
+another prefix by its session id before a delete, with one listing and a header read per candidate.
+Plain cleanup refuses such a holder; `--force` removes it, and a pin still refuses.
 
 *Carry-up.* A stopped holder with an accepted area and a responsible session other than itself is
 carried up by `koto session ensure`, its own terminal tick and anchor close, all through the same
@@ -811,8 +821,8 @@ start-copy is retried on S's next tick and by `koto session ensure`.
 **At release.** The facts walk records `holds_child_copies` without descending into the area. For a
 holder with the flag set, the judge, `tick_hold`, `sweep_hold`, cleanup's `orphans` and `needed` all
 call `orphaned_open`, and keep the holder while an accepted undecided copy's child is gone. Under the
-cloud backend, `bucket_keepers` judges a child in another prefix with one HEAD before the delete. A
-stopped holder whose area holds entries past its `koto/children-carried` mark, with a reachable
+cloud backend, `bucket_keepers` judges a child in another prefix by its session id before the
+delete, with one listing and a header read per candidate. A stopped holder whose area holds entries past its `koto/children-carried` mark, with a reachable
 responsible session, is kept by the carry-pending keeper until ensure, its own terminal tick or
 anchor close carries it up. `cleanup` without `--force` carries first and refuses if that fails.
 `--force` tries once and names what it couldn't carry. `deletable_keys` is unchanged, so the area
