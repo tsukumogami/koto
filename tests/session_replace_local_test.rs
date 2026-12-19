@@ -550,8 +550,7 @@ fn a_writer_waiting_on_the_old_lock_is_refused_by_session_id() {
     // another session id.
     let said = text(&wrote);
     assert!(
-        said.contains("was replaced while waiting for its lock")
-            || said.contains("session id"),
+        said.contains("was replaced while waiting for its lock") || said.contains("session id"),
         "{said}"
     );
     // Nothing reached the successor.
@@ -567,6 +566,28 @@ fn a_writer_waiting_on_the_old_lock_is_refused_by_session_id() {
 fn three_replaces_keep_every_decision_and_the_chain_lists_every_id() {
     let env = Env::new();
     env.init("n");
+    // An agent session's anchor holds n, so each cut has a holder.
+    let opened = env
+        .cmd()
+        .args([
+            "session",
+            "anchor",
+            "open",
+            "--harness-session",
+            "h1",
+            "--source",
+            "startup",
+        ])
+        .output()
+        .unwrap();
+    assert!(opened.status.success(), "{}", text(&opened));
+    let held = env
+        .cmd()
+        .args(["next", "n"])
+        .env("KOTO_ANCHOR", "anchor-h1")
+        .output()
+        .unwrap();
+    assert!(held.status.success(), "{}", text(&held));
     let mut ids = vec![env.id("n")];
     let mut decisions = Vec::new();
     for k in 1..=3 {
@@ -598,6 +619,25 @@ fn three_replaces_keep_every_decision_and_the_chain_lists_every_id() {
         listed_ids,
         ids.iter().map(String::as_str).collect::<Vec<_>>()
     );
+    // Each earlier member carries its holder and its from and until times,
+    // read from the header; the live session carries none of them.
+    for (i, m) in members.iter().enumerate().take(3) {
+        assert_eq!(
+            m["joined_by"],
+            if i == 0 {
+                json!(null)
+            } else {
+                json!("replace")
+            }
+        );
+        assert_eq!(m["held_by"], "anchor-h1", "{m:#}");
+        assert!(m["from"].as_str().is_some_and(|s| !s.is_empty()), "{m:#}");
+        assert!(m["until"].as_str().is_some_and(|s| !s.is_empty()), "{m:#}");
+    }
+    assert_eq!(members[3]["joined_by"], "replace");
+    for field in ["held_by", "from", "until"] {
+        assert!(members[3].get(field).is_none(), "{:#}", members[3]);
+    }
 
     // The header holds each earlier id with its times, in order; each
     // stretch starts where the one before it ended.
@@ -609,6 +649,9 @@ fn three_replaces_keep_every_decision_and_the_chain_lists_every_id() {
         assert!(a["from"].as_str().is_some_and(|s| !s.is_empty()), "{a:#}");
         assert!(a["until"].as_str().is_some_and(|s| !s.is_empty()), "{a:#}");
         assert!(a["replaced_by"].is_object(), "{a:#}");
+        assert_eq!(a["held_by"], "anchor-h1", "{a:#}");
+        assert_eq!(members[i]["from"], a["from"]);
+        assert_eq!(members[i]["until"], a["until"]);
         assert!(
             a["package"]
                 .as_str()
@@ -638,12 +681,27 @@ fn every_tie_refuses_at_once_and_nothing_is_written() {
     ]);
     // An open question n raised.
     env.ask("n", "m");
-    // A request leg pointer naming no usable request.
-    std::fs::write(
-        env.dir("n").join("request-leg.toml"),
-        "request_id = \"NOT VALID\"\nleg_name = \"x\"\n",
-    )
-    .unwrap();
+    // An open request n asked for and coordinates.
+    let created = env
+        .cmd()
+        .args([
+            "request",
+            "create",
+            "--requested-by",
+            "n",
+            "--coordinator-of-record",
+            "n",
+            "--role",
+            "review",
+            "--template",
+            env.template.to_str().unwrap(),
+            "--inputs",
+            "{}",
+        ])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{}", text(&created));
+    let request_id = String::from_utf8_lossy(&created.stdout).to_string();
     // A waiter: w waits on n.
     env.ok(&[
         "wait",
@@ -692,6 +750,15 @@ fn every_tie_refuses_at_once_and_nothing_is_written() {
             .iter()
             .any(|t| t["kind"] == "waiter" && t["session"] == "w"),
         "{v:#}"
+    );
+    assert!(
+        v["error"]["ties"].as_array().unwrap().iter().any(|t| {
+            t["kind"] == "request_leg"
+                && t["request"]
+                    .as_str()
+                    .is_some_and(|r| !r.is_empty() && request_id.contains(r))
+        }),
+        "{request_id}: {v:#}"
     );
     assert_eq!(env.snapshot(), before, "a refused replace wrote something");
 
@@ -897,7 +964,7 @@ fn a_kill_during_the_copy_leaves_the_source_and_one_after_the_seal_is_finished_b
     assert_eq!(v["swept"], 1, "{v:#}");
     assert_eq!(env.get("n", "notes/c"), "gamma");
 
-    for point in ["after-seal", "after-exchange"] {
+    for point in ["after-fence", "after-seal", "after-exchange"] {
         let env = Env::new();
         env.init("n");
         env.add("n", "notes/a", "alpha");
@@ -913,6 +980,12 @@ fn a_kill_during_the_copy_leaves_the_source_and_one_after_the_seal_is_finished_b
         assert_eq!(env.get("n", "notes/a"), "alpha");
         assert_eq!(env.header("n")["schema_version"], 1, "{point}");
         assert!(env.dir("n_r1").is_dir(), "{point}");
+        // The sealed source carries the packs marker whatever point the
+        // first run died at, so decision verbs on it are stopped.
+        assert!(
+            env.dir("n_r1").join("ctx/koto/packs/replaced").is_file(),
+            "{point}: the sealed source has no packs marker"
+        );
         let staged: Vec<_> = std::fs::read_dir(env.koto_home.join("sessions"))
             .unwrap()
             .flatten()

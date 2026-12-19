@@ -22,7 +22,8 @@
 //! 5. Take N's tick lock (waiting up to `--wait`), its state lock and its
 //!    manifest lock; under them check the log still holds exactly the cut's
 //!    bytes and the same session id, and seal it with a `replaced` fence.
-//!    The packs marker follows.
+//!    The packs marker follows, written by the finishing step so a re-run
+//!    after a kill between the fence and the marker writes it.
 //! 6. Swap the successor into N's directory with one exchange, so the name
 //!    is never empty; move the sealed source aside to `N_r<k>`; carry
 //!    entries recorded aimed at N since the cut; release the successor's
@@ -407,20 +408,9 @@ pub fn replace(
                 .stage("sealing")))
             }
         }
-        // The packs marker: decision verbs meet it through the listing
-        // they already make.
-        let marker = dir
-            .join("ctx")
-            .join(koto_session_reader::decisions::REPLACED_MARKER);
-        if let Some(parent) = marker.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if !marker.exists() {
-            if let Err(e) = write(&marker, b"{}", "sealing") {
-                return Ok(Err(e.sealed()));
-            }
-        }
-        fault("after-seal");
+        // finish_sealed writes the packs marker first, so a kill between
+        // the fence and the marker is repaired by the re-run.
+        fault("after-fence");
         Ok(finish_sealed(local, &staging, &attempt, ctx))
     });
     drop(locks);
@@ -670,6 +660,33 @@ fn finish_sealed(
     let is_successor = |dir: &Path| {
         header_of(&log_of(dir, target)).is_some_and(|h| h["session_id"] == attempt.sid.as_str())
     };
+
+    // The packs marker, in the sealed source wherever it is now: decision
+    // verbs meet it through the listing they already make. It travels with
+    // the directory, so writing it before any move covers every later step,
+    // and a re-run after a kill between the fence and the marker writes it.
+    let source_dir = if target == name {
+        [&at_target, &staged]
+            .into_iter()
+            .find(|d| d.is_dir() && !is_successor(d) && log_of(d, name).exists())
+            .cloned()
+    } else {
+        Some(base.join(name)).filter(|d| log_of(d, name).exists())
+    };
+    if let Some(dir) = source_dir {
+        let marker = dir
+            .join("ctx")
+            .join(koto_session_reader::decisions::REPLACED_MARKER);
+        if !marker.exists() {
+            if let Some(parent) = marker.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    io_failed("sealing", true, "the packs marker can't be written", e)
+                })?;
+            }
+            write(&marker, b"{}", "sealing").map_err(|e| e.sealed())?;
+        }
+    }
+    fault("after-seal");
 
     let mut sealed_at = name.to_string();
     if target == name {

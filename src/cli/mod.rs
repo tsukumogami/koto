@@ -1095,10 +1095,11 @@ pub enum SessionCommand {
     /// reports, and the bucket isn't asked.
     ///
     /// Text prints one line per member: its name, how it is joined to the
-    /// member before it (`supersede`, `continues`, or `-` for the oldest),
+    /// member before it (`supersede`, `continues`, `replace`, or `-` for the oldest),
     /// and `newest` on the last. `--json` prints `{"v", "store",
     /// "stretches"}`; each stretch has `complete`, `stop` and `members`
-    /// (`name`, `session_id`, `joined_by`, `newest`).
+    /// (`name`, `session_id`, `joined_by`, `newest`; a member read from the
+    /// header's absorbed list adds `held_by`, `from` and `until`).
     ///
     /// `complete` is true only when nothing can lie beyond the newest member.
     /// `stop` says why a stretch isn't known to be complete: `broken_hop`

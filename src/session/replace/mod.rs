@@ -17,7 +17,8 @@ use std::path::PathBuf;
 /// The test fault seam: under a debug build, set to a point name the run
 /// stops dead at that point with exit 86, as a kill would leave it. The
 /// points are `during-copy` (part of the successor written, nothing
-/// sealed), `after-seal` (the source sealed, nothing swapped) and
+/// sealed), `after-fence` (the fence appended, the packs marker not yet
+/// written), `after-seal` (the source sealed and marked, nothing swapped) and
 /// `after-exchange` (the successor at the name, the sealed source not yet
 /// moved aside).
 pub const FAULT_ENV: &str = "KOTO_TEST_REPLACE_FAULT";
