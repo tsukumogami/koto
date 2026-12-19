@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   Several hosts write one shared cloud bucket, and nothing in the bucket says
   which koto releases may write it. An older build keeps writing in the
@@ -10,13 +10,39 @@ problem: |
   honour a seal are refused before their first write. koto#669 asks for a
   minimum version recorded in the bucket, a refusal that names it, and a
   floor that only moves when someone raises it on purpose.
+decision: |
+  The floor is the highest of a set of empty root keys named
+  koto-floor.v1.<X.Y.Z>, and its LastModified is the raise time. A koto
+  process about to write the bucket reads the floor from a host memo
+  (cloud-floor.json) while it's younger than 300 seconds, and with one
+  listing otherwise. A CLI pre-check keyed on the store guard's verb
+  classification refuses a build below the floor with version_floor_unmet,
+  exit 3, before any local or bucket write. A gated bucket type that every
+  bucket write goes through checks it again as a backstop. An operator
+  moves the floor with koto session floor raise (idempotent, refusing a
+  version its own build doesn't meet) or lower (exempt from the floor, for
+  recovery), and show reports it. A shared helper, floor_effect, tells
+  session replace when a floor is in effect on the bucket's clock: 300
+  seconds plus a 180-second margin after the raise.
+rationale: |
+  No read the tick already makes is bucket-wide, so the floor can't ride
+  one. A memo with a fixed window keeps the pinned nine-request tick at nine
+  on a warm host and gives replace a stated staleness bound. Root key names
+  with no slash cost one listing, are invisible to older builds' root
+  listings, and let a raise be one create-only PUT with no compare-and-swap.
+  A pre-check alone would miss writes that start before any verb runs, and
+  a gate alone would refuse after local appends and actions, so the design
+  uses both, as the store guard does. Judging "in effect" on the bucket's
+  clock removes host skew. The floor can't refuse builds older than the
+  release that ships it, and it isn't signed. Both limits are stated, and
+  both match the rest of the bucket's trust model.
 ---
 
 # DESIGN: Bucket version floor
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
