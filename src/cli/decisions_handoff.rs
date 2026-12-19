@@ -517,7 +517,8 @@ fn run(
         || {
             let own = crate::decisions::read::read_session(backend, recorder);
             match same_act(&own, &act, sid, did, identity) {
-                Some(Earlier::Done(item, moot)) => Ok(Some((item, moot))),
+                // Boxed: the pair of bodies is too large to return inline.
+                Some(Earlier::Done(item, moot)) => Ok(Some(Box::new((item, moot)))),
                 // Another run's item, its moot never written: that run
                 // stopped between them. Running again writes the moot.
                 Some(Earlier::ItemOnly(item)) if repair_item.is_none() => Err(DecisionError::new(
@@ -536,7 +537,8 @@ fn run(
     .unwrap_or_else(|e| refuse(command, &e));
     let bodies = match written {
         Ok(bodies) => bodies,
-        Err((item, moot)) => {
+        Err(earlier) => {
+            let (item, moot) = *earlier;
             let (lost, overtaken) = standing(backend, &source, recorder, sid, &question, &moot);
             let standing = Standing {
                 lost_to: lost.as_ref(),
