@@ -212,7 +212,100 @@ id.
 
 ### Step 3: koto session replace works on cloud storage
 
-Replace in a bucket, in one workspace and with `--from` between two, with attempt records, the If-Match seal, the late carry, the `migrated.json` checks and release, refused below the version floor.
+**Goal**: Under the cloud backend, `koto session replace N` reads every
+part of N from the bucket, places the successor at its synthetic prefix P'
+under the same name with its log pending, seals N with one If-Match PUT on
+the log it read, writes the packs marker, carries late decision records,
+checks for an import, and releases the successor. A replace interrupted at
+any point finishes when it's run again on the same machine. The run reads
+the bucket's version floor last, before the seal, and refuses below it.
+Step 2 showed that the package, the ties and the refusals can be shared
+with the local verb. What's new here is placing the package in the bucket
+and arbitrating the seal there. A second host following the name is step 4.
+
+**Acceptance Criteria**:
+
+- [ ] Against an in-process fake bucket whose floor is in effect, replacing
+  a half-finished session prints `{"replaced": true, ...}` with the
+  successor's new id and `successor.place` naming P' (the first 16 hex
+  characters of the SHA-256 of the successor's id) and exits 0. The bucket
+  then holds N's log sealed with a `session_superseded` line carrying
+  `replaced: true`, `place`, `root`, `attempt` and `package`, plus
+  `<P>/N/ctx/koto/packs/replaced`, the successor's log at `<P'>/N/` with
+  `schema_version` 1 and a header naming `root` and the absorbed id, and
+  `koto-names/N/<P'>`. No attempt record is left. On the same host,
+  `koto next N` continues from the same state and every earlier key and
+  decision reads.
+- [ ] Every part is read from the bucket and hashed against the log's last
+  add and the package index, and never from this host's mirror. A key whose
+  bucket object is missing or whose hash differs refuses
+  `replace_unreadable` naming the key, with nothing sealed.
+- [ ] The run's first write is a create-only `<P>/N/replace/<sid>.json`
+  naming the machine, the cut and the options digest. Killed after that
+  record, during the copy, after the pending log, and after the seal (through
+  the test fault seam), running the same command again on the same machine
+  finishes and exits 0. A run killed after the seal reports `resumed: true`.
+  The fake bucket's request record shows the re-run PUTs only the parts
+  that were missing.
+- [ ] The seal is one PUT with If-Match on the ETag of the log the run read.
+  If the seal's response is lost, the run re-reads the log, finds its own
+  fence and finishes. If an event lands on N between the cut and the seal,
+  the seal is refused, and the run reports that nothing was sealed. A bucket
+  that answers 501 to the conditional PUT refuses, and nothing is written
+  unconditionally.
+- [ ] Two hosts (two temp `KOTO_HOME`s with different machine ids on one
+  fake bucket) replace N at once, and exactly one seal lands. At an equal
+  cut the loser exits 0 and names the winner in `winner`. At different cuts
+  it refuses `replace_source_sealed` naming the successor. Either way the
+  loser's place at its own P' is deleted.
+- [ ] Replace and `init --supersede` race on N both ways, and exactly one
+  commits. A supersede that loses reports `session_replaced`, and a replace
+  that loses refuses `replace_source_superseded`.
+- [ ] A `migrated.json`, a `continued-by` back-reference with no marker and
+  no fence, or a `.takeover-<N>` directory refuses `replace_source_migrated`
+  with `"import": "unfinished"` before anything is written. A
+  `migrated.json` that lands between the seal and the release (planted by
+  the fake bucket after the seal's PUT) makes the run append `seal_revoked`
+  naming its attempt with If-Match on the sealed ETag, delete its
+  successor, and refuse.
+- [ ] A decision record written into N's decision area after the cut and
+  before the seal is carried verbatim into the successor by the re-listing
+  after the packs marker.
+- [ ] `--as NEW` writes a create-only `<P>/NEW/replace-target.json` before
+  placing anything, puts the successor at `(P, NEW)` with no synthetic
+  prefix, and a claim held by another attempt refuses `replace_name_taken`.
+  `--from WORKSPACE_PATH` replaces N from that workspace's prefix and puts
+  the successor at `(cwd prefix, N)`, refusing `replace_name_taken` when a
+  session is already there. `--trust-template` takes the compiled template
+  from the bucket.
+- [ ] The run's last bucket read before the seal is the floor check
+  (`floor_effect`). A floor that is missing, below the first release that
+  reads a replace, not yet in effect, or unreadable refuses
+  `replace_floor_unmet` with N unsealed. Once the floor is raised and in
+  effect, running the command again resumes the same attempt.
+- [ ] Replace refuses `--offline` and `--allow-store-mismatch`.
+- [ ] A steady `koto next` tick on the successor at P' makes the same
+  requests in the same order as one on a session at its own prefix, and the
+  first tick after `koto init` still makes the pinned nine.
+- [ ] Every test sets `KOTO_HOME` and `KOTO_WORKFLOWS_DIR` to temp
+  directories and points at the fake bucket. No test touches a real bucket
+  or this host's koto home. `docs/reference/error-codes.md`, the cli guide,
+  and the `koto-user` and `koto-adhoc` skills describe the cloud verb and
+  `replace_floor_unmet`, and `cargo test --test doc_names` passes.
+
+**Check**: Run `cargo test --test session_replace_cloud_test` and see each
+scenario above pass against the fake bucket, with every home and workflows
+directory a temp one. Then run `cargo test --test session_replace_local_test`
+and `cargo test --test replace_readers_test` and see them still pass, and
+`cargo clippy --all-targets -- -D warnings` clean.
+
+**Dependencies**: Step 2
+
+**Files**: `src/session/replace/cloud.rs`, `src/session/replace/mod.rs`,
+`src/session/replace/package.rs`, `src/cli/session_replace.rs`,
+`src/cli/init_supersede.rs`, `src/session/cloud.rs`,
+`src/session/cloud_supersede.rs`, `docs/reference/error-codes.md`,
+`plugins/koto-skills/skills/koto-user/`, `plugins/koto-skills/skills/koto-adhoc/`
 
 ### Step 4: a second host follows a replaced name to the live session
 
