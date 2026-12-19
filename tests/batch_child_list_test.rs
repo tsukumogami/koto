@@ -959,3 +959,83 @@ fn a_collected_child_is_not_read_again() {
     assert_eq!(alpha["outcome"], "success", "{}", alpha);
     assert_eq!(alpha["result"]["status"], "success", "{}", alpha);
 }
+
+/// The batch parent of [`PARENT_TEMPLATE`], with its `children-complete`
+/// gate declared `overridable: false` and guarding the edge to `summarize`,
+/// so `koto next --to summarize` evaluates it before taking the edge.
+const GUARDED_PARENT_TEMPLATE: &str = r#"---
+name: batch-parent
+version: "1.0"
+initial_state: plan
+states:
+  plan:
+    accepts:
+      tasks:
+        type: tasks
+        required: true
+    gates:
+      done:
+        type: children-complete
+        overridable: false
+    materialize_children:
+      from_field: tasks
+      default_template: child.md
+    transitions:
+      - target: summarize
+        when:
+          gates.done.all_complete: true
+  summarize:
+    terminal: true
+---
+
+## plan
+
+Plan the batch.
+
+## summarize
+
+Summarize results.
+"#;
+
+/// The `--to` guard check reads the gate before that path takes any lock,
+/// and a refused `--to` leaves the log untouched. So with one child
+/// finished and two still running, a refused `--to` collects nothing: the
+/// parent's file is byte for byte as it was. The next advance collects.
+#[test]
+fn a_refused_directed_move_collects_nothing() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("child.md"), CHILD_TEMPLATE).unwrap();
+    let parent = tmp.path().join("parent.md");
+    std::fs::write(&parent, GUARDED_PARENT_TEMPLATE).unwrap();
+    let (ok, _, stderr) = run_koto(
+        tmp.path(),
+        &["init", "parent", "--template", parent.to_str().unwrap()],
+    );
+    assert!(ok, "parent init failed: {}", stderr);
+    let payload = tasks_json().to_string();
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent", "--with-data", &payload]);
+    assert!(ok, "batch submission failed: {}", stderr);
+    finish_child(tmp.path(), "parent.alpha", "done");
+
+    let parent_file = state_path(tmp.path(), "parent");
+    let before = std::fs::read(&parent_file).unwrap();
+    let (ok, _, _) = run_koto(tmp.path(), &["next", "parent", "--to", "summarize"]);
+    assert!(!ok, "--to past an unfinished batch is refused");
+    assert_eq!(
+        std::fs::read(&parent_file).unwrap(),
+        before,
+        "a refused --to left the parent's file as it was"
+    );
+    assert!(completions(tmp.path()).is_empty());
+
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert_eq!(
+        completions(tmp.path()),
+        vec![(
+            "alpha".to_string(),
+            Some(header_session_id(tmp.path(), "parent.alpha"))
+        )],
+        "the advance collected alpha"
+    );
+}

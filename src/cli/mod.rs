@@ -5492,8 +5492,9 @@ fn state_is_batch_scoped(compiled: &CompiledTemplate, state_name: &str, _events:
 ///
 /// This is the single source of truth for the outcome a child carries
 /// on its terminal tick: the same value flows into the child-log
-/// `RequestStoreResult` event, the parent's `ChildCompleted`, and the
-/// converge read (DESIGN-request-store-converge.md Decision 2). An
+/// `RequestStoreResult` event and the converge read; the parent's own
+/// `ChildCompleted` is built from the child's log when the parent collects
+/// it (`child_list::completion_for`) (DESIGN-request-store-converge.md Decision 2). An
 /// unknown final state (not in the compiled template) defaults to
 /// `Success`, matching the pre-feature projection.
 #[cfg(unix)]
@@ -5838,7 +5839,7 @@ fn finish_terminal_tick(
     held: Option<&crate::session::SessionLock>,
     // Prints the tick's answer through the output check, with the
     // retention reason that replaces the planned one when the removal
-    // couldn't be confirmed. Before a removal (step 6) the output check
+    // couldn't be confirmed. Before a removal (step 5) the output check
     // runs on its own first: the push of everything the tick wrote, and a
     // push the bucket didn't confirm exits 3 there, so the session is never
     // removed, nor its bucket copy deleted, while the bucket lacks its last
@@ -8067,7 +8068,9 @@ fn handle_next(
             crate::engine::advance::directed_target_guard_gates(current_template_state, target);
         if !guard_gates.is_empty() {
             // The children-complete evaluator reads the log as the tick found
-            // it: nothing has been appended yet on this path.
+            // it: nothing has been appended yet on this path. It collects
+            // nothing either: no lock is held yet, and a refused `--to` must
+            // leave the log as it was.
             let children_eval =
                 |gate: &crate::template::types::Gate| -> crate::gate::StructuredGateResult {
                     evaluate_children_complete(
@@ -8077,6 +8080,7 @@ fn handle_next(
                         &compiled,
                         current_state,
                         gate,
+                        false,
                     )
                 };
             let results = match tick_gates.evaluate(&guard_gates, &children_eval) {
@@ -9060,6 +9064,7 @@ fn handle_next(
                 &compiled_for_children,
                 &current_state_for_children,
                 gate,
+                true,
             )
         };
 
@@ -11381,6 +11386,12 @@ fn derive_superseded_branches(backend: &dyn SessionBackend, parent_name: &str) -
 ///
 /// Returns `Failed` when zero children match (no vacuous pass) or any child is
 /// not yet complete. Returns `Passed` when all children are complete.
+///
+/// `collect` says whether the evaluation may record the parent's own
+/// `child_completed` for finished children. The advance path passes `true`.
+/// The `--to` guard check passes `false`: it runs before that path takes any
+/// lock and promises a refused `--to` leaves the log untouched, so there the
+/// gate only reads the children's own logs.
 fn evaluate_children_complete(
     backend: &dyn SessionBackend,
     workflow_name: &str,
@@ -11388,6 +11399,7 @@ fn evaluate_children_complete(
     template: &CompiledTemplate,
     current_state: &str,
     gate: &crate::template::types::Gate,
+    collect: bool,
 ) -> crate::gate::StructuredGateResult {
     use crate::gate::{GateOutcome, StructuredGateResult};
 
@@ -11453,7 +11465,7 @@ fn evaluate_children_complete(
     let collected_log;
     let mut parent_events = parent_events;
     let mut reads = None;
-    if crate::cli::child_list::uses_child_list(parent_events) {
+    if collect && crate::cli::child_list::uses_child_list(parent_events) {
         if let Ok((_, fresh)) = backend.read_events(workflow_name) {
             fresh_log = fresh;
             parent_events = &fresh_log;
