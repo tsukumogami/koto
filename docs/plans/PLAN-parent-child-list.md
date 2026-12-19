@@ -199,7 +199,61 @@ can fail once under full-suite load).
 
 ### Step 4: session cleanup collects a finished child before removing it
 
-`koto session cleanup` on a registered, uncollected, finished child collects it into the parent first, and when the parent can't be written it warns and the parent later reports `child_missing` with `result_lost`.
+**Goal**: `koto session cleanup <child>` on a child its parent registered in
+the current epoch, finished but not yet collected, records the child's
+completion into the parent's log before it removes the child. It reads the
+parent's registrations, takes the parent's lock (`lock_state_file`, the same
+lock `child_list::register_unbatched` waits on), and appends the
+`ChildCompleted` that `child_list::collect` would have written, so the
+parent's next advance reports the child's result without opening a log that
+no longer exists. A child the parent already collected, a child still
+running, and a session no parent registered are removed as today. When the
+parent's log can't be written, cleanup still removes the child (a named
+removal goes ahead and reports what it broke), warns on stderr that the
+child's result wasn't collected, and the parent's next gate reports the task
+with `child_missing: true` and `result_lost: true` instead of `pending` with an
+empty state. The step chooses where the fact that the child finished survives
+its removal so the parent can tell `result_lost` from a child that never
+finished, and says so in the commit. As the design's gate table says, a
+`child_missing` task, `result_lost` or not, stays in `outstanding`, counts
+toward `needs_attention`, and is not respawned within the epoch; the agent
+resolves it with `retry_failed` or a rewind. A child registered outside a
+batch (task `child_list::unbatched_task`, made by `koto init --parent` or
+`koto session start --parent`) is collected the same way under its own
+registration; `child_list::registered_names` and `task_of_name` keep leaving
+it out of the task maps. The parent removing its own descendants (on its own
+removal or replacement) collects nothing.
+
+**Acceptance Criteria**:
+
+- [ ] With a three-task batch where `parent.alpha` has reached `done` and
+  the parent hasn't advanced since, `koto session cleanup parent.alpha`
+  leaves one `child_completed` for `alpha` in the parent's log, naming
+  alpha's registered `session_id`, appended before `parent.alpha` is
+  removed. The parent's next gate reports alpha as `success` with its
+  result, `beta` with its result once it finishes, and `gamma` running.
+- [ ] Cleanup of a running child, of a child already collected, and of a
+  session no parent registered writes nothing to any parent's log.
+- [ ] With the parent's state file read-only, `koto session cleanup` on a
+  finished, uncollected child still removes it, exits 0, and prints a
+  warning naming the parent. Once the parent can be written again, its gate
+  reports that task with `child_missing: true` and `result_lost: true`; the
+  task stays in `outstanding`, counts toward `needs_attention`, and isn't
+  respawned.
+- [ ] A finished child made with `koto init --parent` and cleaned up is
+  collected under its registration and doesn't appear as a batch task.
+
+**Check**: `cargo test --test batch_child_cleanup_test` and
+`cargo test --test batch_child_list_test` pass the new cleanup cases
+alongside steps 1 to 3. `cargo test` passes in full (the
+`workflows_surface::materialize` tests race on HOME in parallel and pass
+with `--test-threads=1`; `tests/pool_background.rs` and
+`session_pin_test::pinning_changes_no_hierarchy` have timing tests that can
+fail once under full-suite load).
+
+**Dependencies**: Step 3
+
+**Files**: `src/cli/session.rs`, `src/cli/child_list.rs`, `src/cli/batch.rs`, `tests/batch_child_cleanup_test.rs`, `tests/batch_child_list_test.rs`
 
 ### Step 5: rewind opens a new epoch and renames nothing
 
@@ -207,7 +261,7 @@ can fail once under full-suite load).
 
 ### Step 6: the sweep compares a child against the parent's registration
 
-The sweep that decides what a parent link names checks a child against the parent's registration instead of its name (the second half of koto#951).
+The sweep that decides what a parent link names checks a child against the parent's registration instead of its name (the second half of koto#951), and the orphan list a spawning tick reports reads registered names, so a suffixed child isn't listed as an orphan on the tick that spawns it.
 
 ### Step 7: an advance's reads are counted and a bucket-only child is read
 
