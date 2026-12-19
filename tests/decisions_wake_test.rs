@@ -86,6 +86,9 @@ struct Env {
     /// the koto root's own `sessions/`.
     sessions: PathBuf,
     sessions_base: bool,
+    /// How long a decision writer waits on a session's manifest lock, in
+    /// milliseconds, in place of koto's own limit.
+    lock_wait_ms: Option<&'static str>,
 }
 
 struct Out {
@@ -147,6 +150,7 @@ impl Env {
             root,
             sessions,
             sessions_base,
+            lock_wait_ms: None,
         }
     }
 
@@ -174,6 +178,9 @@ impl Env {
             cmd.env("KOTO_SESSIONS_BASE", &self.sessions);
         } else {
             cmd.env_remove("KOTO_SESSIONS_BASE");
+        }
+        if let Some(ms) = self.lock_wait_ms {
+            cmd.env("KOTO_TEST_DECISION_LOCK_WAIT_MS", ms);
         }
         cmd.args(args);
         cmd
@@ -863,7 +870,13 @@ fn the_wake_file_stays_bounded_across_two_thousand_answers() {
     // answer reads its own session's decisions to allocate an id.
     const ANSWERERS_PER_THREAD: usize = 5;
 
-    let env = Env::new();
+    // Every thread raises its questions in `asker`, so the threads contend
+    // on that session's manifest lock throughout. A loaded host can keep one
+    // writer waiting past koto's own limit while the lock changes hands
+    // normally. The wake file's size is what's tested here, so the wait is
+    // far longer than that.
+    let mut env = Env::new();
+    env.lock_wait_ms = Some("120000");
     env.init("asker", &[]);
     let answerers: Vec<Vec<String>> = (0..THREADS)
         .map(|t| {
