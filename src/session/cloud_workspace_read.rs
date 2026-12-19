@@ -187,7 +187,10 @@ impl WorkspaceReader {
 
     /// [`WorkspaceReader::open`] with the bucket given, for tests.
     #[doc(hidden)]
-    pub fn with_bucket(bucket: Box<Bucket>, workspace: WorkspaceId) -> anyhow::Result<Self> {
+    pub fn with_bucket(
+        bucket: impl Into<GatedBucket>,
+        workspace: WorkspaceId,
+    ) -> anyhow::Result<Self> {
         let scratch = tempfile::Builder::new()
             .prefix("koto-workspace-read-")
             .tempdir()

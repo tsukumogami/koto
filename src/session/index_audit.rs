@@ -28,8 +28,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::session::gated::GatedBucket;
 use s3::serde_types::ListBucketResult;
-use s3::Bucket;
 
 use crate::session::continues_bucket::is_workspace_prefix;
 use crate::session::name_index::{
@@ -324,12 +324,10 @@ pub fn listing_name(prefix: &str) -> String {
 /// then a capped read of the declaration and the audit record when listed.
 /// A listing that still fails is recorded in [`Walk::unanswered`] and the
 /// walk goes on. `Err` only when the listing client can't be built.
-pub fn walk(bucket: &Bucket) -> anyhow::Result<Walk> {
+pub fn walk(bucket: &GatedBucket) -> anyhow::Result<Walk> {
     use crate::session::remote_feed::LIST_ENCODING;
 
-    let mut query = bucket.extra_query.clone();
-    query.insert("encoding-type".to_string(), LIST_ENCODING.to_string());
-    let lister = bucket.with_extra_query(query)?;
+    let lister = bucket.with_list_encoding(LIST_ENCODING)?;
     let list = |prefix: &str, delimiter: Option<&str>| -> Result<Vec<ListBucketResult>, String> {
         let mut pages =
             crate::session::cloud::list_retrying(&lister, prefix.to_string(), delimiter)
@@ -411,7 +409,7 @@ pub fn walk(bucket: &Bucket) -> anyhow::Result<Walk> {
 /// The record at `key`, read with the capped GET when the listing showed it
 /// small enough, and parsed strictly by `parse`.
 fn read_record<T>(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     key: &str,
     listed: Option<Listed>,
     parse: fn(&[u8]) -> Option<T>,
