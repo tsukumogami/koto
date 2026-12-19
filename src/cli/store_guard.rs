@@ -572,6 +572,7 @@ mod tests {
     const WRITES_WITHOUT_FLAGS: &[&str] = &[
         "session cleanup",
         "session flush",
+        "session replace",
         "session resolve",
         "workspace prune",
     ];
