@@ -58,11 +58,12 @@
 #      not reach a child, `unset KOTO_AUTHORITY`, so no shell of the session
 #      and no worker or `claude -p` it launches carries the start's
 #      authority, `unset KOTO_WAKE_WATCHER` and `unset KOTO_WAKE_WATCHER_ON`,
-#      since the program wakes this session and not what it launches, and `:`, because each env file is one link of an
-#      `&&` chain and must end with status 0. When the file can't be written
-#      safely it returns the `KOTO_ANCHOR` export line as additionalContext
-#      instead, only for an anchor the open printed; a failure writing it
-#      leaves the file as it was;
+#      since the program wakes this session and not what it launches, and
+#      `:`, because each env file is one link of an `&&` chain and must end
+#      with status 0. When the file can't be written safely it returns the
+#      `KOTO_ANCHOR` export line as additionalContext instead, only for an
+#      anchor the open printed; a failure writing it leaves the file as it
+#      was;
 #   6. detaches a watcher for an anchor the open printed, unless it
 #      inherited a `KOTO_ANCHOR` or already has a key: on a startup or a
 #      resume that opened a successor, with an env file directory to read,

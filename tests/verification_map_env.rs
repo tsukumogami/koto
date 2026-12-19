@@ -6,9 +6,10 @@
 //! there would otherwise run against that run's store.
 //!
 //! It removes `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR`, `KOTO_AUTHORITY`,
-//! `KOTO_WAKE_WATCHER` and `KOTO_WAKE_WATCHER_ON` the same way. A session started through a workspace manager can export
-//! them, and a suite that inherits them reads the caller's anchor instead
-//! of its own fixture, so a test could write under the caller's real state.
+//! `KOTO_WAKE_WATCHER` and `KOTO_WAKE_WATCHER_ON` the same way. A session
+//! started through a workspace manager can export them, and a suite that
+//! inherits them reads the caller's anchor instead of its own fixture, so a
+//! test could write under the caller's real state.
 //!
 //! It also removes the calling session's identity and settings: every
 //! `HOST_SESSION_ENV` name (`CLAUDE_CODE_SESSION_ID`, `KOTO_WORKFLOWS_DIR`),

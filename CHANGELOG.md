@@ -152,10 +152,10 @@ to `0.9.x`).
   a `time` or `checks` item with none, unless the session's start recorded a
   program that wakes stopped sessions. They used to be recorded and read
   `no-signal`. Add a `signal` naming what will wake the session, or start the
-  session from a program that sets `KOTO_WAKE_WATCHER`. A template whose `wait:` has an `event` item with no `signal`
-  no longer compiles; its `time` and `checks` items still do, and are recorded
-  without a signal when no wake program is there. Waits already recorded read
-  as before.
+  session from a program that sets `KOTO_WAKE_WATCHER`. A template whose
+  `wait:` has an `event` item with no `signal` no longer compiles; its `time`
+  and `checks` items still do, and are recorded without a signal when no wake
+  program is there. Waits already recorded read as before.
 
 ### Added
 

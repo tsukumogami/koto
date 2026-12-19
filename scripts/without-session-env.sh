@@ -2,9 +2,10 @@
 # Runs a command with none of koto's session, anchor or authority variables
 # in its environment: KOTO_SESSIONS_BASE, every KOTO_SESSION_* variable,
 # KOTO_ANCHOR, KOTO_DISPATCHER_ANCHOR, KOTO_AUTHORITY, KOTO_WAKE_WATCHER and
-# KOTO_WAKE_WATCHER_ON. It also removes the calling session's identity and settings: CLAUDE_CODE_SESSION_ID,
-# KOTO_WORKFLOWS_DIR, KOTO_TICK_SESSION, KOTO_WORKFLOWS_HOST_SESSION and the
-# decider's KOTO_DECIDER, KOTO_DECIDER_API_KEY and KOTO_DECIDER_ENDPOINT.
+# KOTO_WAKE_WATCHER_ON. It also removes the calling session's identity and
+# settings: CLAUDE_CODE_SESSION_ID, KOTO_WORKFLOWS_DIR, KOTO_TICK_SESSION,
+# KOTO_WORKFLOWS_HOST_SESSION and the decider's KOTO_DECIDER,
+# KOTO_DECIDER_API_KEY and KOTO_DECIDER_ENDPOINT.
 # That is the environment hosted CI gives a suite.
 #
 # Every command in .claude/shirabe-extensions/verification-map.json runs
