@@ -1276,14 +1276,19 @@ pub enum SessionCommand {
     /// or, when the parent is gone, the nearest live session up the chain.
     /// Nothing is written under a gone parent. A session from which no
     /// session can be reached gets one line on stderr and nothing written;
-    /// `needed` keeps the path for it.
+    /// `needed` keeps the path for its open items, its owed copies and a
+    /// `.copies-unchecked` an earlier run left.
     ///
-    /// Every copy is marked first, put create-only, then cleared. The run
-    /// starts no write after 6 seconds (`RUN_DEADLINE`); what it didn't write
-    /// stays owed.
+    /// Every copy is spooled first, put create-only, then taken off the
+    /// spool. Before it reads any other session, the run leaves an empty
+    /// `.copies-unchecked` in the directory of each session that holds a
+    /// decision or whose decisions it can't list, and removes it once that
+    /// session's copies are all in place or spooled; `needed` keeps the path
+    /// while it is there. The run starts no put after 6 seconds
+    /// (`RUN_DEADLINE`); what it didn't write or check stays owed.
     /// Exits 0 when every copy it tried landed, 1 when something is still
     /// owed, couldn't be read, or the deadline stopped it, and 2 when PATH
-    /// or the sessions directory can't be read. A second run writes nothing.
+    /// or the sessions directory can't be read. A second run puts nothing.
     Ensure {
         /// The directory whose sessions to walk
         path: String,

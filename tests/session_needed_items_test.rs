@@ -1000,6 +1000,67 @@ fn ensure_exits_non_zero_when_the_receiving_store_refuses_the_write() {
     assert!(line.starts_with("needed (2 items): session cpw"), "{line}");
 }
 
+/// A session with nothing open, whose record has no copy: when `ensure`
+/// can't list the receiving session's area it can't tell the copy is
+/// missing, so it leaves the session marked unchecked and `needed` keeps
+/// the path, with or without `--owner-ended`. The next run lands the copy
+/// and the path is released.
+#[test]
+fn ensure_that_cannot_list_keeps_the_path_for_a_settled_decision() {
+    if nix_is_root() {
+        return;
+    }
+    let env = Env::new();
+    env.init("cp");
+    env.child("cp", "cpw");
+    let identity = env.raise("cpw", "q1", "session:cp");
+    env.finish("cpw");
+    env.dismiss(&identity, "cp");
+    assert_eq!(env.answer(&["--owner-ended"]).0, 0);
+
+    // Lose the copy, then make the area it belongs in unreadable.
+    let area = env.sessions().join("cp/ctx/koto/children");
+    let mut stack = vec![area.clone()];
+    let mut copies = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            if e.path().is_dir() {
+                stack.push(e.path());
+            } else {
+                copies.push(e.path());
+            }
+        }
+    }
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    std::fs::remove_file(&copies[0]).unwrap();
+    let chmod = |mode| {
+        std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod(0o000);
+    let out = env.ensure(&["--owner-ended"]);
+    chmod(0o700);
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    assert!(env.spooled("cpw").is_empty());
+    for flags in [&[][..], &["--owner-ended"]] {
+        assert_eq!(
+            env.answer(flags),
+            (
+                1,
+                "needed: session cpw has undecided owed copy .copies-unchecked for cp".to_string()
+            )
+        );
+    }
+
+    let out = env.ensure(&["--owner-ended"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(copies[0].exists());
+    assert_eq!(env.answer(&["--owner-ended"]).0, 0);
+    let before = env.store_hash();
+    let out = env.ensure(&["--owner-ended"]);
+    assert_eq!(out.json()["written"], serde_json::json!([]));
+    assert_eq!(env.store_hash(), before);
+}
+
 /// `koto decisions backfill-copies` writes the copy a session is missing,
 /// and nothing the second time.
 #[test]

@@ -605,13 +605,12 @@ fn a_store_that_fails_after_the_mark_leaves_the_mark() {
 }
 
 #[test]
-fn an_unreachable_store_exits_non_zero_and_writes_nothing() {
+fn an_unreachable_store_exits_non_zero_and_puts_nothing() {
     let t = Tree::new();
     t.anchor("parent", None);
-    t.anchor("child", Some("parent"));
+    let c_sid = t.anchor("child", Some("parent"));
     t.write("child", "raise").unwrap();
     forget_copies(&t, "parent");
-    let hash = store_hash(&t);
 
     let store = Counting {
         fail_lists: true,
@@ -621,17 +620,17 @@ fn an_unreachable_store_exits_non_zero_and_writes_nothing() {
     assert_eq!(ran.report.exit_code(), 1);
     assert_eq!(ran.report.failed.len(), 1);
     assert_eq!(store.puts(), 0);
-    assert_eq!(store_hash(&t), hash);
+    assert!(copies_in(&t, "parent").is_empty());
+    assert!(spool_entries(&t, &c_sid).is_empty());
 }
 
 #[test]
-fn a_clock_past_the_deadline_writes_nothing_and_exits_non_zero() {
+fn a_clock_past_the_deadline_puts_nothing_and_exits_non_zero() {
     let t = Tree::new();
     t.anchor("parent", None);
-    t.anchor("child", Some("parent"));
+    let c_sid = t.anchor("child", Some("parent"));
     t.write("child", "raise").unwrap();
     forget_copies(&t, "parent");
-    let hash = store_hash(&t);
 
     let store = Counting::new(&t.backend);
     let clock = Racing {
@@ -641,12 +640,209 @@ fn a_clock_past_the_deadline_writes_nothing_and_exits_non_zero() {
     assert!(ran.report.stopped);
     assert_eq!(ran.report.exit_code(), 1);
     assert_eq!(store.puts(), 0);
-    assert_eq!(store_hash(&t), hash);
+    assert!(copies_in(&t, "parent").is_empty());
+    assert!(spool_entries(&t, &c_sid).is_empty());
 }
 
 #[test]
 fn the_run_deadline_is_inside_the_teardown_budget() {
     assert!(RUN_DEADLINE < Duration::from_secs(10));
+}
+
+// ===== A run stopped before it checked a session =====
+
+/// A clock a test moves by hand.
+struct Stepped {
+    at: Cell<Instant>,
+}
+
+impl Stepped {
+    fn pass_the_deadline(&self) {
+        self.at.set(self.at.get() + RUN_DEADLINE);
+    }
+}
+
+impl Clock for Stepped {
+    fn now(&self) -> Instant {
+        self.at.get()
+    }
+}
+
+/// The tree's store, running `on_list` before each LIST answers.
+struct OnList<'b> {
+    inner: BackendStore<'b>,
+    on_list: &'b dyn Fn(),
+}
+
+impl CopyStore for OnList<'_> {
+    fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String> {
+        (self.on_list)();
+        self.inner.list_area(receiver, area)
+    }
+
+    fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+        self.inner.put(target, bytes)
+    }
+}
+
+/// `parent`, and `child` holding one settled decision recorded before
+/// copies existed: nothing open, nothing spooled, no copy.
+fn settled_and_uncopied() -> Tree {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    t.anchor("child", Some("parent"));
+    t.write("child", "settle").unwrap();
+    forget_copies(&t, "parent");
+    assert_eq!(kept(&t), Vec::<String>::new(), "nothing keeps it yet");
+    t
+}
+
+/// What `needed`'s item rule keeps the path for: the sessions named.
+/// `needed` exits 1 exactly when there is one.
+fn kept(t: &Tree) -> Vec<String> {
+    let names = vec!["child".to_string(), "parent".to_string()];
+    let names: Vec<String> = names
+        .into_iter()
+        .filter(|n| t.session_dir(n).exists())
+        .collect();
+    let (verdict, _) = items::judge_items(&t.backend, &names, &names, &[], &mut |s| {
+        items::responsible_name(&t.backend, s)
+    });
+    assert_eq!(verdict.unread, None);
+    verdict.kept.into_iter().map(|k| k.session).collect()
+}
+
+/// A later run with nothing in its way lands the copy and releases the path.
+fn a_clean_run_releases(t: &Tree) {
+    let store = Counting::new(&t.backend);
+    let ran = walk(t, &store, &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(store.puts(), 1);
+    assert_eq!(kept(t), Vec::<String>::new());
+
+    let hash = store_hash(t);
+    let store = Counting::new(&t.backend);
+    walk(t, &store, &["child", "parent"], &now());
+    assert_eq!(store.puts(), 0);
+    assert_eq!(store_hash(t), hash, "a second run changed the store");
+}
+
+#[test]
+fn a_failed_list_keeps_the_path_for_a_settled_decision() {
+    let t = settled_and_uncopied();
+    let store = Counting {
+        fail_lists: true,
+        ..Counting::new(&t.backend)
+    };
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert_eq!(ran.report.exit_code(), 1);
+    assert_eq!(kept(&t), ["child"]);
+    a_clean_run_releases(&t);
+}
+
+#[test]
+fn a_deadline_passed_before_the_visit_keeps_the_path_for_a_settled_decision() {
+    let t = settled_and_uncopied();
+    let clock = Racing {
+        at: Cell::new(Instant::now()),
+    };
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &clock);
+    assert!(ran.report.stopped);
+    assert!(ran.report.visited.is_empty());
+    assert_eq!(kept(&t), ["child"]);
+    a_clean_run_releases(&t);
+}
+
+#[test]
+fn a_deadline_passed_during_the_list_keeps_the_path_for_a_settled_decision() {
+    let t = settled_and_uncopied();
+    let clock = Stepped {
+        at: Cell::new(Instant::now()),
+    };
+    let store = OnList {
+        inner: BackendStore(&t.backend),
+        on_list: &|| clock.pass_the_deadline(),
+    };
+    let ran = walk(&t, &store, &["child", "parent"], &clock);
+    assert!(ran.report.stopped);
+    assert_eq!(ran.report.visited, ["child"]);
+    assert_eq!(kept(&t), ["child"]);
+    a_clean_run_releases(&t);
+}
+
+#[test]
+fn a_run_killed_during_the_list_keeps_the_path_for_a_settled_decision() {
+    let t = settled_and_uncopied();
+    let store = OnList {
+        inner: BackendStore(&t.backend),
+        on_list: &|| panic!("killed"),
+    };
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        walk(&t, &store, &["child", "parent"], &now())
+    }));
+    assert!(killed.is_err());
+    assert_eq!(kept(&t), ["child"]);
+    a_clean_run_releases(&t);
+}
+
+/// A record whose bytes don't read as a decision can't be copied, so the
+/// run says so and the path stays.
+#[test]
+fn a_record_that_cannot_be_read_keeps_the_path_and_is_reported() {
+    let t = settled_and_uncopied();
+    let dir = t.ctx("child").join("koto/decisions");
+    let record = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| is_decision_id(&p.file_name().unwrap().to_string_lossy()))
+        .unwrap();
+    std::fs::write(&record, b"{not json").unwrap();
+    let ran = walk(&t, &Counting::new(&t.backend), &["child", "parent"], &now());
+    assert_eq!(ran.report.failed.len(), 1, "{:?}", ran.report);
+    assert_eq!(ran.report.exit_code(), 1);
+    assert_eq!(kept(&t), ["child"]);
+}
+
+/// The parent goes after a run that never got to check the child: the
+/// child's mark stays, though there is no session left to copy to.
+#[test]
+fn a_mark_an_earlier_run_left_outlives_the_parent() {
+    let t = settled_and_uncopied();
+    let store = Counting {
+        fail_lists: true,
+        ..Counting::new(&t.backend)
+    };
+    walk(&t, &store, &["child", "parent"], &now());
+    t.remove("parent");
+    let ran = walk(&t, &Counting::new(&t.backend), &["child"], &now());
+    assert_eq!(ran.report.unreached, ["child"]);
+    assert_eq!(kept(&t), ["child"]);
+}
+
+/// With the parent already gone at the first run, the child is reported and
+/// left with no mark.
+#[test]
+fn an_unreached_child_with_only_settled_decisions_gets_no_mark() {
+    let t = settled_and_uncopied();
+    t.remove("parent");
+    let ran = walk(&t, &Counting::new(&t.backend), &["child"], &now());
+    assert_eq!(ran.report.unreached, ["child"]);
+    assert!(!unchecked::is_marked(t.local(), "child").unwrap());
+}
+
+/// A session no one dispatched has no copies to land, so a mark left on it
+/// goes.
+#[test]
+fn a_session_that_reports_to_no_one_keeps_no_mark() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    t.write("parent", "settle").unwrap();
+    assert!(unchecked::mark(t.local(), "parent").unwrap());
+    let ran = walk(&t, &Counting::new(&t.backend), &["parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert!(!unchecked::is_marked(t.local(), "parent").unwrap());
 }
 
 // ===== Scale =====

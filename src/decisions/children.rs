@@ -52,6 +52,7 @@ use crate::session::{Backend, SessionBackend};
 
 pub mod read;
 pub mod spool;
+pub(crate) mod unchecked;
 
 #[cfg(test)]
 pub(crate) mod tests;

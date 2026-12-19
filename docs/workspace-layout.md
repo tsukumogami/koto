@@ -31,6 +31,7 @@ of authority for this document).
 │   │   ├── run-journal.json                   # derived (run journal cache: run id, last driver)
 │   │   ├── claim.lock                         # derived (request-store sidecar)
 │   │   ├── .continued-by-owed                 # derived (a successor pointer still to write, see below)
+│   │   ├── .copies-unchecked                  # AUTHORITATIVE (decision copies not checked yet, see below)
 │   │   └── ctx/koto/continued-by/<prefix>/<successor>  # AUTHORITATIVE (successor pointer, see below)
 │   ├── .continued-by-since                    # AUTHORITATIVE (successor stamp, see below)
 │   ├── .migration-conflicts/                  # AUTHORITATIVE state (see below)
@@ -154,6 +155,16 @@ successor's next tick tries again. It is derived and safe to delete:
 without it a failed pointer is never retried, and the chain reads as it
 would with the pointer deleted.
 
+`<session dir>/.copies-unchecked` is an empty file, mode 0600, that
+`koto session ensure` leaves in a session holding decisions until it has
+checked that each one's copy is in its receiving session or spooled under
+`~/.koto/fleet/owed-copies/`. A run that stopped early leaves it, `koto
+session needed` keeps the path for it, and the next run that finishes
+removes it. If no session up the chain can be reached by then, no run
+removes it, and the path stays until a person forces the removal. Don't
+delete it by hand: without it the path can be removed while a settled
+decision has no copy.
+
 `sessions/.migration-conflicts/` is session state too, not a cache: it
 holds sessions the layout migration could not place because their name
 was already taken at the flat level. They are whole sessions with their
@@ -204,7 +215,8 @@ change in any release:
   `koto context get` or `koto context exists` read made outside the
   session's own tick, kept on this host;
 - finished records, `<sessions dir>/.finished/<name>.json`;
-- the owed mark, `<session dir>/.continued-by-owed`.
+- the owed mark, `<session dir>/.continued-by-owed`;
+- the unchecked mark, `<session dir>/.copies-unchecked`.
 
 ## Authoritative state: `~/.koto/requests/`
 

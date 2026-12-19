@@ -11,6 +11,9 @@
 //!   exact scan by reading the other sessions;
 //! - a copy still owed from `S` (`fleet/owed-copies/<S's session id>/`
 //!   holds a file, the directory the record-time writer spools into);
+//! - the mark `koto session ensure` leaves in `S` until it has checked that
+//!   each of `S`'s records has its copy ([`unchecked`]): a run that stopped
+//!   before that can't say which copies are missing;
 //! - an accepted open copy in `S`'s reserved area (`ctx/koto/children/`),
 //!   whether or not its child is still there. A copy that fails the
 //!   membership check keeps nothing.
@@ -25,16 +28,16 @@
 //! be held until a person forced it.
 //!
 //! Every read is local and made at most once per call: each session's
-//! decision areas, its spool listing, its reserved area, and each
-//! responsible session's entries. A debug build prints one stderr line per
-//! read under `KOTO_TEST_NEEDED_READ_PROBE`, which the read-once tests
-//! count. Nothing is written.
+//! decision areas, its spool listing, its unchecked mark, its reserved
+//! area, and each responsible session's entries. A debug build prints one
+//! stderr line per read under `KOTO_TEST_NEEDED_READ_PROBE`, which the
+//! read-once tests count. Nothing is written.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::decisions::body::{DecisionBody, Recipient};
-use crate::decisions::children::{self, spool};
+use crate::decisions::children::{self, spool, unchecked};
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::Entry;
 use crate::decisions::route::{self, Responsible, StoreReads};
@@ -51,10 +54,11 @@ pub const READ_PROBE_ENV: &str = "KOTO_TEST_NEEDED_READ_PROBE";
 pub struct Kept {
     /// The session under the path the item belongs to.
     pub session: String,
-    /// `question`, `need`, or `owed copy` for a spooled copy whose record
-    /// can't be read.
+    /// `question`, `need`, or `owed copy` for a spooled copy of any other
+    /// record and for copies not checked yet.
     pub what: &'static str,
-    /// `<raiser's session id>/<decision id>`, or the spool file's name.
+    /// `<raiser's session id>/<decision id>`, the spool file's name, or
+    /// [`unchecked::MARK`].
     pub identity: String,
 }
 
@@ -224,6 +228,7 @@ pub fn judge_items(
     // (identity, what, the raiser whose store holds the question).
     let mut candidates: BTreeMap<String, Vec<(String, &'static str, String)>> = BTreeMap::new();
     let mut owed_copies: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    let mut unchecked_copies: BTreeSet<String> = BTreeSet::new();
     // Accepted open copies, already judged by the reader.
     let mut copy_items: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
 
@@ -254,6 +259,13 @@ pub fn judge_items(
                 owed_copies.insert(s.clone(), (sid, ids));
             }
             Ok(_) => {}
+            Err(why) => unread(&mut verdict, why),
+        }
+        match unchecked::is_marked(local_of(backend), s) {
+            Ok(true) => {
+                unchecked_copies.insert(s.clone());
+            }
+            Ok(false) => {}
             Err(why) => unread(&mut verdict, why),
         }
         probe("children", s);
@@ -345,6 +357,7 @@ pub fn judge_items(
     for s in under {
         let has_any = candidates.get(s).is_some_and(|c| !c.is_empty())
             || owed_copies.contains_key(s)
+            || unchecked_copies.contains(s)
             || copy_items.get(s).is_some_and(|c| !c.is_empty());
         if has_any {
             responsibles.insert(s.clone(), responsible(s));
@@ -437,6 +450,13 @@ pub fn judge_items(
                     });
                 }
             }
+        }
+        if unchecked_copies.contains(s) {
+            verdict.kept.push(Kept {
+                session: s.clone(),
+                what: "owed copy",
+                identity: unchecked::MARK.to_string(),
+            });
         }
     }
     (verdict, responsibles)

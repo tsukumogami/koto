@@ -17,20 +17,27 @@
 //! re-aimed through [`children::Target::reaimed`], which checks the new
 //! receiver's name and prefix again. A session from which no session up
 //! the chain can be reached is handed to [`on_unreached`], which writes
-//! nothing, and `needed` keeps the path for it.
+//! nothing; `needed` keeps the path for its open items, its owed copies and
+//! an unchecked mark an earlier run left.
 //!
 //! Every write is marked first (a spool under
 //! `<koto root>/fleet/owed-copies/<session id>/`), then put create-only, then
-//! cleared, so a run stopped anywhere leaves the copy owed rather than lost.
+//! cleared. Which copies are missing isn't known before the LIST, so ahead
+//! of any read of another session the run marks every session that holds a
+//! copied record as unchecked ([`unchecked`]), and clears that once the
+//! session's missing copies are spooled or found in place. So a run stopped
+//! anywhere leaves something `needed` keeps the path for.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::decisions::body::DecisionBody;
-use crate::decisions::children::{self, spool, Prepared, Put, Receiving, Reception, Target, AREA};
+use crate::decisions::children::{
+    self, spool, unchecked, Prepared, Put, Receiving, Reception, Target, AREA,
+};
 use crate::decisions::is_decision_id;
 use crate::decisions::route::Place;
-use crate::decisions::store::{self, key_path};
+use crate::decisions::store::{self, key_path, Found};
 use crate::session::fleet::{is_workspace_prefix, FleetBucket};
 use crate::session::local::LocalBackend;
 use crate::session::needed::items::Enumeration;
@@ -176,8 +183,7 @@ pub struct Report {
     pub written: Vec<String>,
     /// What is still owed: the session, the key and why.
     pub owed: Vec<(String, String, String)>,
-    /// What couldn't be read or prepared: the session and why. Nothing was
-    /// written for it.
+    /// What couldn't be read, prepared or marked: the session and why.
     pub failed: Vec<(String, String)>,
     /// The sessions handed to [`on_unreached`].
     pub unreached: Vec<String>,
@@ -187,8 +193,7 @@ pub struct Report {
 
 impl Report {
     /// Whether everything the run tried landed: the command's exit 0. An
-    /// unreached session doesn't count against it; `needed` keeps the path
-    /// for it.
+    /// unreached session doesn't count against it ([`on_unreached`]).
     pub fn landed(&self) -> bool {
         self.owed.is_empty() && self.failed.is_empty() && !self.stopped
     }
@@ -217,7 +222,7 @@ impl Report {
         if self.stopped {
             eprintln!(
                 "koto: {command}: the run stopped at its {} s deadline; what it didn't write \
-                 stays owed",
+                 or check stays owed",
                 RUN_DEADLINE.as_secs()
             );
         }
@@ -272,7 +277,9 @@ pub(crate) trait Step {
 
 /// Hand `child`, from which no session up its chain can be reached, to
 /// the person deciding the teardown: one line on stderr naming it and the
-/// sessions climbed through. It writes nothing; `needed` keeps the path.
+/// sessions climbed through. It writes nothing; `needed` keeps the path for
+/// the child's open items, its owed copies and an unchecked mark an earlier
+/// run left.
 pub fn on_unreached(child: &str, climbed: &[String]) {
     let through = if climbed.is_empty() {
         "none".to_string()
@@ -289,6 +296,10 @@ pub fn on_unreached(child: &str, climbed: &[String]) {
 /// first, until the deadline passes. A session from which no session up its
 /// chain can be reached is handed to `unreached` instead, once, and visited
 /// by no step.
+///
+/// Every session holding a copied record is marked unchecked first, with
+/// local reads only and whatever the deadline says, so one the run never
+/// gets to still keeps the path.
 pub(crate) fn run(
     backend: &Backend,
     store: &dyn CopyStore,
@@ -305,7 +316,8 @@ pub(crate) fn run(
         owner_ended,
         report: Report::default(),
     };
-    let visits = order(backend, enumeration, &mut cx.report, unreached);
+    let fresh = mark_unchecked(backend, &enumeration.sessions, &mut cx.report);
+    let visits = order(backend, enumeration, &fresh, &mut cx.report, unreached);
     for visit in &visits {
         if deadline.passed() {
             cx.report.stopped = true;
@@ -360,12 +372,47 @@ pub(crate) fn backfill_copies(
     )
 }
 
+/// Mark each of `sessions` that holds a copied record, or whose records
+/// can't be listed, as unchecked. Returns the ones this run marked, leaving
+/// out those an earlier run had.
+fn mark_unchecked(backend: &Backend, sessions: &[String], report: &mut Report) -> BTreeSet<String> {
+    let mut fresh = BTreeSet::new();
+    for s in sessions {
+        let listing = store::list_with(backend, s, false);
+        if listing.problem.is_none() && !listing.found.iter().any(is_copied) {
+            continue;
+        }
+        match unchecked::mark(local_of(backend), s) {
+            Ok(true) => {
+                fresh.insert(s.clone());
+            }
+            Ok(false) => {}
+            Err(e) => report.failed.push((s.clone(), e)),
+        }
+    }
+    fresh
+}
+
+/// Clear `session`'s unchecked mark, reporting one that won't go.
+fn clear_unchecked(backend: &Backend, session: &str, report: &mut Report) {
+    if let Err(e) = unchecked::clear(local_of(backend), session) {
+        report.failed.push((session.to_string(), e));
+    }
+}
+
 /// The sessions to visit, children first. A session's depth is how many
 /// of the sessions above it, from its receiving session up, are in the set;
 /// deeper sessions go first, then by name.
+///
+/// A session with nothing to land loses its unchecked mark here. One whose
+/// chain is gone loses it only when this run made it (`fresh`): a mark an
+/// earlier run left may mean its copies were never checked while there was
+/// a session to copy them to, so it stays, and only a person's force or a
+/// session that adopts the child releases the path.
 fn order(
     backend: &Backend,
     enumeration: &Enumeration,
+    fresh: &BTreeSet<String>,
     report: &mut Report,
     unreached: &mut dyn FnMut(&str, &[String]),
 ) -> Vec<Visit> {
@@ -380,12 +427,18 @@ fn order(
             // A session that reports to no one (nothing to climb) has no
             // copies to land; only a child whose chain is gone, and that
             // holds a record a copy would carry, is handed on.
-            Ok(Reception::Unplaced) => {}
-            Ok(Reception::Unreached { climbed }) if climbed.is_empty() => {}
-            Ok(Reception::Unreached { .. }) if !holds_copies(backend, s) => {}
+            Ok(Reception::Unplaced) => clear_unchecked(backend, s, report),
+            Ok(Reception::Unreached { climbed }) if climbed.is_empty() => {
+                clear_unchecked(backend, s, report);
+            }
             Ok(Reception::Unreached { climbed }) => {
-                unreached(s, &climbed);
-                report.unreached.push(s.clone());
+                if fresh.contains(s) {
+                    clear_unchecked(backend, s, report);
+                }
+                if holds_copies(backend, s) {
+                    unreached(s, &climbed);
+                    report.unreached.push(s.clone());
+                }
             }
             // A receiver whose header records another store isn't written:
             // the copy would land in a store that isn't its own. The session
@@ -434,19 +487,24 @@ fn receiver_mismatch(backend: &Backend, receiver: &Place) -> Option<String> {
 
 /// Whether `session` owes a copy or holds a record in an area that is
 /// copied: what an unreached child would have had copied. A session that
-/// can't be read counts as holding one, so it is reported. This is the
-/// writer's side of `needed`'s rule for a child with no reachable session:
-/// `needed` keeps the path for the same owed copies and copied records.
+/// can't be read counts as holding one, so it is reported. This is wider
+/// than what `needed` keeps the path for: an owed copy, an open item or an
+/// unchecked mark an earlier run left keeps it, a settled record with no
+/// copy doesn't by itself.
 fn holds_copies(backend: &Backend, session: &str) -> bool {
     match children::session_id_of(backend, session) {
         Ok(sid) if !spool::list(local_of(backend), &sid).is_empty() => return true,
         Ok(_) => {}
         Err(_) => return true,
     }
-    store::list(backend, session).found.iter().any(|found| {
-        children::area_of_root(&children::area_root(&found.area)).is_some()
-            && is_decision_id(&found.name)
-    })
+    store::list(backend, session).found.iter().any(is_copied)
+}
+
+/// Whether `found` is a record the record-time writer copies: a decision id
+/// in an area that is copied.
+fn is_copied(found: &Found) -> bool {
+    children::area_of_root(&children::area_root(&found.area)).is_some()
+        && is_decision_id(&found.name)
 }
 
 // ===== The default steps =====
@@ -483,7 +541,10 @@ impl Step for RetryOwed {
 /// copy there and none owed, the copy the record-time writer builds,
 /// marked under the session's lock and put once the lock is released. It
 /// covers records written before copies existed, and records written while
-/// no session was responsible.
+/// no session was responsible. The session's unchecked mark goes once each
+/// of its records has its copy there or spooled, and stays when the LIST or
+/// the lock failed, the deadline passed, or a record couldn't be read or
+/// spooled.
 ///
 /// A writer that puts a record's copy between the LIST and the put leaves
 /// two copies of one record, the second at its hash-suffixed key: the
@@ -509,9 +570,14 @@ impl Step for WriteMissing {
                 return;
             }
         };
-        let marked = match store::under_lock_repaired(backend, s, || mark_missing(cx, visit, &held))
-        {
-            Ok(marked) => marked,
+        let locked = store::under_lock_repaired(backend, s, || mark_missing(cx, visit, &held));
+        let marked = match locked {
+            Ok((marked, all)) => {
+                if all {
+                    clear_unchecked(backend, s, &mut cx.report);
+                }
+                marked
+            }
             Err(e) => {
                 cx.report.failed.push((s.to_string(), e.message));
                 return;
@@ -530,31 +596,49 @@ impl Step for WriteMissing {
 
 /// Mark the copy of each of the visit's records that `held` and the spool
 /// lack: build it as the record-time writer does, then spool them all
-/// before any is put. Run under the session's lock. Returns what it marked.
-fn mark_missing(cx: &mut Cx<'_>, visit: &Visit, held: &BTreeSet<String>) -> Vec<Prepared> {
+/// before any is put. Run under the session's lock. Returns what it marked,
+/// and whether every copied record now has its copy held or spooled; what
+/// stopped one that hasn't is in the report.
+fn mark_missing(cx: &mut Cx<'_>, visit: &Visit, held: &BTreeSet<String>) -> (Vec<Prepared>, bool) {
     let backend = cx.backend;
     let s = visit.session.as_str();
     let owed: BTreeSet<String> = spool::list(local_of(backend), &visit.session_id)
         .into_iter()
         .collect();
     let listing = store::list(backend, s);
+    let mut all = true;
+    if let Some(problem) = &listing.problem {
+        all = false;
+        cx.report.failed.push((
+            s.to_string(),
+            format!("its decisions can't be listed: {problem}"),
+        ));
+    }
     let mut built = Vec::new();
     for found in &listing.found {
-        let copied_area = children::area_of_root(&children::area_root(&found.area)).is_some();
-        if !copied_area
-            || !is_decision_id(&found.name)
-            || held.contains(&found.name)
-            || owed.contains(&found.name)
-        {
+        if !is_copied(found) || held.contains(&found.name) || owed.contains(&found.name) {
             continue;
         }
-        let Some(Ok(bytes)) = &found.bytes else {
-            continue;
+        let read = match &found.bytes {
+            Some(Ok(bytes)) => serde_json::from_slice::<DecisionBody>(bytes)
+                .map(|body| (body, bytes))
+                .map_err(|e| e.to_string()),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err("its bytes weren't read".to_string()),
         };
-        let Ok(body) = serde_json::from_slice::<DecisionBody>(bytes) else {
-            continue;
+        let (body, bytes) = match read {
+            Ok(read) => read,
+            Err(e) => {
+                all = false;
+                cx.report.failed.push((
+                    s.to_string(),
+                    format!("record {} can't be read to copy it: {e}", found.name),
+                ));
+                continue;
+            }
         };
         if cx.deadline.passed() {
+            all = false;
             cx.report.stopped = true;
             break;
         }
@@ -568,7 +652,10 @@ fn mark_missing(cx: &mut Cx<'_>, visit: &Visit, held: &BTreeSet<String>) -> Vec<
             &visit.receiving,
         ) {
             Ok(p) => built.push(p),
-            Err(e) => cx.report.failed.push(refused(s, &found.name, e)),
+            Err(e) => {
+                all = false;
+                cx.report.failed.push(refused(s, &found.name, e));
+            }
         }
     }
     let spooled = children::spool_all_prepared(backend, s, &built);
@@ -577,12 +664,13 @@ fn mark_missing(cx: &mut Cx<'_>, visit: &Visit, held: &BTreeSet<String>) -> Vec<
         match spooled {
             Ok(()) => marked.push(prepared),
             Err(e) => {
+                all = false;
                 let record = prepared.target.key().rsplit('/').next().unwrap_or_default();
                 cx.report.failed.push(refused(s, record, e));
             }
         }
     }
-    marked
+    (marked, all)
 }
 
 /// A copy the step couldn't mark, as a failure line for `session`.
