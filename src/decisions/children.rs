@@ -57,9 +57,9 @@ pub mod spool;
 mod tests;
 
 pub use read::{
-    child_gone, enumerate, enumerate_in, mark_gone, original_in, read_copy, read_copy_in,
-    source_for, Accepted, BucketSource, Carried, Conflict, Copies, CopyKey, CopySource, Filters,
-    Item, LocalSource, MayBeMissing, PointerRead, Refusal, Refused, Standing,
+    enumerate, enumerate_in, original_in, read_copy, read_copy_in, source_for, Accepted,
+    BucketSource, Carried, Conflict, Copies, CopyKey, CopySource, Filters, Item, LocalSource,
+    MayBeMissing, PointerRead, Refusal, Refused, Standing,
 };
 
 /// The reserved area's root, under the receiving session's `ctx/`.
