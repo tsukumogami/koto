@@ -332,6 +332,7 @@ pub fn handle_start(
         template_source_file: None,
         origin: None,
         execution_dir: None,
+        // Set from the child's registration, just before it is created.
         session_id: String::new(),
         intent: None,
         template_name,

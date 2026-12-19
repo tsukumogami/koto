@@ -1346,7 +1346,7 @@ fn build_orphan_candidates(
         let mut out: Vec<OrphanCandidate> = crate::cli::child_list::registered_children(events)
             .into_iter()
             .filter_map(|c| {
-                let short = if c.task_name == crate::cli::child_list::unbatched_task(&c.name) {
+                let short = if crate::cli::child_list::is_unbatched(&c) {
                     c.name.strip_prefix(&child_prefix)?.to_string()
                 } else {
                     c.task_name.clone()
@@ -2839,8 +2839,8 @@ pub fn build_children_complete_output_with(
     let epoch_boundary = last_rewind_seq(events);
     let mut event_snapshots: HashMap<String, (TerminalOutcome, String, String)> = HashMap::new();
     // Walking-skeleton converge read: the auto-promoted result copy
-    // carried on the parent's own `ChildCompleted.result`, keyed by
-    // composed child name (`<parent>.<task>`) so it inlines into the
+    // carried on the parent's own `ChildCompleted.result`, keyed by the
+    // child's name as its record states it, so it inlines into the
     // matching gate entry without opening the child's log
     // (DESIGN-request-store-converge.md Decision 3 / 4). Latest event
     // per child wins, mirroring `event_snapshots`.

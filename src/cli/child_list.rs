@@ -100,19 +100,29 @@ pub fn registered_ids(events: &[Event]) -> HashMap<String, String> {
         .collect()
 }
 
-/// The registered name of each task in the current epoch, or an empty map
-/// when the log doesn't use the child list.
+/// The registered name of each batch task in the current epoch, or an empty
+/// map when the log doesn't use the child list.
+///
+/// A child registered outside a batch ([`unbatched_task`]) runs no task, so
+/// it isn't here: callers that map names to tasks never see its pseudo-task,
+/// and fall back to the child's name as they did before it was registered.
 pub fn registered_names(events: &[Event]) -> HashMap<String, String> {
     if !uses_child_list(events) {
         return HashMap::new();
     }
     registered_children(events)
         .into_iter()
+        .filter(|c| !is_unbatched(c))
         .map(|c| (c.task_name, c.name))
         .collect()
 }
 
-/// The task each registered name of the current epoch belongs to: the
+/// Whether `child` was registered outside a batch, under [`unbatched_task`].
+pub fn is_unbatched(child: &RegisteredChild) -> bool {
+    child.task_name == unbatched_task(&child.name)
+}
+
+/// The batch task each registered name of the current epoch belongs to: the
 /// inverse of [`registered_names`].
 pub fn task_of_name(events: &[Event]) -> HashMap<String, String> {
     registered_names(events)
@@ -567,8 +577,9 @@ pub enum Backfill {
 /// Runs only when the parent's log holds no registration and no marker and
 /// its current epoch shows spawned children. It then lists the store once
 /// and registers each session whose header names this parent and whose
-/// `parent_session_id`, when present, is the parent's own id. The registrations carry each child's own header id.
-/// One `child_list_begun` marker follows, so the listing never runs again.
+/// `parent_session_id`, when present, is the parent's own id. The
+/// registrations carry each child's own header id. One `child_list_begun`
+/// marker follows, so the listing never runs again.
 ///
 /// The caller holds the parent's batch lock.
 pub fn backfill_if_needed(
@@ -679,6 +690,30 @@ mod tests {
                 rationale: None,
             },
         )
+    }
+
+    /// A child registered outside a batch is a registered child but runs no
+    /// task: the task maps leave its pseudo-task out, so a name-to-task
+    /// lookup falls back to the child's name.
+    #[test]
+    fn a_child_registered_outside_a_batch_is_in_no_task_map() {
+        let unbatched = ev(
+            2,
+            EventPayload::ChildRegistered(ChildRegistered {
+                session_id: "id-x".to_string(),
+                name: "p.extra".to_string(),
+                task_name: unbatched_task("p.extra"),
+                epoch: 0,
+            }),
+        );
+        let events = vec![reg(1, "a", "id-a", 0), unbatched];
+        assert_eq!(registered_children(&events).len(), 2);
+        let names = registered_names(&events);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names["a"], "p.a");
+        let tasks = task_of_name(&events);
+        assert_eq!(tasks.get("p.a").map(String::as_str), Some("a"));
+        assert!(!tasks.contains_key("p.extra"));
     }
 
     #[test]

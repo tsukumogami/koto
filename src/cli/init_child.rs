@@ -906,6 +906,7 @@ fn init_child_core(
         // base canonicalizes to the same form a later caller computes.
         origin: None,
         execution_dir,
+        // Set from `session_id` below, once the child is about to be written.
         session_id: String::new(),
         intent: None,
         template_name: if cached.compiled.name.is_empty() {
