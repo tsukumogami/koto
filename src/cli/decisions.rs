@@ -877,7 +877,24 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             .get("recipient")
             .and_then(serde_json::Value::as_str)
         {
-            ring_addressee(backend, &crate::decisions::body::Recipient::parse(r));
+            let recipient = crate::decisions::body::Recipient::parse(r);
+            ring_addressee(backend, &recipient);
+            // A question naming a session waits on it: record that in the
+            // path index, best effort, so `needed` keeps the recipient's
+            // path while the question is open.
+            if let crate::decisions::body::Recipient::Session(to)
+            | crate::decisions::body::Recipient::Anchor(to) = &recipient
+            {
+                crate::session::path_index::record_waits(
+                    backend.local_base_dir(),
+                    &crate::session::path_index::Wait {
+                        raiser: name.to_string(),
+                        raiser_id: written.session.id.clone(),
+                        decision: written.id.clone(),
+                        recipient: to.clone(),
+                    },
+                );
+            }
         }
     }
 

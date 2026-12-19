@@ -431,6 +431,11 @@ pub struct Accepted {
     /// The sha256 of the object's bytes, in hex.
     pub sha256: String,
     pub carried: Option<Carried>,
+    /// Whether the deciding session is gone from this host's store (no
+    /// session of that name with the decider's session id and prefix), as
+    /// [`child_gone`] reads it. Set by the reads that take a backend
+    /// ([`enumerate_in`], [`read_copy_in`]); `false` from a bare source.
+    pub child_gone: bool,
 }
 
 /// Why a copy wasn't accepted.
@@ -536,6 +541,7 @@ fn check(
         bundle,
         record,
         carried,
+        child_gone: false,
     })
 }
 
@@ -557,7 +563,9 @@ pub fn read_copy(source: &dyn CopySource, key: &str) -> Result<Accepted, Refusal
 /// [`read_copy`] in `receiver`'s reserved area under `backend`.
 pub fn read_copy_in(backend: &Backend, receiver: &str, key: &str) -> Result<Accepted, Refusal> {
     let source = source_for(backend, receiver).map_err(Refusal::Unread)?;
-    read_copy(source.as_ref(), key)
+    let mut copy = read_copy(source.as_ref(), key)?;
+    copy.child_gone = child_gone(backend, &copy.bundle);
+    Ok(copy)
 }
 
 // ===== The enumeration =====
@@ -760,7 +768,22 @@ pub fn enumerate_in(
         own: crate::decisions::read::read_session(backend, receiver),
         host: backend,
     };
-    enumerate(source.as_ref(), child, &standing)
+    let mut copies = enumerate(source.as_ref(), child, &standing)?;
+    mark_gone(backend, &mut copies);
+    Ok(copies)
+}
+
+/// Set [`Accepted::child_gone`] on every accepted and conflicting copy in
+/// `copies`, as `backend`'s store reads it now.
+pub fn mark_gone(backend: &Backend, copies: &mut Copies) {
+    for item in &mut copies.accepted {
+        item.copy.child_gone = child_gone(backend, &item.copy.bundle);
+    }
+    for conflict in &mut copies.conflicting {
+        for copy in &mut conflict.copies {
+            copy.child_gone = child_gone(backend, &copy.bundle);
+        }
+    }
 }
 
 /// Why [`find_copy`] found no copy to use.
@@ -1042,22 +1065,33 @@ pub fn is_person_answer(body: &DecisionBody) -> bool {
     body.kind == "answer" && questions::person_handle(body).is_some()
 }
 
+/// Whether the session that decided `bundle`'s record is gone from this
+/// host's store: no session of its name, or one whose session id or prefix
+/// isn't the decider's. [`original_in`] reads the original only when this
+/// is false.
+pub fn child_gone(backend: &Backend, bundle: &Bundle) -> bool {
+    let local = local_of(backend);
+    let name = &bundle.decider.name;
+    if !is_session_name(name) || !local.exists(name) {
+        return true;
+    }
+    match super::session_id_of(backend, name) {
+        Ok(sid) if sid == bundle.decider.session_id => {}
+        _ => return true,
+    }
+    hex_prefix(backend, &Place::new("", name.clone())).as_deref()
+        != Some(bundle.decider.prefix.as_str())
+}
+
 /// The record's original in its deciding session's store on this host,
 /// while that session exists with the decider's session id and prefix: its
 /// stored bytes, or `None` once it is gone (the copy is shown instead).
 pub fn original_in(backend: &Backend, bundle: &Bundle) -> Option<String> {
+    if child_gone(backend, bundle) {
+        return None;
+    }
     let local = local_of(backend);
     let name = &bundle.decider.name;
-    if !is_session_name(name) || !local.exists(name) {
-        return None;
-    }
-    let sid = super::session_id_of(backend, name).ok()?;
-    if sid != bundle.decider.session_id {
-        return None;
-    }
-    if hex_prefix(backend, &Place::new("", name.clone()))? != bundle.decider.prefix {
-        return None;
-    }
     let area = area_of_root(&bundle.record.area)?;
     let path = key_path(&local.ctx_path(name), &area.key(&bundle.record.id));
     let bytes = read_bounded(&path, MAX_BODY_BYTES as u64).ok()?;
