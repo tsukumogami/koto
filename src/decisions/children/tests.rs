@@ -581,6 +581,85 @@ fn a_failed_commit_leaves_a_spool_the_next_command_discards() {
 }
 
 #[test]
+fn a_crash_after_the_event_leaves_a_record_repair_republishes_and_its_spool() {
+    // The commit embeds the record in an event; a crash before the publish
+    // leaves the event, the spool and no key. The next command's repair
+    // publishes the record from the event, and the spool, whose bytes match
+    // it, is then put.
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let local = LocalBackend::with_base_dir(t.local().base_dir().to_path_buf());
+    let mut commit = |b: &DecisionBody| -> Result<(), DecisionError> {
+        local
+            .append_event(
+                "child",
+                &EventPayload::GateOverrideRecorded {
+                    state: "a".into(),
+                    gate: "g".into(),
+                    rationale: "r".into(),
+                    override_applied: json!({}),
+                    actual_output: json!({}),
+                    timestamp: "2026-12-04T10:00:00.000Z".into(),
+                    decision: Some(serde_json::to_value(b).unwrap()),
+                },
+                "2026-12-04T10:00:00.000Z",
+            )
+            .unwrap();
+        Ok(())
+    };
+    let written = store::write_in_with(
+        &t.backend,
+        "child",
+        &Area::Decisions,
+        |id| {
+            let mut b = body("child", id, "gate-pass", "x");
+            b.outcome = "passed".into();
+            b.session.id = c_sid.clone();
+            b.subject = [
+                ("workflow".to_string(), json!("child")),
+                ("state".to_string(), json!("a")),
+                ("gate".to_string(), json!("g")),
+            ]
+            .into();
+            Ok(b)
+        },
+        &mut commit,
+    )
+    .unwrap();
+    let record = key_path(&t.ctx("child"), &Area::Decisions.key(&written.id));
+    let copy = t.copy_path("parent", "child", &c_sid, &written.id);
+    let copy_bytes = std::fs::read(&copy).unwrap();
+
+    // Put the tree back to where a crash after the event leaves it.
+    std::fs::remove_file(&record).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    let target = Target::copy(
+        Place::new("", "parent"),
+        &t.holder("child", &c_sid),
+        &c_sid,
+        &written.id,
+    )
+    .unwrap();
+    spool::write(t.local(), &c_sid, &target, &copy_bytes).unwrap();
+
+    let next = t.write("child", "settle").unwrap();
+    assert_ne!(next.id, written.id, "the repaired id is not reused");
+    assert!(record.exists(), "repair republished the record");
+    let bundle = read_bundle(&copy);
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        copy_bytes,
+        "the spooled bytes"
+    );
+    assert_eq!(
+        bundle.record.body.as_bytes(),
+        std::fs::read(&record).unwrap().as_slice()
+    );
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+}
+
+#[test]
 fn a_committed_record_whose_copy_was_never_put_is_retried() {
     // A crash after the publish and before the put leaves a committed
     // record and its spool: the next command puts the spooled bytes.

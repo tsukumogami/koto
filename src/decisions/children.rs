@@ -979,7 +979,7 @@ pub(crate) fn session_id_of(backend: &Backend, session: &str) -> Result<String, 
         .map_err(|e| format!("'{session}' can't be read: {e:#}"))
 }
 
-/// Whether `decider_session`'s record holds exactly the bytes `bundle`
+/// Whether `session`'s record holds exactly the bytes `bundle`
 /// copied: the record a spooled copy was written for, committed.
 fn record_matches(local: &LocalBackend, session: &str, bundle: &Bundle) -> bool {
     let Some(area) = area_of_root(&bundle.record.area) else {
@@ -993,7 +993,12 @@ fn record_matches(local: &LocalBackend, session: &str, bundle: &Bundle) -> bool 
 /// Retry `session`'s spooled copies, under its lock and after repair:
 /// a spool whose record was committed with its bytes is put (to the
 /// position's current receiving session, when that changed) and removed;
-/// one whose record never committed is discarded. Returns what is still
+/// one whose record never committed is discarded, and so is one whose id
+/// a later record committed with other bytes: that spool came from a
+/// failed attempt, and the record now at the id was written with its own
+/// copy. A spool that can't be read stays owed rather than being deleted,
+/// so nothing is put from, or silently dropped with, a tampered file.
+/// Returns what is still
 /// owed: for each, the key and why it is.
 pub(crate) fn retry_spooled(
     backend: &Backend,

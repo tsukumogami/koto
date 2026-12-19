@@ -361,7 +361,11 @@ pub fn write_carrying(
 /// built and checked against its caps before anything is written, spooled
 /// and synced, then the commit step (the event append) runs, then the
 /// record is published, and once the lock is released the copy is put and
-/// its spool removed. A crash at any point after the spool leaves the copy
+/// its spool removed. The put runs outside the lock because it writes into
+/// another session's tree, possibly over the network, and holding this
+/// session's lock across that would stall every writer here on the
+/// parent's store; the spool is what makes the put safe to defer. A crash
+/// at any point after the spool leaves the copy
 /// owed, and the next write retries it, under the lock and after repair. A
 /// record that needs a copy while an earlier one is still owed is refused.
 fn write_area(
