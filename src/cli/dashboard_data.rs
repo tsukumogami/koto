@@ -300,6 +300,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
         }
@@ -1208,6 +1210,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -1587,6 +1591,7 @@ mod tests {
             state_etag: "e".to_string(),
             machine: Some("bad\u{1B}machine".to_string()),
             sources: Vec::new(),
+            root: None,
         };
         let row = RemoteRow {
             workspace: WS_A.to_string(),
@@ -1731,6 +1736,7 @@ mod tests {
                 state_etag: "e".to_string(),
                 machine: Some("machine-a".to_string()),
                 sources: Vec::new(),
+                root: None,
             })),
             receded_by_source: false,
         }

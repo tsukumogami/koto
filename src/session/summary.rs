@@ -83,6 +83,21 @@ pub struct SessionSummary {
     pub state_etag: String,
     pub machine: Option<String>,
     pub sources: Vec<SummarySource>,
+    /// The place of the session `koto session replace` first replaced,
+    /// copied from the header, when this session is a replace's successor:
+    /// its prefix is then a synthetic one, and readers group the session
+    /// under the root's workspace prefix instead. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<SummaryRoot>,
+}
+
+/// A replace's root, as a summary carries it: the workspace prefix and
+/// name the replaced session lived at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryRoot {
+    pub prefix: String,
+    pub name: String,
 }
 
 /// Cut `s` to at most `cap` bytes on a character boundary.
@@ -148,6 +163,10 @@ impl SessionSummary {
             state_etag: cap(state_etag.to_string(), TEXT_FIELD_CAP),
             machine: row.machine.map(|s| cap(s, MACHINE_CAP)),
             sources: Vec::new(),
+            root: header.root.as_ref().map(|r| SummaryRoot {
+                prefix: cap(r.prefix.clone(), TEXT_FIELD_CAP),
+                name: cap(r.name.clone(), TEXT_FIELD_CAP),
+            }),
         })
     }
 
@@ -229,6 +248,7 @@ mod tests {
             state_etag: "e".into(),
             machine: Some("machine-a".into()),
             sources: Vec::new(),
+            root: None,
         }
     }
 

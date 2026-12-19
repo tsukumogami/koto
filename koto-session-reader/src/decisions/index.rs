@@ -104,6 +104,10 @@ pub struct Maps {
     pub lifecycle: BTreeMap<(String, String), Vec<DecisionBody>>,
     /// Each fenced session's `decisions_through`, by session name (R37).
     pub cutoffs: BTreeMap<String, Option<String>>,
+    /// Every absorbed session id and who holds it now, under the claim
+    /// rules ([`super::claims::resolve`]), so a lookup of an old id needs
+    /// no full scan. Empty until the index builder sets it.
+    pub claims: BTreeMap<String, super::claims::IdClaim>,
 }
 
 impl Maps {
@@ -144,7 +148,14 @@ impl Maps {
             readdresses,
             lifecycle,
             cutoffs,
+            claims: BTreeMap::new(),
         }
+    }
+
+    /// These maps with the absorbed-id `claims` the builder resolved.
+    pub fn with_claims(mut self, claims: BTreeMap<String, super::claims::IdClaim>) -> Self {
+        self.claims = claims;
+        self
     }
 }
 
@@ -229,17 +240,38 @@ pub trait QuestionIndex {
             }
             _ => self.need_all(),
         }
-        self.maps()
+        let maps = self.maps();
+        let mut out: Vec<&str> = maps
             .sessions
             .iter()
-            .filter(|(_, entries)| {
-                entries.iter().any(|e| {
-                    matches!(e, Entry::Decision(b)
-                        if b.session.id == body.session.id && b.id == body.id)
+            .filter_map(|(name, entries)| {
+                let held = entries.iter().find_map(|e| match e {
+                    Entry::Decision(b) if b.session.id == body.session.id && b.id == body.id => {
+                        Some(b)
+                    }
+                    _ => None,
+                })?;
+                // A record another session made, aimed at an id the holder
+                // absorbed, is a copy a replace filed under the holder's
+                // `koto/copies/<recorder id>/`: it stands for its recorder's
+                // own record.
+                let copied = name != &held.session.name
+                    && held.target.as_ref().is_some_and(|t| {
+                        matches!(
+                            maps.claims.get(&t.id),
+                            Some(super::claims::IdClaim::Held(h)) if h == name
+                        )
+                    });
+                Some(if copied {
+                    held.session.name.as_str()
+                } else {
+                    name.as_str()
                 })
             })
-            .map(|(name, _)| name.as_str())
-            .collect()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Every `passed` pass-up aimed at decision `id` of the session whose

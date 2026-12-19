@@ -227,6 +227,7 @@ impl SessionBackend for LocalBackend {
         let dir = self.base_dir.join(id);
         if dir.exists() {
             crate::telemetry::before_session_removal(&dir);
+            crate::session::id_check::forget_id(&dir.join(state_file_name(id)));
             fs::remove_dir_all(&dir)?;
         }
         Ok(())
@@ -372,12 +373,16 @@ impl SessionBackend for LocalBackend {
 
     fn read_events(&self, id: &str) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {
         let path = self.base_dir.join(id).join(state_file_name(id));
-        persistence::read_events(&path)
+        let read = persistence::read_events(&path)?;
+        note_id_read(&path, &read.0);
+        Ok(read)
     }
 
     fn read_header(&self, id: &str) -> anyhow::Result<StateFileHeader> {
         let path = self.base_dir.join(id).join(state_file_name(id));
-        persistence::read_header(&path)
+        let header = persistence::read_header(&path)?;
+        note_id_read(&path, &header);
+        Ok(header)
     }
 
     fn init_state_file(
@@ -462,6 +467,10 @@ impl SessionBackend for LocalBackend {
 
         match atomic_create_rename(&tmp_path, &target) {
             Ok(()) => {
+                // This process made the session, so the id it writes to
+                // under this name is the new one, whatever an earlier
+                // session of the name it read and removed carried.
+                crate::session::id_check::created_id(&target, &header.session_id);
                 // The lock every tick of the session holds shared, created
                 // empty now so a tick never has to add it to the session's
                 // directory. Only after the state file landed: an init that
@@ -1042,6 +1051,8 @@ impl LocalBackend {
         // creates the ctx directory it lives in), then the key's lock, the
         // content file and the manifest entry.
         self.with_manifest_lock(session, || {
+            // A replace in between leaves another session's log here.
+            crate::session::id_check::check_id_log(session, &self.state_path(session))?;
             // Parent dirs for hierarchical keys.
             if let Some(parent) = content_path.parent() {
                 fs::create_dir_all(parent)
@@ -1144,6 +1155,7 @@ impl ContextStore for LocalBackend {
         // The manifest lock first, as every context write takes it, then
         // the content file, the per-key lock file and the manifest entry.
         self.with_manifest_lock(session, || {
+            crate::session::id_check::check_id_log(session, &self.state_path(session))?;
             if content_path.exists() {
                 fs::remove_file(&content_path).with_context(|| {
                     format!("failed to remove content file: {}", content_path.display())
@@ -1307,6 +1319,12 @@ impl ManifestLock {
             file: None,
         }
     }
+}
+
+/// Record `header`'s session id as the one this process first read of the
+/// log at `path` (`crate::session::id_check`). Only the first read counts.
+fn note_id_read(path: &Path, header: &StateFileHeader) {
+    crate::session::id_check::note_id(path, &header.session_id);
 }
 
 /// Derive a repo-id from a working directory path.
@@ -1861,6 +1879,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -1905,6 +1925,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -2503,6 +2525,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -2613,6 +2637,8 @@ mod tests {
                     agent_config: None,
                     kind: None,
                     holds_recorded: None,
+                    absorbed: Vec::new(),
+                    root: None,
                     root_session_id: None,
                     parent_session_id: None,
                     respawn_generation: None,
@@ -3143,6 +3169,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -3324,6 +3352,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,

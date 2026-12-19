@@ -1192,6 +1192,10 @@ mod tests {
             actor: Default::default(),
             at: "2026-01-01T00:00:00Z".to_string(),
             replaced: false,
+            place: None,
+            root: None,
+            attempt: None,
+            package: None,
         };
         crate::engine::persistence::append_supersede_fence(
             &path,
@@ -1230,6 +1234,10 @@ mod tests {
             actor: Default::default(),
             at: "2026-01-01T00:00:00Z".to_string(),
             replaced: true,
+            place: None,
+            root: None,
+            attempt: None,
+            package: None,
         };
         crate::engine::persistence::append_supersede_fence(
             &path,

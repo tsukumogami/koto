@@ -105,6 +105,8 @@ pub enum Join {
     Supersede,
     /// It continues the one before it, which recorded no supersede.
     Continues,
+    /// It absorbed the one before it in a replace, which its header lists.
+    Replace,
 }
 
 impl Join {
@@ -113,6 +115,7 @@ impl Join {
         match self {
             Join::Supersede => "supersede",
             Join::Continues => "continues",
+            Join::Replace => "replace",
         }
     }
 }
@@ -158,11 +161,15 @@ pub fn holder_chain<N: AsRef<str>>(
             chain.unread.push(name.to_string());
             continue;
         }
+        let absorbed;
         let start = match src.header(name, &budget) {
-            Ok(Some(header)) => Seen {
-                id: non_empty(header.session_id),
-                created_at: header.created_at,
-            },
+            Ok(Some(header)) => {
+                absorbed = header.absorbed;
+                Seen {
+                    id: non_empty(header.session_id),
+                    created_at: header.created_at,
+                }
+            }
             Ok(None) => {
                 unknown.push(name.to_string());
                 taken.insert(name.to_string());
@@ -174,7 +181,14 @@ pub fn holder_chain<N: AsRef<str>>(
             }
             Err(e) => return Err(e),
         };
-        let stretch = walk(src, name, start, &taken, &opts.limits, &budget);
+        let mut stretch = walk(src, name, start, &taken, &opts.limits, &budget);
+        // A replaced session's successor carries the sessions it absorbed
+        // in its header, oldest first: they come before it, whether or not
+        // they still exist. Only the stretch's first member can have
+        // absorbed anything the walk didn't reach.
+        if stretch.members.first().is_some_and(|m| m.name == name) {
+            prepend_absorbed(&mut stretch, &absorbed);
+        }
         taken.extend(stretch.members.iter().map(|m| m.name.clone()));
         chain.stretches.push(stretch);
     }
@@ -182,6 +196,42 @@ pub fn holder_chain<N: AsRef<str>>(
         return Err(ReadError::UnknownName(unknown));
     }
     Ok(chain)
+}
+
+/// Put the sessions `absorbed` lists before `stretch`'s first member,
+/// each joined to the one after it by a replace. An absorbed session
+/// usually has the successor's own name, so entries are told apart by id:
+/// one whose id is already in the stretch, or that has none, is left out.
+/// None of them is read: an absorbed session may be long gone.
+fn prepend_absorbed(stretch: &mut Stretch, absorbed: &[crate::engine::types::AbsorbedSession]) {
+    let mut seen: HashSet<String> = stretch
+        .members
+        .iter()
+        .filter_map(|m| m.session_id.clone())
+        .collect();
+    let mut earlier: Vec<Member> = Vec::new();
+    for a in absorbed {
+        if !is_session_name(&a.name)
+            || a.session_id.is_empty()
+            || !seen.insert(a.session_id.clone())
+        {
+            continue;
+        }
+        earlier.push(Member {
+            name: a.name.clone(),
+            session_id: non_empty(a.session_id.clone()),
+            joined_by: earlier.last().map(|_| Join::Replace),
+            newest: false,
+        });
+    }
+    if earlier.is_empty() {
+        return;
+    }
+    if let Some(first) = stretch.members.first_mut() {
+        first.joined_by = Some(Join::Replace);
+    }
+    earlier.append(&mut stretch.members);
+    stretch.members = earlier;
 }
 
 fn non_empty(id: String) -> Option<String> {

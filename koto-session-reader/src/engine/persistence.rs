@@ -12,7 +12,8 @@ use serde::de::DeserializeOwned;
 
 use crate::engine::errors::EngineError;
 use crate::engine::types::{
-    Event, EventPayload, MachineState, StateFileHeader, SupersedeActor, CURRENT_SCHEMA_VERSION,
+    Event, EventPayload, MachineState, SessionPlace, StateFileHeader, SupersedeActor,
+    CURRENT_SCHEMA_VERSION,
 };
 
 /// What a log's first line must be able to tell the reader.
@@ -63,9 +64,24 @@ pub struct SupersedeFence {
     /// True when `by` replaced the session rather than continuing it: the
     /// same close cancelled it. False on a plain supersede fence.
     pub replaced: bool,
+    /// Where the successor lives, on a fence `koto session replace` wrote.
+    pub place: Option<SessionPlace>,
+    /// Where the name was first created, on a replace fence.
+    pub root: Option<SessionPlace>,
+    /// The replace attempt that wrote the fence.
+    pub attempt: Option<String>,
+    /// The SHA-256 of the package index the successor was built from.
+    pub package: Option<String>,
 }
 
 impl SupersedeFence {
+    /// Whether this is the seal `koto session replace` writes: a
+    /// `replaced` fence that names the successor's place. A `replaced` fence
+    /// with no place is the older restart close, which carried nothing.
+    pub fn is_replace_seal(&self) -> bool {
+        self.replaced && self.place.is_some()
+    }
+
     /// The fence `payload` carries, if it is one.
     pub fn from_payload(payload: &EventPayload) -> Option<Self> {
         match payload {
@@ -75,12 +91,20 @@ impl SupersedeFence {
                 actor,
                 at,
                 replaced,
+                place,
+                root,
+                attempt,
+                package,
             } => Some(SupersedeFence {
                 by: by.clone(),
                 by_session_id: by_session_id.clone(),
                 actor: actor.clone(),
                 at: at.clone(),
                 replaced: *replaced,
+                place: place.clone(),
+                root: root.clone(),
+                attempt: attempt.clone(),
+                package: package.clone(),
             }),
             _ => None,
         }
@@ -94,6 +118,10 @@ impl SupersedeFence {
             actor: self.actor.clone(),
             at: self.at.clone(),
             replaced: self.replaced,
+            place: self.place.clone(),
+            root: self.root.clone(),
+            attempt: self.attempt.clone(),
+            package: self.package.clone(),
         }
     }
 }
@@ -1559,6 +1587,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
         }

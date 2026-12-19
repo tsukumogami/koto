@@ -1096,7 +1096,7 @@ fn standing_from_bytes(
     };
     let (status, stopped_at) = status_of(&events, terminal.contains(&state));
     match status {
-        SessionStatus::Terminal | SessionStatus::Cancelled => {
+        SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced => {
             match stopped_at
                 .as_deref()
                 .and_then(crate::engine::wake::parse_rfc3339_millis)

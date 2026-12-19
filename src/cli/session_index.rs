@@ -163,10 +163,19 @@ fn walk_bucket(command: &str, bucket: &GatedBucket) -> Walk {
     });
     println!(
         "walked {} workspace prefixes, {} sessions, {} index entries",
-        walk.prefixes.len(),
+        walk.workspace_prefixes().len(),
         walk.states.len(),
         walk.entries.len()
     );
+    if !walk.places.is_empty() {
+        println!(
+            "{} prefixes are places of replaced sessions, counted under their root's prefix:",
+            walk.places.len()
+        );
+        for (place, root) in &walk.places {
+            println!("  {} (root {})", shown(place), shown(root));
+        }
+    }
     if !walk.skipped.is_empty() {
         println!(
             "skipped {} keys that fail the name or prefix rules:",
@@ -361,7 +370,7 @@ fn audit(command: &str, bucket: &GatedBucket, prune: bool, revoke: bool, yes: bo
     }
     println!(
         "prefixes {}, sessions {}, entries written {}, entries pruned {}, stale entries {}, keys skipped {}",
-        walk.prefixes.len(),
+        walk.workspace_prefixes().len(),
         walk.states.len(),
         written,
         pruned,
