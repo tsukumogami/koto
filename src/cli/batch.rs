@@ -811,13 +811,27 @@ pub fn run_batch_scheduler(
     // A parent that was already running a batch when the child list
     // shipped registers the children it has before this tick registers
     // any new one, so none it already has drops out of its list
-    // (DESIGN-parent-child-list.md). `handle_next` has normally done this
-    // under the batch lock already; then the log is on the list and this
-    // reads nothing.
+    // (DESIGN-parent-child-list.md). `handle_next` does this under the
+    // batch lock when the tick starts in a batch state. A tick that only
+    // reached this state during its advance holds no lock, so the backfill
+    // takes it here; it is never taken when `handle_next` already holds it,
+    // because then the backfill has run and the log is on the list.
     let backfilled_events;
-    let events: &[Event] = if crate::cli::child_list::uses_child_list(events) {
+    let events: &[Event] = if !crate::cli::child_list::backfill_needed(events) {
         events
     } else {
+        let _lock = match backend.lock_state_file(parent_name) {
+            Ok(guard) => guard,
+            Err(e) => {
+                return Ok(SchedulerOutcome::Error {
+                    reason: format!(
+                        "the parent's children were not registered: its batch lock \
+                         couldn't be taken: {}",
+                        e
+                    ),
+                })
+            }
+        };
         match crate::cli::child_list::backfill_if_needed(backend, parent_name) {
             Ok(crate::cli::child_list::Backfill::NotNeeded) => events,
             Ok(crate::cli::child_list::Backfill::Registered(_)) => {
@@ -885,8 +899,9 @@ pub fn run_batch_scheduler(
     let name_to_task: HashMap<&str, &TaskEntry> =
         tasks.iter().map(|t| (t.name.as_str(), t)).collect();
 
-    // Snapshot all existing children on disk. One backend.list() +
-    // one read_events per child is the read-side cost per tick.
+    // Snapshot the existing children: one read_events per registered child
+    // on the child list, or one backend.list() plus one read_events per
+    // child for a log that isn't on it.
     let mut snapshots =
         match snapshot_existing_children(backend, parent_name, events, &name_to_task) {
             Ok(s) => s,
@@ -2569,83 +2584,79 @@ pub fn build_children_complete_output(
             );
         }
     };
-    {
-        {
-            for (child_id, task_name, read) in candidates {
-                task_to_session_id.insert(task_name.clone(), child_id.clone());
-                let child_events = match read {
-                    Some(x) => x,
-                    None => {
-                        // Treat unreadable child as a non-terminal placeholder.
-                        on_disk_order.push(task_name.clone());
-                        on_disk.insert(
-                            task_name,
-                            ChildSnapshot {
-                                current_state: String::new(),
-                                terminal: false,
-                                failure: false,
-                                skipped_marker: false,
-                                spawn_entry: None,
-                            },
-                        );
-                        continue;
-                    }
-                };
-                let current = derive_state_from_log(&child_events).unwrap_or_default();
-                let flags = child_state_flags(&child_events, &current);
-                if flags.is_some() {
-                    own_log_authoritative.insert(child_id.clone());
-                }
-                let (terminal, failure, skipped_marker) = flags.unwrap_or((false, false, false));
-                if let Some(reason) =
-                    crate::engine::terminal_result::recorded_failure_reason_for_current_arrival(
-                        &child_events,
-                    )
-                {
-                    failure_reason_by_session.insert(child_id.clone(), reason);
-                }
-                let spawn_entry = child_events.iter().find_map(|e| match &e.payload {
-                    EventPayload::WorkflowInitialized { spawn_entry, .. } => spawn_entry.clone(),
-                    _ => None,
-                });
-                // Dereference the live child's auto-promoted result from
-                // its OWN log: the `request_store.result` recorded for
-                // its current arrival (AC2). A malformed result event (e.g.
-                // one missing the required `result` field) is a serde
-                // DESERIALIZATION
-                // FAILURE, not the `Unknown` arm (which only catches
-                // unrecognized type STRINGS). Such a failure is absorbed
-                // here, not propagated: a corrupt child log makes
-                // `read_events` return `Err` above, so this dereference
-                // simply finds no `request_store.result` and the converge
-                // falls back to the parent's `ChildCompleted.result` copy
-                // (`result_by_child`, merged below) rather than aborting
-                // (AC4 / AC5). No transcript is replayed — only the
-                // targeted event is read (AC3).
-                //
-                // Only a result recorded for the child's *current* arrival
-                // counts. A child kept on disk after a failure terminal and
-                // then retried or rewound still carries its earlier arrival's
-                // result; reading that would report a stale failure for a
-                // child that is running again (koto issue 240).
-                if let Some(r) = crate::engine::terminal_result::recorded_result_for_current_arrival(
-                    &child_events,
-                ) {
-                    result_by_session.insert(child_id.clone(), r);
-                }
+    for (child_id, task_name, read) in candidates {
+        task_to_session_id.insert(task_name.clone(), child_id.clone());
+        let child_events = match read {
+            Some(x) => x,
+            None => {
+                // Treat unreadable child as a non-terminal placeholder.
                 on_disk_order.push(task_name.clone());
                 on_disk.insert(
                     task_name,
                     ChildSnapshot {
-                        current_state: current,
-                        terminal,
-                        failure,
-                        skipped_marker,
-                        spawn_entry,
+                        current_state: String::new(),
+                        terminal: false,
+                        failure: false,
+                        skipped_marker: false,
+                        spawn_entry: None,
                     },
                 );
+                continue;
             }
+        };
+        let current = derive_state_from_log(&child_events).unwrap_or_default();
+        let flags = child_state_flags(&child_events, &current);
+        if flags.is_some() {
+            own_log_authoritative.insert(child_id.clone());
         }
+        let (terminal, failure, skipped_marker) = flags.unwrap_or((false, false, false));
+        if let Some(reason) =
+            crate::engine::terminal_result::recorded_failure_reason_for_current_arrival(
+                &child_events,
+            )
+        {
+            failure_reason_by_session.insert(child_id.clone(), reason);
+        }
+        let spawn_entry = child_events.iter().find_map(|e| match &e.payload {
+            EventPayload::WorkflowInitialized { spawn_entry, .. } => spawn_entry.clone(),
+            _ => None,
+        });
+        // Dereference the live child's auto-promoted result from
+        // its OWN log: the `request_store.result` recorded for
+        // its current arrival (AC2). A malformed result event (e.g.
+        // one missing the required `result` field) is a serde
+        // DESERIALIZATION
+        // FAILURE, not the `Unknown` arm (which only catches
+        // unrecognized type STRINGS). Such a failure is absorbed
+        // here, not propagated: a corrupt child log makes
+        // `read_events` return `Err` above, so this dereference
+        // simply finds no `request_store.result` and the converge
+        // falls back to the parent's `ChildCompleted.result` copy
+        // (`result_by_child`, merged below) rather than aborting
+        // (AC4 / AC5). No transcript is replayed — only the
+        // targeted event is read (AC3).
+        //
+        // Only a result recorded for the child's *current* arrival
+        // counts. A child kept on disk after a failure terminal and
+        // then retried or rewound still carries its earlier arrival's
+        // result; reading that would report a stale failure for a
+        // child that is running again (koto issue 240).
+        if let Some(r) =
+            crate::engine::terminal_result::recorded_result_for_current_arrival(&child_events)
+        {
+            result_by_session.insert(child_id.clone(), r);
+        }
+        on_disk_order.push(task_name.clone());
+        on_disk.insert(
+            task_name,
+            ChildSnapshot {
+                current_state: current,
+                terminal,
+                failure,
+                skipped_marker,
+                spawn_entry,
+            },
+        );
     }
 
     // Issue #134: synthesize `ChildSnapshot` entries for children that
@@ -2681,7 +2692,7 @@ pub fn build_children_complete_output(
     let mut failure_reason_by_child: HashMap<String, String> = HashMap::new();
     // On the child list, a record naming a child id other than the task's
     // registered one belongs to a child the parent has since replaced.
-    let registered_ids = if hook_opt.is_some() {
+    let current_ids = if hook_opt.is_some() {
         crate::cli::child_list::registered_ids(events)
     } else {
         HashMap::new()
@@ -2704,7 +2715,7 @@ pub fn build_children_complete_output(
         } = &ev.payload
         {
             if !crate::cli::child_list::completion_is_current(
-                &registered_ids,
+                &current_ids,
                 task_name,
                 session_id.as_deref(),
             ) {

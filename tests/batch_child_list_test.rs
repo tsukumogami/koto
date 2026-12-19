@@ -562,6 +562,72 @@ fn a_parent_with_no_children_is_not_backfilled() {
     assert_eq!(backend.list_count(), 0);
 }
 
+/// A scheduler run on a legacy batch that no caller backfilled (a tick that
+/// only reached the batch state during its advance holds no batch lock)
+/// takes the lock itself, backfills, and spawns nothing the parent already
+/// has. With the lock held elsewhere it registers nothing and says why.
+#[test]
+fn the_scheduler_backfills_under_the_batch_lock_it_takes() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    strip_child_list(tmp.path());
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let (_, events) = backend.read_events("parent").unwrap();
+    let template = parent_template(&events);
+
+    // Another tick holds the parent's batch lock.
+    {
+        let _held = backend.lock_state_file("parent").unwrap();
+        let outcome =
+            koto::cli::batch::run_batch_scheduler(&backend, &template, "plan", "parent", &events)
+                .unwrap();
+        match outcome {
+            koto::cli::batch::SchedulerOutcome::Error { reason } => {
+                assert!(reason.contains("batch lock"), "{}", reason)
+            }
+            other => panic!("expected an error while the lock is held: {:?}", other),
+        }
+        assert!(events_of_type(tmp.path(), "parent", "child_list_begun").is_empty());
+        assert!(events_of_type(tmp.path(), "parent", "child_registered").is_empty());
+    }
+
+    backend.reset();
+    koto::cli::batch::run_batch_scheduler(&backend, &template, "plan", "parent", &events)
+        .expect("scheduler run");
+    assert_eq!(backend.list_count(), 1, "one listing, for the backfill");
+    assert!(
+        !backend.calls().iter().any(|c| matches!(c, Call::Init(_))),
+        "no child is created again: {:?}",
+        backend.calls()
+    );
+    assert_eq!(
+        events_of_type(tmp.path(), "parent", "child_list_begun").len(),
+        1
+    );
+    let mut registered: Vec<(String, String)> =
+        events_of_type(tmp.path(), "parent", "child_registered")
+            .iter()
+            .map(|r| {
+                (
+                    r["payload"]["name"].as_str().unwrap().to_string(),
+                    r["payload"]["session_id"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+    registered.sort();
+    assert_eq!(
+        registered,
+        TASKS
+            .iter()
+            .map(|t| {
+                let n = format!("parent.{}", t);
+                let id = header_session_id(tmp.path(), &n);
+                (n, id)
+            })
+            .collect::<Vec<_>>()
+    );
+}
+
 /// A child that a session at its name doesn't carry the registered id of is
 /// not this parent's child: the gate doesn't read it as one.
 #[test]

@@ -208,6 +208,13 @@ fn epoch_start_seq(events: &[Event]) -> Option<u64> {
         .map(|e| e.seq)
 }
 
+/// True when [`backfill_if_needed`] has children to register: the log
+/// holds no registration and no marker, and its current epoch shows
+/// spawned children. Reads only `events`.
+pub fn backfill_needed(events: &[Event]) -> bool {
+    !uses_child_list(events) && epoch_spawned_children(events)
+}
+
 /// True when the current epoch shows children were spawned: a
 /// `scheduler_ran` that spawned any, or a `child_completed`.
 fn epoch_spawned_children(events: &[Event]) -> bool {
@@ -249,7 +256,7 @@ pub fn backfill_if_needed(
     parent_name: &str,
 ) -> anyhow::Result<Backfill> {
     let (parent_header, events) = backend.read_events(parent_name)?;
-    if uses_child_list(&events) || !epoch_spawned_children(&events) {
+    if !backfill_needed(&events) {
         return Ok(Backfill::NotNeeded);
     }
     let epoch = current_epoch(&events);
