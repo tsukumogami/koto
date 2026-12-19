@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::session::gated::GatedBucket;
 use anyhow::Context;
 use s3::creds::Credentials;
 use s3::error::S3Error;
@@ -474,7 +475,7 @@ impl std::error::Error for CopyNotOwn {}
 /// when multiple operations happen within a short window.
 pub struct CloudBackend {
     local: LocalBackend,
-    bucket: Box<Bucket>,
+    bucket: GatedBucket,
     prefix: String,
     manifest_cache: ManifestCache,
     /// Per-process answers of [`CloudBackend::check_not_migrated`], by
@@ -610,10 +611,10 @@ impl CloudBackend {
     /// fixture can stand up a cloud backend pointed at an unreachable
     /// endpoint without duplicating internal plumbing.
     #[doc(hidden)]
-    pub fn with_parts(local: LocalBackend, bucket: Box<Bucket>, prefix: String) -> Self {
+    pub fn with_parts(local: LocalBackend, bucket: impl Into<GatedBucket>, prefix: String) -> Self {
         Self {
             local,
-            bucket,
+            bucket: bucket.into(),
             prefix,
             manifest_cache: ManifestCache::new(),
             migration_checks: Mutex::new(HashMap::new()),
@@ -956,7 +957,7 @@ impl CloudBackend {
 
     /// The bucket this backend reads, for a reader of another prefix in it
     /// ([`workspace_read::WorkspaceReader::for_migrated_source`]).
-    pub(crate) fn bucket_handle(&self) -> Box<Bucket> {
+    pub(crate) fn bucket_handle(&self) -> GatedBucket {
         self.bucket.clone()
     }
 
@@ -1059,7 +1060,7 @@ impl CloudBackend {
                     )
                 }
             };
-            let bucket = bucket.as_ref();
+            let bucket = &bucket;
             let probe = match self.located_probe(id, run, bucket) {
                 Ok(LocatedProbe::Answered(probe)) => probe,
                 Ok(LocatedProbe::Unreachable(e)) => {
@@ -1231,7 +1232,7 @@ impl CloudBackend {
         &self,
         id: &str,
         run: LookupRun,
-        bucket: &Bucket,
+        bucket: &GatedBucket,
     ) -> anyhow::Result<LocatedProbe> {
         let listed = self.probe_with(id, true, |prefix| {
             lookup_list(run, bucket, &prefix, None).map_err(Unanswered::into_error)
@@ -1325,7 +1326,7 @@ impl CloudBackend {
         &self,
         id: &str,
         run: LookupRun,
-        bucket: &Bucket,
+        bucket: &GatedBucket,
         read_as: &mut LookupIndex,
     ) -> anyhow::Result<bool> {
         use crate::session::name_index::Memo;
@@ -1442,7 +1443,7 @@ impl CloudBackend {
     fn start_lookup(
         &self,
         run: LookupRun,
-        bucket: &Bucket,
+        bucket: &GatedBucket,
         id: &str,
         declaration: DeclarationAsk,
         top_level: bool,
@@ -1473,7 +1474,7 @@ impl CloudBackend {
     /// that lets lookups skip it.
     fn sweep(
         run: LookupRun,
-        bucket: &Bucket,
+        bucket: &GatedBucket,
         id: &str,
         top_level: &[String],
         confirmed_absent: &[String],
@@ -1998,7 +1999,7 @@ impl CloudBackend {
     /// ([`lookup_bucket`]), so a read koto stopped waiting for ends by
     /// itself sooner. The sync bucket itself if the copy can't be made;
     /// [`bounded_ask`] is the bound either way.
-    fn probe_bucket(&self) -> Box<Bucket> {
+    fn probe_bucket(&self) -> GatedBucket {
         lookup_bucket(&self.bucket).unwrap_or_else(|_| self.bucket.clone())
     }
 
@@ -10008,7 +10009,7 @@ pub(crate) fn without_url_userinfo(text: &str) -> String {
 
 /// Construct an S3 `Bucket` from cloud configuration. A bucket that isn't
 /// set is [`crate::config::session_env::CloudBucketUnset`].
-fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
+fn create_bucket(config: &CloudConfig) -> anyhow::Result<GatedBucket> {
     let region = Region::Custom {
         region: config.region.clone().unwrap_or_default(),
         endpoint: config.endpoint.clone().unwrap_or_default(),
@@ -10029,9 +10030,9 @@ fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
         .ok_or(crate::config::session_env::CloudBucketUnset)?;
     let bucket = Bucket::new(name, region, credentials)?.with_request_timeout(REQUEST_TIMEOUT)?;
     if config.path_style == Some(true) {
-        return Ok(bucket.with_path_style());
+        return Ok(GatedBucket::new(bucket.with_path_style()));
     }
-    Ok(bucket)
+    Ok(GatedBucket::new(bucket))
 }
 
 /// A copy of `bucket` whose requests time out after
@@ -10042,7 +10043,7 @@ fn create_bucket(config: &CloudConfig) -> anyhow::Result<Box<Bucket>> {
 /// That timeout starts only once the connection is up, so it isn't the
 /// bound a caller relies on: [`bounded_ask`] is. It is what ends, by
 /// itself, a read koto stopped waiting for.
-fn lookup_bucket(bucket: &Bucket) -> anyhow::Result<Box<Bucket>> {
+fn lookup_bucket(bucket: &GatedBucket) -> anyhow::Result<GatedBucket> {
     Ok(bucket.with_request_timeout(LOOKUP_REQUEST_TIMEOUT)?)
 }
 
@@ -10099,7 +10100,7 @@ impl std::error::Error for ListingFailed {}
 /// endpoint is likeliest to throttle, and rust-s3's own single retry a
 /// second later can meet the same throttle.
 pub(crate) fn list_retrying(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: String,
     delimiter: Option<&str>,
 ) -> Result<Vec<s3::serde_types::ListBucketResult>, S3Error> {
@@ -10114,7 +10115,7 @@ pub(crate) fn list_retrying(
 /// `s3::set_retries(0)`, as `koto dashboard` does. Elsewhere each ask is a
 /// request and rust-s3's retry of it a second later, so it costs two.
 pub(crate) fn list_retrying_when(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: String,
     delimiter: Option<&str>,
     retry: impl Fn(&S3Error) -> bool,
@@ -10459,7 +10460,7 @@ fn asked_retrying_within<T>(
 /// [`asked_retrying_within`] asks.
 fn lookup_list(
     run: LookupRun,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     delimiter: Option<&str>,
 ) -> Result<Vec<s3::serde_types::ListBucketResult>, Unanswered<S3Error>> {
@@ -10481,7 +10482,7 @@ fn lookup_list(
 /// the cap.
 fn list_capped(
     run: LookupRun,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     cap: usize,
 ) -> Result<(Vec<s3::serde_types::ListBucketResult>, bool), S3Error> {
@@ -10550,7 +10551,7 @@ enum DeclarationAsk {
 /// [`name_index::get_declaration`], each ask bounded ([`bounded_ask`]) and
 /// asked again as [`lookup_list`] asks a listing while it fails with a
 /// [transient](is_transient) error.
-fn get_declaration_retrying(run: LookupRun, bucket: &Bucket) -> name_index::DeclarationRead {
+fn get_declaration_retrying(run: LookupRun, bucket: &GatedBucket) -> name_index::DeclarationRead {
     asked_retrying_within(
         run,
         |wait| {
@@ -10567,7 +10568,7 @@ fn get_declaration_retrying(run: LookupRun, bucket: &Bucket) -> name_index::Decl
 /// stopped waiting for, or never started because the lookup's deadline was
 /// spent, reads `Unreadable`, which [`name_index::Memo::record`] ignores,
 /// so the memo stays as it was.
-fn read_declaration_within(run: LookupRun, bucket: &Bucket) -> name_index::DeclarationRead {
+fn read_declaration_within(run: LookupRun, bucket: &GatedBucket) -> name_index::DeclarationRead {
     let Some(wait) = run.wait() else {
         return name_index::unanswered_get(&Unanswered::NotAsked.into_error());
     };
@@ -10590,7 +10591,12 @@ struct IndexRead {
 /// Read `koto-names/<id>/`, at most up to the page that reaches
 /// [`name_index::MAX_ENTRIES_PER_LOOKUP`] entries, and keep the prefixes
 /// other than `own` it validly names.
-fn read_index(run: LookupRun, bucket: &Bucket, id: &str, own: &str) -> anyhow::Result<IndexRead> {
+fn read_index(
+    run: LookupRun,
+    bucket: &GatedBucket,
+    id: &str,
+    own: &str,
+) -> anyhow::Result<IndexRead> {
     let listing = name_index::listing_prefix(id)?;
     let listed = list_capped(run, bucket, &listing, name_index::MAX_ENTRIES_PER_LOOKUP);
     let (pages, capped) = listed.map_err(|e| {
@@ -10607,7 +10613,11 @@ fn read_index(run: LookupRun, bucket: &Bucket, id: &str, own: &str) -> anyhow::R
 
 /// The workspace prefixes the bucket's top-level listing names, other than
 /// `own`.
-fn top_level_prefixes(run: LookupRun, bucket: &Bucket, own: &str) -> anyhow::Result<Vec<String>> {
+fn top_level_prefixes(
+    run: LookupRun,
+    bucket: &GatedBucket,
+    own: &str,
+) -> anyhow::Result<Vec<String>> {
     let pages = lookup_list(run, bucket, "", Some("/")).map_err(|e| {
         let e = e.into_error();
         anyhow::anyhow!("listing the bucket's workspace prefixes failed: {e}")
@@ -10633,7 +10643,7 @@ fn top_level_prefixes(run: LookupRun, bucket: &Bucket, own: &str) -> anyhow::Res
 /// that failed or was left unasked ([`PrefixesUnanswered`]).
 fn any_holds(
     run: LookupRun,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     id: &str,
     prefixes: &[String],
 ) -> anyhow::Result<bool> {
@@ -13273,7 +13283,7 @@ mod tests {
         let bucket = Bucket::new("test-bucket", region, credentials)
             .unwrap()
             .with_path_style();
-        let bucket = lookup_bucket(&bucket).unwrap();
+        let bucket = lookup_bucket(&GatedBucket::new(bucket)).unwrap();
         let run = LookupRun::new(test_limits(ms(300), ms(30_000), 1));
 
         let started = std::time::Instant::now();

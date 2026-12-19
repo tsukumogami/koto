@@ -49,9 +49,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::session::gated::GatedBucket;
 use s3::error::S3Error;
 use s3::serde_types::ListBucketResult;
-use s3::Bucket;
 
 use crate::engine::types::{iso8601_at, parse_timestamp_to_systemtime};
 use crate::session::cloud::{is_workspace_prefix, marker_target_str, MIGRATED_MARKER};
@@ -201,7 +201,7 @@ const PAGE_BACKOFF: Duration = Duration::from_millis(250);
 /// long its last ask took. Only the dashboard's reader lists this way; the
 /// sync path follows every page.
 fn list_pages(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     delimiter: Option<&str>,
     max_pages: usize,
@@ -1028,9 +1028,9 @@ pub fn choose_prefixes(
 /// client with a [`REQUEST_TIMEOUT`] on every request, reached only through
 /// listings and GETs.
 pub struct RemoteReader {
-    bucket: Box<Bucket>,
+    bucket: GatedBucket,
     /// The same client, asking its listings in [`LIST_ENCODING`].
-    lister: Box<Bucket>,
+    lister: GatedBucket,
     host: String,
 }
 
@@ -1044,15 +1044,13 @@ impl RemoteReader {
     /// process that has called `s3::set_retries(0)`, as `koto dashboard`
     /// does; elsewhere rust-s3 asks each failed request once more on its
     /// own (see the module documentation).
-    pub fn new(bucket: &Bucket) -> Result<Self, ReadFailure> {
+    pub fn new(bucket: &GatedBucket) -> Result<Self, ReadFailure> {
         let host = host_of(&bucket.region().host());
-        let mut query = bucket.extra_query.clone();
-        query.insert("encoding-type".to_string(), LIST_ENCODING.to_string());
         let built = bucket
             .with_request_timeout(REQUEST_TIMEOUT)
             .and_then(|plain| {
-                let lister = plain.with_extra_query(query)?;
-                Ok((plain, Box::new(lister)))
+                let lister = plain.with_list_encoding(LIST_ENCODING)?;
+                Ok((plain, lister))
             });
         match built {
             Ok((bucket, lister)) => Ok(Self {
@@ -1496,7 +1494,11 @@ impl RemoteFeed {
     /// rows; [`RemoteFeed::set_local`] replaces it. Starting makes no
     /// request on the calling thread. When the reader can't be built
     /// ([`RemoteReader::new`]) the error is its [`ReadFailure`].
-    pub fn spawn(bucket: &Bucket, local: LocalView, interval: Duration) -> anyhow::Result<Self> {
+    pub fn spawn(
+        bucket: &GatedBucket,
+        local: LocalView,
+        interval: Duration,
+    ) -> anyhow::Result<Self> {
         let reader = RemoteReader::new(bucket)?;
         let (tx, snapshots) = mpsc::channel();
         let local = Arc::new(Mutex::new(local));
@@ -2014,21 +2016,22 @@ mod tests {
 
     /// A client of a bucket at `endpoint` whose requests fail after
     /// `timeout`.
-    fn bucket_at(endpoint: &str, timeout: Duration) -> Box<Bucket> {
+    fn bucket_at(endpoint: &str, timeout: Duration) -> GatedBucket {
         let region = s3::Region::Custom {
             region: "us-east-1".to_string(),
             endpoint: endpoint.to_string(),
         };
         let credentials =
             s3::creds::Credentials::new(Some("k"), Some("s"), None, None, None).unwrap();
-        Bucket::new("b", region, credentials)
+        s3::Bucket::new("b", region, credentials)
             .unwrap()
             .with_path_style()
             .with_request_timeout(timeout)
             .unwrap()
+            .into()
     }
 
-    fn list_error(bucket: &Bucket) -> S3Error {
+    fn list_error(bucket: &GatedBucket) -> S3Error {
         bucket
             .list(String::new(), Some("/".to_string()))
             .expect_err("the listing fails")

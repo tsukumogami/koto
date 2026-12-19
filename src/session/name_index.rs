@@ -22,8 +22,8 @@
 use std::path::Path;
 use std::time::SystemTime;
 
+use crate::session::gated::GatedBucket;
 use s3::serde_types::ListBucketResult;
-use s3::Bucket;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::session::continues_bucket::is_workspace_prefix;
@@ -193,7 +193,7 @@ pub(crate) enum DeclarationRead {
 /// case, costs one listing. The GET asks for the capped range, and a body
 /// that runs past it anyway (an endpoint ignoring the range, or an object
 /// replaced after the listing) stops being read at the cap.
-pub(crate) fn read_declaration(bucket: &Bucket) -> DeclarationRead {
+pub(crate) fn read_declaration(bucket: &GatedBucket) -> DeclarationRead {
     use crate::session::cloud::without_url_userinfo;
 
     let pages = match bucket.list(DECLARATION_KEY.to_string(), None) {
@@ -224,7 +224,7 @@ pub(crate) fn read_declaration(bucket: &Bucket) -> DeclarationRead {
 /// past [`MAX_DECLARATION_BYTES`] stops being read at the cap and reads
 /// as absent, as does a 404. A request that failed is `Err`, so the
 /// caller can ask again; [`unanswered_get`] words it.
-pub(crate) fn get_declaration(bucket: &Bucket) -> Result<DeclarationRead, s3::error::S3Error> {
+pub(crate) fn get_declaration(bucket: &GatedBucket) -> Result<DeclarationRead, s3::error::S3Error> {
     Ok(match get_capped(bucket, DECLARATION_KEY)? {
         CappedRead::Body(bytes) => match parse_declaration(&bytes) {
             Some(_) => DeclarationRead::Present,
@@ -243,7 +243,10 @@ pub(crate) fn get_declaration(bucket: &Bucket) -> Result<DeclarationRead, s3::er
 /// [`DECLARATION_KEY`] and of [`AUDIT_KEY`]. A body that runs past the cap
 /// (an endpoint ignoring the range) stops being read there and reads as
 /// absent, as does a 404. A request that failed is `Err`.
-pub(crate) fn get_capped(bucket: &Bucket, key: &str) -> Result<CappedRead, s3::error::S3Error> {
+pub(crate) fn get_capped(
+    bucket: &GatedBucket,
+    key: &str,
+) -> Result<CappedRead, s3::error::S3Error> {
     use crate::session::remote_feed::BoundedSink;
 
     let mut sink = BoundedSink {
