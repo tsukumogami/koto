@@ -32,6 +32,7 @@ for v in $(compgen -v KOTO_SESSION_) $(compgen -v NIWA_) $(compgen -v CLAUDE_); 
   unset "$v"
 done
 unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX KOTO_WORKFLOWS_DIR XDG_CONFIG_HOME
+unset KOTO_WAKE_WATCHER KOTO_WAKE_WATCHER_ON
 unset KOTO_RETENTION_KEEP KOTO_RETENTION_IDLE_PERIOD KOTO_RETENTION_STALE_AFTER
 
 if ! command -v koto >/dev/null; then
@@ -322,7 +323,8 @@ test_block() {
   want="$(printf '%s\n' "$before" '# >>> koto-skills' \
     "export KOTO_ANCHOR='anchor-S1'" "export KOTO_DISPATCHER_ANCHOR='anchor-S1'" \
     'unset KOTO_DISPATCHER_PREFIX' \
-    'unset NIWA_REAP_KEY' 'unset KOTO_AUTHORITY' ':' '# <<< koto-skills')"
+    'unset NIWA_REAP_KEY' 'unset KOTO_AUTHORITY' 'unset KOTO_WAKE_WATCHER' \
+    'unset KOTO_WAKE_WATCHER_ON' ':' '# <<< koto-skills')"
   check "env file holds the lines before it and one block" [ "$(cat "$e")" = "$want" ]
   p="$(payload S1 compact)"
   hook "$p" "$e"
@@ -1130,6 +1132,74 @@ test_authority() {
   check "and records no authority" [ "$(authorities anchor-O1)" = '[null,null]' ]
 }
 
+# ===== The wake program =====
+
+# What an anchor records of its wake program, as `<name>|<path>`, each `-`
+# when not recorded.
+wake_of() {
+  local dir="$T/base/$1/ctx/koto/wake" name=- on=-
+  [ -f "$dir/watcher" ] && name="$(cat "$dir/watcher")"
+  [ -f "$dir/watcher_on" ] && on="$(cat "$dir/watcher_on")"
+  printf '%s|%s\n' "$name" "$on"
+}
+
+test_wake_watcher() {
+  local e p long
+  # A start handed a wake program records it and its switch, and the
+  # session's shells carry neither variable.
+  e="$(envfile W1)"
+  p="$(payload W1 startup)"
+  KOTO_WAKE_WATCHER=waker KOTO_WAKE_WATCHER_ON="$T/a switch" hook "$p" "$e"
+  check "exit 0" [ "$(rc_of "$p")" = 0 ]
+  check "nothing on stderr" [ ! -s "$p.err" ]
+  check "the anchor records both ($(wake_of anchor-W1))" [ "$(wake_of anchor-W1)" = "waker|$T/a switch" ]
+  check "the result line doesn't mention it" sh -c '! grep -q wake_watcher "$1"' sh "$(log_of W1)"
+  check "a shell that sources the env file carries neither" \
+    env KOTO_WAKE_WATCHER=waker KOTO_WAKE_WATCHER_ON=/x bash -c \
+    '. "$1" && [ -z "${KOTO_WAKE_WATCHER+x}${KOTO_WAKE_WATCHER_ON+x}" ]' sh "$e"
+
+  # A resume handed it records it again, and one handed nothing clears it.
+  KOTO_WAKE_WATCHER=other KOTO_WAKE_WATCHER_ON="$T/on" hook "$(payload W1 resume)" "$e"
+  check "a resume records what it was handed" [ "$(wake_of anchor-W1)" = "other|$T/on" ]
+  hook "$(payload W1 resume)" "$e"
+  check "a start handed nothing clears both" [ "$(wake_of anchor-W1)" = "-|-" ]
+
+  # A /clear gives the session a new id, so its anchor is another root.
+  KOTO_WAKE_WATCHER=waker hook "$(payload W2 clear)" "$(envfile W2)"
+  check "a cleared session's anchor records it" [ "$(wake_of anchor-W2)" = "waker|-" ]
+
+  # A malformed name or path records neither and never costs the anchor.
+  long="/$(printf 'a%.0s' $(seq 1020))"
+  local n=0 v name on
+  for v in 'no spaces|/on' 'waker|relative' "waker|$long"$'\xe2\x82\xac'x "waker|/a"$'\x01'b \
+    "$(printf 'a%.0s' $(seq 65))|/on" $'w\xff|/on' '--x y|/on'; do
+    n=$((n + 1))
+    name="${v%%|*}"
+    on="${v#*|}"
+    e="$(envfile "X$n")"
+    p="$(payload "X$n" startup)"
+    KOTO_WAKE_WATCHER="$name" KOTO_WAKE_WATCHER_ON="$on" hook "$p" "$e"
+    check "a malformed value still opens the anchor (case $n)" [ "$(anchor_in "$e")" = "anchor-X$n" ]
+    check "and records neither (case $n: $(wake_of "anchor-X$n"))" [ "$(wake_of "anchor-X$n")" = "-|-" ]
+    check "and the result line says so (case $n)" \
+      grep -q ' result anchor=.* wake_watcher=invalid$' "$(log_of "X$n")"
+  done
+
+  # A koto from before the flags refuses them: the hook opens again without
+  # them, and the authority is still recorded.
+  mkdir -p "$T/old"
+  printf '#!/bin/sh\nfor a in "$@"; do case "$a" in --wake-watcher*) exit 2 ;; esac; done\nexec %s "$@"\n' \
+    "$(command -v koto)" >"$T/old/koto"
+  chmod +x "$T/old/koto"
+  e="$(envfile O2)"
+  p="$(payload O2 startup)"
+  PATH="$T/old:$PATH" KOTO_AUTHORITY=release-pin KOTO_WAKE_WATCHER=waker KOTO_WAKE_WATCHER_ON=/on \
+    hook "$p" "$e"
+  check "an older koto still opens the anchor" [ "$(anchor_in "$e")" = anchor-O2 ]
+  check "records no wake program" [ "$(wake_of anchor-O2)" = "-|-" ]
+  check "and still records the authority" [ "$(authorities anchor-O2)" = '[["release-pin"],[]]' ]
+}
+
 # ===== The outcome log =====
 
 # The outcome log of a session id, under the test's HOME.
@@ -1361,7 +1431,7 @@ test_timing() {
 ALL="test_block test_env_file_cases test_one_anchor_per_session test_resume_cases
 test_no_koto test_own_prefix test_slow_open test_dispatcher_value test_late_marker test_inherited_key test_first_dispatch
 test_idle_close test_bare_shell test_no_niwa_hierarchy test_injection test_authority
-test_outcome_log test_deadline test_killed_open test_timing"
+test_wake_watcher test_outcome_log test_deadline test_killed_open test_timing"
 
 selected="${*:-$ALL}"
 for t in $selected; do

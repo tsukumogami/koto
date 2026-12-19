@@ -241,6 +241,10 @@ pub enum ArmedReason {
     Owner,
     NoneDeclared,
     NoSignal,
+    /// The only thing that would wake the session is the watcher recorded
+    /// for it, and that watcher is off on this host
+    /// ([`Lookups::watcher_off`]).
+    WatcherOff,
     AllMet,
 }
 
@@ -268,8 +272,21 @@ pub enum MetNote {
     Gone,
 }
 
-/// One item as the read shows it: the item as declared, plus `met`, and a
-/// `note` when one applies.
+/// One closed need of a `need` item, as the read shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClosedNeed {
+    pub identity: String,
+    /// How it closed: `settled`, `withdrawn`, `moot` or `settled-on-intent`.
+    pub outcome: String,
+    /// The label of the option chosen, left out when the need had no
+    /// options or closed without choosing one. An answer's free text is
+    /// never shown here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+}
+
+/// One item as the read shows it: the item as declared, plus `met`, a
+/// `note` when one applies, and on a `need` item `closed`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReadItem {
     #[serde(flatten)]
@@ -277,6 +294,10 @@ pub struct ReadItem {
     pub met: Met,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<MetNote>,
+    /// On a `need` item, the needs it names that are closed, in the order
+    /// it names them; empty while all are open. `None` on every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Vec<ClosedNeed>>,
 }
 
 /// An open typed need the read session raised, as the store reports it.
@@ -371,8 +392,17 @@ pub fn dialog_need(needs: &[ReadNeed], text: &str) -> Option<String> {
 /// The armed reason of a wait in effect whose items read `met` as given,
 /// by PRD R9's table: the first armed reason in table order that an unmet
 /// item gives, else `all-met` when every item is met, else `no-signal`.
+/// Every watcher counts as on.
 pub fn armed_reason(items: &[ReadItem]) -> ArmedReason {
+    armed_reason_with(items, &|_| false)
+}
+
+/// [`armed_reason`], with `watcher_off` saying whether a named watcher is
+/// off. An unmet item whose signal names one that's off arms nothing; when
+/// nothing else arms the stop either, the reason is `watcher-off`.
+pub fn armed_reason_with(items: &[ReadItem], watcher_off: &dyn Fn(&str) -> bool) -> ArmedReason {
     let mut best: Option<ArmedReason> = None;
+    let mut off = false;
     let mut consider = |r: ArmedReason| {
         if best.is_none_or(|b| r < b) {
             best = Some(r);
@@ -398,12 +428,14 @@ pub fn armed_reason(items: &[ReadItem]) -> ArmedReason {
         match &item.signal {
             Some(WaitSignal::Task { .. }) => consider(ArmedReason::Task),
             Some(WaitSignal::Schedule) => consider(ArmedReason::Schedule),
+            Some(WaitSignal::Watcher { name }) if watcher_off(name) => off = true,
             Some(WaitSignal::Watcher { .. }) => consider(ArmedReason::Watcher),
             None => {}
         }
     }
     match best {
         Some(reason) => reason,
+        None if off => ArmedReason::WatcherOff,
         None if items.iter().all(|i| i.met == Met::Yes) => ArmedReason::AllMet,
         None => ArmedReason::NoSignal,
     }
@@ -438,6 +470,16 @@ pub trait Lookups {
     /// The open typed needs the read session raised; `None` when the caller
     /// can't resolve them, which makes the read refuse ([`NeedsUnresolved`]).
     fn open_needs(&self) -> Option<Vec<OpenNeed>>;
+    /// How need `identity` closed; `None` while it's open, or when the
+    /// caller can't tell. By default nothing is told.
+    fn need_closed(&self, _identity: &str) -> Option<ClosedNeed> {
+        None
+    }
+    /// Whether the watcher `name` is known to be off on this host, so a
+    /// signal naming it wakes nothing. By default no watcher is.
+    fn watcher_off(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// Lookups that can't tell anything about a session or need a wait names:
@@ -621,6 +663,17 @@ fn session_item_read(item: &WaitItem, lookups: &dyn Lookups) -> (Met, Option<Met
     (met, gone.then_some(MetNote::Gone))
 }
 
+/// The closed needs a `need` item names, or `None` for any other kind.
+fn closed_needs(item: &WaitItem, lookups: &dyn Lookups) -> Option<Vec<ClosedNeed>> {
+    (item.kind == WaitItemKind::Need).then(|| {
+        names(item, "needs")
+            .into_iter()
+            .flatten()
+            .filter_map(|n| lookups.need_closed(n))
+            .collect()
+    })
+}
+
 /// The identities the `need` items of `wait` name.
 fn named_needs<'e>(wait: &CurrentWait<'e>) -> Vec<&'e str> {
     wait.record
@@ -703,11 +756,12 @@ pub fn read(
                 item: item.clone(),
                 met,
                 note,
+                closed: closed_needs(item, lookups),
             }
         })
         .collect();
     let reason = if current.in_effect() {
-        armed_reason(&items)
+        armed_reason_with(&items, &|name| lookups.watcher_off(name))
     } else {
         ArmedReason::NoneDeclared
     };
@@ -925,7 +979,46 @@ mod tests {
             item: serde_json::from_value(v).unwrap(),
             met,
             note: None,
+            closed: None,
         }
+    }
+
+    #[test]
+    fn a_watcher_that_is_off_arms_nothing_of_its_own() {
+        use ArmedReason::*;
+        let watch = |name: &str| Some(serde_json::json!({"kind": "watcher", "name": name}));
+        let off = |name: &str| name == "waker";
+        let reason = |items: &[ReadItem]| armed_reason_with(items, &off);
+        assert_eq!(
+            reason(&[item("checks", watch("waker"), Met::Unknown)]),
+            WatcherOff
+        );
+        assert!(!WatcherOff.armed());
+        assert_eq!(serde_json::to_value(WatcherOff).unwrap(), "watcher-off");
+        // Another watcher isn't the one that's off.
+        assert_eq!(
+            reason(&[item("checks", watch("other"), Met::Unknown)]),
+            Watcher
+        );
+        // Anything else that arms the stop still does.
+        assert_eq!(
+            reason(&[
+                item("checks", watch("waker"), Met::Unknown),
+                item("task", None, Met::Unknown)
+            ]),
+            Task
+        );
+        // A task item waits on its task, whatever signal it carries.
+        assert_eq!(reason(&[item("task", watch("waker"), Met::Unknown)]), Task);
+        // It beats `no-signal`, and a met item's signal doesn't count.
+        assert_eq!(
+            reason(&[
+                item("checks", None, Met::Unknown),
+                item("time", watch("waker"), Met::No)
+            ]),
+            WatcherOff
+        );
+        assert_eq!(reason(&[item("time", watch("waker"), Met::Yes)]), AllMet);
     }
 
     #[test]
@@ -1118,6 +1211,13 @@ mod tests {
                 None
             }
         }
+        fn need_closed(&self, identity: &str) -> Option<ClosedNeed> {
+            self.closed.contains(&identity).then(|| ClosedNeed {
+                identity: identity.into(),
+                outcome: "settled".into(),
+                option: Some("no".into()),
+            })
+        }
     }
 
     const FIXED: Fixed = Fixed {
@@ -1292,6 +1392,27 @@ mod tests {
             n(json!(["s1/000000000002", "s9/000000000009"])),
             Met::Unknown
         );
+    }
+
+    #[test]
+    fn waits_need_items_list_the_needs_that_closed() {
+        use serde_json::json;
+        let closed = |item: serde_json::Value| {
+            serde_json::to_value(read_items(json!([item]))).unwrap()["wait"]["items"][0]
+                .get("closed")
+                .cloned()
+        };
+        // One that can't be looked up is left out, as an open one is.
+        assert_eq!(
+            closed(json!({"kind": "need",
+                "needs": [OPEN, "s1/000000000002", "s9/000000000009"]})),
+            Some(json!([{"identity": "s1/000000000002", "outcome": "settled", "option": "no"}]))
+        );
+        assert_eq!(
+            closed(json!({"kind": "need", "needs": [OPEN]})),
+            Some(json!([]))
+        );
+        assert_eq!(closed(json!({"kind": "task", "task": "b7"})), None);
     }
 
     #[test]

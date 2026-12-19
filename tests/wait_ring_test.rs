@@ -220,7 +220,7 @@ fn a_wait_on_two_sessions_links_both_and_rings_only_while_it_names_them() {
     set(
         d,
         "wf",
-        &json!([{"kind": "time", "at": "2999-01-01T00:00:00Z"}]),
+        &json!([{"kind": "time", "at": "2999-01-01T00:00:00Z", "signal": {"kind": "schedule"}}]),
     );
     assert!(linked(d, "b", "wf"));
     finish(d, "b");

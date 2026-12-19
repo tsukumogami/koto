@@ -20,6 +20,11 @@
 //! `activity_hook: host` and `ended_by`, reads armed with its needs
 //! blocking, still ends at the session's next evidence, and is refused with
 //! nothing written under `KOTO_ANCHOR` or with a malformed program name.
+//!
+//! Items nothing will end (koto#1031): `set` refuses one with
+//! `item_needs_signal` and nothing written, or gives it the signal of the
+//! wake program the session's root anchor records; a stop only that program
+//! would end reads `watcher-off` while it's off.
 
 #![cfg(unix)]
 
@@ -966,10 +971,11 @@ fn a_checks_item_is_accepted_and_reads_unknown() {
     let dir = session();
     let r = set_items(
         dir.path(),
-        &serde_json::json!([{"kind":"checks","ref":"https://github.com/o/r/pull/1","checks":["build"]}]),
+        &serde_json::json!([{"kind":"checks","ref":"https://github.com/o/r/pull/1",
+            "checks":["build"],"signal":{"kind":"schedule"}}]),
     );
     assert_eq!(first_item(&r)["met"], "unknown");
-    assert_eq!(r["reason"], "no-signal");
+    assert_eq!(r["reason"], "schedule");
 }
 
 #[test]
@@ -1043,7 +1049,8 @@ fn an_event_item_is_accepted_and_reads_unknown() {
     let dir = session();
     let r = set_items(
         dir.path(),
-        &serde_json::json!([{"kind":"event","event":"the release ships"}]),
+        &serde_json::json!([{"kind":"event","event":"the release ships",
+            "signal":{"kind":"schedule"}}]),
     );
     assert_eq!(first_item(&r)["met"], "unknown");
 }
@@ -1053,7 +1060,8 @@ fn a_time_item_in_the_past_is_accepted_and_met() {
     let dir = session();
     let r = set_items(
         dir.path(),
-        &serde_json::json!([{"kind":"time","at":"2000-01-01T00:00:00Z"}]),
+        &serde_json::json!([{"kind":"time","at":"2000-01-01T00:00:00Z",
+            "signal":{"kind":"schedule"}}]),
     );
     assert_eq!(first_item(&r)["met"], true);
     assert_eq!(r["reason"], "all-met");
@@ -1067,7 +1075,8 @@ fn a_time_item_in_the_future_reads_unmet() {
     let dir = session();
     let r = set_items(
         dir.path(),
-        &serde_json::json!([{"kind":"time","at":"2999-01-01T00:00:00+02:00"}]),
+        &serde_json::json!([{"kind":"time","at":"2999-01-01T00:00:00+02:00",
+            "signal":{"kind":"schedule"}}]),
     );
     assert_eq!(first_item(&r)["met"], false);
 }
@@ -1379,10 +1388,31 @@ fn reason_none_declared() {
     );
 }
 
+/// `set` refuses an item nothing will end, but an earlier koto recorded
+/// such items, and those waits still read as they did.
 #[test]
-fn reason_no_signal() {
+fn reason_no_signal_is_what_a_wait_recorded_before_the_refusal_reads() {
+    let dir = session();
+    let log = lines(dir.path());
+    let last = log.last().unwrap();
+    let planted = serde_json::json!({
+        "seq": last["seq"].as_u64().unwrap() + 1,
+        "timestamp": last["timestamp"],
+        "type": "wait_recorded",
+        "payload": {
+            "wait_id": "w-planted",
+            "source": "declared",
+            "items": [{"kind":"event","event":"e"}],
+            "activity_hook": "unseen",
+        },
+    });
+    let mut text = std::fs::read_to_string(state_file(dir.path())).unwrap();
+    text.push_str(&format!("{planted}\n"));
+    std::fs::write(state_file(dir.path()), text).unwrap();
+    let r = show(dir.path());
+    assert_eq!(r["wait"]["id"], "w-planted", "{r}");
     assert_eq!(
-        reason_after(serde_json::json!([{"kind":"event","event":"e"}])),
+        (r["armed"].clone(), r["reason"].clone()),
         (Value::Bool(false), "no-signal".into())
     );
 }
@@ -1467,7 +1497,7 @@ fn the_step_3_check_reads_as_the_step_says() {
             "set",
             "wf",
             "--items",
-            r#"[{"kind":"time","at":"2000-01-01T00:00:00Z"}]"#,
+            r#"[{"kind":"time","at":"2000-01-01T00:00:00Z","signal":{"kind":"schedule"}}]"#,
         ],
         0,
     );
@@ -1831,10 +1861,7 @@ fn last_wait_ended(dir: &Path) -> bool {
 fn set_whose_read_after_the_write_fails_exits_0_and_says_it_recorded() {
     let dir = session();
     break_decisions(dir.path());
-    let r = set_items(
-        dir.path(),
-        &serde_json::json!([{"kind":"checks","ref":SHA,"checks":["build"]}]),
-    );
+    let r = set(dir.path(), "b7");
     assert_eq!(r["v"], 1, "{r}");
     assert_eq!(r["written"], "recorded", "{r}");
     assert_eq!(r["error"]["code"], "store_unreadable", "{r}");
@@ -1850,10 +1877,7 @@ fn set_whose_read_after_the_write_fails_exits_0_and_says_it_recorded() {
 #[test]
 fn clear_whose_read_after_the_write_fails_exits_0_and_says_it_ended() {
     let dir = session();
-    set_items(
-        dir.path(),
-        &serde_json::json!([{"kind":"checks","ref":SHA,"checks":["build"]}]),
-    );
+    set(dir.path(), "b7");
     break_decisions(dir.path());
     let r = run(dir.path(), &["wait", "clear", "wf"], 0);
     assert_eq!(r["written"], "ended", "{r}");
@@ -1928,6 +1952,325 @@ fn the_step_4_check_reads_as_the_step_says() {
     let r = show_dialog(dir.path(), &text);
     assert_eq!(marks(&r), vec![(identity, false)]);
     assert_eq!(r["dialog_need"], Value::Null);
+}
+
+// Items nothing will end, and the wake program (koto#1031) ----------------
+
+/// A ref a wake program is assumed to look up.
+const PULL_URL: &str = "https://github.com/o/r/pull/1";
+
+/// Open `anchor-<h>` with `--wake-watcher waker` and, when given, the path
+/// that says it's on.
+fn open_woken(dir: &Path, h: &str, on: Option<&Path>) {
+    let mut cmd = koto(dir);
+    cmd.args(["session", "anchor", "open", "--harness-session", h])
+        .args(["--source", "startup", "--wake-watcher", "waker"]);
+    if let Some(on) = on {
+        cmd.arg("--wake-watcher-on").arg(on);
+    }
+    cmd.assert().success();
+}
+
+/// `wait set wf` from the agent session of `anchor`, requiring `code`; the
+/// object it prints.
+fn set_from(dir: &Path, anchor: Option<&str>, items: &Value, code: i32) -> Value {
+    let mut cmd = koto(dir);
+    if let Some(anchor) = anchor {
+        cmd.env("KOTO_ANCHOR", anchor);
+    }
+    let out = cmd
+        .args(["wait", "set", "wf", "--items", &items.to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{items}: stdout {} stderr {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// [`set_from`] refused with `item_needs_signal`, with nothing written
+/// anywhere under the temp dir; the message.
+fn needs_signal(dir: &Path, anchor: Option<&str>, items: &Value) -> String {
+    let files = || {
+        walkdir(dir)
+            .into_iter()
+            .map(|p| (std::fs::read(&p).ok(), p))
+            .collect::<Vec<_>>()
+    };
+    let before = files();
+    let r = set_from(dir, anchor, items, 2);
+    assert_eq!(r["v"], 1, "{r}");
+    assert_eq!(r["error"]["code"], "item_needs_signal", "{r}");
+    assert_eq!(files(), before, "a refused set wrote something");
+    r["error"]["message"].as_str().unwrap().to_string()
+}
+
+fn checks_on(r: &str) -> Value {
+    serde_json::json!({"kind": "checks", "ref": r, "checks": ["build"]})
+}
+
+#[test]
+fn an_event_with_no_signal_is_refused_whatever_the_session_records() {
+    let dir = session();
+    open_anchor(dir.path(), "h1");
+    open_woken(dir.path(), "h2", None);
+    let items = serde_json::json!([
+        {"kind": "task", "task": "b7"},
+        {"kind": "event", "event": "the release ships"},
+    ]);
+    for anchor in [None, Some("anchor-h1"), Some("anchor-h2")] {
+        assert_eq!(
+            needs_signal(dir.path(), anchor, &items),
+            "item 1 (event) has no signal; an event item must say what will wake the session"
+        );
+    }
+}
+
+#[test]
+fn a_time_or_checks_item_with_no_signal_is_refused_with_no_wake_program() {
+    let dir = session();
+    open_anchor(dir.path(), "h1");
+    let time = serde_json::json!({"kind": "time", "at": "2999-01-01T00:00:00Z"});
+    for anchor in [None, Some("anchor-h1"), Some("anchor-gone")] {
+        for (item, kind) in [(&time, "time"), (&checks_on(PULL_URL), "checks")] {
+            assert_eq!(
+                needs_signal(dir.path(), anchor, &serde_json::json!([item])),
+                format!(
+                    "item 0 ({kind}) has no signal, and no program that wakes stopped sessions \
+                     started this one; add a \"signal\" saying what will wake the session"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn a_host_wait_finds_no_wake_program() {
+    let dir = session();
+    open_woken(dir.path(), "h1", None);
+    let r = run(
+        dir.path(),
+        &[
+            "wait",
+            "set",
+            "wf",
+            "--ended-by-host",
+            "waker",
+            "--items",
+            &serde_json::json!([checks_on(PULL_URL)]).to_string(),
+        ],
+        2,
+    );
+    assert_eq!(r["error"]["code"], "item_needs_signal", "{r}");
+    assert!(of_type(&lines(dir.path()), "wait_recorded").is_empty());
+}
+
+#[test]
+fn a_wake_program_signals_the_items_that_name_none() {
+    let dir = session();
+    open_woken(dir.path(), "h1", None);
+    let mine = serde_json::json!({"kind": "watcher", "name": "mine"});
+    let items = serde_json::json!([
+        {"kind": "time", "at": "2999-01-01T00:00:00Z"},
+        checks_on(PULL_URL),
+        {"kind": "time", "at": "2999-01-01T00:00:00Z", "signal": mine},
+        {"kind": "checks", "ref": SHA, "checks": ["build"], "signal": mine},
+    ]);
+    // A successor finds the program on the root, as it finds the pointer.
+    for anchor in ["anchor-h1", "anchor-h1-s2"] {
+        let r = set_from(dir.path(), Some(anchor), &items, 0);
+        let waker = serde_json::json!({"kind": "watcher", "name": "waker"});
+        let signals: Vec<&Value> = r["wait"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| &i["signal"])
+            .collect();
+        assert_eq!(signals, [&waker, &waker, &mine, &mine], "{r}");
+        assert_eq!(
+            (r["armed"].clone(), r["reason"].clone()),
+            (true.into(), "watcher".into())
+        );
+    }
+}
+
+#[test]
+fn a_checks_ref_in_another_form_is_refused_with_a_wake_program_too() {
+    let dir = session();
+    open_woken(dir.path(), "h1", None);
+    // `is_pull_url`'s own test holds the whole list.
+    for r in [SHA, "o/r#1", "https://github.com/o/r/pull/1/files"] {
+        let items = serde_json::json!([checks_on(r)]);
+        let message = needs_signal(dir.path(), Some("anchor-h1"), &items);
+        for says in [
+            "item 0 (checks)",
+            "https://github.com/<owner>/<repo>/pull/<n>",
+            "\"signal\"",
+        ] {
+            assert!(message.contains(says), "{r}: {message}");
+        }
+    }
+}
+
+#[test]
+fn a_stop_only_an_off_wake_program_would_end_reads_watcher_off() {
+    let dir = session();
+    let on = dir.path().join("on");
+    open_woken(dir.path(), "h1", Some(&on));
+    let items = serde_json::json!([checks_on(PULL_URL)]);
+    let standing = |r: &Value| (r["armed"].clone(), r["reason"].clone());
+    let off = (Value::Bool(false), Value::from("watcher-off"));
+    let armed = (Value::Bool(true), Value::from("watcher"));
+    // Recorded with its signal while the program is off, so it arms as soon
+    // as the file appears, and every later read looks again.
+    let r = set_from(dir.path(), Some("anchor-h1"), &items, 0);
+    assert_eq!(standing(&r), off, "{r}");
+    std::fs::write(&on, "x").unwrap();
+    assert_eq!(standing(&show(dir.path())), armed);
+    assert_eq!(standing(&show_harness(dir.path(), "h1", 0)), armed);
+    std::fs::write(&on, "").unwrap();
+    assert_eq!(standing(&show(dir.path())), off);
+    std::fs::remove_file(&on).unwrap();
+    assert_eq!(standing(&show(dir.path())), off);
+    let real = dir.path().join("real");
+    std::fs::write(&real, "x").unwrap();
+    std::os::unix::fs::symlink(&real, &on).unwrap();
+    assert_eq!(standing(&show(dir.path())), off);
+    assert_eq!(of_type(&lines(dir.path()), "wait_recorded").len(), 1);
+
+    // Another program's signal isn't this one's to switch off.
+    let other = serde_json::json!([{"kind": "event", "event": "e",
+        "signal": {"kind": "watcher", "name": "other"}}]);
+    let r = set_from(dir.path(), Some("anchor-h1"), &other, 0);
+    assert_eq!(standing(&r), armed, "{r}");
+}
+
+/// What an open prints, with the flags `args` after the source.
+fn open_prints(dir: &Path, args: &[&str]) -> String {
+    let out = koto(dir)
+        .args(["session", "anchor", "open", "--harness-session", "h1"])
+        .args(["--source", "startup"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn an_open_records_clears_and_refuses_the_wake_program() {
+    let dir = session();
+    let d = dir.path();
+    let wake = d.join("sessions/anchor-h1/ctx/koto/wake");
+    let recorded = || {
+        ["watcher", "watcher_on"].map(|f| std::fs::read_to_string(wake.join(f)).unwrap_or_default())
+    };
+    let both = ["--wake-watcher=waker", "--wake-watcher-on=/on"];
+    let invalid = |out: &str| out.lines().any(|l| l == "wake_watcher=invalid");
+
+    assert!(!invalid(&open_prints(d, &both)));
+    assert_eq!(recorded(), ["waker", "/on"]);
+    // An open told nothing leaves it; one that records what the start was
+    // handed, and was handed none, clears it.
+    open_prints(d, &[]);
+    assert_eq!(recorded(), ["waker", "/on"]);
+    assert!(!invalid(&open_prints(d, &["--record-authority"])));
+    assert_eq!(recorded(), ["", ""]);
+    open_prints(d, &both);
+    assert!(!invalid(&open_prints(d, &["--wake-watcher="])));
+    assert_eq!(recorded(), ["", ""]);
+
+    // A malformed value records neither and says so, and the open succeeds.
+    for bad in [
+        ["--wake-watcher=a b", "--wake-watcher-on=/on"],
+        ["--wake-watcher=waker", "--wake-watcher-on=on"],
+        ["--wake-watcher=--x", "--wake-watcher-on=-y"],
+    ] {
+        open_prints(d, &both);
+        let out = open_prints(d, &bad);
+        assert!(invalid(&out), "{bad:?}: {out}");
+        assert!(out.contains("anchor=anchor-h1\n"), "{bad:?}: {out}");
+        assert_eq!(recorded(), ["", ""], "{bad:?}");
+    }
+}
+
+#[test]
+fn an_open_takes_a_value_that_is_not_utf8_as_malformed() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = session();
+    let out = koto(dir.path())
+        .args(["session", "anchor", "open", "--harness-session", "h1"])
+        .args(["--source", "startup", "--wake-watcher=waker"])
+        .arg(OsStr::from_bytes(b"--wake-watcher-on=/on\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert!(printed.contains("wake_watcher=invalid\n"), "{printed}");
+    assert!(!dir
+        .path()
+        .join("sessions/anchor-h1/ctx/koto/wake/watcher")
+        .exists());
+}
+
+#[test]
+fn a_need_item_lists_the_needs_that_closed_and_the_option_chosen() {
+    let dir = session();
+    init(dir.path(), "other");
+    let picked = raise_typed(dir.path(), "wf");
+    let dropped = raise_typed(dir.path(), "wf");
+    let (plain, plain_id) = raise_need(dir.path(), "wf", "other");
+    let open = raise_typed(dir.path(), "wf");
+    let mut items = need_items(&[&picked, &dropped, &plain, &open]);
+    items
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"kind": "task", "task": "b7"}));
+    let r = set_items(dir.path(), &items);
+    assert_eq!(first_item(&r)["closed"], serde_json::json!([]), "{r}");
+    assert!(r["wait"]["items"][1].get("closed").is_none(), "{r}");
+
+    let id = |identity: &str| identity.split_once('/').unwrap().1.to_string();
+    run(
+        dir.path(),
+        &[
+            "decisions",
+            "answer",
+            "wf",
+            &id(&picked),
+            "--by",
+            "person:owner",
+            "--program",
+            "owner-app",
+            "--option",
+            "no",
+        ],
+        0,
+    );
+    close_need(dir.path(), "wf", &id(&dropped), "withdrawn");
+    close_need(dir.path(), "wf", &plain_id, "settled");
+    let r = show(dir.path());
+    // The plain need's answer was free text, which is never shown.
+    assert_eq!(
+        first_item(&r)["closed"],
+        serde_json::json!([
+            {"identity": picked, "outcome": "settled", "option": "no"},
+            {"identity": dropped, "outcome": "withdrawn"},
+            {"identity": plain, "outcome": "settled"},
+        ]),
+        "{r}"
+    );
+    assert_eq!(first_item(&r)["met"], false, "{r}");
 }
 
 // Host-attested waits (koto#1028) ---------------------------------------

@@ -1532,6 +1532,18 @@ newlines trimmed. And a `session` item can say `children: true` in place of
 `sessions`, which resolves to every session whose parent is this one, at the
 time of the tick.
 
+Give each item something to end it. An `event` item must carry a `signal`;
+the template doesn't compile without one. A `time` or `checks` item may leave
+it out, since whether anything will end it depends on the session that reaches
+the state: when a program that wakes stopped sessions started that session,
+koto records the item with that program's signal, and otherwise records it as
+it is, and the read says `no-signal`. A `checks` item gets that signal only
+when its `ref`, once resolved, is exactly
+`https://github.com/<owner>/<repo>/pull/<n>`, so check the URL where the agent
+submits it rather than taking any text that names a pull request. Name a
+`signal` in the template only when the same thing wakes every session that
+runs it, since koto never replaces one you wrote.
+
 When koto records it: every `koto next` that ends in the state, after the
 tick's own writes (children it spawned included), records the state's wait as
 a `wait_recorded` event with `source: {state: <name>}`, and under
@@ -1562,7 +1574,8 @@ Compile-time rules: not on a terminal state, not an empty list, no unknown
 field on an item, and each item must pass the same checks as
 `koto wait set` with references left unresolved (a known kind, its target
 present and well formed, `next-instruction` alone, `children` only on a
-`session` item, only as `true`, and never beside `sessions`). Every error
+`session` item, only as `true`, and never beside `sessions`), and an `event`
+item has a `signal`. Every error
 names the state. A state without `wait:` compiles to exactly what it did
 before the field existed.
 

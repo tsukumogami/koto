@@ -4,7 +4,8 @@
 //! The bucket is untrusted for the reserved area. Before any key is fetched,
 //! [`drop_from_manifest`] takes out what a copy must never carry: the
 //! observed marker (`koto/anchor/observed`), an anchor's recorded authority
-//! (`koto/anchor/authority`), a close record
+//! (`koto/anchor/authority`), the program that wakes its agent session
+//! (`koto/wake/watcher` and `koto/wake/watcher_on`), a close record
 //! (`koto/anchor-close`), every `koto/links/closes/*` link, any
 //! `koto/imported-from` the source carried, and any key whose first
 //! component spells `koto` in another case, and every continues relation
@@ -59,6 +60,10 @@ pub fn dropped_on_import(key: &str) -> bool {
         // The authority an agent session's start handed its anchor belongs
         // to that start on that host; a moved copy holds none (R25).
         || key == crate::session::anchor::AUTHORITY_KEY
+        // So does the program that wakes it, and the path on that host
+        // that says the program is on.
+        || key == crate::session::anchor::WAKE_WATCHER_KEY
+        || key == crate::session::anchor::WAKE_WATCHER_ON_KEY
         // The mode record, leases and activity are this host's presence
         // facts; another host's copy never replaces them.
         || key == crate::session::anchor::MODE_KEY

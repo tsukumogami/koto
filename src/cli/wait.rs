@@ -43,6 +43,15 @@
 //! is known to exist, what they name. A refused `set` exits 2 with
 //! `invalid_items` and writes no record, no pointer and no flag.
 //!
+//! It then refuses, exit 2 with `item_needs_signal` and nothing written, an
+//! item nothing will end: an `event` item with no signal always, and a
+//! `time` or `checks` item with no signal unless the session's root anchor
+//! records a program that wakes stopped sessions and can read that item
+//! ([`validate::fill_signals`]). Such an item is recorded with the signal
+//! `{kind: watcher, name: <program>}`. The read then arms on that program
+//! only while the file its launcher named is there
+//! ([`anchor::RecordedWatcher::is_off`]).
+//!
 //! Every read computes `met` for `session`, `need` and `time` items through
 //! [`StoreLookups`], koto's answers to the read's questions about the
 //! sessions and needs a wait names. A named session the store no longer
@@ -86,8 +95,8 @@ use crate::session::links::{self, LinkHints, LinkKind};
 use crate::session::SessionBackend;
 use crate::waits::validate;
 use koto_session_reader::waits::{
-    self, ActivityHook, Lookups, OpenNeed, SessionStanding, WaitEndReason, WaitItem, WaitItemKind,
-    WaitSource,
+    self, ActivityHook, ClosedNeed, Lookups, OpenNeed, SessionStanding, WaitEndReason, WaitItem,
+    WaitItemKind, WaitSource,
 };
 
 use super::read_error::ReadRefusal;
@@ -262,6 +271,21 @@ fn harness_from_env() -> Option<String> {
     let named = anchor::anchor_from_env()?;
     let id = anchor::family_base(&named).strip_prefix(anchor::ANCHOR_PREFIX)?;
     anchor::valid_token(id).then(|| id.to_string())
+}
+
+/// The wake program recorded on harness session `id`'s root anchor, if any.
+/// Like the pointer, it's only ever read from the root, never a successor.
+fn wake_watcher(backend: &dyn SessionBackend, id: &str) -> Option<anchor::RecordedWatcher> {
+    if !anchor::valid_token(id) {
+        return None;
+    }
+    anchor::read_wake_watcher(&backend.session_dir(&anchor::anchor_name(id)))
+}
+
+/// The program that wakes the agent session `KOTO_ANCHOR` names once its
+/// wait has a met item, as its start recorded it.
+pub(crate) fn wake_program_from_env(backend: &dyn SessionBackend) -> Option<String> {
+    wake_watcher(backend, &harness_from_env()?).map(|w| w.program)
 }
 
 /// `<koto home>/waits`, when the koto home resolves.
@@ -444,15 +468,20 @@ fn pointed_record<'e>(events: &'e [Event], seq: u64, id: &str) -> Option<&'e Wai
         })
 }
 
-/// A caller error in `set`'s input: exit 2, nothing written.
-fn refuse_items(message: String) -> ! {
+/// A caller error in `set`'s input: exit 2 with `code`, nothing written.
+fn refuse_set(code: &str, message: &str) -> ! {
     exit_with_error_code(
         serde_json::json!({
             "v": waits::READ_VERSION,
-            "error": {"code": "invalid_items", "message": message},
+            "error": {"code": code, "message": message},
         }),
         EXIT_CALLER_ERROR,
     );
+}
+
+/// [`refuse_set`] for items that are malformed or name what isn't there.
+fn refuse_items(message: String) -> ! {
+    refuse_set("invalid_items", &message)
 }
 
 /// The session's whole log, or the refusal that says why it can't be read.
@@ -471,16 +500,23 @@ fn read_log(backend: &dyn SessionBackend, name: &str) -> Vec<Event> {
 /// koto's answers to the read's questions: a session's standing from the
 /// store and its log and template, a need's standing for the waiting
 /// session, read from the local store once for every need the current wait
-/// names, and the open typed needs the waiting session's run raised.
+/// names, the open typed needs the waiting session's run raised, and the
+/// wake program of the harness session that recorded the wait.
 struct StoreLookups<'b> {
     backend: &'b crate::session::Backend,
     needs: BTreeMap<String, NeedStanding>,
+    watcher: Option<anchor::RecordedWatcher>,
     open: Result<Vec<(String, String)>, String>,
 }
 
 impl<'b> StoreLookups<'b> {
     fn new(backend: &'b crate::session::Backend, session: &str, events: &[Event]) -> Self {
-        let identities: Vec<String> = waits::current_wait(events)
+        let current = waits::current_wait(events);
+        let watcher = current
+            .as_ref()
+            .and_then(|c| c.record.harness_session.as_deref())
+            .and_then(|id| wake_watcher(backend, id));
+        let identities: Vec<String> = current
             .map(|c| {
                 c.record
                     .items
@@ -500,6 +536,7 @@ impl<'b> StoreLookups<'b> {
         StoreLookups {
             backend,
             needs,
+            watcher,
             open: open_typed_needs(backend, session),
         }
     }
@@ -539,9 +576,28 @@ impl Lookups for StoreLookups<'_> {
     fn need_open(&self, identity: &str) -> Option<bool> {
         match self.needs.get(identity)? {
             NeedStanding::Open => Some(true),
-            NeedStanding::Closed(_) => Some(false),
+            NeedStanding::Closed { .. } => Some(false),
             NeedStanding::Foreign(_) | NeedStanding::Unresolved => None,
         }
+    }
+
+    fn need_closed(&self, identity: &str) -> Option<ClosedNeed> {
+        match self.needs.get(identity)? {
+            NeedStanding::Closed { state, option } => Some(ClosedNeed {
+                identity: identity.to_string(),
+                outcome: state.to_string(),
+                option: option.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Only the program this session's start recorded can be told off: koto
+    /// knows nothing of any other watcher an item names.
+    fn watcher_off(&self, name: &str) -> bool {
+        self.watcher
+            .as_ref()
+            .is_some_and(|w| w.program == name && w.is_off())
     }
 }
 
@@ -676,45 +732,26 @@ fn new_wait_id(name: &str, events: &[Event], now: &str) -> String {
     format!("w-{}", &hex::encode(h.finalize())[..12])
 }
 
-/// The most bytes an `--ended-by-host` program name holds.
-const ENDED_BY_CAP: usize = 64;
-
-/// A caller error in `--ended-by-host`: exit 2 with `code`, nothing written.
-fn refuse_ended_by(code: &str, message: &str) -> ! {
-    exit_with_error_code(
-        serde_json::json!({
-            "v": waits::READ_VERSION,
-            "error": {"code": code, "message": message},
-        }),
-        EXIT_CALLER_ERROR,
-    );
-}
-
 /// Check `--ended-by-host` before anything is read or written. A session
 /// that runs koto's hook records `seen` the normal way, so the flag is
 /// refused whenever `KOTO_ANCHOR` is set to anything, valid or not. The
-/// name is 1 to [`ENDED_BY_CAP`] ASCII letters, digits, `.`, `_` or `-`, so
-/// it prints as itself wherever a reader shows it.
+/// name follows [`anchor::valid_program_name`].
 fn check_ended_by(program: &str) {
     let anchored = std::env::var_os(anchor::ANCHOR_ENV)
         .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     if anchored {
-        refuse_ended_by(
+        refuse_set(
             "ended_by_host_under_anchor",
             "--ended-by-host is for a host program recording a wait for a session with no koto \
              hook; KOTO_ANCHOR is set, so record the wait without it",
         );
     }
-    let valid = !program.is_empty()
-        && program.len() <= ENDED_BY_CAP
-        && program
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if !valid {
-        refuse_ended_by(
+    if !anchor::valid_program_name(program) {
+        refuse_set(
             "invalid_ended_by",
             &format!(
-                "--ended-by-host must be 1 to {ENDED_BY_CAP} ASCII letters, digits, '.', '_' or '-'"
+                "--ended-by-host must be 1 to {} ASCII letters, digits, '.', '_' or '-'",
+                anchor::MAX_PROGRAM_NAME
             ),
         );
     }
@@ -729,7 +766,7 @@ fn handle_set(
     if let Some(program) = ended_by_host {
         check_ended_by(program);
     }
-    let items = parse_items(raw_items);
+    let mut items = parse_items(raw_items);
     let events = read_log(backend, name);
     let targets = StoreTargets {
         backend,
@@ -737,6 +774,13 @@ fn handle_set(
     };
     if let Err(e) = validate::resolve(&items, &targets) {
         refuse_items(format!("--items: {e}"));
+    }
+    // `--ended-by-host` is refused under `KOTO_ANCHOR`, so a host's wait
+    // finds no program here.
+    let program = wake_program_from_env(backend);
+    validate::fill_signals(&mut items, program.as_deref());
+    if let Some(why) = validate::needs_signal(&items, program.as_deref()) {
+        refuse_set("item_needs_signal", &why);
     }
     if let Err(e) = record(
         backend,

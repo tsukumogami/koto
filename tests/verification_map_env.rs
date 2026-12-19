@@ -5,8 +5,8 @@
 //! `KOTO_SESSIONS_BASE` on every command its gate starts, so a suite started
 //! there would otherwise run against that run's store.
 //!
-//! It removes `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR` and `KOTO_AUTHORITY`
-//! the same way. A session started through a workspace manager can export
+//! It removes `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR`, `KOTO_AUTHORITY`,
+//! `KOTO_WAKE_WATCHER` and `KOTO_WAKE_WATCHER_ON` the same way. A session started through a workspace manager can export
 //! them, and a suite that inherits them reads the caller's anchor instead
 //! of its own fixture, so a test could write under the caller's real state.
 //!
@@ -136,9 +136,15 @@ fn the_check_refuses_a_set_variable_without_starting_the_command() {
     }
 }
 
-/// The anchor and authority variables the wrapper removes along with the
-/// store variables. Hosted CI sets none of them.
-const ANCHOR_NAMES: [&str; 3] = ["KOTO_ANCHOR", "KOTO_DISPATCHER_ANCHOR", "KOTO_AUTHORITY"];
+/// The anchor, authority and wake program variables the wrapper removes
+/// along with the store variables. Hosted CI sets none of them.
+const ANCHOR_NAMES: [&str; 5] = [
+    "KOTO_ANCHOR",
+    "KOTO_DISPATCHER_ANCHOR",
+    "KOTO_AUTHORITY",
+    "KOTO_WAKE_WATCHER",
+    "KOTO_WAKE_WATCHER_ON",
+];
 
 #[test]
 fn the_wrapper_starts_its_command_with_no_anchor_or_authority_variable() {

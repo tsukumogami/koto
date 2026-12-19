@@ -204,8 +204,8 @@ fn compile_wait(
     crate::waits::validate::check_template_items(&value).map_err(|e| {
         refuse(
             e,
-            "give each item a known kind and that kind's target fields \
-             (see the koto-author skill's template format)",
+            "give each item a known kind and that kind's target fields, and an `event` item \
+             a `signal` (see the koto-author skill's template format)",
         )
     })?;
     serde_json::from_value(value).map_err(|e| refuse(e.to_string(), "fix the item"))
@@ -3944,6 +3944,11 @@ Done.
             (
                 "      - kind: next-instruction\n      - kind: event\n        event: e\n",
                 "can't be combined",
+            ),
+            (
+                "      - kind: time\n        at: \"2999-01-01T00:00:00Z\"\n      \
+                 - kind: event\n        event: \"{{WHAT}}\"\n",
+                "item 1 (event) has no signal",
             ),
         ] {
             let err = compile_src(&wait_template(wait, ""))

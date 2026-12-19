@@ -398,6 +398,19 @@ Every `koto session mode` verb prints its error on **stdout** in the nested shap
 
 ---
 
+## koto wait set refusals: invalid_items, item_needs_signal
+
+`koto wait set` prints its refusal on **stdout** as `{"v":1,"error":{"code":"…","message":"…"}}`, exits 2 and writes nothing. Both codes name the item by its index, counting from 0:
+
+| Code | Cause | Agent response |
+|---|---|---|
+| `invalid_items` | The item is malformed or its target doesn't hold up: an unknown kind or field, a session that doesn't exist, a need that isn't open | Fix the item |
+| `item_needs_signal` | The item is well formed, but nothing would ever end the wait. It's an `event` item with no `signal`, or a `time` or `checks` item with none that no wake program can be assumed to end | Follow the message. For a `checks` item whose `ref` isn't a pull request's exact URL, write it as `https://github.com/<owner>/<repo>/pull/<n>`. Otherwise start something that will wake you, such as a background task, and name it in `signal`. Don't name a signal nothing will send |
+
+The other `koto wait` codes are in [command-reference.md](command-reference.md#koto-wait).
+
+---
+
 ## Nested tick refusals
 
 `koto next` runs a state's `default_action` and its command gates as child processes, and

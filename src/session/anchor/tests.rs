@@ -70,6 +70,7 @@ fn req(harness: &str, source: Source) -> OpenRequest {
         workspace: None,
         transcript_path: None,
         authority: None,
+        wake: None,
         pointer_prefix: None,
     }
 }
@@ -1855,6 +1856,157 @@ fn an_open_records_the_authority_it_was_handed_and_only_with_the_flag() {
     open(&b, &with(Some(""))).unwrap();
     assert!(matches!(read_authority(&dir), AuthorityRead::Record(r) if r.is_empty()));
     assert!(b.meta(&anchor, AUTHORITY_KEY).is_none());
+}
+
+// ===== Wake program =====
+
+fn wake(program: &str, on: &str) -> WakeWatcher {
+    WakeWatcher::parse(Some(program), Some(on)).unwrap()
+}
+
+/// The program and path recorded on `name`, as their files hold them.
+fn recorded_wake(b: &LocalBackend, name: &str) -> (Option<String>, Option<String>) {
+    let read = |key| std::fs::read_to_string(b.session_dir(name).join("ctx").join(key)).ok();
+    (read(WAKE_WATCHER_KEY), read(WAKE_WATCHER_ON_KEY))
+}
+
+#[test]
+fn a_wake_program_is_taken_whole_or_not_at_all() {
+    let name = "x".repeat(MAX_PROGRAM_NAME);
+    let path = format!("/{}", "x".repeat(MAX_WATCHER_ON_PATH - 1));
+    assert_eq!(
+        WakeWatcher::parse(Some(&name), Some(&path)),
+        Some(WakeWatcher {
+            program: Some(name.clone()),
+            on: Some(path.clone()),
+        })
+    );
+    // Nothing handed, or a path with no program, is none at all.
+    for (program, on) in [
+        (None, None),
+        (Some(""), Some("")),
+        (None, Some("/on")),
+        (Some(""), Some("/on")),
+    ] {
+        assert_eq!(
+            WakeWatcher::parse(program, on),
+            Some(WakeWatcher::default()),
+            "{program:?} {on:?}"
+        );
+    }
+    let (long_name, long_path) = (format!("{name}x"), format!("{path}x"));
+    for (program, on) in [
+        ("a b", "/on"),
+        ("a/b", "/on"),
+        ("caf\u{e9}", "/on"),
+        ("a\n", "/on"),
+        (long_name.as_str(), "/on"),
+        ("waker", "on"),
+        ("waker", "~/on"),
+        ("waker", "/a\nb"),
+        ("waker", "/a\u{85}b"),
+        ("waker", long_path.as_str()),
+        ("", "relative"),
+    ] {
+        assert_eq!(
+            WakeWatcher::parse(Some(program), Some(on)),
+            None,
+            "{program:?} {on:?}"
+        );
+    }
+}
+
+#[test]
+fn an_open_records_the_wake_program_it_was_handed_or_clears_it() {
+    let (_t, b) = backend();
+    let with = |wake: Option<WakeWatcher>, source| OpenRequest {
+        wake,
+        ..req("a1", source)
+    };
+    let some = |s: &str| Some(s.to_string());
+    open(&b, &with(Some(wake("waker", "/on")), Source::Startup)).unwrap();
+    assert_eq!(recorded_wake(&b, "anchor-a1"), (some("waker"), some("/on")));
+    // An open handed none leaves it, and the manifest never lists it.
+    open(&b, &with(None, Source::Compact)).unwrap();
+    assert_eq!(recorded_wake(&b, "anchor-a1"), (some("waker"), some("/on")));
+    assert!(b.meta("anchor-a1", WAKE_WATCHER_KEY).is_none());
+    assert!(b.meta("anchor-a1", WAKE_WATCHER_ON_KEY).is_none());
+    // Another program replaces both, the path it has none of included.
+    let other = WakeWatcher::parse(Some("other"), None).unwrap();
+    open(&b, &with(Some(other), Source::Resume)).unwrap();
+    assert_eq!(recorded_wake(&b, "anchor-a1"), (some("other"), None));
+    open(&b, &with(Some(WakeWatcher::default()), Source::Resume)).unwrap();
+    assert_eq!(recorded_wake(&b, "anchor-a1"), (None, None));
+}
+
+/// A resume whose anchor closed opens a successor; a reader finds the
+/// program from the session's id, so it's the root that holds it.
+#[test]
+fn a_successors_open_records_the_wake_program_on_the_root() {
+    let (_t, b) = backend();
+    open_keyed(&b, "a1", "k1");
+    close(&b, "k1", "a1").unwrap();
+    let out = open_with(
+        &b,
+        OpenRequest {
+            wake: Some(wake("waker", "/on")),
+            ..req("a1", Source::Resume)
+        },
+    );
+    assert_eq!(out.anchor, "anchor-a1-s2");
+    assert_eq!(
+        recorded_wake(&b, "anchor-a1"),
+        (Some("waker".to_string()), Some("/on".to_string()))
+    );
+    assert_eq!(recorded_wake(&b, "anchor-a1-s2"), (None, None));
+    assert_eq!(
+        read_wake_watcher(&b.session_dir("anchor-a1")).map(|w| w.program),
+        Some("waker".to_string())
+    );
+}
+
+#[test]
+fn a_recorded_wake_program_is_off_unless_its_file_is_there_with_something_in_it() {
+    let (t, b) = backend();
+    let on = t.path().join("on");
+    let open_wake = |w: WakeWatcher| {
+        open_with(
+            &b,
+            OpenRequest {
+                wake: Some(w),
+                ..req("a1", Source::Startup)
+            },
+        )
+    };
+    open_wake(wake("waker", on.to_str().unwrap()));
+    let dir = b.session_dir("anchor-a1");
+    let off = || read_wake_watcher(&dir).unwrap().is_off();
+    assert!(off(), "no file");
+    std::fs::write(&on, "").unwrap();
+    assert!(off(), "an empty file");
+    std::fs::write(&on, "x").unwrap();
+    assert!(!off(), "a file with something in it");
+    let real = t.path().join("real");
+    std::fs::rename(&on, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &on).unwrap();
+    assert!(off(), "a symlink to one");
+    std::fs::remove_file(&on).unwrap();
+    std::fs::create_dir(&on).unwrap();
+    assert!(off(), "a directory");
+    // A recorded path that can't be read back can't say the program is on.
+    std::fs::write(dir.join("ctx").join(WAKE_WATCHER_ON_KEY), "relative").unwrap();
+    assert!(off(), "a path koto wouldn't record");
+    // With no path recorded, nothing says it's off.
+    open_wake(WakeWatcher::parse(Some("waker"), None).unwrap());
+    assert!(!off(), "no path");
+    // A name koto wouldn't record, or one behind a symlink, is no program.
+    let name = dir.join("ctx").join(WAKE_WATCHER_KEY);
+    std::fs::write(&name, "a b").unwrap();
+    assert_eq!(read_wake_watcher(&dir), None);
+    std::fs::remove_file(&name).unwrap();
+    std::fs::write(&real, "waker").unwrap();
+    std::os::unix::fs::symlink(&real, &name).unwrap();
+    assert_eq!(read_wake_watcher(&dir), None);
 }
 
 // ===== Origin =====

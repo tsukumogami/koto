@@ -8,12 +8,13 @@
 //! usual `{"error", "command"}` object and exits 2; any other failure exits
 //! 3. Neither prints an `anchor=` line.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Subcommand;
 
-use crate::session::anchor::{self, AnchorRefusal, Observe, OpenRequest, Source};
+use crate::session::anchor::{self, AnchorRefusal, Observe, OpenRequest, Source, WakeWatcher};
 use crate::session::{fleet, Backend, SessionBackend};
 
 /// The `koto session anchor` verbs.
@@ -43,6 +44,14 @@ pub enum AnchorCommand {
     /// `<prefix>/<dispatcher>/ctx/koto/dispatched/<own prefix>/<anchor>`,
     /// create-only. A pointer that can't be written warns on stderr and
     /// never fails the open.
+    ///
+    /// `--wake-watcher` and `--wake-watcher-on` record the program that
+    /// wakes the session, and the file that says it's on, on `anchor-<ID>`
+    /// itself, never a successor, in place of an earlier start's. An open
+    /// with either of them or `--record-authority` records both, so one
+    /// that's missing or empty is cleared; an open with none of the three
+    /// leaves the record alone. A malformed value records neither, prints
+    /// `wake_watcher=invalid` and never fails the open.
     ///
     /// Runs under the anchor's lock and never reads `KOTO_ANCHOR`. Prints
     /// `anchor=<name>`, `opened=new|continued|reopened|successor` and
@@ -98,6 +107,25 @@ pub enum AnchorCommand {
         /// verbs whose release it governs, until every pin step lands.
         #[arg(long = "record-authority", hide = true)]
         record_authority: bool,
+
+        /// The program that wakes this agent session when a wait it
+        /// declared has a met item, recorded on the session's first anchor:
+        /// 1 to 64 letters, digits, `.`, `_` or `-`; empty for none
+        #[arg(
+            long = "wake-watcher",
+            value_name = "PROGRAM",
+            allow_hyphen_values = true
+        )]
+        wake_watcher: Option<OsString>,
+
+        /// The file whose presence says that program is on: an absolute
+        /// path of at most 1024 bytes
+        #[arg(
+            long = "wake-watcher-on",
+            value_name = "PATH",
+            allow_hyphen_values = true
+        )]
+        wake_watcher_on: Option<OsString>,
     },
 
     /// Write an observed marker into one anchor.
@@ -207,7 +235,21 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
             workspace,
             transcript_path,
             record_authority,
+            wake_watcher,
+            wake_watcher_on,
         } => {
+            let handed = record_authority || wake_watcher.is_some() || wake_watcher_on.is_some();
+            // A value that isn't UTF-8 is malformed, like any other the
+            // grammar refuses: a lone replacement character is neither a
+            // name nor an absolute path, so it stands in for one.
+            let text = |v: Option<OsString>| {
+                v.map(|v| v.into_string().unwrap_or_else(|_| "\u{fffd}".to_string()))
+            };
+            let wake = WakeWatcher::parse(
+                text(wake_watcher).as_deref(),
+                text(wake_watcher_on).as_deref(),
+            );
+            let wake_invalid = wake.is_none();
             let from_env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
             let dispatched_by = dispatched_by
                 .filter(|d| !d.is_empty())
@@ -235,6 +277,7 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                 // An unset or non-UTF-8 variable hands nothing.
                 authority: record_authority
                     .then(|| std::env::var(anchor::AUTHORITY_ENV).unwrap_or_default()),
+                wake: handed.then(|| wake.unwrap_or_default()),
                 pointer_prefix: match backend {
                     Backend::Cloud(c) => Some(c.workspace_prefix().to_string()),
                     Backend::Local(_) => None,
@@ -255,6 +298,9 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
             }
             if let Some(until) = &outcome.inherit_until {
                 println!("inherit_until={until}");
+            }
+            if wake_invalid {
+                println!("wake_watcher=invalid");
             }
             // The anchor's own workspace prefix, so a start hook can hand
             // its workers this anchor's prefix beside its name.

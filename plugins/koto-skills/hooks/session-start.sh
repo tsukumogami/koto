@@ -26,9 +26,15 @@
 #      the start was handed in `KOTO_AUTHORITY` in the anchor, or clears an
 #      earlier start's; the variable stays in that one call's environment,
 #      never on a command line. A koto from before the flag refuses it, and
-#      the open runs again without it, recording nothing. A koto from before
-#      the origin record refuses a dispatcher that isn't an anchor name, and
-#      the open runs again without the dispatcher;
+#      the open runs again without it, recording nothing. The open also
+#      records the program that wakes this agent session when a wait it
+#      declared has a met item (`KOTO_WAKE_WATCHER`) and the file that says
+#      the program is on (`KOTO_WAKE_WATCHER_ON`), or clears an earlier
+#      start's. A koto from before those flags refuses them, and the open
+#      runs again without them; a value koto calls malformed records neither
+#      and adds `wake_watcher=invalid` to the log's result line. A koto from
+#      before the origin record refuses a dispatcher that isn't an anchor
+#      name, and the open runs again without the dispatcher;
 #   5. replaces its block of `CLAUDE_ENV_FILE`, which Claude Code sources
 #      before every shell command, when that file can be written safely:
 #      `export KOTO_ANCHOR` and `export KOTO_DISPATCHER_ANCHOR`, both naming
@@ -51,7 +57,8 @@
 #      `unset NIWA_REAP_KEY`, since the key is this hook's to record and must
 #      not reach a child, `unset KOTO_AUTHORITY`, so no shell of the session
 #      and no worker or `claude -p` it launches carries the start's
-#      authority, and `:`, because each env file is one link of an
+#      authority, `unset KOTO_WAKE_WATCHER` and `unset KOTO_WAKE_WATCHER_ON`,
+#      since the program wakes this session and not what it launches, and `:`, because each env file is one link of an
 #      `&&` chain and must end with status 0. When the file can't be written
 #      safely it returns the `KOTO_ANCHOR` export line as additionalContext
 #      instead, only for an anchor the open printed; a failure writing it
@@ -473,11 +480,29 @@ open_refused() {
   return 0
 }
 
-# open_anchor <arg...>: runs the open with --record-authority, and when that
-# is refused, which a koto from before the flag does, again without it, so
-# such a koto still opens the anchor (recording no authority). Sets out and
-# status.
+# The program that wakes this agent session once a wait it declared has a
+# met item, and the file that says the program is on. koto judges both. Each
+# is cut a little past the longest value koto takes, so an oversized one
+# never reaches the command line whole and is still refused as too long. A
+# variable that isn't set adds no flag: --record-authority alone tells koto
+# to clear what an earlier start recorded.
+wake_args=()
+cut_bytes "${KOTO_WAKE_WATCHER:-}" 1028
+[ -n "$CUT" ] && wake_args+=("--wake-watcher=$CUT")
+cut_bytes "${KOTO_WAKE_WATCHER_ON:-}" 1028
+[ -n "$CUT" ] && wake_args+=("--wake-watcher-on=$CUT")
+
+# open_anchor <arg...>: runs the open with the wake program's flags and
+# --record-authority. A koto from before a flag refuses the whole open, so a
+# refused one runs again without the wake program's, and then without
+# --record-authority: such a koto still opens the anchor, recording what it
+# knows how to. Sets out and status.
 open_anchor() {
+  if [ "${#wake_args[@]}" -gt 0 ]; then
+    out="$(koto_clean "$@" "${wake_args[@]}" --record-authority)"
+    status=$?
+    open_refused || return 0
+  fi
   out="$(koto_clean "$@" --record-authority)"
   status=$?
   if open_refused; then
@@ -504,6 +529,7 @@ observed=""
 previous=""
 inherit_until=""
 prefix=""
+wake_note=""
 while IFS= read -r line; do
   case "$line" in
     anchor=*) anchor="${line#anchor=}" ;;
@@ -512,6 +538,7 @@ while IFS= read -r line; do
     previous=*) previous="${line#previous=}" ;;
     inherit_until=*) inherit_until="${line#inherit_until=}" ;;
     prefix=*) prefix="${line#prefix=}" ;;
+    wake_watcher=invalid) wake_note=" wake_watcher=invalid" ;;
   esac
 done <<<"$out"
 [[ "$anchor" =~ $ANCHOR_RE ]] || anchor=""
@@ -535,7 +562,7 @@ elif open_refused; then
 else
   exported="$derived"
 fi
-log_line "source=$start_source result anchor=${anchor:--} exported=${exported:--} prefix=$([ -n "$prefix" ] && echo yes || echo no)"
+log_line "source=$start_source result anchor=${anchor:--} exported=${exported:--} prefix=$([ -n "$prefix" ] && echo yes || echo no)$wake_note"
 
 # The env file is written only when it is a regular file, or not there yet,
 # in a directory of this session's own that isn't a symlink.
@@ -579,6 +606,8 @@ if [ -n "$env_dir" ]; then
     fi
     printf 'unset NIWA_REAP_KEY\n'
     printf 'unset KOTO_AUTHORITY\n'
+    printf 'unset KOTO_WAKE_WATCHER\n'
+    printf 'unset KOTO_WAKE_WATCHER_ON\n'
     printf ':\n'
     printf '%s\n' "$BLOCK_END"
   } >"$tmp" || {
