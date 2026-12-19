@@ -20,6 +20,7 @@ use crate::decisions::{
     ask, attempts, attest, chain, codes, packets, prompt, store, typed, DecisionError,
     FORMAT_VERSION,
 };
+use crate::session::fleet::shown;
 use crate::session::{Backend, SessionBackend};
 
 use super::{exit_with_error_code, EXIT_CALLER_ERROR, EXIT_INFRASTRUCTURE};
@@ -4322,5 +4323,423 @@ pub fn handle_attempts(backend: &Backend, args: &AttemptsArgs) -> Result<()> {
         "{}",
         serde_json::to_string(&attempts::attempts(backend, &position, &filters))?
     );
+    Ok(())
+}
+
+/// The flags `koto decisions copies` takes.
+#[derive(Args, Debug, Clone, Default)]
+pub struct CopiesArgs {
+    /// The receiving session whose reserved area to read
+    #[arg(long = "in", id = "in_session", value_name = "SESSION")]
+    pub in_session: String,
+    /// Only the child with this name or session id: the name is matched
+    /// against the keys, reading no copy
+    #[arg(long, value_name = "NAME_OR_ID")]
+    pub child: Option<String>,
+    /// Only records with this name (their question, label, what or key, or
+    /// their record id), and the entries aimed at them
+    #[arg(long, value_name = "NAME")]
+    pub decision: Option<String>,
+    /// Only records whose text, question content or aimed entries hold
+    /// this text
+    #[arg(long, value_name = "TEXT")]
+    pub grep: Option<String>,
+    /// Only records written at or after this time
+    #[arg(long, value_name = "TIME")]
+    pub since: Option<String>,
+    /// Only records written before this time
+    #[arg(long, value_name = "TIME")]
+    pub until: Option<String>,
+    /// Only records whose deciding session has this name or session id
+    #[arg(long, value_name = "NAME_OR_ID")]
+    pub decider: Option<String>,
+    /// Only questions and needs still open, each with its inherit and
+    /// dismiss command
+    #[arg(long)]
+    pub open: bool,
+    /// Print the one copy at this key in full: record, question content,
+    /// aimed entries and cited events
+    #[arg(long, value_name = "KEY")]
+    pub show: Option<String>,
+    /// Print JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// What a copy's inner levels say when it is carried.
+const VOUCHED_NOTE: &str =
+    "the levels inside this envelope are vouched for by the carrier, not checked by this reader";
+
+fn holder_json(h: &crate::decisions::children::Holder) -> serde_json::Value {
+    serde_json::json!({
+        "prefix": h.prefix,
+        "name": h.name,
+        "session_id": h.session_id,
+    })
+}
+
+/// A part of a copy as stored text, parsed back to JSON when it is JSON.
+fn stored_json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
+}
+
+/// One accepted copy as `koto decisions copies` prints it. The child's
+/// original is shown in place of the copy's record while the child exists.
+fn copy_json(
+    backend: &Backend,
+    a: &crate::decisions::children::Accepted,
+    item: Option<&crate::decisions::children::Item>,
+    full: bool,
+) -> serde_json::Value {
+    use crate::decisions::children::{self, read::is_person_answer};
+    let b = &a.bundle;
+    let original = children::original_in(backend, b);
+    let (source, text) = match &original {
+        Some(t) => ("original", t.as_str()),
+        None => ("copy", b.record.body.as_str()),
+    };
+    let mut out = serde_json::json!({
+        "key": a.key,
+        "kind": a.kind,
+        "identity": a.identity,
+        "child": holder_json(&a.child),
+        "label": children::render_label(b),
+        "decider": {
+            "prefix": b.decider.prefix,
+            "name": b.decider.name,
+            "session_id": b.decider.session_id,
+        },
+        "record_id": b.record.id,
+        "area": b.record.area,
+        "koto_version": b.koto_version,
+        "written_at": b.written_at,
+        "first_copy_at": b.first_copy_at,
+        "source": source,
+        "record": stored_json(text),
+    });
+    if let Some(i) = item {
+        if let Some(s) = i.standing {
+            out["standing"] = serde_json::json!(s);
+            out["open"] = serde_json::json!(i.open);
+        }
+    }
+    if is_person_answer(&a.record) {
+        out["person_answer"] = serde_json::json!("attested");
+    }
+    if let Some(c) = &a.carried {
+        out["carried"] = serde_json::json!({
+            "carrier": holder_json(&c.carrier),
+            "vouched": c.vouched.iter().map(holder_json).collect::<Vec<_>>(),
+            "note": VOUCHED_NOTE,
+        });
+    }
+    if full {
+        out["packets"] = serde_json::json!(b.packets);
+        out["aimed"] = serde_json::Value::Array(
+            b.aimed
+                .iter()
+                .map(|x| serde_json::json!({"area": x.area, "id": x.id, "body": stored_json(&x.body)}))
+                .collect(),
+        );
+        out["events"] = serde_json::Value::Array(b.events.clone());
+    }
+    out
+}
+
+fn refused_json(r: &crate::decisions::children::Refused) -> serde_json::Value {
+    serde_json::json!({
+        "key": r.key,
+        "child": r.child.as_ref().map(|(p, n)| serde_json::json!({"prefix": p, "name": n})),
+        "reason": r.reason,
+    })
+}
+
+/// The command lines `--open` prints for an open item.
+fn item_commands(identity: &str, session: &str) -> (String, String) {
+    (
+        format!("koto decisions inherit {identity} --in {session}"),
+        format!(
+            "koto decisions dismiss {identity} --in {session} --disposition \
+             <obsolete|duplicate|answered_elsewhere|invalid> --reason <text>"
+        ),
+    )
+}
+
+/// A record's one-line summary: kind, outcome, time and its question or
+/// text, escaped.
+fn copy_summary(body: &DecisionBody) -> String {
+    let what = ["question", "what", "text", "reason"]
+        .iter()
+        .find_map(|f| body.subject.get(*f).and_then(|v| v.as_str()))
+        .unwrap_or("");
+    format!(
+        "{} {} at {}: {}",
+        shown(&body.kind),
+        shown(&body.outcome),
+        shown(&body.time),
+        shown(what)
+    )
+}
+
+fn print_copy_text(backend: &Backend, item: &crate::decisions::children::Item) {
+    use crate::decisions::children::{self, read::is_person_answer};
+    let a = &item.copy;
+    let b = &a.bundle;
+    let source = if children::original_in(backend, b).is_some() {
+        "from the child's original"
+    } else {
+        "from the copy"
+    };
+    println!("  {}", a.key);
+    println!("    {}", shown(&children::render_label(b)));
+    println!(
+        "    decider {} ({}), record {}, koto {}, {source}",
+        shown(&b.decider.name),
+        shown(&b.decider.session_id),
+        b.record.id,
+        shown(&b.koto_version)
+    );
+    let state = match item.standing {
+        Some(s) if item.open => format!(" [{s}, open]"),
+        Some(s) => format!(" [{s}]"),
+        None => String::new(),
+    };
+    println!("    {}{state}", copy_summary(&a.record));
+    if is_person_answer(&a.record) {
+        println!("    person answer: attested");
+    }
+    if let Some(c) = &a.carried {
+        println!(
+            "    carried by {} ({}); {VOUCHED_NOTE}",
+            shown(&c.carrier.name),
+            shown(&c.carrier.session_id)
+        );
+    }
+}
+
+fn print_refused_text(title: &str, list: &[crate::decisions::children::Refused]) {
+    println!("{title} ({}):", list.len());
+    for r in list {
+        println!("  {}: {}", r.key, r.reason);
+    }
+}
+
+/// Refuse `decisions copies` with `code` at exit 3: the area or a pointer
+/// couldn't be read, so nothing is shown as empty.
+fn refuse_unread(message: String) -> ! {
+    use crate::decisions::children::codes;
+    exit_with_error_code(
+        serde_json::json!({
+            "error": message,
+            "code": codes::COPIES_UNREAD,
+            "command": "decisions copies",
+        }),
+        EXIT_INFRASTRUCTURE,
+    )
+}
+
+/// `koto decisions copies --in <session>`: the copies the session's
+/// children wrote into its reserved area, through the membership check.
+/// Writes nothing.
+pub fn handle_copies(backend: &Backend, args: &CopiesArgs) -> Result<()> {
+    use crate::decisions::children::{self, codes as copy_codes, Filters, Refusal};
+    const COMMAND: &str = "decisions copies";
+    let name = args.in_session.as_str();
+    if crate::discover::validate_workflow_name(name).is_err() {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid("in", "--in takes a session name"),
+        );
+    }
+    if !chain::session_present(backend, name) {
+        refuse(
+            COMMAND,
+            &DecisionError::invalid(
+                "in",
+                format!("no session named '{name}' in the local store"),
+            ),
+        );
+    }
+
+    if let Some(key) = &args.show {
+        let why = match children::read_copy_in(backend, name, key) {
+            Ok(a) => Ok(a),
+            Err(Refusal::Unread(e)) => {
+                refuse_unread(format!("the copy at {} can't be checked: {e}", shown(key)))
+            }
+            Err(Refusal::Invalid(e)) => Err(e.to_string()),
+            Err(Refusal::Unreadable(e) | Refusal::Unlinked(e)) => Err(e),
+        };
+        let a = match why {
+            Ok(a) => a,
+            Err(e) => refuse(
+                COMMAND,
+                &DecisionError::new(
+                    copy_codes::COPY_NOT_ACCEPTED,
+                    format!("the copy at {} isn't accepted: {e}", shown(key)),
+                ),
+            ),
+        };
+        let doc = copy_json(backend, &a, None, true);
+        if args.json {
+            println!("{}", serde_json::to_string(&doc)?);
+        } else {
+            println!("{}", a.key);
+            println!("{}", shown(&children::render_label(&a.bundle)));
+            if children::read::is_person_answer(&a.record) {
+                println!("person answer: attested");
+            }
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        }
+        return Ok(());
+    }
+
+    let mut copies = match children::enumerate_in(backend, name, args.child.as_deref()) {
+        Ok(c) => c,
+        Err(e) => refuse_unread(format!("the reserved area of '{name}' can't be read: {e}")),
+    };
+    Filters {
+        decision: args.decision.clone(),
+        decider: args.decider.clone(),
+        grep: args.grep.clone(),
+        since: args.since.clone(),
+        until: args.until.clone(),
+    }
+    .apply(&mut copies);
+
+    if args.open {
+        let mut items = Vec::new();
+        for i in copies.accepted.iter().filter(|i| i.open) {
+            items.push((
+                i.copy.identity.clone(),
+                &i.copy.child,
+                &i.copy.record,
+                false,
+                vec![i.copy.key.clone()],
+            ));
+        }
+        for c in copies.conflicting.iter().filter(|c| c.question) {
+            items.push((
+                c.identity.clone(),
+                &c.child,
+                &c.copies[0].record,
+                true,
+                c.copies.iter().map(|a| a.key.clone()).collect(),
+            ));
+        }
+        if args.json {
+            let list: Vec<serde_json::Value> = items
+                .iter()
+                .map(|(identity, child, record, conflicting, keys)| {
+                    let (inherit, dismiss) = item_commands(identity, name);
+                    serde_json::json!({
+                        "identity": identity,
+                        "child": holder_json(child),
+                        "decider": record.session.name,
+                        "question": record.subject.get("question"),
+                        "conflicting": conflicting,
+                        "keys": keys,
+                        "inherit": inherit,
+                        "dismiss": dismiss,
+                    })
+                })
+                .collect();
+            let doc = serde_json::json!({
+                "v": 1,
+                "session": name,
+                "items": list,
+                "unread": copies.unread.iter().map(refused_json).collect::<Vec<_>>(),
+            });
+            println!("{}", serde_json::to_string(&doc)?);
+        } else {
+            println!("open items in '{name}' ({}):", items.len());
+            for (identity, child, record, conflicting, _) in &items {
+                let mark = if *conflicting { ", conflicting" } else { "" };
+                println!(
+                    "  {identity}  child {}{mark}: {}",
+                    shown(&child.name),
+                    copy_summary(record)
+                );
+                let (inherit, dismiss) = item_commands(identity, name);
+                println!("    {inherit}");
+                println!("    {dismiss}");
+            }
+            print_refused_text("unread", &copies.unread);
+        }
+        return Ok(());
+    }
+
+    let missing = copies.may_be_missing();
+    if args.json {
+        let doc = serde_json::json!({
+            "v": 1,
+            "session": name,
+            "accepted": copies
+                .accepted
+                .iter()
+                .map(|i| copy_json(backend, &i.copy, Some(i), false))
+                .collect::<Vec<_>>(),
+            "conflicting": copies
+                .conflicting
+                .iter()
+                .map(|c| serde_json::json!({
+                    "identity": c.identity,
+                    "child": holder_json(&c.child),
+                    "question": c.question,
+                    "open": c.question,
+                    "keys": c.copies.iter().map(|a| a.key.clone()).collect::<Vec<_>>(),
+                    "copies": c
+                        .copies
+                        .iter()
+                        .map(|a| copy_json(backend, a, None, false))
+                        .collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
+            "unlinked": copies.unlinked.iter().map(refused_json).collect::<Vec<_>>(),
+            "unread": copies.unread.iter().map(refused_json).collect::<Vec<_>>(),
+            "unreadable": copies.unreadable.iter().map(refused_json).collect::<Vec<_>>(),
+            "invalid": copies.invalid.iter().map(refused_json).collect::<Vec<_>>(),
+            "missing": missing
+                .iter()
+                .map(|m| serde_json::json!({
+                    "child": {"prefix": m.child.0, "name": m.child.1},
+                    "decider": m.decider,
+                    "decider_session_id": m.decider_session_id,
+                    "first_copy_at": m.first_copy_at,
+                    "earliest_record": m.earliest,
+                    "line": m.line(),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string(&doc)?);
+        return Ok(());
+    }
+
+    println!("copies in '{name}'");
+    println!("accepted ({}):", copies.accepted.len());
+    for item in &copies.accepted {
+        print_copy_text(backend, item);
+    }
+    for m in &missing {
+        println!(
+            "child {} (decider {}): {}",
+            shown(&m.child.1),
+            shown(&m.decider),
+            shown(&m.line())
+        );
+    }
+    println!("conflicting ({}):", copies.conflicting.len());
+    for c in &copies.conflicting {
+        let open = if c.question { " [open]" } else { "" };
+        println!("  {}  child {}{open}", c.identity, shown(&c.child.name));
+        for a in &c.copies {
+            println!("    {}", a.key);
+            println!("      {}", shown(&children::render_label(&a.bundle)));
+        }
+    }
+    print_refused_text("unlinked", &copies.unlinked);
+    print_refused_text("unread", &copies.unread);
+    print_refused_text("unreadable", &copies.unreadable);
+    print_refused_text("invalid", &copies.invalid);
     Ok(())
 }
