@@ -1915,8 +1915,9 @@ pub enum DecisionsSubcommand {
     },
     /// List and search the copies a session's children wrote into its
     /// reserved area (`ctx/koto/children/`). A copy is accepted only when
-    /// the session's own children pointer for the child names the copy's
-    /// holder; the rest are listed apart as unlinked, unread, unreadable,
+    /// the session's own children pointer for the child, or a delivery link
+    /// koto wrote for it, names the session the copy came from; the rest
+    /// are listed apart as unlinked, unread, unreadable,
     /// conflicting or invalid. The child's original is shown in place of
     /// the copy while the child exists. Records nothing
     Copies {

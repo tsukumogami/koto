@@ -101,6 +101,19 @@ fn pointer_keys_are_built_from_checked_parts_only() {
 }
 
 #[test]
+fn child_link_keys_are_built_from_checked_parts_only() {
+    let key = child_link_key(P2, "anchor-b", "1a304ea0-f1ad").unwrap();
+    assert_eq!(key, format!("koto/child-links/{P2}/anchor-b/1a304ea0-f1ad"));
+    assert!(crate::decisions::is_write_once_key(&key));
+    assert!(crate::session::links::is_reserved_key(&key));
+    assert_eq!(child_link_key("short", "anchor-b", "s-1"), None);
+    assert_eq!(child_link_key(P2, "../x", "s-1"), None);
+    for id in ["", "../x", "a/b", ".hidden", "a b"] {
+        assert_eq!(child_link_key(P2, "anchor-b", id), None, "{id:?}");
+    }
+}
+
+#[test]
 fn pointer_key_validation_names_each_failure() {
     assert_eq!(
         parse_pointer_key(&format!("{P2}/anchor-b")),

@@ -20,6 +20,10 @@
 //! nothing; `needed` keeps the path for its open items, its owed copies and
 //! an unchecked mark an earlier run left.
 //!
+//! A copy is landed only once the session it went to accepts it, by the rule
+//! its reader applies ([`children::admit`]): a receiving session that has no
+//! record of the child gets a delivery link for it from here.
+//!
 //! Every write is marked first (a spool under
 //! `<koto root>/fleet/owed-copies/<session id>/`), then put create-only, then
 //! cleared. Which copies are missing isn't known before the LIST, so ahead
@@ -32,8 +36,10 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::decisions::body::DecisionBody;
+use crate::decisions::children::read::{self, CopyKey, CopySource, Judge, Voucher};
 use crate::decisions::children::{
-    self, spool, unchecked, Prepared, Put, Receiving, Reception, Target, AREA,
+    self, spool, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put, Receiving, Reception,
+    Sent, Target, AREA,
 };
 use crate::decisions::is_decision_id;
 use crate::decisions::route::Place;
@@ -92,13 +98,24 @@ impl<'c> Deadline<'c> {
 
 // ===== The store =====
 
-/// The two store operations the copy steps make, so a test can count them
-/// and make them fail.
+/// The store operations the copy steps make, so a test can count them and
+/// make them fail.
 pub(crate) trait CopyStore {
-    /// The record ids held under `area`, a key under `receiver`'s `ctx/`,
-    /// read with one LIST. A copy moved to its hash-suffixed key counts as
-    /// held under its record id.
+    /// The object names under `area`, a key under `receiver`'s `ctx/`, read
+    /// with one LIST: record ids, and the hash-suffixed names of copies that
+    /// moved aside for other bytes.
     fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String>;
+    /// Ask `receiver` whether it vouches for `holder`, writing the holder's
+    /// delivery link when it is this sender's to write
+    /// ([`children::admit`]).
+    fn admit(
+        &self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String>;
+    /// `receiver`'s copies, as its own reader reads them.
+    fn source<'s>(&'s self, receiver: &Place) -> Result<Box<dyn CopySource + 's>, String>;
     /// Put `bytes` at `target`, create-only.
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String>;
 }
@@ -125,7 +142,20 @@ impl CopyStore for BackendStore<'_> {
                     .collect()
             }
         };
-        Ok(names.iter().filter_map(|n| record_of(n)).collect())
+        Ok(names.into_iter().collect())
+    }
+
+    fn admit(
+        &self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        children::admit(self.0, aim, receiver, holder)
+    }
+
+    fn source<'s>(&'s self, receiver: &Place) -> Result<Box<dyn CopySource + 's>, String> {
+        read::source_at(self.0, receiver)
     }
 
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
@@ -256,13 +286,31 @@ pub(crate) struct Cx<'a> {
 }
 
 impl Cx<'_> {
-    /// Put `bytes` at `target` through the store, unless the deadline has
-    /// passed: then nothing is put and the copy stays owed.
-    pub fn put(&mut self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+    /// `Err`, with the run reported as stopped, once the deadline passed.
+    fn in_time(&mut self) -> Result<(), String> {
         if self.deadline.passed() {
             self.report.stopped = true;
             return Err(STOPPED.to_string());
         }
+        Ok(())
+    }
+}
+
+/// The sends of one run, through its store. Once the deadline has passed
+/// nothing is asked, linked or put, and the copy stays owed.
+impl Deliver for Cx<'_> {
+    fn admit(
+        &mut self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        self.in_time()?;
+        self.store.admit(aim, receiver, holder)
+    }
+
+    fn put(&mut self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+        self.in_time()?;
         let put = self.store.put(target, bytes)?;
         let (Put::Written { key } | Put::Present { key } | Put::Suffixed { key }) = &put;
         self.report.written.push(key.clone());
@@ -534,7 +582,9 @@ fn is_copied(found: &Found) -> bool {
 /// Retry the session's owed copies, under its lock once its records are
 /// repaired, as its next decision command would: a spool whose record
 /// never committed is discarded, and one re-aimed at the session now
-/// responsible keeps its bytes.
+/// responsible keeps its bytes. A copy the receiving session refuses isn't
+/// reported here: the session is marked unchecked, and [`WriteMissing`]
+/// judges the record next.
 pub(crate) struct RetryOwed;
 
 impl Step for RetryOwed {
@@ -544,12 +594,12 @@ impl Step for RetryOwed {
         if spool::list(local_of(backend), sid).is_empty() {
             return;
         }
-        let left = store::under_lock_repaired(backend, s, || {
-            children::retry_spooled_with(backend, s, sid, &mut |t, b| cx.put(t, b))
+        let retried = store::under_lock_repaired(backend, s, || {
+            children::retry_spooled_with(backend, s, sid, cx)
         });
-        match left {
-            Ok(left) => {
-                for (key, why) in left {
+        match retried {
+            Ok(retried) => {
+                for (key, why) in retried.owed {
                     cx.report.owed.push((s.to_string(), key, why));
                 }
             }
@@ -568,6 +618,14 @@ impl Step for RetryOwed {
 /// the lock failed, the deadline passed, or a record couldn't be read or
 /// spooled.
 ///
+/// A copy counts as there only when the receiving session accepts it. So
+/// the session is admitted first ([`children::admit`]), which writes its
+/// delivery link when nothing vouches for it yet. When the receiving
+/// session's own pointer names it, its listed copies are taken as they are;
+/// when only its link does, each is judged by the reader's rule, and a
+/// record whose copy isn't accepted gets a new one at the hash-suffixed key.
+/// A session that can't be admitted keeps its mark and fails the run.
+///
 /// A writer that puts a record's copy between the LIST and the put leaves
 /// two copies of one record, the second at its hash-suffixed key: the
 /// bundle's write time differs. Nothing is lost or overwritten.
@@ -581,39 +639,97 @@ impl Step for WriteMissing {
             cx.report.stopped = true;
             return;
         }
-        let receiving = &visit.receiving;
-        let held = match cx.store.list_area(
-            &receiving.receiver,
-            &copy_area(receiving, &visit.session_id),
-        ) {
+        let held = match held_copies(cx, visit) {
             Ok(held) => held,
             Err(e) => {
-                cx.report.failed.push((s.to_string(), e));
+                if !cx.report.stopped {
+                    cx.report.failed.push((s.to_string(), e));
+                }
                 return;
             }
         };
-        let locked = store::under_lock_repaired(backend, s, || mark_missing(cx, visit, &held));
-        let marked = match locked {
-            Ok((marked, all)) => {
-                if all {
-                    clear_unchecked(backend, s, &mut cx.report);
-                }
-                marked
+        // Cleared under the same lock, so a copy refused meanwhile, which
+        // marks the session under it, isn't forgotten.
+        let locked = store::under_lock_repaired(backend, s, || {
+            let (marked, all) = mark_missing(cx, visit, &held);
+            if all {
+                clear_unchecked(backend, s, &mut cx.report);
             }
+            marked
+        });
+        let marked = match locked {
+            Ok(marked) => marked,
             Err(e) => {
                 cx.report.failed.push((s.to_string(), e.message));
                 return;
             }
         };
-        let sent = children::send_all_after_lock_with(backend, &marked, &mut |t, b| cx.put(t, b));
+        let sent = children::send_all_after_lock_with(backend, s, &marked, cx);
         for (prepared, sent) in marked.iter().zip(sent) {
-            if let Err(why) = sent {
-                cx.report
-                    .owed
-                    .push((s.to_string(), prepared.target.key().to_string(), why));
+            let key = prepared.target.key();
+            match sent {
+                Ok(Sent::Delivered(_)) => {}
+                Ok(Sent::Refused(why)) => cx
+                    .report
+                    .failed
+                    .push((s.to_string(), not_accepted(visit, key, &why))),
+                Err(why) => cx.report.owed.push((s.to_string(), key.to_string(), why)),
             }
         }
     }
+}
+
+/// The failure line for what the visit's receiving session refuses.
+fn not_accepted(visit: &Visit, what: &str, why: &str) -> String {
+    format!(
+        "{what} isn't accepted by the session responsible for it, '{}': {why}",
+        visit.receiving.receiver.name
+    )
+}
+
+/// The visit's records whose copy its receiving session already holds and
+/// accepts, after one LIST of the area they go in. `Err` when that can't be
+/// told, so nothing may be taken as held: a read failed, the session can't
+/// be admitted, or the deadline passed.
+fn held_copies(cx: &mut Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, String> {
+    let (store, receiver) = (cx.store, &visit.receiving.receiver);
+    let area = copy_area(&visit.receiving, &visit.session_id);
+    let names = store.list_area(receiver, &area)?;
+    let records = store::list_with(cx.backend, &visit.session, false);
+    if records.problem.is_none() && !records.found.iter().any(is_copied) {
+        return Ok(BTreeSet::new());
+    }
+    let position = &visit.receiving.position;
+    let aim = Aim {
+        receiver: receiver.clone(),
+        position: Some(position.clone()),
+    };
+    match cx.admit(Some(&aim), receiver, position)? {
+        Admission::Refused(why) => return Err(not_accepted(visit, "the session", &why)),
+        Admission::Accepted(Voucher::Pointer) => {
+            return Ok(names.iter().filter_map(|n| record_of(n)).collect())
+        }
+        Admission::Accepted(Voucher::Link) => {}
+    }
+    let source = store.source(receiver)?;
+    let judge = Judge::new(source.as_ref());
+    let mut held = BTreeSet::new();
+    for name in &names {
+        let Some(record) = record_of(name).filter(|r| !held.contains(r)) else {
+            continue;
+        };
+        let Ok(key) = CopyKey::parse(&format!("{area}/{name}")) else {
+            continue;
+        };
+        cx.in_time()?;
+        if judge
+            .holds(&key)
+            .map_err(|e| format!("its copy {name} can't be checked: {e}"))?
+        {
+            held.insert(record);
+        }
+    }
+    Ok(held)
 }
 
 /// Mark the copy of each of the visit's records that `held` and the spool

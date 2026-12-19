@@ -526,12 +526,20 @@ fn the_walkthrough_passes_a_question_up_twice_and_answers_it() {
     assert_eq!(env.aimed_files("manager", &q1.session_id).len(), 1);
     assert_eq!(env.snapshot("worker"), w0);
     // The director gains only the copy of manager's readdress record, in
-    // its children area; nothing else in its tree moves.
-    let (copies, d1): (BTreeMap<_, _>, BTreeMap<_, _>) = env
+    // its children area, and the one delivery link that vouches for manager,
+    // which no anchor holds; nothing else in its tree moves.
+    let (copies, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = env
         .snapshot("director")
         .into_iter()
         .partition(|(p, _)| p.starts_with("ctx/koto/children"));
+    let (links, d1): (BTreeMap<_, _>, BTreeMap<_, _>) = rest
+        .into_iter()
+        .partition(|(p, _)| p.starts_with("ctx/koto/child-links"));
     assert_eq!(d1, d0);
+    let manager_id = d["session"]["id"].as_str().unwrap();
+    assert_eq!(links.len(), 1, "{:?}", links.keys().collect::<Vec<_>>());
+    let link = links.keys().next().unwrap().to_string_lossy().into_owned();
+    assert!(link.ends_with(&format!("/manager/{manager_id}")), "{link}");
     assert_eq!(copies.len(), 1, "{:?}", copies.keys().collect::<Vec<_>>());
     let copy = copies.keys().next().unwrap().to_string_lossy().into_owned();
     assert!(
