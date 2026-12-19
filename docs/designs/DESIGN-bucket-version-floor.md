@@ -36,6 +36,7 @@ rationale: |
   clock removes host skew. The floor can't refuse builds older than the
   release that ships it, and it isn't signed. Both limits are stated, and
   both match the rest of the bucket's trust model.
+upstream: docs/briefs/BRIEF-bucket-version-floor.md
 ---
 
 # DESIGN: Bucket version floor
