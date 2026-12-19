@@ -1202,6 +1202,7 @@ fn write_verbs(src: &str) -> Vec<Vec<String>> {
         vec!["session", "resolve", "v2", "--keep", "local"],
         vec!["session", "resolve", "v2", "--keep", "remote"],
         vec!["session", "update", "v2", "--intent", "x"],
+        vec!["session", "rebind", "v2"],
         vec!["session", "pin", "v2", "--reason", "r"],
         vec!["session", "unpin", "v2"],
     ];
@@ -1214,7 +1215,7 @@ fn write_verbs(src: &str) -> Vec<Vec<String>> {
 /// The source's workspace, `host` on it: every verb `write_verbs` names
 /// refuses with `session_migrated`, exit 2, naming the copy and its
 /// workspace, and changes neither the source nor the copy in the bucket or
-/// on this host. `resolve` and `update`, whose own paths reach the bucket,
+/// on this host. `resolve`, `update` and `rebind`, whose own paths reach the bucket,
 /// are each checked to leave the source's objects and its marker
 /// byte-identical. A refused `koto next` still records its tick's id beside
 /// the source's local copy (`cloud-tick.id`), host-local bookkeeping no
@@ -1256,7 +1257,10 @@ fn assert_writes_refused(w: &World, host: &Host, copy_host: &Host) {
                 r.describe()
             ));
         }
-        if matches!(argv[..2], ["session", "resolve"] | ["session", "update"]) {
+        if matches!(
+            argv[..2],
+            ["session", "resolve"] | ["session", "update"] | ["session", "rebind"]
+        ) {
             let source_after = w.objects(&source);
             if source_after != source_before {
                 wrong.push(format!("{} changed the source's objects", args.join(" ")));

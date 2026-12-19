@@ -250,7 +250,7 @@ Standing in a subdirectory of the anchor is fine -- the tick is accepted and its
 
 The two codes are separate because the repairs differ: change directory for the first, point the session at the tree's new location for the second.
 
-Both messages name `koto session update <session> --execution-dir <dir>`, which sets the directory the session runs in. It's the only verb that changes it, it runs from any directory, and it records the change as an `execution_dir_changed` event. The wrong-tree refusal can also be repaired by simply running from the anchor; the unresolvable one cannot, so the update is its only repair short of restoring the tree. Route on the code rather than the message text.
+Both messages name `koto session update <session> --execution-dir <dir>`, which sets the directory the session runs in. It runs from any directory, and it records the change as an `execution_dir_changed` event. The wrong-tree refusal can also be repaired by simply running from the anchor; the unresolvable one cannot, so the update is its only repair short of restoring the tree. Route on the code rather than the message text.
 
 Anchor comparison is byte-exact over `fs::canonicalize` output. That resolves `.`, `..`, and symlinks and strips trailing slashes, so a symlinked path and a trailing-slash variant of the anchor both satisfy it. It does not case-fold: a path differing only in case names a different directory and is refused, on every platform including case-insensitive filesystems.
 
@@ -397,6 +397,8 @@ A run that finds another replace already finished from the same point of the log
 ---
 
 ### session update
+
+The deprecated `koto session rebind` refuses in the same cases with the same exit codes, and its refusals carry `"command": "session rebind"`.
 
 `koto session update` needs `--intent`, `--execution-dir` or both; with neither, clap refuses it as a usage error, exit 2. An unknown session, an `--execution-dir` that names nothing or names a file, or an intent over 1024 characters is refused on stderr with exit 1, and nothing is written.
 

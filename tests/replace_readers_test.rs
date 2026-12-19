@@ -402,6 +402,14 @@ fn writers_on_a_sealed_source_are_refused_naming_the_successor_and_its_id() {
         vec!["next", r.sealed.as_str()],
         vec!["context", "add", r.sealed.as_str(), "notes/x"],
         vec![
+            "session",
+            "update",
+            r.sealed.as_str(),
+            "--execution-dir",
+            "/",
+        ],
+        vec!["session", "rebind", r.sealed.as_str(), "--to", "/"],
+        vec![
             "decisions",
             "record",
             r.sealed.as_str(),
@@ -445,6 +453,8 @@ fn a_pending_successor_is_refused_with_its_own_message() {
         vec!["status", "n"],
         vec!["context", "add", "n", "notes/x"],
         vec!["rewind", "n"],
+        vec!["session", "update", "n", "--execution-dir", "/"],
+        vec!["session", "rebind", "n", "--to", "/"],
     ] {
         let out = env.cmd().args(&args).write_stdin("x").output().unwrap();
         assert!(!out.status.success(), "koto {args:?} wasn't refused");

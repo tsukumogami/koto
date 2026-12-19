@@ -81,9 +81,10 @@ refused. `koto session rebind`, the rebind fence and the context carry are gone.
   non-zero naming the path, and writes nothing; one during a `background: true`
   run refuses with `background_run_in_flight` as before; one while a tick holds
   the tick lock waits for it, bounded the way `koto next` waits for another.
-- [ ] `koto session rebind` is not a command (`koto session rebind --help`
-  fails), and no error message, doc or skill under `src/`, `docs/` or
-  `plugins/` names it; `cargo test --test doc_names` passes.
+- [ ] No error message or skill under `src/` or `plugins/` sends anyone to
+  `koto session rebind`; `cargo test --test doc_names` passes. (The command was
+  removed here and later brought back as a deprecated alias of the update; the
+  design's Decision Outcome says why.)
 
 **Check**: Run `cargo test --test cloud_working_dir_test`: the scenario tests
 for the move away and back, the deleted creation directory and the stripped

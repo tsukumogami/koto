@@ -1336,15 +1336,23 @@ Under the cloud backend, a session whose header doesn't record its bucket prefix
 
 `environment` appears only when `--refresh-environment` was given. Both flags in one call apply the directory change first and the refresh second, each with its own event; either alone leaves the other's field as it was.
 
-`--refresh-environment` records the command environment again, from the shell you run it in. Use it when a recorded `PATH` directory, `HOME` or `XDG_CONFIG_HOME` went stale, or the session should run with different values. It records `PATH`, `HOME` and `XDG_CONFIG_HOME` under the same rules as `koto init` (relative and empty `PATH` entries dropped, a value carrying a credential recorded unset) and keeps the record's `pass` list. An `environment_refreshed` event names the variables whose value changed and the dropped `PATH` entries, never a value, and it's written before the header's `command_environment`. A record that comes out the same appends nothing. A session created with `--legacy-environment` has no record to refresh and is refused, exit 2, with nothing written. The tick lock is waited for as for a directory change.
+#### session rebind
 
-```json
-{"name":"deploy","updated":true,"environment":{"changed":["PATH"],"dropped_path_entries":["node_modules/.bin"],"unset":[]}}
+Deprecated: use [`koto session update --execution-dir`](#session-update). It will be removed in a later release.
+
+```bash
+koto session rebind <name> [--to <dir>]
 ```
 
-`environment` appears only when `--refresh-environment` was given. Both flags in one call apply the directory change first and the refresh second, each with its own event; either alone leaves the other's field as it was.
+`koto session rebind <name> --to <dir>` does what `koto session update <name> --execution-dir <dir>` does, with the same checks, refusals and exit codes; a refusal's `command` is `"session rebind"`. Without `--to` it takes the current directory. It prints the object it always has, where `rebound` is false when the session already had the directory and nothing was written:
 
-A log written by an older koto may hold `execution_anchor_rebound` events from its `rebind` verb, which this koto no longer has. They read as the same directory change (see the [session feed](../reference/session-feed.md)).
+```json
+{"name":"deploy","rebound":true,"from":"/home/dev/repo","to":"/home/dev/work/repo"}
+```
+
+It logs the change as an `execution_anchor_rebound` event, not `execution_dir_changed`, because callers of the old command find a session's directory by the latest of those events. Both events record the same change (see the [session feed](../reference/session-feed.md#execution_anchor_rebound)). Live children left in another directory aren't named, and there is no `--children`; use `session update` for those.
+
+Each run prints one line on stderr naming the command to use instead, which changes neither stdout nor the exit code, and is recorded for [`koto old-forms`](#old-forms).
 
 #### session cleanup
 
@@ -2606,6 +2614,7 @@ Some forms still work but are due to be removed once nothing runs them:
 - `koto session link --adopted-by`
 - `koto session anchor correct`
 - `koto session chain`
+- `koto session rebind`
 
 Each run of one, whether it succeeds or not, appends a JSON line to `<koto root>/_old_forms.jsonl` (`~/.koto/_old_forms.jsonl` by default; see [Session storage](#session-storage) for the root). The file is mode 0600. The write is best effort and never fails the command it records. A line carries `v`, `at`, `forms` (every old form the run used, such as `["init --supersede", "init --carry"]`), `koto` (the version), `cwd`, and `caller`:
 
