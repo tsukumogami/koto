@@ -552,7 +552,7 @@ fn cloud_config_list_redacts_credentials() {
 /// Each key is recorded before its PUT is sent, so a PUT that fails after
 /// the object landed is still removed. There is no prefix-wide delete.
 struct ExactKeyCleanup<'a> {
-    bucket: &'a s3::Bucket,
+    bucket: &'a koto::session::gated::GatedBucket,
     keys: Vec<String>,
 }
 
@@ -632,6 +632,7 @@ fn ctx_delimiter_listing_folds_the_context_tree() {
         .expect("bucket client")
         .with_request_timeout(std::time::Duration::from_secs(10))
         .expect("bucket client with a timeout");
+    let bucket = koto::session::gated::GatedBucket::from(bucket);
 
     // A prefix no other run shares: the run's id, its attempt, this process
     // and the time, hashed to the 16-hex shape of a workspace prefix.
