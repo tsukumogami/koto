@@ -123,11 +123,15 @@ impl Host {
     }
 
     fn koto(&self, args: &[&str], env: &[(&str, String)]) -> std::process::Output {
+        self.koto_in(&self.ws, args, env)
+    }
+
+    fn koto_in(&self, dir: &Path, args: &[&str], env: &[(&str, String)]) -> std::process::Output {
         let mut cmd = koto_command::koto();
         for k in CLEARED {
             cmd.env_remove(k);
         }
-        cmd.current_dir(&self.ws)
+        cmd.current_dir(dir)
             .env("HOME", &self.home)
             .env("XDG_CACHE_HOME", &self.cache);
         for (k, v) in env {
@@ -433,6 +437,150 @@ fn every_writing_verb_is_refused_from_a_local_process() {
         assert_same(verb, &before, &snapshot(&host.sessions()));
         assert!(s3.requests().is_empty(), "{verb}: the bucket was asked");
     }
+}
+
+/// Runs koto in `dir` with `env` added, and returns what it printed once it
+/// succeeds.
+fn ok_in(host: &Host, dir: &Path, args: &[&str], env: &[(&str, String)]) -> String {
+    let out = host.koto_in(dir, args, env);
+    assert!(out.status.success(), "{args:?}: {}", describe(&out));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A parent `<child>-up` outside the workspace and a finished `child`
+/// anchored in it, whose one question the parent dismissed. The sessions are
+/// kept in `s3`, or in the local store without one. Returns the anchor.
+fn settled(host: &Host, child: &str, harness: &str, s3: Option<&FakeS3>) -> String {
+    let env = &s3.map(cloud_env).unwrap_or_default()[..];
+    let parent = format!("{child}-up");
+    let template = host.ws.join("demo.md").display().to_string();
+    ok_in(
+        host,
+        &host.home,
+        &["init", &parent, "--template", &template],
+        env,
+    );
+    let by = format!("--dispatched-by={parent}");
+    let mut open = vec!["session", "anchor", "open", "--harness-session", harness];
+    open.extend(["--source", "startup", &by]);
+    // The parent's directory differs, so in a bucket its prefix does too.
+    let prefix = s3.map(|s3| {
+        let log = format!("/{parent}/koto-{parent}.state.jsonl");
+        let requests = s3.requests();
+        let prefix = requests.iter().find_map(|r| r.key.strip_suffix(&log));
+        format!("--dispatcher-prefix={}", prefix.unwrap())
+    });
+    open.extend(prefix.as_deref());
+    let opened = ok_in(host, &host.ws, &open, env);
+    let anchor = opened
+        .lines()
+        .find_map(|l| l.strip_prefix("anchor="))
+        .unwrap()
+        .to_string();
+    let mut anchored = env.to_vec();
+    anchored.push(("KOTO_ANCHOR", anchor.clone()));
+    ok_in(
+        host,
+        &host.ws,
+        &["init", child, "--template", &template],
+        &anchored,
+    );
+    let recipient = format!("recipient=session:{parent}");
+    let raised = ok_in(
+        host,
+        &host.ws,
+        &[
+            "decisions",
+            "record",
+            child,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=q1",
+            "--subject",
+            "text=what about q1?",
+            "--subject",
+            &recipient,
+            "--by",
+            "session",
+        ],
+        env,
+    );
+    let raised: serde_json::Value = serde_json::from_str(raised.trim()).unwrap();
+    let id = raised["id"].as_str().unwrap();
+    let identity = format!(
+        "{}/{id}",
+        raised["decision"]["session"]["id"].as_str().unwrap()
+    );
+    ok_in(
+        host,
+        &host.ws,
+        &["next", child, "--with-data", r#"{"choice":"go"}"#],
+        env,
+    );
+    ok_in(
+        host,
+        &host.ws,
+        &[
+            "decisions",
+            "dismiss",
+            &identity,
+            "--in",
+            &parent,
+            "--by",
+            "session",
+            "--disposition",
+            "obsolete",
+            "--reason",
+            "gone stale",
+        ],
+        env,
+    );
+    anchor
+}
+
+/// A path holding a session of another store refuses `ensure` (exit 3), but
+/// this store's session there has a settled decision with no copy, which the
+/// run never checked, so it is marked and `needed` keeps the path for it.
+/// The other store's session holds a settled decision too and is left as it
+/// was. Nothing is put, and no bucket is asked.
+#[test]
+fn a_refused_ensure_keeps_the_path_for_this_stores_settled_decision() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = cloud_host(&s3);
+    settled(&host, "w", "3f1e2a9c-0b7d-4e55-a1b2-000000000001", None);
+    let area = host.session_dir("w-up").join("ctx/koto/children");
+    let copies = snapshot(&area);
+    assert!(!copies.is_empty(), "no copy to lose");
+    for copy in copies.keys() {
+        std::fs::remove_file(area.join(copy)).unwrap();
+    }
+    let harness = "3f1e2a9c-0b7d-4e55-a1b2-000000000002";
+    let anchor = settled(&host, "o", harness, Some(&s3));
+    let other = snapshot(&host.session_dir("o"));
+    let parent = snapshot(&host.session_dir("w-up"));
+    s3.clear_requests();
+
+    for _ in 0..2 {
+        let out = host.koto(&["session", "ensure", ".", "--owner-ended"], &[]);
+        assert_refused("ensure", &out, &anchor, local());
+        assert!(host.session_dir("w").join(".copies-unchecked").exists());
+        assert_same(
+            "the other store's session",
+            &other,
+            &snapshot(&host.session_dir("o")),
+        );
+        assert_same("the parent", &parent, &snapshot(&host.session_dir("w-up")));
+        let needed = host.koto(&["session", "needed", "--owner-ended", "."], &[]);
+        assert_eq!(needed.status.code(), Some(1), "{}", describe(&needed));
+        assert_eq!(
+            String::from_utf8_lossy(&needed.stdout).trim(),
+            "needed: session w has undecided owed copy .copies-unchecked for w-up"
+        );
+    }
+    assert!(s3.requests().is_empty(), "the bucket was asked");
 }
 
 /// Reads keep working from the mismatched process and write nothing;

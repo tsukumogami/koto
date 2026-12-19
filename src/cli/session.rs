@@ -1491,13 +1491,23 @@ pub fn handle_ensure(backend: &Backend, path: &str, owner_ended: bool) -> Result
     // The store guard has no one session to check for this verb, so it
     // checks each one here, as prune does: a session under the path whose
     // header records another store refuses the whole run, exit 3, before
-    // anything is marked or put. A receiver outside the path is checked
-    // where its copies would be written ([`crate::session::ensure`]).
+    // anything is put. The sessions of this store are marked unchecked
+    // first, so `needed` keeps the path for them; the other store's are left
+    // as they are. A receiver outside the path is checked where its copies
+    // would be written ([`crate::session::ensure`]).
     if let Some(resolved) = super::store_guard::resolved_store() {
+        let mut refused = None;
+        let mut ours = Vec::new();
         for s in &sessions {
-            if let Some(mismatch) = super::store_guard::mismatch_for(&resolved, s) {
-                super::store_guard::exit_with_store_mismatch(&mismatch);
+            match super::store_guard::mismatch_for(&resolved, s) {
+                Some(mismatch) if refused.is_none() => refused = Some(mismatch),
+                Some(_) => {}
+                None => ours.push(s.clone()),
             }
+        }
+        if let Some(mismatch) = refused {
+            ensure::mark_refused(backend, ours).complain("session ensure");
+            super::store_guard::exit_with_store_mismatch(&mismatch);
         }
     }
     let enumeration = items::enumerate(backend, &sessions);

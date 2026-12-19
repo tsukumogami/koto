@@ -822,13 +822,17 @@ fn a_mark_an_earlier_run_left_outlives_the_parent() {
 }
 
 /// With the parent already gone at the first run, the child is reported and
-/// left with no mark.
+/// left with no mark, by a full run and by one that refuses the path.
 #[test]
 fn an_unreached_child_with_only_settled_decisions_gets_no_mark() {
     let t = settled_and_uncopied();
     t.remove("parent");
     let ran = walk(&t, &Counting::new(&t.backend), &["child"], &now());
     assert_eq!(ran.report.unreached, ["child"]);
+    assert!(!unchecked::is_marked(t.local(), "child").unwrap());
+
+    let report = mark_refused(&t.backend, vec!["child".to_string()]);
+    assert_eq!(report.unreached, ["child"]);
     assert!(!unchecked::is_marked(t.local(), "child").unwrap());
 }
 

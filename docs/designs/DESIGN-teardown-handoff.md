@@ -391,7 +391,9 @@ the check keeps, and ensure exits non-zero. A missing copy can't be marked befor
 it missing, so ensure first leaves `.copies-unchecked` in the directory of each session that holds a
 decision, with local reads only, and removes it once that session's copies are in place or spooled.
 The check keeps the path while the mark is there. A mark an earlier run left stays when no session up
-the chain can be reached any more. A second run puts nothing and leaves the store as it was.
+the chain can be reached any more. A path that also holds another store's session is refused with
+exit 3: ensure marks this store's sessions first, puts nothing, and leaves the other store's
+sessions alone. A second run puts nothing and leaves the store as it was.
 
 *No reachable session.* The check exits 1 with a line ending `for no reachable session`, and
 `on_unreached` writes nothing beyond a note on stderr. The way out is a person's `niwa --force`. A

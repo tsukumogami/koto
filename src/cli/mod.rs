@@ -1287,8 +1287,12 @@ pub enum SessionCommand {
     /// while it is there. The run starts no put after 6 seconds
     /// (`RUN_DEADLINE`); what it didn't write or check stays owed.
     /// Exits 0 when every copy it tried landed, 1 when something is still
-    /// owed, couldn't be read, or the deadline stopped it, and 2 when PATH
-    /// or the sessions directory can't be read. A second run puts nothing.
+    /// owed, couldn't be read, or the deadline stopped it, 2 when PATH or
+    /// the sessions directory can't be read, and 3 when a session under PATH
+    /// belongs to another session store. That run puts nothing and leaves
+    /// the other store's sessions alone, but leaves `.copies-unchecked` in
+    /// this store's sessions that hold decisions, so `needed` keeps the path
+    /// for them. A second run puts nothing.
     Ensure {
         /// The directory whose sessions to walk
         path: String,

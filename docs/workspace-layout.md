@@ -161,9 +161,11 @@ checked that each one's copy is in its receiving session or spooled under
 `~/.koto/fleet/owed-copies/`. A run that stopped early leaves it, `koto
 session needed` keeps the path for it, and the next run that finishes
 removes it. If no session up the chain can be reached by then, no run
-removes it, and the path stays until a person forces the removal. Don't
-delete it by hand: without it the path can be removed while a settled
-decision has no copy.
+removes it, and the path stays until a person forces the removal. The
+same goes for a path that also holds another store's session: `ensure`
+refuses it (exit 3) and leaves the mark in this store's sessions that
+hold decisions. Don't delete it by hand: without it the path can be
+removed while a settled decision has no copy.
 
 `sessions/.migration-conflicts/` is session state too, not a cache: it
 holds sessions the layout migration could not place because their name

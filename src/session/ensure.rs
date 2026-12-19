@@ -349,6 +349,28 @@ pub(crate) fn ensure(
     )
 }
 
+/// What the command does for `sessions`, the ones of this process's store,
+/// before it refuses a path that also holds another store's: mark them
+/// unchecked as [`run`] does, and put nothing. `needed` then keeps the path
+/// for what the refused run never checked. A mark this call made on a session
+/// with nowhere to send a copy is cleared, as in a full run.
+pub(crate) fn mark_refused(backend: &Backend, sessions: Vec<String>) -> Report {
+    let enumeration = Enumeration {
+        sessions,
+        ..Enumeration::default()
+    };
+    let mut report = Report::default();
+    let fresh = mark_unchecked(backend, &enumeration.sessions, &mut report);
+    order(
+        backend,
+        &enumeration,
+        &fresh,
+        &mut report,
+        &mut |child, climbed| on_unreached(child, climbed),
+    );
+    report
+}
+
 /// The missing-copy step alone, for one session:
 /// `koto decisions backfill-copies`.
 pub(crate) fn backfill_copies(
