@@ -1264,3 +1264,182 @@ fn a_missing_child_is_not_ready_to_drive() {
     let alpha = ledger.iter().find(|e| e["name"] == "parent.alpha").unwrap();
     assert_eq!(alpha["ready_to_drive"], true, "{}", alpha);
 }
+
+// --- Step 4: session cleanup collects a finished child before removing it
+
+fn cleanup(dir: &Path, name: &str) -> (bool, String) {
+    let (ok, _, stderr) = run_koto(dir, &["session", "cleanup", name]);
+    (ok, stderr)
+}
+
+/// `name`'s gate entry's `outstanding` membership.
+fn is_outstanding(output: &serde_json::Value, name: &str) -> bool {
+    output["outstanding"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == name)
+}
+
+/// A finished child the parent hasn't collected is collected by the cleanup
+/// that removes it: the parent's log gains alpha's `child_completed` under
+/// its registered id, and the parent's next gate reports alpha's result,
+/// beta's once it finishes, and gamma running.
+#[test]
+fn cleanup_collects_a_finished_child_before_removing_it() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    finish_child(tmp.path(), "parent.alpha", "done");
+    let alpha_id = header_session_id(tmp.path(), "parent.alpha");
+    assert!(completions(tmp.path()).is_empty());
+
+    let (ok, stderr) = cleanup(tmp.path(), "parent.alpha");
+    assert!(ok, "cleanup failed: {}", stderr);
+    assert!(!stderr.contains("couldn't record"), "{}", stderr);
+    assert!(!state_path(tmp.path(), "parent.alpha").exists());
+    assert_eq!(
+        completions(tmp.path()),
+        vec![("alpha".to_string(), Some(alpha_id))],
+        "cleanup recorded alpha under its registered id"
+    );
+    let completed = events_of_type(tmp.path(), "parent", "child_completed");
+    assert_eq!(completed[0]["payload"]["result"]["status"], "success");
+
+    finish_child(tmp.path(), "parent.beta", "done");
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert!(
+        !state_path(tmp.path(), "parent.alpha").exists(),
+        "alpha is not spawned again"
+    );
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let output = gate_output(&backend);
+    let alpha = gate_entry(&output, "parent.alpha");
+    assert_eq!(alpha["outcome"], "success", "{}", alpha);
+    assert_eq!(alpha["result"]["status"], "success", "{}", alpha);
+    assert!(alpha.get("child_missing").is_none(), "{}", alpha);
+    let beta = gate_entry(&output, "parent.beta");
+    assert_eq!(beta["outcome"], "success", "{}", beta);
+    assert_eq!(beta["result"]["status"], "success", "{}", beta);
+    let gamma = gate_entry(&output, "parent.gamma");
+    assert_eq!(gamma["state"], "work", "{}", gamma);
+    assert_eq!(gamma["outcome"], "pending", "{}", gamma);
+}
+
+/// Cleanup of a running child, of a child the parent already collected and
+/// of a session no parent registered leaves every parent's log as it was.
+#[test]
+fn cleanup_writes_no_parent_log_when_there_is_nothing_to_collect() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    finish_child(tmp.path(), "parent.beta", "done");
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert_eq!(completions(tmp.path()).len(), 1, "beta collected");
+    let (ok, stderr) = init_child(tmp.path(), "loner", None);
+    assert!(ok, "loner init failed: {}", stderr);
+
+    let parent_file = state_path(tmp.path(), "parent");
+    for name in ["parent.alpha", "parent.beta", "loner"] {
+        let before = std::fs::read(&parent_file).unwrap();
+        let (ok, stderr) = cleanup(tmp.path(), name);
+        assert!(ok, "cleanup of {} failed: {}", name, stderr);
+        assert!(!stderr.contains("couldn't record"), "{}: {}", name, stderr);
+        assert!(!state_path(tmp.path(), name).exists(), "{} removed", name);
+        assert_eq!(
+            std::fs::read(&parent_file).unwrap(),
+            before,
+            "cleanup of {} left the parent's log as it was",
+            name
+        );
+    }
+    assert!(!sessions_base(tmp.path()).join(".uncollected").exists());
+}
+
+/// With the parent's state file read-only, cleanup still removes a finished,
+/// uncollected child, exits 0 and warns naming the parent. The parent's gate
+/// then reports the task missing with its result lost: outstanding, needing
+/// attention, and not spawned again.
+#[test]
+fn a_child_cleaned_up_while_its_parent_cannot_be_written_is_reported_lost() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    finish_child(tmp.path(), "parent.alpha", "done");
+
+    let parent_file = state_path(tmp.path(), "parent");
+    let before = std::fs::read(&parent_file).unwrap();
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let (ok, stderr) = cleanup(tmp.path(), "parent.alpha");
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(ok, "cleanup must still succeed: {}", stderr);
+    assert!(
+        stderr.contains("its parent parent couldn't record its result"),
+        "warns naming the parent: {}",
+        stderr
+    );
+    assert!(!state_path(tmp.path(), "parent.alpha").exists());
+    assert_eq!(std::fs::read(&parent_file).unwrap(), before);
+
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert!(
+        !state_path(tmp.path(), "parent.alpha").exists(),
+        "a lost child is not spawned again"
+    );
+    assert!(completions(tmp.path()).is_empty());
+
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let output = gate_output(&backend);
+    let alpha = gate_entry(&output, "parent.alpha");
+    assert_eq!(alpha["child_missing"], true, "{}", alpha);
+    assert_eq!(alpha["result_lost"], true, "{}", alpha);
+    assert!(is_outstanding(&output, "parent.alpha"), "{}", output);
+    assert_eq!(output["needs_attention"], true, "{}", output);
+    // A child missing for another reason is not reported lost.
+    std::fs::remove_dir_all(sessions_base(tmp.path()).join("parent.gamma")).unwrap();
+    let output = gate_output(&backend);
+    let gamma = gate_entry(&output, "parent.gamma");
+    assert_eq!(gamma["child_missing"], true, "{}", gamma);
+    assert!(gamma.get("result_lost").is_none(), "{}", gamma);
+}
+
+/// A finished child made with `koto init --parent` is collected under its
+/// own registration when it is cleaned up, and never shows as a batch task.
+#[test]
+fn cleanup_collects_an_init_made_child_under_its_registration() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    let (ok, stderr) = init_child(tmp.path(), "parent.extra", Some("parent"));
+    assert!(ok, "child init failed: {}", stderr);
+    finish_child(tmp.path(), "parent.extra", "done");
+    let extra_id = header_session_id(tmp.path(), "parent.extra");
+
+    let (ok, stderr) = cleanup(tmp.path(), "parent.extra");
+    assert!(ok, "cleanup failed: {}", stderr);
+    assert_eq!(
+        completions(tmp.path()),
+        vec![(".parent.extra".to_string(), Some(extra_id))],
+        "collected under its registration's pseudo-task"
+    );
+
+    let (ok, json, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    let ledger = json["scheduler"]["materialized_children"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        ledger.iter().all(|e| e["task"] != "extra"
+            && e["task"] != ".parent.extra"
+            && e["name"] != "parent.extra"),
+        "not a batch task: {}",
+        json
+    );
+    let backend = CountingBackend::new(&sessions_base(tmp.path()));
+    let output = gate_output(&backend);
+    for name in ["parent.alpha", "parent.beta", "parent.gamma"] {
+        assert_eq!(gate_entry(&output, name)["outcome"], "pending");
+    }
+}

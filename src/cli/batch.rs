@@ -2539,6 +2539,9 @@ struct GateCandidates {
     missing: Vec<(String, String)>,
     /// The names of registered children that exist and couldn't be read.
     unreadable: HashSet<String>,
+    /// The names of missing children that finished and were removed before
+    /// the parent recorded their result (`result_lost`).
+    lost: HashSet<String>,
 }
 
 /// The children the `children-complete` gate reads.
@@ -2592,8 +2595,13 @@ fn gate_child_candidates(
                 // No session at the name: missing once the child is known to
                 // have been created, otherwise a spawn that never landed,
                 // which the scheduler retries.
+                // A child cleanup removed before the parent could record it
+                // left an uncollected record under its registered id.
                 ChildRead::Absent => {
-                    if landed.contains(&child.task_name) {
+                    if removed_uncollected(backend, &child) {
+                        out.lost.insert(child.name.clone());
+                        out.missing.push((child.task_name, child.name));
+                    } else if landed.contains(&child.task_name) {
                         out.missing.push((child.task_name, child.name));
                     }
                 }
@@ -2618,6 +2626,22 @@ fn gate_child_candidates(
         out.read.push((info.id, task_name, read));
     }
     Ok(out)
+}
+
+/// True when `koto session cleanup` removed `child` finished and
+/// uncollected: an uncollected record at its name carries its registered id.
+fn removed_uncollected(
+    backend: &dyn SessionBackend,
+    child: &crate::cli::child_list::RegisteredChild,
+) -> bool {
+    let session_dir = backend.session_dir(&child.name);
+    let Some(base) = crate::session::finished::base_of(&session_dir) else {
+        return false;
+    };
+    matches!(
+        crate::session::uncollected::read(base, &child.name),
+        Ok(Some(r)) if r.session_id == child.session_id
+    )
 }
 
 /// Build the extended `children-complete` gate output.
@@ -2721,6 +2745,7 @@ pub fn build_children_complete_output_with(
         read: candidates,
         missing,
         unreadable,
+        lost,
     } = match gate_child_candidates(backend, parent_name, events, name_filter, reads) {
         Ok(c) => c,
         Err(e) => {
@@ -3151,6 +3176,9 @@ pub fn build_children_complete_output_with(
             if let Some(obj) = json.as_object_mut() {
                 if missing_names.contains(&entry.name) {
                     obj.insert("child_missing".to_string(), serde_json::json!(true));
+                    if lost.contains(&entry.name) {
+                        obj.insert("result_lost".to_string(), serde_json::json!(true));
+                    }
                 }
                 if unreadable.contains(&entry.name) {
                     obj.insert("unreadable".to_string(), serde_json::json!(true));

@@ -673,3 +673,69 @@ fn retry_respawn_shadows_stale_child_completed_event() {
         batch
     );
 }
+
+/// A finished child removed with `koto session cleanup` before its parent
+/// advanced is collected by the cleanup itself: the parent's next advance
+/// counts it complete with its result, though the child's log is gone.
+#[test]
+fn a_child_cleaned_up_before_its_parent_advanced_still_counts() {
+    let tmp = TempDir::new().unwrap();
+    let parent_path = write_templates(tmp.path());
+    let (ok, _, stderr) = run_koto(
+        tmp.path(),
+        &[
+            "init",
+            "parent",
+            "--template",
+            parent_path.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "parent init failed: {}", stderr);
+    let payload = serde_json::json!({
+        "tasks": [{"name": "A", "waits_on": [], "vars": {}}]
+    });
+    let (ok, _, stderr) = run_koto(
+        tmp.path(),
+        &["next", "parent", "--with-data", &payload.to_string()],
+    );
+    assert!(ok, "batch submission failed: {}", stderr);
+    let (ok, _, stderr) = run_koto(
+        tmp.path(),
+        &["next", "parent.A", "--with-data", r#"{"marker": "done"}"#],
+    );
+    assert!(ok, "driving the child failed: {}", stderr);
+
+    // No parent advance between the child's finish and its removal.
+    let (ok, _, stderr) = run_koto(tmp.path(), &["session", "cleanup", "parent.A"]);
+    assert!(ok, "session cleanup failed: {}", stderr);
+    assert!(!child_session_dir(tmp.path(), "parent.A").exists());
+
+    let parent_log = std::fs::read_to_string(parent_state_path(tmp.path(), "parent")).unwrap();
+    assert_eq!(
+        parent_log
+            .lines()
+            .filter(|l| l.contains("\"type\":\"child_completed\""))
+            .count(),
+        1,
+        "cleanup recorded the child in its parent's log:\n{}",
+        parent_log
+    );
+
+    // The gate passes, so it holds nothing; the ledger reports the child.
+    let (ok, json, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the parent's advance failed: {}", stderr);
+    assert_eq!(
+        json["blocking_conditions"],
+        serde_json::json!([]),
+        "{}",
+        json
+    );
+    let entry = &json["scheduler"]["materialized_children"][0];
+    assert_eq!(entry["name"], "parent.A", "{}", json);
+    assert_eq!(entry["outcome"], "success", "{}", json);
+    assert_eq!(entry["state"], "done", "{}", json);
+    assert!(
+        !child_session_dir(tmp.path(), "parent.A").exists(),
+        "the child is not spawned again"
+    );
+}

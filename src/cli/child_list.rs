@@ -530,6 +530,85 @@ pub fn collect<G>(
     out
 }
 
+/// What [`collect_before_removal`] did for a child about to be removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovalCollection {
+    /// Nothing to record: no parent registered the session in its current
+    /// epoch, the parent already collected it, or it isn't finished.
+    NotNeeded,
+    /// The parent's log now holds the child's `child_completed`.
+    Collected { parent: String },
+    /// The child is finished and uncollected, and the parent's log couldn't
+    /// be written; `reason` says why.
+    Lost {
+        parent: String,
+        child: RegisteredChild,
+        reason: String,
+    },
+}
+
+/// The parent's collection of one child, run by `koto session cleanup` just
+/// before it removes the child (DESIGN-parent-child-list.md, Decision 4).
+///
+/// The child is the one its parent registered in the current epoch under
+/// this name and id, as a batch task or outside a batch. When it is
+/// finished and not yet collected, the `child_completed` that [`collect`]
+/// would have written is appended to the parent's log under the parent's
+/// lock, so the parent's next advance reports the child's result without
+/// reading a log that no longer exists. Anything that can't be read ends
+/// in [`RemovalCollection::NotNeeded`], since there is then nothing this
+/// cleanup can record either; a lock or append that fails ends in
+/// [`RemovalCollection::Lost`].
+pub fn collect_before_removal(backend: &dyn SessionBackend, child_name: &str) -> RemovalCollection {
+    let Ok((child_header, child_events)) = backend.read_events(child_name) else {
+        return RemovalCollection::NotNeeded;
+    };
+    let Some(parent) = child_header.parent_workflow.clone() else {
+        return RemovalCollection::NotNeeded;
+    };
+    let find = |events: &[Event]| {
+        uncollected_children(events)
+            .into_iter()
+            .find(|c| c.name == child_name && c.session_id == child_header.session_id)
+    };
+    let Ok((_, parent_events)) = backend.read_events(&parent) else {
+        return RemovalCollection::NotNeeded;
+    };
+    let Some(child) = find(&parent_events) else {
+        return RemovalCollection::NotNeeded;
+    };
+    let Some(completion) = completion_for(&child, &child_events) else {
+        return RemovalCollection::NotNeeded;
+    };
+    let lost = |child: RegisteredChild, reason: String| RemovalCollection::Lost {
+        parent: parent.clone(),
+        child,
+        reason,
+    };
+    let started = std::time::Instant::now();
+    let _lock = loop {
+        match backend.lock_state_file(&parent) {
+            Ok(guard) => break guard,
+            Err(crate::session::SessionError::Locked { .. })
+                if started.elapsed() < UNBATCHED_LOCK_WAIT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return lost(child, format!("the parent's lock couldn't be taken: {}", e)),
+        }
+    };
+    // Under the lock: the parent may have collected the child meanwhile.
+    match backend.read_events(&parent) {
+        Ok((_, events)) if find(&events).is_none() => return RemovalCollection::NotNeeded,
+        Ok(_) => {}
+        Err(e) => return lost(child, format!("the parent's log couldn't be read: {:#}", e)),
+    }
+    match backend.append_event(&parent, &completion, &now_iso8601()) {
+        Ok(()) => RemovalCollection::Collected { parent },
+        Err(e) => lost(child, format!("{:#}", e)),
+    }
+}
+
 /// The `rewound` event's seq that opened the current epoch, if any.
 fn epoch_start_seq(events: &[Event]) -> Option<u64> {
     events
