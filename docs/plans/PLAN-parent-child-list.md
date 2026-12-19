@@ -147,7 +147,55 @@ parallel and pass with `--test-threads=1`).
 
 ### Step 3: a lookalike name can't take a batch slot
 
-A session named like a child but not registered is skipped by a free-name search (`<parent>.<task>-2`), and `koto init --parent` and `koto session start --parent` register the child they create.
+**Goal**: When the scheduler spawns a task it tries `<parent>.<task>`. If a
+session already holds that name and it isn't the child registered for that
+task in the current epoch (a lookalike made without `--parent`, or an
+earlier epoch's child), the scheduler tries `<parent>.<task>-2`, `-3` and so
+on. It registers the first free name through `child_list::mint_and_register`
+and creates the child there. The search is the same for every task, so a task
+literally named `task-b-2` goes through it too, and the suffix means nothing
+to the parent, which reads by registered name and checks the id. The gate and
+`koto workflows --children` report each child under its actual name. Children
+made outside a batch register the same way: `koto init --parent` and
+`koto session start --parent` append `ChildRegistered` to the named parent's
+log, under the parent's lock, before they create the child, and refuse to
+create the child when that append fails. The places in `src/cli/batch.rs`
+that compose `format!("{}.{}", parent_name, task.name)` to find an existing
+child read the registered name instead wherever the log has registrations,
+and keep the composed name only on the legacy header-scan path. The plan-time
+search of the workspace's callers found none that build `<parent>.<task>`
+themselves, so no caller in another repository changes. A task reported
+`child_missing` is not reported `ready_to_drive`, since there is no child at
+its name to drive.
+
+**Acceptance Criteria**:
+
+- [ ] With `orch.task-b` created as an ordinary session (no `--parent`), a
+  batch of `task-a`, `task-b` and `task-c` spawns `orch.task-b-2`, registers
+  it under task `task-b`, and finishes once all three children finish.
+  `outstanding` ends empty, and `orch.task-b` is untouched.
+- [ ] A batch holding tasks `task-b` and `task-b-2`, with `orch.task-b`
+  already taken by a lookalike, gives each task its own child. Neither
+  task's child is read as the other's.
+- [ ] `koto init <child> --parent <p>` and `koto session start <child>
+  --parent <p>` each leave one `child_registered` event in `<p>`'s log,
+  written before the child exists and naming the child's header
+  `session_id`. When the parent's log can't be written, the command fails
+  and no child session exists.
+- [ ] A parent whose only children were made with `koto init --parent` reads
+  them from its registrations, with no `list()` call.
+- [ ] A task reported with `child_missing: true` shows `ready_to_drive: false`.
+
+**Check**: `cargo test --test batch_child_list_test` passes the lookalike,
+the suffix-named task, the `--parent` registration and the missing-child
+`ready_to_drive` cases alongside steps 1 and 2. `cargo test` passes in full
+(the `workflows_surface::materialize` tests race on HOME in parallel and pass
+with `--test-threads=1`; `tests/pool_background.rs` has a timing test that
+can fail once under full-suite load).
+
+**Dependencies**: Step 2
+
+**Files**: `src/cli/batch.rs`, `src/cli/child_list.rs`, `src/cli/init_child.rs`, `src/cli/session.rs`, `src/cli/mod.rs`, `tests/batch_child_list_test.rs`, `tests/cli_session_start.rs`
 
 ### Step 4: session cleanup collects a finished child before removing it
 
