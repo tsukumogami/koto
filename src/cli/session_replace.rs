@@ -58,7 +58,7 @@ pub fn handle(backend: &Backend, args: Args) -> ! {
         }
         Err(e) => {
             eprintln!("koto session replace: {}", e.message);
-            super::exit_with_error_code(e.to_json(), e.code.exit_code())
+            super::exit_with_error_code(e.to_json(), e.exit_code())
         }
     }
 }

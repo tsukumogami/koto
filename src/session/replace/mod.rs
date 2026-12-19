@@ -120,8 +120,10 @@ pub enum ReplaceErrorCode {
     NameTaken,
     StaleState,
     SessionBusy,
-    /// A part couldn't be read, or doesn't match the log. Exit 3: the
-    /// object is corrupt or missing, and a retry alone won't clear it.
+    /// A part couldn't be read, or doesn't match the log. Exit 3 when the
+    /// object is corrupt or missing, which a retry alone won't clear, and 1
+    /// when the network kept it from being read
+    /// ([`ReplaceError::network`]).
     Unreadable,
     /// A flag or backend this build's replace doesn't take.
     Unsupported,
@@ -155,6 +157,7 @@ impl ReplaceErrorCode {
 
     /// 2 for a refusal the caller acts on, 1 for a busy session a retry
     /// can clear, 3 for a corrupt or missing part or a failed write.
+    /// [`ReplaceError::exit_code`] also looks at the cause.
     pub fn exit_code(self) -> i32 {
         match self {
             Self::SessionBusy => 1,
@@ -182,6 +185,9 @@ pub struct ReplaceError {
     /// For `replace_source_migrated`: an import of the source may still be
     /// under way, or has moved it. Reported as `"import": "unfinished"`.
     pub import_unfinished: bool,
+    /// For `replace_unreadable`: the bucket couldn't be reached, throttled
+    /// the request or failed on its side, so a retry can clear it.
+    pub network: bool,
 }
 
 impl ReplaceError {
@@ -195,6 +201,16 @@ impl ReplaceError {
             next: None,
             ties: Vec::new(),
             import_unfinished: false,
+            network: false,
+        }
+    }
+
+    /// The exit code the command ends with: the code's own, except that a
+    /// part the network kept from being read exits 1.
+    pub fn exit_code(&self) -> i32 {
+        match self.code {
+            ReplaceErrorCode::Unreadable if self.network => 1,
+            code => code.exit_code(),
         }
     }
 
@@ -384,5 +400,9 @@ mod tests {
         assert_eq!(ReplaceErrorCode::SessionBusy.exit_code(), 1);
         assert_eq!(ReplaceErrorCode::Unreadable.exit_code(), 3);
         assert_eq!(ReplaceErrorCode::FloorUnmet.exit_code(), 2);
+        let mut e = ReplaceError::new(ReplaceErrorCode::Unreadable, "gone");
+        assert_eq!(e.exit_code(), 3);
+        e.network = true;
+        assert_eq!(e.exit_code(), 1);
     }
 }

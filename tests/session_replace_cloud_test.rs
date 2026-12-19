@@ -1049,7 +1049,7 @@ fn a_late_record_that_cant_be_read_refuses_and_a_rerun_carries_it() {
     h.s3.put_after("PUT", &Hosts::log_key(&p, "n"), &late, &bytes);
     h.s3.fail("GET", &late, 500);
     let out = h.replace(&["n"]);
-    let v = refusal(&out, "replace_unreadable", 3);
+    let v = refusal(&out, "replace_unreadable", 1);
     assert!(
         v["error"]["message"]
             .as_str()
@@ -1066,6 +1066,29 @@ fn a_late_record_that_cant_be_read_refuses_and_a_rerun_carries_it() {
     assert_eq!(v["resumed"], true, "{v:#}");
     assert_eq!(v["successor"]["id"], sid.as_str(), "{v:#}");
     assert_eq!(h.s3.object(&carried), Some(bytes));
+}
+
+#[test]
+fn a_read_the_network_fails_exits_1_and_a_refused_one_exits_3() {
+    let h = Hosts::new();
+    h.source();
+    let p = h.p();
+    let log = Hosts::log_key(&p, "n");
+    let note = format!("{p}/n/ctx/notes/a");
+    for (key, status, exit) in [
+        (&log, 503, 1),
+        (&log, 403, 3),
+        (&note, 500, 1),
+        (&note, 403, 3),
+    ] {
+        h.s3.fail("GET", key, status);
+        let out = h.replace(&["n"]);
+        refusal(&out, "replace_unreadable", exit);
+        assert!(h.fences("n").is_empty(), "{key} {status}");
+        h.s3.clear_faults();
+    }
+    let v = h.replaced(&["n"]);
+    assert_eq!(v["replaced"], true, "{v:#}");
 }
 
 #[test]

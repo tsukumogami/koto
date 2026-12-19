@@ -15,8 +15,8 @@
 use std::path::Path;
 
 use super::{
-    is_not_found, is_precondition_failed, response_etag, without_url_userinfo, CloudBackend,
-    S3Error,
+    is_not_found, is_precondition_failed, response_etag, without_url_userinfo, BucketRequestFailed,
+    CloudBackend, S3Error,
 };
 use crate::session::floor::{FloorEffect, FloorUnmet, Release};
 use crate::session::SessionBackend;
@@ -84,9 +84,12 @@ impl CloudBackend {
     /// Every object under `prefix`, through every page.
     pub(crate) fn replace_list(&self, prefix: &str) -> anyhow::Result<Vec<ListedObject>> {
         let pages = self.bucket.list(prefix.to_string(), None).map_err(|e| {
-            anyhow::anyhow!(
-                "listing {prefix} failed: {}",
-                without_url_userinfo(&e.to_string())
+            BucketRequestFailed::error(
+                &e,
+                format!(
+                    "listing {prefix} failed: {}",
+                    without_url_userinfo(&e.to_string())
+                ),
             )
         })?;
         Ok(pages

@@ -181,6 +181,14 @@ fn unreadable(why: impl Into<String>) -> ReplaceError {
     ReplaceError::new(ReplaceErrorCode::Unreadable, why)
 }
 
+/// [`unreadable`] for a bucket request that failed with `e`, which says
+/// whether a retry can clear it.
+fn unread(e: &anyhow::Error, why: impl Into<String>) -> ReplaceError {
+    let mut refusal = unreadable(why);
+    refusal.network = crate::session::cloud::is_network_failure(e);
+    refusal
+}
+
 fn bucket_failed(
     stage: &'static str,
     sealed: bool,
@@ -267,9 +275,10 @@ pub fn replace(
     let pulled = cloud
         .pull_for_fence(&run.src_prefix, &name)
         .map_err(|e| {
-            unreadable(format!(
-                "'{name}''s log can't be read from the bucket: {e:#}"
-            ))
+            unread(
+                &e,
+                format!("'{name}''s log can't be read from the bucket: {e:#}"),
+            )
         })?
         .ok_or_else(|| {
             ReplaceError::new(
@@ -282,7 +291,7 @@ pub fn replace(
         })?;
     let listing = cloud
         .replace_list(&run.src())
-        .map_err(|e| unreadable(format!("'{name}''s prefix can't be listed: {e:#}")))?;
+        .map_err(|e| unread(&e, format!("'{name}''s prefix can't be listed: {e:#}")))?;
 
     pause("cut");
 
@@ -572,10 +581,13 @@ fn refuse_taken_place(run: &Run<'_>, place: &SessionPlace) -> Result<(), Replace
                 place.name, place.prefix, place.name
             ),
         )),
-        Err(e) => Err(unreadable(format!(
-            "whether {}/{} is free can't be read: {e:#}",
-            place.prefix, place.name
-        ))),
+        Err(e) => Err(unread(
+            &e,
+            format!(
+                "whether {}/{} is free can't be read: {e:#}",
+                place.prefix, place.name
+            ),
+        )),
     }
 }
 
@@ -729,8 +741,11 @@ fn place_and_seal(
             }
             Err(e) => {
                 return Err(dead(
-                    unreadable(format!("key '{key}' can't be read from the bucket: {e:#}"))
-                        .stage("copying"),
+                    unread(
+                        &e,
+                        format!("key '{key}' can't be read from the bucket: {e:#}"),
+                    )
+                    .stage("copying"),
                 ))
             }
         }
@@ -743,7 +758,7 @@ fn place_and_seal(
                 .replace_get(&o.key)
                 .map_err(|e| {
                     dead(
-                        unreadable(format!("{rel} can't be read from the bucket: {e:#}"))
+                        unread(&e, format!("{rel} can't be read from the bucket: {e:#}"))
                             .stage("copying"),
                     )
                 })?
@@ -761,10 +776,13 @@ fn place_and_seal(
         Ok(None) => Default::default(),
         Err(e) => {
             return Err(dead(
-                unreadable(format!(
-                    "'{}''s manifest can't be read from the bucket: {e:#}",
-                    run.name
-                ))
+                unread(
+                    &e,
+                    format!(
+                        "'{}''s manifest can't be read from the bucket: {e:#}",
+                        run.name
+                    ),
+                )
                 .stage("copying"),
             ))
         }
@@ -810,9 +828,10 @@ fn place_and_seal(
     let there: BTreeMap<String, u64> = cloud
         .replace_list(&place)
         .map_err(|e| {
-            keep(unreadable(format!(
-                "the successor's place can't be listed: {e:#}"
-            )))
+            keep(unread(
+                &e,
+                format!("the successor's place can't be listed: {e:#}"),
+            ))
         })?
         .into_iter()
         .map(|o| (o.key, o.size))
@@ -825,9 +844,10 @@ fn place_and_seal(
         let remote = cloud
             .replace_get(&log_key)
             .map_err(|e| {
-                keep(unreadable(format!(
-                    "the successor's log can't be read back: {e:#}"
-                )))
+                keep(unread(
+                    &e,
+                    format!("the successor's log can't be read back: {e:#}"),
+                ))
             })?
             .unwrap_or_default();
         let ours = header_of(&remote).is_some_and(|h| h["session_id"] == rec.sid.as_str());
@@ -942,10 +962,13 @@ fn place_and_seal(
             ))))
         }
         Err(e) => {
-            return Err(keep(unreadable(format!(
-                "whether an import moved '{}' can't be read: {e:#}; nothing was sealed",
-                run.name
-            ))))
+            return Err(keep(unread(
+                &e,
+                format!(
+                    "whether an import moved '{}' can't be read: {e:#}; nothing was sealed",
+                    run.name
+                ),
+            )))
         }
     }
     let required = super::required_floor();
@@ -1017,10 +1040,13 @@ fn place_and_seal(
     let now = cloud
         .pull_for_fence(&run.src_prefix, &run.name)
         .map_err(|e| {
-            keep(unreadable(format!(
-                "'{}''s log can't be read again after its seal got no clear answer: {e:#}",
-                run.name
-            )))
+            keep(unread(
+                &e,
+                format!(
+                    "'{}''s log can't be read again after its seal got no clear answer: {e:#}",
+                    run.name
+                ),
+            ))
         })?;
     let fence = now.as_ref().and_then(|p| superseded_by(&p.events));
     match (fence, failed) {
@@ -1104,7 +1130,7 @@ fn template_for(
         let bytes = run
             .cloud
             .replace_get(&key)
-            .map_err(|e| unreadable(format!("{key} can't be read: {e:#}")).stage("copying"))?
+            .map_err(|e| unread(&e, format!("{key} can't be read: {e:#}")).stage("copying"))?
             .ok_or_else(|| {
                 unreadable(format!(
                     "the source has no compiled template in the bucket at {key}"
@@ -1258,9 +1284,10 @@ fn finish(
         .replace_list(&format!("{place}ctx/koto/"))
         .map_err(|e| {
             sealed_err(
-                unreadable(format!(
-                    "the successor's decision areas can't be listed: {e:#}"
-                ))
+                unread(
+                    &e,
+                    format!("the successor's decision areas can't be listed: {e:#}"),
+                )
                 .stage("carrying"),
             )
         })?
@@ -1271,10 +1298,10 @@ fn finish(
         .replace_list(&format!("{src}ctx/koto/"))
         .map_err(|e| {
             sealed_err(
-                unreadable(format!(
-                    "'{}''s decision areas can't be listed: {e:#}",
-                    run.name
-                ))
+                unread(
+                    &e,
+                    format!("'{}''s decision areas can't be listed: {e:#}", run.name),
+                )
                 .stage("carrying"),
             )
         })?;
@@ -1291,11 +1318,13 @@ fn finish(
         // so the next run lists and carries again.
         let bytes = cloud
             .replace_get(&o.key)
-            .map_err(|e| format!("can't be read: {e:#}"))
-            .and_then(|b| b.ok_or_else(|| "was listed and is gone".to_string()))
-            .map_err(|why| {
-                sealed_err(unreadable(format!("'{}''s {rel} {why}", run.name)).stage("carrying"))
-            })?;
+            .map_err(|e| unread(&e, format!("'{}''s {rel} can't be read: {e:#}", run.name)))
+            .and_then(|b| {
+                b.ok_or_else(|| {
+                    unreadable(format!("'{}''s {rel} was listed and is gone", run.name))
+                })
+            })
+            .map_err(|e| sealed_err(e.stage("carrying")))?;
         carried.push((rel, bytes));
     }
     for (recorder_id, records) in aimed_records(run, &rec.source_id) {
@@ -1329,10 +1358,13 @@ fn finish(
         Ok(false) => {}
         Ok(true) => return Err(revoke(run, rec, sealed_etag)),
         Err(e) => {
-            return Err(sealed_err(unreadable(format!(
-                "whether an import moved '{}' after the seal can't be read: {e:#}",
-                run.name
-            ))))
+            return Err(sealed_err(unread(
+                &e,
+                format!(
+                    "whether an import moved '{}' after the seal can't be read: {e:#}",
+                    run.name
+                ),
+            )))
         }
     }
 
@@ -1515,7 +1547,7 @@ fn release(cloud: &CloudBackend, key: &str) -> Result<(Vec<u8>, Option<String>),
 fn download(cloud: &CloudBackend, prefix: &str, dir: &Path) -> Result<(), ReplaceError> {
     let listed = cloud
         .replace_list(prefix)
-        .map_err(|e| unreadable(format!("the successor's place can't be listed: {e:#}")))?;
+        .map_err(|e| unread(&e, format!("the successor's place can't be listed: {e:#}")))?;
     for o in listed {
         let rel = &o.key[prefix.len()..];
         if rel == crate::session::cloud::TEMPLATE_OBJECT || rel.ends_with(CLAIM_OBJECT) {
@@ -1523,7 +1555,7 @@ fn download(cloud: &CloudBackend, prefix: &str, dir: &Path) -> Result<(), Replac
         }
         let bytes = cloud
             .replace_get(&o.key)
-            .map_err(|e| unreadable(format!("{rel} can't be read: {e:#}")))?
+            .map_err(|e| unread(&e, format!("{rel} can't be read: {e:#}")))?
             .ok_or_else(|| unreadable(format!("{rel} was listed and is gone")))?;
         write(&dir.join(rel), &bytes, "releasing")?;
     }
