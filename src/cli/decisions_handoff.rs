@@ -277,7 +277,20 @@ fn run(
     let own = crate::decisions::read::read_session(backend, recorder);
     let earlier = same_act(&own, &act, sid, did, identity);
     if let Some(Earlier::Done(item, moot)) = &earlier {
-        print_result(recorder, identity, &act, item.as_ref(), moot, None, true)?;
+        let (lost, overtaken) = standing(backend, &source, recorder, sid, &question, moot);
+        let standing = Standing {
+            lost_to: lost.as_ref(),
+            overtaken_by: overtaken.as_ref(),
+        };
+        print_result(
+            recorder,
+            identity,
+            &act,
+            item.as_ref(),
+            moot,
+            standing,
+            true,
+        )?;
         return Ok(());
     }
     let repair_item = match earlier {
@@ -524,7 +537,20 @@ fn run(
     let bodies = match written {
         Ok(bodies) => bodies,
         Err((item, moot)) => {
-            print_result(recorder, identity, &act, item.as_ref(), &moot, None, true)?;
+            let (lost, overtaken) = standing(backend, &source, recorder, sid, &question, &moot);
+            let standing = Standing {
+                lost_to: lost.as_ref(),
+                overtaken_by: overtaken.as_ref(),
+            };
+            print_result(
+                recorder,
+                identity,
+                &act,
+                item.as_ref(),
+                &moot,
+                standing,
+                true,
+            )?;
             return Ok(());
         }
     };
@@ -541,13 +567,9 @@ fn run(
 
     // Judged again, as every read will judge it: another session's close
     // written first wins, and a losing inherit withdraws its own item.
-    let after = Reads::take(backend, &source, recorder, sid).judge(&question);
-    let lost = after
-        .in_effect
-        .as_ref()
-        .filter(|w| !(w.session.id == moot.session.id && w.id == moot.id))
-        .filter(|w| !(w.kind == "answer" && matches!(w.decider, decider::Decider::Person { .. })))
-        .cloned();
+    // A verified person's answer in effect overtakes the act instead: the
+    // inherit keeps its item, which reads closed through `adopted_from`.
+    let (lost, overtaken) = standing(backend, &source, recorder, sid, &question, &moot);
     if let (Some(winner), Some(i)) = (&lost, &item) {
         withdraw(backend, recorder, &recorder_sid, i, winner, command);
     }
@@ -557,10 +579,40 @@ fn run(
         &act,
         item.as_ref(),
         &moot,
-        lost.as_ref(),
+        Standing {
+            lost_to: lost.as_ref(),
+            overtaken_by: overtaken.as_ref(),
+        },
         false,
     )?;
     Ok(())
+}
+
+/// What stands over the recorder's moot once every read judges the
+/// question: another session's close written first (`lost_to`), or a
+/// verified person's answer, which overtakes it (`overtaken_by`).
+struct Standing<'a> {
+    lost_to: Option<&'a DecisionBody>,
+    overtaken_by: Option<&'a DecisionBody>,
+}
+
+fn standing(
+    backend: &Backend,
+    source: &Source,
+    recorder: &str,
+    sid: &str,
+    question: &DecisionBody,
+    moot: &DecisionBody,
+) -> (Option<DecisionBody>, Option<DecisionBody>) {
+    let after = Reads::take(backend, source, recorder, sid).judge(question);
+    match after.in_effect {
+        Some(w) if w.session.id == moot.session.id && w.id == moot.id => (None, None),
+        Some(w) if w.kind == "answer" && matches!(w.decider, decider::Decider::Person { .. }) => {
+            (None, Some(w))
+        }
+        Some(w) => (Some(w), None),
+        None => (None, None),
+    }
 }
 
 /// The original question and where it was read from.
@@ -1093,7 +1145,7 @@ fn print_result(
     act: &Act,
     item: Option<&DecisionBody>,
     moot: &DecisionBody,
-    lost_to: Option<&DecisionBody>,
+    standing: Standing<'_>,
     earlier: bool,
 ) -> Result<()> {
     let mut out = json!({
@@ -1102,16 +1154,19 @@ fn print_result(
         "question": identity,
         "act": match act { Act::Inherit => "inherit", Act::Dismiss { .. } => "dismiss" },
         "earlier": earlier,
-        "counts": lost_to.is_none(),
+        "counts": standing.lost_to.is_none() && standing.overtaken_by.is_none(),
         "moot": moot,
     });
     if let Some(i) = item {
         out["item"] = json!(i);
         out["item_identity"] = json!(format!("{}/{}", i.session.id, i.id));
     }
-    if let Some(w) = lost_to {
+    if let Some(w) = standing.lost_to {
         out["lost_to"] = json!({"session": w.session.name, "id": w.id});
         out["withdrawn"] = json!(item.is_some());
+    }
+    if let Some(w) = standing.overtaken_by {
+        out["overtaken_by"] = json!({"session": w.session.name, "id": w.id, "kind": w.kind});
     }
     println!("{}", serde_json::to_string(&out)?);
     Ok(())

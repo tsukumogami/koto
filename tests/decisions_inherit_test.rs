@@ -1379,21 +1379,37 @@ fn answer_holds_against(act: Close) {
         env.finish("cpw");
         let unseen = [("KOTO_TEST_DECISIONS_FAULT", "handoff_closed_unseen")];
         let session = ["--in", "cp", "--by", "session"];
+        // The act's own output, and a repeat's, say the close doesn't count
+        // and name the answer that overtook it, so the caller isn't misled.
+        let overtaken = |out: &Value| {
+            assert_eq!(out["counts"], false, "{out}");
+            assert_eq!(out["overtaken_by"]["id"], answer, "{out}");
+            assert_eq!(out["overtaken_by"]["session"], "cp", "{out}");
+            assert_eq!(out["overtaken_by"]["kind"], "answer", "{out}");
+            assert!(out.get("lost_to").is_none(), "{out}");
+        };
         match act {
             Close::Inherit => {
                 let mut args = vec!["decisions", "inherit", identity.as_str()];
                 args.extend_from_slice(&session);
                 let out = ok_json(env.run_env(&unseen, &args));
+                overtaken(&out);
                 assert!(out.get("withdrawn").is_none(), "{out}");
                 let item = env.history(out["item_identity"].as_str().unwrap());
                 assert_eq!(item["open"], false, "{item}");
                 assert_eq!(item["through_original"]["id"], answer, "{item}");
+                let again = ok_json(env.run(&args));
+                assert_eq!(again["earlier"], true, "{again}");
+                overtaken(&again);
             }
             Close::Dismiss => {
                 let mut args = vec!["decisions", "dismiss", identity.as_str()];
                 args.extend_from_slice(&session);
                 args.extend_from_slice(&["--disposition", "obsolete", "--reason", "stale"]);
-                ok_json(env.run_env(&unseen, &args));
+                overtaken(&ok_json(env.run_env(&unseen, &args)));
+                let again = ok_json(env.run(&args));
+                assert_eq!(again["earlier"], true, "{again}");
+                overtaken(&again);
             }
             Close::Moot => {
                 let out = env.run(&[
