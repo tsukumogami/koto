@@ -307,6 +307,12 @@ host doesn't hold may be on another machine, so koto asks the bucket:
   `koto session import` moved to another workspace is refused the same way,
   since koto doesn't follow it there.
 
+Two more cases are refused as unreadable, under any flag. One is a session on
+this host whose name a rename could have given the child and whose header can't
+be read, since it may be the child. The other is a bucket holding more than 64
+sessions with such names: koto reads each one's header to find the child, and
+stops at 64.
+
 **A copy a session still owes keeps it too.** A copy is written to a spool on
 this host, `fleet/owed-copies/`, before its record is committed, and removed
 from it once the copy is in place. When the put fails, the copy stays there,

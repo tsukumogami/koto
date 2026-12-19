@@ -17,10 +17,14 @@ mod koto_command;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use fake_s3::FakeS3;
 use fleet_home::{workspace_prefix, Home, Out, BUCKET, TEMPLATE};
 use serde_json::Value;
+
+/// What a refusal says when the bucket could not be read.
+const UNREAD: &str = "--owner-ended doesn't help with that; nothing was written";
 
 /// One koto home on one backend.
 struct Host {
@@ -398,6 +402,50 @@ fn a_replacements_settlement_lets_the_moved_parent_be_removed() {
     });
 }
 
+/// A plain moot from the moved session is no way round the rule. With the
+/// child gone it is refused; one recorded while the child was there leaves
+/// the replacement's copy open, for the replacement to decide.
+#[test]
+fn a_moved_parents_moot_doesnt_decide_for_its_replacement() {
+    for early in [false, true] {
+        each_case(|host, anchored| {
+            println!("early={early}");
+            let question = moved_parent(host, anchored);
+            let ws = host.home.ws.to_str().unwrap().to_string();
+            host.run(&["session", "ensure", &ws]);
+            host.raise("cpw", "q2");
+            assert!(host.open_copies("cp").contains(&question), "cp has no copy");
+            let id = question.split_once('/').unwrap().1;
+            let moot = || {
+                host.run(&[
+                    "decisions",
+                    "moot",
+                    "cpw",
+                    id,
+                    "--in",
+                    "cp_r1",
+                    "--reason",
+                    "gone stale",
+                    "--by",
+                    "session",
+                ])
+            };
+            if early {
+                moot();
+            }
+            host.remove("cpw");
+            let before = host.contents();
+            let out = moot();
+            let text = format!("{}{}", out.stdout, out.stderr);
+            assert_ne!(out.code, Some(0), "the moot was taken: {text}");
+            assert_eq!(host.contents(), before, "the moot wrote something: {text}");
+            assert!(host.open_copies("cp").contains(&question), "closed in cp");
+            host.kept("cp");
+            host.settled("dismiss", &question, "cp", &[]);
+        });
+    }
+}
+
 #[test]
 fn a_session_without_a_copy_is_still_refused() {
     each_case(|host, anchored| {
@@ -625,7 +673,8 @@ fn a_child_removed_on_another_machine_is_settled_from_the_copy() {
 }
 
 /// The child's log is in the bucket but can't be read: nothing is written,
-/// with or without `--owner-ended`.
+/// with or without `--owner-ended`, and the refusal says the read failed
+/// rather than that the child is running.
 #[test]
 fn a_bucket_that_cant_be_read_settles_nothing() {
     let (s3, a, b, question) = two_machines();
@@ -633,7 +682,19 @@ fn a_bucket_that_cant_be_read_settles_nothing() {
     for extra in [&[][..], &["--owner-ended"][..]] {
         s3.fail("GET", &log, 503);
         s3.fail("HEAD", &log, 503);
-        a.refused("dismiss", &question, "cp", extra, "nothing was written");
+        a.refused("dismiss", &question, "cp", extra, UNREAD);
         s3.clear_faults();
+    }
+}
+
+/// A read of the child's log that doesn't answer in time is a failed read,
+/// never an absent child.
+#[test]
+fn a_bucket_read_that_times_out_settles_nothing() {
+    let (s3, a, b, question) = two_machines();
+    let log = format!("{}/cpw/koto-cpw.state.jsonl", workspace_prefix(&b.home.ws));
+    s3.stall("GET", &log, Duration::from_secs(60));
+    for extra in [&[][..], &["--owner-ended"][..]] {
+        a.refused("dismiss", &question, "cp", extra, UNREAD);
     }
 }
