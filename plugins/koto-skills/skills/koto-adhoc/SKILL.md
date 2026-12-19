@@ -104,7 +104,7 @@ A few properties of this path matter while you author:
 
 ### Running the workflow
 
-Once the session starts, the run loop is exactly the same as for any koto workflow — this skill does not re-teach it. Follow **koto-user**: call `koto next <name>` in a loop, dispatch on the `action` field, submit evidence with `--with-data`, and stop at `action: "done"`. `koto rewind <name>` walks back a state if you need to redo one.
+Once the session starts, the run loop is exactly the same as for any koto workflow — this skill does not re-teach it. Follow **koto-user**: call `koto next <name>` in a loop, dispatch on the `action` field, submit evidence with `--with-data`, and stop at `action: "done"`. `koto rewind <name>` walks back a state if you need to redo one. On a state that spawned a batch, the rewind opens a new epoch and moves no child: the old children keep their names and the next submission spawns new ones at `-2` names (koto-user's batch-workflows reference has the details).
 
 **Stopping before the workflow is done.** When your ad-hoc run stops on something outside your session (child sessions you spawned and are waiting on, or a need you raised for the owner to answer), declare what you're waiting on, and do it last: `koto wait set <name> --items '<json>'` is the final command before you end your turn. Any tool call after it, even a file read or a `koto next`, ends the wait as activity, so finish everything else first.
 
@@ -112,6 +112,8 @@ Once the session starts, the run loop is exactly the same as for any koto workfl
 koto wait set <name> --items '[{"kind":"session","sessions":["<name>.child-a","<name>.child-b"]}]'   # waiting on children
 koto wait set <name> --items '[{"kind":"need","needs":["<need identity>"]}]'                       # waiting on an answer
 ```
+
+Name each child as the parent registered it. A child you made yourself with `koto init <child> --parent <name>` has the name you gave it; a batch child's name comes from the gate's `children[].name` or `koto workflows --children <name>`, and may carry a `-2` suffix, so don't compose it as `<name>.<task>`. A child's finish writes only its own log: your session collects a batch child's result on its own next advance.
 
 koto rings your wake file when a named child reaches a terminal state or the need is answered. If a state of your definition is where you always stop, you can put the same items on it as `wait:` instead, and koto records the wait for you; koto-user's "Declaring what you're waiting on" has the item kinds and the read.
 

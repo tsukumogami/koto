@@ -1,4 +1,5 @@
 ---
+schema: design/v1
 status: Current
 problem: |
   koto rewind rolls back the parent's event log but does not touch child sessions
@@ -26,7 +27,15 @@ rationale: |
 
 ## Status
 
-Proposed
+Current
+
+Superseded in part by `docs/designs/DESIGN-parent-child-list.md`. The
+relocation this design chose, renaming each child to `parent~N.task` on
+rewind, is gone: a parent now holds the list of its children in its own log,
+and a rewind opens a new epoch that renames nothing. The earlier epoch's
+children keep their names, and the next submission spawns new children at the
+first free `-<N>` name. Read that design for what replaced the rename; the
+text below records the relocation as it was built.
 
 ## Context and Problem Statement
 

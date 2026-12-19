@@ -729,7 +729,7 @@ The rules the compiler enforces:
 - the `result` field of the `koto next` response that reaches the terminal (`"action": "done"`), and of every later tick on a kept session (one at a `failure: true` terminal, or one kept with `--no-cleanup`);
 - the `result` field of `koto status` on a session standing in a terminal state (a non-terminal session's status has no `result`);
 - the result of a request leg the session is bound to (`koto request get`);
-- the `result` of the `ChildCompleted` event appended to a parent workflow's log when a child finishes.
+- the `result` of the `ChildCompleted` event a parent workflow appends to its own log when it collects the finished child on its next advance.
 
 ## Testing your skill
 

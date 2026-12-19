@@ -6,7 +6,7 @@ This file covers the runner surface. For the template-author view, see the `koto
 
 ## Partition: coordinator drives parent, workers drive children
 
-One agent (or one thread) holds responsibility for ticking the coordinator via `koto next <parent>`. Other agents (spawned workers) hold responsibility for ticking individual children via `koto next <parent>.<task>`. The two sides do not overlap:
+One agent (or one thread) holds responsibility for ticking the coordinator via `koto next <parent>`. Other agents (spawned workers) hold responsibility for ticking individual children via `koto next <child>`, where `<child>` is the name the gate or `koto workflows --children <parent>` reports (see "Child names" below). The two sides do not overlap:
 
 - The coordinator never submits evidence on behalf of a child.
 - Workers never re-tick the parent. They drive a child to a terminal state and exit.
@@ -14,7 +14,17 @@ One agent (or one thread) holds responsibility for ticking the coordinator via `
 
 The coordinator's job on each tick is: read `scheduler.materialized_children`, figure out which children are new, dispatch workers against those children, and check `blocking_conditions[0].output` for completion. Once the children are terminal, the same gate output is also where the coordinator reads each child's result inline — see "Converging: reading child results" below.
 
-**Do not manually initialize batch children.** The scheduler owns the child lifecycle: it creates sessions using the composed name `<parent>.<task>`, registers them in the batch tracker, and monitors them for completion. A workflow initialized manually with `koto init <parent>.<task>` is invisible to the batch tracker even if the name matches — the scheduler will spawn a fresh instance on its next tick, discarding the manually-driven work. Always let the coordinator spawn children through the `tasks` submission.
+**Do not manually initialize batch children.** The scheduler owns the child lifecycle: it registers each child in the parent's own log, under a session id it mints, before it creates the session, and the parent reads only the children it registered. A workflow initialized manually at `<parent>.<task>` is not that task's child even when the name matches: the scheduler skips the held name and spawns the task's child at `<parent>.<task>-2` instead, and the manually-driven work never counts toward the batch. One made with `koto init --parent <parent>` or `koto session start --parent <parent>` is registered too, as a child of the parent outside the batch, never as a task's child. Always let the coordinator spawn children through the `tasks` submission.
+
+### Child names
+
+A batch child's name is whatever the parent registered, and that is not always `<parent>.<task>`. When `<parent>.<task>` is already held by a session that isn't that task's child, the scheduler takes the first free name among `<parent>.<task>-2`, `-3` and so on; after a rewind, the new epoch's children are spawned the same way (see "Recovering from a bad task submission"). Read each child's name from `output.children[].name` and `outstanding` on the gate, from `scheduler.materialized_children`, or from `koto workflows --children <parent>`, and pass that name to the worker. Never build it by hand as `<parent>.<task>`.
+
+### The parent collects its children
+
+A child's terminal tick writes only the child's own log; it does not write to the parent. The parent collects instead: on each advance of a state with a `children-complete` gate it reads each registered child it hasn't collected yet, by name, and appends its own `child_completed` for each finished one. A child it already collected isn't read again. So a child that just finished shows in `outstanding` until the coordinator ticks the parent once more, and a parent whose log can't be written still lets its children finish.
+
+`koto session cleanup` on a finished child the parent hasn't collected yet collects it into the parent first and then removes it, so the result survives the removal. When the parent can't be written, cleanup still removes the child, exits 0 and warns on stderr naming the parent; the gate then reports that task with `child_missing: true` and `result_lost: true`. A registered child whose session is gone or replaced shows `child_missing: true` and one that couldn't be read shows `unreadable: true`; error-handling.md, "A missing, lost or unreadable batch child", says what each means and what to do.
 
 ## Submitting the task list
 
@@ -36,7 +46,7 @@ Task entry shape (the response's `expects.fields.tasks.item_schema` spells it ou
 }
 ```
 
-Short names only; the scheduler composes `<parent>.<name>` for the child workflow. `template` per entry is optional (inherits `default_template` from the hook). `waits_on` is optional (defaults to `[]`).
+Short names only; the scheduler names the child workflow `<parent>.<name>`, or the first free `-<N>` variant when that name is held (see "Child names"). `template` per entry is optional (inherits `default_template` from the hook). `waits_on` is optional (defaults to `[]`).
 
 ## `materialized_children`: the dispatch ledger
 
@@ -117,7 +127,7 @@ Entry outcomes:
 |---|---|---|
 | `all_complete` | `pending == 0 AND blocked == 0 AND spawn_failed == 0` | Gate pass signal only. Don't route on this alone — failures satisfy it too. |
 | `all_success` | Every child in terminal-success | Clean-completion branch. |
-| `needs_attention` | `any_failed OR any_skipped OR any_spawn_failed` | Retry / analyze branch. |
+| `needs_attention` | `any_failed OR any_skipped OR any_spawn_failed`, or any child reported `child_missing` or `unreadable` | Retry / analyze branch. |
 | `any_failed` | ≥ 1 failure | Fine-grained routing. |
 | `any_skipped` | ≥ 1 skipped | Fine-grained routing. |
 | `any_spawn_failed` | ≥ 1 spawn failure | Fine-grained routing; folded into `needs_attention`. |
@@ -134,9 +144,9 @@ After the coordinator has dispatched its workers, the `children-complete` gate d
 |---|---|
 | `results_in` | `true` once every non-skipped child's result is available to read. |
 | `converge_blocked` | `true` while the batch is terminal-complete but at least one non-skipped child's result is still missing. This is the converge-specific block — distinct from `all_complete: false`, which means children are still running. |
-| `outstanding` | Children still missing a result, named by fan-out identity (`<parent>.<task>`). Empty once `results_in` is `true`. |
+| `outstanding` | Children still missing a result, by their registered names (see "Child names"). Empty once `results_in` is `true`. |
 
-While `outstanding` is non-empty the gate is `gate_blocked` in the `temporal` (retry-later) category: re-tick `koto next <parent>` after the named children finish writing their results. A `skipped` child never appears in `outstanding` — it carries a synthesized skipped-status default result and does not hold the gate.
+While `outstanding` is non-empty the gate is `gate_blocked` in the `temporal` (retry-later) category: re-tick `koto next <parent>` after the named children finish: that tick of the parent is what collects their results. A `skipped` child never appears in `outstanding` — it carries a synthesized skipped-status default result and does not hold the gate.
 
 When the last result lands, `results_in` flips to `true`, the gate passes, the parent advances, and each entry in `output.children[]` gains a `result` object:
 
@@ -350,6 +360,7 @@ After rewind:
 - The old children stay at `parent.task-a` and `parent.task-b`, registered in epoch 0. They remain fully queryable.
 - The next submission spawns each task's new child at the first free name: `parent.task-a-2` and `parent.task-b-2`. A second rewind's spawns skip both earlier names (`-3`).
 - The gate and `koto workflows --children parent` count only the current epoch's children; a late completion from an old child doesn't count toward the new epoch.
+- The rewind response's `epoch` field is the parent's epoch after the rewind (the number of rewinds in its log). An older koto renamed the old children aside to `parent~<N>.<task>` and reported `superseded_branch` and `children_relocated`; this koto renames nothing and reports neither.
 
 To inspect what happened in a prior attempt:
 
@@ -371,3 +382,7 @@ koto session cleanup parent.task-b
 A pinned child refuses cleanup (exit 2, code `pinned`). Read its pin's reason, and unpin it first with `koto session unpin <name>` only if the record can go.
 </content>
 </invoke>
+
+## A parent made by an older koto
+
+A parent whose batch was started by a koto that didn't keep a child list crosses over once, on its first advance (or rewind) under this koto: koto registers its existing children in its log and marks the crossover with a `child_list_begun` event. A `<parent>.<task>` session is registered under its task. Any other session whose header names the parent as its parent, such as one made with `koto init --parent`, is registered as a child outside the batch. A `<parent>~<N>.<task>` session left by an older koto's rewind is not registered, so the gate doesn't count it. After the crossover the parent reads its children exactly as a new one does.

@@ -375,7 +375,7 @@ actionable (the agent can record an override).
 - `output` carries the structured result from the gate runner:
   - `command` gates: `{"exit_code": <int>, "error": "<string>"}`
   - `context-exists` gates: `{"exists": false, "error": "<string>"}`
-  - `children-complete` gates: `{"total": <int>, "completed": <int>, "pending": <int>, "success": <int>, "failed": <int>, "skipped": <int>, "blocked": <int>, "spawn_failed": <int>, "all_complete": <bool>, "all_success": <bool>, "any_failed": <bool>, "any_skipped": <bool>, "any_spawn_failed": <bool>, "needs_attention": <bool>, "results_in": <bool>, "converge_blocked": <bool>, "outstanding": ["<parent>.<task>", ...], "children": [...], "error": "<string>"}`. The converge fields (`results_in` / `converge_blocked` / `outstanding`) gate result-reading: the gate holds until every non-skipped child's result is in (`results_in: true`, `outstanding: []`). Each `children[]` entry has `{"name", "state", "complete", "outcome"}`; failed children add `reason` (the child's `failure_reason` context key, else its failure state's name), `failure_mode` (the state's name) and `reason_source` (`failure_reason` or `state_name`); skipped children add `skipped_because`, `skipped_because_chain`, `reason_source`; blocked children add `blocked_by`. Once `results_in` is `true`, every non-skipped entry also gains a `result` object `{"status": "success"|"failure"|"skipped", "summary": "<string>", "payload": <any, omitted when absent>}` the coordinator reads inline.
+  - `children-complete` gates: `{"total": <int>, "completed": <int>, "pending": <int>, "success": <int>, "failed": <int>, "skipped": <int>, "blocked": <int>, "spawn_failed": <int>, "all_complete": <bool>, "all_success": <bool>, "any_failed": <bool>, "any_skipped": <bool>, "any_spawn_failed": <bool>, "needs_attention": <bool>, "results_in": <bool>, "converge_blocked": <bool>, "outstanding": ["<child name>", ...], "children": [...], "error": "<string>"}`. A child's `name` (and each `outstanding` entry) is the name the parent registered it under: usually `<parent>.<task>`, but `<parent>.<task>-2`, `-3` and so on when that name was already held by a session that isn't the task's child, or after a rewind opened a new epoch. Read the name from here or from `koto workflows --children <parent>`; never compose it. The converge fields (`results_in` / `converge_blocked` / `outstanding`) gate result-reading: the gate holds until every non-skipped child's result is in (`results_in: true`, `outstanding: []`). Each `children[]` entry has `{"name", "state", "complete", "outcome"}`; failed children add `reason` (the child's `failure_reason` context key, else its failure state's name), `failure_mode` (the state's name) and `reason_source` (`failure_reason` or `state_name`); skipped children add `skipped_because`, `skipped_because_chain`, `reason_source`; blocked children add `blocked_by`. A registered child whose name holds no session, or holds a session with another id, adds `child_missing: true`: it is reported pending, stays in `outstanding`, sets `needs_attention`, and the scheduler does not spawn it again. A missing child that finished and was removed with `koto session cleanup` while the parent could not be written adds `result_lost: true` too: koto knows it finished but not its result. A child that exists but could not be read on this advance adds `unreadable: true`: it is reported pending, sets `needs_attention`, and is read again on the next advance. See error-handling.md, "A missing, lost or unreadable batch child". Once `results_in` is `true`, every non-skipped entry also gains a `result` object `{"status": "success"|"failure"|"skipped", "summary": "<string>", "payload": <any, omitted when absent>}` the coordinator reads inline.
 - `blocking_conditions` only includes gates that failed; passing gates are excluded.
 
 ---
@@ -668,7 +668,7 @@ finished yet. This is a temporal condition — it resolves on its own as childre
 - `category: "temporal"` — don't try to fix anything. The children will finish on their
   own. Poll `koto next` again later.
 - `output.all_complete` is `false` — at least one child is still running. `outstanding`
-  names which children the gate is waiting on (`explore.r3` here), by fan-out identity.
+  names which children the gate is waiting on (`explore.r3` here), by the names the parent registered.
 - `output.children` gives per-child detail. Use `koto status <child>` or
   `koto context get <child> <key>` for deeper inspection.
 - `agent_actionable: true` — you can override with `koto overrides record` if you need
@@ -677,7 +677,12 @@ finished yet. This is a temporal condition — it resolves on its own as childre
 - The gate also holds for convergence after children go terminal: if every child is
   terminal but a result hasn't landed yet, `all_complete` is `true`, `results_in` is
   `false`, `converge_blocked` is `true`, and `outstanding` names the children whose
-  result is still missing. Re-tick `koto next <parent>` — this clears on its own.
+  result is still missing. Re-tick `koto next <parent>` — this clears on its own. A
+  child's terminal tick writes only its own log: the parent collects each finished
+  child's result on its own advance, so it is a tick of the parent that lands it.
+- A child entry with `child_missing: true`, `result_lost: true` or `unreadable: true`
+  is not temporal in the same way: a missing child never comes back by itself. See
+  error-handling.md, "A missing, lost or unreadable batch child".
 - Once `results_in` is `true` the gate passes, the parent advances, and each
   `children[]` entry carries a `result` object (`status` / `summary` / optional
   `payload`). Read each child's result straight from that array — do not tick or query
