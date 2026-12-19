@@ -339,33 +339,33 @@ Multiple surfaces expose batch state. Use the right one for the question you're 
 
 If the coordinator submitted an incorrect task list (wrong names, wrong dependencies, wrong template), use `koto rewind <parent>` to go back to the state before the submission.
 
-When the rewind crosses a `materialize_children` state, koto relocates all spawned children to a superseded branch. For example, if `parent` has children `parent.task-a` and `parent.task-b`:
+When the rewind crosses a `materialize_children` state, koto opens a new epoch and moves no child. For example, if `parent` has children `parent.task-a` and `parent.task-b`:
 
 ```bash
 koto rewind parent
-# {"state":"gather","superseded_branch":"parent~1","children_relocated":2}
+# {"name":"parent","state":"gather","children":[...],"epoch":1}
 ```
 
 After rewind:
-- The old children are at `parent~1.task-a` and `parent~1.task-b`. They remain fully queryable.
-- The names `parent.task-a` and `parent.task-b` are free for a fresh submission.
-- `koto status parent` shows `superseded_branches: ["parent~1"]` so agents can discover prior attempts.
+- The old children stay at `parent.task-a` and `parent.task-b`, registered in epoch 0. They remain fully queryable.
+- The next submission spawns each task's new child at the first free name: `parent.task-a-2` and `parent.task-b-2`. A second rewind's spawns skip both earlier names (`-3`).
+- The gate and `koto workflows --children parent` count only the current epoch's children; a late completion from an old child doesn't count toward the new epoch.
 
 To inspect what happened in a prior attempt:
 
 ```bash
-koto status parent~1.task-a     # state, outcome, evidence
-koto session dir parent~1.task-a    # the directory holding its full event log
-koto workflows --children parent~1  # all children of that attempt
+koto workflows --children parent --epoch 0  # that epoch's children, with their states
+koto status parent.task-a                   # state, outcome, evidence
+koto session dir parent.task-a              # the directory holding its full event log
 ```
 
-The work done by those children (commits, test results, decisions) is still in the repo. The koto context at `parent~N.*` explains what decisions were made and why.
+The work done by those children (commits, test results, decisions) is still in the repo, and their koto context explains what decisions were made and why.
 
-To clean up a superseded branch when it's no longer needed:
+To clean up an earlier epoch's children when they're no longer needed:
 
 ```bash
-koto session cleanup parent~1.task-a
-koto session cleanup parent~1.task-b
+koto session cleanup parent.task-a
+koto session cleanup parent.task-b
 ```
 
 A pinned child refuses cleanup (exit 2, code `pinned`). Read its pin's reason, and unpin it first with `koto session unpin <name>` only if the record can go.

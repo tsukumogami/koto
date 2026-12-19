@@ -11222,7 +11222,8 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
     // Superseded branches: the `<name>~<N>` names sessions' parent links
     // still carry from a rewind made before rewinds stopped renaming
     // children (DESIGN-parent-child-list.md, Decision 3). Read only: no
-    // rewind makes one now, so a parent on the child list has none.
+    // rewind makes one now, so only a parent rewound by an older koto has
+    // any, and it keeps them after it moves onto the child list.
     let superseded = derive_superseded_branches(backend, name);
     if !superseded.is_empty() {
         response["superseded_branches"] = serde_json::json!(superseded);
