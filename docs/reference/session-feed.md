@@ -468,6 +468,17 @@ events:
         type: string
         required: true
 
+  execution_dir_changed:
+    tier: 2
+    fields:
+      from:
+        type: string
+        required: false
+        nullable: true
+      to:
+        type: string
+        required: true
+
   execution_anchor_rebound:
     tier: 2
     fields:
@@ -1174,10 +1185,10 @@ version signal.
 | `parent_workflow` | string | No | Name of the parent workflow for batch-spawned children. Absent for top-level sessions. |
 | `template_source_dir` | string | No | Absolute path to the directory containing the source template at init time. Absent for stdin/inline templates and older files. |
 | `template_source_file` | string | No | File name (no directory) of the source template `koto init` compiled the session from, such as `work-on.md`. Together with `template_hash` it is the session's template identity, which `koto request attach` compares against the template a request leg names. Absent for `--from-stdin` sessions and older files; a leg attach refuses such a session rather than guessing. |
-| `origin` | object | No | Where the session was started: `anchor` (the canonical execution anchor at creation) and `store` (`kind`, `"local"` or `"cloud"`; `base`, the canonical sessions directory; `bucket`, the cloud store's bucket, absent for the local store and on cloud records written before koto named it; and `prefix`, the bucket prefix the cloud store keeps the session under, derived from the directory koto ran in at creation, absent for the local store and on cloud records written before koto named it). Under the cloud backend, `prefix` and `anchor` decide which directories a command naming the session may run from; see the cloud sync guide. Written by `koto init` and every child spawn. `koto init --attach-live` compares it against the caller's own record and refuses a same-named session from another worktree, store or bucket; a session the local store started, attached under the cloud backend from the same anchor and sessions directory, is uploaded and its record rewritten to the caller's. Absent on older files; nothing backfills it, and `--attach-live` refuses such a session. `koto session rebind` adds `anchor_epoch` (how many rebinds have moved the anchor) and `retired_anchors` (the canonical anchors it moved away from), and `whole_epoch`, on a session an older koto moved whole, records the `anchor_epoch` of the last whole-binding move; each is absent while it is `0` or empty. While `whole_epoch` is above `0`, writes to the session on either backend are fenced by path: one run from under a retired anchor deeper than the current anchor it is also under refuses with `session_rebound`. `whole_parts_owed`, also written only by an older koto, is `true` when such a move stopped after its commit and before its last write; it's absent when false. |
+| `origin` | object | No | Where the session was started: `anchor` (the canonical execution anchor at creation) and `store` (`kind`, `"local"` or `"cloud"`; `base`, the canonical sessions directory; `bucket`, the cloud store's bucket, absent for the local store and on cloud records written before koto named it; and `prefix`, the bucket prefix the cloud store keeps the session under, derived from the directory koto ran in at creation, absent for the local store and on cloud records written before koto named it). Under the cloud backend, `prefix` and `anchor` decide which directories a command naming the session may run from; see the cloud sync guide. Written by `koto init` and every child spawn. `koto init --attach-live` compares it against the caller's own record and refuses a same-named session from another worktree, store or bucket; a session the local store started, attached under the cloud backend from the same anchor and sessions directory, is uploaded and its record rewritten to the caller's. Absent on older files, and `--attach-live` refuses such a session. `koto session update --execution-dir` on a cloud session whose record lacks `prefix` records the prefix the session lives under before it changes the directory, creating the record (with `anchor` set to the session's directory at that point) when the header has none, so the change can't move the session. `anchor` is never changed after it is written: it names where the session was created, not where it runs. Files written by an older koto can carry `anchor_epoch`, `retired_anchors`, `whole_epoch` and `whole_parts_owed`, which this koto ignores. |
 | `command_environment` | object | No | The environment record the session's commands run with: the recorded `PATH`, `HOME` and `XDG_CONFIG_HOME`, the default list of names read live, and the legacy flag. Described below. |
 | `kind` | string | No | What koto keeps the session for when it isn't a workflow: `anchor` for an agent session's anchor, `anchor-close` for the close session that records an anchor's agent session ended. Absent on ordinary sessions and older files. A reader that meets a value it doesn't know treats the session as ordinary. See [Anchors](#anchors). |
-| `execution_dir` | string | No | The session's execution anchor: the canonical absolute directory its ticks run gates and actions in. Recorded at `koto init` time from the process working directory, or from `--execution-dir`. A child copies its parent's value. Absent on files written before the field existed and on sessions created through `koto session start`; the first tick of such a session adopts the directory it is ticked from, writes it here, and records an `execution_anchor_adopted` event. Once recorded, `koto session rebind` is the only thing that changes it, and it records an `execution_anchor_rebound` event when it does. |
+| `execution_dir` | string | No | The session's execution anchor: the canonical absolute directory its ticks run gates and actions in. Recorded at `koto init` time from the process working directory, or from `--execution-dir`. A child copies its parent's value. Absent on files written before the field existed and on sessions created through `koto session start`; the first tick of such a session adopts the directory it is ticked from, writes it here, and records an `execution_anchor_adopted` event. Once recorded, `koto session update --execution-dir` is the only thing that changes it, and it records an `execution_dir_changed` event when it does. The change is a setting: the session keeps its id, name and place in the store, and no later write is refused because of it. |
 
 `execution_dir` is where a session's commands *start*, not a boundary on what
 they reach. A command that runs is free to name absolute paths or change
@@ -2238,15 +2249,45 @@ and the corner where `koto init` could not read a working directory to record.
 The event is appended before the header field is written, so a crash between the
 two repeats a visible adoption on the next tick rather than leaving a silent one.
 A consumer that sees two adoptions for one session is looking at that crash, not
-at a rebinding — rebinding has its own event.
+at a directory change — a change has its own event.
+
+---
+
+#### `execution_dir_changed`
+
+Written by `koto session update --execution-dir`, the one verb that changes a
+session's execution directory after it is recorded. A checkout that moved, or a
+session whose directory was deleted, is pointed at the new directory by one
+deliberate command, and this event is what keeps the change from being silent.
+The session keeps its id, its name and its place in the store.
+
+```json
+{
+  "type": "execution_dir_changed",
+  "payload": {
+    "from": "/home/user/src/koto",
+    "to": "/home/user/work/koto"
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `from` | string | No | The directory the session ran in before the change. Absent when it recorded none. |
+| `to` | string | Yes | The canonical absolute directory the session runs in now. Matches the `execution_dir` the same command writes to the header. |
+
+Several of these can appear in one log. Setting the directory the session
+already has writes nothing, so consecutive events always differ. The event is
+appended before the header field is written, the same ordering
+`execution_anchor_adopted` uses and for the same reason.
 
 ---
 
 #### `execution_anchor_rebound`
 
-Written by `koto session rebind`, the one verb that moves a session's execution
-anchor after it is recorded. A checkout that genuinely moved is repaired by one
-deliberate command, and this event is what keeps the move from being silent.
+Written by an older koto's `rebind` verb, which this koto no longer has, for
+the same change `execution_dir_changed` now records. Logs that carry it still
+read, and a reader treats it as the directory change it is.
 
 ```json
 {

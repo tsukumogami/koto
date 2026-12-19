@@ -28,7 +28,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session cleanup` | Runner — primary |
 | `koto session prune` | Runner and operator — removing finished sessions in bulk |
 | `koto session recover` | Operator — lists sessions the old-layout migration set aside; reports only |
-| `koto session rebind` | Runner — after a checkout moves |
+| `koto session update` | Runner — recording intent, or changing the session's directory after a checkout moves |
 | `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or an owner adopting an anchor with `--adopted-by` (an old form) |
 | `koto session anchor open/observe/correct/close` | Hooks and operators — an agent session's start hook, its watcher, a launcher fixing a wrong dispatcher, and a workspace's reap command |
 | `koto session mode set/launch/lease/activity/get` | Agents and workspace commands — whether a session counts as interactive now and why; a launcher, a window or a person recording the mode and presence it reads |
@@ -1127,41 +1127,39 @@ koto used to namespace sessions by repository (`~/.koto/sessions/<repo-id>/<name
 
 ---
 
-## koto session rebind
+## koto session update
 
 ```
-koto session rebind <name> [--to <dir>]
+koto session update <name> [--intent <text>] [--execution-dir <dir>]
 ```
 
-Moves a session's execution anchor — the directory every tick runs its gates and actions in, and the one `koto next` refuses from anywhere outside. Use it when a checkout genuinely moved. `--to` defaults to the directory you run the command in, so the usual repair is to stand in the new checkout and run `koto session rebind <name>`.
+Changes a session's settings. Give at least one flag; with neither, clap refuses the command, exit 2. `--intent` appends an `intent_updated` event (see "Updating session intent" in the koto-user skill). `--execution-dir` sets the directory every tick runs its gates and actions in, the one `koto next` refuses from anywhere outside. Use it when a checkout genuinely moved, or was deleted and recreated elsewhere. It runs from any directory, and the old directory needn't exist.
 
 ```json
-{"name":"deploy","rebound":true,"from":"/home/dev/repo","to":"/home/dev/work/repo"}
+{"name":"deploy","updated":true,"execution_dir":{"from":"/home/dev/repo","to":"/home/dev/work/repo","changed":true}}
 ```
 
 | Field | Meaning |
 |---|---|
-| `rebound` | `true` when the anchor moved. `false` when the session was already bound to that directory — an idempotent success that appends nothing. |
-| `from` | The directory the session was bound to before. `null` when it recorded none. |
-| `to` | The canonical absolute directory the session is now bound to. |
+| `updated` | Always `true` on success. |
+| `execution_dir` | Present only when `--execution-dir` was given. |
+| `execution_dir.from` | The directory the session ran in before. `null` when it recorded none. |
+| `execution_dir.to` | The canonical absolute directory the session runs in now. |
+| `execution_dir.changed` | `false` when the session already had that directory — an idempotent success that appends nothing. |
 
-This is the only verb that changes an anchor, and a real move appends an `execution_anchor_rebound` event, so the log shows every directory the session has been bound to. It works on any session, including one created by another session; rebinding a child does not move its parent.
+A real change appends an `execution_dir_changed` event before rewriting the header's `execution_dir`, so the log shows every directory the session has run in. It's a setting, not a move: the session keeps its id, its name and its place in the bucket, and no later write from any directory is refused because the directory changed. `origin.anchor` stays as it was; it names where the session was created. It works on any session, including one created by another session; changing a child's directory doesn't change its parent's.
 
-The target is canonicalized before it is recorded, so what lands on the header is the form the per-tick check compares against. A `--to` that names nothing, or names a file, is refused and the anchor is left alone. So is an unknown session name. These refusals go to stderr with exit 1, not to a JSON error envelope.
+The target is canonicalized before it is recorded, so what lands on the header is the form the per-tick check compares against. An `--execution-dir` that names nothing, or names a file, is refused and nothing is written. So is an unknown session name. These refusals go to stderr with exit 1, not to a JSON error envelope.
 
-Under the cloud backend the rewritten header is pushed to the bucket, like the event. A failed push doesn't fail the rebind: it succeeds locally, prints a warning to stderr, and the session's next successful push carries the new anchor.
+A `background: true` run of the session still in flight refuses the change on stdout, `{"error": {"code": "background_run_in_flight", "message", "run_id"}, "command": "session update"}`, exit 2; keep ticking until the run's result lands, or cancel it, then run the update again. A tick in progress is waited for, within the bound one tick waits for another; past it the update refuses with `concurrent_access`, exit 1, having written nothing.
 
-Under the cloud backend, run it from the new directory, or from any directory with `--to`: the header goes up to the session's own copy, under the prefix it was created under. A session an older koto created without recording its prefix refuses from a third directory with `session_unlocated` (exit 2, error JSON on stdout), naming its directory and the exact `koto session rebind <name> --to <dir>` to run. From the new directory it works even when every directory the session records is gone.
+Under the cloud backend the header and the event go up to the session's own copy. A session an older koto created without recording its prefix has the prefix it lives under now recorded first, so the change can't move it; when koto can't locate that copy, the update refuses with `session_unlocated` (exit 2, error JSON on stdout) and writes nothing. A push the bucket doesn't confirm exits 3 with `push_owed`; the update finished on this host, so flush rather than run it again. Like other writing verbs it accepts `--offline` and `--allow-store-mismatch`.
 
-A rebind fences the old anchor: it raises `origin.anchor_epoch` and lists the old anchor in `origin.retired_anchors`. Under the cloud backend, a later write to the session from the old anchor, or from a command that read the session before the rebind, refuses with `session_rebound` and writes nothing.
+Which refusal you are repairing matters. On the same host, `execution_anchor_unresolvable` leaves this update as the only way out short of restoring the tree. `execution_anchor_mismatch` on a checkout that did *not* move means you are simply standing in the wrong place — change directory instead, or you will point the session at the wrong tree.
 
-Which refusal you are repairing matters. On the same host, `execution_anchor_unresolvable` leaves rebinding as the only way out short of restoring the tree. `execution_anchor_mismatch` on a checkout that did *not* move means you are simply standing in the wrong place — change directory instead of rebinding, or you will point the session at the wrong tree.
+`--execution-dir` is for a checkout that moved on one host. A session that has to continue on another machine, or in another workspace, is moved with `koto session import`.
 
-`rebind` is for a checkout that moved on one host. A session that has to continue on another machine, or in another workspace, is moved with `koto session import`, not rebound.
-
-A `background: true` run of the session still in flight is refused on stdout, `{"error": {"code": "background_run_in_flight", "message", "run_id"}, "command": "session rebind"}`, exit 2; keep ticking until the run's result lands, or cancel it, then rebind.
-
-A session an older koto moved whole (its held-by links, publish location and command environment along with the anchor) records `origin.whole_epoch` in its header. Writes to it stay fenced on both backends: a process that read the session before that move, or one under a retired anchor that is outside the current anchor or deeper than it, is refused with `session_rebound`.
+A log written by an older koto may hold `execution_anchor_rebound` events from its `rebind` verb, which this koto no longer has; they record the same change.
 
 ---
 
@@ -1422,7 +1420,7 @@ Creates a new local session from the copy another workspace pushed to the bucket
 | `template` | Where the compiled template came from: `local-cache`, `bucket` (under `--trust-template`), or `unchanged` when a re-run found the session already built here and took none. |
 | `marked` | Always `true` on success: the source carries a `migrated.json` marker. |
 
-The new session holds the source's events plus a `session_imported` event, every context key except `workflows/publish-location` and `workflows/publish-explicit`, and the compiled template, and a relation `koto/links/continues/<source>` recording the source's name, session id, workspace path and bucket prefix plus the copy's own session id. It is pushed under this workspace's prefix before the marker is written, after a back-reference is written beside the source, so a failed push leaves no marker. A relation the source itself held isn't carried over. From then on the old copy is a read-only predecessor: `koto next`, `koto context add` and `remove`, `koto rewind`, `koto cancel`, `koto decisions record`, `koto overrides record`, `koto session link`, `koto session rebind`, `resolve`, `update`, `pin` and `unpin` refuse with `session_migrated` in its own workspace (see `error-handling.md#session_migrated`), while `koto status`, `koto context get`, `exists` and `list`, `koto decisions list` and `koto overrides list` (and their `--workspace` forms) still exit 0 and answer from the source's last pushed bucket copy, changing nothing. The import writes nothing else under the source's prefix and deletes nothing; the source's objects stay in the bucket while the copy keeps it (see `koto session prune --migrated-from`) or until a `koto session cleanup` in the source workspace, which keeps `migrated.json`. Re-running the import on a copy built without a relation adds it and exits 0; on a copy whose relation names another session it exits 2 with `relation_conflict`, changing nothing. A child session is refused on its own, and importing a parent doesn't bring its children.
+The new session holds the source's events plus a `session_imported` event, every context key except `workflows/publish-location` and `workflows/publish-explicit`, and the compiled template, and a relation `koto/links/continues/<source>` recording the source's name, session id, workspace path and bucket prefix plus the copy's own session id. It is pushed under this workspace's prefix before the marker is written, after a back-reference is written beside the source, so a failed push leaves no marker. A relation the source itself held isn't carried over. From then on the old copy is a read-only predecessor: `koto next`, `koto context add` and `remove`, `koto rewind`, `koto cancel`, `koto decisions record`, `koto overrides record`, `koto session link`, `resolve`, `update`, `pin` and `unpin` refuse with `session_migrated` in its own workspace (see `error-handling.md#session_migrated`), while `koto status`, `koto context get`, `exists` and `list`, `koto decisions list` and `koto overrides list` (and their `--workspace` forms) still exit 0 and answer from the source's last pushed bucket copy, changing nothing. The import writes nothing else under the source's prefix and deletes nothing; the source's objects stay in the bucket while the copy keeps it (see `koto session prune --migrated-from`) or until a `koto session cleanup` in the source workspace, which keeps `migrated.json`. Re-running the import on a copy built without a relation adds it and exits 0; on a copy whose relation names another session it exits 2 with `relation_conflict`, changing nothing. A child session is refused on its own, and importing a parent doesn't bring its children.
 
 **koto's own keys.** Import an anchor before the sessions it holds. The import treats the bucket as untrusted for the reserved `koto/` area. It leaves behind the observed marker (`koto/anchor/observed`), any close record (`koto/anchor-close`), every `koto/links/closes/*` link and any `koto/imported-from` the source held, and drops any link whose key or body is malformed, with a warning on stderr. Each `koto/links/held-by/<anchor>` is kept when that anchor is open and not migrated in this host's store (its recorded workspace doesn't matter); otherwise it is rewritten to `koto/links/held-by/<your anchor>`, carrying `"was"` with the old name, when you import with `KOTO_ANCHOR` naming an anchor here, and dropped when you don't. Dispatched-by links are carried unchanged. Every copy gets `koto/imported-from` (`{"from_session","from_session_id"}`) and its one continues relation to the source. Import from your agent session's shell to have it hold what you move. An anchor's close session is refused as a source; an anchor imports with this build's embedded template when the cache has none.
 
@@ -1466,7 +1464,7 @@ Both go before the verb and are read from the command line only: a configuration
 - `--offline` sends no request to the bucket, the existence check of `koto init` included. The write goes to this host's copy and is listed as owed.
 - `--allow-store-mismatch` writes a session whose header records another store than this process resolved, which is otherwise refused with `store_mismatch`. No request goes to either store. `--offline` alone on such a session is still refused.
 
-Under either flag the command exits 0, appends a `store_exception_recorded` event (`kind` `offline` or `store_mismatch`, with the recorded and resolved stores) and adds `"store": {"local_only": true, "exception": ..., "recorded": ..., "resolved": ...}` and `owed` to its answer. The next command without the flag pushes what is owed, or fails with `session_conflict` when another host wrote the bucket's copy since. A `koto next` under either flag that reaches a terminal koto would remove the session after keeps the session instead, reporting `"retention": {"retained": true, "reason": "removal_unconfirmed"}`: nothing is deleted while the bucket's copy can't be. A verb that only reads, `koto session cleanup`, `koto session flush`, `koto session resolve`, `koto session rebind`, `koto workspace prune` and verbs that name no existing session refuse both with `invalid_usage`, exit 2, changing nothing. `koto session prune` takes `--allow-store-mismatch` only: it judges another store's sessions by the usual rules, keeps one that still owes writes (rule `o`), removes the rest from this host only, and lists them under `store_exceptions`.
+Under either flag the command exits 0, appends a `store_exception_recorded` event (`kind` `offline` or `store_mismatch`, with the recorded and resolved stores) and adds `"store": {"local_only": true, "exception": ..., "recorded": ..., "resolved": ...}` and `owed` to its answer. The next command without the flag pushes what is owed, or fails with `session_conflict` when another host wrote the bucket's copy since. A `koto next` under either flag that reaches a terminal koto would remove the session after keeps the session instead, reporting `"retention": {"retained": true, "reason": "removal_unconfirmed"}`: nothing is deleted while the bucket's copy can't be. A verb that only reads, `koto session cleanup`, `koto session flush`, `koto session resolve`, `koto workspace prune` and verbs that name no existing session refuse both with `invalid_usage`, exit 2, changing nothing. `koto session prune` takes `--allow-store-mismatch` only: it judges another store's sessions by the usual rules, keeps one that still owes writes (rule `o`), removes the rest from this host only, and lists them under `store_exceptions`.
 
 ---
 
@@ -1516,7 +1514,7 @@ It works from any directory on the host that holds the session's copy, and it do
 | `auto` | Apply the strict-prefix rule per child: if one side is a byte-prefix of the other, the longer side wins. Divergent logs surface as a `conflict` entry and the command exits non-zero so the caller runs `koto session resolve <child>` on each flagged child. |
 | `skip` | Leave child state files untouched. The parent reconciles alone. |
 | `accept-remote` | Unconditionally overwrite local child state with remote. |
-| `accept-local` | Overwrite remote child state with local, unless a rebind moved the remote child past the local copy: that child is reported `errored` with a `session_rebound` message and left as it is. |
+| `accept-local` | Overwrite remote child state with local. |
 
 Response shape (cloud backend only — `sync_status` and `machine_id` are elided under the local backend, which rejects the command anyway):
 

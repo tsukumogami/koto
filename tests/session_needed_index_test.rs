@@ -440,7 +440,7 @@ fn each_write_kind_that_can_move_an_anchor_answers_as_the_scan_does() {
         assert_eq!(with_index.code, 1, "{}", with_index.line());
         env.same_as_scan(&elsewhere);
     }
-    // rebind: the real verb moves a session under the path.
+    // session update: the real verb moves a session under the path.
     {
         let env = Env::new();
         let (instance, elsewhere) = (env.dir("ws/instance"), env.dir("ws/other"));
@@ -452,9 +452,9 @@ fn each_write_kind_that_can_move_an_anchor_answers_as_the_scan_does() {
             &instance,
             &[
                 "session",
-                "rebind",
+                "update",
                 "mover",
-                "--to",
+                "--execution-dir",
                 instance.to_str().unwrap(),
             ],
         );

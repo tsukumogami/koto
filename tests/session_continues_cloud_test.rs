@@ -924,19 +924,25 @@ fn moved_dir(h: &Hosts) -> PathBuf {
 }
 
 #[test]
-fn a_rebound_successor_keeps_its_relation_and_its_back_reference() {
+fn a_successor_with_a_changed_directory_keeps_its_relation_and_its_back_reference() {
     let h = Hosts::new();
     let m = moved_dir(&h);
     h.init(1, &h.w1, "p", &[]);
     h.done(1, &h.w1, "p");
     h.init(1, &h.w1, "s", &["--continues", "p", "--supersede"]);
-    let rebound = h.ok(
+    let changed = h.ok(
         1,
         &m,
-        &["session", "rebind", "s", "--to", m.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "s",
+            "--execution-dir",
+            m.to_str().unwrap(),
+        ],
     );
-    assert_eq!(rebound["rebound"], true, "{rebound:#}");
-    // The rebind moves nothing in the bucket: the successor's copy, and the
+    assert_eq!(changed["execution_dir"]["changed"], true, "{changed:#}");
+    // The directory change moves nothing in the bucket: the successor's copy, and the
     // relation in it, stay under the prefix it was created under, which the
     // back-reference names.
     assert_eq!(
@@ -998,17 +1004,23 @@ fn a_rebound_successor_keeps_its_relation_and_its_back_reference() {
 }
 
 #[test]
-fn a_rebound_predecessor_is_still_kept_naming_its_successor() {
+fn a_predecessor_with_a_changed_directory_is_still_kept_naming_its_successor() {
     let h = Hosts::new();
     let m = moved_dir(&h);
     h.init(1, &h.w1, "p", &[]);
     h.done(1, &h.w1, "p");
-    // The fence refuses a rebind of p once s supersedes it, so p moves
+    // The fence refuses a directory change of p once s supersedes it, so p moves
     // first.
     h.ok(
         1,
         &m,
-        &["session", "rebind", "p", "--to", m.to_str().unwrap()],
+        &[
+            "session",
+            "update",
+            "p",
+            "--execution-dir",
+            m.to_str().unwrap(),
+        ],
     );
     h.init(1, &h.w1, "s", &["--continues", "p", "--supersede"]);
     // The back-reference goes beside the predecessor's first prefix, which
@@ -1027,7 +1039,7 @@ fn a_rebound_predecessor_is_still_kept_naming_its_successor() {
     );
     h.compile(2);
     // Host 2 has no copy of p, so it finds p only under the prefix of the
-    // directory it runs in: the one p was created under, which the rebind
+    // directory it runs in: the one p was created under, which the directory change
     // left its copy at. Once p is local, host 2 reads it from anywhere.
     h.pull(2, &h.w1, "p");
     let on2 = h.ok(

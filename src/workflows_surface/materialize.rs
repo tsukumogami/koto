@@ -386,7 +386,7 @@ fn cap_preview(escaped: &str) -> String {
 ///    a prior commit, or an ancestor's). A cheap key probe; no config load
 ///    while the location still belongs to the driving Claude Code session.
 ///    When it names another Claude Code session's folder and a different
-///    session now drives the run (a resume or a rebind, koto#361), the
+///    session now drives the run (a resume or a directory change, koto#361), the
 ///    location follows the new driver: see [`follow_driving_session`].
 /// 3. `workflows.native` (default on): self-discover the hosting Claude Code
 ///    session's `/workflows` directory from the environment. Reached when no
@@ -1946,7 +1946,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rebind_moves_the_location_across_project_folders() {
+    fn a_driver_in_another_project_moves_the_location_across_project_folders() {
         let base = TempDir::new().unwrap();
         let home = TempDir::new().unwrap();
         let _home = HomeGuard::set(home.path());

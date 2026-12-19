@@ -665,8 +665,6 @@ mod tests {
                     "origin": {
                         "anchor": path,
                         "store": {"kind": "cloud", "base": "/s", "bucket": "b", "prefix": PREFIX},
-                        "anchor_epoch": 0,
-                        "whole_epoch": 0,
                     },
                 });
                 let events = [

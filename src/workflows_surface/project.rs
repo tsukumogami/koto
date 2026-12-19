@@ -204,7 +204,8 @@ fn fold_holdings(header: &StateFileHeader, events: &[Event]) -> Holdings {
             EventPayload::ExecutionAnchorAdopted { anchor } => {
                 event_anchor = Some(anchor.as_path());
             }
-            EventPayload::ExecutionAnchorRebound { to, .. } => {
+            EventPayload::ExecutionAnchorRebound { to, .. }
+            | EventPayload::ExecutionDirChanged { to, .. } => {
                 event_anchor = Some(to.as_path());
             }
             EventPayload::ExecutionAnchorReboundWhole(w) => {

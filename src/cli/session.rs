@@ -496,13 +496,10 @@ mod tests {
     }
 }
 
-/// Append an `IntentUpdated` event to the named session's log.
-///
-/// The event goes through `backend.append_event`, the store's commit
-/// funnel, like every other event. Only the event is appended: the
-/// session header is never written here, and a change to it would go
-/// through `SessionBackend::rewrite_header`.
-pub fn handle_update(backend: &dyn SessionBackend, name: &str, intent: &str) -> anyhow::Result<()> {
+/// Append an `IntentUpdated` event to the named session's log: the part of
+/// `koto session update --intent` that `koto init` also uses to name a new
+/// session. Only the event is appended; the header is never written here.
+pub fn record_intent(backend: &dyn SessionBackend, name: &str, intent: &str) -> anyhow::Result<()> {
     use crate::engine::types::{now_iso8601, EventPayload};
 
     if intent.len() > 1024 {
@@ -521,6 +518,221 @@ pub fn handle_update(backend: &dyn SessionBackend, name: &str, intent: &str) -> 
     };
     backend.append_event(name, &payload, &now_iso8601())?;
     Ok(())
+}
+
+/// What one `koto session update` changes. At least one field is set.
+#[derive(Debug, Default)]
+pub struct UpdateRequest<'a> {
+    /// `--intent`: the workflow's intent description.
+    pub intent: Option<&'a str>,
+    /// `--execution-dir`: the directory every tick runs its gates and
+    /// actions in.
+    pub execution_dir: Option<&'a str>,
+}
+
+/// `koto session update NAME [--intent S] [--execution-dir DIR]`: change
+/// session fields, each change an event in the log.
+///
+/// `--intent` appends an `intent_updated` event. `--execution-dir` sets the
+/// session's working directory: an `execution_dir_changed` event, then the
+/// header's `execution_dir`, rewritten through the backend so the cloud
+/// copy carries it (a local rewrite alone is undone by the next pull,
+/// koto#310). The directory change is a setting, not a move: the session
+/// keeps its id, name and place in the bucket, and no later write from any
+/// directory is refused because of it. A cloud session whose header doesn't
+/// record its bucket prefix (one created before koto recorded it) has the
+/// prefix it lives under now recorded first, so the change can't move it.
+///
+/// The directory must exist and be a directory; it is stored canonical, the
+/// way the per-tick check reads it. Nothing checks the old one, so a
+/// session whose directory was deleted is pointed at a new one from
+/// anywhere. A `background: true` run in flight refuses the change, and a
+/// tick in progress is waited for, within the bound a tick waits for
+/// another. Setting the directory the session already has appends nothing
+/// and reports `changed: false`.
+///
+/// Returns the JSON object the command prints.
+pub fn handle_update(
+    backend: &Backend,
+    name: &str,
+    request: &UpdateRequest<'_>,
+) -> Result<serde_json::Value> {
+    use crate::engine::types::{now_iso8601, EventPayload};
+
+    if let Some(intent) = request.intent {
+        if intent.len() > 1024 {
+            anyhow::bail!(
+                "intent string too long: {} characters (max 1024)",
+                intent.len()
+            );
+        }
+    }
+    // `name` reaches a path join below, so it goes through the newtype
+    // before any filesystem call.
+    let name = ValidatedSessionId::new(name)?.into_inner();
+    let name = name.as_str();
+    if !backend.exists(name) {
+        anyhow::bail!("session '{}' does not exist", name);
+    }
+
+    let target = request
+        .execution_dir
+        .map(|dir| canonical_execution_dir(name, dir))
+        .transpose()?;
+
+    let mut out = serde_json::json!({ "name": name, "updated": true });
+
+    if let Some(intent) = request.intent {
+        record_intent(backend, name, intent)?;
+    }
+
+    if let Some(target) = target {
+        // A run in flight runs its command in the old directory and keeps
+        // its locks in the session's directory; the change waits until it
+        // has ended.
+        #[cfg(unix)]
+        if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
+            super::exit_with_error_code(
+                serde_json::json!({
+                    "error": {
+                        "code": "background_run_in_flight",
+                        "message": crate::engine::background::in_flight_refusal(name, &run_id),
+                        "run_id": run_id,
+                    },
+                    "command": "session update",
+                }),
+                super::EXIT_CALLER_ERROR,
+            );
+        }
+        // A tick holds `tick.lock` shared for its whole run; taking it
+        // exclusive waits for one in progress, so a tick never runs half
+        // its commands in the old directory and half in the new one.
+        #[cfg(unix)]
+        let _tick = hold_tick_lock_exclusive(backend, name);
+
+        let from = backend.read_header(name)?.execution_dir;
+        let changed = from.as_deref() != Some(target.as_path());
+        if changed {
+            if let Some(cloud) = backend.as_cloud() {
+                record_home_prefix(cloud, backend, name)?;
+            }
+            // Event first, header second: a crash between the two leaves a
+            // visible record of the change rather than a silent one, and
+            // running the update again finishes it.
+            let payload = EventPayload::ExecutionDirChanged {
+                from: from.clone(),
+                to: target.clone(),
+            };
+            backend.append_event(name, &payload, &now_iso8601())?;
+            backend.rewrite_header(name, &|mut h| {
+                h.execution_dir = Some(target.clone());
+                h
+            })?;
+        }
+        out["execution_dir"] = serde_json::json!({
+            "from": from,
+            "to": target,
+            "changed": changed,
+        });
+    }
+    Ok(out)
+}
+
+/// `dir` as `--execution-dir` stores it: canonical, and a directory. The
+/// per-tick check compares canonical paths, so a directory that doesn't
+/// resolve is refused now rather than written and then refused on every
+/// tick afterwards.
+fn canonical_execution_dir(name: &str, dir: &str) -> Result<std::path::PathBuf> {
+    use anyhow::Context;
+    let requested = std::path::PathBuf::from(dir);
+    let target = std::fs::canonicalize(&requested).with_context(|| {
+        format!(
+            "cannot set the execution directory of '{}' to {}: no such directory on this machine",
+            name,
+            requested.display()
+        )
+    })?;
+    if !target.is_dir() {
+        anyhow::bail!(
+            "cannot set the execution directory of '{}' to {}: not a directory",
+            name,
+            target.display()
+        );
+    }
+    Ok(target)
+}
+
+/// Record, in the header of cloud session `name`, the bucket prefix it lives
+/// under now, when the header doesn't record one: a session created before
+/// koto recorded its prefix takes its home from its working directory, and
+/// a change of directory would otherwise move it. The home is the one the
+/// existing rule finds ([`CloudBackend::home_prefix`]) before anything
+/// changes, so the session's keys stay where they are. A session whose home
+/// can't be located is refused, with nothing written. A header with no
+/// origin record gets one: the creation directory it names is the one the
+/// session runs in now, and the store is this backend's.
+fn record_home_prefix(cloud: &CloudBackend, backend: &Backend, name: &str) -> Result<()> {
+    let header = backend.read_header(name)?;
+    if header
+        .origin
+        .as_ref()
+        .is_some_and(|o| o.store.prefix.is_some())
+    {
+        return Ok(());
+    }
+    let home = cloud.home_prefix(name).map_err(anyhow::Error::new)?.prefix;
+    let anchor = header.execution_dir.clone();
+    let store = backend.store_identity();
+    backend.rewrite_header(name, &|mut h| {
+        match h.origin.as_mut() {
+            Some(origin) => origin.store.prefix = Some(home.clone()),
+            None => {
+                if let (Some(anchor), Some(store)) = (anchor.clone(), store.clone()) {
+                    h.origin = Some(crate::engine::types::SessionOrigin {
+                        anchor,
+                        store: crate::engine::types::SessionStoreIdentity {
+                            prefix: Some(home.clone()),
+                            ..store
+                        },
+                    });
+                }
+            }
+        }
+        h
+    })
+}
+
+/// Take `name`'s `tick.lock` exclusive, waiting for a tick in progress
+/// within the bound a tick waits for another, and hold it until the
+/// returned file is dropped. Past the bound the command refuses with
+/// `concurrent_access`, having written nothing. A session with no local
+/// directory, or a lock that can't be opened, takes no lock, as a tick
+/// does in the same case.
+#[cfg(unix)]
+fn hold_tick_lock_exclusive(backend: &Backend, name: &str) -> Option<std::fs::File> {
+    let dir = backend.session_dir(name);
+    let file = crate::session::tick_lock::open(&dir).ok().flatten()?;
+    let wait = super::tick_lock_wait();
+    match crate::session::tick_lock::flock_within(&file, wait, std::time::Instant::now()) {
+        Ok(Some(_)) => Some(file),
+        Ok(None) => super::exit_with_error_code(
+            serde_json::json!({
+                "error": {
+                    "code": "concurrent_access",
+                    "message": format!(
+                        "session '{}' has a tick in progress, which still held {} after {} ms; \
+                         nothing was written. Run the update again once it finishes",
+                        name,
+                        dir.join(crate::session::TICK_LOCK_FILE).display(),
+                        wait.as_millis(),
+                    ),
+                },
+                "command": "session update",
+            }),
+            1,
+        ),
+        Err(_) => None,
+    }
 }
 
 /// `koto session link <session> --dispatched-by <name>`: record a
@@ -1791,201 +2003,6 @@ pub(crate) fn record_requester_link(backend: &Backend, session: &str, requested_
     record_dispatched_by_via(backend, session, requested_by, "leg");
 }
 
-/// Refuse `koto session rebind <name>` from a directory that is neither the
-/// session's own workspace nor the one the rebind moves it to, when koto
-/// can't tell which bucket copy is the session's own (koto#477).
-///
-/// A session that records the prefix it was created under is pushed there
-/// whatever directory the rebind runs in, so it rebinds from anywhere, and
-/// so does one recorded before koto named the prefix once its copy is
-/// located. One that can't be located would be pushed under the third
-/// directory's prefix, where neither the old workspace nor the new one reads
-/// it. Run from the target (the usual `koto session rebind <name>` stood in
-/// the new checkout) it is accepted even when every directory the session
-/// records is gone, as for a session whose instance was torn down; the
-/// rebind's fence makes any writer left at the old anchor refuse. The local
-/// backend never refuses.
-pub fn rebind_guard(backend: &Backend, name: &str, to: Option<&str>) -> Result<()> {
-    use crate::session::{Unlocated, UnlocatedReason};
-    use std::path::{Path, PathBuf};
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let here = canonical(&std::env::current_dir()?);
-    let target = to.map_or_else(|| here.clone(), |dir| canonical(&PathBuf::from(dir)));
-    if target == here {
-        return Ok(());
-    }
-    let Err(e) = backend.check_located(name) else {
-        return Ok(());
-    };
-    let Some(Unlocated {
-        reason: UnlocatedReason::NoRecordedPrefix { anchor, .. },
-        ..
-    }) = e.downcast_ref::<Unlocated>()
-    else {
-        return Err(e);
-    };
-    let at = anchor
-        .as_deref()
-        .unwrap_or("the directory the session was started in");
-    anyhow::bail!(
-        "{e}. A rebind of it runs from the directory it is bound to or from the directory it \
-         moves to: run `koto session rebind {name} --to {}` from {at}, or `koto session rebind \
-         {name}` from {}",
-        target.display(),
-        target.display()
-    )
-}
-
-/// Move a session's execution anchor to `to`, defaulting to the
-/// current working directory.
-///
-/// The anchor is the directory every tick runs its gates and actions
-/// in, and `koto next` refuses from anywhere outside it. This is the
-/// only verb that changes one (Decision 6 of
-/// `DESIGN-koto-runs-commands.md`), so a checkout that genuinely moved
-/// is repaired by one deliberate command and the move lands in the log
-/// as an `execution_anchor_rebound` event instead of happening
-/// silently. Nothing here cares how the session was created, so it
-/// works on a child exactly as on any other session.
-///
-/// Rebinding to the directory the session is already bound to appends
-/// nothing and reports `rebound: false`. The event means the anchor
-/// moved; a no-op invocation did not move it.
-pub fn handle_rebind(backend: &dyn SessionBackend, name: &str, to: Option<&str>) -> Result<()> {
-    use crate::engine::types::{now_iso8601, EventPayload};
-    use anyhow::Context;
-    use std::path::PathBuf;
-
-    // `name` reaches a path join below, so it goes through the
-    // newtype before any filesystem call, as every other
-    // caller-supplied session id in this module does.
-    let name = ValidatedSessionId::new(name)?.into_inner();
-    let name = name.as_str();
-
-    if !backend.exists(name) {
-        anyhow::bail!("session '{}' does not exist", name);
-    }
-
-    let requested = match to {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::current_dir()
-            .context("--to was omitted and the current directory could not be read")?,
-    };
-
-    // The per-tick check compares canonical paths, so the anchor is
-    // stored the way it will be read. Canonicalizing here also means a
-    // target that does not resolve is refused now, rather than written
-    // and then refused on every tick afterwards.
-    let target = std::fs::canonicalize(&requested).with_context(|| {
-        format!(
-            "cannot rebind '{}' to {}: no such directory on this machine",
-            name,
-            requested.display()
-        )
-    })?;
-    if !target.is_dir() {
-        anyhow::bail!(
-            "cannot rebind '{}' to {}: not a directory",
-            name,
-            target.display()
-        );
-    }
-
-    let from = backend.read_header(name)?.execution_dir;
-
-    if from.as_deref() == Some(target.as_path()) {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "name": name,
-                "rebound": false,
-                "from": from,
-                "to": target,
-            }))?
-        );
-        return Ok(());
-    }
-
-    // A run in flight runs its command in the old anchor and keeps its
-    // locks in the session's directory; the move waits until it has ended
-    // (PRD R24).
-    #[cfg(unix)]
-    if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
-        super::exit_with_error_code(
-            serde_json::json!({
-                "error": {
-                    "code": "background_run_in_flight",
-                    "message": crate::engine::background::in_flight_refusal(name, &run_id),
-                    "run_id": run_id,
-                },
-                "command": "session rebind",
-            }),
-            2,
-        );
-    }
-
-    // Under the cloud backend, the home before the move, when it has one:
-    // a session that takes its home from its anchor moves home with it.
-    let home_before = backend
-        .as_cloud()
-        .map(|cloud| cloud.home_prefix(name).ok().map(|home| home.prefix));
-
-    // Event first, header second, matching the adoption path in
-    // `handle_next`: a crash between the two leaves a visible record of
-    // the move rather than a silent one.
-    let payload = EventPayload::ExecutionAnchorRebound {
-        from: from.clone(),
-        to: target.clone(),
-    };
-    backend.append_event(name, &payload, &now_iso8601())?;
-
-    // Through the backend, which pushes the rewritten header: a local
-    // rewrite alone is undone by the next read's pull on the cloud
-    // backend (koto#310).
-    backend.rewrite_header(name, &|mut h| {
-        // The origin record moves with an explicit, audited rebind, so
-        // `koto init --attach-live` from the new checkout still finds
-        // its own session. A session with no origin record gets none:
-        // nothing backfills one.
-        //
-        // The rebind also fences the anchor it leaves (koto#477): the epoch
-        // goes up and the old anchor is retired, so a process still writing
-        // from there gets `session_rebound` instead of forking the log.
-        if let Some(origin) = h.origin.as_mut() {
-            let left = from.clone().unwrap_or_else(|| origin.anchor.clone());
-            origin.anchor = target.clone();
-            crate::session::rebind_fence::advance(origin, Some(&left), &target);
-        }
-        h.execution_dir = Some(target.clone());
-        h
-    })?;
-
-    // The rewrite pushed the state file to the new home; the context keys
-    // go there too, or stderr names the ones that didn't (koto#524).
-    // A key that didn't is marked owed at the new home, and the rebind,
-    // already done, exits 3 with `push_owed` naming it: `koto session flush`
-    // sends it.
-    if let (Some(cloud), Some(before)) = (backend.as_cloud(), home_before) {
-        if !cloud
-            .carry_context_after_rebind(name, before.as_deref())
-            .is_empty()
-        {
-            super::write_contract::exit_push_owed_for(cloud.local().base_dir(), name);
-        }
-    }
-
-    println!(
-        "{}",
-        serde_json::to_string(&serde_json::json!({
-            "name": name,
-            "rebound": true,
-            "from": from,
-            "to": target,
-        }))?
-    );
-    Ok(())
-}
-
 /// Import session `name` from the workspace at `from` into the current
 /// directory, under the cloud backend, as `as_name` when given.
 /// `trust_template` takes the compiled template from the bucket instead of
@@ -2535,7 +2552,7 @@ fn parent_remote_presence_label(cloud: &CloudBackend, name: &str) -> &'static st
 }
 
 #[cfg(test)]
-mod rebind_tests {
+mod update_tests {
     use super::*;
     use crate::engine::template_source_status::{check_execution_anchor, ExecutionAnchorCheck};
     use crate::engine::types::EventPayload;
@@ -2543,13 +2560,13 @@ mod rebind_tests {
         cloud_backend_at, header_of, seed_session, serve, state_key_suffix,
     };
 
-    /// koto#310: on the cloud backend a rebind reported success and the
-    /// next command's pull restored the old anchor, because the header
-    /// rewrite never left the machine. The remote copy has to carry the
-    /// new anchor, and the read `koto next` makes from the new directory
-    /// has to find it there.
+    /// koto#310: on the cloud backend a directory change reported success
+    /// and the next command's pull restored the old directory, because the
+    /// header rewrite never left the machine. The remote copy has to carry
+    /// the new directory, and the read `koto next` makes from there has to
+    /// find it.
     #[test]
-    fn a_cloud_rebind_pushes_the_new_anchor_and_next_from_there_proceeds() {
+    fn a_cloud_execution_dir_change_pushes_the_new_dir_and_next_from_there_proceeds() {
         let sessions = tempfile::TempDir::new().unwrap();
         let old = tempfile::TempDir::new().unwrap();
         let new = tempfile::TempDir::new().unwrap();
@@ -2562,11 +2579,15 @@ mod rebind_tests {
         let endpoint = serve(vec![(state_key_suffix("wf"), seeded)]);
         let backend = Backend::Cloud(cloud_backend_at(sessions.path(), endpoint.url.clone()));
 
-        handle_rebind(&backend, "wf", Some(new.path().to_str().unwrap())).unwrap();
+        let request = UpdateRequest {
+            execution_dir: Some(new.path().to_str().unwrap()),
+            ..Default::default()
+        };
+        handle_update(&backend, "wf", &request).unwrap();
 
         let pushed = endpoint
             .last_put(&state_key_suffix("wf"))
-            .expect("rebind pushed the state file");
+            .expect("the update pushed the state file");
         assert_eq!(
             header_of(&pushed).execution_dir,
             Some(new_anchor.clone()),
@@ -2579,7 +2600,7 @@ mod rebind_tests {
         assert_eq!(header.execution_dir, Some(new_anchor.clone()));
         assert!(events.iter().any(|e| matches!(
             &e.payload,
-            EventPayload::ExecutionAnchorRebound { from, to }
+            EventPayload::ExecutionDirChanged { from, to }
                 if from.as_deref() == Some(old_anchor.as_path()) && *to == new_anchor
         )));
         assert_eq!(

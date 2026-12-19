@@ -708,7 +708,7 @@ fn fence_locally(
         // The predecessor this command read must still be the one under
         // the lock: a replace in between leaves another session's log at
         // this path, and the fence would land in it.
-        crate::session::fence_state::check_id_log(pred, pred_log)?;
+        crate::session::id_check::check_id_log(pred, pred_log)?;
         let through = match marker::decisions_through(&store::list_local(&local.ctx_path(pred))) {
             Ok(through) => through,
             Err(problem) => return Ok(Err(problem)),

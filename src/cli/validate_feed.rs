@@ -333,15 +333,19 @@ Body text.
 
     /// A log holding everything the command-running work added -- the anchored
     /// header, the anchoring events, and an action event carrying `truncated`
-    /// -- validates clean against the contract koto ships. The rebind appears
-    /// twice: once with the anchor it moved away from, once without, which is
-    /// what a session that had no anchor to move away from writes.
+    /// -- validates clean against the contract koto ships. The directory change
+    /// appears twice in each of its two shapes (the current
+    /// `execution_dir_changed` and an older koto's `execution_anchor_rebound`):
+    /// once with the directory it moved away from, once without, which is what
+    /// a session that had no directory to move away from writes.
     #[test]
     fn shipped_spec_accepts_the_command_running_events() {
         let log = write_temp(&format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             anchored_header_line(),
             r#"{"seq":1,"timestamp":"2024-01-01T00:00:00Z","type":"execution_anchor_adopted","payload":{"anchor":"/home/user/src/koto"}}"#,
+            r#"{"seq":6,"timestamp":"2024-01-01T00:00:05Z","type":"execution_dir_changed","payload":{"from":"/home/user/work/koto","to":"/home/user/src/koto"}}"#,
+            r#"{"seq":7,"timestamp":"2024-01-01T00:00:06Z","type":"execution_dir_changed","payload":{"to":"/home/user/src/koto"}}"#,
             r#"{"seq":4,"timestamp":"2024-01-01T00:00:03Z","type":"execution_anchor_rebound","payload":{"from":"/home/user/src/koto","to":"/home/user/work/koto"}}"#,
             r#"{"seq":5,"timestamp":"2024-01-01T00:00:04Z","type":"execution_anchor_rebound","payload":{"to":"/home/user/work/koto"}}"#,
             r#"{"seq":2,"timestamp":"2024-01-01T00:00:01Z","type":"default_action_executed","payload":{"state":"detect","command":"git branch --show-current","exit_code":0,"stdout":"main","stderr":"","truncated":true}}"#,

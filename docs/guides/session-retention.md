@@ -492,8 +492,8 @@ as a read-only predecessor of the copy, held by the continues relation:
 - In its own workspace the source refuses every command that would change it
   with `session_migrated` (exit 2), naming the copy and its workspace: `koto next`,
   `koto context add` and `remove`, `rewind`, `cancel`, `decisions record`,
-  `overrides record`, `session link`, `session rebind`, `resolve`, `update`,
-  `pin` and `unpin`. `koto status`, `koto context get`, `exists` and `list`,
+  `overrides record`, `session link`, `resolve`, `update`, `pin` and
+  `unpin`. `koto status`, `koto context get`, `exists` and `list`,
   `koto decisions list` and `koto overrides list` still exit 0, in their
   `--workspace` forms too, and answer from the source's last pushed bucket
   copy. A read changes nothing: the source's objects, the marker and the copy
@@ -543,14 +543,11 @@ until it does, the relation stays out of every push. A session directory's
 `.continues-pointer` file, which the sync doesn't track, records the
 back-reference the bucket confirmed. A session renamed by a same-name replace
 or a batch rewind writes its back-reference under the new name before it
-moves, and takes the old one back after. A successor rebound to another
-checkout (`koto session rebind`) keeps its relation; the next command from the
-new checkout pushes the relation under the new prefix, writes the
-back-reference that names it there, and only then takes the old one back. A
-rebound predecessor keeps the back-references beside its first prefix, which
-its header still names, and every removal reads them there. A command the
-rebind fenced off (one still running from the old anchor) writes no
-back-reference.
+moves, and takes the old one back after. Changing a session's directory
+(`koto session update --execution-dir`) moves nothing in the bucket: a
+successor keeps its relation and its back-reference where they were, and a
+predecessor keeps the back-references beside its prefix, where every removal
+reads them.
 
 **What a removal reads.** Before any removal by rule deletes a session from
 the bucket, and only when nothing local keeps it, it walks the

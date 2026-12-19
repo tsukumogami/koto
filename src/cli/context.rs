@@ -19,7 +19,7 @@ use crate::session::SessionBackend;
 ///
 /// The header check, the store write and the append run under the session
 /// log's append lock, held across all three (see
-/// [`SessionBackend::add_context_locked`]): a header rewrite (a rebind, an
+/// [`SessionBackend::add_context_locked`]): a header rewrite (a directory change, an
 /// anchor adoption) or a pull that replaced the log between them could leave
 /// the stored content with no `context_added` naming it (koto#728). A lock
 /// another process still holds after
