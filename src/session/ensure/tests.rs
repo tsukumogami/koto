@@ -1,0 +1,716 @@
+//! Tests for `koto session ensure`'s walk and steps, over a temporary local
+//! store and a counting store in front of it.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use super::*;
+use crate::decisions::children::tests::{body, is_root, read_bundle, store_hash, stored, Tree};
+use crate::decisions::children::{parse_bundle, Bundle};
+use crate::decisions::store::Area;
+use crate::decisions::DecisionError;
+use crate::session::needed::items;
+
+// ===== Harness =====
+
+/// A clock that stands still.
+struct Still {
+    at: Instant,
+}
+
+impl Clock for Still {
+    fn now(&self) -> Instant {
+        self.at
+    }
+}
+
+/// A clock whose every reading is a minute later than the last, so any
+/// deadline made from it has passed by the first check.
+struct Racing {
+    at: Cell<Instant>,
+}
+
+impl Clock for Racing {
+    fn now(&self) -> Instant {
+        let now = self.at.get();
+        self.at.set(now + Duration::from_secs(60));
+        now
+    }
+}
+
+/// The tree's store, counting each LIST and put, and failing puts or
+/// LISTs on request.
+struct Counting<'b> {
+    inner: BackendStore<'b>,
+    lists: Cell<usize>,
+    puts: RefCell<Vec<String>>,
+    fail_puts: bool,
+    fail_lists: bool,
+}
+
+impl<'b> Counting<'b> {
+    fn new(backend: &'b Backend) -> Self {
+        Counting {
+            inner: BackendStore(backend),
+            lists: Cell::new(0),
+            puts: RefCell::new(Vec::new()),
+            fail_puts: false,
+            fail_lists: false,
+        }
+    }
+
+    fn failing_puts(backend: &'b Backend) -> Self {
+        Counting {
+            fail_puts: true,
+            ..Counting::new(backend)
+        }
+    }
+
+    fn puts(&self) -> usize {
+        self.puts.borrow().len()
+    }
+}
+
+impl CopyStore for Counting<'_> {
+    fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String> {
+        self.lists.set(self.lists.get() + 1);
+        if self.fail_lists {
+            return Err("the store can't be reached".to_string());
+        }
+        self.inner.list_area(receiver, area)
+    }
+
+    fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+        self.puts.borrow_mut().push(target.key().to_string());
+        if self.fail_puts {
+            return Err("the store refused the put".to_string());
+        }
+        self.inner.put(target, bytes)
+    }
+}
+
+/// What one run did, with each call to `on_unreached`.
+struct Ran {
+    report: Report,
+    unreached: Vec<(String, Vec<String>)>,
+}
+
+fn walk(t: &Tree, store: &dyn CopyStore, sessions: &[&str], clock: &dyn Clock) -> Ran {
+    let names: Vec<String> = sessions.iter().map(|s| s.to_string()).collect();
+    let enumeration = items::enumerate(&t.backend, &names);
+    let deadline = Deadline::new(clock, RUN_DEADLINE);
+    let mut unreached = Vec::new();
+    let report = run(
+        &t.backend,
+        store,
+        &enumeration,
+        &deadline,
+        false,
+        &mut [&mut RetryOwed, &mut WriteMissing],
+        &mut |child, climbed| unreached.push((child.to_string(), climbed.to_vec())),
+    );
+    Ran { report, unreached }
+}
+
+fn now() -> Still {
+    Still { at: Instant::now() }
+}
+
+/// Every file under `receiver`'s children area, by path.
+fn copies_in(t: &Tree, receiver: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+    t.children_files(receiver)
+        .into_iter()
+        .map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            (p, bytes)
+        })
+        .collect()
+}
+
+/// Delete every copy `receiver` holds, as if the records had been written
+/// before copies existed, and return them by path.
+fn forget_copies(t: &Tree, receiver: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+    let held = copies_in(t, receiver);
+    for p in held.keys() {
+        std::fs::remove_file(p).unwrap();
+    }
+    held
+}
+
+/// `b` with the two times a later writer stamps set to `like`'s, for
+/// comparing what two writers built.
+fn same_times(mut b: Bundle, like: &Bundle) -> Bundle {
+    b.written_at = like.written_at.clone();
+    b.first_copy_at = like.first_copy_at.clone();
+    b
+}
+
+fn spool_entries(t: &Tree, sid: &str) -> Vec<String> {
+    spool::list(t.local(), sid)
+}
+
+/// An owed copy: the parent's area is unwritable while the child records,
+/// then restored. Returns the child's session id, the record id, the
+/// copy's path and the spooled bytes.
+fn owed_copy(t: &Tree) -> (String, String, PathBuf, Vec<u8>) {
+    use std::os::unix::fs::PermissionsExt;
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let ctx = t.ctx("parent");
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let first = t.write("child", "raise").unwrap();
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap();
+    let path = t.copy_path("parent", "child", &c_sid, &first.id);
+    (c_sid, first.id, path, spooled.bytes)
+}
+
+// ===== The walk =====
+
+#[test]
+fn the_walk_visits_children_before_the_sessions_they_report_to() {
+    let t = Tree::new();
+    t.anchor("top", None);
+    t.anchor("a1", Some("top"));
+    t.anchor("b2", Some("a1"));
+    t.anchor("c3", Some("b2"));
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["a1", "b2", "c3", "top"], &now());
+    // `top` reports to no one, so it has nothing to copy.
+    assert_eq!(ran.report.visited, vec!["c3", "b2", "a1"]);
+    assert!(ran.report.landed(), "{:?}", ran.report);
+}
+
+#[test]
+fn each_visited_session_lists_its_receiving_area_once() {
+    let t = Tree::new();
+    t.anchor("top", None);
+    t.anchor("a1", Some("top"));
+    t.anchor("b2", Some("a1"));
+    t.anchor("c3", Some("b2"));
+    for s in ["a1", "b2", "c3"] {
+        t.write(s, "raise").unwrap();
+        t.write(s, "settle").unwrap();
+    }
+    for s in ["top", "a1", "b2"] {
+        forget_copies(&t, s);
+    }
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["a1", "b2", "c3", "top"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(store.lists.get(), 3, "one LIST per child per level");
+    assert_eq!(store.puts(), 6);
+}
+
+// ===== Owed copies =====
+
+#[test]
+fn an_owed_spool_is_put_byte_identical_and_removed() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (c_sid, _, path, bytes) = owed_copy(&t);
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(spool_entries(&t, &c_sid).is_empty());
+    assert_eq!(store.puts(), 1, "the owed copy, and no second write of it");
+}
+
+#[test]
+fn an_uncommitted_spool_is_discarded_and_nothing_is_put() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let mut commit = |_: &crate::decisions::body::DecisionBody| -> Result<(), DecisionError> {
+        Err(DecisionError::new("x", "boom"))
+    };
+    store::write_in_with(
+        &t.backend,
+        "child",
+        &Area::Decisions,
+        |id| Ok(body("child", id, "raise", "x")),
+        &mut commit,
+    )
+    .unwrap_err();
+    assert_eq!(spool_entries(&t, &c_sid).len(), 1);
+
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert!(spool_entries(&t, &c_sid).is_empty());
+    assert_eq!(store.puts(), 0);
+    assert!(t.children_files("parent").is_empty());
+}
+
+#[test]
+fn a_copy_already_there_with_the_same_bytes_counts_as_written() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (c_sid, _, path, bytes) = owed_copy(&t);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+
+    let ran = walk(&t, &Counting::new(&t.backend), &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(ran.report.written.len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(spool_entries(&t, &c_sid).is_empty());
+    assert_eq!(t.children_files("parent").len(), 1, "no second copy");
+}
+
+#[test]
+fn a_copy_already_there_with_other_bytes_moves_to_its_suffixed_key() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (c_sid, id, path, bytes) = owed_copy(&t);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{\"other\":true}").unwrap();
+
+    let ran = walk(&t, &Counting::new(&t.backend), &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"{\"other\":true}",
+        "never overwritten"
+    );
+    let suffixed: Vec<PathBuf> = t
+        .children_files("parent")
+        .into_iter()
+        .filter(|p| p != &path)
+        .collect();
+    assert_eq!(suffixed.len(), 1);
+    let name = suffixed[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (head, hex) = name.split_once('~').unwrap();
+    assert_eq!(head, id);
+    assert_eq!(hex.len(), 16);
+    assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(std::fs::read(&suffixed[0]).unwrap(), bytes);
+    assert!(spool_entries(&t, &c_sid).is_empty());
+}
+
+// ===== Missing copies =====
+
+#[test]
+fn a_missing_copy_is_what_the_record_time_writer_builds() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let first = t.write("child", "raise").unwrap();
+    let second = t.write("child", "settle").unwrap();
+    let before = forget_copies(&t, "parent");
+    assert_eq!(before.len(), 2);
+
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(store.lists.get(), 1);
+    for id in [&first.id, &second.id] {
+        let path = t.copy_path("parent", "child", &c_sid, id);
+        let original = parse_bundle(&before[&path]).unwrap();
+        let again = read_bundle(&path);
+        assert_eq!(
+            again.record.body.as_bytes(),
+            stored(&t, "child", id).as_slice()
+        );
+        assert_eq!(same_times(again, &original), original);
+    }
+    assert!(spool_entries(&t, &c_sid).is_empty());
+}
+
+#[test]
+fn a_second_run_writes_nothing() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+    forget_copies(&t, "parent");
+    let first = walk(&t, &Counting::new(&t.backend), &["child", "parent"], &now());
+    assert!(first.report.landed(), "{:?}", first.report);
+    let spool_dir = spool::dir(t.local(), &c_sid);
+    let spool_before = spool_dir.exists().then(|| spool_entries(&t, &c_sid));
+    let hash = store_hash(&t);
+
+    // Every put fails now, so the run passes only if it attempts none.
+    let store = Counting::failing_puts(&t.backend);
+    let second = walk(&t, &store, &["child", "parent"], &now());
+    assert!(second.report.landed(), "{:?}", second.report);
+    assert_eq!(second.report.exit_code(), 0);
+    assert_eq!(store.puts(), 0);
+    assert!(second.report.written.is_empty());
+    assert_eq!(
+        spool_dir.exists().then(|| spool_entries(&t, &c_sid)),
+        spool_before
+    );
+    assert_eq!(store_hash(&t), hash);
+}
+
+#[test]
+fn backfill_copies_writes_only_what_is_missing_and_nothing_the_second_time() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let kept = t.write("child", "raise").unwrap();
+    let lost = t.write("child", "settle").unwrap();
+    let lost_path = t.copy_path("parent", "child", &c_sid, &lost.id);
+    std::fs::remove_file(&lost_path).unwrap();
+    let kept_path = t.copy_path("parent", "child", &c_sid, &kept.id);
+    let kept_bytes = std::fs::read(&kept_path).unwrap();
+
+    let clock = now();
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let store = Counting::new(&t.backend);
+    let report = backfill_copies(&t.backend, &store, "child", &deadline);
+    assert!(report.landed(), "{report:?}");
+    assert_eq!(store.puts(), 1);
+    assert!(lost_path.exists());
+    assert_eq!(std::fs::read(&kept_path).unwrap(), kept_bytes);
+
+    let hash = store_hash(&t);
+    let store = Counting::failing_puts(&t.backend);
+    let report = backfill_copies(&t.backend, &store, "child", &deadline);
+    assert!(report.landed(), "{report:?}");
+    assert_eq!(store.puts(), 0);
+    assert_eq!(store_hash(&t), hash);
+}
+
+#[test]
+fn backfill_copies_on_a_session_already_copied_writes_nothing() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+    let hash = store_hash(&t);
+    let clock = now();
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let store = Counting::failing_puts(&t.backend);
+    let report = backfill_copies(&t.backend, &store, "child", &deadline);
+    assert!(report.landed(), "{report:?}");
+    assert_eq!(store.puts(), 0);
+    assert_eq!(store_hash(&t), hash);
+}
+
+// ===== The redirect =====
+
+#[test]
+fn with_the_parent_gone_the_copy_goes_to_the_session_responsible() {
+    let t = Tree::new();
+    t.anchor("top", None);
+    t.anchor("mid", Some("top"));
+    t.anchor("leaf", Some("mid"));
+    let written = t.write("leaf", "raise").unwrap();
+    t.remove("mid");
+    let top_before = t.children_files("top").len();
+
+    let ran = walk(&t, &Counting::new(&t.backend), &["leaf", "top"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert!(
+        !t.session_dir("mid").exists(),
+        "nothing is written under the gone parent"
+    );
+    let top_after = t.children_files("top");
+    assert_eq!(top_after.len(), top_before + 1);
+    assert!(top_after
+        .iter()
+        .any(|p| p.file_name().unwrap().to_str().unwrap() == written.id));
+    assert!(ran.unreached.is_empty());
+}
+
+#[test]
+fn with_the_parent_gone_an_owed_copy_is_reaimed_with_the_same_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    t.anchor("top", None);
+    t.anchor("mid", Some("top"));
+    let l_sid = t.anchor("leaf", Some("mid"));
+    let ctx = t.ctx("mid");
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let written = t.write("leaf", "raise").unwrap();
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let spooled = spool::read(t.local(), &l_sid, &written.id).unwrap();
+    t.remove("mid");
+
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["leaf", "top"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert!(
+        !t.session_dir("mid").exists(),
+        "nothing under the gone parent"
+    );
+    let landed: Vec<PathBuf> = t
+        .children_files("top")
+        .into_iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() == written.id)
+        .collect();
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    let key = landed[0].to_string_lossy().into_owned();
+    assert!(key.contains(&l_sid), "under the leaf's session id: {key}");
+    assert!(key.contains("/leaf/"), "under the leaf's name: {key}");
+    assert_eq!(std::fs::read(&landed[0]).unwrap(), spooled.bytes);
+    assert!(spool_entries(&t, &l_sid).is_empty());
+}
+
+#[test]
+fn with_the_parent_reachable_nothing_is_redirected() {
+    let t = Tree::new();
+    t.anchor("top", None);
+    t.anchor("mid", Some("top"));
+    let l_sid = t.anchor("leaf", Some("mid"));
+    let written = t.write("leaf", "raise").unwrap();
+    forget_copies(&t, "mid");
+    let top = copies_in(&t, "top");
+
+    let ran = walk(
+        &t,
+        &Counting::new(&t.backend),
+        &["leaf", "mid", "top"],
+        &now(),
+    );
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert!(t.copy_path("mid", "leaf", &l_sid, &written.id).exists());
+    assert_eq!(copies_in(&t, "top"), top, "the grandparent gets nothing");
+}
+
+// ===== No reachable session =====
+
+#[test]
+fn an_unreached_child_is_handed_on_once_and_nothing_is_written() {
+    let t = Tree::new();
+    t.anchor("grand", None);
+    t.anchor("parent", Some("grand"));
+    t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+    t.remove("parent");
+    t.remove("grand");
+    let hash = store_hash(&t);
+
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child"], &now());
+    assert_eq!(
+        ran.unreached,
+        vec![(
+            "child".to_string(),
+            vec!["parent".to_string(), "grand".to_string()]
+        )]
+    );
+    assert_eq!(ran.report.unreached, vec!["child"]);
+    assert!(ran.report.visited.is_empty());
+    assert_eq!(store.puts() + store.lists.get(), 0);
+    assert_eq!(store_hash(&t), hash);
+    assert!(
+        ran.report.landed(),
+        "an unreached child leaves the exit to needed"
+    );
+}
+
+#[test]
+fn the_siblings_of_an_unreached_child_are_still_written() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let s_sid = t.anchor("sibling", Some("parent"));
+    t.anchor("orphan", Some("gone"));
+    t.write("orphan", "raise").unwrap();
+    let written = t.write("sibling", "raise").unwrap();
+    forget_copies(&t, "parent");
+
+    let ran = walk(
+        &t,
+        &Counting::new(&t.backend),
+        &["orphan", "parent", "sibling"],
+        &now(),
+    );
+    assert_eq!(ran.unreached.len(), 1);
+    assert_eq!(ran.unreached[0].0, "orphan");
+    assert!(t
+        .copy_path("parent", "sibling", &s_sid, &written.id)
+        .exists());
+}
+
+// ===== Failures and the deadline =====
+
+#[test]
+fn a_store_that_fails_after_the_mark_leaves_the_mark() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let written = t.write("child", "raise").unwrap();
+    forget_copies(&t, "parent");
+
+    let store = Counting::failing_puts(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(!ran.report.landed());
+    assert_eq!(ran.report.exit_code(), 1);
+    assert_eq!(ran.report.owed.len(), 1);
+    assert_eq!(spool_entries(&t, &c_sid), vec![written.id.clone()]);
+
+    // What `needed` reads: the copy is owed.
+    let names = vec!["child".to_string(), "parent".to_string()];
+    let enumeration = items::enumerate(&t.backend, &names);
+    assert_eq!(enumeration.owed["child"].1, vec![written.id]);
+}
+
+#[test]
+fn an_unreachable_store_exits_non_zero_and_writes_nothing() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+    forget_copies(&t, "parent");
+    let hash = store_hash(&t);
+
+    let store = Counting {
+        fail_lists: true,
+        ..Counting::new(&t.backend)
+    };
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert_eq!(ran.report.exit_code(), 1);
+    assert_eq!(ran.report.failed.len(), 1);
+    assert_eq!(store.puts(), 0);
+    assert_eq!(store_hash(&t), hash);
+}
+
+#[test]
+fn a_clock_past_the_deadline_writes_nothing_and_exits_non_zero() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+    forget_copies(&t, "parent");
+    let hash = store_hash(&t);
+
+    let store = Counting::new(&t.backend);
+    let clock = Racing {
+        at: Cell::new(Instant::now()),
+    };
+    let ran = walk(&t, &store, &["child", "parent"], &clock);
+    assert!(ran.report.stopped);
+    assert_eq!(ran.report.exit_code(), 1);
+    assert_eq!(store.puts(), 0);
+    assert_eq!(store_hash(&t), hash);
+}
+
+#[test]
+fn the_run_deadline_is_inside_the_teardown_budget() {
+    assert!(RUN_DEADLINE < Duration::from_secs(10));
+}
+
+#[test]
+fn the_help_text_names_the_run_deadline_and_its_value() {
+    use clap::CommandFactory;
+    let mut app = crate::cli::App::command();
+    let session = app.find_subcommand_mut("session").unwrap();
+    let help = session
+        .find_subcommand_mut("ensure")
+        .unwrap()
+        .render_long_help()
+        .to_string();
+    let named = format!("{} seconds (`RUN_DEADLINE`)", RUN_DEADLINE.as_secs());
+    assert!(help.contains(&named), "{help}");
+}
+
+// ===== Scale =====
+
+/// 50 sessions holding 500 open items between them, each copied at
+/// record time, as the removal path finds them: one parent and 49
+/// children, ten of them with 11 open asks and the rest with 10.
+fn fifty_sessions_five_hundred_items() -> (Tree, Vec<String>) {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let mut names = vec!["parent".to_string()];
+    for i in 0..49 {
+        let child = format!("child-{i:02}");
+        t.anchor(&child, Some("parent"));
+        let records = if i < 10 { 11 } else { 10 };
+        for _ in 0..records {
+            t.write(&child, "raise").unwrap();
+        }
+        names.push(child);
+    }
+    assert_eq!(t.children_files("parent").len(), 500);
+    (t, names)
+}
+
+#[test]
+fn ensure_and_needed_finish_inside_the_budget_on_fifty_sessions_and_five_hundred_items() {
+    let (t, names) = fifty_sessions_five_hundred_items();
+    let sessions: Vec<&str> = names.iter().map(String::as_str).collect();
+
+    let store = Counting::new(&t.backend);
+    let started = Instant::now();
+    let ran = walk(&t, &store, &sessions, &SystemClock);
+    let took = started.elapsed();
+    assert!(!ran.report.stopped, "the deadline ended the run");
+    assert!(ran.report.landed(), "{:?}", ran.report.failed);
+    assert_eq!(ran.report.visited.len(), 49);
+    assert_eq!(store.lists.get(), 49, "one LIST per child");
+    assert_eq!(store.puts(), 0, "every copy is already there");
+    assert!(took < Duration::from_secs(10), "ensure took {took:?}");
+
+    let started = Instant::now();
+    let (verdict, _) = items::judge_items(&t.backend, &names, &names, &[], &mut |s| {
+        items::responsible_name(&t.backend, s)
+    });
+    let took = started.elapsed();
+    assert_eq!(verdict.unread_count, 0);
+    assert!(took < Duration::from_secs(10), "needed took {took:?}");
+}
+
+#[test]
+fn a_run_the_deadline_cuts_off_leaves_what_it_marked_owed() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let first = t.write("child", "raise").unwrap();
+    let second = t.write("child", "settle").unwrap();
+    forget_copies(&t, "parent");
+
+    // The clock passes the deadline between the mark and the puts: it reads
+    // a minute later once both copies are spooled.
+    struct AfterMarking<'t> {
+        start: Instant,
+        spool: PathBuf,
+        _t: &'t Tree,
+    }
+    impl Clock for AfterMarking<'_> {
+        fn now(&self) -> Instant {
+            let marked = std::fs::read_dir(&self.spool).map_or(0, |d| d.count());
+            if marked < 2 {
+                self.start
+            } else {
+                self.start + Duration::from_secs(60)
+            }
+        }
+    }
+    let clock = AfterMarking {
+        start: Instant::now(),
+        spool: spool::dir(t.local(), &c_sid),
+        _t: &t,
+    };
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &clock);
+    assert!(ran.report.stopped);
+    assert_eq!(ran.report.exit_code(), 1);
+    assert_eq!(store.puts(), 0);
+    let mut owed = spool_entries(&t, &c_sid);
+    owed.sort();
+    let mut want = vec![first.id, second.id];
+    want.sort();
+    assert_eq!(owed, want, "marked before the deadline, so owed after it");
+}

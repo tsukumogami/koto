@@ -1256,6 +1256,35 @@ pub enum SessionCommand {
         owner_ended: bool,
     },
 
+    /// Land the decision copies the sessions under a directory still owe,
+    /// before `koto session needed` judges it.
+    ///
+    /// Walks the sessions `needed` reads for PATH, children before the
+    /// sessions they report to. For each it retries the copies owed in
+    /// `<koto root>/fleet/owed-copies/<session id>/`, then lists the
+    /// receiving session's area once and writes the copies its records are
+    /// missing. Copies go to the session responsible for it: the parent,
+    /// or, when the parent is gone, the nearest live session up the chain.
+    /// Nothing is written under a gone parent. A session from which no
+    /// session can be reached gets one line on stderr and nothing written;
+    /// `needed` keeps the path for it.
+    ///
+    /// Every copy is marked first, put create-only, then cleared. The run
+    /// starts no write after 6 seconds (`RUN_DEADLINE`); what it didn't write
+    /// stays owed.
+    /// Exits 0 when every copy it tried landed, 1 when something is still
+    /// owed, couldn't be read, or the deadline stopped it, and 2 when PATH
+    /// or the sessions directory can't be read. A second run writes nothing.
+    Ensure {
+        /// The directory whose sessions to walk
+        path: String,
+
+        /// Say the path's owner has ended, as `needed --owner-ended` does.
+        /// The copy steps don't depend on it.
+        #[arg(long)]
+        owner_ended: bool,
+    },
+
     /// Audit, declare or revoke the cloud bucket's name index.
     ///
     /// The bucket keeps one empty entry per session name and workspace
@@ -1592,6 +1621,14 @@ pub enum DecisionsSubcommand {
     /// pointer in the bucket's index of aimed records, then mark the index
     /// complete. Create-only; a second run writes nothing new
     BackfillAimedIndex,
+    /// Write the decision copies a session's records are missing in the
+    /// session responsible for it, after one listing of that session's
+    /// area: records written before copies existed, or while no session
+    /// was responsible. Create-only; a second run writes nothing
+    BackfillCopies {
+        /// Session name
+        session: String,
+    },
     /// Reverse a decision, by session name and id, recording the reversal
     /// in the session named by `--in` or its anchor
     Reverse {
@@ -3586,6 +3623,9 @@ fn run_command(app: App) -> Result<()> {
                     unreachable!("handled before the backend")
                 }
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
+                SessionCommand::Ensure { path, owner_ended } => {
+                    session::handle_ensure(&backend, &path, owner_ended)
+                }
                 SessionCommand::Index { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Floor { .. } => unreachable!("handled before the backend"),
                 SessionCommand::PathIndex { .. } => unreachable!("handled before the backend"),
@@ -4255,6 +4295,10 @@ fn run_command(app: App) -> Result<()> {
                 }
                 DecisionsSubcommand::BackfillAimedIndex => {
                     decisions::handle_backfill_aimed_index(&backend)
+                }
+                DecisionsSubcommand::BackfillCopies { session } => {
+                    refuse_if_unlocated(&backend, &session, "decisions backfill-copies");
+                    decisions::handle_backfill_copies(&backend, &session)
                 }
                 DecisionsSubcommand::Reverse { name, id, reversal } => {
                     let reverser = reversal.in_session.clone();

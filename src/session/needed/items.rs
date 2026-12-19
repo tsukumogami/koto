@@ -9,7 +9,8 @@
 //! - an open question some other session raised naming `S` as its
 //!   recipient, found through the path index's `waits` rows, or on the
 //!   exact scan by reading the other sessions;
-//! - a copy still owed from `S` (`fleet/owed-copies/S/` holds a file);
+//! - a copy still owed from `S` (`fleet/owed-copies/<S's session id>/`
+//!   holds a file, the directory the record-time writer spools into);
 //! - an accepted open copy in `S`'s reserved area (`ctx/koto/children/`),
 //!   whether or not its child is still there. A copy that fails the
 //!   membership check keeps nothing.
@@ -76,8 +77,9 @@ pub struct Enumeration {
     /// Every session anchored under the path, whatever its kind or status,
     /// in name order.
     pub sessions: Vec<String>,
-    /// The spooled copies each of them still owes, by session.
-    pub owed: BTreeMap<String, Vec<String>>,
+    /// The spooled copies each of them still owes, by session: its
+    /// session id, the name of its spool directory, and the record ids.
+    pub owed: BTreeMap<String, (String, Vec<String>)>,
     /// The accepted copies each holds in its reserved area, by session, as
     /// copy keys.
     pub copies: BTreeMap<String, Vec<String>>,
@@ -136,14 +138,21 @@ fn local_of(backend: &Backend) -> &LocalBackend {
     }
 }
 
-/// The spool files `session` still owes. `Err` when its spool directory
-/// exists and can't be listed.
-fn owed(backend: &Backend, session: &str) -> Result<Vec<String>, String> {
+/// `session`'s session id and the spool files it still owes, from
+/// `fleet/owed-copies/<session id>/`, where the record-time writer spools.
+/// `Err` when its header can't be read or its spool directory exists and
+/// can't be listed.
+fn owed(backend: &Backend, session: &str) -> Result<(String, Vec<String>), String> {
     probe("spool", session);
-    let dir = spool::dir(local_of(backend), session);
+    let sid = children::session_id_of(backend, session)
+        .map_err(|e| format!("session {session}'s owed copies can't be read: {e}"))?;
+    let dir = spool::dir(local_of(backend), &sid);
     match std::fs::read_dir(&dir) {
-        Ok(_) => Ok(spool::list(local_of(backend), session)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(_) => {
+            let ids = spool::list(local_of(backend), &sid);
+            Ok((sid, ids))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((sid, Vec::new())),
         Err(e) => Err(format!(
             "session {session}'s owed copies can't be read: {e}"
         )),
@@ -214,7 +223,7 @@ pub fn judge_items(
     // Candidate items, by the session under the path they belong to:
     // (identity, what, the raiser whose store holds the question).
     let mut candidates: BTreeMap<String, Vec<(String, &'static str, String)>> = BTreeMap::new();
-    let mut owed_copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut owed_copies: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     // Accepted open copies, already judged by the reader.
     let mut copy_items: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
 
@@ -241,8 +250,8 @@ pub fn judge_items(
             }
         }
         match owed(backend, s) {
-            Ok(ids) if !ids.is_empty() => {
-                owed_copies.insert(s.clone(), ids);
+            Ok((sid, ids)) if !ids.is_empty() => {
+                owed_copies.insert(s.clone(), (sid, ids));
             }
             Ok(_) => {}
             Err(why) => unread(&mut verdict, why),
@@ -417,21 +426,24 @@ pub fn judge_items(
                 });
             }
         }
-        for id in owed_copies.get(s).into_iter().flatten() {
-            let (what, identity) = spooled(backend, s, id);
-            if seen.insert(identity.clone()) {
-                verdict.kept.push(Kept {
-                    session: s.clone(),
-                    what,
-                    identity,
-                });
+        if let Some((sid, ids)) = owed_copies.get(s) {
+            for id in ids {
+                let (what, identity) = spooled(backend, sid, id);
+                if seen.insert(identity.clone()) {
+                    verdict.kept.push(Kept {
+                        session: s.clone(),
+                        what,
+                        identity,
+                    });
+                }
             }
         }
     }
     (verdict, responsibles)
 }
 
-/// The kind and identity of the record spooled at `decider`'s `record`: its
+/// The kind and identity of the record spooled at `decider`'s `record`
+/// (`decider` is the session id the spool directory is named by): its
 /// question or need kind and `<sid>/<id>` when the bundle reads, otherwise
 /// `owed copy` and the record id.
 fn spooled(backend: &Backend, decider: &str, record: &str) -> (&'static str, String) {
@@ -514,9 +526,9 @@ pub fn enumerate(backend: &Backend, under: &[String]) -> Enumeration {
         ..Enumeration::default()
     };
     for s in under {
-        if let Ok(ids) = owed(backend, s) {
+        if let Ok((sid, ids)) = owed(backend, s) {
             if !ids.is_empty() {
-                out.owed.insert(s.clone(), ids);
+                out.owed.insert(s.clone(), (sid, ids));
             }
         }
         if let Ok(copies) = children::enumerate_in(backend, s, None) {

@@ -1331,6 +1331,31 @@ pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
     crate::exit::exit(answer.exit_code());
 }
 
+/// Handle `koto session ensure <PATH> [--owner-ended]`: land the copies the
+/// sessions under `path` owe ([`crate::session::ensure`]), print the run's
+/// summary as one JSON object, and exit 0 when everything landed, 1 when
+/// anything is left, 2 when the sessions under `path` can't be found.
+pub fn handle_ensure(backend: &Backend, path: &str, owner_ended: bool) -> Result<()> {
+    use crate::session::ensure::{self, Deadline, SystemClock, RUN_DEADLINE};
+    use crate::session::needed::items;
+
+    let clock = SystemClock;
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let base = ensure::local_of(backend).base_dir().to_path_buf();
+    let sessions = match items::sessions_under(&base, std::path::Path::new(path)) {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            eprintln!("koto: session ensure: can't walk {path}: {e}");
+            crate::exit::exit(2);
+        }
+    };
+    let enumeration = items::enumerate(backend, &sessions);
+    let report = ensure::ensure(backend, &enumeration, &deadline, owner_ended);
+    report.complain("session ensure");
+    println!("{}", report.summary());
+    crate::exit::exit(report.exit_code());
+}
+
 /// The sessions directory `koto session needed` reads, resolved the way
 /// `build_backend` resolves it, without building the backend, and the
 /// cloud configuration when the backend is the cloud one.

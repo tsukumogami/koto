@@ -54,7 +54,7 @@ pub mod read;
 pub mod spool;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use read::{
     enumerate, enumerate_in, original_in, read_copy, read_copy_in, source_for, Accepted,
@@ -573,16 +573,39 @@ pub(crate) fn receiving_session(
     backend: &Backend,
     session: &str,
 ) -> Result<Option<Receiving>, String> {
+    Ok(match reception(backend, session)? {
+        Reception::Receiving(r) => Some(r),
+        Reception::Unreached { .. } | Reception::Unplaced => None,
+    })
+}
+
+/// Where `session`'s copies go, as [`receiving_session`] reads it, keeping
+/// apart the two ways nothing is copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reception {
+    /// The session responsible for it is reachable.
+    Receiving(Receiving),
+    /// No session up its chain is reachable; `climbed` names the sessions
+    /// passed on the way, nearest first.
+    Unreached { climbed: Vec<String> },
+    /// It has no position to judge from (not in the tree, or no live
+    /// owner of its place): nothing it records is a child's to copy.
+    Unplaced,
+}
+
+/// [`receiving_session`], telling an unreached session from an unplaced
+/// one. `Err` when a read failed and nothing was decided.
+pub(crate) fn reception(backend: &Backend, session: &str) -> Result<Reception, String> {
     let reads = StoreReads::new(backend);
     let me = reads.local_place(session);
     let (position, seen) = match route::position_of(&reads, &me) {
         Ok(found) => found,
         Err(RouteError::Unreadable(e)) => return Err(e),
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(Reception::Unplaced),
     };
     let receiver = match route::responsible_from(&reads, &me, &position, &seen)? {
         Responsible::Reached(p) => p,
-        Responsible::Unreached { .. } => return Ok(None),
+        Responsible::Unreached { climbed } => return Ok(Reception::Unreached { climbed }),
     };
     let holder_of = |place: &Place, sid: String| -> Result<Holder, String> {
         let prefix = hex_prefix(backend, place)
@@ -601,7 +624,7 @@ pub(crate) fn receiving_session(
         };
         owner_chain.push(holder_of(&place, s.session_id)?);
     }
-    Ok(Some(Receiving {
+    Ok(Reception::Receiving(Receiving {
         receiver,
         position,
         owner_chain,
@@ -663,8 +686,13 @@ fn remember(
 ) -> Result<(), String> {
     let chain_bytes = serde_json::to_vec(chain)
         .map_err(|e| format!("the owner chain can't be serialized: {e}"))?;
-    replace_file(&super::owner_chain::path(local, session), &chain_bytes)
-        .map_err(|e| format!("the owner chain can't be written: {e}"))?;
+    let chain_path = super::owner_chain::path(local, session);
+    let unchanged = super::owner_chain::read_bounded(&chain_path, chain_bytes.len() as u64 + 1)
+        .is_ok_and(|held| held == chain_bytes);
+    if !unchanged {
+        replace_file(&chain_path, &chain_bytes)
+            .map_err(|e| format!("the owner chain can't be written: {e}"))?;
+    }
     if first_copy_at(local, session).is_none() {
         replace_file(
             &record_path(local, session, FIRST_COPY_FILE),
@@ -918,7 +946,21 @@ pub(crate) fn spool_prepared(
 /// spool once it is put. A put that fails leaves the spool, so the copy is
 /// owed.
 pub(crate) fn send_after_lock(backend: &Backend, prepared: &Prepared) -> Result<Put, String> {
-    let put = put_copy(backend, &prepared.target, &prepared.bytes, None)?;
+    send_after_lock_with(backend, prepared, &mut |t, b| put_copy(backend, t, b, None))
+}
+
+/// The put of a copy: [`put_copy`] with no fence, or a stand-in that counts
+/// or refuses puts. `koto session ensure` passes one that refuses once its
+/// deadline has passed.
+pub(crate) type PutWith<'a> = dyn FnMut(&Target, &[u8]) -> Result<Put, String> + 'a;
+
+/// [`send_after_lock`] through `put`.
+pub(crate) fn send_after_lock_with(
+    backend: &Backend,
+    prepared: &Prepared,
+    put: &mut PutWith<'_>,
+) -> Result<Put, String> {
+    let put = put(&prepared.target, &prepared.bytes)?;
     let record = prepared
         .target
         .key()
@@ -928,6 +970,67 @@ pub(crate) fn send_after_lock(backend: &Backend, prepared: &Prepared) -> Result<
         .to_string();
     spool::remove(local_of(backend), &prepared.decider_session_id, &record);
     Ok(put)
+}
+
+/// Spool every copy in `prepared`, all built for `session`'s records under
+/// one lock and one receiving session, before any is put: the owner chain
+/// and first-copy time recorded once, each spool file synced, and the spool
+/// directory synced once at the end. One result per copy, in order.
+pub(crate) fn spool_all_prepared(
+    backend: &Backend,
+    session: &str,
+    prepared: &[Prepared],
+) -> Vec<Result<(), DecisionError>> {
+    let local = local_of(backend);
+    let failed = |m: String| DecisionError::new(codes::COPY_SPOOL_FAILED, m);
+    let Some(first) = prepared.first() else {
+        return Vec::new();
+    };
+    if let Err(e) = remember(local, session, &first.owner_chain, &first.first_copy_at) {
+        return prepared
+            .iter()
+            .map(|_| Err(failed(format!("nothing was written: {e}"))))
+            .collect();
+    }
+    let out = prepared
+        .iter()
+        .map(|p| {
+            spool::write_unsynced(local, &p.decider_session_id, &p.target, &p.bytes).map_err(|e| {
+                failed(format!(
+                    "nothing was written: the copy can't be spooled: {e}"
+                ))
+            })
+        })
+        .collect();
+    spool::sync_dir(local, &first.decider_session_id);
+    out
+}
+
+/// [`send_after_lock_with`] for every copy in `prepared`, all spooled for
+/// one session: each put in turn and its spool removed, with the spool
+/// directory synced once at the end. One result per copy, in order.
+pub(crate) fn send_all_after_lock_with(
+    backend: &Backend,
+    prepared: &[Prepared],
+    put: &mut PutWith<'_>,
+) -> Vec<Result<Put, String>> {
+    let local = local_of(backend);
+    let mut removed = false;
+    let out = prepared
+        .iter()
+        .map(|p| {
+            let done = put(&p.target, &p.bytes)?;
+            let record = p.target.key().rsplit('/').next().unwrap_or_default();
+            removed |= spool::remove_unsynced(local, &p.decider_session_id, record);
+            Ok(done)
+        })
+        .collect();
+    if removed {
+        if let Some(p) = prepared.first() {
+            spool::sync_dir(local, &p.decider_session_id);
+        }
+    }
+    out
 }
 
 /// `session`'s session id, read from its state file.
@@ -964,6 +1067,20 @@ pub(crate) fn retry_spooled(
     session: &str,
     decider_session_id: &str,
 ) -> Vec<(String, String)> {
+    retry_spooled_with(backend, session, decider_session_id, &mut |t, b| {
+        put_copy(backend, t, b, None)
+    })
+}
+
+/// [`retry_spooled`] through `put`, the routine `koto session ensure`
+/// retries a session's owed copies with: the same discard, re-aim and
+/// removal, with its own put.
+pub(crate) fn retry_spooled_with(
+    backend: &Backend,
+    session: &str,
+    decider_session_id: &str,
+    put: &mut PutWith<'_>,
+) -> Vec<(String, String)> {
     let local = local_of(backend);
     let mut owed = Vec::new();
     for record in spool::list(local, decider_session_id) {
@@ -994,7 +1111,7 @@ pub(crate) fn retry_spooled(
                 .unwrap_or(spooled.target.clone()),
             _ => spooled.target.clone(),
         };
-        match put_copy(backend, &target, &spooled.bytes, None) {
+        match put(&target, &spooled.bytes) {
             Ok(_) => spool::remove(local, decider_session_id, &record),
             Err(e) => owed.push((target.key().to_string(), e)),
         }
