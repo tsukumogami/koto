@@ -68,6 +68,8 @@ fn init_backend(dir: &std::path::Path, id: &str) -> LocalBackend {
         agent_config: None,
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id: None,
         parent_session_id: None,
         respawn_generation: None,

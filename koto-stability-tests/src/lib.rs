@@ -94,6 +94,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
         };
@@ -243,6 +245,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
         };
@@ -315,6 +319,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
         };

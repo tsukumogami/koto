@@ -1614,3 +1614,88 @@ fn import_dirs(host: &Host) -> Vec<String> {
     names.sort();
     names
 }
+
+#[test]
+fn a_superseded_source_is_refused_naming_its_successor() {
+    let w = World::new();
+    assert_scratch(&w.root, &w.a, &w.s3);
+    assert_scratch(&w.root, &w.b, &w.s3);
+    w.chain();
+    let r = w.import(&w.b, "v1", &w.a, &[]);
+    assert_eq!(r.code, Some(2), "{}", r.describe());
+    assert_eq!(r.json["error"]["code"], "import_source_superseded");
+    let said = r.json["error"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains("'v2'"), "{said}");
+    assert!(!w.b.session_dir("v1").exists());
+    assert!(w.s3.object(&w.marker_key("v1")).is_none());
+}
+
+#[test]
+fn a_replace_attempt_at_the_sources_seq_is_refused_naming_it() {
+    let w = World::new();
+    assert_scratch(&w.root, &w.a, &w.s3);
+    assert_scratch(&w.root, &w.b, &w.s3);
+    w.chain();
+    let seq = w.a.state_lines("v2").len() as u64 - 1;
+    let record = format!(
+        "{}/v2/replace/5e5e5e5e-0000-4000-8000-000000000001.json",
+        w.a.prefix()
+    );
+    let stale = format!(
+        "{}/v2/replace/5e5e5e5e-0000-4000-8000-000000000002.json",
+        w.a.prefix()
+    );
+
+    // A record at an older cut is no attempt on the source as it stands.
+    w.s3.put(
+        &stale,
+        json!({"through_seq": seq - 1}).to_string().as_bytes(),
+    );
+    w.s3.put(&record, json!({"through_seq": seq}).to_string().as_bytes());
+    let r = w.import(&w.b, "v2", &w.a, &[]);
+    assert_eq!(r.code, Some(2), "{}", r.describe());
+    assert_eq!(r.json["error"]["code"], "import_source_replacing");
+    let said = r.json["error"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains(&record), "{said}");
+    assert!(!said.contains(&stale), "{said}");
+    assert!(!w.b.session_dir("v2").exists());
+
+    w.s3.remove(&record);
+    let r = w.import(&w.b, "v2", &w.a, &[]);
+    assert!(r.ok(), "{}", r.describe());
+}
+
+#[test]
+fn a_seal_written_while_the_import_ran_leaves_the_marker_unwritten() {
+    let w = World::new();
+    assert_scratch(&w.root, &w.a, &w.s3);
+    assert_scratch(&w.root, &w.b, &w.s3);
+    w.chain();
+    let source = format!("{}/v2/koto-v2.state.jsonl", w.a.prefix());
+    let mut text = String::from_utf8(w.s3.object(&source).unwrap()).unwrap();
+    let seq = text.lines().count();
+    text.push_str(
+        &json!({
+            "seq": seq,
+            "timestamp": "2026-12-19T08:00:00.000Z",
+            "type": "session_superseded",
+            "payload": {
+                "by": "v2",
+                "by_session_id": "5e5e5e5e-0000-4000-8000-000000000001",
+                "actor": {},
+                "at": "2026-12-19T08:00:00.000Z",
+                "replaced": true,
+                "place": {"prefix": "replaced/5e5e5e5e", "name": "v2"},
+            },
+        })
+        .to_string(),
+    );
+    text.push('\n');
+    // A replace seals the source once the copy's state file is pushed.
+    let copy = format!("{}/v2/koto-v2.state.jsonl", w.b.prefix());
+    w.s3.put_after("PUT", &copy, &source, text.as_bytes());
+    let r = w.import(&w.b, "v2", &w.a, &[]);
+    assert_eq!(r.code, Some(2), "{}", r.describe());
+    assert_eq!(r.json["error"]["code"], "import_source_superseded");
+    assert!(w.s3.object(&w.marker_key("v2")).is_none());
+}

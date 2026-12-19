@@ -636,10 +636,65 @@ pub fn classify(scan: &[ScannedSession], local: &LocalView, now: SystemTime) -> 
         });
     }
     recede_named_sources(&mut out.rows);
+    out.hidden_sources += group_by_root(&mut out.rows);
     out.rows.sort_by(|a, b| {
         (a.workspace.as_str(), a.name.as_str()).cmp(&(b.workspace.as_str(), b.name.as_str()))
     });
     out
+}
+
+/// The `root` rule of [`classify`]: a row whose summary carries a replace's
+/// `root` lives at a synthetic prefix, so it is listed under the root's
+/// workspace prefix instead. The root's own row (its tombstone) is then
+/// dropped, and of several rows under one root and name (places a replace
+/// left before the newest) only the one with the newest last event stays.
+/// Returns how many rows were dropped.
+fn group_by_root(rows: &mut Vec<RemoteRow>) -> usize {
+    let root_of = |row: &RemoteRow| match &row.status {
+        RowStatus::Shown(summary) => summary
+            .root
+            .as_ref()
+            .filter(|r| is_workspace_prefix(&r.prefix) && r.prefix != row.workspace)
+            .cloned(),
+        RowStatus::Unknown { .. } => None,
+    };
+    let roots: HashSet<(String, String)> = rows
+        .iter()
+        .filter_map(|row| root_of(row).map(|r| (r.prefix, r.name)))
+        .collect();
+    if roots.is_empty() {
+        return 0;
+    }
+    let before = rows.len();
+    rows.retain(|row| {
+        root_of(row).is_some() || !roots.contains(&(row.workspace.clone(), row.name.clone()))
+    });
+    for row in rows.iter_mut() {
+        if let Some(root) = root_of(row) {
+            row.workspace = root.prefix;
+        }
+    }
+    let newest = |row: &RemoteRow| match &row.status {
+        RowStatus::Shown(summary) => (summary.last_event_at.clone(), summary.last_seq),
+        RowStatus::Unknown { .. } => (None, 0),
+    };
+    let mut keep: HashMap<(String, String), usize> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let at = (row.workspace.clone(), row.name.clone());
+        match keep.get(&at) {
+            Some(&j) if newest(&rows[j]) >= newest(row) => {}
+            _ => {
+                keep.insert(at, i);
+            }
+        }
+    }
+    let kept: HashSet<usize> = keep.into_values().collect();
+    let mut i = 0;
+    rows.retain(|_| {
+        i += 1;
+        kept.contains(&(i - 1))
+    });
+    before - rows.len()
 }
 
 /// The `sources` rule of [`classify`]: mark each row another shown row's
@@ -1599,6 +1654,7 @@ mod tests {
             state_etag: state_etag.to_string(),
             machine: Some("machine-a".to_string()),
             sources: Vec::new(),
+            root: None,
         }
     }
 
@@ -1714,6 +1770,40 @@ mod tests {
         // A readable summary is matched by session_id only.
         let c = classify(&[shown(WS, "wf", "other-id")], &local, now());
         assert_eq!(names(&c), vec![(WS, "wf", true)]);
+    }
+
+    #[test]
+    fn a_replaced_sessions_places_group_under_its_roots_workspace() {
+        use crate::session::summary::SummaryRoot;
+        let placed = |prefix: &str, id: &str, seq: u64| {
+            let mut s = summary(prefix, "wf", id, "s");
+            s.root = Some(SummaryRoot {
+                prefix: WS.to_string(),
+                name: "wf".to_string(),
+            });
+            s.last_seq = seq;
+            session(prefix, "wf", SummaryRead::Read(Box::new(s)))
+        };
+        // The root's tombstone, an earlier place a later replace sealed,
+        // and the newest place.
+        let first = "1111111111111111";
+        let second = "2222222222222222";
+        let scan = [
+            shown(WS, "wf", "root-id"),
+            placed(first, "first-id", 5),
+            placed(second, "second-id", 9),
+            shown(OTHER, "other", "other-id"),
+        ];
+        let c = classify(&scan, &LocalView::default(), now());
+        let mut want = vec![(WS, "wf", true), (OTHER, "other", true)];
+        want.sort();
+        assert_eq!(names(&c), want);
+        let row = c.rows.iter().find(|r| r.name == "wf").unwrap();
+        match &row.status {
+            RowStatus::Shown(s) => assert_eq!(s.session_id, "second-id"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(c.hidden_sources, 2);
     }
 
     #[test]

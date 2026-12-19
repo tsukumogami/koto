@@ -4041,6 +4041,17 @@ pub fn handle_history(backend: &Backend, identity: &str) -> Result<()> {
                 ),
             ),
         ),
+        Err(Refusal::Contested(names)) => refuse(
+            COMMAND,
+            &DecisionError::new(
+                codes::DECISION_NOT_FOUND,
+                format!(
+                    "question {identity} is claimed by more than one session ({}), and koto \
+                     can't tell which holds it, so it reads it from none",
+                    names.join(", ")
+                ),
+            ),
+        ),
     }
     Ok(())
 }

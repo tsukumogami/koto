@@ -227,7 +227,7 @@ pub(crate) enum CloudFence {
     Fenced,
     /// The push was refused and the bucket's copy now holds a fence, this
     /// one (an earlier run's PUT whose answer was lost) or a rival's.
-    Taken(SupersedeFence),
+    Taken(Box<SupersedeFence>),
     /// Nothing was written; the reason says why.
     Unavailable(String),
 }
@@ -384,7 +384,7 @@ impl CloudBackend {
                 let pred = pred_of(&pulled.key);
                 match self.pull_for_fence(&pulled.prefix, pred) {
                     Ok(Some(now)) => match now.fence() {
-                        Ok(Some(existing)) => CloudFence::Taken(existing),
+                        Ok(Some(existing)) => CloudFence::Taken(Box::new(existing)),
                         Ok(None) => CloudFence::Unavailable(
                             "the predecessor's state changed in the bucket under the fence's \
                              conditional push"

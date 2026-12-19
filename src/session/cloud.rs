@@ -8244,6 +8244,13 @@ pub enum ImportErrorCode {
     /// The source's log records a background run no tick has settled: it
     /// may still be running on the source's host, holding a pool slot.
     BackgroundRunInFlight,
+    /// The source's log holds a `session_superseded` line: a later session
+    /// took it over (a supersede or a replace), so its history lives on
+    /// there and a copy would be a second claim to it.
+    SourceSuperseded,
+    /// A `koto session replace` attempt record beside the source names its
+    /// current seq: a replace of it may be about to seal it.
+    SourceReplacing,
 }
 
 impl ImportErrorCode {
@@ -8263,6 +8270,8 @@ impl ImportErrorCode {
             ImportErrorCode::Unmarked => "import_unmarked",
             ImportErrorCode::SourceRunning => "import_source_running",
             ImportErrorCode::BackgroundRunInFlight => "background_run_in_flight",
+            ImportErrorCode::SourceSuperseded => "import_source_superseded",
+            ImportErrorCode::SourceReplacing => "import_source_replacing",
             ImportErrorCode::SourceUnpushed => "import_source_unpushed",
             ImportErrorCode::SourceHasChildren => "import_source_has_children",
             ImportErrorCode::RelationConflict => "relation_conflict",
@@ -8284,7 +8293,9 @@ impl ImportErrorCode {
             | ImportErrorCode::SourceUnpushed
             | ImportErrorCode::SourceHasChildren
             | ImportErrorCode::RelationConflict
-            | ImportErrorCode::BackgroundRunInFlight => 2,
+            | ImportErrorCode::BackgroundRunInFlight
+            | ImportErrorCode::SourceSuperseded
+            | ImportErrorCode::SourceReplacing => 2,
             ImportErrorCode::SourceUnreadable
             | ImportErrorCode::SourceUnreachable
             | ImportErrorCode::PushFailed
@@ -8434,6 +8445,35 @@ fn parse_source_log(bytes: &[u8]) -> Result<SourceLog, String> {
         event_lines,
         last_seq,
     })
+}
+
+/// The successor a source log's `session_superseded` line names, the last
+/// one when there are several; `None` when it holds none. A line that
+/// doesn't parse is the log check's to report, not this one's.
+fn superseded_by(event_lines: &[String]) -> Option<String> {
+    event_lines.iter().rev().find_map(|line| {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        if v.get("type")?.as_str()? != "session_superseded" {
+            return None;
+        }
+        let by = v
+            .get("payload")
+            .and_then(|p| p.get("by"))
+            .and_then(|b| b.as_str());
+        Some(by.unwrap_or("another session").to_string())
+    })
+}
+
+/// The refusal for a source whose log names a successor.
+fn source_superseded(name: &str, workspace: &str, by: &str) -> ImportError {
+    ImportError::new(
+        ImportErrorCode::SourceSuperseded,
+        format!(
+            "session '{}' in workspace {} was superseded by '{}', which holds its history now, so \
+             it isn't imported; import '{}' instead",
+            name, workspace, by, by
+        ),
+    )
 }
 
 /// The marker an import writes beside the source session.
@@ -9138,6 +9178,23 @@ impl CloudBackend {
                 ),
             ));
         }
+        if let Some(by) = superseded_by(&log.event_lines) {
+            return Err(source_superseded(name, &workspace, &by));
+        }
+        if let Some(record) = self
+            .replace_attempt_at(&session, log.last_seq)
+            .map_err(|e| unreadable_source(name, &workspace, "the replace attempt records", &e))?
+        {
+            return Err(ImportError::new(
+                SourceReplacing,
+                format!(
+                    "session '{}' in workspace {} has a replace attempt at its current seq ({}): \
+                     `koto session replace` may be about to seal it, so it isn't imported. Let \
+                     the replace finish, or remove the record once nothing runs it",
+                    name, workspace, record
+                ),
+            ));
+        }
         // The hash becomes a file name, so it must be one.
         if !crate::engine::persistence::is_template_hash(&log.header.template_hash) {
             return Err(unreadable_source(
@@ -9155,6 +9212,39 @@ impl CloudBackend {
             log,
             own_marker,
         })
+    }
+
+    /// The key of a replace attempt record beside the source session at
+    /// `session` (`<session>replace/<id>.json`) whose cut is `seq`, the
+    /// source's current seq; `None` when there is none. A record that can't
+    /// be read or parsed counts, since it may be one: the import is refused
+    /// rather than racing a replace.
+    fn replace_attempt_at(&self, session: &str, seq: u64) -> anyhow::Result<Option<String>> {
+        let area = format!("{session}replace/");
+        let pages = self.bucket.list(area.clone(), None).map_err(|e| {
+            BucketRequestFailed::error(&e, format!("listing {} failed: {}", area, e))
+        })?;
+        for key in pages
+            .iter()
+            .flat_map(|p| p.contents.iter())
+            .map(|o| o.key.as_str())
+        {
+            if !key.ends_with(".json") {
+                continue;
+            }
+            // A record removed since the listing is no attempt.
+            let Some(bytes) = self.fetch_object(key)? else {
+                continue;
+            };
+            let at = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("through_seq").and_then(serde_json::Value::as_u64));
+            if at.is_some_and(|at| at != seq) {
+                continue;
+            }
+            return Ok(Some(key.to_string()));
+        }
+        Ok(None)
     }
 
     /// Whether the target name is free, here and under this workspace's
@@ -9936,6 +10026,21 @@ impl CloudBackend {
                     ),
                 ));
             }
+            Err(e) => return Err(unmarked(&format!("{:#}", e))),
+        }
+
+        // A replace may have sealed the source while this import copied it.
+        // The seal is the arbiter, so the marker is never written beside
+        // one: the copy is kept, and the refusal says what happened.
+        match self.fetch_object(&source.key(&state_file_name(&source.name))) {
+            Ok(Some(bytes)) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<String> = text.lines().skip(1).map(str::to_string).collect();
+                if let Some(by) = superseded_by(&lines) {
+                    return Err(source_superseded(&source.name, &source.workspace, &by));
+                }
+            }
+            Ok(None) => {}
             Err(e) => return Err(unmarked(&format!("{:#}", e))),
         }
 
@@ -11629,6 +11734,8 @@ pub(crate) mod test_support {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -11861,6 +11968,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -12026,6 +12135,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -12104,6 +12215,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -12168,6 +12281,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,

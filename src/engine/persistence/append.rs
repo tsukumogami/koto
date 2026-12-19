@@ -1030,10 +1030,15 @@ impl std::fmt::Display for SessionSupersededError {
         } else {
             "superseded"
         };
+        let id = if self.fence.is_replace_seal() {
+            format!(" (session {})", self.fence.by_session_id)
+        } else {
+            String::new()
+        };
         write!(
             f,
-            "session '{}' was {how} by '{}' (session_superseded), so nothing was written; \
-             continue as '{}'",
+            "session '{}' was {how} by '{}'{id} (session_superseded), so nothing was \
+             written; continue as '{}'",
             self.session, self.fence.by, self.fence.by
         )
     }
@@ -1085,7 +1090,9 @@ pub(crate) fn refuse_if_rebound(
         return Ok(());
     }
     let line = content.lines().next().unwrap_or_default();
-    crate::session::fence_state::check(&extract_session_id_from_path(path), path, line)?;
+    let name = extract_session_id_from_path(path);
+    crate::session::fence_state::check(&name, path, line)?;
+    crate::session::fence_state::check_id(&name, path, line)?;
     Ok(())
 }
 
@@ -1116,7 +1123,7 @@ pub enum FenceOutcome {
     /// session id): an earlier run of the same command wrote it.
     AlreadyOurs,
     /// The log already held a fence naming another successor, which won.
-    SupersededByOther(SupersedeFence),
+    SupersededByOther(Box<SupersedeFence>),
     /// The append lock was still held elsewhere when the wait ran out.
     /// Nothing was written.
     Unavailable,
@@ -1142,7 +1149,7 @@ pub fn append_supersede_fence(
             if existing.by == fence.by && existing.by_session_id == fence.by_session_id {
                 FenceOutcome::AlreadyOurs
             } else {
-                FenceOutcome::SupersededByOther(existing)
+                FenceOutcome::SupersededByOther(Box::new(existing))
             },
         );
     }

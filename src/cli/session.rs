@@ -350,6 +350,8 @@ pub fn handle_start(
         agent_config: None,
         kind: None,
         holds_recorded: None,
+        absorbed: Vec::new(),
+        root: None,
         root_session_id,
         parent_session_id,
         respawn_generation: None,
@@ -1341,7 +1343,9 @@ pub fn handle_list_pinned(backend: &Backend, json: bool) -> Result<()> {
         let state = match kind {
             Some(SessionKind::Ordinary) => match inspect(base, &name, &mut cache).status {
                 SessionStatus::Running => "running",
-                SessionStatus::Terminal | SessionStatus::Cancelled => "finished",
+                SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced => {
+                    "finished"
+                }
                 SessionStatus::Unreadable => "unreadable",
             },
             // An anchor or close record found pinned (it arrived by

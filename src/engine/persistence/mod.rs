@@ -81,6 +81,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
         }
@@ -1170,6 +1172,10 @@ mod tests {
             },
             at: "2026-01-01T00:00:00Z".to_string(),
             replaced: false,
+            place: None,
+            root: None,
+            attempt: None,
+            package: None,
         }
     }
 
@@ -1265,12 +1271,12 @@ mod tests {
         );
         assert_eq!(
             append_supersede_fence(&path, &fence("t", "id-t"), ts, FENCE_LOCK_WAIT).unwrap(),
-            FenceOutcome::SupersededByOther(fence("s", "id-s"))
+            FenceOutcome::SupersededByOther(Box::new(fence("s", "id-s")))
         );
         // Same name, another session id: another session, not a re-run.
         assert_eq!(
             append_supersede_fence(&path, &fence("s", "id-other"), ts, FENCE_LOCK_WAIT).unwrap(),
-            FenceOutcome::SupersededByOther(fence("s", "id-s"))
+            FenceOutcome::SupersededByOther(Box::new(fence("s", "id-s")))
         );
         assert_eq!(std::fs::read(&path).unwrap(), after_first);
 

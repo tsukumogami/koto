@@ -350,6 +350,11 @@ fn refuse(code: &str, message: String, exit: i32, extra: serde_json::Value) -> !
 
 /// The refusal for a predecessor another session already superseded.
 fn refuse_superseded_by(backend: &Backend, pred: &str, fence: &SupersedeFence) -> ! {
+    // The loser of a race to fence PRED meets the winner's fence here: a
+    // replace's is reported as the replace it is.
+    if fence.replaced {
+        refuse_replaced_by(backend, pred, fence);
+    }
     let newest = links::newest_member(backend, pred)
         .map(|s| s.newest)
         .unwrap_or_else(|| fence.by.clone());
@@ -378,13 +383,19 @@ fn refuse_replaced_by(backend: &Backend, pred: &str, fence: &SupersedeFence) -> 
     refuse(
         "session_replaced",
         format!(
-            "--supersede: session '{pred}' was replaced by '{}', which closed it, so it can't \
+            "--supersede: session '{pred}' was replaced by '{}'{}, which closed it, so it can't \
              be superseded; nothing was written. Continue in '{newest}'",
-            fence.by
+            fence.by,
+            if fence.is_replace_seal() {
+                format!(" (session {})", fence.by_session_id)
+            } else {
+                String::new()
+            }
         ),
         super::EXIT_CALLER_ERROR,
         serde_json::json!({
             "replaced_by": fence.by,
+            "replaced_by_session_id": (!fence.by_session_id.is_empty()).then_some(&fence.by_session_id),
             "newest": newest,
             "actor": fence.actor,
         }),
@@ -584,6 +595,10 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
                 actor: actor(),
                 at: now_iso8601(),
                 replaced: false,
+                place: None,
+                root: None,
+                attempt: None,
+                package: None,
             };
             let (fence, through) = match &pulled {
                 Some(pulled) => fence_in_bucket(backend, pred, pulled, &fence),
@@ -690,6 +705,10 @@ fn fence_locally(
 ) -> (SupersedeFence, Option<String>) {
     let local = local_of(backend);
     let locked = local.with_manifest_lock_within(pred, FENCE_LOCK_WAIT, || {
+        // The predecessor this command read must still be the one under
+        // the lock: a replace in between leaves another session's log at
+        // this path, and the fence would land in it.
+        crate::session::fence_state::check_id_log(pred, pred_log)?;
         let through = match marker::decisions_through(&store::list_local(&local.ctx_path(pred))) {
             Ok(through) => through,
             Err(problem) => return Ok(Err(problem)),
@@ -781,9 +800,9 @@ fn fence_in_bucket(
         CloudFence::Taken(other)
             if other.by == fence.by && other.by_session_id == fence.by_session_id =>
         {
-            (trusted(pred, other), through)
+            (trusted(pred, *other), through)
         }
-        CloudFence::Taken(other) => refuse_superseded_by(backend, pred, &trusted(pred, other)),
+        CloudFence::Taken(other) => refuse_superseded_by(backend, pred, &trusted(pred, *other)),
         CloudFence::Unavailable(reason) => unavailable(reason),
     }
 }

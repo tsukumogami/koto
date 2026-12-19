@@ -47,6 +47,10 @@ pub enum Refusal {
     /// The decision isn't a question: not an `escalate`, or one with no
     /// typed recipient.
     NotQuestion(String),
+    /// The raiser's id was absorbed by two or more sessions that can't be
+    /// told apart (DESIGN-session-replace.md, Security Considerations):
+    /// their names, none of them read.
+    Contested(Vec<String>),
 }
 
 /// The question with `identity`'s parts, read from the raiser's own
@@ -122,6 +126,11 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         }
         _ => Vec::new(),
     });
+    if let Some(koto_session_reader::decisions::claims::IdClaim::Ambiguous(names)) =
+        index.maps().claims.get(sid)
+    {
+        return Err(Refusal::Contested(names.clone()));
+    }
     let runs = Runs::new(backend);
     let Some(q) = find(&index, sid, id) else {
         return Err(Refusal::NotFound);
