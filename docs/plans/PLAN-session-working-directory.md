@@ -132,7 +132,50 @@ credential cases. `cargo test --test doc_names` passes.
 
 ### Step 3: a second host opens a moved session by name from the new directory
 
-A directory change writes `<newPrefix>/<name>/koto/home`, and `status`, `context get` and `--workspace` from that prefix read the session's home through it, refusing a same-named session with another id.
+**Goal**: After `koto session update NAME --execution-dir D` on the cloud
+backend, a host with no copy of the session that runs from a directory with
+D's prefix finds it by name and reads and writes its one copy, under the prefix
+the session was created under.
+
+**Acceptance Criteria**:
+
+- [ ] A directory change whose new directory's prefix differs from the
+  session's home PUTs `<prefix of D>/<name>/koto/home`, holding the home prefix
+  and the session id, and appends D's prefix to the header's `origin.pointers`.
+  A change back to a directory under the home's prefix writes no pointer.
+- [ ] On a second host with no local copy, `koto status NAME` and
+  `koto context get NAME KEY` from a directory with D's prefix exit 0 and
+  answer from the copy under the home prefix, and a `koto context add` from
+  there lands in that copy. Nothing new is written under D's prefix except the
+  pointer.
+- [ ] `koto --workspace D status NAME` answers from the home through the
+  pointer.
+- [ ] A pointer whose session id differs from the copy it names, or whose
+  prefix isn't a workspace prefix, is refused with `session_unlocated`, and
+  nothing is read from or written to the copy it names. A session created
+  under D's prefix with the same name and another id is not mistaken for the
+  moved one.
+- [ ] A host running from a third directory, neither the home's prefix nor D's,
+  still gets `session_unlocated` (`no_local_copy`).
+- [ ] `koto session cleanup NAME` removes the pointer under every prefix the
+  header's `origin.pointers` names.
+- [ ] The lookup is one named function in the cloud backend, which takes a
+  session name and an optional expected session id and answers the home or
+  `Unlocated`. The recorded prefix wins, then a pointer under the caller's
+  prefix, then the candidates an unrecorded session is located among. The
+  replace-in-a-live-tree design's resolver calls it.
+
+**Check**: Run `cargo test --test cloud_working_dir_test`: the two-host tests
+on one in-process S3 endpoint (status, context get, context add and
+`--workspace` from D's prefix on the second host, the same-named different
+session, the forged pointer, the third directory, and cleanup) pass.
+`cargo test --test doc_names` passes.
+
+**Dependencies**: Step 2
+
+**Files**: `src/session/cloud.rs`, `src/session/cloud_workspace_read.rs`,
+`src/cli/session.rs`, `koto-session-reader/src/engine/types.rs`,
+`tests/cloud_working_dir_test.rs`
 
 ### Step 4: `session update --children` carries live children, and without it the output names them
 

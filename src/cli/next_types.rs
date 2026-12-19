@@ -227,8 +227,9 @@ pub fn environment_adopted_notice(
     format!(
         "[koto] Session '{name}' had no recorded command environment; its commands now run \
          with PATH={}, HOME={}, XDG_CONFIG_HOME={}.{dropped} Other variables reach them only \
-         when koto's default list or the template's pass_env names them. The record stays \
-         for the session's life; start a new session to run with a different one.\n\n",
+         when koto's default list or the template's pass_env names them. To record different \
+         values, run `koto session update {name} --refresh-environment` from the shell that \
+         has them.\n\n",
         show(&record.path),
         show(&record.home),
         show(&record.xdg_config_home),
@@ -255,9 +256,8 @@ pub fn command_environment_note(
         return None;
     }
     let remedy = format!(
-        "The recorded values don't change; to run with different values, start a new \
-         session: `koto init <new> --continues {name} --supersede`, or `koto cancel \
-         --cleanup {name}` then `koto init` again."
+        "To record this shell's values instead, run `koto session update {name} \
+         --refresh-environment`."
     );
     let stale_text = stale
         .iter()

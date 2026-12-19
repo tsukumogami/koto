@@ -28,7 +28,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session cleanup` | Runner — primary |
 | `koto session prune` | Runner and operator — removing finished sessions in bulk |
 | `koto session recover` | Operator — lists sessions the old-layout migration set aside; reports only |
-| `koto session update` | Runner — recording intent, or changing the session's directory after a checkout moves |
+| `koto session update` | Runner — recording intent, changing the session's directory after a checkout moves, or re-recording its command environment |
 | `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or an owner adopting an anchor with `--adopted-by` (an old form) |
 | `koto session anchor open/observe/correct/close` | Hooks and operators — an agent session's start hook, its watcher, a launcher fixing a wrong dispatcher, and a workspace's reap command |
 | `koto session mode set/launch/lease/activity/get` | Agents and workspace commands — whether a session counts as interactive now and why; a launcher, a window or a person recording the mode and presence it reads |
@@ -124,7 +124,7 @@ Under the cloud backend `<pred>` may live under another workspace's prefix. koto
 **Notes:**
 - `--var` values are validated against an allowlist because a substituted `{{KEY}}` can land in a gate command (run via `sh -c`), an agent instruction, a context key, or a `context-matches` regex. Allowed characters: letters, digits, `. _ - /`, `:`, `@`, `+`, and spaces. This covers structured data values such as Gmail filters (`newer_than:90d`, `from:user@example.com`), names with spaces (a calendar title), and paths or versions carrying a `+` (a directory such as `workspace+instance`, a `1.2.0+build` version). Shell metacharacters -- `;` `|` `&` `$` `(` `)` `<` `>` `*` `?`, quotes, backticks, and newlines -- are **rejected** so a value cannot inject a command. A space is allowed but is not shell-quoted for you: when a value may contain spaces, quote the reference in the template (e.g. `--calendar "{{CALENDAR}}"`) so it stays a single argument. An empty value (an optional variable left unset, or one with an empty default) is safe unquoted: `--flag {{VAR}}` renders `--flag ''` rather than dropping the token, so the next flag isn't consumed as the value.
 - Reserved variable names `SESSION_DIR` and `SESSION_NAME` cannot be declared in templates. They are injected automatically. A state's `capture_stdout_as` name is also reserved against them, and against every other state's capture name — the compiler rejects a collision.
-- The session also records the **environment its commands run with**: `PATH` (empty and relative entries dropped), `HOME` and `XDG_CONFIG_HOME` from the `koto init` process, plus koto's default list of names read live on each tick. When recording drops a `PATH` entry or leaves a value unset (relative, or containing a token's or proxy URL's value), the output adds `"environment": {"dropped_path_entries": [...], "unset": [{"variable", "reason"}]}`. A child copies its parent's record. No command replaces the record afterwards; to run with different values, start a new session. See `error-handling.md#command-environment-notes`.
+- The session also records the **environment its commands run with**: `PATH` (empty and relative entries dropped), `HOME` and `XDG_CONFIG_HOME` from the `koto init` process, plus koto's default list of names read live on each tick. When recording drops a `PATH` entry or leaves a value unset (relative, or containing a token's or proxy URL's value), the output adds `"environment": {"dropped_path_entries": [...], "unset": [{"variable", "reason"}]}`. A child copies its parent's record. No tick replaces the record afterwards; to run with different values, run `koto session update <name> --refresh-environment` from a shell that has them. See `error-handling.md#command-environment-notes`.
 - The session records an **execution anchor** at init: the canonical directory `koto init` ran in, or `--execution-dir` when given. Every later `koto next` must run there or beneath it, and every gate and action of an accepted tick runs at the anchor itself. A child created with `--parent` copies the parent's recorded anchor rather than taking the spawning process's directory, which keeps a whole workflow tree pointed at one checkout. See the `koto next` section below.
 - If a `--template` source uses legacy-mode gates (no `gates.*` when-clause routing), `koto init` emits a warning to **stderr** and still succeeds. The `--from-stdin` path is strict: a legacy gate is **rejected**, naming the offending state and gate.
 - `--from-stdin` writes both the compiled artifact and the human-readable source into the session directory (the source under a fixed filename), so the workflow survives global cache eviction and the authored definition stays recoverable for audit. Do not embed secrets in the definition; reference `$VAR` / files read at gate-evaluation time instead. A `$VAR` a command reads reaches it only when the name is on koto's default list (which includes `GH_TOKEN` and `GITHUB_TOKEN`) or declared in the definition's `pass_env:` list; its value is read live and never written to the session.
@@ -1130,10 +1130,10 @@ koto used to namespace sessions by repository (`~/.koto/sessions/<repo-id>/<name
 ## koto session update
 
 ```
-koto session update <name> [--intent <text>] [--execution-dir <dir>]
+koto session update <name> [--intent <text>] [--execution-dir <dir>] [--refresh-environment]
 ```
 
-Changes a session's settings. Give at least one flag; with neither, clap refuses the command, exit 2. `--intent` appends an `intent_updated` event (see "Updating session intent" in the koto-user skill). `--execution-dir` sets the directory every tick runs its gates and actions in, the one `koto next` refuses from anywhere outside. Use it when a checkout genuinely moved, or was deleted and recreated elsewhere. It runs from any directory, and the old directory needn't exist.
+Changes a session's settings. Give at least one flag; with none, clap refuses the command, exit 2. `--intent` appends an `intent_updated` event (see "Updating session intent" in the koto-user skill). `--execution-dir` sets the directory every tick runs its gates and actions in, the one `koto next` refuses from anywhere outside. Use it when a checkout genuinely moved, or was deleted and recreated elsewhere. It runs from any directory, and the old directory needn't exist.
 
 ```json
 {"name":"deploy","updated":true,"execution_dir":{"from":"/home/dev/repo","to":"/home/dev/work/repo","changed":true}}
@@ -1158,6 +1158,20 @@ Under the cloud backend the header and the event go up to the session's own copy
 Which refusal you are repairing matters. On the same host, `execution_anchor_unresolvable` leaves this update as the only way out short of restoring the tree. `execution_anchor_mismatch` on a checkout that did *not* move means you are simply standing in the wrong place — change directory instead, or you will point the session at the wrong tree.
 
 `--execution-dir` is for a checkout that moved on one host. A session that has to continue on another machine, or in another workspace, is moved with `koto session import`.
+
+`--refresh-environment` records the session's command environment again from the shell you run it in: `PATH` (empty and relative entries dropped), `HOME` and `XDG_CONFIG_HOME`, under the same rules as `koto init`, so a value carrying a token's value is recorded unset. The `pass` list stays as it was. Use it when the stale-record note names a recorded directory that's gone, or a tool moved off the recorded `PATH`.
+
+```json
+{"name":"deploy","updated":true,"environment":{"changed":["PATH"],"dropped_path_entries":["node_modules/.bin"],"unset":[]}}
+```
+
+| Field | Meaning |
+|---|---|
+| `environment` | Present only when `--refresh-environment` was given. |
+| `environment.changed` | The recorded variables whose value changed. Empty when the record came out the same, which appends nothing. |
+| `environment.dropped_path_entries`, `environment.unset` | What recording dropped or left unset, as in `koto init`'s `environment` object. |
+
+A change appends an `environment_refreshed` event (the changed names and the dropped entries, never a value) before rewriting the header's `command_environment`. A session created with `--legacy-environment` is refused, `{"error", "command": "session update"}` on stdout, exit 2, with nothing written. With `--execution-dir` in the same call both apply, the directory first, each with its own event.
 
 A log written by an older koto may hold `execution_anchor_rebound` events from its `rebind` verb, which this koto no longer has; they record the same change.
 

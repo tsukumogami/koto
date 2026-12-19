@@ -918,8 +918,8 @@ pub enum SessionCommand {
         /// Session name
         name: String,
     },
-    /// Change a session's settings: its intent, or the directory its
-    /// commands run in.
+    /// Change a session's settings: its intent, the directory its commands
+    /// run in, or the command environment they run with.
     ///
     /// Each change is appended to the session's log as an event. Changing
     /// the directory (`--execution-dir`) is a setting, not a move: the
@@ -931,11 +931,19 @@ pub enum SessionCommand {
     /// progress is waited for. Prints `{"name", "updated": true}`, with
     /// `execution_dir: {"from", "to", "changed"}` when the directory was
     /// given; `changed` is false when the session already had it.
+    ///
+    /// `--refresh-environment` records the invoking shell's `PATH`, `HOME`
+    /// and `XDG_CONFIG_HOME` as the session's command environment, the way
+    /// `koto init` records them, for a session whose recorded values went
+    /// stale. The pass list stays as it was. Prints `environment: {"changed",
+    /// "dropped_path_entries", "unset"}`, `changed` naming the variables whose
+    /// recorded value changed. A session created with `--legacy-environment`
+    /// records none and is refused.
     #[command(group(
         clap::ArgGroup::new("change")
             .required(true)
             .multiple(true)
-            .args(["intent", "execution_dir"])
+            .args(["intent", "execution_dir", "refresh_environment"])
     ))]
     Update {
         /// Session name
@@ -947,6 +955,9 @@ pub enum SessionCommand {
         /// actions in
         #[arg(long = "execution-dir", value_name = "DIR")]
         execution_dir: Option<String>,
+        /// Re-record the command environment from this shell
+        #[arg(long = "refresh-environment")]
+        refresh_environment: bool,
     },
 
     /// Record that another session dispatched this one, or that an anchor
@@ -3719,11 +3730,13 @@ fn run_command(app: App) -> Result<()> {
                     name,
                     intent,
                     execution_dir,
+                    refresh_environment,
                 } => {
                     refuse_if_migrated(&backend, &name, "session update");
                     let request = session::UpdateRequest {
                         intent: intent.as_deref(),
                         execution_dir: execution_dir.as_deref(),
+                        refresh_environment,
                     };
                     match session::handle_update(&backend, &name, &request) {
                         Ok(out) => {

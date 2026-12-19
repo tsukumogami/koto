@@ -526,10 +526,14 @@ pub struct UpdateRequest<'a> {
     /// `--execution-dir`: the directory every tick runs its gates and
     /// actions in.
     pub execution_dir: Option<&'a str>,
+    /// `--refresh-environment`: record the command environment again from
+    /// this process.
+    pub refresh_environment: bool,
 }
 
-/// `koto session update NAME [--intent S] [--execution-dir DIR]`: change
-/// session fields, each change an event in the log.
+/// `koto session update NAME [--intent S] [--execution-dir DIR]
+/// [--refresh-environment]`: change session fields, each change an event in
+/// the log.
 ///
 /// `--intent` appends an `intent_updated` event. `--execution-dir` sets the
 /// session's working directory: an `execution_dir_changed` event, then the
@@ -548,6 +552,17 @@ pub struct UpdateRequest<'a> {
 /// tick in progress is waited for, within the bound a tick waits for
 /// another. Setting the directory the session already has appends nothing
 /// and reports `changed: false`.
+///
+/// `--refresh-environment` records this process's `PATH`, `HOME` and
+/// `XDG_CONFIG_HOME` as the session's command environment, through the same
+/// recording `koto init` uses, so a credential-carrying value is never
+/// recorded. The pass list stays as it was. An `environment_refreshed` event
+/// names the variables whose value changed and the dropped `PATH` entries,
+/// never a value; the header's `command_environment` holds the record. A
+/// session created with `--legacy-environment` records no environment and is
+/// refused before anything is written. A record that comes out the same
+/// appends nothing. Both changes in one call wait on the same tick lock and
+/// apply one after the other.
 ///
 /// Returns the JSON object the command prints.
 pub fn handle_update(
@@ -578,17 +593,21 @@ pub fn handle_update(
         .map(|dir| canonical_execution_dir(name, dir))
         .transpose()?;
 
+    if request.refresh_environment {
+        refuse_if_legacy_environment(backend, name)?;
+    }
+
     let mut out = serde_json::json!({ "name": name, "updated": true });
 
     if let Some(intent) = request.intent {
         record_intent(backend, name, intent)?;
     }
 
-    if let Some(target) = target {
-        // A run in flight runs its command in the old directory and keeps
-        // its locks in the session's directory; the change waits until it
-        // has ended.
-        #[cfg(unix)]
+    // A run in flight runs its command in the old directory and keeps its
+    // locks in the session's directory; a directory change waits until it
+    // has ended.
+    #[cfg(unix)]
+    if target.is_some() {
         if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
             super::exit_with_error_code(
                 serde_json::json!({
@@ -602,12 +621,16 @@ pub fn handle_update(
                 super::EXIT_CALLER_ERROR,
             );
         }
-        // A tick holds `tick.lock` shared for its whole run; taking it
-        // exclusive waits for one in progress, so a tick never runs half
-        // its commands in the old directory and half in the new one.
-        #[cfg(unix)]
-        let _tick = hold_tick_lock_exclusive(backend, name);
+    }
+    // A tick holds `tick.lock` shared for its whole run; taking it exclusive
+    // waits for one in progress, so a tick never runs half its commands in
+    // the old directory or environment and half in the new one.
+    #[cfg(unix)]
+    let _tick = (target.is_some() || request.refresh_environment)
+        .then(|| hold_tick_lock_exclusive(backend, name))
+        .flatten();
 
+    if let Some(target) = target {
         let from = backend.read_header(name)?.execution_dir;
         let changed = from.as_deref() != Some(target.as_path());
         if changed {
@@ -633,6 +656,81 @@ pub fn handle_update(
             "changed": changed,
         });
     }
+
+    if request.refresh_environment {
+        out["environment"] = refresh_environment(backend, name)?;
+    }
+    Ok(out)
+}
+
+/// Refuse `--refresh-environment` for a session created with
+/// `--legacy-environment`: its commands run with the ticking process's whole
+/// environment, so there is no record to refresh. Exits 2 with nothing
+/// written.
+fn refuse_if_legacy_environment(backend: &Backend, name: &str) -> Result<()> {
+    let header = backend.read_header(name)?;
+    if header.command_environment.is_some_and(|env| env.legacy) {
+        super::exit_with_error_code(
+            serde_json::json!({
+                "error": format!(
+                    "session '{}' was created with --legacy-environment and records no command \
+                     environment: its commands run with the environment of whoever ticks it, so \
+                     there is nothing to refresh; nothing was written",
+                    name
+                ),
+                "command": "session update",
+            }),
+            super::EXIT_CALLER_ERROR,
+        );
+    }
+    Ok(())
+}
+
+/// Record session `name`'s command environment again from this process, keep
+/// its pass list, and return the `environment` object of the response. An
+/// `environment_refreshed` event goes first, then the header, so a crash
+/// between the two leaves a visible record; running the update again
+/// finishes it. A record that comes out the same as the one held writes
+/// nothing.
+fn refresh_environment(backend: &Backend, name: &str) -> Result<serde_json::Value> {
+    use crate::engine::types::{now_iso8601, EventPayload};
+
+    let old = backend.read_header(name)?.command_environment;
+    let (mut record, report) = crate::engine::command_env::record_from_process(false);
+    if let Some(old) = &old {
+        record.pass = old.pass.clone();
+    }
+    let changed: Vec<String> = match &old {
+        None => vec!["PATH", "HOME", "XDG_CONFIG_HOME"],
+        Some(old) => [
+            ("PATH", old.path != record.path),
+            ("HOME", old.home != record.home),
+            (
+                "XDG_CONFIG_HOME",
+                old.xdg_config_home != record.xdg_config_home,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(var, _)| var)
+        .collect(),
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    if old.as_ref() != Some(&record) {
+        let payload = EventPayload::EnvironmentRefreshed {
+            changed: changed.clone(),
+            dropped: report.dropped_path_entries.clone(),
+        };
+        backend.append_event(name, &payload, &now_iso8601())?;
+        backend.rewrite_header(name, &|mut h| {
+            h.command_environment = Some(record.clone());
+            h
+        })?;
+    }
+    let mut out = report.to_json();
+    out["changed"] = serde_json::json!(changed);
     Ok(out)
 }
 

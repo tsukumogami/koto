@@ -117,7 +117,7 @@ When recording drops a `PATH` entry, or leaves a value unset because it was rela
 {"name":"my-workflow","state":"assess","environment":{"dropped_path_entries":["node_modules/.bin"],"unset":[]}}
 ```
 
-No command changes the record once it's there. If a tool moves off the recorded `PATH`, or you need different values, start a new session: `koto init <new> --template <path> --continues <name> --supersede` takes the run over under a new name and keeps the old run's log and context readable (see [Superseding a session](#superseding-a-session)), or `koto cancel --cleanup <name>` and then `koto init` again starts over. When a gate or action fails and a recorded value no longer exists, or the command wasn't found, the `koto next` response's `directive` opens with a note naming the gate or action, the missing values, and that remedy.
+No tick or other command changes the record on its own. If a tool moves off the recorded `PATH`, or you need different values, run `koto session update <name> --refresh-environment` from a shell that has them: it records that shell's values the way `koto init` does and keeps the session (see [session update](#session-update)). When a gate or action fails and a recorded value no longer exists, or the command wasn't found, the `koto next` response's `directive` opens with a note naming the gate or action, the missing values, and that remedy.
 
 - `--legacy-environment` -- Run this session's commands with the caller's whole environment, plus `KOTO_TICK_SESSION`, as koto did before it recorded one. It's recorded in the session at creation, children copy it, and no later command can set or clear it, so it has no effect when `--attach-live` attaches to an existing session. It's refused with `--parent`, since a child takes its parent's record. **Temporary:** it will be removed in the next release, once the test harnesses of shirabe (a workflow skills plugin built on koto) have migrated off it. Declare what your commands need in the template's `pass_env:` instead.
 
@@ -1259,13 +1259,13 @@ Every refusal prints nothing on stdout and one JSON object on stderr, `{"error":
 
 #### session update
 
-Changes a session's settings: its intent, or the directory its commands run in.
+Changes a session's settings: its intent, the directory its commands run in, or the environment they run with.
 
 ```bash
-koto session update <name> [--intent <text>] [--execution-dir <dir>]
+koto session update <name> [--intent <text>] [--execution-dir <dir>] [--refresh-environment]
 ```
 
-Give at least one of the two flags; with neither, clap refuses the command with exit 2. `--intent` appends an `intent_updated` event, replacing the last description. `--execution-dir` is for a checkout that moved, or a session whose directory was deleted.
+Give at least one of the flags; with none, clap refuses the command with exit 2. `--intent` appends an `intent_updated` event, replacing the last description. `--execution-dir` is for a checkout that moved, or a session whose directory was deleted.
 
 The directory change is a setting, not a move. The session keeps its id, its name and its place in the bucket, and no later write from any directory is refused because the directory changed. The new directory must exist and be a directory, and it's stored canonical; one that names nothing or names a file is refused on stderr, exit 1, with nothing written. The old directory needn't exist, so you can point a session at its new checkout from any directory. An `execution_dir_changed` event records `from` (absent when the session recorded none) and `to`, and it's written before the header's `execution_dir`, so a crash between the two leaves a visible record of the change; running the update again finishes it. `origin.anchor` doesn't change: it names where the session was created, not where it runs.
 
@@ -1278,6 +1278,14 @@ The directory change is a setting, not a move. The session keeps its id, its nam
 A `background: true` run of the session still in flight refuses the directory change with `background_run_in_flight`, exit 2, and the body adds `run_id`; let the run finish, or cancel it, then run the update again. A tick in progress is waited for, within the same bound one tick waits for another; past it the update refuses with `concurrent_access`, exit 1, having written nothing. An unknown session name exits 1 on stderr.
 
 Under the cloud backend, a session whose header doesn't record its bucket prefix (one an older koto created) has the prefix it lives under now recorded first, so the change can't move it; a header with no origin at all gets one, anchored at the directory the session had at that point. The [cloud sync guide](cloud-sync-setup.md#changing-a-sessions-directory) covers the rest.
+
+`--refresh-environment` records the command environment again, from the shell you run it in. Use it when a recorded `PATH` directory, `HOME` or `XDG_CONFIG_HOME` went stale, or the session should run with different values. It records `PATH`, `HOME` and `XDG_CONFIG_HOME` under the same rules as `koto init` (relative and empty `PATH` entries dropped, a value carrying a credential recorded unset) and keeps the record's `pass` list. An `environment_refreshed` event names the variables whose value changed and the dropped `PATH` entries, never a value, and it's written before the header's `command_environment`. A record that comes out the same appends nothing. A session created with `--legacy-environment` has no record to refresh and is refused, exit 2, with nothing written. The tick lock is waited for as for a directory change.
+
+```json
+{"name":"deploy","updated":true,"environment":{"changed":["PATH"],"dropped_path_entries":["node_modules/.bin"],"unset":[]}}
+```
+
+`environment` appears only when `--refresh-environment` was given. Both flags in one call apply the directory change first and the refresh second, each with its own event; either alone leaves the other's field as it was.
 
 A log written by an older koto may hold `execution_anchor_rebound` events from its `rebind` verb, which this koto no longer has. They read as the same directory change (see the [session feed](../reference/session-feed.md)).
 

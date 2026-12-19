@@ -155,6 +155,7 @@ impl Env {
 
 struct Run {
     success: bool,
+    code: Option<i32>,
     stdout: String,
     stderr: String,
     json: serde_json::Value,
@@ -168,6 +169,7 @@ impl From<std::process::Output> for Run {
         let json = serde_json::from_str(last).unwrap_or(serde_json::Value::Null);
         Run {
             success: output.status.success(),
+            code: output.status.code(),
             stdout,
             stderr,
             json,
@@ -618,7 +620,7 @@ fn a_missing_tool_names_the_gate_the_recorded_path_and_the_remedy() {
             "{directive}"
         );
         assert!(
-            directive.contains(&format!("koto cancel --cleanup {name}")),
+            directive.contains(&format!("koto session update {name} --refresh-environment")),
             "{directive}"
         );
         // The evidence is what it always was.
@@ -842,5 +844,238 @@ fn a_directed_transition_refused_by_a_missing_tool_names_it() {
     assert!(!r.success, "{}", r.stdout);
     let message = r.json["error"]["message"].as_str().unwrap_or("");
     assert!(message.contains("gate 'needs_tool'"), "{}", r.stdout);
-    assert!(message.contains("koto cancel --cleanup wf"), "{message}");
+    assert!(
+        message.contains("koto session update wf --refresh-environment"),
+        "{message}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// session update --refresh-environment
+// ---------------------------------------------------------------------------
+
+impl Env {
+    fn header(&self, name: &str) -> serde_json::Value {
+        let text = std::fs::read_to_string(self.state_path(name)).unwrap();
+        serde_json::from_str(text.lines().next().unwrap()).unwrap()
+    }
+
+    fn record(&self, name: &str) -> serde_json::Value {
+        self.header(name)["command_environment"].clone()
+    }
+
+    fn refreshed(&self, name: &str) -> Vec<serde_json::Value> {
+        self.events(name)
+            .into_iter()
+            .filter(|e| e["type"] == "environment_refreshed")
+            .collect()
+    }
+
+    fn refresh(&self, extra: &[(&str, &str)], name: &str) -> Run {
+        self.run(extra, &["session", "update", name, "--refresh-environment"])
+    }
+}
+
+/// The tool a session's gate needs moves to another directory; the
+/// directory the session recorded is gone. A refresh from a shell whose
+/// `PATH` has the new directory records it, and the next tick finds the
+/// tool there.
+#[test]
+fn refresh_environment_records_the_shell_s_path_and_the_next_tick_runs_with_it() {
+    let env = Env::new();
+    let old_tools = env.bin_dir("old-tools", "koto-probe-tool", "exit 0");
+    let tpl = env.template("tool.md", &gate_template("uses_tool", "koto-probe-tool"));
+    env.init(&[("PATH", &path_with(&old_tools))], "wf", &tpl);
+    std::fs::remove_dir_all(&old_tools).unwrap();
+    let new_tools = env.bin_dir("new-tools", "koto-probe-tool", "exit 0");
+
+    // Before the refresh the gate can't find the tool, and the note names
+    // the refresh as the way out.
+    let before = env.next(&[], "wf");
+    assert_eq!(env.current_state("wf"), "check", "{}", before.stdout);
+    assert!(
+        before
+            .directive()
+            .contains("koto session update wf --refresh-environment"),
+        "{}",
+        before.directive()
+    );
+
+    let new_path = path_with(&new_tools);
+    let r = env.refresh(&[("PATH", &new_path)], "wf");
+    assert!(r.success, "{} {}", r.stdout, r.stderr);
+    assert_eq!(r.json["updated"], true, "{}", r.stdout);
+    assert_eq!(
+        r.json["environment"]["changed"],
+        serde_json::json!(["PATH"]),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(env.record("wf")["path"], new_path.as_str());
+
+    let events = env.refreshed("wf");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0]["payload"],
+        serde_json::json!({"changed": ["PATH"]}),
+        "the event names what changed and carries no value"
+    );
+
+    // The tick runs from a shell whose PATH lacks the tool: only the
+    // recorded PATH can find it.
+    let after = env.next(&[], "wf");
+    assert!(after.success, "{}", after.stderr);
+    assert_eq!(env.current_state("wf"), "done", "{}", after.stdout);
+}
+
+#[test]
+fn refresh_environment_lists_dropped_path_entries_and_records_no_credential() {
+    let env = Env::new();
+    let tpl = env.template("simple.md", &gate_template("ok", "true"));
+    env.init(&[], "wf", &tpl);
+
+    let token = "ghp_refreshmarker0123456789";
+    let home = env.home().join(token);
+    std::fs::create_dir_all(&home).unwrap();
+    let path = format!(".:bin:{SYSTEM_PATH}");
+    let r = env.refresh(
+        &[
+            ("PATH", &path),
+            ("HOME", home.to_str().unwrap()),
+            ("GH_TOKEN", token),
+        ],
+        "wf",
+    );
+    assert!(r.success, "{} {}", r.stdout, r.stderr);
+    assert_eq!(
+        r.json["environment"]["dropped_path_entries"],
+        serde_json::json!([".", "bin"]),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        r.json["environment"]["unset"],
+        serde_json::json!([{"variable": "HOME", "reason": "credential"}]),
+        "{}",
+        r.stdout
+    );
+    assert!(!r.stdout.contains(token));
+    assert!(env.record("wf").get("home").is_none());
+    let events = env.refreshed("wf");
+    assert_eq!(
+        events[0]["payload"],
+        serde_json::json!({"changed": ["HOME"], "dropped": [".", "bin"]})
+    );
+    for (file, bytes) in env.session_files("wf") {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(token),
+            "the token reached {}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn refresh_environment_keeps_the_pass_list() {
+    let env = Env::new();
+    let tpl = env.template("simple.md", &gate_template("ok", "true"));
+    env.init(&[], "wf", &tpl);
+    // A record made by a koto whose default list differed.
+    let state = env.state_path("wf");
+    let text = std::fs::read_to_string(&state).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(first).unwrap();
+    header["command_environment"]["pass"] = serde_json::json!(["KOTO_TEST_ONLY_NAME"]);
+    std::fs::write(&state, format!("{header}\n{rest}")).unwrap();
+
+    let other = format!("/opt/other/bin:{SYSTEM_PATH}");
+    let r = env.refresh(&[("PATH", &other)], "wf");
+    assert!(r.success, "{} {}", r.stdout, r.stderr);
+    let record = env.record("wf");
+    assert_eq!(record["path"], other.as_str());
+    assert_eq!(record["pass"], serde_json::json!(["KOTO_TEST_ONLY_NAME"]));
+}
+
+#[test]
+fn refresh_environment_with_nothing_changed_appends_nothing() {
+    let env = Env::new();
+    let tpl = env.template("simple.md", &gate_template("ok", "true"));
+    env.init(&[], "wf", &tpl);
+    let before = std::fs::read(env.state_path("wf")).unwrap();
+    let r = env.refresh(&[], "wf");
+    assert!(r.success, "{} {}", r.stdout, r.stderr);
+    assert_eq!(r.json["environment"]["changed"], serde_json::json!([]));
+    assert_eq!(std::fs::read(env.state_path("wf")).unwrap(), before);
+}
+
+#[test]
+fn refresh_environment_refuses_a_legacy_session_and_writes_nothing() {
+    let env = Env::new();
+    let tpl = env.template("simple.md", &gate_template("ok", "true"));
+    let r = env.run(
+        &[],
+        &["init", "old", "--template", &tpl, "--legacy-environment"],
+    );
+    assert!(r.success, "{}", r.stderr);
+    let before = env.session_files("old");
+    let other = format!("/opt/other/bin:{SYSTEM_PATH}");
+    let r = env.refresh(&[("PATH", &other)], "old");
+    assert_eq!(r.code, Some(2), "{} {}", r.stdout, r.stderr);
+    assert!(
+        r.json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("--legacy-environment")),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(env.session_files("old"), before, "a refused refresh wrote");
+}
+
+#[test]
+fn refresh_environment_and_a_directory_change_apply_together_and_alone() {
+    let env = Env::new();
+    let tpl = env.template("simple.md", &gate_template("ok", "true"));
+    env.init(&[], "wf", &tpl);
+    let elsewhere = env.home().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let elsewhere = std::fs::canonicalize(&elsewhere).unwrap();
+    let other = format!("/opt/other/bin:{SYSTEM_PATH}");
+
+    let r = env.run(
+        &[("PATH", &other)],
+        &[
+            "session",
+            "update",
+            "wf",
+            "--execution-dir",
+            elsewhere.to_str().unwrap(),
+            "--refresh-environment",
+        ],
+    );
+    assert!(r.success, "{} {}", r.stdout, r.stderr);
+    assert_eq!(r.json["execution_dir"]["changed"], true, "{}", r.stdout);
+    assert_eq!(
+        r.json["environment"]["changed"],
+        serde_json::json!(["PATH"])
+    );
+    let header = env.header("wf");
+    assert_eq!(header["execution_dir"], elsewhere.to_str().unwrap());
+    assert_eq!(header["command_environment"]["path"], other.as_str());
+    let types: Vec<String> = env
+        .events("wf")
+        .iter()
+        .map(|e| e["type"].as_str().unwrap_or("").to_string())
+        .filter(|t| t == "execution_dir_changed" || t == "environment_refreshed")
+        .collect();
+    assert_eq!(types, ["execution_dir_changed", "environment_refreshed"]);
+
+    // A refresh alone leaves the directory where it is.
+    let r = env.refresh(&[], "wf");
+    assert!(r.success, "{} {}", r.stdout, r.stderr);
+    assert!(r.json.get("execution_dir").is_none(), "{}", r.stdout);
+    assert_eq!(
+        env.header("wf")["execution_dir"],
+        elsewhere.to_str().unwrap()
+    );
+    assert_eq!(env.record("wf")["path"], SYSTEM_PATH);
 }

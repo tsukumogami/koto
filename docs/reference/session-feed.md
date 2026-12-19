@@ -600,6 +600,16 @@ events:
         type: array
         required: false
 
+  environment_refreshed:
+    tier: 2
+    fields:
+      changed:
+        type: array
+        required: false
+      dropped:
+        type: array
+        required: false
+
   decider_consulted:
     tier: 2
     fields:
@@ -1209,7 +1219,9 @@ runs with:
 | `legacy` | boolean | No | `true` when the session was created with `koto init --legacy-environment`, so its commands run with the ticking process's whole environment. Absent when false. |
 
 The field is written at `koto init`, copied from the parent into every child
-(including one made by `koto session start`). After that nothing replaces it; an older koto
+(including one made by `koto session start`). After that only `koto session update
+--refresh-environment` replaces it, recording the invoking shell's values and keeping
+`pass`, and it logs an `environment_refreshed` event first. An older koto
 could replace it once, for an agent session taking the session over, and logged the new record
 in an `environment_rerecorded` event first. It holds no value of any
 variable except the three above. Names a template declares in `pass_env:` aren't
@@ -2562,6 +2574,36 @@ recorded values and the dropped entries.
 The event is appended before the header field is written, so a crash between the
 two repeats the adoption on the next tick. Two of these in one log mean that
 crash, not a second record; the last one is what the header holds.
+
+---
+
+#### `environment_refreshed`
+
+Written by `koto session update NAME --refresh-environment`, run from the shell
+whose values the session should record. The update records that shell's `PATH`
+(normalized), `HOME` and `XDG_CONFIG_HOME` under the same rules as `koto init`,
+keeps the record's `pass` list, appends this event and then writes the new
+record to the header's `command_environment`. A refresh that would record what
+the header already holds appends nothing. A session created with
+`--legacy-environment` is refused, so it never has one.
+
+```json
+{
+  "type": "environment_refreshed",
+  "payload": {
+    "changed": ["PATH"],
+    "dropped": ["node_modules/.bin"]
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `changed` | array of strings | No | The recorded variables whose value changed, from `PATH`, `HOME` and `XDG_CONFIG_HOME`. Absent when none did (only which recorded directories exist changed). |
+| `dropped` | array of strings | No | The entries of the shell's `PATH` that normalization removed, in order. An empty entry appears as `""`. Absent when nothing was dropped. |
+
+The payload carries no value of any variable except the dropped `PATH` entries;
+the new values are in the header. A log can hold several.
 
 ---
 
