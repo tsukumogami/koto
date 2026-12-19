@@ -4611,17 +4611,6 @@ fn refused_json(r: &crate::decisions::children::Refused) -> serde_json::Value {
     })
 }
 
-/// The command lines `--open` prints for an open item.
-fn item_commands(identity: &str, session: &str) -> (String, String) {
-    (
-        format!("koto decisions inherit {identity} --in {session}"),
-        format!(
-            "koto decisions dismiss {identity} --in {session} --disposition \
-             <obsolete|duplicate|answered_elsewhere|invalid> --reason <text>"
-        ),
-    )
-}
-
 /// A record's one-line summary: kind, outcome, time and its question or
 /// text, escaped.
 fn copy_summary(body: &DecisionBody) -> String {
@@ -4810,7 +4799,8 @@ pub fn handle_copies(backend: &Backend, args: &CopiesArgs) -> Result<()> {
             let list: Vec<serde_json::Value> = items
                 .iter()
                 .map(|(identity, child, record, conflicting, keys)| {
-                    let (inherit, dismiss) = item_commands(identity, name);
+                    let (inherit, dismiss) =
+                        crate::decisions::children::orphaned::settle_commands(identity, name);
                     serde_json::json!({
                         "identity": identity,
                         "child": holder_json(child),
@@ -4839,7 +4829,8 @@ pub fn handle_copies(backend: &Backend, args: &CopiesArgs) -> Result<()> {
                     shown(&child.name),
                     copy_summary(record)
                 );
-                let (inherit, dismiss) = item_commands(identity, name);
+                let (inherit, dismiss) =
+                    crate::decisions::children::orphaned::settle_commands(identity, name);
                 println!("    {inherit}");
                 println!("    {dismiss}");
             }

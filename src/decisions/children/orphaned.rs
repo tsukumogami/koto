@@ -13,7 +13,8 @@
 //! An item is **open** when the reader says so: an accepted copy of a
 //! question or need nothing closed, or accepted copies of one that differ.
 //! A person's answer read from an accepted copy closes it, and so does an
-//! inherit or dismissal by the holder or by the session responsible for it.
+//! inherit or dismissal by the holder, by the session responsible for the
+//! holder, or by the one responsible for the child ([`super::settlers`]).
 //!
 //! A child is **gone** when the session the live record sits in is neither
 //! in this host's store nor, when the bucket is asked, there at the
@@ -34,7 +35,8 @@ use std::path::Path;
 
 use super::owed::{self, Owed};
 use super::read::{self, Accepted, BucketSource, CopySource, LocalSource, Standing, MAX_KEY_DEPTH};
-use super::{local_of, whereabouts, AREA};
+use super::settlers::Settlers;
+use super::{local_of, whereabouts, Decider, AREA};
 use crate::decisions::body::DecisionBody;
 use crate::decisions::questions;
 use crate::decisions::read::{read_session, Entry};
@@ -137,6 +139,8 @@ pub(crate) struct OpenCopy {
     pub what: &'static str,
     /// Where its live record sits while that session exists.
     pub source: Source,
+    /// The session that raised it, as the copy records it.
+    pub raiser: Decider,
 }
 
 /// The open items of a reserved area, and the copies it couldn't read.
@@ -160,6 +164,7 @@ pub(crate) fn open_copies(
         identity: a.identity.clone(),
         what,
         source: Source::of(a),
+        raiser: a.bundle.decider.clone(),
     };
     let mut open: Vec<OpenCopy> = copies
         .accepted
@@ -238,6 +243,18 @@ impl HeldCopies {
         self.unreadable.dedup();
     }
 
+    /// The commands that take over or close what `holder` is kept for: the
+    /// item's identity when there is one, `<identity>` when there are more.
+    /// `None` with no orphaned item.
+    pub fn settle_commands(&self, holder: &str) -> Option<(String, String)> {
+        let identity = match self.orphaned.as_slice() {
+            [] => return None,
+            [one] => shown(&one.identity),
+            _ => "<identity>".to_string(),
+        };
+        Some(settle_commands(&identity, &shown(holder)))
+    }
+
     /// Why the session is kept, as a clause that follows its name.
     pub fn text(&self) -> String {
         let mut each = Vec::new();
@@ -257,23 +274,34 @@ impl HeldCopies {
         each.join("; ")
     }
 
-    /// What ends it, as a clause that follows `until`.
-    pub fn until(&self) -> String {
+    /// What lets `holder` go, as a clause that follows `until`.
+    pub fn until(&self, holder: &str) -> String {
         let mut each = Vec::new();
-        if !self.orphaned.is_empty() {
-            each.push(
-                "each is taken over with koto decisions inherit or closed with koto decisions \
-                 dismiss",
-            );
+        if let Some((inherit, dismiss)) = self.settle_commands(holder) {
+            each.push(format!(
+                "each is taken over with {inherit} or closed with {dismiss}"
+            ));
         }
         if self.owed.keeps() {
-            each.push("koto session ensure has delivered what it owes");
+            each.push("koto session ensure has delivered what it owes".to_string());
         }
         if each.is_empty() {
-            each.push("they can be read");
+            each.push("they can be read".to_string());
         }
         each.join(" and ")
     }
+}
+
+/// The commands that take item `identity` over in `session`, or close it
+/// there.
+pub(crate) fn settle_commands(identity: &str, session: &str) -> (String, String) {
+    (
+        format!("koto decisions inherit {identity} --in {session}"),
+        format!(
+            "koto decisions dismiss {identity} --in {session} --disposition \
+             <obsolete|duplicate|answered_elsewhere|invalid> --reason <text>"
+        ),
+    )
 }
 
 /// `holds the only copy of open question <identity> from removed child
@@ -449,6 +477,7 @@ impl OrphanedCopies {
         // inherit or dismissal of what it holds is recorded once the holder
         // has stopped. Read only when an item is left to ask about.
         let mut responsible: Option<Vec<Entry>> = None;
+        let mut settlers = Settlers::default();
         for item in copies.open {
             match self.children.exists(&self.host, bucket, &item.source) {
                 Ok(true) => continue,
@@ -460,7 +489,9 @@ impl OrphanedCopies {
             }
             let entries =
                 responsible.get_or_insert_with(|| responsible_entries(&self.host, holder));
-            if disposed(entries, &item.identity) {
+            if disposed(entries, &item.identity)
+                || settlers.settled(&self.host, &item, &mut |s| read_session(&self.host, s))
+            {
                 continue;
             }
             out.orphaned.push(Orphaned {

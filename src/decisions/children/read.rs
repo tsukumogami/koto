@@ -999,6 +999,54 @@ pub fn find_copy(backend: &Backend, receiver: &str, identity: &str) -> Result<It
     }
 }
 
+/// Whether the session at `holder` holds an accepted copy of the record
+/// whose identity is `identity`. `Err` when its area can't be listed, or
+/// when a copy of that record is there and can't be read to tell: unlike
+/// the listing, which calls a copy with neither a readable body nor a
+/// pointer unlinked, this never takes one for absent.
+pub(crate) fn holds_copy(
+    backend: &Backend,
+    holder: &Place,
+    identity: &str,
+) -> Result<bool, String> {
+    let source = source_at(backend, holder)?;
+    let judge = Judge::new(source.as_ref());
+    let mut unknown = None;
+    for key in source.list()? {
+        let Some(key) = CopyKey::parse(&key)
+            .ok()
+            .filter(|k| k.identity() == identity)
+        else {
+            continue;
+        };
+        let verdict = match source.get_copy(&key) {
+            Ok(Some(bytes)) => parse_copy(&key, &bytes).and_then(|parsed| {
+                // A body that parsed and that no pointer or link vouches
+                // for is no copy of this session's.
+                match judge.vouched(&key.child_prefix, &key.child, &parsed.holder.session_id) {
+                    Ok(_) => Ok(true),
+                    Err(Refusal::Unlinked(_)) => Ok(false),
+                    Err(refusal) => Err(refusal),
+                }
+            }),
+            Ok(None) => Err(Refusal::Unreadable(reasons::COPY_GONE.to_string())),
+            Err(e) => Err(Refusal::Unread(e)),
+        };
+        match verdict {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(refusal) => {
+                let why = match refusal {
+                    Refusal::Invalid(why) => why.to_string(),
+                    Refusal::Unlinked(why) | Refusal::Unread(why) | Refusal::Unreadable(why) => why,
+                };
+                unknown.get_or_insert(format!("copy {}: {why}", key.key()));
+            }
+        }
+    }
+    unknown.map_or(Ok(false), Err)
+}
+
 /// The reads a copied record is judged by: an index of the copy's record
 /// and the decider's aimed entries it carries, beside `receiver`'s own
 /// entries, and the copy host (the decider's place on the tree as its
@@ -1037,7 +1085,7 @@ pub fn copy_reads<'a>(backend: &'a Backend, receiver: &str, copy: &Accepted) -> 
             inner: backend,
             copied: BTreeSet::from([holder.clone()]),
             copied_ids: BTreeSet::from([bundle.decider.session_id.clone()]),
-            trees: BTreeMap::from([(holder, tree_of(bundle))]),
+            trees: BTreeMap::from([(holder, tree_of(bundle, receiver))]),
         },
     }
 }
@@ -1094,9 +1142,12 @@ impl QuestionHost for CopyHost<'_> {
     }
 }
 
-/// The decider's place on the tree as `bundle` records it.
-fn tree_of(bundle: &Bundle) -> RaiserTree {
-    let above: Vec<String> = bundle
+/// The decider's place on the tree as `bundle` records it, with `receiver`,
+/// the session whose accepted copy it is, above it. A copy is accepted only
+/// in a session that was responsible for the child, and one moved aside
+/// since has a name the recorded chain doesn't know.
+fn tree_of(bundle: &Bundle, receiver: &str) -> RaiserTree {
+    let mut above: Vec<String> = bundle
         .decider
         .owner_chain
         .iter()
@@ -1106,6 +1157,9 @@ fn tree_of(bundle: &Bundle) -> RaiserTree {
         .last()
         .cloned()
         .unwrap_or_else(|| bundle.position.name.clone())];
+    if !above.iter().any(|a| a == receiver) {
+        above.push(receiver.to_string());
+    }
     RaiserTree {
         position: bundle.position.name.clone(),
         above,
@@ -1146,7 +1200,7 @@ fn judge(items: &mut [Item], standing: &Standing<'_>) {
         copied_ids.insert(bundle.decider.session_id.clone());
         trees
             .entry(holder.clone())
-            .or_insert_with(|| tree_of(bundle));
+            .or_insert_with(|| tree_of(bundle, &standing.receiver));
         let mut bodies = vec![item.copy.record.clone()];
         bodies.extend(aimed_of(bundle));
         for body in bodies {

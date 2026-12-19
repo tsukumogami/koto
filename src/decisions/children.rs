@@ -65,6 +65,7 @@ use crate::session::{Backend, SessionBackend};
 pub mod orphaned;
 pub mod owed;
 pub mod read;
+pub(crate) mod settlers;
 pub mod spool;
 pub(crate) mod unchecked;
 pub(crate) mod whereabouts;

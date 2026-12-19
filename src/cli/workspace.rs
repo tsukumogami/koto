@@ -1480,7 +1480,7 @@ fn question_kept_child(backend: &dyn SessionBackend, child: &str) -> Option<Kept
             let detail = format!(
                 "kept: it {}; it is kept until {}",
                 held.text(),
-                held.until()
+                held.until(child)
             );
             (RetentionReason::for_copies(&held), detail)
         }

@@ -227,6 +227,66 @@ fn orphaned_open_asks_about_the_carrier_of_a_carried_copy() {
     assert_eq!(held.orphaned[0].child, "mid");
 }
 
+/// `parent` is responsible for the removed child going by the copy's owner
+/// chain, and `moved` holds the copy: `parent`'s dismissal releases it for
+/// as long as `parent` is there. A carried copy is judged by the session
+/// that raised the item, as the verbs judge it, not by its carrier.
+#[test]
+fn orphaned_open_leaves_out_what_the_childs_responsible_session_dismissed() {
+    for carried in [false, true] {
+        let (host, parent_ctx) = parent();
+        host.anchor("moved");
+        let ctx = host.local().ctx_path("moved");
+        if carried {
+            let mut bundle = bundle_of("child", &question(ID, "q1"));
+            bundle.decider.owner_chain = vec![holder(CP, "parent", "s-parent")];
+            let envelope = Envelope::wrap(
+                &bundle.to_bytes().unwrap(),
+                holder(CP, "mid", "s-mid"),
+                pointer_body("s-x"),
+            )
+            .unwrap();
+            put(
+                &ctx,
+                &format!("{AREA}/{CP}/mid/s-mid/{CARRIED}/{DEC_SID}/{ID}"),
+                &envelope.to_bytes().unwrap(),
+            );
+            put(
+                &ctx,
+                &format!("{DISPATCHED_AREA}/{CP}/mid"),
+                &pointer_bytes("s-mid"),
+            );
+        } else {
+            plant_copy(&ctx, "child", ID);
+        }
+        assert!(held(&host.backend, "moved").keeps(), "carried={carried}");
+
+        dismiss(&host, &parent_ctx, ID);
+        let after = held(&host.backend, "moved");
+        assert_eq!(after, HeldCopies::EMPTY, "carried={carried}");
+
+        host.local().cleanup("parent").unwrap();
+        assert!(
+            held(&host.backend, "moved").keeps(),
+            "nobody has decided any more, carried={carried}"
+        );
+    }
+}
+
+#[test]
+fn what_lets_a_holder_go_names_commands_that_run_in_it() {
+    let (host, ctx) = parent();
+    let identity = plant_copy(&ctx, "child", ID);
+    let until = held(&host.backend, "parent").until("parent");
+    for verb in ["inherit", "dismiss"] {
+        let command = format!("koto decisions {verb} {identity} --in parent");
+        assert!(until.contains(&command), "{until}");
+    }
+    plant_copy(&ctx, "child", "000000000002");
+    let until = held(&host.backend, "parent").until("parent");
+    assert!(until.contains("inherit <identity> --in parent"), "{until}");
+}
+
 #[test]
 fn orphaned_open_a_copy_that_cant_be_read_keeps_the_holder_and_says_why() {
     let (host, ctx) = parent();

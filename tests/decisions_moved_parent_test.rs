@@ -317,12 +317,16 @@ fn a_moved_parent_inherits_and_is_kept_for_the_inherited_item() {
         host.remove("cpw");
         let out = host.settled("inherit", &question, "cp_r1", &[]).json();
         host.kept("cp_r1");
-        let own = out["id"].as_str().unwrap_or_else(|| panic!("no id: {out}"));
+        let own = out["item"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no id: {out}"));
         host.ok(&[
             "decisions",
             "moot",
             "cp_r1",
             own,
+            "--in",
+            "cp_r1",
             "--reason",
             "settled here",
             "--by",
@@ -401,9 +405,65 @@ fn a_session_without_a_copy_is_still_refused() {
         host.init("other", &[]);
         host.remove("cpw");
         for verb in ["dismiss", "inherit"] {
-            host.refused(verb, &question, "other", &[], "nor does");
+            host.refused(verb, &question, "other", &[], "'other' holds no copy");
         }
     });
+}
+
+#[test]
+fn a_moved_parent_cant_settle_one_item_twice() {
+    each_case(|host, anchored| {
+        let question = moved_parent(host, anchored);
+        host.remove("cpw");
+        host.settled("dismiss", &question, "cp_r1", &[]);
+        host.refused("inherit", &question, "cp_r1", &[], "already closed");
+    });
+}
+
+/// The replacement's copy is there and can't be read, so koto can't tell
+/// whether the replacement decides.
+#[test]
+fn a_replacement_whose_copy_cant_be_read_settles_nothing() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = Host::new(&s3, "machine-a", false);
+    let question = moved_parent(&host, true);
+    let ws = host.home.ws.to_str().unwrap().to_string();
+    host.run(&["session", "ensure", &ws]);
+    host.raise("cpw", "q2");
+    host.remove("cpw");
+    let (sid, id) = question.split_once('/').unwrap();
+    let copy = host
+        .contents()
+        .into_keys()
+        .find(|f| f.contains("/cp/ctx/koto/children/") && f.ends_with(&format!("{sid}/{id}")))
+        .expect("cp has a copy");
+    std::fs::write(&copy, b"not a copy").unwrap();
+    for extra in [&[][..], &["--owner-ended"][..]] {
+        host.refused(
+            "dismiss",
+            &question,
+            "cp_r1",
+            extra,
+            "can't tell whether it holds",
+        );
+    }
+}
+
+/// A later session that took the removed child's name, under another
+/// parent, doesn't change who decides for the child.
+#[test]
+fn a_later_session_of_the_childs_name_decides_nothing() {
+    for cloud in [false, true] {
+        let s3 = FakeS3::start(BUCKET);
+        let host = Host::new(&s3, "machine-a", cloud);
+        let question = moved_parent(&host, false);
+        host.remove("cpw");
+        host.init("other", &[]);
+        host.init("cpw", &["--dispatched-by", "other"]);
+        host.refused("dismiss", &question, "other", &[], "'other' holds no copy");
+        host.settled("dismiss", &question, "cp_r1", &[]);
+        assert_ok(&host.cleanup("cp_r1"), "cleanup once dismissed");
+    }
 }
 
 #[test]
@@ -495,15 +555,15 @@ fn a_dismissal_before_the_move_still_counts_after_it() {
     });
 }
 
-/// The new session's decisions have the same ids as the moved one's, so
-/// settling one must leave the other alone.
+/// A session's own open question keeps it under its name, so a moved
+/// session never holds one of its own.
 #[test]
-fn a_moved_sessions_own_open_question_still_keeps_it() {
+fn a_session_with_its_own_open_question_isnt_moved_aside() {
     for cloud in [false, true] {
         let s3 = FakeS3::start(BUCKET);
         let host = Host::new(&s3, "machine-a", cloud);
         host.init("cp", &[]);
-        let old = host.raise_need("cp");
+        host.raise_need("cp");
         host.finish("cp");
         let template = host.home.ws.join("work.md");
         let moved = host.run(&[
@@ -513,26 +573,9 @@ fn a_moved_sessions_own_open_question_still_keeps_it() {
             template.to_str().unwrap(),
             "--replace-terminal",
         ]);
-        if moved.code != Some(0) {
-            // Kept even from being moved aside.
-            let text = format!("{}{}", moved.stdout, moved.stderr);
-            assert!(text.contains("holds_question"), "cloud={cloud} {text}");
-            continue;
-        }
-        let new = host.raise_need("cp");
-        assert_eq!(old.rsplit('/').next(), new.rsplit('/').next());
-        let id = new.rsplit('/').next().unwrap();
-        host.ok(&[
-            "decisions",
-            "moot",
-            "cp",
-            id,
-            "--reason",
-            "settled",
-            "--by",
-            "session",
-        ]);
-        host.kept("cp_r1");
+        let text = format!("{}{}", moved.stdout, moved.stderr);
+        assert_ne!(moved.code, Some(0), "cloud={cloud} {text}");
+        assert!(text.contains("holds_question"), "cloud={cloud} {text}");
     }
 }
 

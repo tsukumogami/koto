@@ -26,8 +26,8 @@ use super::decisions::{refuse, require_session};
 use super::decisions_lifecycle::WriterArgs;
 use crate::decisions::body::{self, DecisionBody, Recipient, Target};
 use crate::decisions::children::read as copies;
+use crate::decisions::children::settlers::responsible_for_copied;
 use crate::decisions::children::whereabouts::{self, PushedRun};
-use crate::decisions::children::Holder;
 use crate::decisions::decider::{self, Flags, Observed};
 use crate::decisions::read::Entry;
 use crate::decisions::route::{self, Place, Responsible, StoreReads, TreeReads};
@@ -799,40 +799,12 @@ fn same_act(own: &[Entry], act: &Act, sid: &str, did: &str, identity: &str) -> O
     }
 }
 
-/// The tree reads with a gone child's recorded owner chain, read from its
-/// copy, in place of the one its store no longer holds.
-struct GoneReads<'a> {
-    inner: StoreReads<'a>,
-    child: Place,
-    chain: Vec<Holder>,
-}
-
-impl TreeReads for GoneReads<'_> {
-    fn read(&self, place: &Place) -> Result<Option<route::Seen>, String> {
-        self.inner.read(place)
-    }
-    fn successors(&self, place: &Place) -> Result<Vec<Place>, String> {
-        self.inner.successors(place)
-    }
-    fn locate(&self, name: &str, near: &[Place]) -> Result<Option<Place>, String> {
-        self.inner.locate(name, near)
-    }
-    fn superseded(&self, place: &Place) -> Result<Vec<Place>, String> {
-        self.inner.superseded(place)
-    }
-    fn owner_chain(&self, child: &Place) -> Result<Vec<Holder>, String> {
-        if child.name == self.child.name {
-            return Ok(self.chain.clone());
-        }
-        self.inner.owner_chain(child)
-    }
-    fn chain_place(&self, entry: &Holder) -> Place {
-        self.inner.chain_place(entry)
-    }
-}
-
-/// Check 3: the recorder is the session responsible for the child, or a
-/// confirmed successor of it. Returns the responsible session's name.
+/// Check 3: the recorder may decide for the child. The session responsible
+/// for it may, or a confirmed successor of that one. Once the child is gone,
+/// so may any other session holding an accepted copy ([`locate`] found the
+/// recorder's), as a session moved aside by `--replace-terminal` does, while
+/// the responsible session holds none or none is reachable. Returns the
+/// responsible session's name, the recorder's when none is reachable.
 fn check_responsible(
     backend: &Backend,
     source: &Source,
@@ -841,59 +813,55 @@ fn check_responsible(
     identity: &str,
     command: &str,
 ) -> String {
+    let no = |why: String| -> ! { refuse(command, &DecisionError::invalid("in", why)) };
     let store_reads = StoreReads::new(backend);
-    let child_place = store_reads.local_place(child);
     let me = store_reads.local_place(recorder);
     let stands_in = store_reads.superseded(&me).unwrap_or_default();
-    let answer = match source {
-        Source::Live(_) => route::responsible_for(&store_reads, &child_place),
-        Source::Copy { item, .. } => {
-            let reads = GoneReads {
-                inner: StoreReads::new(backend),
-                child: child_place.clone(),
-                chain: item.copy.bundle.decider.owner_chain.clone(),
-            };
-            route::responsible_for(&reads, &child_place)
-        }
+    let (answer, gone) = match source {
+        Source::Live(_) => (
+            route::responsible_for(&store_reads, &store_reads.local_place(child)),
+            false,
+        ),
+        Source::Copy { item, child: at } => (
+            responsible_for_copied(backend, &item.copy.bundle.decider, at.as_ref()),
+            at.is_none(),
+        ),
     };
     match answer {
         Ok(Responsible::Reached(p)) => {
             if p.name == recorder || stands_in.iter().any(|s| s.name == p.name) {
-                p.name
-            } else {
-                refuse(
-                    command,
-                    &DecisionError::invalid(
-                        "in",
-                        format!(
-                            "'{}' is responsible for {identity}'s session '{child}', not \
-                             '{recorder}'; nothing was written",
-                            p.name
-                        ),
-                    ),
-                )
+                return p.name;
+            }
+            if !gone {
+                no(format!(
+                    "'{}' is responsible for {identity}'s session '{child}', not '{recorder}'; \
+                     nothing was written",
+                    p.name
+                ))
+            }
+            match copies::holds_copy(backend, &p, identity) {
+                Ok(false) => p.name,
+                Ok(true) => no(format!(
+                    "'{}' also holds a copy of {identity} and is responsible for its removed \
+                     session '{child}', so it decides, not '{recorder}': pass --in {}; nothing \
+                     was written",
+                    p.name, p.name
+                )),
+                Err(e) => no(format!(
+                    "'{}' is responsible for {identity}'s removed session '{child}', and koto \
+                     can't tell whether it holds a copy: {e}; nothing was written",
+                    p.name
+                )),
             }
         }
-        Ok(Responsible::Unreached { .. }) => refuse(
-            command,
-            &DecisionError::invalid(
-                "in",
-                format!(
-                    "no reachable session is responsible for {identity}'s session '{child}', so \
-                     '{recorder}' can't act for it; nothing was written"
-                ),
-            ),
-        ),
-        Err(e) => refuse(
-            command,
-            &DecisionError::invalid(
-                "in",
-                format!(
-                    "the session responsible for '{child}' can't be read ({e}); nothing was \
-                     written"
-                ),
-            ),
-        ),
+        Ok(Responsible::Unreached { .. }) if gone => recorder.to_string(),
+        Ok(Responsible::Unreached { .. }) => no(format!(
+            "no reachable session is responsible for {identity}'s session '{child}', so \
+             '{recorder}' can't act for it; nothing was written"
+        )),
+        Err(e) => no(format!(
+            "the session responsible for '{child}' can't be read ({e}); nothing was written"
+        )),
     }
 }
 
