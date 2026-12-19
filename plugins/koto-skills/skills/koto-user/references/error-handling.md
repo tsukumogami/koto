@@ -221,12 +221,13 @@ The remedy is the same: continue in the session `newest` names.
 `koto session replace` prints every refusal on stdout as `{"error":{"code","message","sealed","stage",...},"command":"session replace"}` and writes nothing a later run depends on. Branch on `code`:
 
 - `replace_not_alone` (exit 2): `ties` lists every tie, each `{kind, session?, detail}`. Settle them and run the replace again; never remove a tied session to get past it.
-- `replace_source_sealed` (exit 2): already replaced; continue in `successor`. `replace_source_superseded` (exit 2): superseded with `koto init --supersede`; continue in `successor`. `replace_source_migrated` (exit 2): imported elsewhere, or an import is half done.
-- `stale_state` (exit 2): `--expect-state` didn't match. `replace_name_taken` (exit 2): the `--as` name is in use. `replace_source_is_anchor` (exit 2): anchors aren't replaced.
+- `replace_source_sealed` (exit 2): already replaced; continue in `successor`. `replace_source_superseded` (exit 2): superseded with `koto init --supersede`; continue in `successor`. `replace_source_migrated` (exit 2): imported elsewhere, or an import is half done (`import: "unfinished"` under the cloud backend); an import that landed after the seal also ends here, with the seal withdrawn and the successor deleted, so continue in the imported copy.
+- `stale_state` (exit 2): `--expect-state` didn't match. `replace_name_taken` (exit 2): the `--as` name is in use, or another replace holds its claim in the bucket. `replace_source_is_anchor` (exit 2): anchors aren't replaced.
 - `session_busy` (exit 1): something held the session past `--wait`; nothing was sealed. Run it again.
 - `replace_unreadable` (exit 3): a part doesn't match what the log says, such as a key file edited or deleted behind koto's back; the message names it. Tell the user; don't repair the file yourself.
 - `persistence_error` (exit 3): with `sealed: true`, run the same `koto session replace` again and it finishes (`resumed: true`).
-- `replace_unsupported` (exit 2): the cloud backend, `--from` or `--trust-template` in this build.
+- `replace_unsupported` (exit 2): `--from` or `--trust-template` under the local backend, or a bucket without conditional writes.
+- `replace_floor_unmet` (exit 2, cloud backend): the bucket's version floor is missing or below the release whose readers honour a replace, so nothing was sealed. The attempt is kept: once someone with authority over the bucket raises the floor (`koto session floor raise`), run `next`. Don't raise the floor yourself unless you were told to.
 
 ## session_unlocated
 

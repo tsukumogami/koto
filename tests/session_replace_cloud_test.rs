@@ -1,0 +1,1206 @@
+//! `koto session replace` under the cloud backend
+//! (DESIGN-session-replace.md, Decisions 1 to 4), through the real binary
+//! against an in-process stand-in bucket (`support/fake_s3.rs`): every part
+//! read from the bucket, the successor placed at its synthetic prefix with
+//! its log pending, the seal one If-Match PUT on the log the run read, the
+//! packs marker, the late records, the import check after the seal, the
+//! release, and a re-run that finishes an interrupted attempt.
+//!
+//! Each test runs up to two hosts over one bucket: a scratch `HOME`,
+//! `KOTO_HOME`, `KOTO_WORKFLOWS_DIR` and cache per host, so each has its own
+//! store and its own machine id, and two workspace directories, W1 and W2,
+//! so each has its own bucket prefix. Every inherited `KOTO_*` variable is
+//! removed from each command before the cloud backend is set on the
+//! stand-in, so no command reaches any other bucket or store.
+//!
+//! The floor a replace needs is the first release that reads one, which a
+//! development build is below; every command here sets the debug-only
+//! `KOTO_TEST_REPLACE_FLOOR` to a low release, and the bucket holds that
+//! floor, backdated so it is in effect.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use fake_s3::FakeS3;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const TEMPLATE: &str = r#"---
+name: replace-cloud
+version: "1.0"
+initial_state: start
+states:
+  start:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: ["yes"]
+    transitions:
+      - target: middle
+        when:
+          go: "yes"
+  middle:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: ["yes"]
+    transitions:
+      - target: done
+        when:
+          go: "yes"
+  done:
+    terminal: true
+---
+
+## start
+
+Start.
+
+## middle
+
+Middle.
+
+## done
+
+Done.
+"#;
+
+const BUCKET: &str = "koto-replace-cloud";
+
+/// The floor every test's bucket holds, and the release the replaces here
+/// are told they need.
+const FLOOR_KEY: &str = "koto-floor.v1.0.1.0";
+const FLOOR: &str = "0.1.0";
+
+struct Hosts {
+    _tmp: TempDir,
+    s3: FakeS3,
+    root: PathBuf,
+    w1: PathBuf,
+    w2: PathBuf,
+    template: PathBuf,
+}
+
+impl Hosts {
+    fn new() -> Self {
+        let hosts = Self::without_floor();
+        hosts.floor_in_effect(FLOOR_KEY);
+        hosts
+    }
+
+    fn without_floor() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let w1 = root.join("w1");
+        let w2 = root.join("w2");
+        for d in [&w1, &w2] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for host in 1..=2 {
+            for d in ["home", "koto-home", "cache", "workflows"] {
+                std::fs::create_dir_all(root.join(format!("{d}{host}"))).unwrap();
+            }
+            // Each host its own machine id: koto takes it from the hostname
+            // when its config has none, and both run on this one.
+            std::fs::write(
+                root.join(format!("koto-home{host}/config.toml")),
+                format!("[session]\nbackend = \"cloud\"\n\n[machine]\nid = \"host{host}000\"\n"),
+            )
+            .unwrap();
+        }
+        let template = root.join("work.md");
+        std::fs::write(&template, TEMPLATE).unwrap();
+        let hosts = Hosts {
+            _tmp: tmp,
+            s3: FakeS3::start(BUCKET),
+            root,
+            w1,
+            w2,
+            template,
+        };
+        hosts.assert_scratch_store();
+        hosts
+    }
+
+    /// Put a floor key in the bucket, raised long enough ago to be in effect.
+    fn floor_in_effect(&self, key: &str) {
+        self.s3.put(key, b"{}");
+        self.s3
+            .set_last_modified(key, SystemTime::now() - Duration::from_secs(3600));
+    }
+
+    /// koto resolves each host's root and workflows folder to scratch
+    /// directories inside this test's temporary directory.
+    fn assert_scratch_store(&self) {
+        for host in 1..=2 {
+            let out = self
+                .cmd(host, &self.w1)
+                .args(["session", "dir"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let resolved = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+            assert_eq!(resolved, self.root.join(format!("koto-home{host}")));
+            assert!(self.workflows(host).starts_with(&self.root));
+        }
+    }
+
+    fn workflows(&self, host: u8) -> PathBuf {
+        self.root.join(format!("workflows{host}"))
+    }
+
+    fn sessions(&self, host: u8) -> PathBuf {
+        self.root.join(format!("koto-home{host}")).join("sessions")
+    }
+
+    fn cmd(&self, host: u8, dir: &Path) -> assert_cmd::Command {
+        let mut cmd = koto_command::koto();
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("KOTO_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.current_dir(dir)
+            .env("HOME", self.root.join(format!("home{host}")))
+            .env("KOTO_HOME", self.root.join(format!("koto-home{host}")))
+            .env("KOTO_WORKFLOWS_DIR", self.workflows(host))
+            .env("XDG_CACHE_HOME", self.root.join(format!("cache{host}")))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env("KOTO_SESSION_BACKEND", "cloud")
+            .env("KOTO_SESSION_CLOUD_ENDPOINT", self.s3.endpoint())
+            .env("KOTO_SESSION_CLOUD_BUCKET", BUCKET)
+            .env("KOTO_SESSION_CLOUD_REGION", "us-east-1")
+            .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
+            .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key")
+            .env("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key")
+            .env("KOTO_TEST_REPLACE_FLOOR", FLOOR)
+            .timeout(Duration::from_secs(120));
+        cmd
+    }
+
+    fn std_cmd(&self, host: u8, dir: &Path) -> std::process::Command {
+        let mut cmd = koto_command::koto_std();
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("KOTO_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.current_dir(dir)
+            .env("HOME", self.root.join(format!("home{host}")))
+            .env("KOTO_HOME", self.root.join(format!("koto-home{host}")))
+            .env("KOTO_WORKFLOWS_DIR", self.workflows(host))
+            .env("XDG_CACHE_HOME", self.root.join(format!("cache{host}")))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env("KOTO_SESSION_BACKEND", "cloud")
+            .env("KOTO_SESSION_CLOUD_ENDPOINT", self.s3.endpoint())
+            .env("KOTO_SESSION_CLOUD_BUCKET", BUCKET)
+            .env("KOTO_SESSION_CLOUD_REGION", "us-east-1")
+            .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
+            .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key")
+            .env("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key")
+            .env("KOTO_TEST_REPLACE_FLOOR", FLOOR);
+        cmd
+    }
+
+    fn run(&self, host: u8, dir: &Path, args: &[&str]) -> std::process::Output {
+        self.cmd(host, dir).args(args).output().unwrap()
+    }
+
+    fn ok(&self, host: u8, dir: &Path, args: &[&str]) -> std::process::Output {
+        let out = self.run(host, dir, args);
+        assert!(
+            out.status.success(),
+            "host {host}: koto {args:?}: {}",
+            text(&out)
+        );
+        out
+    }
+
+    fn json(&self, host: u8, dir: &Path, args: &[&str]) -> Value {
+        parse(&self.ok(host, dir, args))
+    }
+
+    fn init(&self, name: &str) {
+        self.ok(
+            1,
+            &self.w1,
+            &["init", name, "--template", self.template.to_str().unwrap()],
+        );
+    }
+
+    fn advance(&self, host: u8, name: &str) {
+        self.ok(
+            host,
+            &self.w1,
+            &[
+                "next",
+                name,
+                "--no-cleanup",
+                "--with-data",
+                r#"{"go":"yes"}"#,
+            ],
+        );
+    }
+
+    fn add(&self, name: &str, key: &str, value: &str) {
+        let out = self
+            .cmd(1, &self.w1)
+            .args(["context", "add", name, key])
+            .write_stdin(value.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    }
+
+    fn get(&self, host: u8, name: &str, key: &str) -> String {
+        String::from_utf8(
+            self.ok(host, &self.w1, &["context", "get", name, key])
+                .stdout,
+        )
+        .unwrap()
+    }
+
+    fn state(&self, host: u8, name: &str) -> String {
+        self.json(host, &self.w1, &["status", name])["current_state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Record a session-decided judgment in `name`; returns its id.
+    fn judgment(&self, name: &str, what: &str) -> String {
+        let v = self.json(
+            1,
+            &self.w1,
+            &[
+                "decisions",
+                "record",
+                name,
+                "--kind",
+                "judgment",
+                "--outcome",
+                "settled",
+                "--subject",
+                &format!("what={what}"),
+                "--by",
+                "session",
+                "--reason",
+                "r",
+            ],
+        );
+        v["decision"]["id"].as_str().unwrap().to_string()
+    }
+
+    fn listed(&self, host: u8, name: &str) -> Vec<Value> {
+        let v = self.json(
+            host,
+            &self.w1,
+            &["decisions", "list", name, "--format", "v1"],
+        );
+        v["decisions"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn replace_in(&self, host: u8, dir: &Path, args: &[&str]) -> std::process::Output {
+        let mut all = vec!["session", "replace"];
+        all.extend_from_slice(args);
+        self.run(host, dir, &all)
+    }
+
+    fn replace(&self, args: &[&str]) -> std::process::Output {
+        self.replace_in(1, &self.w1, args)
+    }
+
+    fn replaced(&self, args: &[&str]) -> Value {
+        let out = self.replace(args);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        parse(&out)
+    }
+
+    fn p(&self) -> String {
+        prefix_of(&self.w1)
+    }
+
+    /// The bucket key of `name`'s log at `prefix`.
+    fn log_key(prefix: &str, name: &str) -> String {
+        format!("{prefix}/{name}/koto-{name}.state.jsonl")
+    }
+
+    fn lines(&self, key: &str) -> Vec<Value> {
+        let bytes = self.s3.object(key).unwrap_or_else(|| panic!("no {key}"));
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn header_at(&self, key: &str) -> Value {
+        self.lines(key).remove(0)
+    }
+
+    fn id(&self, name: &str) -> String {
+        self.header_at(&Self::log_key(&self.p(), name))["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The `session_superseded` events in the bucket's copy of N.
+    fn fences(&self, name: &str) -> Vec<Value> {
+        self.lines(&Self::log_key(&self.p(), name))
+            .into_iter()
+            .skip(1)
+            .filter(|e| e["type"] == "session_superseded")
+            .collect()
+    }
+
+    /// The attempt records under N's prefix.
+    fn records(&self, name: &str) -> Vec<String> {
+        self.s3.keys_under(&format!("{}/{name}/replace/", self.p()))
+    }
+
+    /// Every object key in the bucket, the floor left out.
+    fn writes(&self) -> Vec<String> {
+        let mut keys = self.s3.keys();
+        keys.retain(|k| !k.starts_with("koto-floor."));
+        keys.sort();
+        keys
+    }
+
+    /// The bytes of every object in the bucket, for a nothing-written
+    /// comparison.
+    fn bucket(&self) -> Vec<(String, Vec<u8>)> {
+        self.writes()
+            .into_iter()
+            .map(|k| {
+                let b = self.s3.object(&k).unwrap_or_default();
+                (k, b)
+            })
+            .collect()
+    }
+
+    /// A half-finished `n` in W1 on host 1: one transition, one key, one
+    /// decision. Returns (its id, the decision's id).
+    fn source(&self) -> (String, String) {
+        self.init("n");
+        self.advance(1, "n");
+        self.add("n", "notes/a", "alpha");
+        let d = self.judgment("n", "first");
+        (self.id("n"), d)
+    }
+}
+
+fn prefix_of(dir: &Path) -> String {
+    let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+    hex::encode(digest)[..16].to_string()
+}
+
+fn synthetic(sid: &str) -> String {
+    hex::encode(Sha256::digest(sid.as_bytes()))[..16].to_string()
+}
+
+fn text(out: &std::process::Output) -> String {
+    format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn parse(out: &std::process::Output) -> Value {
+    if let Ok(v) = serde_json::from_slice(&out.stdout) {
+        return v;
+    }
+    let t = String::from_utf8_lossy(&out.stdout);
+    t.lines()
+        .last()
+        .and_then(|l| l.find('{').and_then(|i| serde_json::from_str(&l[i..]).ok()))
+        .unwrap_or_else(|| panic!("no JSON: {}", text(out)))
+}
+
+fn refusal(out: &std::process::Output, code: &str, exit: i32) -> Value {
+    assert_eq!(out.status.code(), Some(exit), "{}", text(out));
+    let v = parse(out);
+    assert_eq!(v["error"]["code"], code, "{v:#}");
+    v
+}
+
+/// Wait for `file` to appear (a pause point reached), up to 60 seconds.
+fn wait_for(file: &Path) {
+    let started = Instant::now();
+    while !file.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{file:?} never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_replace_places_the_successor_at_its_own_prefix_seals_the_source_and_releases() {
+    let h = Hosts::new();
+    let (old_id, decision) = h.source();
+    let p = h.p();
+
+    let v = h.replaced(&["n"]);
+    assert_eq!(v["replaced"], true, "{v:#}");
+    let new_id = v["successor"]["id"].as_str().unwrap().to_string();
+    assert_ne!(new_id, old_id);
+    let pp = synthetic(&new_id);
+    assert_eq!(
+        v["successor"]["place"],
+        json!({"prefix": pp, "name": "n"}),
+        "{v:#}"
+    );
+    assert_eq!(v["source"]["id"], old_id.as_str(), "{v:#}");
+    assert_eq!(v["resumed"], false, "{v:#}");
+
+    // N sealed in the bucket.
+    let fences = h.fences("n");
+    assert_eq!(fences.len(), 1, "{fences:#?}");
+    let f = &fences[0]["payload"];
+    assert_eq!(f["replaced"], true, "{f:#}");
+    assert_eq!(f["by_session_id"], new_id.as_str(), "{f:#}");
+    assert_eq!(f["place"], json!({"prefix": pp, "name": "n"}), "{f:#}");
+    assert!(f["root"].is_object(), "{f:#}");
+    assert_eq!(f["attempt"], new_id.as_str(), "{f:#}");
+    assert!(
+        f["package"].as_str().unwrap().starts_with("sha256:"),
+        "{f:#}"
+    );
+    assert!(h
+        .s3
+        .object(&format!("{p}/n/ctx/koto/packs/replaced"))
+        .is_some());
+
+    // The successor at P', released, naming its root and the absorbed id.
+    let header = h.header_at(&Hosts::log_key(&pp, "n"));
+    assert_eq!(header["schema_version"], 1, "{header:#}");
+    assert_eq!(header["session_id"], new_id.as_str(), "{header:#}");
+    assert!(header["root"].is_object(), "{header:#}");
+    assert!(
+        header["absorbed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["session_id"] == old_id.as_str()),
+        "{header:#}"
+    );
+    assert!(
+        h.s3.keys()
+            .iter()
+            .any(|k| k.starts_with("koto-names/") && k.contains("/n/") && k.ends_with(&pp)),
+        "{:#?}",
+        h.s3.keys()
+    );
+    assert!(h.records("n").is_empty(), "{:?}", h.records("n"));
+
+    // The same host goes on from the same state with every key and decision.
+    assert_eq!(h.state(1, "n"), "middle");
+    assert_eq!(h.get(1, "n", "notes/a"), "alpha");
+    assert!(
+        h.listed(1, "n")
+            .iter()
+            .any(|e| e["id"] == decision.as_str() && e["status"] == "in-effect"),
+        "{:#?}",
+        h.listed(1, "n")
+    );
+    h.advance(1, "n");
+    assert_eq!(h.state(1, "n"), "done");
+    // The tick landed at P'.
+    assert!(h
+        .lines(&Hosts::log_key(&pp, "n"))
+        .iter()
+        .any(|e| e["type"] == "transitioned" && e["payload"]["to"] == "done"));
+}
+
+/// The successor id a run printed on stderr (`successor n <id> at ...`).
+fn successor_on_stderr(out: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&out.stderr);
+    err.lines()
+        .find_map(|l| {
+            let rest = l.strip_prefix("koto session replace: successor ")?;
+            Some(rest.split(' ').nth(1)?.to_string())
+        })
+        .unwrap_or_else(|| panic!("no successor line: {}", text(out)))
+}
+
+#[test]
+fn every_part_is_read_from_the_bucket_and_a_missing_or_changed_object_refuses() {
+    let h = Hosts::new();
+    h.source();
+    let p = h.p();
+    // This host's mirror says something else: the bucket's copy is the one
+    // carried.
+    let mirror = h.sessions(1).join("n/ctx/notes/a");
+    assert!(mirror.is_file(), "{mirror:?}");
+    std::fs::write(&mirror, "tampered").unwrap();
+    let key = format!("{p}/n/ctx/notes/a");
+
+    // A changed object refuses, naming the key; nothing sealed.
+    let good = h.s3.object(&key).unwrap();
+    h.s3.put(&key, b"changed in the bucket");
+    let out = h.replace(&["n"]);
+    let v = refusal(&out, "replace_unreadable", 3);
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("notes/a"),
+        "{v:#}"
+    );
+    assert!(h.fences("n").is_empty());
+
+    // A missing object refuses the same way.
+    h.s3.remove(&key);
+    let out = h.replace(&["n"]);
+    let v = refusal(&out, "replace_unreadable", 3);
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("notes/a"),
+        "{v:#}"
+    );
+    assert!(h.fences("n").is_empty());
+    assert!(h.records("n").is_empty(), "{:?}", h.records("n"));
+
+    // Put back, the replace carries the bucket's bytes, not the mirror's.
+    h.s3.put(&key, &good);
+    let v = h.replaced(&["n"]);
+    let pp = v["successor"]["place"]["prefix"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        h.s3.object(&format!("{pp}/n/ctx/notes/a")).unwrap(),
+        b"alpha".to_vec()
+    );
+    assert_eq!(h.get(1, "n", "notes/a"), "alpha");
+}
+
+#[test]
+fn the_first_write_is_the_attempt_record_and_a_kill_at_each_point_is_finished_by_a_rerun() {
+    for point in [
+        "after-record",
+        "during-copy",
+        "after-pending",
+        "after-seal",
+        "after-carry",
+    ] {
+        let h = Hosts::new();
+        let (old_id, _) = h.source();
+        let p = h.p();
+        let before = h.writes();
+        h.s3.clear_requests();
+        let out = h
+            .cmd(1, &h.w1)
+            .args(["session", "replace", "n"])
+            .env("KOTO_TEST_REPLACE_FAULT", point)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(86), "{point}: {}", text(&out));
+        let sid = successor_on_stderr(&out);
+        let pp = synthetic(&sid);
+
+        // The first write is the create-only record, naming the machine,
+        // the cut and the options.
+        let first =
+            h.s3.requests()
+                .into_iter()
+                .find(|r| r.method == "PUT" || r.method == "DELETE")
+                .unwrap();
+        assert_eq!(first.key, format!("{p}/n/replace/{sid}.json"), "{point}");
+        assert_eq!(first.if_none_match.as_deref(), Some("*"), "{point}");
+        let rec: Value = serde_json::from_slice(&h.s3.object(&first.key).unwrap()).unwrap();
+        for field in ["machine", "through_seq", "events_sha256", "options"] {
+            assert!(!rec[field].is_null(), "{point}: {field} in {rec:#}");
+        }
+        assert_eq!(rec["source_id"], old_id.as_str());
+        if point == "after-record" {
+            let mut now = h.writes();
+            now.retain(|k| !before.contains(k));
+            assert_eq!(now, vec![first.key.clone()], "{point}");
+        }
+
+        // The re-run on the same machine finishes the same attempt and
+        // writes only what was missing.
+        let placed: Vec<String> = h.s3.keys_under(&format!("{pp}/"));
+        h.s3.clear_requests();
+        let v = h.replaced(&["n"]);
+        assert_eq!(v["successor"]["id"], sid.as_str(), "{point}: {v:#}");
+        let sealed = matches!(point, "after-seal" | "after-carry");
+        assert_eq!(v["resumed"], sealed, "{point}: {v:#}");
+        let log = Hosts::log_key(&pp, "n");
+        for r in h.s3.requests().iter().filter(|r| r.method == "PUT") {
+            if r.key.starts_with(&format!("{pp}/")) && r.key != log {
+                assert!(!placed.contains(&r.key), "{point}: {} PUT again", r.key);
+            }
+        }
+        assert_eq!(h.fences("n").len(), 1, "{point}");
+        assert!(h.records("n").is_empty(), "{point}: {:?}", h.records("n"));
+        assert_eq!(h.header_at(&log)["schema_version"], 1, "{point}");
+        assert_eq!(h.state(1, "n"), "middle", "{point}");
+        assert_eq!(h.get(1, "n", "notes/a"), "alpha", "{point}");
+    }
+}
+
+#[test]
+fn a_lost_seal_answer_is_settled_from_the_log() {
+    let h = Hosts::new();
+    h.source();
+    let log = Hosts::log_key(&h.p(), "n");
+    h.s3.fail_after_storing(&log, 500);
+    let v = h.replaced(&["n"]);
+    h.s3.clear_faults();
+    assert_eq!(h.fences("n").len(), 1);
+    assert_eq!(
+        h.fences("n")[0]["payload"]["attempt"],
+        v["successor"]["id"],
+        "{v:#}"
+    );
+    assert_eq!(h.state(1, "n"), "middle");
+}
+
+#[test]
+fn an_event_after_the_cut_refuses_the_seal_and_deletes_the_attempt() {
+    let h = Hosts::new();
+    h.source();
+    let pause = h.root.join("seal.pause");
+    let child = h
+        .std_cmd(1, &h.w1)
+        .args(["session", "replace", "n"])
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("seal:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&pause);
+    h.add("n", "notes/b", "late");
+    std::fs::remove_file(&pause).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let v = refusal(&out, "session_busy", 1);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was sealed"),
+        "{v:#}"
+    );
+    let sid = successor_on_stderr(&out);
+    assert!(h.fences("n").is_empty());
+    assert!(h.s3.keys_under(&format!("{}/", synthetic(&sid))).is_empty());
+    assert!(h.records("n").is_empty());
+    // The source goes on as it was.
+    assert_eq!(h.get(1, "n", "notes/b"), "late");
+}
+
+#[test]
+fn a_bucket_without_conditional_writes_refuses_and_writes_nothing_unconditionally() {
+    let h = Hosts::new();
+    h.source();
+    let log = Hosts::log_key(&h.p(), "n");
+    let before = h.s3.object(&log).unwrap();
+    h.s3.fail("PUT", &log, 501);
+    h.s3.clear_requests();
+    let out = h.replace(&["n"]);
+    refusal(&out, "replace_unsupported", 2);
+    h.s3.clear_faults();
+    assert_eq!(h.s3.object(&log).unwrap(), before);
+    for r in
+        h.s3.requests()
+            .iter()
+            .filter(|r| r.method == "PUT" && r.key == log)
+    {
+        assert!(
+            r.if_match.is_some(),
+            "an unconditional PUT of the log: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn two_hosts_replacing_at_once_land_one_seal() {
+    // At the same cut the loser names the winner and exits 0.
+    let h = Hosts::new();
+    h.source();
+    h.ok(2, &h.w1, &["status", "n"]);
+    let pause = h.root.join("seal.pause");
+    let child = h
+        .std_cmd(1, &h.w1)
+        .args(["session", "replace", "n"])
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("seal:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&pause);
+    let out2 = h.replace_in(2, &h.w1, &["n"]);
+    assert_eq!(out2.status.code(), Some(0), "{}", text(&out2));
+    let winner = parse(&out2)["successor"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::remove_file(&pause).unwrap();
+    let out1 = child.wait_with_output().unwrap();
+    assert_eq!(out1.status.code(), Some(0), "{}", text(&out1));
+    let v = parse(&out1);
+    assert_eq!(
+        v["winner"]["id"],
+        winner.as_str(),
+        "{}\nhost 2: {}",
+        text(&out1),
+        text(&out2)
+    );
+    let loser = successor_on_stderr(&out1);
+    assert_ne!(loser, winner);
+    assert!(h
+        .s3
+        .keys_under(&format!("{}/", synthetic(&loser)))
+        .is_empty());
+    assert_eq!(h.fences("n").len(), 1);
+    assert!(h.records("n").is_empty(), "{:?}", h.records("n"));
+
+    // At different cuts the loser refuses, naming the successor.
+    let h = Hosts::new();
+    h.source();
+    h.ok(2, &h.w1, &["status", "n"]);
+    let child = h
+        .std_cmd(1, &h.w1)
+        .args(["session", "replace", "n"])
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("seal:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&pause);
+    let out = h
+        .cmd(2, &h.w1)
+        .args(["context", "add", "n", "notes/c"])
+        .write_stdin("host two")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let out2 = h.replace_in(2, &h.w1, &["n"]);
+    assert_eq!(out2.status.code(), Some(0), "{}", text(&out2));
+    let winner = parse(&out2)["successor"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::remove_file(&pause).unwrap();
+    let out1 = child.wait_with_output().unwrap();
+    let v = refusal(&out1, "replace_source_sealed", 2);
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains(&winner),
+        "{v:#}"
+    );
+    let loser = successor_on_stderr(&out1);
+    assert!(h
+        .s3
+        .keys_under(&format!("{}/", synthetic(&loser)))
+        .is_empty());
+    assert_eq!(h.fences("n").len(), 1);
+}
+
+#[test]
+fn replace_and_supersede_race_and_exactly_one_commits() {
+    // The supersede lands while the replace waits to seal.
+    let h = Hosts::new();
+    h.source();
+    let pause = h.root.join("seal.pause");
+    let child = h
+        .std_cmd(1, &h.w1)
+        .args(["session", "replace", "n"])
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("seal:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&pause);
+    let t = h.template.to_str().unwrap().to_string();
+    h.ok(
+        1,
+        &h.w2,
+        &[
+            "init",
+            "s",
+            "--template",
+            &t,
+            "--continues",
+            "n",
+            "--supersede",
+        ],
+    );
+    std::fs::remove_file(&pause).unwrap();
+    let out = child.wait_with_output().unwrap();
+    refusal(&out, "replace_source_superseded", 2);
+    let fences = h.fences("n");
+    assert_eq!(fences.len(), 1, "{fences:#?}");
+    assert_ne!(fences[0]["payload"]["replaced"], true);
+    let loser = successor_on_stderr(&out);
+    assert!(h
+        .s3
+        .keys_under(&format!("{}/", synthetic(&loser)))
+        .is_empty());
+
+    // The replace lands first, and a supersede from a host holding the
+    // copy from before it reports the replace.
+    let h = Hosts::new();
+    h.source();
+    h.ok(2, &h.w1, &["status", "n"]);
+    h.replaced(&["n"]);
+    let t = h.template.to_str().unwrap().to_string();
+    let out = h.run(
+        2,
+        &h.w2,
+        &[
+            "init",
+            "s",
+            "--template",
+            &t,
+            "--continues",
+            "n",
+            "--supersede",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("session_replaced"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(h.fences("n").len(), 1);
+}
+
+#[test]
+fn an_import_refuses_before_anything_is_written_and_one_after_the_seal_revokes_it() {
+    let p = |h: &Hosts| h.p();
+    // migrated.json, a back-reference with no marker, a takeover directory.
+    for case in ["marker", "back-reference", "takeover"] {
+        let h = Hosts::new();
+        h.source();
+        match case {
+            "marker" => h.s3.put(&format!("{}/n/migrated.json", p(&h)), b"{}"),
+            "back-reference" => h.s3.put(
+                &format!("{}/n/ctx/koto/continued-by/abcdef0123456789/m", p(&h)),
+                b"{}",
+            ),
+            _ => std::fs::create_dir_all(h.sessions(1).join(".takeover-n")).unwrap(),
+        }
+        let before = h.bucket();
+        let out = h.replace(&["n"]);
+        let v = refusal(&out, "replace_source_migrated", 2);
+        assert_eq!(v["error"]["import"], "unfinished", "{case}: {v:#}");
+        assert_eq!(h.bucket(), before, "{case}: something was written");
+    }
+
+    // An import that lands right after the seal: the seal is withdrawn on
+    // the sealed ETag and the successor deleted.
+    let h = Hosts::new();
+    h.source();
+    let log = Hosts::log_key(&p(&h), "n");
+    h.s3.put_after("PUT", &log, &format!("{}/n/migrated.json", p(&h)), b"{}");
+    h.s3.clear_requests();
+    let out = h.replace(&["n"]);
+    let v = refusal(&out, "replace_source_migrated", 2);
+    assert_eq!(v["error"]["import"], "unfinished", "{v:#}");
+    let sid = successor_on_stderr(&out);
+    let events = h.lines(&log);
+    let last = events.last().unwrap();
+    assert_eq!(last["type"], "seal_revoked", "{last:#}");
+    assert_eq!(last["payload"]["by_session_id"], sid.as_str(), "{last:#}");
+    let puts: Vec<_> =
+        h.s3.requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.key == log)
+            .collect();
+    assert_eq!(puts.len(), 2, "{puts:#?}");
+    assert!(puts[1].if_match.is_some(), "{puts:#?}");
+    assert!(h.s3.keys_under(&format!("{}/", synthetic(&sid))).is_empty());
+    assert!(h.records("n").is_empty());
+}
+
+#[test]
+fn a_decision_record_written_before_the_seal_is_carried() {
+    let h = Hosts::new();
+    let (_, d) = h.source();
+    let p = h.p();
+    let area = format!("{p}/n/ctx/koto/decisions/");
+    let existing =
+        h.s3.keys_under(&area)
+            .into_iter()
+            .find(|k| k.contains(&d))
+            .unwrap_or_else(|| panic!("{:#?}", h.s3.keys_under(&area)));
+    let bytes = h.s3.object(&existing).unwrap();
+    let late = existing.replace(&d, "late-record");
+    let pause = h.root.join("seal.pause");
+    let child = h
+        .std_cmd(1, &h.w1)
+        .args(["session", "replace", "n"])
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("seal:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&pause);
+    h.s3.put(&late, &bytes);
+    std::fs::remove_file(&pause).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let pp = synthetic(parse(&out)["successor"]["id"].as_str().unwrap());
+    let carried = late.replacen(&format!("{p}/"), &format!("{pp}/"), 1);
+    assert_eq!(h.s3.object(&carried), Some(bytes));
+}
+
+#[test]
+fn as_new_claims_the_name_first_and_a_held_claim_refuses() {
+    let h = Hosts::new();
+    h.source();
+    let p = h.p();
+    let claim = format!("{p}/m/replace-target.json");
+    h.s3.put(&claim, br#"{"v":1,"sid":"someone-else","source":"x"}"#);
+    let out = h.replace(&["n", "--as", "m"]);
+    refusal(&out, "replace_name_taken", 2);
+    assert!(h.records("n").is_empty(), "{:?}", h.records("n"));
+    h.s3.remove(&claim);
+
+    h.s3.clear_requests();
+    let v = h.replaced(&["n", "--as", "m"]);
+    assert_eq!(
+        v["successor"]["place"],
+        json!({"prefix": p, "name": "m"}),
+        "{v:#}"
+    );
+    let first_under_m =
+        h.s3.requests()
+            .into_iter()
+            .find(|r| r.method == "PUT" && r.key.starts_with(&format!("{p}/m/")))
+            .unwrap();
+    assert_eq!(first_under_m.key, claim);
+    assert_eq!(first_under_m.if_none_match.as_deref(), Some("*"));
+    assert!(h.s3.object(&claim).is_none(), "the claim was left");
+    assert_eq!(h.header_at(&Hosts::log_key(&p, "m"))["schema_version"], 1);
+    assert_eq!(h.state(1, "m"), "middle");
+}
+
+#[test]
+fn from_replaces_another_workspaces_copy_into_this_one() {
+    let h = Hosts::new();
+    h.source();
+    let w1 = h.w1.to_str().unwrap().to_string();
+    let p2 = prefix_of(&h.w2);
+
+    // A session already named n in this workspace refuses.
+    let t = h.template.to_str().unwrap().to_string();
+    let other = Hosts::log_key(&p2, "n");
+    h.s3.put(&other, b"{}\n");
+    let out = h.replace_in(2, &h.w2, &["n", "--from", &w1]);
+    refusal(&out, "replace_name_taken", 2);
+    h.s3.remove(&other);
+    let _ = t;
+
+    let v = parse(&{
+        let out = h.replace_in(2, &h.w2, &["n", "--from", &w1]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        out
+    });
+    assert_eq!(
+        v["successor"]["place"],
+        json!({"prefix": p2, "name": "n"}),
+        "{v:#}"
+    );
+    assert_eq!(h.fences("n").len(), 1);
+    assert_eq!(
+        h.json(2, &h.w2, &["status", "n"])["current_state"],
+        "middle"
+    );
+}
+
+#[test]
+fn trust_template_takes_the_compiled_template_from_the_bucket() {
+    let h = Hosts::new();
+    h.source();
+    // Host 2 has never compiled the template, and neither its source nor
+    // host 1's compiled copy can be read.
+    std::fs::remove_file(&h.template).unwrap();
+    let compiled = h
+        .lines(&Hosts::log_key(&h.p(), "n"))
+        .into_iter()
+        .find(|e| e["type"] == "workflow_initialized")
+        .and_then(|e| e["payload"]["template_path"].as_str().map(PathBuf::from))
+        .unwrap();
+    std::fs::remove_file(&compiled).unwrap();
+    let out = h.replace_in(2, &h.w1, &["n"]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(h.fences("n").is_empty());
+    let out = h.replace_in(2, &h.w1, &["n", "--trust-template"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(h.fences("n").len(), 1);
+    // The bucket's compiled template, checked against the log's hash, is
+    // now in host 2's cache.
+    let from_bucket = h.s3.object(&format!("{}/n/template.json", h.p())).unwrap();
+    let mut files = Vec::new();
+    let mut stack = vec![h.root.join("koto-home2/cache")];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                stack.push(e.path());
+            } else {
+                files.push(e.path());
+            }
+        }
+    }
+    assert!(
+        files
+            .iter()
+            .any(|f| std::fs::read(f).ok().as_deref() == Some(&from_bucket[..])),
+        "{files:#?}"
+    );
+}
+
+#[test]
+fn the_floor_is_the_last_read_before_the_seal_and_an_unmet_floor_refuses() {
+    for (case, key, in_effect) in [
+        ("missing", None, false),
+        ("too low", Some("koto-floor.v1.0.0.1"), true),
+        ("pending", Some(FLOOR_KEY), false),
+    ] {
+        let h = Hosts::without_floor();
+        h.source();
+        if let Some(key) = key {
+            if in_effect {
+                h.floor_in_effect(key);
+            } else {
+                h.s3.put(key, b"{}");
+            }
+        }
+        let out = h.replace(&["n"]);
+        let v = refusal(&out, "replace_floor_unmet", 2);
+        assert_eq!(v["error"]["sealed"], false, "{case}: {v:#}");
+        assert!(h.fences("n").is_empty(), "{case}");
+        let sid = successor_on_stderr(&out);
+        assert_eq!(h.records("n").len(), 1, "{case}");
+
+        // Raised and in effect, the same attempt resumes.
+        if let Some(key) = key {
+            h.s3.remove(key);
+        }
+        h.floor_in_effect(FLOOR_KEY);
+        h.s3.clear_requests();
+        let v = h.replaced(&["n"]);
+        assert_eq!(v["successor"]["id"], sid.as_str(), "{case}: {v:#}");
+
+        // The last request before the seal's PUT is the floor's GET.
+        let log = Hosts::log_key(&h.p(), "n");
+        let reqs = h.s3.requests();
+        let seal = reqs
+            .iter()
+            .position(|r| r.method == "PUT" && r.key == log)
+            .unwrap();
+        assert_eq!(reqs[seal - 1].method, "GET", "{case}: {:#?}", &reqs[..seal]);
+        assert_eq!(reqs[seal - 1].key, FLOOR_KEY, "{case}");
+        assert_eq!(
+            reqs[seal - 2].list_prefix.as_deref(),
+            Some("koto-floor."),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn replace_refuses_offline_and_allow_store_mismatch() {
+    let h = Hosts::new();
+    h.source();
+    for flag in ["--offline", "--allow-store-mismatch"] {
+        let before = h.bucket();
+        let out = h.run(1, &h.w1, &[flag, "session", "replace", "n"]);
+        assert_eq!(out.status.code(), Some(2), "{flag}: {}", text(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(flag)
+                || String::from_utf8_lossy(&out.stderr).contains(flag),
+            "{flag}: {}",
+            text(&out)
+        );
+        assert_eq!(h.bucket(), before, "{flag}");
+    }
+}
+
+/// The requests of one `koto next` with evidence, by method and key, the
+/// session's prefix written `<p>`.
+fn tick(h: &Hosts, name: &str, prefix: &str) -> Vec<String> {
+    h.s3.clear_requests();
+    // No check window: a tick right after another command would otherwise
+    // reuse that command's listing, which a steady tick has none of.
+    let out = h
+        .cmd(1, &h.w1)
+        .args([
+            "next",
+            name,
+            "--no-cleanup",
+            "--with-data",
+            r#"{"go":"yes"}"#,
+        ])
+        .env("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    h.s3.requests()
+        .into_iter()
+        .map(|r| {
+            let key = r.key.replacen(&format!("{prefix}/"), "<p>/", 1);
+            match r.list_prefix {
+                Some(lp) => format!("LIST {}", lp.replacen(&format!("{prefix}/"), "<p>/", 1)),
+                None => format!("{} {key}", r.method),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_tick_at_the_synthetic_prefix_costs_what_one_at_a_workspace_prefix_does() {
+    let h = Hosts::new();
+    h.init("n");
+    let v = h.replaced(&["n"]);
+    let pp = v["successor"]["place"]["prefix"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A fresh session at the workspace's own prefix, same template, same
+    // state: its first tick after init is the pinned nine.
+    h.init("o");
+    let fresh = tick(&h, "o", &h.p());
+    assert_eq!(fresh.len(), 9, "{fresh:#?}");
+    let at_pp = tick(&h, "n", &pp);
+    let renamed: Vec<String> = at_pp
+        .iter()
+        .map(|r| r.replace("/n/", "/o/").replace("koto-n.", "koto-o."))
+        .collect();
+    assert_eq!(renamed, fresh, "at P': {at_pp:#?}");
+}

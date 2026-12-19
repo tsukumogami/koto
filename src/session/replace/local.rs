@@ -74,7 +74,7 @@ pub struct Context<'a> {
     pub check: &'a dyn Fn(&Cut) -> Result<(), ReplaceError>,
 }
 
-fn staging_name(name: &str, sid: &str) -> String {
+pub(super) fn staging_name(name: &str, sid: &str) -> String {
     format!(".replace-{name}-{sid}")
 }
 
@@ -109,11 +109,11 @@ fn fence_of(path: &Path) -> Option<SupersedeFence> {
     crate::engine::persistence::superseded_by(&events)
 }
 
-fn now() -> String {
+pub(super) fn now() -> String {
     koto_session_reader::engine::types::now_iso8601()
 }
 
-fn io_failed(
+pub(super) fn io_failed(
     stage: &'static str,
     sealed: bool,
     what: &str,
@@ -123,11 +123,11 @@ fn io_failed(
 }
 
 /// The per-name lock, held for the whole run.
-struct NameLock {
+pub(super) struct NameLock {
     _file: std::fs::File,
 }
 
-fn lock_name(base: &Path, name: &str, wait: Duration) -> Result<NameLock, ReplaceError> {
+pub(super) fn lock_name(base: &Path, name: &str, wait: Duration) -> Result<NameLock, ReplaceError> {
     let path = base.join(format!(".replace-{name}.lock"));
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -155,7 +155,7 @@ fn lock_name(base: &Path, name: &str, wait: Duration) -> Result<NameLock, Replac
     }
 }
 
-fn busy(name: &str, message: String) -> ReplaceError {
+pub(super) fn busy(name: &str, message: String) -> ReplaceError {
     ReplaceError::new(ReplaceErrorCode::SessionBusy, message)
         .next(format!("koto session replace {name}"))
 }
@@ -349,7 +349,8 @@ pub fn replace(
         "copying",
     )?;
 
-    let built = match build(local, req, &cut, &attempt, &staging, ctx) {
+    let from = local_from(local, name, &target);
+    let built = match build(req, &cut, &attempt, &staging, ctx, &from) {
         Ok(built) => built,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staging);
@@ -491,7 +492,7 @@ fn refuse_states(
     Ok(())
 }
 
-fn sealed_refusal(name: &str, fence: &SupersedeFence) -> ReplaceError {
+pub(super) fn sealed_refusal(name: &str, fence: &SupersedeFence) -> ReplaceError {
     if fence.is_replace_seal() {
         ReplaceError::new(
             ReplaceErrorCode::SourceSealed,
@@ -515,7 +516,7 @@ fn sealed_refusal(name: &str, fence: &SupersedeFence) -> ReplaceError {
     }
 }
 
-fn write(path: &Path, bytes: &[u8], stage: &'static str) -> Result<(), ReplaceError> {
+pub(super) fn write(path: &Path, bytes: &[u8], stage: &'static str) -> Result<(), ReplaceError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             io_failed(
@@ -538,12 +539,12 @@ fn write(path: &Path, bytes: &[u8], stage: &'static str) -> Result<(), ReplaceEr
 
 /// The attempt record a staging directory carries in its root.
 #[derive(Debug, Clone)]
-struct Attempt {
-    source: String,
-    target: String,
-    sid: String,
-    source_id: String,
-    restart: bool,
+pub(super) struct Attempt {
+    pub(super) source: String,
+    pub(super) target: String,
+    pub(super) sid: String,
+    pub(super) source_id: String,
+    pub(super) restart: bool,
 }
 
 impl Attempt {
@@ -868,25 +869,65 @@ fn release(log: &Path) -> Result<(), ReplaceError> {
 }
 
 /// What [`build`] made.
-struct Built {
-    fence: SupersedeFence,
-    template: String,
+pub(super) struct Built {
+    pub(super) fence: SupersedeFence,
+    pub(super) template: String,
+    /// The successor's log as written, pending.
+    pub(super) log_bytes: Vec<u8>,
+}
+
+/// Where [`build`] reads the source from and what it records about the
+/// successor's place: the local store's own for a local replace, a scratch
+/// copy pulled from the bucket for a cloud one.
+pub(super) struct BuildFrom {
+    /// The directory holding the source's log and `ctx/`.
+    pub(super) source_dir: PathBuf,
+    /// Every other session's directory and session id, for the copies of
+    /// entries aimed at the source.
+    pub(super) others: Vec<(PathBuf, String)>,
+    /// The compiled template, already checked against the header's
+    /// `template_hash`; `None` reads it from the path the log names.
+    pub(super) template: Option<(PathBuf, Vec<u8>)>,
+    /// The source's context manifest.
+    pub(super) manifest: crate::session::context::Manifest,
+    /// The store the successor records as its origin.
+    pub(super) store: Option<SessionStoreIdentity>,
+    /// Where the successor lives.
+    pub(super) place: SessionPlace,
+    /// The name's first place, when the source's header names none.
+    pub(super) root: Value,
+    /// Whether the `during-copy` fault point fires inside the build. A
+    /// cloud replace fires it during its upload instead.
+    pub(super) copy_fault: bool,
+}
+
+/// The [`BuildFrom`] of a local replace of `name` into `target`.
+fn local_from(local: &LocalBackend, name: &str, target: &str) -> BuildFrom {
+    BuildFrom {
+        source_dir: local.base_dir().join(name),
+        others: other_sessions(local, &[name]),
+        template: None,
+        manifest: local.read_manifest(name).unwrap_or_default(),
+        store: local.store_identity(),
+        place: place(target),
+        root: place_json(name),
+        copy_fault: true,
+    }
 }
 
 /// Build the successor in `staging/<target>/` and check it against the
 /// package index.
-fn build(
-    local: &LocalBackend,
+pub(super) fn build(
     req: &ReplaceRequest,
     cut: &Cut,
     attempt: &Attempt,
     staging: &Path,
     ctx: &Context<'_>,
+    from: &BuildFrom,
 ) -> Result<Built, ReplaceError> {
-    let base = local.base_dir();
     let name = attempt.source.as_str();
     let target = attempt.target.as_str();
-    let source_dir = base.join(name);
+    let source_dir = from.source_dir.as_path();
     let succ = staging.join(target);
 
     // The source's own ids: the header's, then every absorbed one.
@@ -898,9 +939,11 @@ fn build(
     let mut own_ids = vec![cut.session_id().to_string()];
     own_ids.extend(absorbed.iter().map(|a| a.session_id.clone()));
 
-    let (template_path, template_bytes) = package::checked_template(cut)?;
-    let others = other_sessions(local, &[name]);
-    let contents = package::gather(&source_dir, cut, &own_ids, &others)?;
+    let (template_path, template_bytes) = match &from.template {
+        Some(t) => t.clone(),
+        None => package::checked_template(cut)?,
+    };
+    let contents = package::gather(source_dir, cut, &own_ids, &from.others)?;
 
     let index = package::index(name, cut, &contents, req.restart);
     let index_bytes = serde_json::to_vec_pretty(&index).unwrap();
@@ -913,7 +956,7 @@ fn build(
     // The parts, each through a temp file, fsync and rename.
     let half = contents.parts.len() / 2;
     for (i, part) in contents.parts.iter().enumerate() {
-        if i == half {
+        if i == half && from.copy_fault {
             fault("during-copy");
         }
         let bytes = std::fs::read(&part.from).map_err(|e| {
@@ -925,10 +968,10 @@ fn build(
         })?;
         write(&succ.join(&part.rel), &bytes, "copying")?;
     }
-    if contents.parts.is_empty() {
+    if contents.parts.is_empty() && from.copy_fault {
         fault("during-copy");
     }
-    write_manifest(local, name, &succ, &contents)?;
+    write_manifest(&from.manifest, &succ, &contents)?;
 
     // The absorbed entry, the header and the log.
     let at = now();
@@ -937,7 +980,7 @@ fn build(
         .get("root")
         .filter(|r| r.is_object())
         .cloned()
-        .unwrap_or_else(|| place_json(name));
+        .unwrap_or_else(|| from.root.clone());
     let held_by = contents.keys.keys().find_map(|k| {
         k.strip_prefix(&crate::session::links::link_key(
             crate::session::links::LinkKind::HeldBy,
@@ -945,7 +988,7 @@ fn build(
         ))
         .map(str::to_string)
     });
-    let store: Option<SessionStoreIdentity> = local.store_identity();
+    let store: Option<SessionStoreIdentity> = from.store.clone();
     let entry = AbsorbedSession {
         name: name.to_string(),
         session_id: cut.session_id().to_string(),
@@ -1050,12 +1093,16 @@ fn build(
         actor: ctx.actor.clone(),
         at,
         replaced: true,
-        place: Some(place(target)),
+        place: Some(from.place.clone()),
         root: serde_json::from_value(root).ok(),
         attempt: Some(attempt.sid.clone()),
         package: Some(digest),
     };
-    Ok(Built { fence, template })
+    Ok(Built {
+        fence,
+        template,
+        log_bytes,
+    })
 }
 
 fn event_line(seq: u64, at: &str, kind: &str, payload: Value) -> Vec<u8> {
@@ -1073,12 +1120,10 @@ fn event_line(seq: u64, at: &str, kind: &str, payload: Value) -> Vec<u8> {
 /// The successor's manifest: the source's entry for each carried key, or
 /// one built from the key's last add when the source's manifest lacks it.
 fn write_manifest(
-    local: &LocalBackend,
-    name: &str,
+    source: &crate::session::context::Manifest,
     succ: &Path,
     contents: &Contents,
 ) -> Result<(), ReplaceError> {
-    let source = local.read_manifest(name).unwrap_or_default();
     let mut manifest = crate::session::context::Manifest::default();
     for (key, last) in &contents.keys {
         let meta = source
@@ -1263,7 +1308,7 @@ fn verify(
     Ok(())
 }
 
-fn list_rel(root: &Path, dir: &Path, out: &mut Vec<String>) {
+pub(super) fn list_rel(root: &Path, dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

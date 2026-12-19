@@ -9,6 +9,7 @@
 //! alone are found by the command (`src/cli/session_replace.rs`), which
 //! reads the other sessions of the store to find them.
 
+pub mod cloud;
 pub mod local;
 pub mod package;
 
@@ -20,14 +21,20 @@ use std::path::PathBuf;
 /// sealed), `after-fence` (the fence appended, the packs marker not yet
 /// written), `after-seal` (the source sealed and marked, nothing swapped) and
 /// `after-exchange` (the successor at the name, the sealed source not yet
-/// moved aside).
+/// moved aside). A cloud replace adds `after-record` (the attempt record
+/// written, nothing placed), `after-pending` (the successor's pending log
+/// placed, nothing sealed) and `after-carry` (late records carried, the
+/// successor not yet released); its `during-copy` fires halfway through the
+/// upload and its `after-seal` once the packs marker is in the bucket.
 pub const FAULT_ENV: &str = "KOTO_TEST_REPLACE_FAULT";
 
 /// The test pause seam: under a debug build, `<point>:<file>` makes the run
 /// write `<file>` on reaching `<point>` and wait while it exists (at most 60
 /// seconds), so a test can overlap a second command with it. The points
-/// are `cut` (the source read, no lock taken) and `locked` (the source's
-/// locks held, nothing sealed).
+/// are `cut` (the source read, no lock taken on the local backend; under
+/// the cloud backend, the source's log and listing read), `locked` (local:
+/// the source's locks held, nothing sealed) and `seal` (cloud: the floor
+/// read, the seal's PUT not yet made).
 pub const PAUSE_ENV: &str = "KOTO_TEST_REPLACE_PAUSE";
 
 /// Stop dead at `point` when [`FAULT_ENV`] names it (debug builds only).
@@ -59,6 +66,30 @@ pub(crate) fn pause(point: &str) {
     while file.exists() && started.elapsed() < std::time::Duration::from_secs(60) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// The first release whose readers understand a replace: a cloud replace
+/// refuses `replace_floor_unmet` unless the bucket's version floor is at
+/// least this and in effect, so no writer that would misread the sealed
+/// source or the successor is still writing to the bucket.
+pub const READERS_RELEASE: &str = "0.59.0";
+
+/// The test floor seam: under a debug build, `X.Y.Z` stands in for
+/// [`READERS_RELEASE`], so a test build older than that release can reach a
+/// floor that meets the requirement. Release builds ignore it.
+pub const FLOOR_ENV: &str = "KOTO_TEST_REPLACE_FLOOR";
+
+/// The release a cloud replace requires the bucket's floor to meet.
+pub(crate) fn required_floor() -> crate::session::floor::Release {
+    let fixed = crate::session::floor::Release::parse(READERS_RELEASE)
+        .expect("READERS_RELEASE is a release");
+    if !cfg!(debug_assertions) {
+        return fixed;
+    }
+    std::env::var(FLOOR_ENV)
+        .ok()
+        .and_then(|v| crate::session::floor::Release::parse(v.trim()))
+        .unwrap_or(fixed)
 }
 
 /// The stages a replace reports on stderr, in order.
@@ -98,6 +129,9 @@ pub enum ReplaceErrorCode {
     NotFound,
     /// The filesystem refused a step after the checks passed.
     Failed,
+    /// The bucket's version floor is missing, too low, not yet in effect or
+    /// unreadable, so a cloud replace can't seal.
+    FloorUnmet,
 }
 
 impl ReplaceErrorCode {
@@ -115,6 +149,7 @@ impl ReplaceErrorCode {
             Self::Unsupported => "replace_unsupported",
             Self::NotFound => "session_not_found",
             Self::Failed => "persistence_error",
+            Self::FloorUnmet => "replace_floor_unmet",
         }
     }
 
@@ -144,6 +179,9 @@ pub struct ReplaceError {
     pub next: Option<String>,
     /// Every tie, for `replace_not_alone`.
     pub ties: Vec<serde_json::Value>,
+    /// For `replace_source_migrated`: an import of the source may still be
+    /// under way, or has moved it. Reported as `"import": "unfinished"`.
+    pub import_unfinished: bool,
 }
 
 impl ReplaceError {
@@ -156,7 +194,13 @@ impl ReplaceError {
             successor: None,
             next: None,
             ties: Vec::new(),
+            import_unfinished: false,
         }
+    }
+
+    pub fn import_unfinished(mut self) -> Self {
+        self.import_unfinished = true;
+        self
     }
 
     pub fn stage(mut self, stage: &'static str) -> Self {
@@ -201,6 +245,9 @@ impl ReplaceError {
         }
         if !self.ties.is_empty() {
             error["ties"] = serde_json::Value::Array(self.ties.clone());
+        }
+        if self.import_unfinished {
+            error["import"] = "unfinished".into();
         }
         serde_json::json!({ "error": error, "command": "session replace" })
     }
@@ -336,5 +383,6 @@ mod tests {
         assert_eq!(ReplaceErrorCode::NotAlone.exit_code(), 2);
         assert_eq!(ReplaceErrorCode::SessionBusy.exit_code(), 1);
         assert_eq!(ReplaceErrorCode::Unreadable.exit_code(), 3);
+        assert_eq!(ReplaceErrorCode::FloorUnmet.exit_code(), 2);
     }
 }

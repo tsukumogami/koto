@@ -8373,6 +8373,10 @@ mod push_tests;
 
 #[path = "cloud_supersede.rs"]
 mod supersede;
+
+#[path = "cloud_replace.rs"]
+mod replace;
+pub(crate) use replace::{ListedObject, PutIf};
 pub(crate) use supersede::{
     check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudFence, PulledState,
 };

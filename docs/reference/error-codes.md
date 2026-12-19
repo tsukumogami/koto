@@ -380,11 +380,12 @@ Every refusal prints on stdout and writes nothing that a later run depends on:
 | `replace_not_alone` | 2 | the source has a tie; `ties` lists every one (`child`, `dispatched`, `parent`, `request_leg`, `question`, `waiter`, `background`) |
 | `replace_source_sealed` | 2 | the source was already replaced; `successor` names its successor. Also when another run replaced it from a later point while this one waited |
 | `replace_source_superseded` | 2 | the source was superseded with `koto init --supersede`; `successor` names the session that took it over |
-| `replace_source_migrated` | 2 | the source was imported into another workspace, or an import's takeover of it is half done |
+| `replace_source_migrated` | 2 | the source was imported into another workspace, or an import's takeover of it is half done. Under the cloud backend, `import: "unfinished"` says an import may still be under way or has moved the source; an import that lands after the seal also refuses this way, after the seal is withdrawn and the successor deleted |
 | `replace_source_is_anchor` | 2 | the source is an anchor, which is never replaced |
-| `replace_name_taken` | 2 | the `--as` name is in use, or names a child or an epoch branch |
+| `replace_name_taken` | 2 | the `--as` name is in use, or names a child or an epoch branch. Under the cloud backend, also when another replace holds the name's claim |
 | `stale_state` | 2 | `--expect-state` doesn't match the source's state |
-| `replace_unsupported` | 2 | the cloud backend, `--from`, `--trust-template`, `--template` without `--restart`, or a filesystem that can't swap two directories in one step (use `--as`) |
+| `replace_unsupported` | 2 | `--from` or `--trust-template` under the local backend, `--template` without `--restart`, a bucket that doesn't support conditional writes, or a filesystem that can't swap two directories in one step (use `--as`) |
+| `replace_floor_unmet` | 2 | under the cloud backend, the bucket's version floor is missing, can't be read, or is below the release whose readers honour a replace. Nothing was sealed and the attempt is kept; `next` is the command that finishes it once the floor is raised with `koto session floor raise` |
 | `session_not_found` | 2 | no session has that name |
 | `session_busy` | 1 | another replace of the name, a tick, or a command holding the source's state log or context manifest stayed busy past `--wait`; nothing was sealed. Run it again |
 | `replace_unreadable` | 3 | a part of the source can't be read or doesn't match what its log says: a key file that is missing or whose hash or size differs from its last add (the message names the key), an unterminated last log line, a compiled template whose hash differs from the header's, or a copy that reads back different |

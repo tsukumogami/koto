@@ -186,12 +186,12 @@ fn check_carry_source(prefix: &str, pred: &str) -> anyhow::Result<()> {
 pub(crate) struct PulledState {
     /// The workspace prefix it was read from.
     pub prefix: String,
-    key: String,
-    bytes: Vec<u8>,
-    etag: String,
+    pub(super) key: String,
+    pub(super) bytes: Vec<u8>,
+    pub(super) etag: String,
     /// Its events, parsed.
     pub events: Vec<Event>,
-    last_seq: u64,
+    pub(super) last_seq: u64,
 }
 
 impl PulledState {
@@ -281,7 +281,7 @@ impl CloudBackend {
     /// bucket answered without an error is asked again too. A 404 or a 403
     /// is asked once. A read that still fails is a [`BucketReadFailed`]
     /// holding the last ask's error and how long that ask took.
-    fn get_with_etag(&self, key: &str) -> anyhow::Result<Option<(Vec<u8>, String)>> {
+    pub(super) fn get_with_etag(&self, key: &str) -> anyhow::Result<Option<(Vec<u8>, String)>> {
         let fetched = asked_retrying(
             || {
                 let started = Instant::now();
