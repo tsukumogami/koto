@@ -59,7 +59,14 @@ pub fn uses_child_list(events: &[Event]) -> bool {
 /// and a retry that rewinds a child in place registers the same id again);
 /// the list keeps the order in which each task was first registered.
 pub fn registered_children(events: &[Event]) -> Vec<RegisteredChild> {
-    let epoch = current_epoch(events);
+    registered_children_in(events, current_epoch(events))
+}
+
+/// The children registered for `epoch`, one per task, by the same rule as
+/// [`registered_children`]. An earlier epoch's registrations stay in the
+/// log after a rewind, so `koto workflows --children <parent> --epoch <N>`
+/// reads them here.
+pub fn registered_children_in(events: &[Event], epoch: u64) -> Vec<RegisteredChild> {
     let mut order: Vec<String> = Vec::new();
     let mut latest: HashMap<String, RegisteredChild> = HashMap::new();
     for e in events {
@@ -238,6 +245,44 @@ pub fn completion_is_current(
     match (session_id, ids.get(task_name)) {
         (Some(id), Some(registered)) => id == registered,
         _ => true,
+    }
+}
+
+/// Which `child_completed` records belong to the parent's current epoch.
+///
+/// On the child list a record that names a child id counts only when that
+/// id is its task's registration in the current epoch, so a record for an
+/// earlier epoch's child never counts, whenever it was appended (a rewind
+/// moves no child, and an old epoch's child can still finish after it). A
+/// record with no id, or any record of a log off the child list, keeps the
+/// older rule: it counts when it was appended after the last rewind.
+pub struct CompletionFilter {
+    on_list: bool,
+    ids: HashMap<String, String>,
+    boundary: Option<u64>,
+}
+
+impl CompletionFilter {
+    /// The filter for `events`, with `boundary` the seq of the last rewind
+    /// (`None` when there was none).
+    pub fn new(events: &[Event], boundary: Option<u64>) -> Self {
+        CompletionFilter {
+            on_list: uses_child_list(events),
+            ids: registered_ids(events),
+            boundary,
+        }
+    }
+
+    /// True when the `child_completed` at `seq` for `task_name`, naming
+    /// `session_id`, belongs to the current epoch's child.
+    pub fn counts(&self, seq: u64, task_name: &str, session_id: Option<&str>) -> bool {
+        match session_id {
+            Some(id) if self.on_list => self.ids.get(task_name).is_some_and(|r| r == id),
+            _ => {
+                self.boundary.is_none_or(|b| seq > b)
+                    && completion_is_current(&self.ids, task_name, session_id)
+            }
+        }
     }
 }
 
@@ -607,6 +652,57 @@ pub fn collect_before_removal(backend: &dyn SessionBackend, child_name: &str) ->
         Ok(()) => RemovalCollection::Collected { parent },
         Err(e) => lost(child, format!("{:#}", e)),
     }
+}
+
+/// Register a parent's children before a rewind opens a new epoch, when its
+/// log isn't on the child list yet and it has a batch to lose.
+///
+/// A rewind renames no child, so a parent still read by the header scan
+/// would find its old epoch's children at their names in the new epoch.
+/// Registering them first, in the epoch they belong to, puts the parent on
+/// the list, whose reads are by epoch. `rewinding_a_batch` is true when the
+/// state being rewound out of materializes children; a parent rewound out
+/// of any other state is registered only when its current epoch shows
+/// spawned children ([`backfill_needed`]). Returns whether it registered.
+///
+/// The backfill runs under the parent's lock, waiting up to 2s for it, and
+/// re-reads the log under it. The caller refuses the rewind when this
+/// fails, so no rewind lands on a log whose children it would mix up.
+pub fn backfill_before_rewind(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    events: &[Event],
+    rewinding_a_batch: bool,
+) -> anyhow::Result<bool> {
+    let wanted = |events: &[Event]| {
+        !uses_child_list(events) && (rewinding_a_batch || epoch_spawned_children(events))
+    };
+    if !wanted(events) {
+        return Ok(false);
+    }
+    let started = std::time::Instant::now();
+    let _lock = loop {
+        match backend.lock_state_file(parent_name) {
+            Ok(guard) => break guard,
+            Err(crate::session::SessionError::Locked { .. })
+                if started.elapsed() < UNBATCHED_LOCK_WAIT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "the parent's lock couldn't be taken: {}",
+                    e
+                ))
+            }
+        }
+    };
+    let (_, events) = backend.read_events(parent_name)?;
+    if !wanted(&events) {
+        return Ok(false);
+    }
+    backfill(backend, parent_name)?;
+    Ok(true)
 }
 
 /// The `rewound` event's seq that opened the current epoch, if any.

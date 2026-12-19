@@ -412,9 +412,15 @@ pub enum Command {
         #[arg(long, group = "filter")]
         roots: bool,
 
-        /// Show only children of the named workflow
+        /// Show only children of the named workflow. A parent that
+        /// registers its children lists those of its current epoch
         #[arg(long, group = "filter", value_name = "NAME")]
         children: Option<String>,
+
+        /// With --children, list the children the parent registered in
+        /// this epoch (0 before its first rewind) instead of the current one
+        #[arg(long, requires = "children", value_name = "N")]
+        epoch: Option<u64>,
 
         /// Show only orphaned workflows whose parent no longer exists
         #[arg(long, group = "filter")]
@@ -3310,6 +3316,7 @@ fn run_command(app: App) -> Result<()> {
         Command::Workflows {
             roots,
             children,
+            epoch,
             orphaned,
             action,
         } => {
@@ -3351,12 +3358,27 @@ fn run_command(app: App) -> Result<()> {
                 // `derive_batch_view` helper — keeping the output in
                 // lock step with `koto status <parent>`'s batch
                 // section.
-                let filtered: Vec<_> = metadata
+                let linked: Vec<_> = metadata
                     .into_iter()
                     .filter(|wf| wf.parent_workflow.as_deref() == Some(parent_name.as_str()))
                     .collect();
-                let augmented = annotate_children_with_batch_view(&backend, parent_name, filtered);
-                println!("{}", serde_json::to_string(&augmented)?);
+                let rows = match children_by_epoch(&backend, parent_name, linked, epoch) {
+                    EpochChildren::Current(filtered) => {
+                        annotate_children_with_batch_view(&backend, parent_name, filtered)
+                    }
+                    EpochChildren::Earlier(rows) => rows,
+                    EpochChildren::NotRegistered => {
+                        exit_with_error(serde_json::json!({
+                            "error": format!(
+                                "workflow '{}' registers no children, so they have no epoch; \
+                                 --epoch reads a parent's registrations",
+                                parent_name
+                            ),
+                            "command": "workflows"
+                        }));
+                    }
+                };
+                println!("{}", serde_json::to_string(&rows)?);
                 return Ok(());
             }
             println!("{}", serde_json::to_string(&metadata)?);
@@ -5077,6 +5099,26 @@ fn handle_rewind(
         &backend.session_dir(name),
     )
     .and_then(|m| load_compiled_template(&m.template_path).ok());
+
+    // A rewind renames no child, so a batch parent still read by the header
+    // scan has its children registered first, in the epoch they belong to;
+    // the new epoch then starts with none of them. Nothing is written when
+    // that fails.
+    let rewinding_a_batch = rewind_template
+        .as_ref()
+        .is_some_and(|t| crate::cli::batch::state_has_materialize_children(t, &from_state));
+    if let Err(e) =
+        crate::cli::child_list::backfill_before_rewind(backend, name, &events, rewinding_a_batch)
+    {
+        exit_with_error(serde_json::json!({
+            "error": format!(
+                "the rewind was not recorded: registering the parent's children first failed: {:#}",
+                e
+            ),
+            "command": "rewind"
+        }));
+    }
+
     if let Err(e) = crate::engine::wait_on_entry::end_before_leaving(
         backend,
         name,
@@ -5105,50 +5147,24 @@ fn handle_rewind(
     // A waiter rewound out of its pool state leaves the queue now.
     release_left_pool_waits(backend, name, &events);
 
-    // Re-read events to include the Rewound event we just appended.
-    let (_, events_after) = match backend.read_events(name) {
-        Ok(result) => result,
-        Err(_) => {
-            // Fall back to pre-rewind events if re-read fails. The
-            // epoch count will be computed from those, which is one
-            // short, but that's better than failing the entire command.
-            (header.clone(), events.clone())
-        }
-    };
+    // A rewind opens a new epoch and moves no child
+    // (DESIGN-parent-child-list.md, Decision 3): the old epoch's children
+    // stay at their names, registered in the epoch they ran in, and the new
+    // epoch's spawns take the first free name. The epoch is the count of
+    // rewinds, this one included.
+    let epoch = crate::cli::child_list::current_epoch(&events) + 1;
 
-    // Check if the `from` state has a materialize_children hook. If
-    // so, we need to relocate existing children to an epoch branch.
-    let (superseded_branch, children_relocated, not_moved) =
-        rewind_relocate_children(backend, name, &from_state, &header, &events_after);
-
-    // A child renamed here whose objects didn't all move in the bucket: the
-    // rewind and the rename stand on this host, and the objects are owed
-    // under the new name. Once the rewind's own write is confirmed, the
-    // command exits 3 with `push_owed` naming them, so the caller runs
-    // `koto session flush` on the child instead of reading the move as done.
-    if let Some(child) = not_moved.first() {
-        write_contract::finish_quiet();
-        let base = backend
-            .session_dir(child)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        write_contract::exit_push_owed_for(&base, child);
-    }
-
+    // Every session linked to the parent, as before: the old epoch's
+    // children are still linked, since nothing moved them.
+    // `koto workflows --children <parent> --epoch <N>` lists one epoch's.
     let children = query_children(backend, name);
 
-    let mut response = serde_json::json!({
+    let response = serde_json::json!({
         "name": name,
         "state": prev_state,
-        "children": children
+        "children": children,
+        "epoch": epoch,
     });
-    if let Some(branch) = &superseded_branch {
-        response["superseded_branch"] = serde_json::json!(branch);
-    } else {
-        response["superseded_branch"] = serde_json::Value::Null;
-    }
-    response["children_relocated"] = serde_json::json!(children_relocated);
 
     write_contract::emit_value(&response);
     Ok(())
@@ -5332,94 +5348,6 @@ fn clear_after_rewind(
             state, e
         );
     }
-}
-
-/// If the `from_state` has a `materialize_children` hook, relocate all
-/// children of `parent_name` to an epoch branch (`<parent>~<N>.<task>`).
-///
-/// Returns `(Some(branch_prefix), count, not_moved)` when children were
-/// relocated, or `(None, 0, [])` when the state has no hook or there are
-/// no children. `not_moved` names each relocated child (by its new name)
-/// some of whose bucket objects the rename couldn't move; they are owed
-/// under that name ([`crate::session::ObjectsNotMoved`]).
-fn rewind_relocate_children(
-    backend: &dyn SessionBackend,
-    parent_name: &str,
-    from_state: &str,
-    header: &crate::engine::types::StateFileHeader,
-    events_after: &[Event],
-) -> (Option<String>, usize, Vec<String>) {
-    // Load the compiled template to check for materialize_children.
-    let machine_state =
-        match derive_machine_state(header, events_after, &backend.session_dir(parent_name)) {
-            Some(ms) => ms,
-            None => return (None, 0, Vec::new()),
-        };
-    let template_bytes = match std::fs::read(&machine_state.template_path) {
-        Ok(b) => b,
-        Err(_) => return (None, 0, Vec::new()),
-    };
-    let compiled: CompiledTemplate = match serde_json::from_slice(&template_bytes) {
-        Ok(t) => t,
-        Err(_) => return (None, 0, Vec::new()),
-    };
-
-    // Check if the from_state has a materialize_children hook.
-    let has_hook = compiled
-        .states
-        .get(from_state)
-        .and_then(|s| s.materialize_children.as_ref())
-        .is_some();
-    if !has_hook {
-        return (None, 0, Vec::new());
-    }
-
-    // Compute epoch N: count ALL Rewound events in the full event list
-    // (including the one just appended).
-    let epoch: usize = events_after
-        .iter()
-        .filter(|e| matches!(e.payload, EventPayload::Rewound { .. }))
-        .count();
-
-    let branch_prefix = format!("{}~{}", parent_name, epoch);
-
-    // List children whose parent_workflow == parent_name.
-    let sessions = match backend.list() {
-        Ok(s) => s,
-        Err(_) => return (Some(branch_prefix), 0, Vec::new()),
-    };
-
-    let child_prefix = format!("{}.", parent_name);
-    let mut relocated = 0usize;
-    let mut not_moved = Vec::new();
-    for info in sessions {
-        if info.parent_workflow.as_deref() != Some(parent_name) {
-            continue;
-        }
-        // Only relocate children that match `<parent>.<suffix>`, not
-        // children from previous epochs (which would start with
-        // `<parent>~N.`).
-        if !info.id.starts_with(&child_prefix) {
-            continue;
-        }
-        let suffix = &info.id[child_prefix.len()..];
-        let new_name = format!("{}.{}", branch_prefix, suffix);
-        match backend.relocate(&info.id, &new_name) {
-            Ok(()) => relocated += 1,
-            // Renamed on this host; some objects stayed behind in the
-            // bucket and are owed under the new name.
-            Err(e)
-                if e.downcast_ref::<crate::session::ObjectsNotMoved>()
-                    .is_some() =>
-            {
-                relocated += 1;
-                not_moved.push(new_name);
-            }
-            Err(_) => {}
-        }
-    }
-
-    (Some(branch_prefix), relocated, not_moved)
 }
 
 /// Take the parent's state-file lock for a tick on a batching state, or exit
@@ -11291,9 +11219,10 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
         });
     }
 
-    // Superseded branches: list sessions whose name starts with
-    // `<name>~`, extract unique branch prefixes. These are children
-    // relocated by batch-aware rewind.
+    // Superseded branches: the `<name>~<N>` names sessions' parent links
+    // still carry from a rewind made before rewinds stopped renaming
+    // children (DESIGN-parent-child-list.md, Decision 3). Read only: no
+    // rewind makes one now, so a parent on the child list has none.
     let superseded = derive_superseded_branches(backend, name);
     if !superseded.is_empty() {
         response["superseded_branches"] = serde_json::json!(superseded);
@@ -11381,6 +11310,82 @@ fn derive_superseded_branches(backend: &dyn SessionBackend, parent_name: &str) -
         }
     }
     branches.into_iter().collect()
+}
+
+/// What `koto workflows --children <parent> [--epoch <N>]` lists.
+enum EpochChildren {
+    /// The rows to annotate with the parent's batch view: the current
+    /// epoch's registered children, or every linked child of a parent that
+    /// registers none.
+    Current(Vec<crate::engine::types::WorkflowMetadata>),
+    /// An earlier epoch's registered children, each with its task, its
+    /// epoch and its current state.
+    Earlier(Vec<serde_json::Value>),
+    /// `--epoch` was given for a parent whose log holds no registrations.
+    NotRegistered,
+}
+
+/// Choose the children `koto workflows --children` lists from those whose
+/// header links them to `parent_name` (DESIGN-parent-child-list.md,
+/// Decision 3). A rewind moves no child, so a parent on the child list has
+/// every epoch's children linked to it; it lists only the epoch asked for
+/// (the current one by default), and only a session that still carries the
+/// id its registration names. A parent off the list keeps the link filter.
+fn children_by_epoch(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    linked: Vec<crate::engine::types::WorkflowMetadata>,
+    epoch: Option<u64>,
+) -> EpochChildren {
+    use crate::cli::child_list;
+    let events = backend
+        .read_events(parent_name)
+        .map(|(_, events)| events)
+        .unwrap_or_default();
+    if !child_list::uses_child_list(&events) {
+        return match epoch {
+            Some(_) => EpochChildren::NotRegistered,
+            None => EpochChildren::Current(linked),
+        };
+    }
+    let current = child_list::current_epoch(&events);
+    let wanted = epoch.unwrap_or(current);
+    let registered: HashMap<String, child_list::RegisteredChild> =
+        child_list::registered_children_in(&events, wanted)
+            .into_iter()
+            .filter(|c| child_list::holds_registered(backend, c))
+            .map(|c| (c.name.clone(), c))
+            .collect();
+    let mut kept: Vec<_> = linked
+        .into_iter()
+        .filter(|wf| registered.contains_key(&wf.name))
+        .collect();
+    if wanted == current {
+        return EpochChildren::Current(kept);
+    }
+    kept.sort_by(|a, b| a.name.cmp(&b.name));
+    let rows = kept
+        .into_iter()
+        .filter_map(|wf| {
+            let child = registered.get(&wf.name)?;
+            let state = backend
+                .read_events(&wf.name)
+                .ok()
+                .and_then(|(_, events)| derive_state_from_log(&events))
+                .unwrap_or_default();
+            let mut row = match serde_json::to_value(&wf) {
+                Ok(serde_json::Value::Object(m)) => m,
+                _ => return None,
+            };
+            if !child_list::is_unbatched(child) {
+                row.insert("task_name".to_string(), serde_json::json!(child.task_name));
+            }
+            row.insert("epoch".to_string(), serde_json::json!(child.epoch));
+            row.insert("state".to_string(), serde_json::json!(state));
+            Some(serde_json::Value::Object(row))
+        })
+        .collect();
+    EpochChildren::Earlier(rows)
 }
 
 /// Query child workflows for a given parent name.

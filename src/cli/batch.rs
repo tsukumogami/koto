@@ -927,8 +927,8 @@ pub fn run_batch_scheduler(
     // the cleaned-up child on the next tick. On-disk snapshots always
     // win over events (they are fresher — e.g., after a retry respawn).
     //
-    // Epoch filter: skip ChildCompleted events from before the last
-    // rewind — those belong to relocated children from a prior epoch.
+    // Epoch filter: a ChildCompleted from an earlier epoch's child doesn't
+    // count (`child_list::CompletionFilter`).
     let epoch_boundary = last_rewind_seq(events);
     augment_snapshots_with_child_completed(&mut snapshots, events, &name_to_task, epoch_boundary);
 
@@ -1553,9 +1553,9 @@ enum RespawnTarget {
 /// respawn (or leave Rewound) the child on disk after a prior
 /// Return the `seq` number of the most recent `Rewound` event, or
 /// `None` if no rewind has occurred. `ChildCompleted` events with
-/// `seq <= boundary` belong to a superseded epoch and must be ignored
-/// so the scheduler doesn't see stale completions from relocated
-/// children.
+/// `seq <= boundary` belong to a superseded epoch, so a log off the child
+/// list ignores them; on the child list the registration's epoch decides
+/// ([`crate::cli::child_list::CompletionFilter`]).
 pub(crate) fn last_rewind_seq(events: &[Event]) -> Option<u64> {
     events.iter().rev().find_map(|e| {
         if matches!(e.payload, EventPayload::Rewound { .. }) {
@@ -1579,9 +1579,9 @@ pub(crate) fn last_rewind_seq(events: &[Event]) -> Option<u64> {
 /// in `snapshots`, the event is ignored for that task — the on-disk
 /// state is fresher (e.g., a post-retry respawn).
 ///
-/// `epoch_boundary_seq`: if `Some(seq)`, any `ChildCompleted` event
-/// with `ev.seq <= seq` is skipped — it belongs to a superseded epoch
-/// and the corresponding children have been relocated.
+/// `epoch_boundary_seq`: the last rewind's seq. A record of a superseded
+/// epoch is skipped: on the child list when its id isn't a registration of
+/// the current epoch, otherwise when `ev.seq <= seq`.
 fn augment_snapshots_with_child_completed(
     snapshots: &mut HashMap<String, ChildSnapshot>,
     events: &[Event],
@@ -1591,14 +1591,10 @@ fn augment_snapshots_with_child_completed(
     // Latest ChildCompleted per task_name wins. Events are in append
     // order; a simple overwrite keyed by task_name yields that.
     let mut latest: HashMap<String, (TerminalOutcome, String)> = HashMap::new();
-    let registered_ids = crate::cli::child_list::registered_ids(events);
+    // Records from superseded epochs are skipped: on the child list by the
+    // registration's epoch, otherwise by the last rewind's seq.
+    let current = crate::cli::child_list::CompletionFilter::new(events, epoch_boundary_seq);
     for ev in events {
-        // Skip events from superseded epochs.
-        if let Some(boundary) = epoch_boundary_seq {
-            if ev.seq <= boundary {
-                continue;
-            }
-        }
         if let EventPayload::ChildCompleted {
             task_name,
             outcome,
@@ -1607,11 +1603,7 @@ fn augment_snapshots_with_child_completed(
             ..
         } = &ev.payload
         {
-            if !crate::cli::child_list::completion_is_current(
-                &registered_ids,
-                task_name,
-                session_id.as_deref(),
-            ) {
+            if !current.counts(ev.seq, task_name, session_id.as_deref()) {
                 continue;
             }
             latest.insert(task_name.clone(), (*outcome, final_state.clone()));
@@ -2859,8 +2851,8 @@ pub fn build_children_complete_output_with(
     // ChildCompleted supersedes any earlier one. Events are iterated in
     // append order; a simple overwrite yields "latest wins".
     //
-    // Epoch filter: skip ChildCompleted events from before the last
-    // rewind — those belong to relocated children from a prior epoch.
+    // Epoch filter: a ChildCompleted from an earlier epoch's child doesn't
+    // count (`CompletionFilter`, below).
     let epoch_boundary = last_rewind_seq(events);
     let mut event_snapshots: HashMap<String, (TerminalOutcome, String, String)> = HashMap::new();
     // Walking-skeleton converge read: the auto-promoted result copy
@@ -2879,17 +2871,12 @@ pub fn build_children_complete_output_with(
     // for a later failure that gave none.
     let mut failure_reason_by_child: HashMap<String, String> = HashMap::new();
     // On the child list, a record naming a child id other than the task's
-    // registered one belongs to a child the parent has since replaced.
-    let current_ids = crate::cli::child_list::registered_ids(events);
+    // registration in this epoch belongs to a child the parent has since
+    // replaced, or to an earlier epoch's child.
+    let current = crate::cli::child_list::CompletionFilter::new(events, epoch_boundary);
     // Each task's child is reported under its registered name.
     let registered_names = crate::cli::child_list::registered_names(events);
     for ev in events {
-        // Skip events from superseded epochs.
-        if let Some(boundary) = epoch_boundary {
-            if ev.seq <= boundary {
-                continue;
-            }
-        }
         if let EventPayload::ChildCompleted {
             child_name,
             task_name,
@@ -2900,11 +2887,7 @@ pub fn build_children_complete_output_with(
             session_id,
         } = &ev.payload
         {
-            if !crate::cli::child_list::completion_is_current(
-                &current_ids,
-                task_name,
-                session_id.as_deref(),
-            ) {
+            if !current.counts(ev.seq, task_name, session_id.as_deref()) {
                 continue;
             }
             event_snapshots.insert(

@@ -1443,3 +1443,233 @@ fn cleanup_collects_an_init_made_child_under_its_registration() {
         assert_eq!(gate_entry(&output, name)["outcome"], "pending");
     }
 }
+
+// --- Step 5: rewind opens a new epoch and renames nothing ---------------
+
+/// The parent with a state in front of the batch, so a rewind out of `plan`
+/// has somewhere to go back to.
+const REWINDABLE_PARENT_TEMPLATE: &str = r#"---
+name: batch-parent
+version: "1.0"
+initial_state: gather
+states:
+  gather:
+    transitions:
+      - target: plan
+  plan:
+    accepts:
+      tasks:
+        type: tasks
+        required: true
+      finalize:
+        type: enum
+        required: false
+        values: [yes]
+    gates:
+      done:
+        type: children-complete
+    materialize_children:
+      from_field: tasks
+      default_template: child.md
+    transitions:
+      - target: summarize
+        when:
+          finalize: yes
+  summarize:
+    terminal: true
+---
+
+## gather
+
+Gather requirements.
+
+## plan
+
+Plan the batch.
+
+## summarize
+
+Summarize results.
+"#;
+
+/// Init the rewindable parent, advance it into `plan` and submit the
+/// three-task batch.
+fn spawn_rewindable_batch(dir: &Path) {
+    std::fs::write(dir.join("child.md"), CHILD_TEMPLATE).unwrap();
+    let parent = dir.join("parent.md");
+    std::fs::write(&parent, REWINDABLE_PARENT_TEMPLATE).unwrap();
+    let (ok, _, stderr) = run_koto(
+        dir,
+        &["init", "parent", "--template", parent.to_str().unwrap()],
+    );
+    assert!(ok, "parent init failed: {}", stderr);
+    let (ok, _, stderr) = run_koto(dir, &["next", "parent"]);
+    assert!(ok, "advance to plan failed: {}", stderr);
+    let payload = tasks_json().to_string();
+    let (ok, _, stderr) = run_koto(dir, &["next", "parent", "--with-data", &payload]);
+    assert!(ok, "batch submission failed: {}", stderr);
+}
+
+/// Rewind the parent out of `plan` and advance it back in, without
+/// submitting a batch. Returns the rewind's response.
+fn rewind_to_plan(dir: &Path) -> serde_json::Value {
+    let (ok, json, stderr) = run_koto(dir, &["rewind", "parent"]);
+    assert!(ok, "rewind failed: {} {}", stderr, json);
+    let (ok, _, stderr) = run_koto(dir, &["next", "parent"]);
+    assert!(ok, "advance to plan failed: {}", stderr);
+    json
+}
+
+/// Append one event to `name`'s log by hand, with the next seq.
+fn append_event(dir: &Path, name: &str, event_type: &str, payload: serde_json::Value) {
+    use std::io::Write;
+    let seq = log_lines(dir, name)
+        .last()
+        .and_then(|l| l["seq"].as_u64())
+        .unwrap_or(0)
+        + 1;
+    let line = serde_json::json!({
+        "seq": seq,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "type": event_type,
+        "payload": payload,
+    });
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(state_path(dir, name))
+        .unwrap();
+    writeln!(f, "{}", line).unwrap();
+}
+
+/// A `child_completed` for an epoch-0 child, appended after the rewind (as
+/// an older koto's child would write it on its terminal tick), doesn't count
+/// toward epoch 1: the resubmitted batch spawns that task's new child, and
+/// the gate reports it pending.
+#[test]
+fn an_earlier_epochs_completion_does_not_count_after_a_rewind() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_rewindable_batch(dir);
+    let gamma_id = header_session_id(dir, "parent.gamma");
+    let rewound = rewind_to_plan(dir);
+    assert_eq!(rewound["epoch"], 1, "{}", rewound);
+
+    finish_child(dir, "parent.gamma", "done");
+    append_event(
+        dir,
+        "parent",
+        "child_completed",
+        serde_json::json!({
+            "child_name": "parent.gamma",
+            "task_name": "gamma",
+            "outcome": "success",
+            "final_state": "done",
+            "session_id": gamma_id,
+        }),
+    );
+
+    let json = submit_tasks(dir, &TASKS);
+    let gamma = json["scheduler"]["materialized_children"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["task"] == "gamma"))
+        .cloned()
+        .unwrap_or_else(|| panic!("no gamma in the ledger: {}", json));
+    assert_eq!(gamma["name"], "parent.gamma-2", "{}", gamma);
+    assert!(state_path(dir, "parent.gamma-2").exists());
+
+    let backend = CountingBackend::new(&sessions_base(dir));
+    let output = gate_output(&backend);
+    let mut names: Vec<String> = gate_children(&output).into_iter().map(|(n, _)| n).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["parent.alpha-2", "parent.beta-2", "parent.gamma-2"],
+        "{}",
+        output
+    );
+    let entry = gate_entry(&output, "parent.gamma-2");
+    assert_eq!(entry["outcome"], "pending", "{}", entry);
+    assert_eq!(output["success"], 0, "{}", output);
+}
+
+/// A child cleaned up while its parent couldn't be written leaves an
+/// uncollected record naming its epoch-0 id. After a rewind the task's new
+/// child takes the freed name, and the record, which carries the old id,
+/// doesn't mark the new child lost.
+#[test]
+fn an_earlier_epochs_uncollected_record_does_not_mark_the_new_child_lost() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_rewindable_batch(dir);
+    finish_child(dir, "parent.alpha", "done");
+    let old_id = header_session_id(dir, "parent.alpha");
+
+    let parent_file = state_path(dir, "parent");
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let (ok, stderr) = cleanup(dir, "parent.alpha");
+    std::fs::set_permissions(&parent_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(ok, "cleanup failed: {}", stderr);
+    assert!(sessions_base(dir).join(".uncollected").exists());
+
+    rewind_to_plan(dir);
+    submit_tasks(dir, &TASKS);
+    let new_id = header_session_id(dir, "parent.alpha");
+    assert_ne!(new_id, old_id, "the freed name holds the new epoch's child");
+
+    let backend = CountingBackend::new(&sessions_base(dir));
+    let output = gate_output(&backend);
+    let alpha = gate_entry(&output, "parent.alpha");
+    assert_eq!(alpha["outcome"], "pending", "{}", alpha);
+    assert!(alpha.get("child_missing").is_none(), "{}", alpha);
+    assert!(alpha.get("result_lost").is_none(), "{}", alpha);
+}
+
+/// A parent that ran its batch before the child list is registered at its
+/// rewind: its children are registered in epoch 0 and the marker appended
+/// before the `rewound`, so the header scan never reads them in epoch 1.
+/// The resubmitted batch spawns `-2` children, the old ones stay in place,
+/// and `--epoch 0` lists them.
+#[test]
+fn a_legacy_parent_is_registered_before_its_rewind() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_rewindable_batch(dir);
+    strip_child_list(dir);
+    assert!(events_of_type(dir, "parent", "child_registered").is_empty());
+    let old_bytes: Vec<Vec<u8>> = TASKS
+        .iter()
+        .map(|t| std::fs::read(state_path(dir, &format!("parent.{}", t))).unwrap())
+        .collect();
+
+    let rewound = rewind_to_plan(dir);
+    assert_eq!(rewound["epoch"], 1, "{}", rewound);
+    let lines = log_lines(dir, "parent");
+    let pos = |t: &str| lines.iter().position(|l| l["type"] == t);
+    let rewind_at = pos("rewound").expect("a rewound event");
+    assert!(pos("child_list_begun").expect("a marker") < rewind_at);
+    let registrations = events_of_type(dir, "parent", "child_registered");
+    assert_eq!(registrations.len(), 3);
+    assert!(registrations.iter().all(|r| r["payload"]["epoch"] == 0));
+
+    submit_tasks(dir, &TASKS);
+    for (task, bytes) in TASKS.iter().zip(&old_bytes) {
+        assert_eq!(
+            &std::fs::read(state_path(dir, &format!("parent.{}", task))).unwrap(),
+            bytes,
+            "parent.{} is untouched",
+            task
+        );
+        assert!(state_path(dir, &format!("parent.{}-2", task)).exists());
+    }
+    let (ok, json, stderr) = run_koto(dir, &["workflows", "--children", "parent", "--epoch", "0"]);
+    assert!(ok, "{}", stderr);
+    let mut names: Vec<String> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["parent.alpha", "parent.beta", "parent.gamma"]);
+}

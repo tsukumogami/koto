@@ -9,8 +9,8 @@
 //! and a last tick reports the session retained. `koto init` and
 //! `koto session start` refuse with `session_lookup_failed` when the
 //! existence check can't finish, instead of reading it as "absent".
-//! `koto session resolve --keep remote`, `koto session rebind` and the
-//! rename a `koto rewind` makes name the objects they couldn't move.
+//! `koto session resolve --keep remote` and `koto session rebind` name the
+//! objects they couldn't move; a `koto rewind` moves none.
 //!
 //! Every command starts from a disposable `HOME` and workspace with every
 //! `KOTO_SESSION_*` and `AWS_*` variable removed; no test reaches a real
@@ -436,22 +436,6 @@ fn assert_refused(out: &Output, code: &str) -> Value {
     v
 }
 
-/// `out` exited 3 with a `push_owed` object whose `owed` names the
-/// context key `key`.
-fn assert_push_owed_naming(out: &Output, key: &str) -> Value {
-    let v = json_of(out);
-    let names = v["owed"]
-        .as_array()
-        .is_some_and(|owed| owed.iter().any(|o| o["key"] == key));
-    assert!(
-        out.status.code() == Some(3) && v["code"] == "push_owed" && names,
-        "expected exit 3 with one JSON object whose code is push_owed and whose owed names \
-         {key}; got {}",
-        describe(out)
-    );
-    v
-}
-
 // ---------------------------------------------------------------------------
 // The existence check before creating a session
 // ---------------------------------------------------------------------------
@@ -801,7 +785,7 @@ fn prune_in_the_first_workspace_leaves_a_same_host_import_alone() {
 }
 
 // ---------------------------------------------------------------------------
-// resolve, rebind and the rename a rewind makes
+// resolve, rebind, and a rewind that moves nothing
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -967,8 +951,11 @@ fn rebind_with_one_write_failing_names_it() {
     );
 }
 
+/// A rewind moves no child (DESIGN-parent-child-list.md, Decision 3), so on
+/// a cloud store it copies and deletes nothing: the child's objects stay
+/// under its name, and nothing is written under a `~<N>` name.
 #[test]
-fn rewind_with_one_move_failing_reports_push_owed_naming_it() {
+fn a_rewind_moves_no_child_object_in_the_bucket() {
     let f = Fixture::new();
     f.ok(&["init", "orch", "--template", "parent.md"]);
     f.ok(&["next", "orch"]);
@@ -977,20 +964,29 @@ fn rewind_with_one_move_failing_reports_push_owed_naming_it() {
     })
     .to_string();
     f.ok(&["next", "orch", "--with-data", &tasks]);
-    assert!(
-        f.session_dir("orch.task-a").is_dir(),
-        "the child wasn't materialized"
-    );
     f.add_on(&f.host, "orch.task-a", "notes.md", "child notes");
+    let child_key = f.key("orch.task-a", "ctx/notes.md");
     assert!(
-        f.s3.object(&f.key("orch.task-a", "ctx/notes.md")).is_some(),
+        f.s3.object(&child_key).is_some(),
         "the child's key isn't in the bucket: {:?}",
         f.s3.keys()
     );
 
-    f.s3.fail("PUT", &f.key("orch~1.task-a", "ctx/notes.md"), 500);
-    let out = f.koto(&["rewind", "orch"]);
-    assert_push_owed_naming(&out, "notes.md");
+    f.ok(&["rewind", "orch"]);
+    assert!(
+        f.s3.object(&child_key).is_some(),
+        "the child's object stays under its name: {:?}",
+        f.s3.keys()
+    );
+    assert!(
+        !f.s3.keys().iter().any(|k| k.contains("orch~")),
+        "nothing is written under an epoch branch: {:?}",
+        f.s3.keys()
+    );
+    assert!(
+        f.session_dir("orch.task-a").is_dir(),
+        "the child stays at its name"
+    );
 }
 
 // ---------------------------------------------------------------------------
