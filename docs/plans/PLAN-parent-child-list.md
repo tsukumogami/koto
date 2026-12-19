@@ -311,7 +311,21 @@ have timing tests that can fail once under full-suite load).
 
 ### Step 6: the sweep compares a child against the parent's registration
 
-The sweep that decides what a parent link names checks a child against the parent's registration instead of its name (the second half of koto#951), and the orphan list a spawning tick reports reads registered names, so a suffixed child isn't listed as an orphan on the tick that spawns it.
+**Goal**: `children_linked_to` in `src/cli/workspace.rs`, the walk that decides which sessions outside the walked set are a walked session's children, stops comparing a parent link with itself. Today it calls `link.names(&link.session, &id)`, so the name half of `ParentLink::names` always passes and only the id half does anything; a link written with no parent id (`session_id: None`) matches whatever session later takes that name (the second half of koto#951). The check moves to the walked session: a session is a child of walked session `w` when its link names `w` by name and, when both sides recorded one, by `w`'s header id. When `w` registers its children (`child_list::uses_child_list` on its log), the child must also be one of `w`'s registrations in any epoch (step 5 keeps earlier epochs' registrations in the log and their children at their names), matched on the child's name and header id through `child_list::registered_children_in` and `holds_registered`; a session that took a registered child's name under another id is not `w`'s child, whatever its link says. A parent off the child list keeps the name-and-id rule alone. The orphan list a spawning tick reports (`build_orphan_candidates` in `src/cli/batch.rs`) already reads registrations on the child list since step 2; this step pins that a suffixed child (`parent.<task>-2`, spawned after a rewind) is not listed as an orphan on the tick that spawns it, and that an earlier epoch's children are not listed either. The backfill is checked against the design's condition 2 so that children an older koto relocated on rewind (`<parent>~<N>.<task>`) don't join the current epoch.
+
+**Acceptance Criteria**:
+
+- [ ] A child whose parent link has no `session_id`, naming a parent that was cleaned up and whose name a new, unrelated session then took, is not swept or kept as the new session's child; a test covers it, and the same test with the link's id matching the new session's header counts it.
+- [ ] For a parent on the child list, a session at a registered child's name whose header id differs from the registration's is not counted as the parent's child by the sweep, and a registered child from an earlier epoch is.
+- [ ] After a rewind and resubmit, the spawning tick's `orphan_candidates` names neither the `-2` children nor the epoch-0 children.
+- [ ] The backfill registers only sessions named `<parent>.<something>`, as the design's condition 2 says: on a parent an older koto rewound, a leftover `<parent>~<N>.<task>` session is not registered in the current epoch and is not counted by the gate.
+- [ ] A parent with no registrations (`init --parent` children made by an older koto, no `child_list_begun`) is swept as before: the existing sweep and `kept_children` tests pass unchanged.
+
+**Check**: the new cases in `tests/batch_child_list_test.rs` (and the sweep's tests in `src/cli/workspace.rs`) pass alongside steps 1 to 5, and `cargo test` passes in full (the `workflows_surface::materialize` tests race on HOME in parallel and pass with `--test-threads=1`; `tests/pool_background.rs`, `session_pin_test::pinning_changes_no_hierarchy` and `decisions_wake_test::the_wake_file_stays_bounded_across_two_thousand_answers` have timing tests that can fail once under full-suite load).
+
+**Dependencies**: Step 5
+
+**Files**: `src/cli/workspace.rs`, `src/session/parent_link.rs`, `src/cli/child_list.rs`, `src/cli/batch.rs`, `tests/batch_child_list_test.rs`
 
 ### Step 7: an advance's reads are counted and a bucket-only child is read
 
