@@ -1,0 +1,143 @@
+---
+schema: plan/v2
+status: Active
+execution_mode: single-pr
+tracking_level: none
+upstream: docs/designs/DESIGN-parent-child-list.md
+milestone: "A parent holds the list of its children"
+step_count: 8
+---
+
+# PLAN: A parent holds the list of its children
+
+## Status
+
+Active
+
+## Scope Summary
+
+A batch parent records each child in its own log before it creates it
+(`ChildRegistered`, with a parent-minted session id), reads only its
+registered, uncollected children by name on each advance, and appends its
+own `ChildCompleted` for each finished one. A child's terminal tick stops
+writing to the parent. A lookalike name is skipped by a free-name search,
+`session cleanup` collects a finished child before removing it, rewind opens
+a new epoch instead of renaming children aside, and a parent already running
+a batch crosses over through a one-time backfill marked by `ChildListBegun`.
+The gate reports `child_missing`, `result_lost` and `unreadable`.
+
+Left out, as the design leaves them open: creating a child under its
+parent's bucket prefix (koto#702), a per-advance read cap, and removing the
+reader for `ChildCompleted` events older children still write (koto#669).
+
+## Decomposition Strategy
+
+**Walking skeleton, one pull request.** The design's pieces only show their
+value together: an event type with no writer, or a writer the gate doesn't
+read, changes nothing anyone can observe. Step 1 therefore crosses the whole
+path at once: the event types, the spawn that registers, the backfill for a
+batch already running, and the scheduler and gate reading the list instead
+of listing the store. Step 2 moves the result collection to the parent,
+which is what the design is for. Later steps each add one behaviour on top:
+the lookalike, cleanup, rewind, the sweep, the cost and cloud tests, and the
+docs.
+
+Before any name behaviour changed, the workspace's callers were searched for
+`superseded_branch`, `children_relocated` and child names built by hand as
+`<parent>.<task>`. None were found: the callers read child names from
+`koto workflows --children` or the gate output, which keep reporting each
+child's actual name.
+
+The repository's delivery preference is the default, consolidated, and no
+split branch fires: every step lands in one koto pull request.
+
+## Steps
+
+### Step 1: a batch parent finds its children from its own log
+
+**Goal**: The batch scheduler registers each child in the parent's log
+before creating it, and the scheduler and the `children-complete` gate read
+the parent's children from those registrations rather than from a listing of
+the store. A parent already running a batch with no registrations gets them
+from a one-time backfill. Crosses spawn, the parent's log, the scheduler and
+the gate, run on a three-task batch.
+
+**Acceptance Criteria**:
+
+- [ ] After `koto next` spawns a batch of three tasks, the parent's log holds
+  three `child_registered` events, each before its child exists, each naming
+  the child's session id, its name, its task and epoch 0, and each id equals
+  the `session_id` in that child's header.
+- [ ] The gate lists the three children with their states, and an advance of
+  a batch whose children are all registered makes no `list()` call on the
+  backend.
+- [ ] A parent log written by the previous release (children spawned, one
+  legacy `ChildCompleted`, no registrations) backfills on its first advance:
+  it registers each session that names the parent in its header, whose name
+  starts `<parent>.` and whose `parent_session_id` (when present) matches,
+  appends one `child_list_begun` marker, and reports the same results as
+  before. A second advance makes no listing call.
+- [ ] A log holding the new events reads without error in the reader crate,
+  and an older reader lands them in `Unknown`.
+
+**Check**: `cargo test --test batch_child_list_test` passes its spawn,
+registration and crossover cases, and `cargo test` passes in full.
+
+**Dependencies**: None
+
+**Files**: `koto-session-reader/src/engine/types.rs`, `src/cli/child_list.rs`, `src/cli/batch.rs`, `src/cli/init_child.rs`, `tests/batch_child_list_test.rs`
+
+### Step 2: the parent collects its children's results itself
+
+**Goal**: On each advance of a state with a `children-complete` gate, the
+parent reads each registered, uncollected child of the current epoch by name,
+checks the header id, and appends its own `ChildCompleted` for each terminal
+one. A child's terminal tick writes only its own log.
+
+**Acceptance Criteria**:
+
+- [ ] With the parent's state file made read-only, a child that finishes
+  exits 0 with no warning and leaves the parent's file byte-identical; once
+  write permission is back, the parent's next advance reports that child's
+  result.
+- [ ] A batch of three where two finish and one of those is removed with
+  `koto session cleanup` after the parent collected it reports both results
+  and the third child running.
+- [ ] A registered child whose name now holds a session with a different id,
+  or no session, is reported with `child_missing: true`, stays in
+  `outstanding`, counts toward `needs_attention`, and is not respawned.
+- [ ] A child that exists but can't be read is reported pending with
+  `unreadable: true`.
+- [ ] Once collected, a child is not read again on later advances.
+
+**Check**: `cargo test --test batch_child_list_test` passes its collection
+cases (the read-only parent, the removed child, the missing and unreadable
+children), and `cargo test` passes in full.
+
+**Dependencies**: Step 1
+
+**Files**: `src/cli/child_list.rs`, `src/cli/batch.rs`, `src/cli/mod.rs`, `tests/batch_child_list_test.rs`
+
+### Step 3: a lookalike name can't take a batch slot
+
+A session named like a child but not registered is skipped by a free-name search (`<parent>.<task>-2`), and `koto init --parent` and `koto session start --parent` register the child they create.
+
+### Step 4: session cleanup collects a finished child before removing it
+
+`koto session cleanup` on a registered, uncollected, finished child collects it into the parent first, and when the parent can't be written it warns and the parent later reports `child_missing` with `result_lost`.
+
+### Step 5: rewind opens a new epoch and renames nothing
+
+`koto rewind` on a batch parent leaves every old child where it is, reports `epoch` instead of `superseded_branch` and `children_relocated`, and `koto workflows --children <parent> --epoch <N>` lists an earlier epoch.
+
+### Step 6: the sweep compares a child against the parent's registration
+
+The sweep that decides what a parent link names checks a child against the parent's registration instead of its name (the second half of koto#951).
+
+### Step 7: an advance's reads are counted and a bucket-only child is read
+
+A counting backend shows a 200-child batch with 150 collected makes no listing call and 50 child reads, and a parent with no local copy of a child collects it from a fake bucket.
+
+### Step 8: docs and skills describe the child list
+
+The batch guides, the error and response references and the koto-user, koto-author and koto-adhoc skills describe the new gate fields, the rewind response and `--epoch`, and `DESIGN-batch-rewind.md` points to this design for what replaced the rename.
