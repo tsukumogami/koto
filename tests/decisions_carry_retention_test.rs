@@ -558,7 +558,8 @@ fn prune_leaves_a_kept_parents_children_area_untouched() {
     let kept = env.prune();
 
     assert!(env.exists("cp"), "the pinned parent was removed: {kept:?}");
-    // A hierarchy prune can't read keeps every member, the child included.
+    // Prune reads past the copies, so the finished child is removed (a
+    // prune that couldn't read the tree would keep every member).
     assert!(!env.exists("cpw"), "the finished child was kept: {kept:?}");
     assert_eq!(children_area(&env, "cp"), before);
 }

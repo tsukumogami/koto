@@ -1736,6 +1736,16 @@ pub enum DecisionsSubcommand {
         #[command(flatten)]
         args: decisions::AttemptsArgs,
     },
+    /// List and search the copies a session's children wrote into its
+    /// reserved area (`ctx/koto/children/`). A copy is accepted only when
+    /// the session's own children pointer for the child names the copy's
+    /// holder; the rest are listed apart as unlinked, unread, unreadable,
+    /// conflicting or invalid. The child's original is shown in place of
+    /// the copy while the child exists. Records nothing
+    Copies {
+        #[command(flatten)]
+        args: decisions::CopiesArgs,
+    },
     /// Write or read a question's content: the write-once bytes a person is
     /// shown, in the raiser's `koto/packets/`
     Content {
@@ -2922,6 +2932,7 @@ fn run_command(app: App) -> Result<()> {
                 | DecisionsSubcommand::Precedent { .. }
                 | DecisionsSubcommand::History { .. }
                 | DecisionsSubcommand::Attempts { .. }
+                | DecisionsSubcommand::Copies { .. }
                 | DecisionsSubcommand::Content {
                     action: decisions::ContentAction::Read { .. },
                 },
@@ -4280,6 +4291,7 @@ fn run_command(app: App) -> Result<()> {
                 DecisionsSubcommand::Attempts { args } => {
                     decisions::handle_attempts(&backend, &args)
                 }
+                DecisionsSubcommand::Copies { args } => decisions::handle_copies(&backend, &args),
                 DecisionsSubcommand::Content { action } => match action {
                     decisions::ContentAction::Write { name, id, file } => {
                         refuse_if_unlocated(&backend, &name, "decisions content write");
