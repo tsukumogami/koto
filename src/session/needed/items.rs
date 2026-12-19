@@ -193,8 +193,8 @@ pub fn responsible_name(backend: &Backend, session: &str) -> Result<Option<Strin
 
 /// Run the item rule over `under`, the sessions anchored under the path.
 /// `raisers` are other sessions that may hold a question naming one of
-/// them (every session the exact scan listed, or the index route's
-/// unvouched candidates), and `waits` the index's rows. `responsible`
+/// them (every session in the graph `judge` built, by either route), and
+/// `waits` the index's rows. `responsible`
 /// answers each session's responsible session, called once per session.
 pub fn judge_items(
     backend: &Backend,
@@ -461,15 +461,10 @@ pub fn kept_line(kept: &[Kept], responsible: &Result<Option<String>, String>) ->
         Ok(None) => "no reachable session".to_string(),
         Err(_) => "a session that can't be resolved".to_string(),
     };
-    let what = if first.what == "owed copy" {
-        "owed copy".to_string()
-    } else {
-        first.what.to_string()
-    };
     fit(
         &format!("needed{count}: session "),
         &first.session,
-        &format!(" has undecided {what} "),
+        &format!(" has undecided {} ", first.what),
         &first.identity,
         " for ",
         &for_whom,

@@ -110,7 +110,6 @@ pub struct Candidates {
 enum Fact {
     Session {
         id: Option<String>,
-        ordinary: bool,
         anchor: Option<String>,
     },
     Unreadable,
@@ -265,7 +264,6 @@ fn fold_row(index: &mut Index, row: &Value) -> Result<(), String> {
             let entry = index.sessions.entry(name.to_string()).or_default();
             entry.facts.push(Fact::Session {
                 id: str_field(row, "id").map(str::to_string),
-                ordinary: str_field(row, "kind") == Some("ordinary"),
                 anchor,
             });
             entry.fact_after_witness = true;
