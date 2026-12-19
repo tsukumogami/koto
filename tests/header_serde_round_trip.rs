@@ -109,6 +109,10 @@ fn pre_request_store_fixture_header_deserializes_with_defaults() {
     // written before `execution_dir` existed still loads, with no
     // anchor recorded. Its first tick adopts one (R14, R24).
     assert_eq!(parsed.execution_dir, None);
+    // A header written before replace existed reads as one that absorbed
+    // nothing and started where it stands.
+    assert!(parsed.absorbed.is_empty());
+    assert_eq!(parsed.root, None);
 }
 
 #[test]
