@@ -17,6 +17,13 @@
 //! segments ([`is_workspace_prefix`], [`is_session_name`], [`is_target_id`],
 //! [`is_decision_id`]); none is ever taken from a bundle.
 //!
+//! The receiving session is the one responsible for the child
+//! ([`route::responsible_for`]): the nearest reachable session up its chain,
+//! past a gone session along the child's recorded owner chain. When none is
+//! reachable the record is written with no copy and no spool. A spooled
+//! copy is re-aimed at the session responsible when it is retried, with the
+//! same bytes and the same key.
+//!
 //! The child keeps two records of its own beside its state file, outside
 //! `ctx/`, so no context-store write reaches them: its owner chain
 //! ([`owner_chain`]), rewritten at each copy write, and its first-copy time,
@@ -30,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::body::DecisionBody;
-use super::route::{self, Place, RouteError, Seen, StoreReads, TreeReads};
+use super::route::{self, Place, Responsible, RouteError, StoreReads, TreeReads};
 use super::store::{is_target_id, key_path, Area};
 use super::{is_decision_id, DecisionError, DECISIONS_AREA};
 use crate::session::fleet::{is_session_name, is_workspace_prefix, FleetBucket, PointerBody};
@@ -582,12 +589,6 @@ pub(crate) struct Receiving {
     pub owner_chain: Vec<Holder>,
 }
 
-/// The one call the receiving-session lookup makes to decide who owns a
-/// position. A later resolver replaces this call.
-fn owner_of<R: TreeReads>(reads: &R, position: &Place, seen: &Seen) -> Result<Place, RouteError> {
-    route::live_owner(reads, position, seen)
-}
-
 /// The workspace prefix of `place` as a key segment: the store's prefix
 /// under the local backend, else the place's own or its home's.
 pub(crate) fn hex_prefix(backend: &Backend, place: &Place) -> Option<String> {
@@ -599,10 +600,11 @@ pub(crate) fn hex_prefix(backend: &Backend, place: &Place) -> Option<String> {
     is_workspace_prefix(&prefix).then_some(prefix)
 }
 
-/// The session that receives copies of `session`'s records, with the
-/// session's position and owner chain; `None` when no live session is
-/// responsible for it, so nothing is copied. `Err` when a read failed and
-/// nothing was decided.
+/// The session that receives copies of `session`'s records, the session
+/// responsible for it ([`route::responsible_from`]), with the session's
+/// position and owner chain; `None` when no session up its chain is
+/// reachable, so nothing is copied. `Err` when a read failed and nothing
+/// was decided.
 pub(crate) fn receiving_session(
     backend: &Backend,
     session: &str,
@@ -614,10 +616,9 @@ pub(crate) fn receiving_session(
         Err(RouteError::Unreadable(e)) => return Err(e),
         Err(_) => return Ok(None),
     };
-    let receiver = match owner_of(&reads, &position, &seen) {
-        Ok(p) => p,
-        Err(RouteError::Unreadable(e)) => return Err(e),
-        Err(_) => return Ok(None),
+    let receiver = match route::responsible_from(&reads, &me, &position, &seen)? {
+        Responsible::Reached(p) => p,
+        Responsible::Unreached { .. } => return Ok(None),
     };
     let holder_of = |place: &Place, sid: String| -> Result<Holder, String> {
         let prefix = hex_prefix(backend, place)
@@ -643,17 +644,16 @@ pub(crate) fn receiving_session(
     }))
 }
 
-/// The receiving session for a spooled copy whose position is `position`,
-/// asked again before a retry: the re-aim step's one call to decide who
-/// owns the position. A later resolver replaces this call.
-pub(crate) fn reaim_receiver(backend: &Backend, position: &Holder) -> Option<Place> {
+/// The receiving session for `session`'s spooled copies, asked again
+/// before a retry: the session responsible for it
+/// ([`route::responsible_for`]). `None` when none is reachable or a read
+/// failed, so the spooled target is kept.
+pub(crate) fn reaim_receiver(backend: &Backend, session: &str) -> Option<Place> {
     let reads = StoreReads::new(backend);
-    let place = match backend {
-        Backend::Local(_) => Place::new("", position.name.clone()),
-        Backend::Cloud(_) => Place::new(position.prefix.clone(), position.name.clone()),
-    };
-    let seen = reads.read(&place).ok()??;
-    route::live_owner(&reads, &place, &seen).ok()
+    match route::responsible_for(&reads, &reads.local_place(session)) {
+        Ok(Responsible::Reached(p)) => Some(p),
+        _ => None,
+    }
 }
 
 // ===== The child's own records =====
@@ -992,7 +992,7 @@ fn record_matches(local: &LocalBackend, session: &str, bundle: &Bundle) -> bool 
 
 /// Retry `session`'s spooled copies, under its lock and after repair:
 /// a spool whose record was committed with its bytes is put (to the
-/// position's current receiving session, when that changed) and removed;
+/// session now responsible for it, when that changed) and removed;
 /// one whose record never committed is discarded, and so is one whose id
 /// a later record committed with other bytes: that spool came from a
 /// failed attempt, and the record now at the id was written with its own
@@ -1028,7 +1028,7 @@ pub(crate) fn retry_spooled(
                 continue;
             }
         }
-        let target = match reaim_receiver(backend, &spooled.holder) {
+        let target = match reaim_receiver(backend, session) {
             Some(now) if &now != spooled.target.receiver() => spooled
                 .target
                 .reaimed(now)

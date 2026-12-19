@@ -131,6 +131,42 @@ impl Tree {
             Ok(body(session, id, kind, "x"))
         })
     }
+
+    /// Tear `name` down: its whole session directory goes.
+    fn remove(&self, name: &str) {
+        std::fs::remove_dir_all(SessionBackend::session_dir(self.local(), name)).unwrap();
+    }
+
+    fn session_dir(&self, name: &str) -> PathBuf {
+        SessionBackend::session_dir(self.local(), name)
+    }
+}
+
+/// A hash of every path and every file's bytes under the tree's root,
+/// walked in sorted order.
+fn store_hash(t: &Tree) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let root = t._tmp.path();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut paths = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path.clone());
+            }
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    for path in paths {
+        path.strip_prefix(root).unwrap().hash(&mut hasher);
+        if path.is_file() {
+            std::fs::read(&path).unwrap().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 fn body(session: &str, id: &str, kind: &str, text: &str) -> DecisionBody {
@@ -854,6 +890,170 @@ fn the_first_copy_time_is_written_once() {
     assert_eq!(a.first_copy_at, b.first_copy_at);
     assert_ne!(a.written_at, b.written_at);
     assert_eq!(first_copy_at(t.local(), "child").unwrap(), a.first_copy_at);
+}
+
+// ===== The responsible session =====
+
+fn local_place(name: &str) -> Place {
+    Place::new("", name)
+}
+
+fn resolve(t: &Tree, child: &str) -> Result<route::Responsible, String> {
+    route::responsible_for(&StoreReads::new(&t.backend), &local_place(child))
+}
+
+#[test]
+fn the_resolver_follows_the_recorded_chain_and_writes_nothing() {
+    let t = Tree::new();
+    let g_sid = t.anchor("grand", None);
+    let p_sid = t.anchor("parent", Some("grand"));
+    t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+    t.write("child", "settle").unwrap();
+    assert_eq!(
+        owner_chain(t.local(), "child").unwrap(),
+        vec![t.holder("parent", &p_sid), t.holder("grand", &g_sid)]
+    );
+
+    t.remove("parent");
+    let before = store_hash(&t);
+    assert_eq!(
+        resolve(&t, "child"),
+        Ok(route::Responsible::Reached(local_place("grand")))
+    );
+    assert_eq!(store_hash(&t), before, "the resolver changed the store");
+}
+
+#[test]
+fn a_child_with_no_chain_resolves_like_live_owner() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    t.anchor("child", Some("parent"));
+    t.anchor("orphan", Some("gone-parent"));
+    let reads = StoreReads::new(&t.backend);
+    for name in ["child", "orphan"] {
+        assert!(owner_chain(t.local(), name).unwrap().is_empty());
+    }
+
+    let (position, seen) = route::position_of(&reads, &local_place("child")).unwrap();
+    let owner = route::live_owner(&reads, &position, &seen).unwrap();
+    assert_eq!(resolve(&t, "child"), Ok(route::Responsible::Reached(owner)));
+
+    let (position, seen) = route::position_of(&reads, &local_place("orphan")).unwrap();
+    assert_eq!(
+        route::live_owner(&reads, &position, &seen),
+        Err(RouteError::NoLiveOwner {
+            climbed: vec!["gone-parent".to_string()]
+        })
+    );
+    assert_eq!(
+        resolve(&t, "orphan"),
+        Ok(route::Responsible::Unreached {
+            climbed: vec!["gone-parent".to_string()]
+        })
+    );
+}
+
+#[test]
+fn a_grandparent_receives_when_the_direct_parent_is_gone() {
+    let t = Tree::new();
+    let g_sid = t.anchor("grand", None);
+    t.anchor("parent", Some("grand"));
+    let c_sid = t.anchor("child", Some("parent"));
+    let first = t.write("child", "raise").unwrap();
+    assert!(t.copy_path("parent", "child", &c_sid, &first.id).exists());
+
+    t.remove("parent");
+    let second = t.write("child", "settle").unwrap();
+    let path = t.copy_path("grand", "child", &c_sid, &second.id);
+    let bundle = read_bundle(&path);
+    assert_eq!(
+        bundle.record.body.as_bytes(),
+        stored(&t, "child", &second.id).as_slice()
+    );
+    assert_eq!(t.children_files("grand"), vec![path]);
+    assert!(
+        !t.session_dir("parent").exists(),
+        "nothing under the parent"
+    );
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+    assert_eq!(
+        owner_chain(t.local(), "child").unwrap(),
+        vec![t.holder("grand", &g_sid)]
+    );
+}
+
+#[test]
+fn a_re_aimed_spool_keeps_its_bytes_and_changes_the_target_key() {
+    if is_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tree::new();
+    t.anchor("grand", None);
+    t.anchor("parent", Some("grand"));
+    let c_sid = t.anchor("child", Some("parent"));
+    let ctx = t.ctx("parent");
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let first = t.write("child", "raise").unwrap();
+    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap();
+    assert_eq!(spooled.target.receiver(), &local_place("parent"));
+    let before = key_path(&t.ctx("parent"), spooled.target.key());
+
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o700)).unwrap();
+    t.remove("parent");
+    let owed = retry_spooled(&t.backend, "child", &c_sid);
+    assert!(owed.is_empty(), "{owed:?}");
+
+    let after = t.copy_path("grand", "child", &c_sid, &first.id);
+    assert_ne!(after, before, "the copy's target moved");
+    assert_eq!(
+        after,
+        key_path(&t.ctx("grand"), spooled.target.key()),
+        "the same key, in the session now responsible"
+    );
+    assert_eq!(
+        std::fs::read(&after).unwrap(),
+        spooled.bytes,
+        "the same bytes"
+    );
+    let reaimed = spooled.target.reaimed(local_place("grand")).unwrap();
+    assert_eq!(reaimed.receiver(), &local_place("grand"));
+    assert!(spooled.target.reaimed(local_place("a/b")).is_none());
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+}
+
+#[test]
+fn an_unreached_chain_writes_the_record_with_no_spool() {
+    let t = Tree::new();
+    t.anchor("grand", None);
+    t.anchor("parent", Some("grand"));
+    let c_sid = t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+    assert_eq!(owner_chain(t.local(), "child").unwrap().len(), 2);
+    // The first copy's spool is gone; its empty directory goes too.
+    std::fs::remove_dir(spool::dir(t.local(), &c_sid)).unwrap();
+
+    t.remove("parent");
+    t.remove("grand");
+    assert_eq!(
+        resolve(&t, "child"),
+        Ok(route::Responsible::Unreached {
+            climbed: vec!["parent".to_string(), "grand".to_string()]
+        })
+    );
+    let second = t.write("child", "settle").unwrap();
+    assert!(
+        stored(&t, "child", &second.id).len() > 2,
+        "the record is written"
+    );
+    assert!(!spool::dir(t.local(), &c_sid).exists(), "no spool");
+    assert!(
+        t.write("child", "settle").is_ok(),
+        "the child isn't refused"
+    );
 }
 
 // ===== The envelope =====

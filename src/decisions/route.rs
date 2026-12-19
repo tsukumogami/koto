@@ -11,10 +11,19 @@
 //! the session that continues it, else the next dispatcher up. A named
 //! recipient is accepted when it shares the raiser's root ([`same_tree`]).
 //!
+//! The session responsible for a child's decisions ([`responsible_for`])
+//! is found by the same climb. Where the climb stops at a session that is
+//! gone, it goes on along the owner chain the child keeps in its own store
+//! ([`TreeReads::owner_chain`]), nearest first, and gives the first
+//! reachable session ([`Responsible::Reached`]) or the names of every
+//! session it passed ([`Responsible::Unreached`]). A read that fails is an
+//! error, never an unreached result.
+//!
 //! Every read names a session: the raiser's chain upward, the recipient's
-//! chain upward, the successors of an ended dispatcher on the way, and
-//! the children of the raiser's own ancestors when a recipient has to be
-//! found on another machine. Nothing lists the bucket outside them. A
+//! chain upward, the successors of an ended dispatcher on the way, the
+//! sessions a child's owner chain names, and the children of the raiser's
+//! own ancestors when a recipient has to be found on another machine.
+//! Nothing lists the bucket outside them. A
 //! session in this host's store is read here; any other is read from the
 //! bucket under the prefix the record above it names, its current
 //! dispatcher read from the fetched state file with the same reader.
@@ -24,6 +33,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use crate::decisions::children::Holder;
 use crate::engine::types::{Event, EventPayload, SessionKind};
 use crate::session::continues_bucket::{self, CONTINUED_BY};
 use crate::session::fleet::{self, FleetBucket};
@@ -115,6 +125,28 @@ pub trait TreeReads {
         let _ = place;
         Ok(Vec::new())
     }
+    /// The owner chain recorded in `child`'s own store, nearest first:
+    /// empty when it has none. `Err` when a record is there but can't be
+    /// read. None by default.
+    fn owner_chain(&self, child: &Place) -> Result<Vec<Holder>, String> {
+        let _ = child;
+        Ok(Vec::new())
+    }
+    /// The place an owner-chain entry names, its segments already checked.
+    /// By default the entry's own prefix and name.
+    fn chain_place(&self, entry: &Holder) -> Place {
+        Place::new(entry.prefix.clone(), entry.name.clone())
+    }
+}
+
+/// The session responsible for a child's decisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Responsible {
+    /// The nearest reachable session.
+    Reached(Place),
+    /// No session up the chain is reachable; `climbed` names the sessions
+    /// passed on the way, nearest first.
+    Unreached { climbed: Vec<String> },
 }
 
 /// Why routing refused.
@@ -172,7 +204,26 @@ pub fn live_owner<R: TreeReads>(
 ) -> Result<Place, RouteError> {
     let mut visited: BTreeSet<Place> = BTreeSet::from([position.clone()]);
     let mut climbed: Vec<String> = Vec::new();
-    let mut next = owner_above(seen);
+    match climb(reads, owner_above(seen), &mut visited, &mut climbed, false)? {
+        Some(live) => Ok(live),
+        None => Err(RouteError::NoLiveOwner { climbed }),
+    }
+}
+
+/// Climb from `start`: the first live session, or, past one that ended,
+/// the live session continuing it, else the next dispatcher up. `None`
+/// at a session that is gone, at a place already in `visited`, once
+/// `climbed` holds [`MAX_CLIMB`] names, or at the top of the records.
+/// Each ended or gone session passed is added to `climbed`. With `strict`,
+/// a successor whose read fails is an error rather than passed over.
+fn climb<R: TreeReads>(
+    reads: &R,
+    start: Option<Place>,
+    visited: &mut BTreeSet<Place>,
+    climbed: &mut Vec<String>,
+    strict: bool,
+) -> Result<Option<Place>, RouteError> {
+    let mut next = start;
     while let Some(at) = next.take() {
         if climbed.len() >= MAX_CLIMB || !visited.insert(at.clone()) {
             break;
@@ -182,24 +233,94 @@ pub fn live_owner<R: TreeReads>(
             break;
         };
         if !here.ended {
-            return Ok(at);
+            return Ok(Some(at));
         }
         climbed.push(at.name.clone());
-        if let Some(live) = live_successor(reads, &at, &mut visited, &mut climbed)? {
-            return Ok(live);
+        if let Some(live) = live_successor(reads, &at, visited, climbed, strict)? {
+            return Ok(Some(live));
         }
         next = owner_above(&here);
     }
-    Err(RouteError::NoLiveOwner { climbed })
+    Ok(None)
+}
+
+/// The session responsible for `child`'s decisions: the nearest reachable
+/// session up its chain. It climbs from `child`'s position as
+/// [`live_owner`] does; where that climb stops, it climbs from each entry
+/// of the child's recorded owner chain in turn ([`TreeReads::owner_chain`]),
+/// skipping an entry whose prefix or name fails [`fleet::is_workspace_prefix`]
+/// or [`fleet::is_session_name`], and one already passed. [`MAX_CLIMB`] and
+/// [`MAX_SUCCESSORS`] bound the whole walk. A child that isn't there goes
+/// straight to its owner chain. Reads only; `Err` when a read failed.
+pub fn responsible_for<R: TreeReads>(reads: &R, child: &Place) -> Result<Responsible, String> {
+    match position_of(reads, child) {
+        Ok((position, seen)) => responsible_from(reads, child, &position, &seen),
+        Err(RouteError::Unknown) => {
+            follow_chain(reads, child, &mut BTreeSet::new(), &mut Vec::new())
+        }
+        Err(e) => Err(read_error(e)),
+    }
+}
+
+/// [`responsible_for`] from `child`'s `position` and what was read of it
+/// ([`position_of`]), so neither is read again.
+pub fn responsible_from<R: TreeReads>(
+    reads: &R,
+    child: &Place,
+    position: &Place,
+    seen: &Seen,
+) -> Result<Responsible, String> {
+    let mut visited: BTreeSet<Place> = BTreeSet::from([position.clone()]);
+    let mut climbed: Vec<String> = Vec::new();
+    if let Some(live) =
+        climb(reads, owner_above(seen), &mut visited, &mut climbed, true).map_err(read_error)?
+    {
+        return Ok(Responsible::Reached(live));
+    }
+    follow_chain(reads, child, &mut visited, &mut climbed)
+}
+
+/// Climb from each valid, unvisited entry of `child`'s owner chain in
+/// turn: the first session reached, else [`Responsible::Unreached`].
+fn follow_chain<R: TreeReads>(
+    reads: &R,
+    child: &Place,
+    visited: &mut BTreeSet<Place>,
+    climbed: &mut Vec<String>,
+) -> Result<Responsible, String> {
+    visited.insert(child.clone());
+    for entry in reads.owner_chain(child)? {
+        if !fleet::is_workspace_prefix(&entry.prefix) || !fleet::is_session_name(&entry.name) {
+            continue;
+        }
+        let start = reads.chain_place(&entry);
+        if let Some(live) = climb(reads, Some(start), visited, climbed, true).map_err(read_error)? {
+            return Ok(Responsible::Reached(live));
+        }
+    }
+    Ok(Responsible::Unreached {
+        climbed: std::mem::take(climbed),
+    })
+}
+
+/// A routing error as the resolver reports it.
+fn read_error(e: RouteError) -> String {
+    match e {
+        RouteError::Unreadable(m) => m,
+        other => format!("{other:?}"),
+    }
 }
 
 /// The first live session continuing `ended`, following successors that
-/// ended in turn; a workflow stands for the anchor holding it.
+/// ended in turn; a workflow stands for the anchor holding it. A
+/// successor that isn't there is passed over; one whose read fails is
+/// passed over too, unless `strict`, when the failure is returned.
 fn live_successor<R: TreeReads>(
     reads: &R,
     ended: &Place,
     visited: &mut BTreeSet<Place>,
     climbed: &mut Vec<String>,
+    strict: bool,
 ) -> Result<Option<Place>, RouteError> {
     let mut queue = vec![ended.clone()];
     let mut followed = 0;
@@ -209,8 +330,11 @@ fn live_successor<R: TreeReads>(
             if followed > MAX_SUCCESSORS {
                 return Ok(None);
             }
-            let Ok((place, seen)) = position_of(reads, &s) else {
-                continue;
+            let (place, seen) = match position_of(reads, &s) {
+                Ok(found) => found,
+                Err(RouteError::Unknown) => continue,
+                Err(e) if strict => return Err(e),
+                Err(_) => continue,
             };
             if !visited.insert(place.clone()) {
                 continue;
@@ -713,6 +837,24 @@ impl TreeReads for StoreReads<'_> {
                 .map(|n| self.local_place(n))
                 .collect(),
         )
+    }
+
+    /// Read from this host's store only: the record sits beside the
+    /// child's state file, so a child held only in the bucket has none.
+    fn owner_chain(&self, child: &Place) -> Result<Vec<Holder>, String> {
+        if !self.is_local(child) {
+            return Ok(Vec::new());
+        }
+        crate::decisions::children::owner_chain(self.local(), &child.name)
+    }
+
+    /// The entry's name with an empty prefix under the local backend, as
+    /// every local place has; the entry's own prefix in the bucket.
+    fn chain_place(&self, entry: &Holder) -> Place {
+        match self.backend {
+            Backend::Local(_) => Place::new("", entry.name.clone()),
+            Backend::Cloud(_) => Place::new(entry.prefix.clone(), entry.name.clone()),
+        }
     }
 
     fn locate(&self, name: &str, near: &[Place]) -> Result<Option<Place>, String> {
