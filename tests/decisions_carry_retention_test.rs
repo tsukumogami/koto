@@ -455,10 +455,10 @@ fn a_closed_question_releases_both_ends_of_the_hop() {
     let q = old_lane_carry(&env);
     env.moot(&q);
 
-    env.prune();
+    let kept = env.prune();
 
     for name in ["d", "d2", "l2", "w2"] {
-        assert!(!env.exists(name), "{name} was kept");
+        assert!(!env.exists(name), "{name} was kept: {kept:?}");
     }
     assert!(env.exists("l"), "the pinned lane was removed");
 }

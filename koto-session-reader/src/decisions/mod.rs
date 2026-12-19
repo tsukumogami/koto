@@ -82,21 +82,6 @@ pub fn is_children_area_key(key: &str) -> bool {
     first.eq_ignore_ascii_case("koto") && second.eq_ignore_ascii_case("children")
 }
 
-#[cfg(test)]
-mod write_once_tests {
-    use super::*;
-
-    #[test]
-    fn is_write_once_key_covers_children_area() {
-        assert!(is_write_once_key("koto/children/x/y/z/000000000001"));
-        assert!(is_write_once_key("KOTO/Children/x/y/z/000000000001"));
-        assert!(is_write_once_key("koto/decisions/000000000001"));
-        assert!(!is_write_once_key("koto/links/held-by/a"));
-        assert!(!is_write_once_key("koto/childrenx/a"));
-        assert!(!is_write_once_key("notes/koto/children/a"));
-    }
-}
-
 /// Whether `id` is a decision id: exactly [`ID_WIDTH`] ASCII digits.
 pub fn is_decision_id(id: &str) -> bool {
     id.len() == ID_WIDTH && id.bytes().all(|b| b.is_ascii_digit())
@@ -192,4 +177,19 @@ fn name_problem(name: &str) -> Option<NameProblem> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod write_once_tests {
+    use super::*;
+
+    #[test]
+    fn is_write_once_key_covers_children_area() {
+        assert!(is_write_once_key("koto/children/x/y/z/000000000001"));
+        assert!(is_write_once_key("KOTO/Children/x/y/z/000000000001"));
+        assert!(is_write_once_key("koto/decisions/000000000001"));
+        assert!(!is_write_once_key("koto/links/held-by/a"));
+        assert!(!is_write_once_key("koto/childrenx/a"));
+        assert!(!is_write_once_key("notes/koto/children/a"));
+    }
 }
