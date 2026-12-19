@@ -256,6 +256,16 @@ match, so a new verb still can't compile until someone decides. Under
 the build is below the floor, and otherwise lets the offline write land
 locally and stay owed, for the next online command to push through the gate.
 
+When the pre-check can't get an answer (no memo entry young enough and a
+listing that fails), it doesn't refuse. It records "no answer" as the
+process's floor answer, and the gate then withholds every bucket write in
+that process, so the command behaves exactly as it does today on an
+unreachable bucket: it runs on this host, sends no write, and ends
+`push_owed`, exit 3, with the writes owed. The next command that gets an
+answer pushes them through the gate, or refuses if it's below the floor.
+So "before the first write" means before the first bucket write in every
+case, and before the first local write whenever the floor answered.
+
 The gate is a wrapper type that replaces the raw `s3::Bucket` everywhere
 koto holds one: `create_bucket` returns it, and `CloudBackend::with_parts`,
 `src/session/sync.rs`, `src/session/cloud_continues.rs`, the index commands
@@ -340,7 +350,9 @@ The verbs are a sibling group of `koto session index`, in
 `src/cli/session_floor.rs`, and copy its conventions: resolve the bucket,
 refuse the local backend and `--offline` with exit 2 before any request,
 print the plan, ask `[y/N]` unless given `--yes`, write each request once,
-exit 3 when the bucket doesn't answer. All three list the floor live and
+exit 3 when the bucket doesn't answer. All three list the floor live,
+paging through the whole prefix rather than stopping at the write path's
+one page, so a flooded prefix can still be shown and cleared, and they
 never use the memo; after a write lands they record the new listing in this
 host's memo, so the raising host is bound at once and others within the
 window.
@@ -400,8 +412,10 @@ answers `InEffect`, `Pending` (with the wait, on the bucket's clock), or one
 of `Missing`, `TooLow`, `Unreadable` and `NoAnswer`. Replace keeps its own
 compiled `required`, the reader release its Decision 6 names, maps the
 first three refusals to `replace_floor_unmet` (exit 2) and `NoAnswer` to
-exit 3, and decides itself whether to wait out `Pending`. `show` calls the
-same helper, so an operator and replace can't disagree.
+exit 3, and decides itself whether to wait out `Pending`, which is never a
+pass. Its one call per run should be the last read before the seal, so a
+floor lowered during the run stops the seal. `show` calls the same helper,
+so an operator and replace can't disagree.
 
 An operator raises, after confirming every host that should keep writing
 runs the named release, typically once a release that needs the floor is
@@ -490,11 +504,13 @@ helper tells replace when a floor binds every floor-aware host.
 ```
 src/session/floor.rs       Release parse and compare, key parse,
                            FLOOR_WINDOW, FLOOR_MARGIN, the memo
-                           (cloud-floor.json), FloorAnswer, floor_effect
-src/session/gated.rs       GatedBucket: wraps s3::Bucket; reads pass
-                           through; every write checks read-only, offline
-                           and the floor; floor_records() for koto-floor.
-                           keys only
+                           (cloud-floor.json), FloorAnswer, FloorGuard
+                           (the per-process answer), floor_effect
+src/session/gated.rs       GatedBucket: wraps s3::Bucket and holds a
+                           FloorGuard; reads pass through, get_with_date
+                           returns the Date header; every write checks
+                           read-only, offline and the floor;
+                           floor_records() for koto-floor. keys only
 src/cli/store_guard.rs     classify() gains the floor exemptions
                            (session floor lower, host-local-only verbs)
 src/cli/mod.rs             run_command: refuse_if_below_floor beside
@@ -519,16 +535,37 @@ pub const FLOOR_WINDOW: Duration = Duration::from_secs(300);
 pub const FLOOR_MARGIN: Duration = REQUEST_TIMEOUT * 2 + Duration::from_secs(60);
 
 pub struct Release { major: u64, minor: u64, patch: u64 }
+pub struct Running { release: Release, before: bool } // before: bare X.Y.Z-dev
 impl Release {
     pub fn parse(s: &str) -> Option<Release>;        // "X.Y.Z" only
-    pub fn running() -> Option<Release>;             // from KOTO_VERSION
-    pub fn meets(running: Option<&Release>, floor: &Release) -> bool;
+}
+impl Running {
+    pub fn current() -> Option<Running>;             // from KOTO_VERSION
+    pub fn meets(running: Option<&Running>, floor: &Release) -> bool;
 }
 
 pub enum FloorAnswer {
     None,                                  // no keys
     Floor { floor: Release, key: String, raised_at: SystemTime },
     Unreadable { key: String },            // fails closed
+    Denied,                                // 401/403: credentials_rejected
+    NoAnswer,                              // withhold every bucket write
+}
+
+/// One per (endpoint, bucket) per process, shared by the pre-check and
+/// every GatedBucket built for that bucket, so they read one answer.
+pub struct FloorGuard {
+    endpoint: String, bucket: String,
+    memo: PathBuf,                         // <journal root>/cloud-floor.json
+    window: Duration,                      // FLOOR_WINDOW, or a lower setting
+    held: Mutex<Option<(FloorAnswer, Instant)>>,
+}
+impl FloorGuard {
+    pub fn for_bucket(config: &CloudConfig, journal_root: &Path) -> Arc<FloorGuard>;
+    /// Memo if young enough, else one listing through `list`; re-lists when
+    /// the held answer is older than the window.
+    pub fn answer(&self, list: impl FnOnce() -> ListResult) -> &FloorAnswer;
+    pub fn check_write(&self, list: impl FnOnce() -> ListResult) -> Result<(), FloorRefusal>;
 }
 
 pub fn floor_effect(bucket: &GatedBucket, required: &Release)
@@ -541,21 +578,36 @@ pub enum FloorUnmet { Missing, TooLow { floor: Release, required: Release },
                       Unreadable { key: String }, NoAnswer(anyhow::Error) }
 ```
 
-`Release::running()` reads `KOTO_VERSION` in the two shapes `build.rs`
+`FloorGuard::for_bucket` returns the same `Arc` for the same endpoint and
+bucket from a process-wide map, as the probe answers are kept today. The
+pre-check builds the guard and a `GatedBucket` from the resolved
+configuration (no request), asks `answer`, and refuses or goes on; the
+`GatedBucket` that `build_backend` later builds for the same bucket holds
+the same guard, so the tick's writes reuse that answer without a request.
+`GatedBucket` holds its guard and calls `check_write` at the top of every
+write method, with its own raw bucket's listing as `list`.
+
+`GatedBucket::get_with_date(key)` returns the body and the response's
+`Date` header (rust-s3's `ResponseData::headers`); `floor_effect` and
+`show` use it on the winning key to learn the bucket's "now". It's a read,
+so it passes through the gate.
+
+`Running::current()` reads `KOTO_VERSION` in the two shapes `build.rs`
 gives it. `X.Y.Z` (an exact tag) and `X.Y.Z-dev+<hash>` (commits after tag
 X.Y.Z) both read as X.Y.Z. A bare `X.Y.Z-dev`, Cargo's version between
 releases when no tag is visible, reads as just below X.Y.Z: it meets any
 floor under X.Y.Z and not X.Y.Z itself. Anything else, `unknown` included,
-reads as `None`, and `meets(None, _)` is false.
+reads as `None`, and `Running::meets(None, _)` is false.
 
 The memo is `cloud-floor.json` in the koto home's journal root:
 
 ```json
-{"version":1,"entries":[{"endpoint":"https://s3.example.com","bucket":"team-sessions","keys":["koto-floor.v1.0.58.0"],"read_at":"2027-01-04T10:00:00Z"}]}
+{"version":1,"entries":[{"endpoint":"https://s3.example.com","bucket":"team-sessions","keys":["koto-floor.v1.0.58.0"],"read_at":"2027-01-04T10:00:00Z","highest_seen":"0.58.0"}]}
 ```
 
 It's capped in bytes, written by temp-file rename and user-only, like the
-name-index memo.
+name-index memo. `highest_seen` only rises; a listing whose floor is below
+it prints one stderr warning naming both values (Security Considerations).
 
 The refusal is a typed error, `VersionFloorUnmet { running, floor, bucket,
 applied }`, that `report_failure` renders as the object in Decision 2.
@@ -588,29 +640,31 @@ a replace run (later design)
 
 ## Implementation Approach
 
-### Phase 1: The floor module
-
-The parts with no effect on any command: release parsing and comparison,
-key parsing, the memo, `FloorAnswer`, `floor_effect` and the two constants,
-with unit tests for every case in Decision 1's answer list and every
-comparison example.
-
-Deliverables:
-
-- `src/session/floor.rs` and its tests
-
-### Phase 2: The gated bucket type
+### Phase 1: The gated bucket type
 
 A mechanical change: `GatedBucket` replaces the raw bucket at every holder,
 with `refuse_if_read_only` and `refuse_if_offline` moved into its write
-methods. No floor check yet, so behaviour is unchanged and every existing
-request-count test holds as it is. This is the change most likely to meet
-other open work in `src/session/cloud.rs`, so it lands on its own.
+methods and `get_with_date` added. No floor check yet, so behaviour is
+unchanged and every existing request-count test holds as it is. It comes
+first because everything after it takes `GatedBucket`, and it's the change
+most likely to meet other open work in `src/session/cloud.rs`, so it lands
+on its own.
 
 Deliverables:
 
 - `src/session/gated.rs`, and the type change across `cloud.rs`, `sync.rs`,
   `cloud_continues.rs`, the fleet and index modules
+
+### Phase 2: The floor module
+
+The parts no command calls yet: release parsing and comparison, key
+parsing, the memo, `FloorAnswer`, `FloorGuard`, `floor_effect` and the two
+constants, with unit tests for every case in Decision 1's answer list and
+every comparison example, against the fake bucket.
+
+Deliverables:
+
+- `src/session/floor.rs` and its tests
 
 ### Phase 3: The check and the refusal
 
@@ -624,7 +678,8 @@ typed refusal and its rendering. Tests against the fake bucket:
 - a build below the floor sends no write request and changes no local file
 - `--offline` reads only the memo
 - an unreachable floor read ends `push_owed`, exit 3, with nothing sent
-- an unreadable key and a 403 fail closed
+- an unreadable key, a truncated page and a 403 fail closed
+- a listing below the memo's `highest_seen` warns once
 - the local backend sends no request
 
 Deliverables:
@@ -638,7 +693,8 @@ Deliverables:
 
 `koto session floor show|raise|lower`, with tests for each guard (malformed
 version, `floor_above_build`, already met, unreadable key, the 412 and 501
-answers, lower's PUT-before-DELETE order and its exemption).
+answers, lower's PUT-before-DELETE order and its exemption, and `show` and
+`lower` on a prefix flooded past one page).
 
 Deliverables:
 
@@ -652,54 +708,90 @@ on every host that should keep writing.
 
 ## Security Considerations
 
-**Bucket text.** The floor comes from key names, which anyone with write
-access to the bucket controls. Keys parse only as `koto-floor.v1.` and three
-bounded decimal parts with no leading zeros; anything else fails closed and
-is named through the escaped, capped printer the index commands already use
-(`index_audit::shown`). The listing reads one page with a fixed key limit,
-and a truncated page fails closed. The gate never reads a key's body. The
-worst a crafted key can do is stop floor-aware writes, which write access
-can already do.
+The floor is a guard against honest, outdated writers. It isn't an access
+control: a patched client can skip it, and so can anyone who writes the
+bucket with another tool. What follows is about keeping it from failing
+open by accident, and from being lowered or flooded by anyone who can't
+already rewrite sessions.
+
+**Bucket text.** The floor comes from key names, which anyone who can write
+the `koto-floor.` prefix controls. Keys parse only as `koto-floor.v1.` and
+three bounded decimal parts with no leading zeros. Anything else fails
+closed and is named through the escaped, capped printer the index commands
+already use (`index_audit::shown`). The gate never reads a key's body.
+
+**Flooding.** The write path reads one page with a fixed key limit, and a
+truncated page fails closed, so planting more keys than a page holds stops
+every floor-aware writer. The operator verbs don't stop there: `show`,
+`raise` and `lower` page through the whole prefix, so `show` lists every
+key and `lower` removes every valid key above its target and every
+malformed one, however many were planted. Recovery from a flood is one
+`lower`, from any host.
 
 **Permissions.** Writers need ListBucket on the `koto-floor.` prefix, which
-is new for credentials that stop at a workspace prefix. `raise` and `lower`
-need PutObject and DeleteObject on that prefix. The memo is a user-only file
-under the koto home, written by temp-file rename. `lower`'s exemption is a
-handle that accepts only `koto-floor.` keys and keeps the read-only and
-offline refusals, so it can't become a general bypass.
+is new for credentials that stop at a workspace prefix, and `show` and
+replace's helper also need GetObject on it. `raise` and `lower` need
+PutObject and DeleteObject there. Those two grants should belong to the
+operator's credentials only, not to each host's writer credentials: a
+credential that can delete floor keys but can't write sessions could
+otherwise lower the floor, letting honest older builds back onto sealed
+sessions, without touching a session itself. The reference docs give the
+split as the recommended policy. The memo is a user-only file under the
+koto home, written by temp-file rename. `lower`'s exemption is a handle
+that accepts only `koto-floor.` keys and keeps the read-only and offline
+refusals, so it can't become a general bypass.
 
-**What's printed.** The refusal's upgrade command is a compiled-in constant,
-the README's install line, never built from bucket text, so a bucket can't
-point a user at another installer. It prints the bucket name and two
-versions, already in the host's configuration, and no endpoint, credential
-or bucket reply. `raise` stores the machine name and release in the key's
-body, as the name-index declaration does, readable by anyone who can read
-the bucket.
+**Transport and clocks.** A custom endpoint may be plain `http://`, which
+koto allows for local test stores. On such an endpoint an on-path attacker
+can forge an empty listing (no floor) or a `Date` header (replace thinks a
+floor is in effect early). The same attacker can already rewrite any
+session in transit, so the floor is no weaker than the rest of the store,
+and the design accepts that rather than refusing plain endpoints. The
+reference docs say a floor only means what it says over `https://`.
 
-**The floor is unauthenticated.** Anyone with write access can delete the
-keys, letting older floor-aware builds write again, or plant a high key,
-stopping every floor-aware writer. Write access is already full trust over
-every session in the bucket, since it can rewrite logs, fences and decisions
-directly, so the floor gives an attacker nothing new; it gives a mistake
-something new to break. `lower` is the only koto verb that removes keys, and
-it says what it gives up and asks first. Replace reads the floor live on
-every run, so a lowered floor stops new seals at once. Operators who want
-more can turn on bucket versioning or object lock for the `koto-floor.`
-prefix.
+**What's printed.** The refusal's upgrade command is a compiled-in
+constant, the README's install line, never built from bucket text, so a
+bucket can't point a user at another installer. A planted high key can make
+every host print it, so the koto-user skill tells agents to report
+`version_floor_unmet` to the person and never run the upgrade themselves.
+The refusal prints the bucket name and two versions, already in the host's
+configuration, and no endpoint, credential or bucket reply. `raise` stores
+the machine name and release in the key's body, as the name-index
+declaration does, readable by anyone who can read the bucket.
 
-**Residual risk.** A deleted floor quietly lets older floor-aware builds
-write again until someone notices, and seals already written are then
-exposed to them. Closing that would mean signing the floor, and nothing else
-in the bucket is signed either. Builds older than the floor-aware release
-are never refused at all.
+**A lowered floor.** Deleting keys lets older floor-aware builds write
+again, and seals already written are then exposed to them. `lower` is the
+only koto verb that removes keys, and it says what it gives up and asks
+first. Replace reads the floor live, and should make that read the last
+one before its seal, treating `Pending` as "not yet", never as success; a
+lowered floor then stops new seals at once. Each host's memo also keeps the
+highest floor it has seen for the bucket, and a fresh listing below that
+prints one warning on stderr naming both values, so a deleted floor doesn't
+go unnoticed on every host. Operators who want a record can turn on bucket
+versioning and access logging for the prefix. Object lock is the wrong
+tool: a retention lock on a mistaken high key would make it undeletable,
+and `lower` couldn't clear it.
+
+**Residual risk.** The floor isn't signed, so anyone holding the operator
+grant, or tooling outside koto, can still lower it quietly; the warning
+says so after the fact, not before. Closing that would mean signing the
+floor, and nothing else in the bucket is signed either. Builds older than
+the floor-aware release are never refused at all, and `raise` can't see
+which release each host runs, so the operator's check before the first
+raise is still a check by hand. Recording each writer's release in the
+bucket, so `raise` can warn about hosts it has seen write with an older
+one, is a possible follow-up.
 
 ## Consequences
 
 ### Positive
 
-- **A floor-aware build below the floor changes nothing.** No local append,
-  no gate, no action, no request; it says which version it is, which the
-  bucket wants and how to upgrade.
+- **A floor-aware build below the floor sends nothing to the bucket.** When
+  its pre-check sees the floor, from the memo or one listing, it also
+  appends nothing locally and runs no gate or action; it says which version
+  it is, which version the bucket wants and how to upgrade. Only the
+  backstop (a floor that rose mid-command) can leave a local append, which
+  stays on the host for an upgraded build to push.
 - **The tick costs what it cost.** A warm host sends the pinned nine; a cold
   host sends one listing more, once per window.
 - **Replace's floor dependency is one call,** answered on the bucket's
