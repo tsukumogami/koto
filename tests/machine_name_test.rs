@@ -589,7 +589,7 @@ fn the_project_config_never_supplies_the_machine_name() {
 }
 
 #[test]
-fn the_recorded_machine_survives_pull_push_resolve_rewind_cancel_and_rebind() {
+fn the_recorded_machine_survives_pull_push_resolve_rewind_cancel_and_a_directory_change() {
     let s3 = FakeS3::start(BUCKET);
     let tmp = tempfile::TempDir::new().unwrap();
     let root = std::fs::canonicalize(tmp.path()).unwrap();
@@ -622,7 +622,13 @@ fn the_recorded_machine_survives_pull_push_resolve_rewind_cancel_and_rebind() {
     assert_eq!(a.detail("wf")["machine"], machine_a);
 
     let moved = mkdir(root.join("moved"));
-    a.ok(&["session", "rebind", "wf", "--to", moved.to_str().unwrap()]);
+    a.ok(&[
+        "session",
+        "update",
+        "wf",
+        "--execution-dir",
+        moved.to_str().unwrap(),
+    ]);
     assert_eq!(a.detail("wf")["machine"], machine_a);
 
     let out = a.run_in(&moved, &["cancel", "wf"], None);

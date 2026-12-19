@@ -188,7 +188,7 @@ pub const RECOVERY_POINTER: &str =
 pub fn execution_anchor_adopted_notice(name: &str, anchor: &std::path::Path) -> String {
     format!(
         "[koto] Session '{}' had no recorded directory; it is now bound to {}. \
-         Later ticks must run there or below it -- `koto session rebind {}` moves it.\n\n",
+         Later ticks must run there or below it -- `koto session update {} --execution-dir <dir>` changes it.\n\n",
         name,
         anchor.display(),
         name,
@@ -227,8 +227,9 @@ pub fn environment_adopted_notice(
     format!(
         "[koto] Session '{name}' had no recorded command environment; its commands now run \
          with PATH={}, HOME={}, XDG_CONFIG_HOME={}.{dropped} Other variables reach them only \
-         when koto's default list or the template's pass_env names them. The record stays \
-         for the session's life; start a new session to run with a different one.\n\n",
+         when koto's default list or the template's pass_env names them. To record different \
+         values, run `koto session update {name} --refresh-environment` from the shell that \
+         has them.\n\n",
         show(&record.path),
         show(&record.home),
         show(&record.xdg_config_home),
@@ -255,9 +256,8 @@ pub fn command_environment_note(
         return None;
     }
     let remedy = format!(
-        "The recorded values don't change; to run with different values, start a new \
-         session: `koto init <new> --continues {name} --supersede`, or `koto cancel \
-         --cleanup {name}` then `koto init` again."
+        "To record this shell's values instead, run `koto session update {name} \
+         --refresh-environment`."
     );
     let stale_text = stale
         .iter()
@@ -1074,8 +1074,8 @@ pub enum NextErrorCode {
     ConcurrentAccess,
     /// The tick ran from a directory that is neither the session's
     /// execution anchor nor beneath it (R12). Caller error: run from
-    /// the anchor the message names, or rebind the session to where
-    /// the checkout now is.
+    /// the directory the message names, or set the session's directory
+    /// to where the checkout now is (`koto session update --execution-dir`).
     ExecutionAnchorMismatch,
     /// The session's recorded execution anchor names nothing on this
     /// machine (R15). Distinct from
@@ -1110,11 +1110,6 @@ pub enum NextErrorCode {
     /// writes nothing more to it. Caller error: continue in the newest
     /// session the message names.
     SessionSuperseded,
-    /// A whole-binding move fenced the session off from this tick: the tick
-    /// runs from under an anchor the move retired, deeper than the current
-    /// anchor it is also under. Nothing was written. Caller error: run from
-    /// the anchor the message names.
-    SessionRebound,
     /// A `--to` past a gate that hasn't passed named no decider with
     /// `--by`, and neither a harness session identifier nor an anchor
     /// establishes one (decision record, R24). Nothing was appended; a
@@ -1147,7 +1142,6 @@ impl NextErrorCode {
             NextErrorCode::NestedInvocation => 2,
             NextErrorCode::SessionMigrated => 2,
             NextErrorCode::SessionSuperseded => 2,
-            NextErrorCode::SessionRebound => 2,
             NextErrorCode::DeciderMissing => 2,
             NextErrorCode::InvalidDecision => 2,
             NextErrorCode::TemplateError => 3,

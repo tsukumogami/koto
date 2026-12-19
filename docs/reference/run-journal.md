@@ -131,7 +131,7 @@ in [Context reads](#context-reads).
 
 A session is created by `koto init` (with `--template` or `--from-stdin`,
 and with `--replace-terminal`), by every child spawn (batch tasks, skip
-markers and retry respawns included), by `koto session start --parent`, and by `koto session import`. `koto session rebind`
+markers and retry respawns included), by `koto session start --parent`, and by `koto session import`. `koto session update`
 writes no `session_started`.
 
 `state_entered` is written for the initial state, for each state a chained

@@ -58,16 +58,21 @@ pub(super) fn read_verb(command: &Command) -> Option<(&'static str, &str)> {
             // `chain` walks this host's copies of the sessions on the
             // chain, which a scratch read of one session can't give it,
             // and `open`, `attempts`, `precedent`, `history`, `raised`
-            // and `content read` read every session in the local store.
+            // and `content read` read every session in the local store;
+            // `copies` reads the session's children pointers and the
+            // originals in its children's stores.
             DecisionsSubcommand::Record { .. }
             | DecisionsSubcommand::Reverse { .. }
             | DecisionsSubcommand::Answer { .. }
             | DecisionsSubcommand::Readdress { .. }
             | DecisionsSubcommand::Carry { .. }
             | DecisionsSubcommand::Moot { .. }
+            | DecisionsSubcommand::Inherit { .. }
+            | DecisionsSubcommand::Dismiss { .. }
             | DecisionsSubcommand::SettleOnIntent { .. }
             | DecisionsSubcommand::Open { .. }
             | DecisionsSubcommand::Attempts { .. }
+            | DecisionsSubcommand::Copies { .. }
             | DecisionsSubcommand::Precedent { .. }
             | DecisionsSubcommand::History { .. }
             | DecisionsSubcommand::Raised { .. }

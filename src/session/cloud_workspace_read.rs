@@ -187,7 +187,10 @@ impl WorkspaceReader {
 
     /// [`WorkspaceReader::open`] with the bucket given, for tests.
     #[doc(hidden)]
-    pub fn with_bucket(bucket: Box<Bucket>, workspace: WorkspaceId) -> anyhow::Result<Self> {
+    pub fn with_bucket(
+        bucket: impl Into<GatedBucket>,
+        workspace: WorkspaceId,
+    ) -> anyhow::Result<Self> {
         let scratch = tempfile::Builder::new()
             .prefix("koto-workspace-read-")
             .tempdir()
@@ -286,6 +289,11 @@ impl WorkspaceReader {
             .backend
             .probe(name)
             .map_err(|e| self.unreadable(&format!("session '{}'", name), e))?;
+        let probe = if probe.state_etag.is_none() && probe.pointer {
+            self.follow_pointer(name)?.unwrap_or(probe)
+        } else {
+            probe
+        };
         if probe.marker && !self.backend.probes.serve_migrated {
             return Ok(());
         }
@@ -307,6 +315,35 @@ impl WorkspaceReader {
             .map_err(|e| self.unreadable(&format!("the state file of '{}'", name), e))?;
         self.backend.record_synced(name, Some(&etag), &bytes, false);
         Ok(())
+    }
+
+    /// Follow the home pointer the workspace's prefix holds for `name`, a
+    /// session set to run in the workspace whose own copy is under another
+    /// prefix ([`CloudBackend::follow_home_pointer`]), and list the session
+    /// there: the reads that follow go to that copy. `None` when the pointer
+    /// doesn't check out and the workspace is read as without one. A copy
+    /// that doesn't carry the pointer's `session_id` is
+    /// [`WorkspaceReadErrorCode::SessionNotFound`], naming why.
+    fn follow_pointer(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::session::sync_stamp::Probe>, WorkspaceReadError> {
+        let run = LookupRun::new(LookupLimits::lookup());
+        let bucket = lookup_bucket(&self.backend.bucket)
+            .map_err(|e| self.unreadable(&format!("session '{}'", name), format!("{e:#}")))?;
+        match self.backend.follow_home_pointer(name, run, &bucket) {
+            Ok(None) => Ok(None),
+            Ok(Some(_)) => self
+                .backend
+                .probe(name)
+                .map(Some)
+                .map_err(|e| self.unreadable(&format!("session '{}'", name), e)),
+            Err(e) if e.downcast_ref::<Unlocated>().is_some() => Err(WorkspaceReadError::new(
+                WorkspaceReadErrorCode::SessionNotFound,
+                format!("{e}"),
+            )),
+            Err(e) => Err(self.unreadable(&format!("session '{}'", name), format!("{e:#}"))),
+        }
     }
 
     /// Not found: the session, or the whole workspace when the bucket holds

@@ -355,11 +355,13 @@ credential:
 `reason` is `not-absolute` or `credential`. A child that copied its parent's record has nothing to
 report, so its response carries no `environment` object.
 
-**Nothing replaces the record.** No tick, attach, rebind or other verb rewrites it, because a
-command that could would be the same bypass with an extra step. To run a session's commands with
-different values, start a new session: `koto init <new> --continues <name> --supersede` takes the
-run over under a new name, recording the new session's values from its own process, or
-`koto cancel --cleanup <name>` and then `koto init` again starts over. A log written by an older
+**Only a deliberate refresh replaces the record.** No tick, attach or directory change rewrites
+it. To run a session's commands with different values, run
+`koto session update <name> --refresh-environment` from the shell that has them. It records that
+shell's `PATH`, `HOME` and `XDG_CONFIG_HOME` under the same rules as `koto init` (so a value
+carrying a credential is recorded unset), keeps the `pass` list, and appends an
+`environment_refreshed` event naming the variables that changed. A session created with
+`--legacy-environment` has no record and is refused. A log written by an older
 koto may still hold `environment_rerecorded` events: that release let an agent session taking a
 run over record a new environment.
 
@@ -396,7 +398,7 @@ appends one `environment_adopted` event and prefixes that response's `directive`
 notice:
 
 ```
-[koto] Session 'demo' had no recorded command environment; its commands now run with PATH=/home/dev/.cargo/bin:/usr/bin:/bin, HOME=/home/dev, XDG_CONFIG_HOME=(unset). Dropped PATH entries that resolve relative to the working directory: node_modules/.bin. Other variables reach them only when koto's default list or the template's pass_env names them. The record stays for the session's life; start a new session to run with a different one.
+[koto] Session 'demo' had no recorded command environment; its commands now run with PATH=/home/dev/.cargo/bin:/usr/bin:/bin, HOME=/home/dev, XDG_CONFIG_HOME=(unset). Dropped PATH entries that resolve relative to the working directory: node_modules/.bin. Other variables reach them only when koto's default list or the template's pass_env names them. To record different values, run `koto session update demo --refresh-environment` from the shell that has them.
 ```
 
 The next tick finds the record and takes the ordinary path.
@@ -415,7 +417,7 @@ stderr), the response's `directive` opens with a note. It names what failed, the
 or, when nothing is missing, the `PATH` the command ran under, and the remedy:
 
 ```
-[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH /home/dev/.nvm/versions/node/v20.1.0/bin. The recorded values don't change; to run with different values, start a new session: `koto init <new> --continues demo --supersede`, or `koto cancel --cleanup demo` then `koto init` again.
+[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH /home/dev/.nvm/versions/node/v20.1.0/bin. To record this shell's values instead, run `koto session update demo --refresh-environment`.
 ```
 
 A failing action is named as `the default action of state '<state>'`. Stale values with nothing
@@ -460,7 +462,7 @@ purpose, who is usually also the one who created it.
 | Editing the session header or log | -- | Not served |
 
 What you get is this: a session's `PATH`, `HOME` and `XDG_CONFIG_HOME` stay as recorded at
-creation, for the session's life. Shell and git or gh configuration
+creation until someone runs `koto session update --refresh-environment` on it. Shell and git or gh configuration
 injection names never reach its commands. It
 doesn't promise that an agent which also creates the session can't widen it. In this release
 that agent can pass `--legacy-environment`. Process attributes other than the environment, such as
@@ -918,11 +920,12 @@ Ticking from a different tree is refused with `execution_anchor_mismatch` and ex
 directory the session is bound to:
 
 ```json
-{"error":{"code":"execution_anchor_mismatch","message":"workflow 'demo' is bound to /home/dev/repo; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session rebind demo --to <dir>` if the checkout moved","details":[]}}
+{"error":{"code":"execution_anchor_mismatch","message":"workflow 'demo' is bound to /home/dev/repo; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update demo --execution-dir <dir>` if the checkout moved","details":[]}}
 ```
 
 An anchor that no longer resolves on this machine is a different code, `execution_anchor_unresolvable`
-(exit 3), because the repair differs: change directory for the first, rebind for the second.
+(exit 3), because the repair differs: change directory for the first, point the session at the
+checkout's new location for the second.
 
 ### What it does not do
 
@@ -972,27 +975,29 @@ The child rule matters because a child session isn't created from a directory a 
 standing in. Inheriting the parent's anchor is what keeps a whole workflow tree pointed at one
 checkout, regardless of where the spawning agent happened to be.
 
-### Rebinding, and sessions that predate anchoring
+### Changing the directory, and sessions that predate anchoring
 
-A developer whose checkout genuinely moved rebinds the session with one deliberate command:
+A developer whose checkout genuinely moved points the session at it with one deliberate command:
 
 ```
-koto session rebind <session> --to <dir>
+koto session update <session> --execution-dir <dir>
 ```
 
-`--to` is optional and defaults to the directory you run the command in, which is the common
-case: stand in the checkout you moved to and rebind. The target is canonicalized before it's
-recorded, and a directory that doesn't resolve is refused there and then rather than written and
-refused on every tick afterwards.
+It runs from any directory, and the old one needn't exist, so a session whose checkout was
+deleted can be pointed at a new one. The target is canonicalized before it's recorded, and a
+directory that doesn't resolve is refused there and then rather than written and refused on every
+tick afterwards.
 
-This is the only verb that changes an anchor, and the move lands in the log as an
-`execution_anchor_rebound` event carrying the directory the session left and the one it landed
-on, so a rebind is auditable rather than silent. Rebinding to the directory the session is
-already bound to writes nothing and reports `"rebound": false`. It works on any session,
-including one created by another session, and rebinding a child doesn't move its parent.
+This is the only verb that changes the directory, and the change lands in the log as an
+`execution_dir_changed` event carrying the directory the session left and the one it runs in now,
+so it's auditable rather than silent. It's a setting, not a move: the session keeps its id, its
+name and its place in the store, and nothing later is refused because the directory changed.
+Setting the directory the session already has writes nothing and reports `"changed": false`. It
+works on any session, including one created by another session, and changing a child's directory
+doesn't change its parent's.
 
 Both refusals name it, but the repairs still differ: the mismatch refusal can also be repaired by
-just running from the anchor, while the unresolvable one leaves rebinding as the only way out
+just running from the anchor, while the unresolvable one leaves the update as the only way out
 short of restoring the tree. Route on the error code rather than the message text.
 
 A session created before anchoring existed has no recorded directory, so it adopts the one it's
@@ -1000,7 +1005,7 @@ first ticked from, records an `execution_anchor_adopted` event, and says so once
 directive:
 
 ```
-[koto] Session 'demo' had no recorded directory; it is now bound to /home/dev/repo. Later ticks must run there or below it -- `koto session rebind demo` moves it.
+[koto] Session 'demo' had no recorded directory; it is now bound to /home/dev/repo. Later ticks must run there or below it -- `koto session update demo --execution-dir <dir>` changes it.
 ```
 
 It doesn't refuse, and it doesn't adopt silently. The next tick finds the anchor recorded and
@@ -1012,7 +1017,7 @@ happened to be current, which may not be the right one.
 - [Error codes and failure kinds](../reference/error-codes.md) -- the machine-readable
   vocabulary: error codes, exit codes, `failure_kind` values, and the anchoring refusals
 - [Session feed data contract](../reference/session-feed.md) -- `default_action_executed`,
-  `variable_captured`, `execution_anchor_adopted`, `execution_anchor_rebound`, and
+  `variable_captured`, `execution_anchor_adopted`, `execution_dir_changed`, and
   `environment_adopted` payloads, and the header's `command_environment` record
 - [Template format](../../plugins/koto-skills/skills/koto-author/references/template-format.md) --
   the full template surface this action sits inside

@@ -49,9 +49,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::session::gated::GatedBucket;
 use s3::error::S3Error;
 use s3::serde_types::ListBucketResult;
-use s3::Bucket;
 
 use crate::engine::types::{iso8601_at, parse_timestamp_to_systemtime};
 use crate::session::cloud::{is_workspace_prefix, marker_target_str, MIGRATED_MARKER};
@@ -201,7 +201,7 @@ const PAGE_BACKOFF: Duration = Duration::from_millis(250);
 /// long its last ask took. Only the dashboard's reader lists this way; the
 /// sync path follows every page.
 fn list_pages(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     delimiter: Option<&str>,
     max_pages: usize,
@@ -636,10 +636,65 @@ pub fn classify(scan: &[ScannedSession], local: &LocalView, now: SystemTime) -> 
         });
     }
     recede_named_sources(&mut out.rows);
+    out.hidden_sources += group_by_root(&mut out.rows);
     out.rows.sort_by(|a, b| {
         (a.workspace.as_str(), a.name.as_str()).cmp(&(b.workspace.as_str(), b.name.as_str()))
     });
     out
+}
+
+/// The `root` rule of [`classify`]: a row whose summary carries a replace's
+/// `root` lives at a synthetic prefix, so it is listed under the root's
+/// workspace prefix instead. The root's own row (its tombstone) is then
+/// dropped, and of several rows under one root and name (places a replace
+/// left before the newest) only the one with the newest last event stays.
+/// Returns how many rows were dropped.
+fn group_by_root(rows: &mut Vec<RemoteRow>) -> usize {
+    let root_of = |row: &RemoteRow| match &row.status {
+        RowStatus::Shown(summary) => summary
+            .root
+            .as_ref()
+            .filter(|r| is_workspace_prefix(&r.prefix) && r.prefix != row.workspace)
+            .cloned(),
+        RowStatus::Unknown { .. } => None,
+    };
+    let roots: HashSet<(String, String)> = rows
+        .iter()
+        .filter_map(|row| root_of(row).map(|r| (r.prefix, r.name)))
+        .collect();
+    if roots.is_empty() {
+        return 0;
+    }
+    let before = rows.len();
+    rows.retain(|row| {
+        root_of(row).is_some() || !roots.contains(&(row.workspace.clone(), row.name.clone()))
+    });
+    for row in rows.iter_mut() {
+        if let Some(root) = root_of(row) {
+            row.workspace = root.prefix;
+        }
+    }
+    let newest = |row: &RemoteRow| match &row.status {
+        RowStatus::Shown(summary) => (summary.last_event_at.clone(), summary.last_seq),
+        RowStatus::Unknown { .. } => (None, 0),
+    };
+    let mut keep: HashMap<(String, String), usize> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let at = (row.workspace.clone(), row.name.clone());
+        match keep.get(&at) {
+            Some(&j) if newest(&rows[j]) >= newest(row) => {}
+            _ => {
+                keep.insert(at, i);
+            }
+        }
+    }
+    let kept: HashSet<usize> = keep.into_values().collect();
+    let mut i = 0;
+    rows.retain(|_| {
+        i += 1;
+        kept.contains(&(i - 1))
+    });
+    before - rows.len()
 }
 
 /// The `sources` rule of [`classify`]: mark each row another shown row's
@@ -1028,9 +1083,9 @@ pub fn choose_prefixes(
 /// client with a [`REQUEST_TIMEOUT`] on every request, reached only through
 /// listings and GETs.
 pub struct RemoteReader {
-    bucket: Box<Bucket>,
+    bucket: GatedBucket,
     /// The same client, asking its listings in [`LIST_ENCODING`].
-    lister: Box<Bucket>,
+    lister: GatedBucket,
     host: String,
 }
 
@@ -1044,15 +1099,13 @@ impl RemoteReader {
     /// process that has called `s3::set_retries(0)`, as `koto dashboard`
     /// does; elsewhere rust-s3 asks each failed request once more on its
     /// own (see the module documentation).
-    pub fn new(bucket: &Bucket) -> Result<Self, ReadFailure> {
+    pub fn new(bucket: &GatedBucket) -> Result<Self, ReadFailure> {
         let host = host_of(&bucket.region().host());
-        let mut query = bucket.extra_query.clone();
-        query.insert("encoding-type".to_string(), LIST_ENCODING.to_string());
         let built = bucket
             .with_request_timeout(REQUEST_TIMEOUT)
             .and_then(|plain| {
-                let lister = plain.with_extra_query(query)?;
-                Ok((plain, Box::new(lister)))
+                let lister = plain.with_list_encoding(LIST_ENCODING)?;
+                Ok((plain, lister))
             });
         match built {
             Ok((bucket, lister)) => Ok(Self {
@@ -1496,7 +1549,11 @@ impl RemoteFeed {
     /// rows; [`RemoteFeed::set_local`] replaces it. Starting makes no
     /// request on the calling thread. When the reader can't be built
     /// ([`RemoteReader::new`]) the error is its [`ReadFailure`].
-    pub fn spawn(bucket: &Bucket, local: LocalView, interval: Duration) -> anyhow::Result<Self> {
+    pub fn spawn(
+        bucket: &GatedBucket,
+        local: LocalView,
+        interval: Duration,
+    ) -> anyhow::Result<Self> {
         let reader = RemoteReader::new(bucket)?;
         let (tx, snapshots) = mpsc::channel();
         let local = Arc::new(Mutex::new(local));
@@ -1597,6 +1654,7 @@ mod tests {
             state_etag: state_etag.to_string(),
             machine: Some("machine-a".to_string()),
             sources: Vec::new(),
+            root: None,
         }
     }
 
@@ -1712,6 +1770,40 @@ mod tests {
         // A readable summary is matched by session_id only.
         let c = classify(&[shown(WS, "wf", "other-id")], &local, now());
         assert_eq!(names(&c), vec![(WS, "wf", true)]);
+    }
+
+    #[test]
+    fn a_replaced_sessions_places_group_under_its_roots_workspace() {
+        use crate::session::summary::SummaryRoot;
+        let placed = |prefix: &str, id: &str, seq: u64| {
+            let mut s = summary(prefix, "wf", id, "s");
+            s.root = Some(SummaryRoot {
+                prefix: WS.to_string(),
+                name: "wf".to_string(),
+            });
+            s.last_seq = seq;
+            session(prefix, "wf", SummaryRead::Read(Box::new(s)))
+        };
+        // The root's tombstone, an earlier place a later replace sealed,
+        // and the newest place.
+        let first = "1111111111111111";
+        let second = "2222222222222222";
+        let scan = [
+            shown(WS, "wf", "root-id"),
+            placed(first, "first-id", 5),
+            placed(second, "second-id", 9),
+            shown(OTHER, "other", "other-id"),
+        ];
+        let c = classify(&scan, &LocalView::default(), now());
+        let mut want = vec![(WS, "wf", true), (OTHER, "other", true)];
+        want.sort();
+        assert_eq!(names(&c), want);
+        let row = c.rows.iter().find(|r| r.name == "wf").unwrap();
+        match &row.status {
+            RowStatus::Shown(s) => assert_eq!(s.session_id, "second-id"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(c.hidden_sources, 2);
     }
 
     #[test]
@@ -2014,21 +2106,22 @@ mod tests {
 
     /// A client of a bucket at `endpoint` whose requests fail after
     /// `timeout`.
-    fn bucket_at(endpoint: &str, timeout: Duration) -> Box<Bucket> {
+    fn bucket_at(endpoint: &str, timeout: Duration) -> GatedBucket {
         let region = s3::Region::Custom {
             region: "us-east-1".to_string(),
             endpoint: endpoint.to_string(),
         };
         let credentials =
             s3::creds::Credentials::new(Some("k"), Some("s"), None, None, None).unwrap();
-        Bucket::new("b", region, credentials)
+        s3::Bucket::new("b", region, credentials)
             .unwrap()
             .with_path_style()
             .with_request_timeout(timeout)
             .unwrap()
+            .into()
     }
 
-    fn list_error(bucket: &Bucket) -> S3Error {
+    fn list_error(bucket: &GatedBucket) -> S3Error {
         bucket
             .list(String::new(), Some("/".to_string()))
             .expect_err("the listing fails")

@@ -161,8 +161,9 @@ exited.
 
 `koto cancel` and removing a session stop a live run and record its slot's release, and a session
 that leaves the state stops the visit's run before anything else. A session with a run in flight
-can't be moved: `koto session rebind`, `koto session import` and a relocation refuse with
-`background_run_in_flight` until the run ends or is cancelled.
+can't be moved or pointed at another directory: `koto session update --execution-dir`,
+`koto session import` and a relocation refuse with `background_run_in_flight` until the run
+ends or is cancelled.
 
 ### Operator settings for background actions
 

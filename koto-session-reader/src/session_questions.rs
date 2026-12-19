@@ -411,18 +411,33 @@ fn build(
                 ctx.opened(path);
             }
         }
-        let entries = store::read_listed_as(
-            s,
-            listing,
-            || standing::header_session_id(ctx, s),
-            || {
+        let entries = store::read_listed_owned(s, listing, || {
+            let header = {
+                let path = ctx.state_file(s);
+                ctx.opened(&path);
+                crate::engine::persistence::read_header(&path).ok()
+            };
+            let imported = {
                 let path = ctx_dir.join("koto/imported-from");
                 if path.exists() {
                     ctx.opened(&path);
                 }
                 store::imported_from_id(&ctx.root, &ctx.session_dir(s))
-            },
-        );
+            };
+            crate::decisions::entry::OwnIds {
+                header: header.as_ref().map(|h| h.session_id.clone()),
+                absorbed: header
+                    .map(|h| {
+                        h.absorbed
+                            .into_iter()
+                            .filter(|a| !a.session_id.is_empty())
+                            .map(|a| (a.name, a.session_id))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                imported,
+            }
+        });
         sessions.insert(s.clone(), entries);
     }
     // A decision past its recording session's fence counts for nothing, so
@@ -441,8 +456,11 @@ fn build(
             cutoffs.insert(s.clone(), through);
         }
     }
+    let names: Vec<String> = sessions.keys().cloned().collect();
+    let claims =
+        crate::decisions::claims::resolve_logs(&names, |n| ctx.state_file(n), |p| ctx.opened(p));
     Ok((
-        Index::from_sessions_cut(sessions, cutoffs, loaded.clone()),
+        Index::from_sessions_cut(sessions, cutoffs, loaded.clone()).with_claims(claims),
         holders,
     ))
 }

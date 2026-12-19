@@ -54,9 +54,9 @@ repo-relative path written in code font, across `src/` and the user-facing
 docs and skills, refers to something that exists. Verbs resolve against the live
 clap tree, so nothing here is a list anyone maintains.
 
-It exists because v0.12.0 shipped an error message telling users to run
-`koto session rebind`, which does not exist, past fmt, clippy, the full suite,
-and CI. When it fires, the output names the token, where it is, and what to do.
+It exists because v0.12.0 shipped an error message telling users to run a
+`koto session` verb that didn't exist then (rebind), past fmt, clippy, the full
+suite, and CI. When it fires, the output names the token, where it is, and what to do.
 A name that is deliberately not built yet goes in `tests/doc_names.allow` with a
 reason and an issue -- deleting the check is not the remedy, and a record that
 stops matching is itself reported. `tests/doc_names.rs`'s header says what it

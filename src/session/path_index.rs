@@ -99,6 +99,10 @@ pub struct Candidates {
     /// they sort. A graph over these judges every candidate as the whole
     /// store would.
     pub closure: Vec<String>,
+    /// The `waits` rows whose raiser the store still lists: questions that
+    /// may wait on a session under the path. A raiser whose row wasn't
+    /// written is unvouched instead, so it is among the candidates.
+    pub waits: Vec<Wait>,
 }
 
 /// A fact row, as the index recorded it.
@@ -106,7 +110,6 @@ pub struct Candidates {
 enum Fact {
     Session {
         id: Option<String>,
-        ordinary: bool,
         anchor: Option<String>,
     },
     Unreadable,
@@ -149,6 +152,32 @@ struct Index {
     continues: Vec<(String, String, Option<String>)>,
     /// `(copy, from, from_id)`
     imports: Vec<(String, String, String)>,
+    /// `waits` rows, in the order they were written.
+    waits: Vec<Wait>,
+}
+
+/// A `waits` row: session `raiser` raised question `decision` naming
+/// session `recipient`, so while the question is open it waits on the
+/// recipient. Written best-effort after the raise; `needed` reads the
+/// raiser's own store to see whether the question is still open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub raiser: String,
+    pub raiser_id: String,
+    pub decision: String,
+    pub recipient: String,
+}
+
+impl Wait {
+    fn to_row(&self) -> String {
+        row(
+            "waits",
+            json!({
+                "raiser": self.raiser, "raiser_id": self.raiser_id,
+                "decision": self.decision, "recipient": self.recipient,
+            }),
+        )
+    }
 }
 
 /// Whether the header's `execution_dir` string `anchor` is at or under
@@ -235,7 +264,6 @@ fn fold_row(index: &mut Index, row: &Value) -> Result<(), String> {
             let entry = index.sessions.entry(name.to_string()).or_default();
             entry.facts.push(Fact::Session {
                 id: str_field(row, "id").map(str::to_string),
-                ordinary: str_field(row, "kind") == Some("ordinary"),
                 anchor,
             });
             entry.fact_after_witness = true;
@@ -263,6 +291,14 @@ fn fold_row(index: &mut Index, row: &Value) -> Result<(), String> {
                 str_field(row, "from").ok_or_else(bad)?.to_string(),
                 str_field(row, "from_id").unwrap_or_default().to_string(),
             ));
+        }
+        Some("waits") => {
+            index.waits.push(Wait {
+                raiser: str_field(row, "raiser").ok_or_else(bad)?.to_string(),
+                raiser_id: str_field(row, "raiser_id").unwrap_or_default().to_string(),
+                decision: str_field(row, "decision").ok_or_else(bad)?.to_string(),
+                recipient: str_field(row, "recipient").ok_or_else(bad)?.to_string(),
+            });
         }
         Some("witness") => {
             let name = str_field(row, "name").ok_or_else(bad)?;
@@ -543,9 +579,11 @@ pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
         let entry = &index.sessions[name];
         let under = entry.facts.iter().any(|fact| match fact {
             Fact::Unreadable | Fact::Long => true,
-            Fact::Session {
-                ordinary, anchor, ..
-            } => *ordinary && anchor.as_deref().is_none_or(|a| anchor_under(a, target)),
+            // Any kind: the item rule reads anchors and every other session
+            // anchored under the path, and the run rule skips them itself.
+            Fact::Session { anchor, .. } => {
+                anchor.as_deref().is_none_or(|a| anchor_under(a, target))
+            }
         });
         // A session with a witness but no fact row is unvouched in effect.
         if under || entry.facts.is_empty() {
@@ -556,9 +594,16 @@ pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
     candidates.retain(|name| is_session_entry(base, name));
 
     let closure = close_over_lineage(base, &index, &listed, &candidates);
+    let listed_set: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+    let waits = index
+        .waits
+        .into_iter()
+        .filter(|w| listed_set.contains(w.raiser.as_str()))
+        .collect();
     Ok(Candidates {
         candidates: candidates.into_iter().collect(),
         closure,
+        waits,
     })
 }
 
@@ -854,6 +899,19 @@ fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
         }
     }
     out.push_str(&lineage);
+    // A `waits` row records a raise, which no session's files restate in a
+    // form the rebuild reads, so the rows of sessions still listed are
+    // carried over from the index being replaced.
+    if let Ok(old) = read_index(base) {
+        let listed: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        for w in old
+            .waits
+            .iter()
+            .filter(|w| listed.contains(w.raiser.as_str()))
+        {
+            out.push_str(&w.to_row());
+        }
+    }
 
     let tmp = base.join(format!("{INDEX_FILE}.tmp-{}", std::process::id()));
     let written = (|| -> Result<()> {
@@ -879,7 +937,7 @@ fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
 
 /// The row types an index holds. A new type in `fold_row` goes here too, or
 /// `status` leaves it out of its counts.
-const ROW_TYPES: [&str; 7] = [
+const ROW_TYPES: [&str; 8] = [
     "built",
     "session",
     "unreadable",
@@ -887,6 +945,7 @@ const ROW_TYPES: [&str; 7] = [
     "continues",
     "import",
     "witness",
+    "waits",
 ];
 
 /// The sessions `needed` would read as candidates whatever the path, by why.
@@ -1299,6 +1358,40 @@ pub fn record_lineage(base: &Path, rows: &[LineageRow]) -> LineageGuard {
     guard
 }
 
+/// Append a `waits` row for `wait` after the raise it describes was written.
+/// Best effort, and never an error: a store with no index needs nothing
+/// (the exact scan reads every session), and when the index exists but the
+/// row wasn't written, the raiser's state log is touched so the index stops
+/// vouching for it and `needed` reads it as a candidate, which finds the
+/// question from the raiser's own store. A debug build skips the row under
+/// `KOTO_TEST_PATH_INDEX_SKIP_WAITS_ROW`.
+pub fn record_waits(base: &Path, wait: &Wait) {
+    let indexed = fs::symlink_metadata(base.join(INDEX_FILE)).is_ok()
+        || fs::symlink_metadata(base.join(LOCK_FILE)).is_ok();
+    if !indexed {
+        return;
+    }
+    let mut guard = hold_shared(base);
+    let skipped =
+        cfg!(debug_assertions) && std::env::var_os("KOTO_TEST_PATH_INDEX_SKIP_WAITS_ROW").is_some();
+    let recorded = !skipped && guard._lock.is_some() && append_rows(base, &[wait.to_row()]).is_ok();
+    if !recorded {
+        guard.unrecorded = vec![base.join(&wait.raiser).join(state_file_name(&wait.raiser))];
+    }
+}
+
+fn append_rows(base: &Path, lines: &[String]) -> Result<()> {
+    // No `create`: an index that isn't there isn't started by a writer.
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(base.join(INDEX_FILE))?;
+    for line in lines {
+        file.write_all(line.as_bytes())?;
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Take the index lock shared, appending nothing. See [`record_lineage`].
 pub fn hold_shared(base: &Path) -> LineageGuard {
     LineageGuard {
@@ -1391,6 +1484,23 @@ mod tests {
         assert!(read_index(tmp.path()).is_err());
         fs::write(tmp.path().join(INDEX_FILE), "{\"v\":1,\"t\":\"mystery\"}\n").unwrap();
         assert!(read_index(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn a_waits_row_round_trips_and_one_missing_a_field_is_refused() {
+        assert!(ROW_TYPES.contains(&"waits"));
+        let wait = Wait {
+            raiser: "asker".into(),
+            raiser_id: "sid".into(),
+            decision: "000000000001".into(),
+            recipient: "cpw".into(),
+        };
+        let mut index = Index::default();
+        let parsed: Value = serde_json::from_str(wait.to_row().trim()).unwrap();
+        fold_row(&mut index, &parsed).unwrap();
+        assert_eq!(index.waits, vec![wait]);
+        let bad = json!({"v":1,"t":"waits","raiser":"asker","decision":"000000000001"});
+        assert!(fold_row(&mut Index::default(), &bad).is_err());
     }
 
     #[test]

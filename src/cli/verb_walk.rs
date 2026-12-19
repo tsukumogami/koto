@@ -35,6 +35,13 @@ pub(crate) fn find<'a>(root: &'a clap::Command, words: &[String]) -> &'a clap::C
 /// A value clap accepts for `arg`: its first possible value, else a
 /// word that parses as a name, a path or a number alike.
 pub(crate) fn value_for(arg: &clap::Arg) -> String {
+    // A release argument (`koto session floor raise`) parses only as one.
+    if arg
+        .get_value_names()
+        .is_some_and(|names| names.iter().any(|n| n == "X.Y.Z"))
+    {
+        return "1.0.0".to_string();
+    }
     arg.get_possible_values()
         .first()
         .map(|v| v.get_name().to_string())

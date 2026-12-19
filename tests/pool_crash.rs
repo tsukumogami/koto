@@ -6,7 +6,8 @@
 //! its slot, an orphaned command keeps its slot and is never signalled,
 //! `koto cancel` and removal stop a runner and leave the queue, re-entry
 //! stops the previous visit's runner, the operator's `[background]` switch
-//! and cap apply, and a session can't move while its run is in flight.
+//! and cap apply, and a session can't be renamed or have its execution directory changed
+//! while its run is in flight.
 
 #![cfg(unix)]
 
@@ -807,11 +808,11 @@ fn a_hundred_kib_of_output_is_cut_to_its_first_64_kib() {
 }
 
 // ---------------------------------------------------------------------------
-// moves
+// execution directory changes
 // ---------------------------------------------------------------------------
 
 #[test]
-fn rebind_refuses_while_a_run_is_in_flight() {
+fn an_execution_dir_change_refuses_while_a_run_is_in_flight() {
     let host = Host::new(SIZE_ONE);
     let ws = host.workspace("ws-m");
     let elsewhere = host.workspace("ws-elsewhere");
@@ -823,9 +824,9 @@ fn rebind_refuses_while_a_run_is_in_flight() {
         &ws,
         &[
             "session",
-            "rebind",
+            "update",
             "m",
-            "--to",
+            "--execution-dir",
             elsewhere.to_str().unwrap(),
         ],
     );
@@ -841,13 +842,13 @@ fn rebind_refuses_while_a_run_is_in_flight() {
         &ws,
         &[
             "session",
-            "rebind",
+            "update",
             "m",
-            "--to",
+            "--execution-dir",
             elsewhere.to_str().unwrap(),
         ],
     );
-    assert_eq!(code, Some(0), "rebind after the run ended: {json}");
+    assert_eq!(code, Some(0), "the update after the run ended: {json}");
 }
 
 #[test]

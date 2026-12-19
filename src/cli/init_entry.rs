@@ -952,7 +952,7 @@ fn create(
     };
 
     if let Some(intent) = args.intent {
-        if let Err(e) = crate::cli::session::handle_update(backend, name, intent) {
+        if let Err(e) = crate::cli::session::record_intent(backend, name, intent) {
             eprintln!("warning: failed to record intent: {}", e);
         }
     } else {
@@ -1348,10 +1348,7 @@ mod tests {
                 bucket: None,
                 prefix: None,
             },
-            anchor_epoch: 0,
-            retired_anchors: Vec::new(),
-            whole_epoch: 0,
-            whole_parts_owed: false,
+            pointers: Vec::new(),
         };
         let r = check_origin("s", None, Some(&caller)).err().unwrap();
         let msg = r.body["error"].as_str().unwrap();
@@ -1413,10 +1410,7 @@ mod tests {
                 bucket: bucket.map(str::to_string),
                 prefix: None,
             },
-            anchor_epoch: 0,
-            retired_anchors: Vec::new(),
-            whole_epoch: 0,
-            whole_parts_owed: false,
+            pointers: Vec::new(),
         }
     }
 

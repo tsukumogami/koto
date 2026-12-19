@@ -105,9 +105,52 @@ pub(crate) fn read_listed_as(
     listing: store::Listing,
     own_id: impl FnOnce() -> Option<String>,
 ) -> Vec<Entry> {
-    koto_session_reader::decisions::entry::read_listed_as(session, listing, own_id, || {
-        imported_from_id(backend, session)
+    let mut listing = listing;
+    if listing.problem.as_deref() == Some(super::REPLACED_PROBLEM) {
+        listing.problem = Some(replaced_problem(backend, session));
+    }
+    koto_session_reader::decisions::entry::read_listed_owned(session, listing, || {
+        koto_session_reader::decisions::entry::OwnIds {
+            header: own_id(),
+            absorbed: absorbed_pairs(backend, session),
+            imported: imported_from_id(backend, session),
+        }
     })
+}
+
+/// What a session holding the replace marker reads as: replaced, and where
+/// its decisions are read now, from its seal when this host holds its log.
+fn replaced_problem(backend: &Backend, session: &str) -> String {
+    let path = backend
+        .session_dir(session)
+        .join(crate::session::state_file_name(session));
+    match koto_session_reader::engine::persistence::read_fence(&path) {
+        Ok(Some(f)) if f.is_replace_seal() => format!(
+            "{} by '{}' (session {}); read its decisions there",
+            koto_session_reader::decisions::REPLACED_DETAIL_PREFIX,
+            f.by,
+            f.by_session_id
+        ),
+        _ => super::REPLACED_PROBLEM.to_string(),
+    }
+}
+
+/// The `(name, session id)` pairs `session`'s header absorbed, read from
+/// this host's copy; none when it holds no copy or the header can't be
+/// read.
+pub(crate) fn absorbed_pairs(backend: &Backend, session: &str) -> Vec<(String, String)> {
+    let path = backend
+        .session_dir(session)
+        .join(crate::session::state_file_name(session));
+    koto_session_reader::engine::persistence::read_header(&path)
+        .map(|h| {
+            h.absorbed
+                .into_iter()
+                .filter(|a| !a.session_id.is_empty())
+                .map(|a| (a.name, a.session_id))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The filters R14 names; every one given must hold (AND).

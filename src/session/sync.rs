@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use s3::Bucket;
+use crate::session::gated::GatedBucket;
 
 use crate::session::context::{ContextStore, Manifest};
 use crate::session::local::LocalBackend;
@@ -91,7 +91,7 @@ unsafe impl Sync for ManifestCache {}
 ///
 /// Returns `None` if the fetch fails (S3 unreachable, key missing, etc.).
 pub fn fetch_remote_manifest(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     manifest_key: &str,
     session: &str,
     cache: &ManifestCache,
@@ -194,7 +194,7 @@ pub(crate) struct ReadBack {
 
 /// The bucket's manifest at `s3_key`, read now; `None` when the read fails
 /// or finds nothing.
-pub(crate) fn read_back(bucket: &Bucket, s3_key: &str) -> Option<ReadBack> {
+pub(crate) fn read_back(bucket: &GatedBucket, s3_key: &str) -> Option<ReadBack> {
     match bucket.get_object(s3_key) {
         Ok(reply) if reply.status_code() == 200 => Some(ReadBack {
             hashes: manifest_hashes(reply.bytes()),
@@ -251,7 +251,7 @@ fn forget_manifest(session_dir: &std::path::Path) {
 /// list is already recorded synced at its hash, so a sync that owes nothing
 /// costs no request. Returns whether a manifest went up.
 pub fn settle_manifest(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     session_dir: &std::path::Path,
     home: &str,
     manifest_s3_key: &str,
@@ -278,7 +278,7 @@ pub fn settle_manifest(
 
 /// [`settle_manifest`] without the owed record's bookkeeping.
 fn settle_manifest_untracked(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     session_dir: &std::path::Path,
     home: &str,
     manifest_s3_key: &str,
@@ -395,7 +395,7 @@ const CONTEXT_UPLOAD_BACKOFF: Duration = Duration::from_millis(250);
 /// after the write) is checked by reading the object back
 /// ([`object_holds`]); a refusal such as a 403 is not.
 pub(crate) fn put_confirmed(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     s3_key: &str,
     data: &[u8],
 ) -> Result<(), s3::error::S3Error> {
@@ -424,7 +424,7 @@ pub(crate) fn put_confirmed(
 /// first, so an object that isn't there costs no 404 and none of rust-s3's
 /// retry sleep; the bytes, not the ETag, since an ETag needn't be a hash of
 /// the content (it isn't one under SSE-KMS). Any failure is a no.
-fn object_holds(bucket: &Bucket, s3_key: &str, data: &[u8]) -> bool {
+fn object_holds(bucket: &GatedBucket, s3_key: &str, data: &[u8]) -> bool {
     let listed = bucket.list(s3_key.to_string(), None).is_ok_and(|pages| {
         pages
             .iter()
@@ -448,7 +448,7 @@ fn object_holds(bucket: &Bucket, s3_key: &str, data: &[u8]) -> bool {
 /// Returns each key that stays owed with why, for the caller to warn about.
 pub fn push_owed(
     local: &LocalBackend,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     session: &str,
     withheld: &[String],
@@ -465,7 +465,7 @@ pub fn push_owed(
 /// made.
 pub fn push_owed_typed(
     local: &LocalBackend,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     session: &str,
     withheld: &[String],
@@ -548,7 +548,7 @@ pub fn push_owed_typed(
 /// [`push_owed`], each key that stays owed a warning on stderr.
 pub fn push_owed_warning(
     local: &LocalBackend,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     session: &str,
     withheld: &[String],
@@ -575,7 +575,7 @@ pub fn withheld_keys(local: &LocalBackend, prefix: &str, session: &str) -> Vec<S
 /// Failures are logged to stderr but do not propagate.
 pub fn push_context_key(
     local: &LocalBackend,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     session: &str,
     key: &str,
@@ -601,7 +601,7 @@ pub fn push_context_key(
 /// ([`push_owed`]), then the manifest, which leaves out any still owed.
 pub fn try_push_context_key(
     local: &LocalBackend,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     session: &str,
     key: &str,
@@ -776,7 +776,7 @@ fn sortable_timestamp(ts: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 pub fn pull_context_if_newer(
     local: &LocalBackend,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     session: &str,
     key: &str,
@@ -895,7 +895,7 @@ pub fn pull_context_if_newer(
 
 /// The remote manifest's metadata for `key`, if the remote store has it.
 pub fn remote_key_meta(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     session: &str,
     key: &str,
@@ -913,7 +913,7 @@ pub fn remote_key_meta(
 /// does, the session's version record must not be pushed as synced.
 pub fn delete_context_key(
     local: &LocalBackend,
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     session: &str,
     key: &str,
@@ -955,7 +955,7 @@ pub fn delete_context_key(
 
 /// Check if a key exists in the remote manifest.
 pub fn remote_key_exists(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     prefix: &str,
     session: &str,
     key: &str,
@@ -968,7 +968,7 @@ pub fn remote_key_exists(
 
 /// List keys from the remote manifest, optionally filtered by prefix.
 pub fn remote_list_keys(
-    bucket: &Bucket,
+    bucket: &GatedBucket,
     s3_prefix: &str,
     session: &str,
     key_prefix: Option<&str>,

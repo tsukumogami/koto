@@ -395,7 +395,7 @@ pub(super) fn finish_quiet() {
 /// The refusal [`check`] found in place of a confirmed push, reported as the
 /// command reports it when it meets the refusal itself: `koto next` prints
 /// its error envelope on stdout, exit 2; any other command prints the
-/// refusal's message on stderr, exit 2 (`session_rebound`: 1). `Some(code)`
+/// refusal's message on stderr, exit 2. `Some(code)`
 /// when one was reported. A write the bucket refused outright is never
 /// answered as if it were confirmed.
 fn report_refusal() -> Option<i32> {
@@ -410,11 +410,7 @@ fn report_refusal() -> Option<i32> {
         return Some(2);
     }
     eprintln!("{}", refusal.message);
-    Some(if refusal.code == "session_rebound" {
-        1
-    } else {
-        2
-    })
+    Some(2)
 }
 
 /// Skip the check for a command whose own refusal says the write it was
@@ -484,6 +480,23 @@ pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
 /// the owed record, and give the object to print in place of the answer if
 /// a required class is still owed.
 fn check() -> Option<serde_json::Value> {
+    let object = check_push();
+    // A write the bucket's version floor refused is the command's answer,
+    // not an owed push: the same build retrying would only be refused
+    // again. `applied` says whether this host kept writes the bucket never
+    // got.
+    if let Some(refusal) = crate::session::floor::take_refusal_for_command() {
+        if let Some(contract) = lock(&CONTRACT).as_mut() {
+            contract.finished = true;
+        }
+        return Some(refusal.to_json(object.is_some()));
+    }
+    object
+}
+
+/// [`check`]'s push: flush what the command owes and answer with the push
+/// object when a required class is still owed.
+fn check_push() -> Option<serde_json::Value> {
     if let Some(exception) = lock(&EXCEPTION).clone() {
         check_excepted(&exception);
         return None;
@@ -605,18 +618,6 @@ pub(super) fn exit_owed(
     finish_with(object);
 }
 
-/// Exit 3 with the push object for `session`, `applied: true`, listing
-/// what its copy in `base` still owes: for a command whose own write landed
-/// on this host but left objects of another session it moved (a rewind's
-/// renamed children, a rebind's context) unconfirmed in the bucket. Those
-/// objects were marked owed where they failed, so `koto session flush`
-/// pushes them and the list names each one.
-pub(super) fn exit_push_owed_for(base: &std::path::Path, session: &str) -> ! {
-    let owed = owed::owed(&base.join(session));
-    let object = push_object(session, base, true, None, &owed);
-    finish_with(object);
-}
-
 /// The object `koto session cleanup` and `koto session prune` print, exit
 /// 3, when a removal couldn't be confirmed ([`RemovalUnconfirmed`]): this
 /// host's copy was kept. `reason` is `owed` (nothing was deleted; `koto
@@ -664,13 +665,12 @@ pub(super) fn session_lookup_failed_object(
 }
 
 /// Whether `e` refuses the push rather than failing it: the session was
-/// imported elsewhere, rebound or superseded. What it holds can't go to
-/// this copy at all, so there is nothing for a later flush to push.
+/// imported elsewhere or superseded. What it holds can't go to this copy
+/// at all, so there is nothing for a later flush to push.
 fn is_refusal(e: &anyhow::Error) -> bool {
-    e.chain().any(|cause| {
-        cause.is::<crate::session::SessionMigrated>()
-            || cause.is::<crate::session::rebind_fence::SessionRebound>()
-    }) || crate::engine::persistence::session_superseded(e).is_some()
+    e.chain()
+        .any(|cause| cause.is::<crate::session::SessionMigrated>())
+        || crate::engine::persistence::session_superseded(e).is_some()
 }
 
 /// Print `object` and exit 3, running the exit hooks.

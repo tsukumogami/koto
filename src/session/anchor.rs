@@ -562,10 +562,7 @@ fn create_marked_session<S: SessionBackend + ?Sized>(
         Some(crate::engine::types::SessionOrigin {
             anchor,
             store: identity,
-            anchor_epoch: 0,
-            retired_anchors: Vec::new(),
-            whole_epoch: 0,
-            whole_parts_owed: false,
+            pointers: Vec::new(),
         })
     });
     header.execution_dir = execution_dir;

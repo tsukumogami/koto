@@ -1440,7 +1440,7 @@ fn trust_template_takes_the_bucket_copy_only_when_asked() {
 /// `exists` answer from the copy the source left in the bucket; all of them
 /// leave its copy as it was.
 #[test]
-fn a_migrated_source_refuses_context_writes_and_rebind_and_serves_reads() {
+fn a_migrated_source_refuses_context_writes_and_a_directory_change_and_serves_reads() {
     let s3 = FakeS3::start(BUCKET);
     let root = tempfile::TempDir::new().unwrap();
     let cloud = cloud(&s3);
@@ -1486,11 +1486,12 @@ fn a_migrated_source_refuses_context_writes_and_rebind_and_serves_reads() {
             run.describe()
         );
     }
-    let run = a.koto(&["session", "rebind", "wf"]);
-    assert!(!run.ok(), "rebind: {}", run.describe());
+    let ws = a.ws_str();
+    let run = a.koto(&["session", "update", "wf", "--execution-dir", &ws]);
+    assert!(!run.ok(), "session update: {}", run.describe());
     assert!(
-        run.stderr.contains("session_migrated:"),
-        "rebind: {}",
+        run.stderr.contains("session_migrated:") || run.stdout.contains("session_migrated:"),
+        "session update: {}",
         run.describe()
     );
 
@@ -1762,7 +1763,14 @@ fn import_requests_grow_by_one_get_and_one_put_per_key() {
         // The source's keys, plus the `koto/imported-from` and the relation
         // the import writes.
         assert_eq!(per_key("PUT", &b), n + 2, "PUTs of {name}'s keys");
-        totals.push(requests.len());
+        // The version floor's listing is made once per cold host, not per
+        // key, so it stays out of the totals.
+        totals.push(
+            requests
+                .iter()
+                .filter(|r| r.list_prefix.as_deref() != Some("koto-floor."))
+                .count(),
+        );
     }
     assert_eq!(
         totals[1] - totals[0],

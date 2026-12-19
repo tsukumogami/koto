@@ -12,6 +12,7 @@ pub mod decider;
 pub mod decider_answer;
 pub mod decider_port;
 pub mod decisions;
+pub mod decisions_handoff;
 pub mod decisions_lifecycle;
 pub mod disputes;
 pub mod init_child;
@@ -35,6 +36,7 @@ pub mod run_action;
 pub mod session;
 pub mod session_anchor;
 pub mod session_chain;
+pub mod session_floor;
 pub mod session_index;
 pub(crate) mod session_inventory;
 pub mod session_mode;
@@ -923,13 +925,55 @@ pub enum SessionCommand {
         /// Session name
         name: String,
     },
-    /// Update session metadata fields
+    /// Change a session's settings: its intent, the directory its commands
+    /// run in, or the command environment they run with.
+    ///
+    /// Each change is appended to the session's log as an event. Changing
+    /// the directory (`--execution-dir`) is a setting, not a move: the
+    /// session keeps its id, its name and its place in the bucket, and no
+    /// later write from any directory is refused because of it. The
+    /// directory must exist; the old one needn't, so a session whose
+    /// directory was deleted is pointed at a new one from anywhere. A
+    /// `background: true` run in flight refuses the change, and a tick in
+    /// progress is waited for. Prints `{"name", "updated": true}`, with
+    /// `execution_dir: {"from", "to", "changed"}` when the directory was
+    /// given; `changed` is false when the session already had it.
+    ///
+    /// A directory change of a parent names, under `execution_dir.left`, its
+    /// live children whose directory differs from the new one. With
+    /// `--children` each of them is changed the same way, with its own event,
+    /// and listed under `execution_dir.children` instead.
+    ///
+    /// `--refresh-environment` records the invoking shell's `PATH`, `HOME`
+    /// and `XDG_CONFIG_HOME` as the session's command environment, the way
+    /// `koto init` records them, for a session whose recorded values went
+    /// stale. The pass list stays as it was. Prints `environment: {"changed",
+    /// "dropped_path_entries", "unset"}`, `changed` naming the variables whose
+    /// recorded value changed. A session created with `--legacy-environment`
+    /// records none and is refused.
+    #[command(group(
+        clap::ArgGroup::new("change")
+            .required(true)
+            .multiple(true)
+            .args(["intent", "execution_dir", "refresh_environment"])
+    ))]
     Update {
         /// Session name
         name: String,
         /// Set the workflow's intent description
         #[arg(long)]
-        intent: String,
+        intent: Option<String>,
+        /// Set the directory every tick of the session runs its gates and
+        /// actions in
+        #[arg(long = "execution-dir", value_name = "DIR")]
+        execution_dir: Option<String>,
+        /// Re-record the command environment from this shell
+        #[arg(long = "refresh-environment")]
+        refresh_environment: bool,
+        /// With --execution-dir: change the directory of the session's live
+        /// children too
+        #[arg(long, requires = "execution_dir")]
+        children: bool,
     },
 
     /// Record that another session dispatched this one, or that an anchor
@@ -1243,6 +1287,17 @@ pub enum SessionCommand {
         action: session_index::IndexCommand,
     },
 
+    /// The bucket's minimum koto version: `show` prints it, `raise` sets
+    /// it to at least a version this build meets, and `lower` brings it
+    /// down from a host a mistaken floor locked out. Cloud backend only:
+    /// under the local backend or `--offline` each refuses, exit 2, with no
+    /// request. `raise` and `lower` print what they will write and ask
+    /// `[y/N]` unless given `--yes`.
+    Floor {
+        #[command(subcommand)]
+        action: session_floor::FloorCommand,
+    },
+
     /// Build, or check, the index `koto session needed` reads.
     ///
     /// The path index lets `needed` read only the sessions that could be
@@ -1252,29 +1307,6 @@ pub enum SessionCommand {
     PathIndex {
         #[command(subcommand)]
         action: session_path_index::PathIndexCommand,
-    },
-
-    /// Move a session's execution anchor to another directory.
-    ///
-    /// The anchor is the directory every tick of a session runs its
-    /// gates and actions in, and `koto next` refuses from anywhere
-    /// outside it. This is the only verb that changes one, so a
-    /// checkout that genuinely moved is repaired deliberately and the
-    /// move is recorded as an `execution_anchor_rebound` event rather
-    /// than happening silently.
-    ///
-    /// Works on any session, including one created by another session
-    /// (`koto session start --parent`) and on a child exactly as on any
-    /// other session.
-    Rebind {
-        /// Session name
-        name: String,
-
-        /// Directory to bind the session to. Defaults to the current
-        /// working directory, which is the common case: stand in the
-        /// checkout you moved to and rebind.
-        #[arg(long = "to")]
-        to: Option<String>,
     },
 
     /// Import a session from another workspace's copy in the bucket.
@@ -1350,9 +1382,7 @@ pub enum ChildrenPolicy {
     /// Overwrite local child state with remote.
     #[clap(name = "accept-remote")]
     AcceptRemote,
-    /// Overwrite remote child state with local, except a child a rebind
-    /// moved past this host's copy, which is reported errored and left as
-    /// it is.
+    /// Overwrite remote child state with local.
     #[clap(name = "accept-local")]
     AcceptLocal,
 }
@@ -1638,6 +1668,28 @@ pub enum DecisionsSubcommand {
         #[command(flatten)]
         moot: decisions_lifecycle::MootArgs,
     },
+    /// Take over a child's open question or need, by its identity
+    /// (`<raiser's session id>/<decision id>`): raise it again in the
+    /// session named by `--in`, with `adopted_from` and its history as
+    /// printed, and close the original with a `moot` whose disposition is
+    /// `inherited`. Allowed for the session responsible for the child once
+    /// the child is no longer deciding (or with `--owner-ended`)
+    Inherit {
+        /// The question's identity: `<raiser's session id>/<decision id>`
+        identity: String,
+        #[command(flatten)]
+        inherit: decisions_handoff::InheritArgs,
+    },
+    /// Close a child's open question or need that needs no answer, by its
+    /// identity, with a `moot` carrying `--disposition` (obsolete,
+    /// duplicate, answered_elsewhere or invalid) and `--reason`, in the
+    /// session named by `--in`. Allowed as `inherit` is
+    Dismiss {
+        /// The question's identity: `<raiser's session id>/<decision id>`
+        identity: String,
+        #[command(flatten)]
+        dismiss: decisions_handoff::DismissArgs,
+    },
     /// Settle a question on the owner's relayed intent, by its session name
     /// and id, recording a `settled-on-intent` entry with the owner's
     /// `--words` and `--source-link` in the session named by `--in`. It
@@ -1730,6 +1782,16 @@ pub enum DecisionsSubcommand {
     Attempts {
         #[command(flatten)]
         args: decisions::AttemptsArgs,
+    },
+    /// List and search the copies a session's children wrote into its
+    /// reserved area (`ctx/koto/children/`). A copy is accepted only when
+    /// the session's own children pointer for the child names the copy's
+    /// holder; the rest are listed apart as unlinked, unread, unreadable,
+    /// conflicting or invalid. The child's original is shown in place of
+    /// the copy while the child exists. Records nothing
+    Copies {
+        #[command(flatten)]
+        args: decisions::CopiesArgs,
     },
     /// Write or read a question's content: the write-once bytes a person is
     /// shown, in the raiser's `koto/packets/`
@@ -1988,13 +2050,22 @@ fn superseded_refusal(
     } else {
         "superseded"
     };
+    // A replace seal names the successor's session id too: under the cloud
+    // backend the successor carries the same name at another place, so the
+    // name alone doesn't say which session to continue in.
+    let id = if superseded.fence.is_replace_seal() {
+        format!(" (session {})", superseded.fence.by_session_id)
+    } else {
+        String::new()
+    };
     let message = format!(
-        "session '{session}' was {how} by '{}' (session_superseded), so nothing was \
-         written; continue in '{}'",
+        "session '{session}' was {how} by '{}'{id} (session_superseded), so nothing \
+         was written; continue in '{}'",
         superseded.fence.by, superseded.newest
     );
     let fields = serde_json::json!({
         "superseded_by": superseded.fence.by,
+        "superseded_by_session_id": superseded.fence.by_session_id,
         "newest": superseded.newest,
         "actor": superseded.fence.actor,
     });
@@ -2049,7 +2120,7 @@ const TICK_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 const TICK_WAIT_TEST_ENV: &str = "KOTO_TEST_TICK_WAIT_MS";
 
 /// The bound [`hold_tick_lock`] waits within.
-fn tick_lock_wait() -> std::time::Duration {
+pub(super) fn tick_lock_wait() -> std::time::Duration {
     #[cfg(all(not(test), debug_assertions))]
     if let Some(ms) = std::env::var(TICK_WAIT_TEST_ENV)
         .ok()
@@ -2801,16 +2872,14 @@ pub fn run(app: App) -> Result<()> {
 /// push nothing another command left owed.
 fn mark_write_target(command: &Command) {
     match command {
-        // These settle owed writes themselves (`flush`, `resolve`), remove
-        // the session (`cleanup`), or carry their own recovery (`rebind`,
-        // whose failed last push asks for the move to be run again, and a
-        // rerun pushes it): no settle first, and their own answer stands.
+        // These settle owed writes themselves (`flush`, `resolve`) or remove
+        // the session (`cleanup`): no settle first, and their own answer
+        // stands.
         Command::Session {
             subcommand:
                 SessionCommand::Flush { .. }
                 | SessionCommand::Resolve { .. }
-                | SessionCommand::Cleanup { .. }
-                | SessionCommand::Rebind { .. },
+                | SessionCommand::Cleanup { .. },
         } => return,
         // `init` creates the session it answers for; with a parent it
         // writes that too, but the new session is the one it reports on.
@@ -2823,7 +2892,7 @@ fn mark_write_target(command: &Command) {
     match store_guard::classify(command) {
         store_guard::Guard::Writes(name) => write_contract::set_target(&name),
         store_guard::Guard::ReadOnly => crate::session::store_context::set_read_only_process(),
-        store_guard::Guard::Unguarded => {}
+        store_guard::Guard::Unguarded | store_guard::Guard::Unfloored => {}
     }
 }
 
@@ -2879,6 +2948,9 @@ fn run_command(app: App) -> Result<()> {
     if !excepted {
         store_guard::refuse_if_store_mismatch(&app.command);
     }
+    // A build below the bucket's version floor is refused before it writes
+    // anything, here or in the bucket.
+    session_floor::refuse_if_below_floor(&app.command);
     mark_write_target(&app.command);
     // A raise (`decisions record --kind escalate`) or a pass-up
     // (`decisions readdress`) refuses on an owed children pointer rather
@@ -2914,6 +2986,7 @@ fn run_command(app: App) -> Result<()> {
                 | DecisionsSubcommand::Precedent { .. }
                 | DecisionsSubcommand::History { .. }
                 | DecisionsSubcommand::Attempts { .. }
+                | DecisionsSubcommand::Copies { .. }
                 | DecisionsSubcommand::Content {
                     action: decisions::ContentAction::Read { .. },
                 },
@@ -3406,6 +3479,9 @@ fn run_command(app: App) -> Result<()> {
             subcommand: SessionCommand::Index { action },
         } => session_index::handle(action),
         Command::Session {
+            subcommand: SessionCommand::Floor { action },
+        } => session_floor::handle(action),
+        Command::Session {
             subcommand: SessionCommand::PathIndex { action },
         } => session_path_index::handle(action),
         // Reads the store directly, so it needs no backend: refusing before
@@ -3543,6 +3619,7 @@ fn run_command(app: App) -> Result<()> {
                 }
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Index { .. } => unreachable!("handled before the backend"),
+                SessionCommand::Floor { .. } => unreachable!("handled before the backend"),
                 SessionCommand::PathIndex { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Workflows { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Reports { .. } => unreachable!("handled before the backend"),
@@ -3690,14 +3767,39 @@ fn run_command(app: App) -> Result<()> {
                     Ok(())
                 }
                 SessionCommand::Recover {} => session::handle_recover(&backend),
-                SessionCommand::Update { name, intent } => {
+                SessionCommand::Update {
+                    name,
+                    intent,
+                    execution_dir,
+                    refresh_environment,
+                    children,
+                } => {
                     refuse_if_migrated(&backend, &name, "session update");
-                    session::handle_update(&backend, &name, &intent)?;
-                    write_contract::emit_value(&serde_json::json!({
-                        "name": name,
-                        "updated": true
-                    }));
-                    Ok(())
+                    let request = session::UpdateRequest {
+                        intent: intent.as_deref(),
+                        execution_dir: execution_dir.as_deref(),
+                        refresh_environment,
+                        children,
+                    };
+                    match session::handle_update(&backend, &name, &request) {
+                        Ok(out) => {
+                            write_contract::emit_value(&out);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            refuse_if_lookup_failed(&e, "session update");
+                            if e.downcast_ref::<crate::session::Unlocated>().is_some() {
+                                exit_with_error_code(
+                                    serde_json::json!({
+                                        "error": e.to_string(),
+                                        "command": "session update"
+                                    }),
+                                    EXIT_CALLER_ERROR,
+                                );
+                            }
+                            Err(e)
+                        }
+                    }
                 }
                 SessionCommand::Link {
                     session,
@@ -3725,19 +3827,6 @@ fn run_command(app: App) -> Result<()> {
                 }
                 SessionCommand::Chain { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Origin { name } => session::handle_origin(&backend, &name),
-                SessionCommand::Rebind { name, to } => {
-                    if let Err(e) = session::rebind_guard(&backend, &name, to.as_deref()) {
-                        refuse_if_lookup_failed(&e, "session rebind");
-                        exit_with_error_code(
-                            serde_json::json!({
-                                "error": e.to_string(),
-                                "command": "session rebind"
-                            }),
-                            EXIT_CALLER_ERROR,
-                        );
-                    }
-                    session::handle_rebind(&backend, &name, to.as_deref())
-                }
                 SessionCommand::Import {
                     name,
                     from,
@@ -4241,6 +4330,18 @@ fn run_command(app: App) -> Result<()> {
                     refuse_if_superseded(&backend, &recorder, "decisions moot");
                     decisions_lifecycle::handle_moot(&backend, &name, &id, moot)
                 }
+                DecisionsSubcommand::Inherit { identity, inherit } => {
+                    let recorder = inherit.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions inherit");
+                    refuse_if_superseded(&backend, &recorder, "decisions inherit");
+                    decisions_handoff::handle_inherit(&backend, &identity, inherit)
+                }
+                DecisionsSubcommand::Dismiss { identity, dismiss } => {
+                    let recorder = dismiss.in_session.clone();
+                    refuse_if_unlocated(&backend, &recorder, "decisions dismiss");
+                    refuse_if_superseded(&backend, &recorder, "decisions dismiss");
+                    decisions_handoff::handle_dismiss(&backend, &identity, dismiss)
+                }
                 DecisionsSubcommand::SettleOnIntent { name, id, intent } => {
                     let recorder = intent.in_session.clone();
                     refuse_if_unlocated(&backend, &recorder, "decisions settle-on-intent");
@@ -4284,6 +4385,7 @@ fn run_command(app: App) -> Result<()> {
                 DecisionsSubcommand::Attempts { args } => {
                     decisions::handle_attempts(&backend, &args)
                 }
+                DecisionsSubcommand::Copies { args } => decisions::handle_copies(&backend, &args),
                 DecisionsSubcommand::Content { action } => match action {
                     decisions::ContentAction::Write { name, id, file } => {
                         refuse_if_unlocated(&backend, &name, "decisions content write");
@@ -4578,7 +4680,7 @@ fn record_default_intent(backend: &dyn SessionBackend, name: &str) {
     };
 
     if let Some(intent) = derive_default_intent(&template) {
-        if let Err(e) = session::handle_update(backend, name, &intent) {
+        if let Err(e) = session::record_intent(backend, name, &intent) {
             eprintln!("warning: failed to record default intent: {}", e);
         }
     }
@@ -4841,7 +4943,7 @@ pub(crate) fn create_session(
     // record a default intent derived from the template so the session
     // self-names (R8).
     if let Some(intent_str) = intent {
-        if let Err(e) = session::handle_update(backend, name, intent_str) {
+        if let Err(e) = session::record_intent(backend, name, intent_str) {
             // Non-fatal: log a warning but do not abort the init.
             eprintln!("warning: failed to record intent: {}", e);
         }
@@ -4987,7 +5089,7 @@ fn handle_init_inline(
     // If --intent was provided, append an IntentUpdated event. Otherwise,
     // record a default intent derived from the template (R8).
     if let Some(intent_str) = intent {
-        if let Err(e) = session::handle_update(backend, name, intent_str) {
+        if let Err(e) = session::record_intent(backend, name, intent_str) {
             eprintln!("warning: failed to record intent: {}", e);
         }
     } else {
@@ -7439,7 +7541,7 @@ fn handle_next(
                 code: NextErrorCode::ExecutionAnchorUnresolvable,
                 message: format!(
                     "workflow '{}' is bound to {}, which does not resolve on this machine{}; \
-                     run `koto session rebind {} --to <dir>` if the checkout moved",
+                     run `koto session update {} --execution-dir <dir>` if the checkout moved",
                     name,
                     status.path.display(),
                     machine,
@@ -7455,8 +7557,8 @@ fn handle_next(
                 code: NextErrorCode::ExecutionAnchorMismatch,
                 message: format!(
                     "workflow '{}' is bound to {}; `koto next` must run from that directory \
-                     or one beneath it, not {}. Run `koto session rebind {} --to <dir>` if \
-                     the checkout moved",
+                     or one beneath it, not {}. Run `koto session update {} --execution-dir <dir>` \
+                     if the checkout moved",
                     name,
                     anchor.display(),
                     cwd.display(),
@@ -7468,27 +7570,6 @@ fn handle_next(
             exit_with_error_code(json, err.code.exit_code());
         }
     };
-
-    // A whole-binding move fences the anchors it retired by path: a tick
-    // run from under one that's deeper than the current anchor it's also
-    // under (the old directory, after a move up into a parent) is refused
-    // here, under tick.lock and before any write. A tick from a sibling of
-    // the current anchor met the mismatch above.
-    if header.origin.as_ref().is_some_and(|o| o.whole_epoch > 0) {
-        let state_path = backend
-            .session_dir(&name)
-            .join(crate::session::state_file_name(&name));
-        let line = serde_json::to_string(&header).unwrap_or_default();
-        if let Err(refused) = crate::session::fence_state::check(&name, &state_path, &line) {
-            let err = NextError {
-                code: NextErrorCode::SessionRebound,
-                message: refused.to_string(),
-                details: vec![],
-            };
-            let json = serde_json::json!({"error": err});
-            exit_with_error_code(json, err.code.exit_code());
-        }
-    }
 
     // The tick is past its refusals of where it runs: its startup writes
     // go here, so a tick refused above wrote none of them.
@@ -12241,6 +12322,8 @@ mod tests {
             agent_config: None,
             kind: None,
             holds_recorded: None,
+            absorbed: Vec::new(),
+            root: None,
             root_session_id: None,
             parent_session_id: None,
             respawn_generation: None,
@@ -13024,6 +13107,8 @@ Done.
                     agent_config: None,
                     kind: None,
                     holds_recorded: None,
+                    absorbed: Vec::new(),
+                    root: None,
                     root_session_id: None,
                     parent_session_id: None,
                     respawn_generation: None,

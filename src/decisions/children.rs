@@ -1,0 +1,1024 @@
+//! The reserved area a child's decision copies land in
+//! (DESIGN-teardown-handoff.md, Decision 1 and Key Interfaces).
+//!
+//! Every record a session writes while some session is responsible for it
+//! is copied, at record time, into that receiving session's
+//! `ctx/koto/children/`, so the parent can still find the decision, and the
+//! context around it, after the child is gone. A copy is one create-only
+//! object, a *bundle*, at
+//! `koto/children/<C-prefix>/<C>/<D-session-id>/<record-id>`: `<C-prefix>/<C>`
+//! is the child's position (the segments of its children pointer), `<D>` is
+//! the deciding session's id and `<record-id>` its decision id. A carried
+//! entry is an *envelope* around the original bundle's bytes, at the flat
+//! `koto/children/<P-prefix>/<P>/<P-session-id>/carried/<D-session-id>/<record-id>`.
+//!
+//! This module is the only place a `koto/children/` key is built and
+//! [`put_copy`] the only routine that puts one. Every key comes from checked
+//! segments ([`is_workspace_prefix`], [`is_session_name`], [`is_target_id`],
+//! [`is_decision_id`]); none is ever taken from a bundle.
+//!
+//! The receiving session is the one responsible for the child
+//! ([`route::responsible_for`]): the nearest reachable session up its chain,
+//! past a gone session along the child's recorded owner chain. When none is
+//! reachable the record is written with no copy and no spool. A spooled
+//! copy is re-aimed at the session responsible when it is retried, with the
+//! same bytes and the same key.
+//!
+//! The child keeps two records of its own beside its state file, outside
+//! `ctx/`, so no context-store write reaches them: its owner chain
+//! ([`owner_chain`]), rewritten at each copy write, and its first-copy time,
+//! written once and carried in every bundle as `first_copy_at`. The owner
+//! chain's entry type ([`Holder`]) and its read live in
+//! [`super::owner_chain`], below both this module and routing; the write is
+//! here.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+pub(crate) use super::owner_chain::read_bounded;
+pub use super::owner_chain::Holder;
+
+use super::body::DecisionBody;
+use super::route::{self, Place, Responsible, RouteError, StoreReads, TreeReads};
+use super::store::{is_target_id, key_path, Area};
+use super::{is_decision_id, DecisionError, DECISIONS_AREA};
+use crate::session::fleet::{is_session_name, is_workspace_prefix, FleetBucket, PointerBody};
+use crate::session::local::LocalBackend;
+use crate::session::{Backend, SessionBackend};
+
+pub mod read;
+pub mod spool;
+
+#[cfg(test)]
+mod tests;
+
+pub use read::{
+    enumerate, enumerate_in, original_in, read_copy, read_copy_in, source_for, Accepted,
+    BucketSource, Carried, Conflict, Copies, CopyKey, CopySource, Filters, Item, LocalSource,
+    MayBeMissing, PointerRead, Refusal, Refused, Standing,
+};
+
+/// The reserved area's root, under the receiving session's `ctx/`.
+pub const AREA: &str = "koto/children";
+
+/// The path segment a carried envelope sits under.
+pub const CARRIED: &str = "carried";
+
+/// The bundle format version.
+pub const BUNDLE_VERSION: u32 = 1;
+
+/// The envelope format version.
+pub const ENVELOPE_VERSION: u32 = 1;
+
+/// The most bytes a serialized bundle may hold.
+pub const MAX_BUNDLE_BYTES: usize = 64 * 1024;
+
+/// The most bytes a serialized envelope may hold.
+pub const MAX_ENVELOPE_BYTES: usize = 72 * 1024;
+
+/// How many hex digits of the bundle's sha256 a suffixed key carries.
+const SUFFIX_HEX: usize = 16;
+
+/// The first-copy-time record's file, in the child's session directory.
+const FIRST_COPY_FILE: &str = "children-first-copy-at";
+
+/// The error codes a copy refusal carries.
+pub mod codes {
+    /// A copy is still owed, so the next record that needs one is refused.
+    pub const COPY_OWED: &str = "decision_copy_owed";
+    /// The receiving session couldn't be resolved, so nothing was written.
+    pub const COPY_UNRESOLVED: &str = "decision_copy_unresolved";
+    /// The copy couldn't be spooled, so nothing was written.
+    pub const COPY_SPOOL_FAILED: &str = "decision_copy_spool_failed";
+    /// The copy asked for isn't accepted: its key failed its checks, it is
+    /// unlinked, or its key and bundle disagree.
+    pub const COPY_NOT_ACCEPTED: &str = "decision_copy_not_accepted";
+    /// The reserved area or a children pointer couldn't be read, so nothing
+    /// is reported as accepted or as missing.
+    pub const COPIES_UNREAD: &str = "decision_copies_unread";
+}
+
+// ===== Format =====
+
+/// The deciding session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decider {
+    pub prefix: String,
+    pub name: String,
+    pub session_id: String,
+    /// The directory the session's template was loaded from, or empty.
+    pub template: String,
+    pub template_hash: String,
+    /// The decider's owner chain at write time, nearest first.
+    pub owner_chain: Vec<Holder>,
+}
+
+/// A stored record: its area root, its id and its exact stored bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordPart {
+    pub area: String,
+    pub id: String,
+    pub body: String,
+}
+
+/// A child's decision copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bundle {
+    pub v: u32,
+    pub koto_version: String,
+    pub written_at: String,
+    pub first_copy_at: String,
+    /// The pointer holder: the child's position.
+    pub position: Holder,
+    pub decider: Decider,
+    pub record: RecordPart,
+    /// Question content (`koto/packets/<id>`) by escalation id.
+    pub packets: BTreeMap<String, String>,
+    /// The decider's own entries aimed at the record at write time.
+    pub aimed: Vec<RecordPart>,
+    /// The events the record cites, inlined.
+    pub events: Vec<serde_json::Value>,
+}
+
+impl Bundle {
+    /// The bundle as it is stored and put.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("the copy can't be serialized: {e}"))
+    }
+}
+
+fn cap_text(what: &str, cap: usize) -> String {
+    format!("the {what} is larger than {cap} bytes, the most a {what} may hold")
+}
+
+/// Parse `bytes` as a bundle: within [`MAX_BUNDLE_BYTES`], the format's
+/// version, every holder's segments checked, and a decision id and area
+/// root that can name a record.
+pub fn parse_bundle(bytes: &[u8]) -> Result<Bundle, String> {
+    if bytes.len() > MAX_BUNDLE_BYTES {
+        return Err(cap_text("decision copy", MAX_BUNDLE_BYTES));
+    }
+    let bundle: Bundle =
+        serde_json::from_slice(bytes).map_err(|e| format!("the copy doesn't parse: {e}"))?;
+    if bundle.v != BUNDLE_VERSION {
+        return Err(format!(
+            "the copy's version {} isn't {BUNDLE_VERSION}",
+            bundle.v
+        ));
+    }
+    if let Some(p) = bundle.position.problem() {
+        return Err(format!("the copy's position doesn't check out: {p}"));
+    }
+    let decider = Holder {
+        prefix: bundle.decider.prefix.clone(),
+        name: bundle.decider.name.clone(),
+        session_id: bundle.decider.session_id.clone(),
+    };
+    if let Some(p) = decider.problem() {
+        return Err(format!("the copy's decider doesn't check out: {p}"));
+    }
+    if let Some(p) = bundle.decider.owner_chain.iter().find_map(Holder::problem) {
+        return Err(format!("the copy's owner chain doesn't check out: {p}"));
+    }
+    if !is_decision_id(&bundle.record.id) {
+        return Err("the copy's record id isn't a decision id".to_string());
+    }
+    if area_of_root(&bundle.record.area).is_none() {
+        return Err("the copy's record area isn't a decision area".to_string());
+    }
+    Ok(bundle)
+}
+
+/// The area whose root is `root` (`koto/decisions` or
+/// `koto/aimed/<target>`), or `None`.
+pub fn area_of_root(root: &str) -> Option<Area> {
+    let (area, id) = Area::of_key(&format!("{root}/000000000001"))?;
+    let ok = id == "000000000001"
+        && match &area {
+            Area::Decisions => true,
+            Area::Aimed(t) => is_target_id(t),
+            // Only a replace files a record under `koto/copies/`; a child's
+            // copy never comes from there.
+            Area::Copies(_) => false,
+        };
+    ok.then_some(area)
+}
+
+/// The root of `area` (its key without the id).
+pub fn area_root(area: &Area) -> String {
+    match area {
+        Area::Decisions => DECISIONS_AREA.to_string(),
+        Area::Aimed(_) | Area::Copies(_) => area
+            .key("x")
+            .strip_suffix("/x")
+            .expect("an area key ends in its id")
+            .to_string(),
+    }
+}
+
+/// A carried entry: the original bundle's bytes, unchanged, the sessions
+/// it passed through (nearest first) and the children pointer body it was
+/// accepted under at each of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub bundle: Vec<u8>,
+    pub via: Vec<Holder>,
+    pub pointers: Vec<PointerBody>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvelopeWire {
+    v: u32,
+    bundle: Box<RawValue>,
+    via: Vec<Holder>,
+    pointers: Vec<PointerBody>,
+}
+
+impl Envelope {
+    /// Wrap the bundle `bundle` for its first carry, through `via`, accepted
+    /// under `pointer`. Refused when `bundle` isn't a bundle.
+    pub fn wrap(bundle: &[u8], via: Holder, pointer: PointerBody) -> Result<Envelope, String> {
+        parse_bundle(bundle)?;
+        if let Some(p) = via.problem() {
+            return Err(format!("the envelope's holder doesn't check out: {p}"));
+        }
+        Ok(Envelope {
+            bundle: bundle.to_vec(),
+            via: vec![via],
+            pointers: vec![pointer],
+        })
+    }
+
+    /// The same envelope carried one more hop, through `via`, accepted under
+    /// `pointer`: the bundle's bytes stay as they were and the new level goes
+    /// first. Its key keeps the same flat tail ([`Target::carried`]).
+    pub fn rewrap(mut self, via: Holder, pointer: PointerBody) -> Result<Envelope, String> {
+        if let Some(p) = via.problem() {
+            return Err(format!("the envelope's holder doesn't check out: {p}"));
+        }
+        self.via.insert(0, via);
+        self.pointers.insert(0, pointer);
+        Ok(self)
+    }
+
+    /// The envelope as it is stored and put, refused past
+    /// [`MAX_ENVELOPE_BYTES`].
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let text = String::from_utf8(self.bundle.clone())
+            .map_err(|_| "the envelope's bundle isn't UTF-8".to_string())?;
+        let wire = EnvelopeWire {
+            v: ENVELOPE_VERSION,
+            bundle: RawValue::from_string(text)
+                .map_err(|e| format!("the envelope's bundle isn't JSON: {e}"))?,
+            via: self.via.clone(),
+            pointers: self.pointers.clone(),
+        };
+        let bytes = serde_json::to_vec(&wire)
+            .map_err(|e| format!("the envelope can't be serialized: {e}"))?;
+        if bytes.len() > MAX_ENVELOPE_BYTES {
+            return Err(cap_text("carried envelope", MAX_ENVELOPE_BYTES));
+        }
+        Ok(bytes)
+    }
+
+    /// The bundle the envelope carries.
+    pub fn inner(&self) -> Result<Bundle, String> {
+        parse_bundle(&self.bundle)
+    }
+}
+
+/// Parse `bytes` as an envelope: within [`MAX_ENVELOPE_BYTES`], one pointer
+/// per level, every level's segments checked, and a `bundle` that parses as
+/// a bundle ([`parse_bundle`]).
+pub fn parse_envelope(bytes: &[u8]) -> Result<Envelope, String> {
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        return Err(cap_text("carried envelope", MAX_ENVELOPE_BYTES));
+    }
+    let wire: EnvelopeWire =
+        serde_json::from_slice(bytes).map_err(|e| format!("the envelope doesn't parse: {e}"))?;
+    if wire.v != ENVELOPE_VERSION {
+        return Err(format!(
+            "the envelope's version {} isn't {ENVELOPE_VERSION}",
+            wire.v
+        ));
+    }
+    if wire.via.is_empty() || wire.via.len() != wire.pointers.len() {
+        return Err("the envelope doesn't hold one pointer for each level".to_string());
+    }
+    if let Some(p) = wire.via.iter().find_map(Holder::problem) {
+        return Err(format!("the envelope's via doesn't check out: {p}"));
+    }
+    let bundle = wire.bundle.get().as_bytes().to_vec();
+    parse_bundle(&bundle).map_err(|e| format!("the envelope's bundle is refused: {e}"))?;
+    Ok(Envelope {
+        bundle,
+        via: wire.via,
+        pointers: wire.pointers,
+    })
+}
+
+// ===== Keys =====
+
+/// What a copy object holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Bundle,
+    Envelope,
+}
+
+/// Where a copy goes: the receiving session and the key under its `ctx/`.
+/// Built only from checked segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    receiver: Place,
+    key: String,
+    kind: Kind,
+}
+
+/// Whether `receiver` can receive a copy: a session name, and a prefix that
+/// is empty (the local backend) or 16 lowercase hex digits.
+fn receiver_ok(receiver: &Place) -> bool {
+    is_session_name(&receiver.name)
+        && (receiver.prefix.is_empty() || is_workspace_prefix(&receiver.prefix))
+}
+
+impl Target {
+    /// A direct child's bundle: `koto/children/<C-prefix>/<C>/<D>/<record>`.
+    pub fn copy(
+        receiver: Place,
+        position: &Holder,
+        decider_session_id: &str,
+        record_id: &str,
+    ) -> Option<Target> {
+        (receiver_ok(&receiver)
+            && position.problem().is_none()
+            && is_target_id(decider_session_id)
+            && is_decision_id(record_id))
+        .then(|| Target {
+            key: format!(
+                "{AREA}/{}/{}/{decider_session_id}/{record_id}",
+                position.prefix, position.name
+            ),
+            receiver,
+            kind: Kind::Bundle,
+        })
+    }
+
+    /// A carried envelope, under the segments of `holder`, the session being
+    /// carried for:
+    /// `koto/children/<P-prefix>/<P>/<P-session-id>/carried/<D>/<record>`.
+    /// A second hop builds the same tail under the new holder.
+    pub fn carried(
+        receiver: Place,
+        holder: &Holder,
+        decider_session_id: &str,
+        record_id: &str,
+    ) -> Option<Target> {
+        (receiver_ok(&receiver)
+            && holder.problem().is_none()
+            && is_target_id(decider_session_id)
+            && is_decision_id(record_id))
+        .then(|| Target {
+            key: format!(
+                "{AREA}/{}/{}/{}/{CARRIED}/{decider_session_id}/{record_id}",
+                holder.prefix, holder.name, holder.session_id
+            ),
+            receiver,
+            kind: Kind::Envelope,
+        })
+    }
+
+    pub fn receiver(&self) -> &Place {
+        &self.receiver
+    }
+
+    /// The key under the receiving session's `ctx/`.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The same key in another receiving session: a re-aim.
+    pub fn reaimed(&self, receiver: Place) -> Option<Target> {
+        receiver_ok(&receiver).then(|| Target {
+            receiver,
+            key: self.key.clone(),
+            kind: self.kind,
+        })
+    }
+}
+
+/// The key `plain` with the first 16 hex digits of `bytes`' sha256: where a
+/// copy goes when different bytes already hold the plain key.
+pub fn suffixed_key(plain: &str, bytes: &[u8]) -> String {
+    let hash = crate::cache::sha256_hex(bytes);
+    format!("{plain}~{}", &hash[..SUFFIX_HEX])
+}
+
+// ===== The put =====
+
+/// What [`put_copy`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Put {
+    /// The copy was created at its key.
+    Written { key: String },
+    /// The same bytes were already there: written.
+    Present { key: String },
+    /// Different bytes held the plain key, so the copy went to the suffixed
+    /// key ([`suffixed_key`]).
+    Suffixed { key: String },
+}
+
+/// The re-check a put into a workflow position runs once the copy is put:
+/// `None`, the default, re-checks nothing.
+pub type Fence<'a> = Option<&'a dyn Fn(&Target) -> Result<(), String>>;
+
+enum Created {
+    Yes,
+    Held(Vec<u8>),
+}
+
+/// Put `bytes` at `target`, create-only: the one routine that puts a copy.
+/// The bytes must parse as the target's kind. A key already holding the
+/// same bytes counts as written; one holding different bytes sends the copy
+/// to the hash-suffixed key, also create-only. `fence` runs after the put.
+pub(crate) fn put_copy(
+    backend: &Backend,
+    target: &Target,
+    bytes: &[u8],
+    fence: Fence<'_>,
+) -> Result<Put, String> {
+    match target.kind {
+        Kind::Bundle => parse_bundle(bytes).map(drop)?,
+        Kind::Envelope => parse_envelope(bytes).map(drop)?,
+    }
+    let put = match create(backend, &target.receiver, &target.key, bytes)? {
+        Created::Yes => Put::Written {
+            key: target.key.clone(),
+        },
+        Created::Held(held) if held == bytes => Put::Present {
+            key: target.key.clone(),
+        },
+        Created::Held(_) => {
+            let alt = suffixed_key(&target.key, bytes);
+            match create(backend, &target.receiver, &alt, bytes)? {
+                Created::Yes => Put::Suffixed { key: alt },
+                Created::Held(held) if held == bytes => Put::Suffixed { key: alt },
+                Created::Held(_) => {
+                    return Err(format!(
+                        "other bytes hold both {} and {alt} in '{}'",
+                        target.key, target.receiver.name
+                    ))
+                }
+            }
+        }
+    };
+    if let Some(check) = fence {
+        check(target)?;
+    }
+    Ok(put)
+}
+
+fn create(backend: &Backend, receiver: &Place, key: &str, bytes: &[u8]) -> Result<Created, String> {
+    match backend {
+        Backend::Local(local) => create_local(local, receiver, key, bytes),
+        Backend::Cloud(cloud) => {
+            if !is_workspace_prefix(&receiver.prefix) {
+                return Err(format!(
+                    "the receiving session '{}' has no workspace prefix",
+                    receiver.name
+                ));
+            }
+            let object = format!("{}/{}/ctx/{key}", receiver.prefix, receiver.name);
+            if cloud.fleet_create_checked(&object, bytes)? {
+                return Ok(Created::Yes);
+            }
+            match cloud.fleet_get(&object, MAX_ENVELOPE_BYTES)? {
+                Some(held) => Ok(Created::Held(held)),
+                None => Err(format!("{object} refused the put but holds nothing")),
+            }
+        }
+    }
+}
+
+fn create_local(
+    local: &LocalBackend,
+    receiver: &Place,
+    key: &str,
+    bytes: &[u8],
+) -> Result<Created, String> {
+    if !local.exists(&receiver.name) {
+        return Err(format!(
+            "the receiving session '{}' isn't in this host's store",
+            receiver.name
+        ));
+    }
+    let session_dir = SessionBackend::session_dir(local, &receiver.name);
+    let ctx = local.ctx_path(&receiver.name);
+    if let Err(e) = std::fs::create_dir(&ctx) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!(
+                "the receiving session's context can't be made: {e}"
+            ));
+        }
+    }
+    match super::store::publish_create_only(&session_dir, &ctx, key, bytes) {
+        Ok(true) => Ok(Created::Yes),
+        Ok(false) => read_bounded(&key_path(&ctx, key), MAX_ENVELOPE_BYTES as u64)
+            .map(Created::Held)
+            .map_err(|e| format!("{key} in '{}' {e}", receiver.name)),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+// ===== The receiving session =====
+
+/// Who receives a session's copies, and the chain above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Receiving {
+    pub receiver: Place,
+    pub position: Holder,
+    pub owner_chain: Vec<Holder>,
+}
+
+/// The workspace prefix of `place` as a key segment: the store's prefix
+/// under the local backend, else the place's own or its home's.
+pub(crate) fn hex_prefix(backend: &Backend, place: &Place) -> Option<String> {
+    let prefix = match backend {
+        Backend::Local(local) => crate::session::fleet::local_store_prefix(local)?,
+        Backend::Cloud(cloud) if place.prefix.is_empty() => cloud.home(&place.name),
+        Backend::Cloud(_) => place.prefix.clone(),
+    };
+    is_workspace_prefix(&prefix).then_some(prefix)
+}
+
+/// The session that receives copies of `session`'s records, the session
+/// responsible for it ([`route::responsible_from`]), with the session's
+/// position and owner chain; `None` when no session up its chain is
+/// reachable, so nothing is copied. `Err` when a read failed and nothing
+/// was decided.
+pub(crate) fn receiving_session(
+    backend: &Backend,
+    session: &str,
+) -> Result<Option<Receiving>, String> {
+    let reads = StoreReads::new(backend);
+    let me = reads.local_place(session);
+    let (position, seen) = match route::position_of(&reads, &me) {
+        Ok(found) => found,
+        Err(RouteError::Unreadable(e)) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let receiver = match route::responsible_from(&reads, &me, &position, &seen)? {
+        Responsible::Reached(p) => p,
+        Responsible::Unreached { .. } => return Ok(None),
+    };
+    let holder_of = |place: &Place, sid: String| -> Result<Holder, String> {
+        let prefix = hex_prefix(backend, place)
+            .ok_or_else(|| format!("'{}' has no workspace prefix", place.name))?;
+        Ok(Holder {
+            prefix,
+            name: place.name.clone(),
+            session_id: sid,
+        })
+    };
+    let position = holder_of(&position, seen.session_id.clone())?;
+    let mut owner_chain = Vec::new();
+    for place in route::chain_up(&reads, &receiver)? {
+        let Some(s) = reads.read(&place)? else {
+            break;
+        };
+        owner_chain.push(holder_of(&place, s.session_id)?);
+    }
+    Ok(Some(Receiving {
+        receiver,
+        position,
+        owner_chain,
+    }))
+}
+
+/// The receiving session for `session`'s spooled copies, asked again
+/// before a retry: the session responsible for it
+/// ([`route::responsible_for`]). `None` when none is reachable or a read
+/// failed, so the spooled target is kept.
+pub(crate) fn reaim_receiver(backend: &Backend, session: &str) -> Option<Place> {
+    let reads = StoreReads::new(backend);
+    match route::responsible_for(&reads, &reads.local_place(session)) {
+        Ok(Responsible::Reached(p)) => Some(p),
+        _ => None,
+    }
+}
+
+// ===== The child's own records =====
+
+fn record_path(local: &LocalBackend, session: &str, file: &str) -> PathBuf {
+    SessionBackend::session_dir(local, session).join(file)
+}
+
+/// `session`'s recorded owner chain, nearest first: empty before its first
+/// copy. Reads only ([`super::owner_chain::read`]); the resolver follows it
+/// past a gone session.
+pub fn owner_chain(local: &LocalBackend, session: &str) -> Result<Vec<Holder>, String> {
+    super::owner_chain::read(local, session)
+}
+
+/// `session`'s first-copy time, when it has one.
+pub fn first_copy_at(local: &LocalBackend, session: &str) -> Option<String> {
+    let path = record_path(local, session, FIRST_COPY_FILE);
+    let bytes = read_bounded(&path, 64).ok()?;
+    String::from_utf8(bytes).ok().filter(|t| !t.is_empty())
+}
+
+/// Write `bytes` at `path` through a synced temporary file in its
+/// directory.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().expect("a record file has a directory");
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".koto-children-")
+        .tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Record `chain` as `session`'s owner chain, and `first` as its first-copy
+/// time when it has none yet. This module is the only writer of either.
+fn remember(
+    local: &LocalBackend,
+    session: &str,
+    chain: &[Holder],
+    first: &str,
+) -> Result<(), String> {
+    let chain_bytes = serde_json::to_vec(chain)
+        .map_err(|e| format!("the owner chain can't be serialized: {e}"))?;
+    replace_file(&super::owner_chain::path(local, session), &chain_bytes)
+        .map_err(|e| format!("the owner chain can't be written: {e}"))?;
+    if first_copy_at(local, session).is_none() {
+        replace_file(
+            &record_path(local, session, FIRST_COPY_FILE),
+            first.as_bytes(),
+        )
+        .map_err(|e| format!("the first-copy time can't be written: {e}"))?;
+    }
+    Ok(())
+}
+
+// ===== Building a copy at record time =====
+
+/// A copy built for a record and checked against every cap, ready to
+/// spool.
+#[derive(Debug, Clone)]
+pub(crate) struct Prepared {
+    pub target: Target,
+    pub bytes: Vec<u8>,
+    pub decider_session_id: String,
+    owner_chain: Vec<Holder>,
+    first_copy_at: String,
+}
+
+fn local_of(backend: &Backend) -> &LocalBackend {
+    match backend {
+        Backend::Local(l) => l,
+        Backend::Cloud(c) => c.local(),
+    }
+}
+
+/// The text fields of `bundle` that [`super::typed::holds_secret`] finds a
+/// secret in: the first one's name, or `None`.
+fn secret_field(bundle: &Bundle) -> Option<String> {
+    use super::typed::holds_secret;
+    if holds_secret(&bundle.record.body) {
+        return Some("record.body".to_string());
+    }
+    if let Some((id, _)) = bundle.packets.iter().find(|(_, c)| holds_secret(c)) {
+        return Some(format!("packets.{id}"));
+    }
+    if let Some(i) = bundle.aimed.iter().position(|a| holds_secret(&a.body)) {
+        return Some(format!("aimed[{i}].body"));
+    }
+    if let Some(i) = bundle
+        .events
+        .iter()
+        .position(|e| holds_secret(&e.to_string()))
+    {
+        return Some(format!("events[{i}]"));
+    }
+    if holds_secret(&bundle.decider.template) {
+        return Some("decider.template".to_string());
+    }
+    None
+}
+
+/// The question content of `id` in `session`'s store, as text.
+fn stored_packet(local: &LocalBackend, session: &str, id: &str) -> Option<String> {
+    let path = key_path(&local.ctx_path(session), &super::packets::key(id));
+    let bytes = read_bounded(&path, super::packets::MAX_PACKET_BYTES as u64).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Build the copy of `body` (stored as `body_bytes` in `area`) for
+/// `receiving`, and check it: the bundle cap and the secret check. A
+/// refusal names the cap, or the check and the field. Writes nothing.
+/// `content` is question content written with the record, carried under
+/// the record's id.
+pub(crate) fn prepare(
+    backend: &Backend,
+    session: &str,
+    area: &Area,
+    body: &DecisionBody,
+    body_bytes: &[u8],
+    content: Option<&[u8]>,
+    receiving: &Receiving,
+) -> Result<Prepared, DecisionError> {
+    let local = local_of(backend);
+    let failed = |m: String| DecisionError::new(codes::COPY_UNRESOLVED, m);
+    let (header, events) = local
+        .read_events_local(session)
+        .map_err(|e| failed(format!("'{session}' can't be read for its copy: {e:#}")))?;
+    let me = StoreReads::new(backend).local_place(session);
+    let decider_prefix = hex_prefix(backend, &me)
+        .ok_or_else(|| failed(format!("'{session}' has no workspace prefix")))?;
+    let decider_session_id = header.session_id.clone();
+    let now = crate::engine::types::now_iso8601();
+    let first = first_copy_at(local, session).unwrap_or_else(|| now.clone());
+
+    let mut packets = BTreeMap::new();
+    let mut want = vec![body.id.clone()];
+    want.extend(
+        body.basis
+            .iter()
+            .filter(|b| b.session == decider_session_id)
+            .map(|b| b.id.clone()),
+    );
+    for id in want {
+        let text = if id == body.id {
+            content
+                .and_then(|c| String::from_utf8(c.to_vec()).ok())
+                .or_else(|| stored_packet(local, session, &id))
+        } else {
+            stored_packet(local, session, &id)
+        };
+        if let Some(t) = text {
+            packets.insert(id, t);
+        }
+    }
+
+    let mut aimed = Vec::new();
+    let own = Area::Aimed(decider_session_id.clone());
+    let listing = super::store::list_local(&local.ctx_path(session));
+    for found in &listing.found {
+        if found.area != own || found.name == body.id {
+            continue;
+        }
+        let Some(Ok(bytes)) = &found.bytes else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_slice::<DecisionBody>(bytes) else {
+            continue;
+        };
+        let aims_here = entry
+            .target
+            .as_ref()
+            .is_some_and(|t| t.id == decider_session_id && t.decision == body.id);
+        if aims_here {
+            if let Ok(text) = String::from_utf8(bytes.clone()) {
+                aimed.push(RecordPart {
+                    area: area_root(&own),
+                    id: found.name.clone(),
+                    body: text,
+                });
+            }
+        }
+    }
+
+    let cited: Vec<u64> = body
+        .evidence
+        .iter()
+        .filter(|e| e["kind"] == "event" && e["session"] == session)
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    let inlined: Vec<serde_json::Value> = events
+        .iter()
+        .filter(|e| cited.contains(&e.seq))
+        .filter_map(|e| serde_json::to_value(e).ok())
+        .collect();
+
+    let bundle = Bundle {
+        v: BUNDLE_VERSION,
+        koto_version: env!("CARGO_PKG_VERSION").to_string(),
+        written_at: now,
+        first_copy_at: first.clone(),
+        position: receiving.position.clone(),
+        decider: Decider {
+            prefix: decider_prefix,
+            name: session.to_string(),
+            session_id: decider_session_id.clone(),
+            template: header
+                .template_source_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            template_hash: header.template_hash.clone(),
+            owner_chain: receiving.owner_chain.clone(),
+        },
+        record: RecordPart {
+            area: area_root(area),
+            id: body.id.clone(),
+            body: String::from_utf8(body_bytes.to_vec())
+                .map_err(|_| DecisionError::invalid("body", "the decision body isn't UTF-8"))?,
+        },
+        packets,
+        aimed,
+        events: inlined,
+    };
+    let bytes = bundle
+        .to_bytes()
+        .map_err(|e| DecisionError::invalid("bundle", e))?;
+    if bytes.len() > MAX_BUNDLE_BYTES {
+        return Err(DecisionError::invalid(
+            "bundle",
+            format!(
+                "nothing was written: {}",
+                cap_text("decision copy", MAX_BUNDLE_BYTES)
+            ),
+        ));
+    }
+    if let Some(field) = secret_field(&bundle) {
+        return Err(DecisionError::invalid(
+            &field,
+            format!(
+                "nothing was written: the secret check found text shaped like a secret in the \
+                 copy's {field}"
+            ),
+        ));
+    }
+    let target = Target::copy(
+        receiving.receiver.clone(),
+        &receiving.position,
+        &decider_session_id,
+        &body.id,
+    )
+    .ok_or_else(|| {
+        DecisionError::invalid(
+            "copy",
+            "nothing was written: a segment of the copy's key doesn't check out",
+        )
+    })?;
+    Ok(Prepared {
+        target,
+        bytes,
+        decider_session_id,
+        owner_chain: receiving.owner_chain.clone(),
+        first_copy_at: first,
+    })
+}
+
+/// Record the owner chain and first-copy time `prepared` was built with,
+/// then spool it. Run under the session's lock, before the commit step.
+pub(crate) fn spool_prepared(
+    backend: &Backend,
+    session: &str,
+    prepared: &Prepared,
+) -> Result<(), DecisionError> {
+    let local = local_of(backend);
+    let failed = |m: String| DecisionError::new(codes::COPY_SPOOL_FAILED, m);
+    remember(
+        local,
+        session,
+        &prepared.owner_chain,
+        &prepared.first_copy_at,
+    )
+    .map_err(|e| failed(format!("nothing was written: {e}")))?;
+    spool::write(
+        local,
+        &prepared.decider_session_id,
+        &prepared.target,
+        &prepared.bytes,
+    )
+    .map_err(|e| {
+        failed(format!(
+            "nothing was written: the copy can't be spooled: {e}"
+        ))
+    })
+}
+
+/// Put a spooled copy once the session's lock is released, and remove its
+/// spool once it is put. A put that fails leaves the spool, so the copy is
+/// owed.
+pub(crate) fn send_after_lock(backend: &Backend, prepared: &Prepared) -> Result<Put, String> {
+    let put = put_copy(backend, &prepared.target, &prepared.bytes, None)?;
+    let record = prepared
+        .target
+        .key()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    spool::remove(local_of(backend), &prepared.decider_session_id, &record);
+    Ok(put)
+}
+
+/// `session`'s session id, read from its state file.
+pub(crate) fn session_id_of(backend: &Backend, session: &str) -> Result<String, String> {
+    local_of(backend)
+        .read_events_local(session)
+        .map(|(header, _)| header.session_id)
+        .map_err(|e| format!("'{session}' can't be read: {e:#}"))
+}
+
+/// Whether `session`'s record holds exactly the bytes `bundle`
+/// copied: the record a spooled copy was written for, committed.
+fn record_matches(local: &LocalBackend, session: &str, bundle: &Bundle) -> bool {
+    let Some(area) = area_of_root(&bundle.record.area) else {
+        return false;
+    };
+    let path = key_path(&local.ctx_path(session), &area.key(&bundle.record.id));
+    read_bounded(&path, super::body::MAX_BODY_BYTES as u64)
+        .is_ok_and(|held| held == bundle.record.body.as_bytes())
+}
+
+/// Retry `session`'s spooled copies, under its lock and after repair:
+/// a spool whose record was committed with its bytes is put (to the
+/// session now responsible for it, when that changed) and removed;
+/// one whose record never committed is discarded, and so is one whose id
+/// a later record committed with other bytes: that spool came from a
+/// failed attempt, and the record now at the id was written with its own
+/// copy. A spool that can't be read stays owed rather than being deleted,
+/// so nothing is put from, or silently dropped with, a tampered file.
+/// Returns what is still
+/// owed: for each, the key and why it is.
+pub(crate) fn retry_spooled(
+    backend: &Backend,
+    session: &str,
+    decider_session_id: &str,
+) -> Vec<(String, String)> {
+    let local = local_of(backend);
+    let mut owed = Vec::new();
+    for record in spool::list(local, decider_session_id) {
+        let spooled = match spool::read(local, decider_session_id, &record) {
+            Ok(s) => s,
+            Err(e) => {
+                owed.push((
+                    spool::path(local, decider_session_id, &record)
+                        .display()
+                        .to_string(),
+                    format!("the spool is refused: {e}"),
+                ));
+                continue;
+            }
+        };
+        if spooled.target.kind() == Kind::Bundle {
+            let committed = parse_bundle(&spooled.bytes)
+                .is_ok_and(|bundle| record_matches(local, session, &bundle));
+            if !committed {
+                spool::remove(local, decider_session_id, &record);
+                continue;
+            }
+        }
+        let target = match reaim_receiver(backend, session) {
+            Some(now) if &now != spooled.target.receiver() => spooled
+                .target
+                .reaimed(now)
+                .unwrap_or(spooled.target.clone()),
+            _ => spooled.target.clone(),
+        };
+        match put_copy(backend, &target, &spooled.bytes, None) {
+            Ok(_) => spool::remove(local, decider_session_id, &record),
+            Err(e) => owed.push((target.key().to_string(), e)),
+        }
+    }
+    owed
+}
+
+/// The refusal for a record that needs a copy while `owed` is still owed.
+pub(crate) fn owed_error(session: &str, owed: &[(String, String)]) -> DecisionError {
+    let (key, why) = &owed[0];
+    DecisionError::new(
+        codes::COPY_OWED,
+        format!(
+            "nothing was written in '{session}': its decision copy at {key} is still owed \
+             ({why}); the next command retries it, and this record can be written once it is put"
+        ),
+    )
+}
+
+/// The label anything that renders a bundle shows beside it: the record is
+/// the child's, written by its decider.
+pub fn render_label(bundle: &Bundle) -> String {
+    format!(
+        "child-authored: {} ({})",
+        bundle.decider.name, bundle.decider.session_id
+    )
+}

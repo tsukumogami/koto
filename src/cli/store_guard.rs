@@ -16,8 +16,9 @@
 //! read only.
 
 use super::{
-    request, review, session_anchor, session_mode, session_path_index::PathIndexCommand, Command,
-    ContextCommand, DecisionsSubcommand, SessionCommand, EXIT_INFRASTRUCTURE,
+    request, review, session_anchor, session_floor, session_mode,
+    session_path_index::PathIndexCommand, Command, ContextCommand, DecisionsSubcommand,
+    SessionCommand, EXIT_INFRASTRUCTURE,
 };
 use crate::session::store_context::{self, StoreMismatch, StoreRef};
 
@@ -31,11 +32,17 @@ pub(super) enum Guard {
     Unguarded,
     /// Writes the named session: refused on a mismatch.
     Writes(String),
+    /// [`Guard::Unguarded`] for the store guard, and outside the bucket's
+    /// version floor: it writes only host-local files (configuration,
+    /// templates, the mode file, the path index), or it is `koto session
+    /// floor lower`, which has to work from a host a mistaken floor locked
+    /// out.
+    Unfloored,
 }
 
 /// How `command` relates to an existing session.
 pub(super) fn classify(command: &Command) -> Guard {
-    use Guard::{ReadOnly, Unguarded, Writes};
+    use Guard::{ReadOnly, Unfloored, Unguarded, Writes};
     let w = |name: &str| Writes(name.to_string());
     match command {
         Command::RunAction { session, .. } => w(session),
@@ -54,7 +61,7 @@ pub(super) fn classify(command: &Command) -> Guard {
             None => ReadOnly,
             Some(super::WorkflowsAction::Publish { .. }) => Unguarded,
         },
-        Command::Template { .. } => Unguarded,
+        Command::Template { .. } => Unfloored,
         Command::Session { subcommand } => match subcommand {
             SessionCommand::Start { parent, .. } => w(parent),
             SessionCommand::Dir { .. } | SessionCommand::List { .. } => ReadOnly,
@@ -92,14 +99,18 @@ pub(super) fn classify(command: &Command) -> Guard {
                 session_mode::ModeCommand::Set { .. }
                 | session_mode::ModeCommand::Launch { .. }
                 | session_mode::ModeCommand::Lease { .. }
-                | session_mode::ModeCommand::Activity { .. } => Unguarded,
+                | session_mode::ModeCommand::Activity { .. } => Unfloored,
             },
             SessionCommand::Index { .. } => Unguarded,
+            SessionCommand::Floor { action } => match action {
+                session_floor::FloorCommand::Show { .. } => ReadOnly,
+                session_floor::FloorCommand::Raise { .. } => Unguarded,
+                session_floor::FloorCommand::Lower { .. } => Unfloored,
+            },
             SessionCommand::PathIndex { action } => match action {
                 PathIndexCommand::Status { .. } => ReadOnly,
-                PathIndexCommand::Rebuild => Unguarded,
+                PathIndexCommand::Rebuild => Unfloored,
             },
-            SessionCommand::Rebind { name, .. } => w(name),
             SessionCommand::Import { .. } | SessionCommand::Recover { .. } => Unguarded,
         },
         Command::Context { subcommand } => match subcommand {
@@ -120,6 +131,8 @@ pub(super) fn classify(command: &Command) -> Guard {
             | DecisionsSubcommand::Carry { name, .. }
             | DecisionsSubcommand::Moot { name, .. }
             | DecisionsSubcommand::SettleOnIntent { name, .. } => w(name),
+            DecisionsSubcommand::Inherit { inherit, .. } => w(&inherit.in_session),
+            DecisionsSubcommand::Dismiss { dismiss, .. } => w(&dismiss.in_session),
             DecisionsSubcommand::Content { action } => match action {
                 super::decisions::ContentAction::Write { name, .. } => w(name),
                 super::decisions::ContentAction::Read { .. } => ReadOnly,
@@ -131,7 +144,8 @@ pub(super) fn classify(command: &Command) -> Guard {
             | DecisionsSubcommand::Precedent { .. }
             | DecisionsSubcommand::History { .. }
             | DecisionsSubcommand::Raised { .. }
-            | DecisionsSubcommand::Attempts { .. } => ReadOnly,
+            | DecisionsSubcommand::Attempts { .. }
+            | DecisionsSubcommand::Copies { .. } => ReadOnly,
             DecisionsSubcommand::BackfillAimedIndex => Unguarded,
         },
         Command::Overrides { subcommand } => match subcommand {
@@ -158,7 +172,7 @@ pub(super) fn classify(command: &Command) -> Guard {
                 None => Unguarded,
             },
         },
-        Command::Config { .. } => Unguarded,
+        Command::Config { .. } => Unfloored,
         Command::Pool { .. } => ReadOnly,
         Command::Decider { subcommand } => match subcommand {
             super::decider::DeciderCommand::Report(_) => ReadOnly,
@@ -202,8 +216,7 @@ pub(super) enum ExceptionFlags {
 
 /// The exception flags `command` accepts. A writing verb that settles what
 /// is owed itself (`koto session flush`, `koto session resolve`), removes a
-/// session (`koto session cleanup`, `koto workspace prune`) or moves one
-/// (`koto session rebind`) accepts neither: each needs the bucket to do its
+/// session (`koto session cleanup`, `koto workspace prune`) accepts neither: each needs the bucket to do its
 /// work, so a flag that keeps it away would leave the work half done.
 ///
 /// `koto session prune` accepts `--allow-store-mismatch` and refuses
@@ -219,14 +232,13 @@ pub(super) fn exception_flags(command: &Command) -> ExceptionFlags {
             subcommand:
                 SessionCommand::Cleanup { .. }
                 | SessionCommand::Flush { .. }
-                | SessionCommand::Resolve { .. }
-                | SessionCommand::Rebind { .. },
+                | SessionCommand::Resolve { .. },
         }
         | Command::Workspace { .. }
         | Command::RunAction { .. } => ExceptionFlags::None,
         other => match classify(other) {
             Guard::Writes(_) => ExceptionFlags::Both,
-            Guard::ReadOnly | Guard::Unguarded => ExceptionFlags::None,
+            Guard::ReadOnly | Guard::Unguarded | Guard::Unfloored => ExceptionFlags::None,
         },
     }
 }
@@ -368,6 +380,7 @@ mod tests {
         "session reports",
         "session workflows",
         "session needed",
+        "session floor show",
         "session path-index status",
         "session mode get",
         "context get",
@@ -383,6 +396,7 @@ mod tests {
         "decisions history",
         "decisions raised",
         "decisions attempts",
+        "decisions copies",
         "decisions content read",
         "overrides list",
         "wait show",
@@ -409,6 +423,8 @@ mod tests {
         "session index audit",
         "session index declare",
         "session index revoke",
+        "session floor raise",
+        "session floor lower",
         "session path-index rebuild",
         "session import",
         "session recover",
@@ -431,6 +447,28 @@ mod tests {
         "request abandon",
         "request abandon-request",
         "request close",
+    ];
+
+    /// The unguarded verbs outside the bucket's version floor
+    /// ([`Guard::Unfloored`]).
+    const UNFLOORED: &[&str] = &[
+        "template compile",
+        "template validate",
+        "template validate-feed",
+        "template export",
+        "session floor lower",
+        "session path-index rebuild",
+        "session mode set",
+        "session mode launch",
+        "session mode lease",
+        "session mode activity",
+        "config get",
+        "config set",
+        "config unset",
+        "config list",
+        "config trust",
+        "config untrust",
+        "config sink",
     ];
 
     /// Every verb of the CLI is classified, and a verb is classified as
@@ -463,7 +501,8 @@ mod tests {
             let listed_unguarded = UNGUARDED.contains(&verb.as_str());
             let ok = match &got {
                 Guard::ReadOnly => listed_read,
-                Guard::Unguarded => listed_unguarded,
+                Guard::Unguarded => listed_unguarded && !UNFLOORED.contains(&verb.as_str()),
+                Guard::Unfloored => listed_unguarded && UNFLOORED.contains(&verb.as_str()),
                 Guard::Writes(_) => !listed_read && !listed_unguarded,
             };
             if !ok {
@@ -473,12 +512,48 @@ mod tests {
                 ));
             }
         }
-        for listed in READ_ONLY.iter().chain(UNGUARDED) {
+        for listed in READ_ONLY.iter().chain(UNGUARDED).chain(UNFLOORED) {
             if !all.iter().any(|w| w.join(" ") == *listed) {
                 problems.push(format!("{listed}: listed but not a verb"));
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// `inherit` and `dismiss` write the session named by `--in`, the
+    /// recorder, and never the raiser named in the identity.
+    #[test]
+    fn inherit_and_dismiss_guard_the_recorder() {
+        use clap::Parser;
+        for argv in [
+            vec![
+                "koto",
+                "decisions",
+                "inherit",
+                "sid/000000000001",
+                "--in",
+                "cp",
+            ],
+            vec![
+                "koto",
+                "decisions",
+                "dismiss",
+                "sid/000000000001",
+                "--in",
+                "cp",
+                "--disposition",
+                "obsolete",
+                "--reason",
+                "stale",
+            ],
+        ] {
+            let app = App::try_parse_from(&argv).unwrap();
+            assert_eq!(
+                classify(&app.command),
+                Guard::Writes("cp".into()),
+                "{argv:?}"
+            );
+        }
     }
 
     /// Verbs that write the session they name and still refuse both
@@ -487,7 +562,6 @@ mod tests {
         "session cleanup",
         "session flush",
         "session resolve",
-        "session rebind",
         "workspace prune",
     ];
 

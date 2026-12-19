@@ -132,11 +132,11 @@ mod tests {
 
     #[test]
     fn refuse_if_own_tick_refuses_only_the_tick_s_own_session() {
-        let msg = own_tick_refusal(Some("wf"), "wf", "session rebind").unwrap_err();
+        let msg = own_tick_refusal(Some("wf"), "wf", "session update").unwrap_err();
         assert!(msg.contains("'wf'"), "{msg}");
         assert!(msg.contains(TICK_SESSION_ENV), "{msg}");
-        assert!(own_tick_refusal(Some("other"), "wf", "session rebind").is_ok());
-        assert!(own_tick_refusal(None, "wf", "session rebind").is_ok());
+        assert!(own_tick_refusal(Some("other"), "wf", "session update").is_ok());
+        assert!(own_tick_refusal(None, "wf", "session update").is_ok());
     }
 
     #[test]

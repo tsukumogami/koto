@@ -8,10 +8,12 @@ pub mod context_log;
 pub mod continued_by;
 pub mod continues_bucket;
 pub mod duration;
-pub mod fence_state;
 pub mod finished;
 pub mod fleet;
+pub mod floor;
+pub mod gated;
 pub mod hierarchy;
+pub mod id_check;
 pub mod import_links;
 pub mod index_audit;
 pub mod inventory;
@@ -28,7 +30,6 @@ pub mod path_index;
 pub mod person_turn;
 pub mod pin;
 pub mod read_spool;
-pub mod rebind_fence;
 pub mod recover;
 pub mod remote_feed;
 pub mod reports;
@@ -39,6 +40,7 @@ pub mod summary;
 pub mod sync;
 pub mod sync_stamp;
 pub mod tick_lock;
+pub mod tombstone;
 pub mod uncollected;
 pub use koto_session_reader::session::validate;
 pub mod version;
@@ -198,6 +200,12 @@ pub enum HomeSource {
     /// session's own only when it carries the local header's `session_id`,
     /// which the first pull checks.
     Located,
+    /// The prefix a home pointer under the directory's prefix names, for a
+    /// session with no local copy that was set to run in a directory with
+    /// that prefix ([`crate::session::cloud::CloudBackend::lookup_home`]).
+    /// The copy there was confirmed to carry the pointer's `session_id`
+    /// before it was taken.
+    Pointer,
 }
 
 /// A command refused because koto can't tell which bucket copy is the
@@ -231,6 +239,17 @@ pub enum UnlocatedReason {
         anchor: Option<String>,
         /// Why the candidates didn't locate it.
         fallback: Fallback,
+    },
+    /// The home pointer under the directory's prefix names a home whose
+    /// copy is missing or carries another `session_id` than the pointer.
+    PointerMismatch {
+        /// The home the pointer names.
+        prefix: String,
+        /// The `session_id` the pointer names.
+        expected: String,
+        /// The `session_id` the copy there carries; `None` when it is
+        /// missing or carries none.
+        found: Option<String>,
     },
     /// The copy under the recorded prefix is missing, or is another
     /// session's (another `session_id`).
@@ -281,6 +300,7 @@ impl UnlocatedReason {
         match self {
             UnlocatedReason::NoLocalCopy { .. } => "no_local_copy",
             UnlocatedReason::RecordedCopyMismatch { .. } => "recorded_copy_mismatch",
+            UnlocatedReason::PointerMismatch { .. } => "pointer_mismatch",
             UnlocatedReason::NoRecordedPrefix { fallback, .. } => match fallback {
                 Fallback::NoCopy { .. } => "no_candidate_copy",
                 Fallback::Ambiguous { .. } => "ambiguous_copies",
@@ -295,6 +315,7 @@ impl UnlocatedReason {
     pub fn locations(&self) -> Vec<String> {
         match self {
             UnlocatedReason::NoLocalCopy { prefix }
+            | UnlocatedReason::PointerMismatch { prefix, .. }
             | UnlocatedReason::RecordedCopyMismatch { prefix, .. } => vec![prefix.clone()],
             UnlocatedReason::NoRecordedPrefix { fallback, .. } => match fallback {
                 Fallback::NoCopy { candidates } => candidates.clone(),
@@ -362,6 +383,27 @@ impl fmt::Display for Unlocated {
                     f,
                     ", so nothing was read or written; run the command from {at}, where it reads \
                      as before"
+                )
+            }
+            UnlocatedReason::PointerMismatch {
+                prefix,
+                expected,
+                found,
+            } => {
+                write!(
+                    f,
+                    "session_unlocated: session '{name}' has no copy on this host, and the home \
+                     pointer under this directory's prefix names session_id {expected} under \
+                     prefix {prefix}, "
+                )?;
+                match found {
+                    Some(id) => write!(f, "but the copy there is another session's ({id})")?,
+                    None => write!(f, "but no copy there carries that session_id")?,
+                }
+                write!(
+                    f,
+                    ", so nothing was read or written; run the command from the directory the \
+                     session was started in"
                 )
             }
             UnlocatedReason::RecordedCopyMismatch {
