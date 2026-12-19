@@ -290,6 +290,19 @@ that decision where it was made and writes nothing into the moved session. So
 if the session that decided is removed later, the item reads as open again in
 the moved one, which may then settle it.
 
+The responsible session may be on another machine. Under the cloud backend
+koto reads it, and whether it holds a copy, from the bucket, and refuses when
+that read fails. Its decision releases a copy only on its own machine, though.
+A moved session on another machine stays, and is still refused, after the item
+is decided there, until
+[koto#1104](https://github.com/tsukumogami/koto/issues/1104) is fixed or the
+responsible session is removed from its machine. After that removal the moved
+session may settle the item itself.
+
+When no responsible session can be reached, as when the bucket doesn't hold
+it, a session holding a copy may settle the item. Two machines could then each
+settle the same one. The other's copy stays open until it is settled there.
+
 While the child exists, only the responsible session may act, and the child
 has to have finished, or the caller has to pass `--owner-ended`. koto judges
 whether it exists by its session id, not its name: a child renamed along with
@@ -305,7 +318,9 @@ host doesn't hold may be on another machine, so koto asks the bucket:
 - The bucket, or the child's log in it, can't be read: refused, with or
   without `--owner-ended`, and nothing is written. A child that
   `koto session import` moved to another workspace is refused the same way,
-  since koto doesn't follow it there.
+  since koto doesn't follow it there. Once the copy left in its old workspace
+  has been cleaned up, the bucket no longer holds it there, and the child
+  reads as gone.
 
 Two more cases are refused as unreadable, under any flag. One is a session on
 this host whose name a rename could have given the child and whose header can't
