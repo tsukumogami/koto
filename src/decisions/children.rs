@@ -720,7 +720,8 @@ pub(crate) fn admit(
     if let Some(key) = child_link_key(prefix, name, sid).filter(|_| own) {
         match create(backend, receiver, &key, &pointer_bytes(sid)?)? {
             Created::Yes => return Ok(Admission::Accepted(read::Voucher::Link)),
-            // Another command wrote it first, or the first read of it failed.
+            // The link is there after all: another command wrote it since
+            // the rule was asked, or the read of it failed then. Ask again.
             Created::Held(_) => match ask() {
                 Ok(by) => return Ok(Admission::Accepted(by)),
                 Err(again) => refusal = again,

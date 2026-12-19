@@ -22,14 +22,18 @@
 //!   and names it. Each is read once per enumeration, the link only when the
 //!   pointer doesn't name the holder.
 //!
-//! When neither names the holder the copy is unlinked; when one of them
-//! couldn't be read and the other doesn't name it, it is unread, never
-//! empty; a key and a bundle that disagree make it unreadable. A copy whose
-//! own bytes fail is reported by its pointer when that is missing or unread,
-//! so garbage in a group nothing vouches for reads as unlinked. A plain copy and a
-//! suffixed copy of one record whose bytes differ are conflicting. A
-//! carried envelope's outer level is checked here; the levels inside it are
-//! vouched for by the carrier, never checked by the reader.
+//! Otherwise it is listed as one of these, never dropped:
+//!
+//! - unlinked: neither the pointer nor the link names the holder;
+//! - unread: one of them couldn't be read and the other doesn't name it;
+//! - unreadable: the key and the bundle disagree, or the bytes fail a check
+//!   of their own. When the pointer is missing or unread, such a copy is
+//!   reported by that instead, so garbage nothing vouches for is unlinked;
+//! - conflicting: a plain copy and a suffixed copy of one record hold
+//!   different bytes.
+//!
+//! A carried envelope's outer level is checked here; the levels inside it
+//! are vouched for by the carrier, never checked by the reader.
 //!
 //! The reader opens nothing for writing and builds no standing index of
 //! the store: copies never count in `koto decisions open` or a gate.
