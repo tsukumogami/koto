@@ -172,10 +172,13 @@ running children to another host; delivering a leg's result across hosts
    would have reached the old session reaches the new one, and every
    answer that counted keeps counting after any number of later replaces.
 2. **A session writes only its own records.** Replace writes the source's
-   log at the seal and the successor's records. The one other write into
-   the source is allowed only under `--as` or `--from`, before the cut: the
-   `ChildCompleted` events the source's own next advance would have
-   written anyway. It doesn't rewrite a
+   log at the seal and the successor's records. Beside the seal it keeps
+   the stand-alone design's create-only packs marker, and on the session's
+   host it removes the source's host-local `request-leg.toml` sidecar,
+   which nothing else reads once the seal lands. The one other write into
+   the source's log is allowed only under `--as` or `--from`, before the
+   cut: the `ChildCompleted` events the source's own next advance would
+   have written anyway. It doesn't rewrite a
    child's header, a dispatched session's links or another session's
    answers, which may be running, on another host, or under another
    agent's control.
@@ -623,7 +626,7 @@ the lane would no longer sit in the one object the seal vouches for.
 
 ## Decision Outcome
 
-The five decisions rest on one idea. A replace with the name kept moves
+The first five decisions rest on one idea; the sixth bounds a size. A replace with the name kept moves
 every tie keyed by name at the moment the seal lands. Everything else
 the successor needs is copied into it before the seal, or recorded in its
 absorbed list, which is written once and vouched for by the seal. Ties
@@ -763,7 +766,7 @@ resolves an old id or place after it.
 | Its own parent link | its header `parent_workflow`, `parent_session_id` | Package (header fields) |
 | Its slot in its parent | the parent's `ChildRegistered` (id) | Reader. The parent accepts it through absorbed and re-registers it |
 | A bound leg | request record `bound_child` (name), host-local `request-leg.toml` | Name, plus Package on this host (the pointer file). Refused where the request record isn't local |
-| Requests it opened | request record on this host | Name (requester principal). Refused from another host |
+| Requests it opened | request record on this host | Name (requester principal) on this host. From another host they can't be seen, so the refusal output names them as a gap |
 | `requested_by`, `coordinator_of_record` | a `needs_agent` child's header (id) | Reader (wake and discovery accept vouched ids) |
 | Waiters on it | waiter's items and `waited-by/<waiter>` link (name) | Name. Rung after release |
 | Its own wait | its log, `wait_recorded` | Package |
@@ -812,12 +815,24 @@ refused under `--as` too.
 - **Standing check** (new, `src/decisions/`). This is the `through` check
   of Decision 3. It's called from `addressed_entry`, `judge_closing`,
   `walk`, `lifecycle_rule` and the three writer sites koto#1023 stamps.
+- **Pending reads** (extended, `src/decisions/`). Builds the `moved`
+  list for `open --at` and the owner read from the old anchor's holds
+  pointers through the resolver, and makes `ring_addressee` walk those
+  pointers before the anchor's family.
+- **Status read** (extended, `src/cli/`). `koto status` reports
+  `replaced` from the absorbed list, and on a tombstone the `Replaced`
+  close kind with its successor.
+- **Leg events** (new, the request commands). `koto request bind`,
+  `attach` and `init --koto-leg` append `leg_bound` to the session's own
+  log, and `koto request create` appends `request_opened`, so a host
+  without the request store can see a session's legs and requests.
 - **Holder fence** (new, next to `src/session/fence_state.rs`). This is
   Decision 4's check. It's called at each site the rebind fence is called
   from.
 - **Retention** (extended, `src/session/hierarchy/`). `Graph::scan` marks
   sealed sessions. `by_id` and `resolve()` map them to their successors.
-  Both pin readers learn the seal-based inert rule.
+  Both pin readers learn the seal-based inert rule, and `unpin` on a
+  tombstone refuses naming the successor.
   `inspect_koto_session` gains the idle clock for replace successors.
 - **Parent collection** (extended, the parent-child list's advance). It
   accepts a replaced child through the resolver and appends the
@@ -864,6 +879,18 @@ The parent re-registers a replaced child with this event:
   "replaces": "<old id>"}}
 ```
 
+The two leg events, appended to the session's own log:
+
+```json
+{"type": "leg_bound", "payload": {"request_id": "r-41c2", "leg": "review",
+  "epoch": 2, "via": "bind"}}
+{"type": "request_opened", "payload": {"request_id": "r-41c2",
+  "legs": ["review", "fix"]}}
+```
+
+`via` is `bind`, `attach` or `init`. A session with `needs_agent` set and
+neither event is refused from any other host, as now.
+
 The replace event (`session_superseded` with `replaced: true`) gains a
 `machine` field, and the producing machine is read from it. A leg's
 result event gains `replaced_through`, the absorbed `replaced` entries
@@ -873,7 +900,9 @@ only for `other`.
 
 `koto decisions open --at <anchor>` and the owner read gain a `moved`
 list. Each entry is `{session, session_id, replaced_by,
-replaced_by_session_id, now_held_by, carries, lane, at}`.
+replaced_by_session_id, now_held_by, carries, lane_size, at}`. It names
+the session and its successor but not the lane's members, so the stale
+holder learns where its session went, not the shape of the new tree.
 
 `koto status` gains `replaced: {from, at, by}`.
 
@@ -902,13 +931,15 @@ The order for one replace, default form:
 4. **Catch-up rounds**, until a round's delta is a handful of keys or
    `--wait` runs out.
 5. **Final round.** Take the non-blocking locks, put the last delta and
-   the pending successor log, verify with one listing, and seal with
-   If-Match.
+   the pending successor log, and verify with one listing. Under `--as`
+   or `--from`, run the survey's peer listing again, because a peer tie
+   such as another session's new `dispatched-by` link doesn't move the
+   source's ETag; a tie that appeared refuses. Then seal with If-Match.
 6. **Packs marker** on the source.
 7. **Late carry** of decisions and aimed records.
-8. **Host-local moves.** Remove the source's `request-leg.toml`, and
-   re-point pool and wake records that are keyed by directory rather than
-   by name.
+8. **Host-local moves.** Remove the source's `request-leg.toml`. Pool
+   and wake records are keyed by name and need no move (read:
+   `src/pool/store.rs:112-126`, `src/engine/wake_signal.rs:197-215`).
 9. **Root forward**, on a second or later replace.
 10. **Release.**
 11. **Ring waiters** by name, from the copied `waited-by` links.
@@ -919,8 +950,8 @@ fence. Host-local steps run only where those records live.
 
 ### Scenarios
 
-Each scenario is a requirement this design has to meet. Behaviour is
-inferred from the decisions. Facts about today's code are labelled where
+Each scenario below is the expected behaviour once this design is
+built. It's inferred from the decisions. Facts about today's code are labelled where
 they appear above.
 
 - **Replace a parent while a child runs.** The successor carries the
@@ -990,102 +1021,156 @@ they appear above.
 ## Implementation Approach
 
 The stand-alone replace and the parent-child list come first. Neither is
-built on `main`, and each phase below assumes both. The order puts the
-readers in before the writer that needs them, so no phase ships a replace
-whose ties fail silently.
+built on `main`, and each phase below assumes both. The order lands the
+readers, the copier and the fence before any phase lifts a refusal, so
+no phase ships a replace whose ties fail silently, that can't seal a busy
+session, or that leaves a stale driver unfenced.
 
 ### Phase 1: the resolver and readers that accept vouched ids
 
-The resolver, shared with koto#1035's home lookup. Then each id-keyed
-reader learns to accept vouched absorbed ids:
+This phase builds the resolver, shared with koto#1035's home lookup. Each
+id-keyed reader then learns to accept vouched absorbed ids:
 
 - the parent's registration check
 - the fleet `held` and `child` walks and `candidates`
-- `entry.rs`, `read.rs`
+- `entry.rs` and `read.rs`
 - `SessionIdHint`
 - `requested_by` in wake and discovery
 - the precedent read's raiser match
 
-Each one gets a test that runs it against a hand-built successor header
-and tombstone. Once the reader's change lands, the test also measures the
-copy cost on a 2,500-key session against a local bucket stand-in, and
-records the figure in the PR.
+Each change has a test against a hand-built successor header and
+tombstone.
 
-### Phase 2: retention, pins and the idle clock
+### Phase 2: the catch-up copier and the holder fence
 
-Retention marks sealed sessions, and old ids and names map to the
-successor. The seal-based pin rule works on both backends. Replace
-successors get the idle clock. This phase also covers `unpin` on a
-tombstone and `--pinned`.
+This phase brings parallel PUTs, catch-up rounds, the final round's
+locks, the new deletion rule and `replace_source_busy`. It also adds the
+holder fence at every call site of the rebind fence. Both work on a
+replace that stands alone, so they can ship before any tie is carried.
 
-### Phase 3: the tie survey, refusals, and the parent and child cases
+The phase records the copy cost on a 2,500-key session against a local
+bucket stand-in, and the PR states the figure.
 
-The survey and its refusal output. The package's new header fields. The
-parent's re-registration. The pre-cut collection for `--as` and `--from`.
-The replace event's `machine` field. The cross-host refusal for a parent
-with a running child.
+### Phase 3: retention, pins and the idle clock
+
+Retention marks sealed sessions and maps old ids and names to the
+successor. The seal-based pin rule applies on both backends, and `unpin`
+on a tombstone refuses. Replace successors get the idle clock.
+
+### Phase 4: the tie survey, refusals, and the parent and child cases
+
+This phase adds:
+
+- the survey and its refusal output;
+- the package's new header fields;
+- the parent's re-registration;
+- the collection before the cut under `--as` and `--from`, and the final
+  round's second peer listing;
+- the replace event's `machine` field;
+- the cross-host refusal for a parent with a running child.
 
 This phase lifts `replace_not_alone` for children, a parent, waiters,
 dispatched sessions and the dispatcher.
 
-### Phase 4: legs and requests
+### Phase 5: legs and requests
 
-The leg pointer copy and removal, the promotion gate, and the result
-event's attribution fields and view. Then the two own-log events,
-`leg_bound` and `request_opened`, after which a `needs_agent` source is
-judged by its witnesses instead of being refused from every other host.
+The leg pointer is copied and removed, and the promotion gate checks it.
+The `leg_bound` and `request_opened` events are added. The result event
+gains its attribution fields, and the view shows them. This phase lifts
+the refusal for a bound leg on its own host.
 
-### Phase 5: anchors and standing
+### Phase 6: anchors and standing
 
-The lane and `replaced_by` in the absorbed entry, and the `through` stamp
-and its check at the read and write sites. The `moved` list, and
-`ring_addressee` walking the old anchor's holds pointers. The
-`replace_anchor_shared` refusal.
+The absorbed entry gains the lane and `replaced_by`. The `through` stamp
+is written and checked at the read and write sites. The pending reads
+gain the `moved` list, and `ring_addressee` walks the old anchor's holds
+pointers. `replace_anchor_shared` is added.
 
 This phase lifts `replace_not_alone` for questions and for an anchor that
-holds the session.
-
-### Phase 6: the holder fence and the catch-up copier
-
-The holder fence at every rebind-fence call site. Catch-up rounds, the
-final round's locks, the new deletion rule and `replace_source_busy`.
-
-After this phase, the three koto-skills skills are updated for the new
-refusals, `moved`, `replaced`, the stale-driver refusal, and the change
-that answers to `anchor:<old>` are now recorded in the successor.
+holds the session. After it, the three koto-skills skills are updated for
+the new refusals, `moved`, `replaced` and the stale-driver refusal, and
+for answers to `anchor:<old>` now being recorded in the successor.
 
 ## Security Considerations
 
-Replace already trusts records other sessions and hosts wrote. This
-design adds more of those records: the lane, the `through` stamp, the
-re-registration, and the bucket witnesses. These rules bound them.
+**Who this defends against.** koto has no authentication between the
+processes that share a koto home or a bucket. Every process that runs as
+the same user on a host, and every host holding the bucket's
+credentials, can already write any session directly: its log, its links
+and its decisions. Anyone who can run `koto session replace` can do the
+same, so replace grants nothing they can't already write. The design
+guards against accidents and stale actors: an old agent still driving, a
+host with a stale copy, a peer whose tie appears mid-replace. It doesn't
+guard against a hostile process with write access, and a bucket writer
+that forges objects is outside koto's trust model, as it is for the
+stand-alone design.
+
+**Who may replace.** The same callers as for the stand-alone design.
+Taking over the right to answer for a lane gives no new power: today any
+process can set `KOTO_ANCHOR` to the old anchor and answer as it. The
+change is that the takeover is now recorded (`replaced_by`) and visible
+(`koto status`, the `moved` list). The holder fence doesn't apply to
+replace, so a driver displaced by mistake can take its session back with
+another replace.
+
+Within that model, these rules bound what the design adds:
 
 - **Claims go through the seal.** A reader honours an absorbed id, a lane
   entry or a `stood_for` stamp only when the tombstone's replaced seal
-  names the claimant and the package digest matches. That's the
-  stand-alone design's claim rule, applied by the one resolver. A header
-  that lists someone else's id in `absorbed`, or a lane edited after the
-  seal, fails the check and gains nothing. The parent's re-registration
-  goes through the same check before the parent writes it.
-- **Forged witnesses only refuse.** A false `is_request_leg`, a planted
-  `via: leg` link or a `needs_agent` flag can stop a replace, but can't
-  make it carry a tie, because a carry needs the local request record
-  itself.
-- **The holder fence protects against mistakes, not hostile users.** It
-  identifies callers by `KOTO_ANCHOR`, which any local process can set. It
-  stops an old agent from driving a session it no longer holds. It
-  doesn't stop a hostile user with write access to the koto home, who can
-  already write any session directly. Implementers and docs must not
-  describe it as access control.
-- **Workspace limits hold.** Under `--from`, held-by links are re-settled
-  by koto#1039's workspace rule, so a successor can't claim an anchor from
-  a workspace it doesn't run in.
+  names the claimant and the package digest matches. The digest is the
+  stand-alone design's: it covers the package index, which lists every
+  copied part with its SHA-256, and the lane travels inside the header
+  that index covers. A header that lists someone else's id in `absorbed`,
+  or a lane edited after the seal, fails the check and gains nothing. The
+  parent runs the same check before it writes a re-registration. Bucket
+  ETags are used only to notice an accidental mismatch, never for
+  integrity.
+- **Witnesses and refusals.** A false `is_request_leg`, a planted
+  `via: leg` link or a `needs_agent` flag can stop a replace, but it can't
+  make replace carry a tie, because a carry needs the local request
+  record itself. Deleting a witness can let a cross-host replace go ahead
+  that should have been refused. A writer able to delete it could also
+  write the session, so this falls under the model above. The leg itself
+  isn't stolen: its result promotes only where its request record lives.
+- **Peer ties that appear mid-replace.** Under `--as` and `--from`, the
+  final round runs the survey's peer listing again before the seal,
+  because a new `dispatched-by` link in another session doesn't move the
+  source's ETag.
+- **Workspace limits hold.** Under `--from`, held-by links are settled
+  again by koto#1039's workspace rule, so a successor can't claim an
+  anchor from a workspace it doesn't run in. `--from` copies the
+  session's context into the caller's workspace, as the stand-alone design
+  already does. That's the point of the flag, and it reads only what the
+  caller can already read.
 - **Sizes are capped.** The lane is capped at 1,024 entries. Header and
   link bodies keep their limits, and the `moved` list reads at most 256
   holds pointers per anchor.
-- **Nothing new is exposed.** The `moved` list, the refusal output (tie
-  names and machine names) and the attribution show only what the store
-  already holds and anyone who can read those records already sees.
+- **Limited exposure.** A `moved` entry names the session, its successor
+  and the anchor now holding it, plus a lane size, never the lane's
+  members. A stale holder learns where its session went, which it could
+  already find in the store, not the shape of the new tree. Refusal
+  output names tied sessions and machine names, which `summary.json` and
+  import records already hold.
+- **Host-local moves.** The leg pointer is copied and removed with the
+  same path handling as the rest of the session directory. Inferred: that
+  handling never follows a link outside the koto home. The implementation
+  must confirm it.
+
+**Accepted residual risks.**
+
+- A stale process with no `KOTO_ANCHOR`, such as a person, a cron job or
+  a harness without anchors, isn't stopped by the holder fence and keeps
+  writing under the kept name. `--as NEW` avoids this where the name
+  needn't be kept.
+- A replace can be held off. A driver on another host that writes every
+  second, or a peer that keeps moving the cut, delays the seal until
+  `--wait` runs out (`replace_source_busy`), and a lane over the cap
+  refuses. Both write nothing and lose nothing. The fix is to run replace
+  on the driver's host or pause the driver.
+- A replace successor left untouched for seven days, with no live holder
+  and no pin, becomes removable once `retention.keep` passes. A
+  coordinator that waits that long unheld has to be pinned, and
+  retention's report says so.
 
 The design adds no dependency, downloads nothing and runs no external
 code.
