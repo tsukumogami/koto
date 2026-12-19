@@ -10715,6 +10715,17 @@ impl PushReason {
     }
 }
 
+/// Whether `e` is a bucket request that got no usable answer (no
+/// connection, a timeout, a throttle or a 5xx), which a retry can clear,
+/// rather than refused credentials or an object that was read and is wrong.
+pub(crate) fn is_network_failure(e: &anyhow::Error) -> bool {
+    use crate::session::remote_feed::FailureClass;
+    match e.chain().find_map(|c| c.downcast_ref::<BucketReadFailed>()) {
+        Some(read) => read.class() != FailureClass::Denied,
+        None => PushReason::in_chain(e) == Some(PushReason::Unreachable),
+    }
+}
+
 /// A push that didn't leave the bucket holding everything this host wrote
 /// (DESIGN-koto-cloud-write-integrity, Decision 3). `owed` is what the
 /// session's owed record ([`crate::session::owed::owed`]) lists once the
