@@ -1422,23 +1422,36 @@ fn revoke(run: &Run<'_>, rec: &Record, sealed_etag: Option<&str>) -> ReplaceErro
         bytes.extend_from_slice(serde_json::to_string(&event).unwrap_or_default().as_bytes());
         bytes.push(b'\n');
         let etag = sealed_etag.unwrap_or(now.etag());
-        if !matches!(
+        if matches!(
             cloud.replace_put_if(&run.src_log_key(), &bytes, Some(etag)),
             PutIf::Done(_)
         ) {
+            // With the seal withdrawn, nothing the source's decisions were
+            // packed into is left for the marker to send readers to.
+            let _ = cloud.replace_delete(&format!("{}{}", run.src(), marker_rel()));
+        } else {
             note = ", and the seal couldn't be withdrawn";
         }
     }
     let place = rec.place_prefix();
+    let log_key = format!("{place}{}", state_file_name(&rec.place.name));
     let mut keys: Vec<String> = cloud
         .replace_list(&place)
         .unwrap_or_default()
         .into_iter()
         .map(|o| o.key)
+        .filter(|k| k != &log_key)
         .collect();
     keys.sort();
     for key in keys {
         let _ = cloud.replace_delete(&key);
+    }
+    let _ = cloud.replace_delete(&log_key);
+    if rec.place.prefix == synthetic_prefix(&rec.sid) {
+        if let Ok(entry) = crate::session::name_index::entry_key(&rec.place.name, &rec.place.prefix)
+        {
+            let _ = cloud.replace_delete(&entry);
+        }
     }
     if rec.claim {
         let _ = cloud.replace_delete(&run.claim_key());

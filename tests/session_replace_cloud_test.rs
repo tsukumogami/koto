@@ -942,6 +942,21 @@ fn an_import_refuses_before_anything_is_written_and_one_after_the_seal_revokes_i
     assert!(puts[1].if_match.is_some(), "{puts:#?}");
     assert!(h.s3.keys_under(&format!("{}/", synthetic(&sid))).is_empty());
     assert!(h.records("n").is_empty());
+    // Nothing points at the deleted successor: not the name index, and not
+    // the packs marker the seal left on the source.
+    let pp = synthetic(&sid);
+    assert!(
+        !h.s3
+            .keys()
+            .iter()
+            .any(|k| k.starts_with("koto-names/") && k.ends_with(&pp)),
+        "{:#?}",
+        h.s3.keys()
+    );
+    assert!(h
+        .s3
+        .object(&format!("{}/n/ctx/koto/packs/replaced", h.p()))
+        .is_none());
 }
 
 #[test]
@@ -1091,6 +1106,7 @@ fn the_floor_is_the_last_read_before_the_seal_and_an_unmet_floor_refuses() {
         ("missing", None, false),
         ("too low", Some("koto-floor.v1.0.0.1"), true),
         ("pending", Some(FLOOR_KEY), false),
+        ("unreadable", Some("koto-floor.v1.not-a-release"), false),
     ] {
         let h = Hosts::without_floor();
         h.source();
