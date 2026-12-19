@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Proposed
+status: Current
 problem: |
   A koto batch parent finds its children by listing every session in the
   store and keeping the ones whose header names it, and it learns a child
@@ -49,7 +49,7 @@ upstream: docs/briefs/BRIEF-parent-child-list.md
 
 ## Status
 
-Proposed
+Current
 
 ## Context and Problem Statement
 
@@ -338,7 +338,11 @@ On the first advance of a batching state in which the current epoch has no
 each session where all of these hold:
 
 1. its header's `parent_workflow` is this parent;
-2. its name is `<parent>.<something>`;
+2. its name is not `<parent>~<N>.<task>`, a branch an older koto's rewind
+   moved aside. A session named `<parent>.<task>` is registered under that
+   task; any other session is registered under the unbatched pseudo-task
+   (`.<child name>`), so a `koto init --parent` child named outside the
+   parent's prefix keeps its parent without taking a batch slot;
 3. its header's `parent_session_id`, when present, equals this parent's
    `session_id`.
 

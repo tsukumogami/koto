@@ -265,7 +265,7 @@ lists live (non-terminal) children whose directory differs from the new one
 (`left`). With `--children` each is updated the same way, each with its own
 event, no cascade for terminal children. Children are found from the
 hierarchy read; once a parent's list of children by id exists
-(`docs/designs/DESIGN-parent-child-list.md`, koto#1034), that list is the source and the name-prefix walk goes.
+(`docs/designs/current/DESIGN-parent-child-list.md`, koto#1034), that list is the source and the name-prefix walk goes.
 
 ## Decision Outcome
 
@@ -322,7 +322,7 @@ same verb (Decision 5), which closes the need in koto#971.
    `command_environment_note`. One PR.
 3. The pointer and its read, the tests of scenario 3. One PR.
 4. `--children` and the `left` list. One PR (shares code with the child list in
-   `docs/designs/DESIGN-parent-child-list.md`; order after it if it lands first).
+   `docs/designs/current/DESIGN-parent-child-list.md`; order after it if it lands first).
 
 Each is a behaviour change in koto's engine paths; none changes a template.
 
@@ -360,7 +360,7 @@ per move.
 Mitigations: the error messages that name `rebind` are rewritten in the same
 PR; `koto old-forms` isn't needed since there is no kept form.
 
-Overlap noted: the parent's child list (`docs/designs/DESIGN-parent-child-list.md`, koto#702, #705) and the
+Overlap noted: the parent's child list (`docs/designs/current/DESIGN-parent-child-list.md`, koto#702, #705) and the
 authority lane's pending work touch `init_child` and `session cleanup`; the
 pointer's removal on cleanup belongs with whoever changes cleanup first.
 Nothing here edits koto#889's scope.

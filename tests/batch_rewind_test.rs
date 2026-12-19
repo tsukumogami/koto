@@ -1,11 +1,16 @@
-//! Integration tests for batch-aware rewind with epoch filter (Issue #2).
+//! Integration tests for rewind on a batch parent (DESIGN-parent-child-list.md,
+//! Decision 3; step 5 of PLAN-parent-child-list.md).
 //!
 //! Validates:
-//! 1. Rewind past a batch state relocates children to an epoch branch.
-//! 2. Non-batch rewind remains unchanged.
-//! 3. Epoch filter prevents stale ChildCompleted events from poisoning
-//!    the gate after rewind.
-//! 4. Tilde (`~`) in workflow names is rejected by `koto init`.
+//! 1. A rewind opens a new epoch and renames nothing: the old epoch's
+//!    children stay at their names, byte for byte, and the new epoch's
+//!    spawns take the first free name (`-2`, then `-3`).
+//! 2. The `rewind` response reports `epoch` and no relocation fields, for a
+//!    batch parent and for a plain workflow.
+//! 3. A `child_completed` from an earlier epoch doesn't count in the new one.
+//! 4. `koto workflows --children` lists the current epoch, `--epoch <N>` an
+//!    earlier one.
+//! 5. Tilde (`~`) in workflow names is rejected by `koto init`.
 
 #![cfg(unix)]
 
@@ -35,6 +40,35 @@ fn session_state_path(dir: &Path, name: &str) -> PathBuf {
     sessions_base(dir)
         .join(name)
         .join(format!("koto-{}.state.jsonl", name))
+}
+
+fn session_names(dir: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(sessions_base(dir))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.starts_with('.'))
+        .collect()
+}
+
+/// The parent's `child_registered` events, as `(task, name, epoch)`, in log
+/// order.
+fn registrations(dir: &Path, parent: &str) -> Vec<(String, String, u64)> {
+    std::fs::read_to_string(session_state_path(dir, parent))
+        .unwrap()
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["type"] == "child_registered")
+        .map(|v| {
+            (
+                v["payload"]["task_name"].as_str().unwrap().to_string(),
+                v["payload"]["name"].as_str().unwrap().to_string(),
+                v["payload"]["epoch"].as_u64().unwrap(),
+            )
+        })
+        .collect()
 }
 
 fn run_koto(dir: &Path, args: &[&str]) -> (bool, serde_json::Value, String) {
@@ -163,134 +197,234 @@ fn write_simple_template(dir: &Path) -> PathBuf {
     src
 }
 
-// -----------------------------------------------------------------------
-// Test 1: Rewind past batch state relocates children
-// -----------------------------------------------------------------------
+const TASKS: [&str; 3] = ["task-a", "task-b", "task-c"];
 
-#[test]
-fn rewind_past_batch_state_relocates_children() {
-    let tmp = TempDir::new().unwrap();
-    let parent_path = write_batch_templates(tmp.path());
+fn tasks_payload() -> String {
+    serde_json::json!({
+        "tasks": TASKS
+            .iter()
+            .map(|t| serde_json::json!({"name": t, "waits_on": [], "vars": {}}))
+            .collect::<Vec<_>>()
+    })
+    .to_string()
+}
 
-    // Initialize the parent.
+/// Init `orch`, advance it into `plan` and submit the three-task batch.
+fn spawn_batch(dir: &Path) {
+    let parent_path = write_batch_templates(dir);
     let (ok, _, stderr) = run_koto(
-        tmp.path(),
+        dir,
         &["init", "orch", "--template", parent_path.to_str().unwrap()],
     );
     assert!(ok, "parent init failed: {}", stderr);
-
-    // Advance from gather to plan.
-    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "orch"]);
+    let (ok, _, stderr) = run_koto(dir, &["next", "orch"]);
     assert!(ok, "advance to plan failed: {}", stderr);
+    let (ok, json, stderr) = run_koto(dir, &["next", "orch", "--with-data", &tasks_payload()]);
+    assert!(ok, "submit tasks failed: stderr={} json={}", stderr, json);
+}
 
-    // Submit tasks to materialize children.
-    let payload = serde_json::json!({
-        "tasks": [
-            {"name": "task-a", "waits_on": [], "vars": {}},
-            {"name": "task-b", "waits_on": [], "vars": {}},
-            {"name": "task-c", "waits_on": [], "vars": {}},
-        ]
-    });
-    let payload_str = payload.to_string();
-    let (ok, json, stderr) = run_koto(tmp.path(), &["next", "orch", "--with-data", &payload_str]);
-    assert!(
-        ok,
-        "submit tasks failed: stderr={} json={}",
-        stderr,
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
+/// Rewind `orch` out of `plan`, advance it back in and submit the batch
+/// again. Returns the rewind's response.
+fn rewind_and_resubmit(dir: &Path) -> serde_json::Value {
+    let (ok, rewound, stderr) = run_koto(dir, &["rewind", "orch"]);
+    assert!(ok, "rewind failed: stderr={} json={}", stderr, rewound);
+    let (ok, json, stderr) = run_koto(dir, &["next", "orch"]);
+    assert!(ok, "advance to plan failed: {} {}", stderr, json);
+    let (ok, json, stderr) = run_koto(dir, &["next", "orch", "--with-data", &tasks_payload()]);
+    assert!(ok, "resubmit failed: stderr={} json={}", stderr, json);
+    rewound
+}
 
-    // Verify children exist.
-    let (ok, json, _) = run_koto(tmp.path(), &["workflows", "--children", "orch"]);
-    assert!(ok, "workflows --children failed");
-    let children = json.as_array().expect("workflows returns array");
-    assert_eq!(children.len(), 3, "should have 3 children before rewind");
-
-    // Check that children have `orch.` prefix.
-    let child_names: Vec<&str> = children.iter().filter_map(|c| c["name"].as_str()).collect();
-    assert!(
-        child_names.iter().all(|n| n.starts_with("orch.")),
-        "all children should start with 'orch.': {:?}",
-        child_names
-    );
-
-    // Rewind the parent.
-    let (ok, json, stderr) = run_koto(tmp.path(), &["rewind", "orch"]);
-    assert!(
-        ok,
-        "rewind failed: stderr={} json={}",
-        stderr,
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
-
-    // Verify response has superseded_branch and children_relocated.
-    assert_eq!(
-        json["superseded_branch"].as_str(),
-        Some("orch~1"),
-        "superseded_branch should be orch~1, got: {}",
-        json["superseded_branch"]
-    );
-    assert_eq!(
-        json["children_relocated"].as_u64(),
-        Some(3),
-        "should have relocated 3 children"
-    );
-
-    // Verify old children are now at orch~1.* (visible via workflows).
-    let (ok, json, _) = run_koto(tmp.path(), &["workflows"]);
-    assert!(ok, "workflows failed");
-    let all_workflows = json.as_array().expect("workflows returns array");
-    let workflow_names: Vec<&str> = all_workflows
+/// The children-complete gate's output in a `koto next orch` response.
+fn gate_children(json: &serde_json::Value) -> Vec<(String, String)> {
+    let gate = json["blocking_conditions"]
+        .as_array()
+        .and_then(|b| b.iter().find(|c| c["name"] == "done"))
+        .unwrap_or_else(|| panic!("no done gate in {}", json));
+    let mut out: Vec<(String, String)> = gate["output"]["children"]
+        .as_array()
+        .expect("gate children")
         .iter()
-        .filter_map(|w| w["name"].as_str())
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap().to_string(),
+                c["outcome"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn names_of(json: &serde_json::Value) -> Vec<String> {
+    let mut names: Vec<String> = json
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+// -----------------------------------------------------------------------
+// Test 1: a rewind opens a new epoch and renames nothing
+// -----------------------------------------------------------------------
+
+/// A three-task batch with two children finished, rewound out of the
+/// batching state and resubmitted, renames no session. The three old
+/// children stay at `orch.<task>` with byte-identical state files, and each
+/// task's new child is `orch.<task>-2`, registered with epoch 1. The gate
+/// lists only those, all pending, and `workflows --children` lists them;
+/// `--epoch 0` lists the old three with their states.
+#[test]
+fn a_rewind_opens_a_new_epoch_and_renames_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_batch(dir);
+    for task in ["task-a", "task-b"] {
+        let (ok, _, stderr) = run_koto(
+            dir,
+            &[
+                "next",
+                &format!("orch.{}", task),
+                "--with-data",
+                r#"{"marker": "done"}"#,
+            ],
+        );
+        assert!(ok, "finishing {} failed: {}", task, stderr);
+    }
+    // The parent collects the two finished children.
+    let (ok, _, stderr) = run_koto(dir, &["next", "orch"]);
+    assert!(ok, "parent advance failed: {}", stderr);
+
+    let before = session_names(dir);
+    let old_bytes: Vec<Vec<u8>> = TASKS
+        .iter()
+        .map(|t| std::fs::read(session_state_path(dir, &format!("orch.{}", t))).unwrap())
         .collect();
 
-    // Should see orch~1.task-a, orch~1.task-b, orch~1.task-c.
+    let rewound = rewind_and_resubmit(dir);
+    assert_eq!(rewound["epoch"].as_u64(), Some(1), "{}", rewound);
     assert!(
-        workflow_names.contains(&"orch~1.task-a"),
-        "orch~1.task-a should exist: {:?}",
-        workflow_names
-    );
-    assert!(
-        workflow_names.contains(&"orch~1.task-b"),
-        "orch~1.task-b should exist: {:?}",
-        workflow_names
-    );
-    assert!(
-        workflow_names.contains(&"orch~1.task-c"),
-        "orch~1.task-c should exist: {:?}",
-        workflow_names
+        rewound.get("superseded_branch").is_none() && rewound.get("children_relocated").is_none(),
+        "the response carries no relocation fields: {}",
+        rewound
     );
 
-    // Should NOT see orch.task-a anymore.
+    let after = session_names(dir);
     assert!(
-        !workflow_names.contains(&"orch.task-a"),
-        "orch.task-a should not exist after rewind: {:?}",
-        workflow_names
+        before.is_subset(&after),
+        "no session was renamed: before={:?} after={:?}",
+        before,
+        after
     );
-
-    // Verify relocated children are queryable.
-    let (ok, json, _) = run_koto(tmp.path(), &["status", "orch~1.task-a"]);
     assert!(
-        ok,
-        "status orch~1.task-a should succeed, got: {}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
+        !after.iter().any(|n| n.contains('~')),
+        "no epoch branch was made: {:?}",
+        after
     );
+    for (task, bytes) in TASKS.iter().zip(&old_bytes) {
+        let path = session_state_path(dir, &format!("orch.{}", task));
+        assert_eq!(
+            &std::fs::read(&path).unwrap(),
+            bytes,
+            "orch.{} is byte for byte as it was",
+            task
+        );
+    }
+    let epoch_one: Vec<(String, String, u64)> = registrations(dir, "orch")
+        .into_iter()
+        .filter(|(_, _, e)| *e == 1)
+        .collect();
+    let mut expected: Vec<(String, String, u64)> = TASKS
+        .iter()
+        .map(|t| (t.to_string(), format!("orch.{}-2", t), 1))
+        .collect();
+    let mut got = epoch_one.clone();
+    got.sort();
+    expected.sort();
+    assert_eq!(got, expected, "each task's new child is registered at -2");
+    for task in TASKS {
+        assert!(session_state_path(dir, &format!("orch.{}-2", task)).exists());
+    }
 
-    // Verify the name is now free — can re-init orch.task-a.
-    let child_path = tmp.path().join("child.md");
-    let (ok, _, stderr) = run_koto(
-        tmp.path(),
-        &[
-            "init",
-            "orch.task-a",
-            "--template",
-            child_path.to_str().unwrap(),
-            "--parent",
-            "orch",
-        ],
+    // The gate lists only the epoch-1 children, all pending: the epoch-0
+    // completions of task-a and task-b count for nothing.
+    let (ok, json, stderr) = run_koto(dir, &["next", "orch"]);
+    assert!(ok, "parent advance failed: {}", stderr);
+    let expected_gate: Vec<(String, String)> = TASKS
+        .iter()
+        .map(|t| (format!("orch.{}-2", t), "pending".to_string()))
+        .collect();
+    assert_eq!(gate_children(&json), expected_gate, "{}", json);
+
+    let (ok, json, stderr) = run_koto(dir, &["workflows", "--children", "orch"]);
+    assert!(ok, "workflows --children failed: {}", stderr);
+    let current: Vec<String> = TASKS.iter().map(|t| format!("orch.{}-2", t)).collect();
+    assert_eq!(names_of(&json), current, "{}", json);
+
+    let (ok, json, stderr) = run_koto(dir, &["workflows", "--children", "orch", "--epoch", "0"]);
+    assert!(ok, "workflows --children --epoch 0 failed: {}", stderr);
+    let old: Vec<String> = TASKS.iter().map(|t| format!("orch.{}", t)).collect();
+    assert_eq!(names_of(&json), old, "{}", json);
+    let states: Vec<(String, String)> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            assert_eq!(c["epoch"], 0, "{}", c);
+            (
+                c["task_name"].as_str().unwrap().to_string(),
+                c["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            ("task-a".to_string(), "done".to_string()),
+            ("task-b".to_string(), "done".to_string()),
+            ("task-c".to_string(), "work".to_string()),
+        ]
     );
-    assert!(ok, "re-init orch.task-a should succeed: {}", stderr);
+}
+
+/// A second rewind gives `epoch: 2`, and its spawns skip the names both
+/// earlier epochs hold: each task's child is `orch.<task>-3`.
+#[test]
+fn a_second_rewind_opens_epoch_two_and_skips_both_earlier_names() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_batch(dir);
+    let first = rewind_and_resubmit(dir);
+    assert_eq!(first["epoch"].as_u64(), Some(1), "{}", first);
+    let second = rewind_and_resubmit(dir);
+    assert_eq!(second["epoch"].as_u64(), Some(2), "{}", second);
+
+    let mut epoch_two: Vec<(String, String, u64)> = registrations(dir, "orch")
+        .into_iter()
+        .filter(|(_, _, e)| *e == 2)
+        .collect();
+    epoch_two.sort();
+    let expected: Vec<(String, String, u64)> = TASKS
+        .iter()
+        .map(|t| (t.to_string(), format!("orch.{}-3", t), 2))
+        .collect();
+    assert_eq!(epoch_two, expected);
+    for task in TASKS {
+        for name in [
+            format!("orch.{}", task),
+            format!("orch.{}-2", task),
+            format!("orch.{}-3", task),
+        ] {
+            assert!(session_state_path(dir, &name).exists(), "{} exists", name);
+        }
+    }
+    let (ok, json, _) = run_koto(dir, &["workflows", "--children", "orch", "--epoch", "1"]);
+    assert!(ok);
+    let one: Vec<String> = TASKS.iter().map(|t| format!("orch.{}-2", t)).collect();
+    assert_eq!(names_of(&json), one, "{}", json);
 }
 
 // -----------------------------------------------------------------------
@@ -333,16 +467,13 @@ fn non_batch_rewind_unchanged() {
         serde_json::to_string_pretty(&json).unwrap_or_default()
     );
 
-    // superseded_branch should be null (no batch state).
+    // The response reports the epoch the rewind opened, and no
+    // relocation fields.
+    assert_eq!(json["epoch"].as_u64(), Some(1), "{}", json);
     assert!(
-        json["superseded_branch"].is_null(),
-        "superseded_branch should be null for non-batch rewind, got: {}",
-        json["superseded_branch"]
-    );
-    assert_eq!(
-        json["children_relocated"].as_u64(),
-        Some(0),
-        "children_relocated should be 0"
+        json.get("superseded_branch").is_none() && json.get("children_relocated").is_none(),
+        "no relocation fields: {}",
+        json
     );
     assert_eq!(
         json["state"].as_str(),
@@ -425,10 +556,10 @@ fn epoch_filter_stale_child_completed_ignored_after_rewind() {
         stderr,
         serde_json::to_string_pretty(&json).unwrap_or_default()
     );
-    assert_eq!(
-        json["superseded_branch"].as_str(),
-        Some("epoch-parent~1"),
-        "superseded_branch should be epoch-parent~1"
+    assert_eq!(json["epoch"].as_u64(), Some(1), "{}", json);
+    assert!(
+        state_path_exists(tmp.path(), "epoch-parent.task-x"),
+        "the old child stays at its name"
     );
 
     // After rewind the parent is back in `gather`. Advance to `plan`.
@@ -475,6 +606,13 @@ fn epoch_filter_stale_child_completed_ignored_after_rewind() {
         .find(|c| c["task"].as_str() == Some("task-x"))
         .expect("task-x should appear in materialized_children");
 
+    assert_eq!(
+        task_x["name"].as_str(),
+        Some("epoch-parent.task-x-2"),
+        "the new epoch's child takes the first free name: {:?}",
+        sched
+    );
+
     // Must be Running/pending (freshly spawned), NOT success. If the
     // epoch filter failed, the stale ChildCompleted would make the
     // scheduler think the child is already terminal.
@@ -517,70 +655,65 @@ fn tilde_in_workflow_name_rejected() {
 }
 
 // -----------------------------------------------------------------------
-// Test 5: koto status shows superseded_branches after batch rewind
+// Test 5: no superseded branch after a rewind
 // -----------------------------------------------------------------------
 
+/// A rewind makes no `<parent>~<N>` branch, so `koto status` reports no
+/// `superseded_branches` before or after it, and `workflows --children
+/// orch~1` lists nothing.
 #[test]
-fn status_shows_superseded_branches_after_rewind() {
+fn a_rewind_leaves_no_superseded_branch() {
     let tmp = TempDir::new().unwrap();
-    let parent_path = write_batch_templates(tmp.path());
+    spawn_batch(tmp.path());
 
-    // Init parent, advance to plan, submit tasks.
-    let (ok, _, _) = run_koto(
-        tmp.path(),
-        &["init", "orch", "--template", parent_path.to_str().unwrap()],
-    );
-    assert!(ok);
-    let (ok, _, _) = run_koto(tmp.path(), &["next", "orch"]);
-    assert!(ok);
-    let payload = serde_json::json!({
-        "tasks": [{"name": "t1", "waits_on": [], "vars": {}}]
-    });
-    let (ok, _, _) = run_koto(
-        tmp.path(),
-        &["next", "orch", "--with-data", &payload.to_string()],
-    );
-    assert!(ok);
-
-    // Before rewind: status should NOT have superseded_branches.
     let (ok, json, _) = run_koto(tmp.path(), &["status", "orch"]);
     assert!(ok);
-    assert!(
-        json.get("superseded_branches").is_none(),
-        "no superseded_branches before rewind: {}",
-        json
-    );
+    assert!(json.get("superseded_branches").is_none(), "{}", json);
 
-    // Rewind.
-    let (ok, _, _) = run_koto(tmp.path(), &["rewind", "orch"]);
-    assert!(ok);
-
-    // After rewind: status should show superseded_branches.
-    let (ok, json, _) = run_koto(tmp.path(), &["status", "orch"]);
-    assert!(ok);
-    let branches = json["superseded_branches"]
+    let (ok, rewound, stderr) = run_koto(tmp.path(), &["rewind", "orch"]);
+    assert!(ok, "rewind failed: {} {}", stderr, rewound);
+    let mut linked: Vec<&str> = rewound["children"]
         .as_array()
-        .expect("superseded_branches should be an array");
-    assert_eq!(branches.len(), 1, "should have 1 superseded branch");
+        .map(|c| c.iter().filter_map(|c| c["name"].as_str()).collect())
+        .unwrap_or_default();
+    linked.sort();
     assert_eq!(
-        branches[0].as_str(),
-        Some("orch~1"),
-        "branch name should be orch~1"
+        linked,
+        vec!["orch.task-a", "orch.task-b", "orch.task-c"],
+        "the old children are still linked, at their names: {}",
+        rewound
     );
 
-    // koto workflows --children orch~1 should list the relocated child.
+    let (ok, json, _) = run_koto(tmp.path(), &["status", "orch"]);
+    assert!(ok);
+    assert!(json.get("superseded_branches").is_none(), "{}", json);
+
     let (ok, json, _) = run_koto(tmp.path(), &["workflows", "--children", "orch~1"]);
     assert!(ok);
-    let children = json.as_array().expect("workflows returns array");
-    assert_eq!(
-        children.len(),
-        1,
-        "superseded branch should have 1 child: {}",
-        json
+    assert_eq!(json.as_array().map(Vec::len), Some(0), "{}", json);
+}
+
+/// `--epoch` names an epoch of a parent's registrations; a session that
+/// registers no children has none, and the listing is refused.
+#[test]
+fn workflows_epoch_is_refused_for_a_parent_with_no_registrations() {
+    let tmp = TempDir::new().unwrap();
+    let src = write_simple_template(tmp.path());
+    let (ok, _, stderr) = run_koto(
+        tmp.path(),
+        &["init", "plain", "--template", src.to_str().unwrap()],
     );
-    assert_eq!(
-        children[0]["name"].as_str(),
-        Some("orch~1.t1"),
-        "child name should be orch~1.t1"
+    assert!(ok, "{}", stderr);
+    let (ok, json, _) = run_koto(
+        tmp.path(),
+        &["workflows", "--children", "plain", "--epoch", "0"],
     );
+    assert!(!ok, "refused: {}", json);
+    let (ok, json, _) = run_koto(tmp.path(), &["workflows", "--children", "plain"]);
+    assert!(ok, "{}", json);
+    assert_eq!(json.as_array().map(Vec::len), Some(0), "{}", json);
+}
+
+fn state_path_exists(dir: &Path, name: &str) -> bool {
+    session_state_path(dir, name).exists()
 }

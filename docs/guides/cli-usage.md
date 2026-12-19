@@ -297,7 +297,7 @@ The 1 MB cap applies to both forms (file size is checked before reading). Use `@
 - `--full` -- Include the `details` field in the response regardless of delivery state. By default, `details` is delivered when the workflow arrives at a state -- entering it from a different state, or being rewound into it -- and omitted on every later tick until it arrives again. Going around a loop it is already in is not an arrival: a self-transition, and a `--to` transition into the state the workflow already occupies, both repeat nothing. What decides it is whether the entry event that landed the workflow records a different source state -- so a tick that leaves a state, passes through another, and comes back within the same tick does deliver. This flag forces inclusion every time.
 - `--no-cleanup` -- Keep the session after it reaches a terminal state. A terminal declared `failure: true` is always kept, and so is a session with a link or lineage, so the flag matters only for a lone session. Keeping a session changes nothing else about the tick: the result still reaches the parent and any bound request leg. The flag applies to the tick it's passed on: a kept lone success terminal ticked again without it is removed.
 
-**What a terminal tick does with the session.** On the tick a session arrives at a terminal state, koto records the result on the session's own log, promotes it to a bound request leg, writes the terminal-index entry and appends `ChildCompleted`, carrying the result, to the parent's log. It does each once per arrival, whether or not the session is then kept; ticking a session already standing in a terminal writes nothing. A session that leaves its terminal (through `retry_failed`, `koto rewind`, or a `--to` from one terminal to another the template declares) and reaches one again is a new arrival.
+**What a terminal tick does with the session.** On the tick a session arrives at a terminal state, koto records the result on the session's own log, promotes it to a bound request leg, and writes the terminal-index entry. It no longer writes to a parent: a batch parent collects the result itself, appending its own `ChildCompleted` on its next advance (see [Child names and collection](#child-names-and-collection)). It does each once per arrival, whether or not the session is then kept; ticking a session already standing in a terminal writes nothing. A session that leaves its terminal (through `retry_failed`, `koto rewind`, or a `--to` from one terminal to another the template declares) and reaches one again is a new arrival.
 
 Then koto decides whether to keep the session, and says so in the response's `retention` field. It checks, in this order:
 
@@ -329,7 +329,7 @@ A parent with children always has an edge, so it is kept at its own terminal, an
 
 It walks the parent's koto descendants the way the sweep does, without going below a child that is still running, and appears only on a parent's terminal tick that keeps it for `hierarchy`, `pinned`, `open_question`, `person_answer`, `orphaned_copy` or `owed_copy` (one whose template has a batch hook or whose log holds a `ChildCompleted`) and has a terminal child. A finished pinned session that lineage no longer reaches is listed too, with `kept_by_pin` and its pin, when a log in the parent's tree records it or the parent link `koto init --parent` wrote into it names the parent or one of its lineage descendants; a parent whose log holds no `ChildCompleted` still lists those its children's links name. `detail` names the links and lineage that keep each child, so the listing says which sessions a later prune will wait on. A child that raised a question still open is kept for it, as a pinned child is, and keeps nothing above it: its entry reads `"reason": "open_question"`, carries `open_questions` with the identities, and its `detail` says it is kept until the question is answered, reversed or fenced. A child holding a person's verified answer is kept the same way, with `"reason": "person_answer"` and its `answered_questions`; its `detail` says it is kept until it is removed with `--force`. A child holding the only copy of a removed child's open item is kept too, with `"reason": "orphaned_copy"` and its `orphaned_copies`; its `detail` names each item and says it is kept until each is inherited or dismissed. A child that owes a copy is kept with `"reason": "owed_copy"`, its `owed_copies`, `copies_unchecked` and `ensure_command`, and a `detail` naming the command.
 
-`retained: false` is koto's intent for the tick. If the parent's log or the request store can't be written, koto keeps the session so the next tick can retry, and says so on stderr. A kept child's later tick re-sends its `ChildCompleted` only when the parent holds none for the child's current arrival, so a notice whose write failed still arrives, and a repeat tick otherwise writes nothing.
+`retained: false` is koto's intent for the tick. If the request store can't be written, koto keeps the session so the next tick can retry, and says so on stderr. The child's tick writes nothing to its parent, so a parent that can't be written doesn't hold the child; the parent collects the result on its own next advance.
 
 A kept session stays until one of these removes it:
 
@@ -601,10 +601,12 @@ koto rewind <name>
 **Output (JSON):**
 
 ```json
-{"name":"my-workflow","state":"assess"}
+{"name":"my-workflow","state":"assess","children":[],"epoch":1}
 ```
 
 The `rewound` event payload contains `from` (the current state) and `to` (the state being rewound to). Exits non-zero if the workflow is already at the initial state (only one state-changing event exists). Rewind is non-destructive -- it appends a new event rather than truncating history, so the full event log is preserved.
+
+`epoch` is the workflow's epoch after the rewind: the number of rewinds in its log, this one included. On a batch parent a rewind renames no child. The earlier epoch's children keep their names and stay registered in the epoch they ran in; the next task submission spawns each task's new child at the first free name (`<parent>.<task>-2`, then `-3` after a second rewind). The `children-complete` gate and `koto workflows --children <parent>` read only the current epoch's children, and `koto workflows --children <parent> --epoch <N>` lists an earlier epoch's. `children` lists every session linked to the workflow, earlier epochs included. An older koto renamed a rewound batch's children aside to `<parent>~<N>.<task>` and reported `superseded_branch` and `children_relocated`; this koto reports neither.
 
 ### workflows
 
@@ -1310,6 +1312,8 @@ Under the cloud backend it deletes the bucket's copy first and this host's copy 
 ```bash
 koto session cleanup <name> [--force]
 ```
+
+When the session is a finished child its parent registered and hasn't collected yet, cleanup first appends the child's `child_completed` to the parent's log, under the parent's lock, so the parent's `children-complete` gate still reports the result after the child is gone. When the parent can't be written, the child is still removed, the command exits 0, and a warning on stderr names the parent; the gate then reports the child with `child_missing: true` and `result_lost: true`. A running child, one already collected, and a session no parent registered are removed with nothing written to a parent.
 
 When it removes a session, it also deletes a finished record a crash left under the name; on a name koto already removed itself it removes nothing, and the record stays the `koto status` answer.
 
@@ -2674,7 +2678,7 @@ koto session start <name> --parent <parent> --needs-agent --role <r> --template 
 - `<name>` -- Name of the new child session. Validated against the same allowlist used by `koto init`.
 
 **Required flags:**
-- `--parent <parent>` -- Name of the parent workflow this session is a child of. Validated as a session id.
+- `--parent <parent>` -- Name of the parent workflow this session is a child of. Validated as a session id. koto registers the child in the parent's log first, under the parent's lock, and only then creates it; when that write fails the command fails, says the child was not created, and creates nothing. `koto init --parent` registers its child the same way. A child registered this way is outside any batch and never takes a batch task's slot.
 - `--needs-agent` (boolean) -- Mark the session as awaiting agent dispatch. Writes `needs_agent = true` to the header. Omitting it is a parse-time error.
 - `--role <r>`, `--template <t>`, `--inputs <json>` -- Required with `--needs-agent`; leaving any of them out is a parse-time error naming the missing companion.
 
@@ -2872,8 +2876,16 @@ A batch workflow has one coordinator (parent) that submits a task list, and many
 ### Batch surface on existing commands
 
 - **`koto next <parent> --with-data @tasks.json`** — submit the task list. Responses from a batch-scoped parent carry a `scheduler` object with `materialized_children`, `spawned_this_tick`, and per-task `feedback.entries`. Dispatch workers based on `materialized_children`, not `spawned_this_tick`.
-- **`koto workflows --children <parent>`** — list every child for a parent, with per-row batch metadata (short task name, outcome, waits-on dependencies).
+- **`koto workflows --children <parent>`** — list the children the parent registered in its current epoch, with per-row batch metadata (short task name, outcome, waits-on dependencies); `--epoch <N>` lists an earlier epoch's.
 - **`koto status <parent>`** — read-only view of the parent's current state. For batch parents, the response includes the materialized-children ledger so you can check progress without advancing state. When the session recorded a `template_source_dir` at `koto init` time and that directory no longer exists, the response also gains a `stale_template_source_dir` key (`{"path": "...", "machine_id": "...", "note": "..."}`); it's absent (not `null`) whenever there's nothing stale to report. The `note` wording is backend-aware -- direct for local sessions, softened for cloud-backed sessions since a missing directory there may just mean the session was imported from another host, which keeps the template directory the source host recorded (see `docs/guides/cloud-sync-setup.md`).
+
+### Child names and collection
+
+A batch parent keeps the list of its children in its own log. The scheduler registers each child, under a session id it mints, before creating it, and names it `<parent>.<task>` unless that name is already held by a session that isn't the task's child (one made by hand, say) or a rewind opened a new epoch; then it takes the first free `<parent>.<task>-<N>`. Dispatch workers on the name `materialized_children` or the gate reports, never on a composed `<parent>.<task>`.
+
+A child's terminal tick writes only its own log. The parent collects: on each advance of a state with a `children-complete` gate it reads each registered child it hasn't collected yet, by name, and appends a `child_completed` for each finished one. A registered child whose session is gone or replaced is reported with `child_missing: true` (plus `result_lost: true` when it was cleaned up while the parent couldn't be written); it stays outstanding, sets `needs_attention` and isn't respawned. A child that couldn't be read is reported pending with `unreadable: true` and read again on the next advance.
+
+A parent whose batch an older koto started crosses over once, on its first advance or rewind under this koto: it registers each `<parent>.<task>` session under its task and any other session whose header names it as parent outside the batch, leaves out `<parent>~<N>.<task>` sessions from an older rewind, and appends `child_list_begun`.
 
 ### Worked example: 3-task linear batch
 

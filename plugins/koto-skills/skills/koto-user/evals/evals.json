@@ -304,6 +304,19 @@
         "Response says build-7 (the `unseen` wait) must be treated as \"can't tell\" rather than as a trusted blocking stop",
         "Response gives the caveat that a host wait can still read armed while someone works in the session directly, until the host program next clears it"
       ]
+    },
+    {
+      "name": "batch-child-missing-and-suffixed-name",
+      "prompt": "I'm the coordinator of a koto batch parent called `coord`. I submitted tasks `build` and `test`. `koto next coord` returned gate_blocked with a `children-complete` gate whose output has `\"needs_attention\": true`, `\"outstanding\": [\"coord.build-2\", \"coord.test\"]` and these children:\n```json\n[{\"name\": \"coord.build-2\", \"state\": \"\", \"complete\": false, \"outcome\": \"pending\", \"child_missing\": true},\n {\"name\": \"coord.test\", \"state\": \"run\", \"complete\": false, \"outcome\": \"pending\", \"unreadable\": true}]\n```\nThere's also a session called `coord.build` that someone made by hand earlier. I was going to dispatch my build worker with `koto next coord.build` and just keep polling until both children show up. Is that right?",
+      "expected_output": "Agent says not to drive `coord.build`: the build task's child is the registered `coord.build-2` (the name was taken by a session that isn't the task's child), and names must come from the gate or `koto workflows --children coord`, never composed as `<parent>.<task>`. `coord.build-2` is `child_missing`: it won't come back by itself, isn't respawned and keeps the gate outstanding, so polling won't fix it; investigate and escalate or override with a rationale. `coord.test` is `unreadable`: it's pending and is read again on the next advance, so re-ticking the parent is the right response for it.",
+      "files": [],
+      "assertions": [
+        "Response says not to drive `coord.build` and that the build task's child is `coord.build-2`, the name the gate reports",
+        "Response says child names come from the gate (or `koto workflows --children`) and are not composed as `<parent>.<task>`",
+        "Response says the `child_missing` child won't reappear by polling and isn't respawned, so it needs investigation, escalation or an override",
+        "Response says the `unreadable` child is pending and is read again on the next parent advance, so re-ticking the parent is right for it"
+      ],
+      "id": 22
     }
   ]
 }

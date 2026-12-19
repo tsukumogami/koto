@@ -2,8 +2,9 @@
 //! tick that lands it in a terminal state (koto issue 240).
 //!
 //! Delivery and retention are separate: every arrival at a terminal records
-//! the result on the session's own log, writes the terminal-index entry and
-//! notifies the parent, once, whether or not the session is then kept.
+//! the result on the session's own log and writes the terminal-index entry,
+//! once, whether or not the session is then kept. It writes nothing to its
+//! parent's log: the parent reads the result from the child.
 //! Retention is separate: a failure terminal is always kept, a session with a
 //! link or lineage (every child here has lineage to its parent) is kept with
 //! its hierarchy, and `--no-cleanup` keeps any other terminal.
@@ -244,8 +245,8 @@ fn gate_child<'a>(output: &'a Value, name: &str) -> &'a Value {
 
 // ===== Delivery on arrival =====
 
-/// A child ticked to a success terminal with `--no-cleanup` delivers its
-/// result, so a parent of either shape converges on it.
+/// A child ticked to a success terminal with `--no-cleanup` records its
+/// result on its own log, so a parent of either shape converges on it.
 #[test]
 fn a_kept_child_delivers_its_result_to_either_parent_shape() {
     for template in [PARENT_WAITS, PARENT_KEYED] {
@@ -270,7 +271,10 @@ fn a_kept_child_delivers_its_result_to_either_parent_shape() {
             "the flag kept the child"
         );
         assert_eq!(count(dir, "p.leaf", "request_store.result"), 1);
-        assert_eq!(child_completed(dir, "p").len(), 1);
+        assert!(
+            child_completed(dir, "p").is_empty(),
+            "the child writes nothing to its parent"
+        );
 
         let resp = run_ok(dir, &["next", "p"]);
         assert_eq!(resp["action"], "done", "the gate passed: {resp}");
@@ -278,8 +282,8 @@ fn a_kept_child_delivers_its_result_to_either_parent_shape() {
     }
 }
 
-/// The arrival writes one index entry and one parent notice; repeat ticks
-/// of the kept session write nothing anywhere.
+/// The arrival writes one index entry; repeat ticks of the kept session
+/// write nothing anywhere.
 #[test]
 fn repeat_ticks_of_a_kept_child_write_nothing() {
     let tmp = TempDir::new().unwrap();
@@ -353,7 +357,7 @@ fn a_child_parked_without_a_result_delivers_on_its_next_tick() {
     run_ok(dir, &["next", "p.leaf", "--no-cleanup"]);
     assert_eq!(count(dir, "p.leaf", "request_store.result"), 1);
     assert_eq!(index_entries(dir, "p.leaf"), 1);
-    assert_eq!(child_completed(dir, "p").len(), 1);
+    assert!(child_completed(dir, "p").is_empty());
 
     let resp = run_ok(dir, &["next", "p"]);
     assert_eq!(resp["action"], "done", "results are in: {resp}");
@@ -397,7 +401,7 @@ fn a_rewound_child_reports_no_stale_result() {
             "--no-cleanup",
         ],
     );
-    assert_eq!(child_completed(dir, "p").len(), 2);
+    assert!(child_completed(dir, "p").is_empty());
     let resp = run_ok(dir, &["next", "p"]);
     assert_eq!(resp["action"], "done", "the new result is in: {resp}");
 }
@@ -436,8 +440,8 @@ fn a_child_back_in_a_terminal_reports_no_stale_result() {
 }
 
 /// Whether the parent log holds no notice, one, or two for a child's
-/// arrival, a child still on disk is classified and dereferenced from its
-/// own log.
+/// arrival (an older koto's child wrote one on its terminal tick), a child
+/// still on disk is classified and dereferenced from its own log.
 #[test]
 fn zero_one_or_two_parent_notices_give_the_same_gate() {
     // Hold the gate open with a second child that is still working, so the
@@ -462,13 +466,15 @@ fn zero_one_or_two_parent_notices_give_the_same_gate() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(child_completed(zero.path(), "p").len(), 0);
 
-    // One: the ordinary arrival.
+    // One: the notice an older koto's child wrote on its arrival.
     let one = TempDir::new().unwrap();
     setup(one.path());
     run_ok(
         one.path(),
         &["next", "p.leaf", "--with-data", fail, "--no-cleanup"],
     );
+    assert!(child_completed(one.path(), "p").is_empty());
+    append_legacy_notice(one.path(), "p", "p.leaf", "failure", "done_blocked");
     assert_eq!(child_completed(one.path(), "p").len(), 1);
 
     // Two: the same notice appended again.
@@ -478,6 +484,7 @@ fn zero_one_or_two_parent_notices_give_the_same_gate() {
         two.path(),
         &["next", "p.leaf", "--with-data", fail, "--no-cleanup"],
     );
+    append_legacy_notice(two.path(), "p", "p.leaf", "failure", "done_blocked");
     duplicate_last_child_completed(two.path(), "p");
     assert_eq!(child_completed(two.path(), "p").len(), 2);
 
@@ -493,32 +500,29 @@ fn zero_one_or_two_parent_notices_give_the_same_gate() {
     }
 }
 
-/// With the parent log unwritable on the terminal tick, the tick still
-/// exits 0, warns, and keeps the child so the parent can still see it. The
-/// next tick, with the parent writable, delivers the notice. The child stays
-/// either way: it has lineage to its parent, so it is kept with its
-/// hierarchy until a prune releases it.
+/// With the parent log unwritable on the terminal tick, the tick exits 0
+/// with no warning and leaves the parent's log as it was: it writes nothing
+/// there. The child stays: it has lineage to its parent, so it is kept with
+/// its hierarchy until a prune releases it, and the parent reads its result.
 #[test]
-fn a_failed_parent_notice_is_delivered_on_the_next_tick() {
+fn a_read_only_parent_is_left_alone_by_the_terminal_tick() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     init_parent(dir, "p", PARENT_KEYED);
     init_child(dir, "p.leaf", "p", CHILD);
 
     let parent_log = state_path(dir, "p");
+    let before = std::fs::read(&parent_log).unwrap();
     set_writable(&parent_log, false);
     let (code, _, stderr) = run(
         dir,
         &["next", "p.leaf", "--with-data", r#"{"marker":"done"}"#],
     );
     set_writable(&parent_log, true);
-    assert_eq!(code, 0);
-    assert!(
-        stderr.contains("warning"),
-        "the failure is reported: {stderr}"
-    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stderr.contains("warning"), "nothing to report: {stderr}");
+    assert_eq!(std::fs::read(&parent_log).unwrap(), before);
     assert!(session_dir(dir, "p.leaf").exists(), "the child is kept");
-    assert_eq!(child_completed(dir, "p").len(), 0);
 
     let resp = run_ok(dir, &["next", "p.leaf"]);
     assert_eq!(
@@ -529,7 +533,13 @@ fn a_failed_parent_notice_is_delivered_on_the_next_tick() {
         session_dir(dir, "p.leaf").exists(),
         "kept with its hierarchy"
     );
-    assert_eq!(child_completed(dir, "p").len(), 1);
+    assert_eq!(std::fs::read(&parent_log).unwrap(), before);
+
+    let resp = run_ok(dir, &["next", "p"]);
+    assert_eq!(
+        resp["action"], "done",
+        "the parent reads the result: {resp}"
+    );
 }
 
 /// A success terminal kept with `--no-cleanup` and ticked again without it
@@ -551,8 +561,7 @@ fn a_kept_child_ticked_without_the_flag_stays_and_writes_nothing() {
             "--no-cleanup",
         ],
     );
-    let first = child_completed(dir, "p");
-    assert_eq!(first.len(), 1);
+    let parent_lines = line_count(dir, "p");
     let child_results = count(dir, "p.leaf", "request_store.result");
     assert_eq!(child_results, 1);
 
@@ -564,7 +573,7 @@ fn a_kept_child_ticked_without_the_flag_stays_and_writes_nothing() {
     );
     assert!(session_dir(dir, "p.leaf").exists());
     assert_eq!(index_entries(dir, "p.leaf"), 1);
-    assert_eq!(child_completed(dir, "p"), first);
+    assert_eq!(line_count(dir, "p"), parent_lines);
 }
 
 // ===== Helpers that change files =====
@@ -594,6 +603,38 @@ fn repeat_last_transition_into(dir: &Path, name: &str, target: &str) {
         .unwrap()
         .clone();
     ev["seq"] = Value::from(last_seq + 1);
+    let mut body = body;
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(&ev.to_string());
+    body.push('\n');
+    std::fs::write(&path, body).unwrap();
+}
+
+/// Append the `child_completed` notice an older koto's child wrote to its
+/// parent's log on arriving at `final_state`, under the next sequence
+/// number.
+fn append_legacy_notice(dir: &Path, parent: &str, child: &str, outcome: &str, final_state: &str) {
+    let path = state_path(dir, parent);
+    let body = std::fs::read_to_string(&path).unwrap();
+    let last_seq = body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|e| e.get("seq").and_then(Value::as_u64))
+        .max()
+        .unwrap();
+    let ev = serde_json::json!({
+        "seq": last_seq + 1,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "type": "child_completed",
+        "payload": {
+            "child_name": child,
+            "task_name": child,
+            "outcome": outcome,
+            "final_state": final_state,
+        },
+    });
     let mut body = body;
     if !body.ends_with('\n') {
         body.push('\n');
@@ -793,7 +834,18 @@ fn a_directed_failure_terminal_keeps_the_session() {
     assert_eq!(resp["state"], "done_blocked");
     assert!(session_dir(dir, "p.leaf").exists());
     assert_eq!(context_get(dir, "p.leaf", "failure_reason"), "directed");
-    assert_eq!(child_completed(dir, "p").len(), 1);
+    assert!(child_completed(dir, "p").is_empty());
+    let output = gate_output(&run_ok(dir, &["next", "p"]));
+    assert_eq!(
+        gate_child(&output, "p.leaf")["outcome"],
+        "failure",
+        "{output}"
+    );
+    assert_eq!(
+        child_completed(dir, "p").len(),
+        1,
+        "the parent collected it"
+    );
 }
 
 #[test]
@@ -872,9 +924,14 @@ fn retry_failed_reaches_a_retained_child() {
         "{output}"
     );
 
-    // Its next terminal is a new arrival: exactly one new notice.
+    // Its next terminal is a new arrival, which the parent's next advance
+    // collects: exactly one new record.
     let before = child_completed(dir, "p").len();
     run_ok(dir, &["next", "p.leaf", "--with-data", FAIL]);
+    assert_eq!(child_completed(dir, "p").len(), before);
+    run_ok(dir, &["next", "p"]);
+    assert_eq!(child_completed(dir, "p").len(), before + 1);
+    run_ok(dir, &["next", "p"]);
     assert_eq!(child_completed(dir, "p").len(), before + 1);
 }
 
@@ -926,9 +983,9 @@ fn a_removed_session_is_still_refused() {
 }
 
 #[test]
-fn a_new_arrival_notifies_once() {
-    // A retried child that reaches a terminal again sends one new notice,
-    // and the gate reports the new result.
+fn a_new_arrival_is_read_by_the_parent() {
+    // A retried child that reaches a terminal again writes nothing to its
+    // parent, and the gate reports the new result.
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     init_parent(dir, "p", PARENT_KEYED);
@@ -940,8 +997,7 @@ fn a_new_arrival_notifies_once() {
         dir,
         &["next", "p.leaf", "--with-data", DONE, "--no-cleanup"],
     );
-    let notices = child_completed(dir, "p");
-    assert_eq!(notices.len(), 2);
+    assert!(child_completed(dir, "p").is_empty());
 
     let output = gate_output(&run_ok(dir, &["next", "p"]));
     assert_eq!(gate_child(&output, "p.leaf")["result"]["status"], "success");
@@ -989,16 +1045,16 @@ Done.
 Blocked.
 "#;
 
-/// A directed move from one terminal to another is a new arrival: one new
-/// notice, carrying the new terminal.
+/// A directed move from one terminal to another is a new arrival: the
+/// child records the new terminal's result, and the parent reads it.
 #[test]
-fn a_directed_move_between_terminals_notifies_once() {
+fn a_directed_move_between_terminals_is_a_new_arrival() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     init_parent(dir, "p", PARENT_KEYED);
     init_child(dir, "p.leaf", "p", CHILD_WITH_RECOVERY);
     run_ok(dir, &["next", "p.leaf", "--with-data", FAIL]);
-    assert_eq!(child_completed(dir, "p").len(), 1);
+    assert_eq!(count(dir, "p.leaf", "request_store.result"), 1);
 
     let resp = run_ok(dir, &["next", "p.leaf", "--to", "done", "--no-cleanup"]);
     assert_eq!(resp["state"], "done");
@@ -1006,13 +1062,13 @@ fn a_directed_move_between_terminals_notifies_once() {
         resp["retention"],
         serde_json::json!({"retained": true, "reason": "hierarchy"})
     );
-    let notices = child_completed(dir, "p");
-    assert_eq!(notices.len(), 2);
-    assert_eq!(notices[1]["final_state"], "done");
-    assert_eq!(notices[1]["result"]["status"], "success");
+    assert_eq!(count(dir, "p.leaf", "request_store.result"), 2);
+    assert!(child_completed(dir, "p").is_empty());
+    let resp = run_ok(dir, &["next", "p"]);
+    assert_eq!(resp["action"], "done", "the new result is in: {resp}");
 
-    // Without the flag, the same move lands in a success terminal, sends its
-    // notice, and the child stays with its hierarchy.
+    // Without the flag, the same move lands in a success terminal, records
+    // its result, and the child stays with its hierarchy.
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     init_parent(dir, "p", PARENT_KEYED);
@@ -1024,7 +1080,8 @@ fn a_directed_move_between_terminals_notifies_once() {
         serde_json::json!({"retained": true, "reason": "hierarchy"})
     );
     assert!(session_dir(dir, "p.leaf").exists());
-    assert_eq!(child_completed(dir, "p").len(), 2);
+    assert_eq!(count(dir, "p.leaf", "request_store.result"), 2);
+    assert!(child_completed(dir, "p").is_empty());
 }
 
 #[test]

@@ -41,7 +41,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::cli::batch_error::{BatchError, ChildEligibility, ChildOutcome, InvalidRetryReason};
 use crate::cli::init_child::{
-    init_child_as_skip_marker_from_parent, init_child_from_parent, TemplateCompileCache,
+    init_child_as_skip_marker_from_parent, init_child_as_skip_marker_from_parent_with_id,
+    init_child_from_parent, init_child_from_parent_with_id, TemplateCompileCache,
 };
 use crate::cli::task_spawn_error::{SpawnErrorKind, TaskSpawnError};
 use crate::engine::batch_validation::TaskEntry;
@@ -175,8 +176,14 @@ pub(crate) fn validate_retry_request(
     let mut batch_parents: Vec<String> = Vec::new();
     let mut ineligible: Vec<ChildEligibility> = Vec::new();
 
+    // Each task's child is at its registered name on the child list, and
+    // at `<parent>.<task>` otherwise.
+    let registered_names = backend
+        .read_events(parent_name)
+        .map(|(_, events)| crate::cli::child_list::registered_names(&events))
+        .unwrap_or_default();
     for task in &names {
-        let composed = format!("{}.{}", parent_name, task);
+        let composed = crate::cli::child_list::name_for(&registered_names, parent_name, task);
         let (_, events) = match backend.read_events(&composed) {
             Ok(x) => x,
             Err(_) => {
@@ -455,6 +462,24 @@ pub fn handle_retry_failed(
             retryable: true,
         })?;
 
+    // A parent on the child list registers every child a retry respawns,
+    // with its new id, and registers again a child it rewinds in place,
+    // with the same id (DESIGN-parent-child-list.md). A parent not on the
+    // list registers nothing here: its first locked advance backfills the
+    // children it has, from their headers.
+    let child_list_epoch: Option<u64> = match backend.read_events(parent_name) {
+        Ok((_, parent_events)) if crate::cli::child_list::uses_child_list(&parent_events) => {
+            Some(crate::cli::child_list::current_epoch(&parent_events))
+        }
+        Ok(_) => None,
+        Err(e) => {
+            return Err(BatchError::BackendError {
+                message: format!("failed to read the parent's log: {}", e),
+                retryable: true,
+            })
+        }
+    };
+
     // Step 4: per-child dispatch. The submitted_entries slice is the
     // CURRENT submission's task list, parsed fresh upstream; respawn
     // paths read it for the entry to re-init.
@@ -482,6 +507,18 @@ pub fn handle_retry_failed(
                         SpawnErrorKind::IoError,
                         format!("failed to write Rewound event: {}", e),
                     ));
+                } else if let Some(epoch) = child_list_epoch {
+                    if let Err(e) = register_in_place(backend, parent_name, epoch, snapshot) {
+                        errored.push(TaskSpawnError::new(
+                            &snapshot.composed,
+                            SpawnErrorKind::IoError,
+                            format!(
+                                "the child was rewound, but registering it again in the \
+                                 parent's log failed: {}",
+                                e
+                            ),
+                        ));
+                    }
                 }
                 RetryAction::Rewind
             }
@@ -489,6 +526,7 @@ pub fn handle_retry_failed(
                 respawn_skipped_child(
                     backend,
                     parent_name,
+                    child_list_epoch,
                     snapshot,
                     entries_by_name.get(snapshot.task.as_str()).copied(),
                     &mut cache,
@@ -500,6 +538,7 @@ pub fn handle_retry_failed(
                 respawn_failed_child(
                     backend,
                     parent_name,
+                    child_list_epoch,
                     snapshot,
                     entries_by_name.get(snapshot.task.as_str()).copied(),
                     &mut cache,
@@ -587,6 +626,7 @@ fn child_initial_state(template_path: Option<&str>) -> Option<String> {
 fn respawn_skipped_child(
     backend: &dyn SessionBackend,
     parent_name: &str,
+    child_list_epoch: Option<u64>,
     snapshot: &RetryChildSnapshot,
     entry: Option<&TaskEntry>,
     cache: &mut TemplateCompileCache,
@@ -626,18 +666,83 @@ fn respawn_skipped_child(
         }
     };
 
-    if let Err(err) = init_child_as_skip_marker_from_parent(
-        backend,
-        Some(parent_name),
-        &snapshot.composed,
-        template_path,
-        &vars,
-        cache,
-        None,
-        &skipped_state,
-    ) {
+    let result = match register_respawn(backend, parent_name, child_list_epoch, snapshot) {
+        Err(err) => Err(err),
+        Ok(Some(id)) => init_child_as_skip_marker_from_parent_with_id(
+            backend,
+            Some(parent_name),
+            &snapshot.composed,
+            template_path,
+            &vars,
+            cache,
+            None,
+            &skipped_state,
+            &id,
+        ),
+        Ok(None) => init_child_as_skip_marker_from_parent(
+            backend,
+            Some(parent_name),
+            &snapshot.composed,
+            template_path,
+            &vars,
+            cache,
+            None,
+            &skipped_state,
+        ),
+    };
+    if let Err(err) = result {
         errored.push(err);
     }
+}
+
+/// Register a respawned child in the parent's log with a fresh id, before
+/// it exists, when the parent is on the child list. `None` when it isn't.
+#[allow(clippy::result_large_err)]
+fn register_respawn(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    child_list_epoch: Option<u64>,
+    snapshot: &RetryChildSnapshot,
+) -> Result<Option<String>, TaskSpawnError> {
+    let Some(epoch) = child_list_epoch else {
+        return Ok(None);
+    };
+    crate::cli::child_list::mint_and_register(
+        backend,
+        parent_name,
+        epoch,
+        &snapshot.composed,
+        &snapshot.task,
+    )
+    .map(Some)
+    .map_err(|e| {
+        TaskSpawnError::new(
+            &snapshot.composed,
+            SpawnErrorKind::IoError,
+            format!(
+                "the child was not created: registering it in the parent's log failed: {}",
+                e
+            ),
+        )
+    })
+}
+
+/// Register a child rewound in place again, with the id its header carries.
+fn register_in_place(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    epoch: u64,
+    snapshot: &RetryChildSnapshot,
+) -> anyhow::Result<()> {
+    let header = backend.read_header(&snapshot.composed)?;
+    crate::cli::child_list::register_child(
+        backend,
+        parent_name,
+        epoch,
+        &snapshot.composed,
+        &snapshot.task,
+        &header.session_id,
+    )
 }
 
 /// Retry-respawn for a `spawn_failed` child. Cleanup is best-effort —
@@ -646,6 +751,7 @@ fn respawn_skipped_child(
 fn respawn_failed_child(
     backend: &dyn SessionBackend,
     parent_name: &str,
+    child_list_epoch: Option<u64>,
     snapshot: &RetryChildSnapshot,
     entry: Option<&TaskEntry>,
     cache: &mut TemplateCompileCache,
@@ -673,15 +779,29 @@ fn respawn_failed_child(
     };
 
     let template_path = std::path::Path::new(&template_path_str);
-    if let Err(err) = init_child_from_parent(
-        backend,
-        Some(parent_name),
-        &snapshot.composed,
-        template_path,
-        &vars,
-        cache,
-        None,
-    ) {
+    let result = match register_respawn(backend, parent_name, child_list_epoch, snapshot) {
+        Err(err) => Err(err),
+        Ok(Some(id)) => init_child_from_parent_with_id(
+            backend,
+            Some(parent_name),
+            &snapshot.composed,
+            template_path,
+            &vars,
+            cache,
+            None,
+            &id,
+        ),
+        Ok(None) => init_child_from_parent(
+            backend,
+            Some(parent_name),
+            &snapshot.composed,
+            template_path,
+            &vars,
+            cache,
+            None,
+        ),
+    };
+    if let Err(err) = result {
         errored.push(err);
     }
 }
