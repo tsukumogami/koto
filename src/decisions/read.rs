@@ -126,8 +126,10 @@ fn replaced_problem(backend: &Backend, session: &str) -> String {
         .join(crate::session::state_file_name(session));
     match koto_session_reader::engine::persistence::read_fence(&path) {
         Ok(Some(f)) if f.is_replace_seal() => format!(
-            "the session was replaced by '{}' (session {}); read its decisions there",
-            f.by, f.by_session_id
+            "{} by '{}' (session {}); read its decisions there",
+            koto_session_reader::decisions::REPLACED_DETAIL_PREFIX,
+            f.by,
+            f.by_session_id
         ),
         _ => super::REPLACED_PROBLEM.to_string(),
     }

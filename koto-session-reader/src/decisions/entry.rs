@@ -119,7 +119,7 @@ pub const REPLACED_REASON: &str = "replaced";
 
 /// Whether an unreadable entry's detail is a replaced session's.
 fn is_replaced_detail(detail: &str) -> bool {
-    detail.starts_with("the session was replaced")
+    detail.starts_with(super::REPLACED_DETAIL_PREFIX)
 }
 
 #[derive(Debug, Clone)]
@@ -162,25 +162,6 @@ impl Entry {
     }
 }
 
-/// [`read_listed`] with the session's id from `own_id`, which is asked
-/// only when the listing holds an entry, so a caller that reads one
-/// session many times can resolve its id once, and an empty listing never
-/// reaches the bucket for it (koto#841). `imported_id` gives the session
-/// id the session's copy was imported from, asked at the same point. A
-/// file the listing didn't read is left out.
-pub fn read_listed_as(
-    session: &str,
-    listing: Listing,
-    own_id: impl FnOnce() -> Option<String>,
-    imported_id: impl FnOnce() -> Option<String>,
-) -> Vec<Entry> {
-    read_listed_owned(session, listing, || OwnIds {
-        header: own_id(),
-        absorbed: Vec::new(),
-        imported: imported_id(),
-    })
-}
-
 /// The ids a session holds as its own (DESIGN-session-replace.md,
 /// Decision 2): its header's id, every `(name, session id)` pair its
 /// header's `absorbed` list names, and the id its copy was imported from.
@@ -207,7 +188,9 @@ impl OwnIds {
     }
 }
 
-/// [`read_listed_as`] with every own id at once. A body is the session's
+/// Read the entries a listing found, as the session `own` names. `own` is
+/// asked only when the listing holds an entry, so an empty listing never
+/// reaches the bucket for the session's ids (koto#841). A body is the session's
 /// own when it names the session with its header id, an absorbed pair, or
 /// the id its copy was imported from. An entry in `koto/copies/<r>/` must
 /// be an aimed kind recorded by session id `r` and aimed at one of the
@@ -368,4 +351,15 @@ pub fn read_listed_owned(
 /// session, for an error message.
 fn sanitize(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+#[cfg(test)]
+mod replaced_detail_tests {
+    use super::is_replaced_detail;
+
+    #[test]
+    fn the_replaced_problem_reads_as_a_replaced_detail() {
+        assert!(is_replaced_detail(super::super::REPLACED_PROBLEM));
+        assert!(!is_replaced_detail("the file's id doesn't match its key"));
+    }
 }

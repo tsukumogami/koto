@@ -16,6 +16,13 @@
 //! record, refreshed on every read, for the plain rebind's prefix rule
 //! alone. A move records the epoch it committed with [`note_mover`],
 //! replacing its own first read: that one call is the only overwrite.
+//!
+//! It also keeps the session id this process first read of each log
+//! ([`note_id`]). A local write checks the log under its lock still holds
+//! that id ([`check_id`], [`check_id_log`]): a replace in between leaves
+//! another session's log at the same path, and the write would land in it.
+//! A session this process creates or removes itself resets the record
+//! ([`created_id`], [`forget_id`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

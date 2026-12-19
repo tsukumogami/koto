@@ -220,7 +220,7 @@ A host with no copy, a stale copy or an old successor follows the fence's place 
 
 ### Step 5: prune and cleanup remove what a replace leaves behind
 
-Prune and cleanup delete unsealed attempts by the deletion rule, keep a sealed source's bulk while its successor is pending, and remove the bulk at absorbed places once retention passes.
+Prune and cleanup delete unsealed attempts by the deletion rule, keep a sealed source's bulk while its successor is pending, and remove the bulk at absorbed places once retention passes; cloud prune keeps a sealed source's `ctx/koto/packs/replaced` out of its deletable keys, as local prune already does.
 
 ## Implementation Sequence
 

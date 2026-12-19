@@ -52,6 +52,12 @@ pub const PACKS_AREA: &str = "koto/packs";
 /// instead of reading its areas as damaged.
 pub const REPLACED_MARKER: &str = "koto/packs/replaced";
 
+/// How every replaced session's problem starts. A reader tells a replaced
+/// session's areas from damaged ones by it, so every detail koto writes for
+/// one, [`REPLACED_PROBLEM`] and the one naming the successor alike, begins
+/// with it.
+pub const REPLACED_DETAIL_PREFIX: &str = "the session was replaced";
+
 /// The listing problem a session holding [`REPLACED_MARKER`] reads with.
 /// koto names the successor after it, from the session's seal.
 pub const REPLACED_PROBLEM: &str =
