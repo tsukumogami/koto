@@ -2267,8 +2267,10 @@ at a directory change — a change has its own event.
 
 #### `execution_dir_changed`
 
-Written by `koto session update --execution-dir`, the one verb that changes a
-session's execution directory after it is recorded. A checkout that moved, or a
+Written by `koto session update --execution-dir`, the command that changes a
+session's execution directory after it is recorded. (Its deprecated alias,
+`koto session rebind`, writes
+[`execution_anchor_rebound`](#execution_anchor_rebound) instead.) A checkout that moved, or a
 session whose directory was deleted, is pointed at the new directory by one
 deliberate command, and this event is what keeps the change from being silent.
 The session keeps its id, its name and its place in the store.
@@ -2297,9 +2299,10 @@ appended before the header field is written, the same ordering
 
 #### `execution_anchor_rebound`
 
-Written by an older koto's `rebind` verb, which this koto no longer has, for
-the same change `execution_dir_changed` now records. Logs that carry it still
-read, and a reader treats it as the directory change it is.
+Written by the deprecated `koto session rebind`, in this koto and in older ones,
+for the same change `execution_dir_changed` records. Each change is logged as
+one of the two, never both, so a reader that wants the session's current
+directory takes the latest event of either type.
 
 ```json
 {

@@ -482,23 +482,97 @@ fn a_refreshed_environment_reaches_the_session_s_copy_in_the_bucket() {
     assert_eq!(header["command_environment"]["path"], path);
 }
 
-/// `koto session rebind` is gone.
+/// `koto session rebind NAME --to DIR` as `host`, run from `dir`.
+fn rebind(host: &Host, dir: &Path) -> Run {
+    koto_in(host, dir, &["session", "rebind", NAME, "--to", s(dir)])
+}
+
+/// The deprecated `koto session rebind` away and back: the old command's
+/// stdout, exit codes and event, with the update's effect on the bucket. The
+/// session stays under its own prefix and only the home pointer appears
+/// under the other directory's.
 #[test]
-fn session_rebind_no_longer_exists() {
+fn the_rebind_alias_moves_a_session_away_and_back() {
     let s3 = FakeS3::start(BUCKET);
     let root = tempfile::TempDir::new().unwrap();
     let host = cloud_host(&s3, root.path());
-    let run = koto_in(
-        &host,
-        &host.ws,
-        &["session", "rebind", NAME, "--to", s(&host.ws)],
+    let old = host.ws.clone();
+    let new = sibling(&host, root.path(), "new");
+    init_in(&host, root.path(), &old);
+    let id = host.header(NAME)["session_id"].clone();
+
+    for (from, to) in [(&old, &new), (&new, &old)] {
+        let run = rebind(&host, to);
+        assert!(run.ok(), "{}", run.describe());
+        let printed: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({"name": NAME, "rebound": true, "from": s(from), "to": s(to)})
+        );
+        assert_eq!(
+            run.stderr.matches("deprecated").count(),
+            1,
+            "{}",
+            run.describe()
+        );
+        let remote = remote_header(&s3, &state_key(&old));
+        assert_eq!(remote["execution_dir"], s(to));
+        assert_eq!(remote["session_id"], id);
+        assert_eq!(remote["origin"]["anchor"], s(&old));
+    }
+    assert_eq!(keys_under(&s3, &new), [pointer_key(&new)]);
+
+    let moves = events_of(&host, "execution_anchor_rebound");
+    let payloads: Vec<&serde_json::Value> = moves.iter().map(|e| &e["payload"]).collect();
+    assert_eq!(
+        payloads,
+        [
+            &serde_json::json!({"from": s(&old), "to": s(&new)}),
+            &serde_json::json!({"from": s(&new), "to": s(&old)}),
+        ]
     );
-    assert_eq!(run.code, Some(2), "{}", run.describe());
-    assert!(
-        run.stderr.contains("unrecognized subcommand"),
-        "{}",
-        run.describe()
-    );
+    assert!(events_of(&host, "execution_dir_changed").is_empty());
+
+    let lines = host.state_lines(NAME);
+    let run = rebind(&host, &old);
+    assert!(run.ok(), "{}", run.describe());
+    assert_eq!(run.json["rebound"], false, "{}", run.describe());
+
+    for args in [
+        ["session", "rebind", "nope", "--to", s(&new)],
+        ["session", "rebind", NAME, "--to", "/no/such/dir"],
+    ] {
+        let run = koto_in(&host, &old, &args);
+        assert_eq!(run.code, Some(1), "{}", run.describe());
+        assert!(run.stdout.is_empty(), "{}", run.describe());
+    }
+    assert_eq!(host.state_lines(NAME), lines, "nothing was written");
+    tick_in(&host, &old);
+}
+
+/// The alias refuses a session koto can't locate as the update does, with
+/// its own name in the refusal.
+#[test]
+fn the_rebind_alias_refuses_an_unlocated_session_as_the_update_does() {
+    let s3 = FakeS3::start(BUCKET);
+    let root = tempfile::TempDir::new().unwrap();
+    let host = cloud_host(&s3, root.path());
+    let old = host.ws.clone();
+    let new = sibling(&host, root.path(), "new");
+    init_in(&host, root.path(), &old);
+    let key = state_key(&old);
+    drop_recorded_prefix(&host, &s3, &key);
+    s3.remove(&key);
+    let lines = host.state_lines(NAME);
+
+    let update = set_dir(&host, &new, &new);
+    let alias = rebind(&host, &new);
+    assert_eq!(update.code, Some(2), "{}", update.describe());
+    assert_eq!(alias.code, Some(2), "{}", alias.describe());
+    assert_eq!(update.json["command"], "session update");
+    assert_eq!(alias.json["command"], "session rebind");
+    assert_eq!(alias.json["error"], update.json["error"]);
+    assert_eq!(host.state_lines(NAME), lines, "nothing was written");
 }
 
 /// Hold a shared `flock` on `path`, as a tick in progress does, until the

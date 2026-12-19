@@ -988,8 +988,7 @@ deleted can be pointed at a new one. The target is canonicalized before it's rec
 directory that doesn't resolve is refused there and then rather than written and refused on every
 tick afterwards.
 
-This is the only verb that changes the directory, and the change lands in the log as an
-`execution_dir_changed` event carrying the directory the session left and the one it runs in now,
+The change lands in the log as an `execution_dir_changed` event carrying the directory the session left and the one it runs in now,
 so it's auditable rather than silent. It's a setting, not a move: the session keeps its id, its
 name and its place in the store, and nothing later is refused because the directory changed.
 Setting the directory the session already has writes nothing and reports `"changed": false`. It
