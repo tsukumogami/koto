@@ -98,9 +98,23 @@ registration and crossover cases, and `cargo test` passes in full.
 ### Step 2: the parent collects its children's results itself
 
 **Goal**: On each advance of a state with a `children-complete` gate, the
-parent reads each registered, uncollected child of the current epoch by name,
-checks the header id, and appends its own `ChildCompleted` for each terminal
-one. A child's terminal tick writes only its own log.
+parent reads each registered, uncollected child of the current epoch by name
+through `child_list::read_registered`, which already checks the header id and
+answers `Child`, `Absent`, `OtherSession` or `Unreadable`. For each child that
+is terminal and whose own log holds the `request_store.result` for its current
+arrival, the parent appends its own `ChildCompleted` (with `session_id` set and
+the result copied) to its own log. A batching state does this under the batch
+lock `handle_next` already holds; a hookless gate state takes
+`lock_state_file` only when it has something to append and skips the append
+(reading the child's own log for that advance) when the lock is held. A child
+counts as collected when the current epoch holds a `ChildCompleted` for its
+registered id (`child_list::completion_is_current`). A child's terminal tick
+writes only its own log: `append_child_completed_to_parent`,
+`ChildCompletedAppend` and `parent_lacks_notice` in `src/cli/mod.rs` are
+removed, `finish_terminal_tick`'s parent-append step goes, and the child's
+cleanup is no longer deferred for a failed parent write. Logs with no
+`ChildRegistered` or `ChildListBegun` keep today's header-scan read, which
+still uses `ChildCompleted` events already in the log.
 
 **Acceptance Criteria**:
 
@@ -111,20 +125,25 @@ one. A child's terminal tick writes only its own log.
 - [ ] A batch of three where two finish and one of those is removed with
   `koto session cleanup` after the parent collected it reports both results
   and the third child running.
-- [ ] A registered child whose name now holds a session with a different id,
-  or no session, is reported with `child_missing: true`, stays in
-  `outstanding`, counts toward `needs_attention`, and is not respawned.
-- [ ] A child that exists but can't be read is reported pending with
-  `unreadable: true`.
-- [ ] Once collected, a child is not read again on later advances.
+- [ ] A registered child whose name now holds a session with a different id
+  (`ChildRead::OtherSession`), or no session (`ChildRead::Absent`), is
+  reported with `child_missing: true`, stays in `outstanding`, counts toward
+  `needs_attention`, and is not respawned.
+- [ ] A child that exists but can't be read (`ChildRead::Unreadable`) is
+  reported pending with `unreadable: true`, and is read again on the next
+  advance.
+- [ ] Once collected, a child is not read again on later advances (checked
+  with `tests/support/counting_backend.rs`: no `ReadEvents` for that child).
 
 **Check**: `cargo test --test batch_child_list_test` passes its collection
 cases (the read-only parent, the removed child, the missing and unreadable
-children), and `cargo test` passes in full.
+children, no re-read once collected) alongside step 1's eight, and `cargo test`
+passes in full (the `workflows_surface::materialize` tests race on HOME in
+parallel and pass with `--test-threads=1`).
 
 **Dependencies**: Step 1
 
-**Files**: `src/cli/child_list.rs`, `src/cli/batch.rs`, `src/cli/mod.rs`, `tests/batch_child_list_test.rs`
+**Files**: `src/cli/child_list.rs`, `src/cli/batch.rs`, `src/cli/mod.rs`, `tests/batch_child_list_test.rs`, `tests/support/counting_backend.rs`
 
 ### Step 3: a lookalike name can't take a batch slot
 
