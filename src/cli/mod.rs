@@ -42,6 +42,8 @@ pub mod session_mode;
 pub mod session_path_index;
 #[cfg(unix)]
 pub(crate) mod session_prune;
+// Unix only, like prune: it takes flocks and swaps two directories in one step.
+#[cfg(unix)]
 pub(crate) mod session_replace;
 pub(crate) mod session_reports;
 pub(crate) mod short_retention;
@@ -3866,6 +3868,7 @@ fn run_command(app: App) -> Result<()> {
                     as_name.as_deref(),
                     trust_template,
                 ),
+                #[cfg(unix)]
                 SessionCommand::Replace {
                     old,
                     as_name,
@@ -3890,6 +3893,10 @@ fn run_command(app: App) -> Result<()> {
                         wait,
                     },
                 ),
+                #[cfg(not(unix))]
+                SessionCommand::Replace { .. } => {
+                    anyhow::bail!("koto session replace is only supported on Unix platforms")
+                }
             }
         }
         // `handle` never returns: it prints an envelope and exits, so

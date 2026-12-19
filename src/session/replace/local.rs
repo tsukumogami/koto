@@ -272,7 +272,7 @@ pub fn replace(
     progress("sweeping");
     let mut swept = 0;
     for (staging, attempt) in attempts(&base, name) {
-        match finish_attempt(local, &staging, &attempt, ctx)? {
+        match finish_attempt(local, &staging, &attempt)? {
             Some(outcome) => {
                 return Ok(ReplaceOutcome { swept, ..outcome });
             }
@@ -411,7 +411,7 @@ pub fn replace(
         // finish_sealed writes the packs marker first, so a kill between
         // the fence and the marker is repaired by the re-run.
         fault("after-fence");
-        Ok(finish_sealed(local, &staging, &attempt, ctx))
+        Ok(finish_sealed(local, &staging, &attempt))
     });
     drop(locks);
     let outcome = match done {
@@ -621,7 +621,6 @@ fn finish_attempt(
     local: &LocalBackend,
     staging: &Path,
     attempt: &Attempt,
-    ctx: &Context<'_>,
 ) -> Result<Option<ReplaceOutcome>, ReplaceError> {
     if attempt.target.is_empty() {
         return Ok(None);
@@ -633,7 +632,7 @@ fn finish_attempt(
         "koto session replace: finishing the replace of '{}' an earlier run sealed",
         attempt.source
     );
-    let outcome = finish_sealed(local, staging, attempt, ctx)?;
+    let outcome = finish_sealed(local, staging, attempt)?;
     Ok(Some(ReplaceOutcome {
         resumed: true,
         restart: attempt.restart,
@@ -650,7 +649,6 @@ fn finish_sealed(
     local: &LocalBackend,
     staging: &Path,
     attempt: &Attempt,
-    ctx: &Context<'_>,
 ) -> Result<ReplaceOutcome, ReplaceError> {
     let base = local.base_dir().to_path_buf();
     let name = attempt.source.as_str();
@@ -741,23 +739,20 @@ fn finish_sealed(
         } else if let Some(found) = sealed_source_name(&base, name, &attempt.sid) {
             sealed_at = found;
         }
-    } else {
-        if staged.is_dir() && !at_target.exists() {
-            crate::engine::atomic_fs::atomic_rename_dir(&staged, &at_target).map_err(|e| {
-                io_failed(
-                    "carrying",
-                    true,
-                    "the successor can't be moved to its name",
-                    e,
-                )
-            })?;
-        }
+    } else if staged.is_dir() && !at_target.exists() {
+        crate::engine::atomic_fs::atomic_rename_dir(&staged, &at_target).map_err(|e| {
+            io_failed(
+                "carrying",
+                true,
+                "the successor can't be moved to its name",
+                e,
+            )
+        })?;
     }
 
     // Late entries: anything recorded aimed at N's ids since the cut.
     progress("carrying");
     carry_late(local, name, target, &attempt.source_id, &sealed_at);
-    let _ = ctx;
 
     progress("releasing");
     release(&log_of(&at_target, target))?;
@@ -822,6 +817,9 @@ fn carry_late(local: &LocalBackend, source: &str, target: &str, source_id: &str,
             if to.exists() {
                 continue;
             }
+            // Best effort: the source is already sealed and the run can't
+            // turn back, and an entry that fails to copy stays readable in
+            // the sealed source under its move-aside name.
             if let Ok(bytes) = std::fs::read(entry.path()) {
                 let _ = write(&to, &bytes, "carrying");
             }
