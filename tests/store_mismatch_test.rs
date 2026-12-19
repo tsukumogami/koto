@@ -375,6 +375,12 @@ fn every_writing_verb_is_refused_from_a_local_process() {
         ),
         ("session cleanup", vec!["session", "cleanup", "s"], "s"),
         ("session prune", vec!["session", "prune", "--all"], "t"),
+        // ensure checks every session under the path itself, in name order.
+        (
+            "session ensure",
+            vec!["session", "ensure", "."],
+            "anchor-h1",
+        ),
         (
             "request bind",
             vec!["request", "bind", "r1", "leg", "--child", "s"],

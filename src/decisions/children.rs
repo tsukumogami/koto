@@ -689,6 +689,9 @@ fn remember(
     let chain_path = super::owner_chain::path(local, session);
     let unchanged = super::owner_chain::read_bounded(&chain_path, chain_bytes.len() as u64 + 1)
         .is_ok_and(|held| held == chain_bytes);
+    // Skipping a rewrite of the same bytes is what lets a second `ensure`
+    // over a path that owes nothing write nothing at all, which its tests
+    // assert with a store hash.
     if !unchanged {
         replace_file(&chain_path, &chain_bytes)
             .map_err(|e| format!("the owner chain can't be written: {e}"))?;

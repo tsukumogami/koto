@@ -70,8 +70,10 @@ pub(super) fn classify(command: &Command) -> Guard {
             // from another store itself, before it stores a plan or removes
             // anything.
             SessionCommand::Prune { .. } => Unguarded,
-            // Writes copies for every session under a path, each under that
-            // session's own lock, so there is no one session to guard.
+            // Writes copies for every session under a path, so there is no
+            // one session to guard: `handle_ensure` refuses the run when any
+            // of them records another store, and the walk skips a receiver
+            // that does, as prune checks each candidate itself.
             SessionCommand::Ensure { .. } => Unguarded,
             SessionCommand::Resolve { name, .. } => w(name),
             SessionCommand::Flush { name } => w(name),

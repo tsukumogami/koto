@@ -1349,6 +1349,18 @@ pub fn handle_ensure(backend: &Backend, path: &str, owner_ended: bool) -> Result
             crate::exit::exit(2);
         }
     };
+    // The store guard has no one session to check for this verb, so it
+    // checks each one here, as prune does: a session under the path whose
+    // header records another store refuses the whole run, exit 3, before
+    // anything is marked or put. A receiver outside the path is checked
+    // where its copies would be written ([`crate::session::ensure`]).
+    if let Some(resolved) = super::store_guard::resolved_store() {
+        for s in &sessions {
+            if let Some(mismatch) = super::store_guard::mismatch_for(&resolved, s) {
+                super::store_guard::exit_with_store_mismatch(&mismatch);
+            }
+        }
+    }
     let enumeration = items::enumerate(backend, &sessions);
     let report = ensure::ensure(backend, &enumeration, &deadline, owner_ended);
     report.complain("session ensure");

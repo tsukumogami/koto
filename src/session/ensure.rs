@@ -34,7 +34,9 @@ use crate::decisions::store::{self, key_path};
 use crate::session::fleet::{is_workspace_prefix, FleetBucket};
 use crate::session::local::LocalBackend;
 use crate::session::needed::items::Enumeration;
+use crate::session::store_context;
 use crate::session::Backend;
+use crate::session::SessionBackend;
 
 /// How long one run may spend before it starts no new write. niwa runs
 /// `ensure` and then `needed` inside the 10 s a teardown waits; 6 s leaves
@@ -284,8 +286,9 @@ pub fn on_unreached(child: &str, climbed: &[String]) {
 }
 
 /// Visit every session of `enumeration` and run `steps` for each, children
-/// first, until the deadline passes. A session that can't be reached from
-/// goes to `unreached` instead, once.
+/// first, until the deadline passes. A session from which no session up its
+/// chain can be reached is handed to `unreached` instead, once, and visited
+/// by no step.
 pub(crate) fn run(
     backend: &Backend,
     store: &dyn CopyStore,
@@ -384,33 +387,56 @@ fn order(
                 unreached(s, &climbed);
                 report.unreached.push(s.clone());
             }
-            Ok(Reception::Receiving(receiving)) => match children::session_id_of(backend, s) {
-                Ok(session_id) => {
-                    let depth = receiving
-                        .owner_chain
-                        .iter()
-                        .filter(|h| set.contains(h.name.as_str()))
-                        .count();
-                    visits.push((
-                        depth,
-                        Visit {
-                            session: s.clone(),
-                            session_id,
-                            receiving,
-                        },
-                    ));
+            // A receiver whose header records another store isn't written:
+            // the copy would land in a store that isn't its own. The session
+            // goes to `failed` and the run exits 1.
+            Ok(Reception::Receiving(receiving)) => {
+                match receiver_mismatch(backend, &receiving.receiver)
+                    .map_or_else(|| children::session_id_of(backend, s), Err)
+                {
+                    Ok(session_id) => {
+                        let depth = receiving
+                            .owner_chain
+                            .iter()
+                            .filter(|h| set.contains(h.name.as_str()))
+                            .count();
+                        visits.push((
+                            depth,
+                            Visit {
+                                session: s.clone(),
+                                session_id,
+                                receiving,
+                            },
+                        ));
+                    }
+                    Err(e) => report.failed.push((s.clone(), e)),
                 }
-                Err(e) => report.failed.push((s.clone(), e)),
-            },
+            }
         }
     }
     visits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.session.cmp(&b.1.session)));
     visits.into_iter().map(|(_, v)| v).collect()
 }
 
+/// Why `receiver` can't take copies from this process: its header, as this
+/// host holds it, records a store other than the one this process resolved
+/// ([`store_context::check_session_dir`]). `None` when it can.
+fn receiver_mismatch(backend: &Backend, receiver: &Place) -> Option<String> {
+    store_context::check_session_dir(&backend.session_dir(&receiver.name), &receiver.name)
+        .err()
+        .map(|m| {
+            format!(
+                "the receiving session '{}' belongs to another session store: {m}",
+                receiver.name
+            )
+        })
+}
+
 /// Whether `session` owes a copy or holds a record in an area that is
 /// copied: what an unreached child would have had copied. A session that
-/// can't be read counts as holding one, so it is reported.
+/// can't be read counts as holding one, so it is reported. This is the
+/// writer's side of `needed`'s rule for a child with no reachable session:
+/// `needed` keeps the path for the same owed copies and copied records.
 fn holds_copies(backend: &Backend, session: &str) -> bool {
     match children::session_id_of(backend, session) {
         Ok(sid) if !spool::list(local_of(backend), &sid).is_empty() => return true,

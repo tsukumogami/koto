@@ -77,8 +77,8 @@ pub struct Enumeration {
     /// Every session anchored under the path, whatever its kind or status,
     /// in name order.
     pub sessions: Vec<String>,
-    /// The spooled copies each of them still owes, by session: its
-    /// session id, the name of its spool directory, and the record ids.
+    /// The spooled copies each of them still owes, by session: its session
+    /// id (which names its spool directory) and the record ids.
     pub owed: BTreeMap<String, (String, Vec<String>)>,
     /// The accepted copies each holds in its reserved area, by session, as
     /// copy keys.

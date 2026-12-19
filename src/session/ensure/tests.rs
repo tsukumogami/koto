@@ -332,6 +332,44 @@ fn a_missing_copy_is_what_the_record_time_writer_builds() {
 }
 
 #[test]
+fn a_receiver_from_another_store_is_not_written() {
+    use crate::session::store_context::{self, StoreRef};
+    let t = Tree::new();
+    t.anchor("parent", None);
+    t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+    forget_copies(&t, "parent");
+    // The parent's header, as this host holds it, records a cloud store.
+    let log = t
+        .backend
+        .session_dir("parent")
+        .join(crate::session::state_file_name("parent"));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(first).unwrap();
+    header["origin"] = serde_json::json!({
+        "anchor": "/w",
+        "store": {"kind": "cloud", "base": "/h", "bucket": "b"},
+    });
+    std::fs::write(&log, format!("{header}\n{rest}")).unwrap();
+    let _resolved = store_context::set_resolved_for_test(StoreRef::local());
+
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(!ran.report.landed());
+    assert_eq!(store.puts(), 0);
+    assert_eq!(store.lists.get(), 0);
+    assert!(t.children_files("parent").is_empty());
+    assert_eq!(ran.report.failed.len(), 1, "{:?}", ran.report);
+    assert_eq!(ran.report.failed[0].0, "child");
+    assert!(
+        ran.report.failed[0].1.contains("another session store"),
+        "{}",
+        ran.report.failed[0].1
+    );
+}
+
+#[test]
 fn a_second_run_writes_nothing() {
     let t = Tree::new();
     t.anchor("parent", None);
