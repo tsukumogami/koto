@@ -1289,6 +1289,14 @@ Under the cloud backend, a session whose header doesn't record its bucket prefix
 
 `environment` appears only when `--refresh-environment` was given. Both flags in one call apply the directory change first and the refresh second, each with its own event; either alone leaves the other's field as it was.
 
+`--refresh-environment` records the command environment again, from the shell you run it in. Use it when a recorded `PATH` directory, `HOME` or `XDG_CONFIG_HOME` went stale, or the session should run with different values. It records `PATH`, `HOME` and `XDG_CONFIG_HOME` under the same rules as `koto init` (relative and empty `PATH` entries dropped, a value carrying a credential recorded unset) and keeps the record's `pass` list. An `environment_refreshed` event names the variables whose value changed and the dropped `PATH` entries, never a value, and it's written before the header's `command_environment`. A record that comes out the same appends nothing. A session created with `--legacy-environment` has no record to refresh and is refused, exit 2, with nothing written. The tick lock is waited for as for a directory change.
+
+```json
+{"name":"deploy","updated":true,"environment":{"changed":["PATH"],"dropped_path_entries":["node_modules/.bin"],"unset":[]}}
+```
+
+`environment` appears only when `--refresh-environment` was given. Both flags in one call apply the directory change first and the refresh second, each with its own event; either alone leaves the other's field as it was.
+
 A log written by an older koto may hold `execution_anchor_rebound` events from its `rebind` verb, which this koto no longer has. They read as the same directory change (see the [session feed](../reference/session-feed.md)).
 
 #### session cleanup
