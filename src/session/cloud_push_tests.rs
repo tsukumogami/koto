@@ -30,9 +30,14 @@ use fake_s3::FakeS3;
 
 const BUCKET: &str = "test-bucket";
 
-/// The request timeout every backend here asks under: short, so the
-/// endpoint that never answers costs a test little.
-const TIMEOUT: Duration = Duration::from_millis(300);
+/// The request timeout for the endpoint that never answers: short, so it
+/// costs a test little.
+const SILENT_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// The request timeout for every other endpoint: far longer than a loaded
+/// host takes to answer, since a late answer reads as `unreachable`
+/// whatever it says.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The kinds of endpoint a push fails against.
 #[derive(Debug, Clone, Copy)]
@@ -48,7 +53,16 @@ const UNREACHABLE: [Broken; 3] = [Broken::Refused, Broken::Silent, Broken::Tls];
 /// A running endpoint of `kind`, kept alive with its URL.
 struct Endpoint {
     url: String,
+    /// The request timeout a backend asks it under.
+    timeout: Duration,
     _s3: Option<FakeS3>,
+}
+
+impl Endpoint {
+    /// A backend storing sessions under `base` and syncing to this endpoint.
+    fn backend(&self, base: &Path) -> CloudBackend {
+        backend_with_timeout(base, &self.url, self.timeout)
+    }
 }
 
 fn endpoint(kind: Broken) -> Endpoint {
@@ -60,6 +74,7 @@ fn endpoint(kind: Broken) -> Endpoint {
             };
             Endpoint {
                 url: format!("http://127.0.0.1:{port}"),
+                timeout: ANSWER_TIMEOUT,
                 _s3: None,
             }
         }
@@ -72,7 +87,11 @@ fn endpoint(kind: Broken) -> Endpoint {
                     held.push(conn);
                 }
             });
-            Endpoint { url, _s3: None }
+            Endpoint {
+                url,
+                timeout: SILENT_TIMEOUT,
+                _s3: None,
+            }
         }
         Broken::Tls => {
             // Plain HTTP where the client expects a TLS handshake.
@@ -84,13 +103,18 @@ fn endpoint(kind: Broken) -> Endpoint {
                     let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
                 }
             });
-            Endpoint { url, _s3: None }
+            Endpoint {
+                url,
+                timeout: ANSWER_TIMEOUT,
+                _s3: None,
+            }
         }
         Broken::Denied => {
             let s3 = FakeS3::start(BUCKET);
             s3.fail_all(403);
             Endpoint {
                 url: s3.endpoint(),
+                timeout: ANSWER_TIMEOUT,
                 _s3: Some(s3),
             }
         }
@@ -99,6 +123,10 @@ fn endpoint(kind: Broken) -> Endpoint {
 
 /// A backend storing sessions under `base` and syncing to `url`.
 fn backend(base: &Path, url: &str) -> CloudBackend {
+    backend_with_timeout(base, url, ANSWER_TIMEOUT)
+}
+
+fn backend_with_timeout(base: &Path, url: &str, timeout: Duration) -> CloudBackend {
     let region = Region::Custom {
         region: "us-east-1".to_string(),
         endpoint: url.to_string(),
@@ -108,7 +136,7 @@ fn backend(base: &Path, url: &str) -> CloudBackend {
     let bucket = Bucket::new(BUCKET, region, credentials)
         .unwrap()
         .with_path_style()
-        .with_request_timeout(TIMEOUT)
+        .with_request_timeout(timeout)
         .unwrap();
     let local = LocalBackend::with_base_dir(base.to_path_buf());
     CloudBackend::with_parts(local, bucket, PREFIX.to_string())
@@ -197,7 +225,7 @@ fn push_state_after_write_types_each_failure() {
     for kind in UNREACHABLE.into_iter().chain([Broken::Denied]) {
         let dir = tempfile::tempdir().unwrap();
         let ep = endpoint(kind);
-        let cloud = backend(dir.path(), &ep.url);
+        let cloud = ep.backend(dir.path());
         seed_session(dir.path(), "s", None);
         let failure = typed(cloud.push_state_after_write("s"));
         assert_eq!(reason_of(&failure), expected_reason(kind), "{kind:?}");
@@ -258,7 +286,7 @@ fn init_state_file_types_each_failure() {
     for kind in UNREACHABLE.into_iter().chain([Broken::Denied]) {
         let dir = tempfile::tempdir().unwrap();
         let ep = endpoint(kind);
-        let cloud = backend(dir.path(), &ep.url);
+        let cloud = ep.backend(dir.path());
         let failure = init(&cloud, dir.path(), "s").expect_err("the push must fail");
         assert_eq!(reason_of(&failure), expected_reason(kind), "{kind:?}");
         assert_lists(&failure, OwedClass::StateLog);
@@ -301,7 +329,7 @@ fn push_template_types_each_failure() {
     for kind in UNREACHABLE.into_iter().chain([Broken::Denied]) {
         let dir = tempfile::tempdir().unwrap();
         let ep = endpoint(kind);
-        let cloud = backend(dir.path(), &ep.url);
+        let cloud = ep.backend(dir.path());
         seed_session(dir.path(), "s", None);
         let template = dir.path().join("s").join("t.json");
         std::fs::write(&template, b"{}").unwrap();
@@ -342,7 +370,7 @@ fn finalize_version_after_push_types_each_failure() {
     for kind in UNREACHABLE.into_iter().chain([Broken::Denied]) {
         let dir = tempfile::tempdir().unwrap();
         let ep = endpoint(kind);
-        let cloud = backend(dir.path(), &ep.url);
+        let cloud = ep.backend(dir.path());
         seed_session(dir.path(), "s", None);
         seed_version(&cloud, "s");
         let failure = cloud
@@ -378,7 +406,7 @@ fn flush_batch_types_each_failure() {
     for kind in UNREACHABLE.into_iter().chain([Broken::Denied]) {
         let dir = tempfile::tempdir().unwrap();
         let ep = endpoint(kind);
-        let cloud = backend(dir.path(), &ep.url);
+        let cloud = ep.backend(dir.path());
         seed_session(dir.path(), "s", None);
         open_batch(dir.path(), "s");
         let failure = typed(cloud.flush_batch("s"));
