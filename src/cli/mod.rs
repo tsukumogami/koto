@@ -2,6 +2,7 @@ pub mod batch;
 pub mod batch_error;
 pub mod batch_view;
 pub mod check_evaluator;
+pub mod child_list;
 pub mod context;
 pub mod dashboard;
 pub mod dashboard_data;
@@ -413,9 +414,15 @@ pub enum Command {
         #[arg(long, group = "filter")]
         roots: bool,
 
-        /// Show only children of the named workflow
+        /// Show only children of the named workflow. A parent that
+        /// registers its children lists those of its current epoch
         #[arg(long, group = "filter", value_name = "NAME")]
         children: Option<String>,
+
+        /// With --children, list the children the parent registered in
+        /// this epoch (0 before its first rewind) instead of the current one
+        #[arg(long, requires = "children", value_name = "N")]
+        epoch: Option<u64>,
 
         /// Show only orphaned workflows whose parent no longer exists
         #[arg(long, group = "filter")]
@@ -3440,6 +3447,7 @@ fn run_command(app: App) -> Result<()> {
         Command::Workflows {
             roots,
             children,
+            epoch,
             orphaned,
             action,
         } => {
@@ -3481,12 +3489,27 @@ fn run_command(app: App) -> Result<()> {
                 // `derive_batch_view` helper — keeping the output in
                 // lock step with `koto status <parent>`'s batch
                 // section.
-                let filtered: Vec<_> = metadata
+                let linked: Vec<_> = metadata
                     .into_iter()
                     .filter(|wf| wf.parent_workflow.as_deref() == Some(parent_name.as_str()))
                     .collect();
-                let augmented = annotate_children_with_batch_view(&backend, parent_name, filtered);
-                println!("{}", serde_json::to_string(&augmented)?);
+                let rows = match children_by_epoch(&backend, parent_name, linked, epoch) {
+                    EpochChildren::Current(filtered) => {
+                        annotate_children_with_batch_view(&backend, parent_name, filtered)
+                    }
+                    EpochChildren::Earlier(rows) => rows,
+                    EpochChildren::NotRegistered => {
+                        exit_with_error(serde_json::json!({
+                            "error": format!(
+                                "workflow '{}' registers no children, so they have no epoch; \
+                                 --epoch reads a parent's registrations",
+                                parent_name
+                            ),
+                            "command": "workflows"
+                        }));
+                    }
+                };
+                println!("{}", serde_json::to_string(&rows)?);
                 return Ok(());
             }
             println!("{}", serde_json::to_string(&metadata)?);
@@ -4892,8 +4915,22 @@ pub(crate) fn create_session(
     // R8 spawn-time immutability snapshot is populated only by the
     // future batch scheduler, which calls this helper directly with
     // `Some(..)`.
-    let created = match (session_id, parent) {
-        (Some(id), None) => init_child::init_session_with_id(
+    let created = match (parent, session_id) {
+        // A child registers in its parent's log, under the parent's lock,
+        // before it exists, and isn't created when that write fails
+        // (DESIGN-parent-child-list.md).
+        (Some(parent_name), _) => init_child::init_child_from_parent_registered(
+            backend,
+            parent_name,
+            name,
+            template_path,
+            vars,
+            &mut cache,
+            execution_dir,
+            legacy_environment,
+            &|| crate::cli::child_list::register_unbatched(backend, parent_name, name),
+        ),
+        (None, Some(id)) => init_child::init_session_with_id(
             backend,
             name,
             template_path,
@@ -4903,9 +4940,9 @@ pub(crate) fn create_session(
             legacy_environment,
             id,
         ),
-        _ => init_child::init_child_from_parent_at(
+        (None, None) => init_child::init_child_from_parent_at(
             backend,
-            parent,
+            None,
             name,
             template_path,
             vars,
@@ -5218,12 +5255,6 @@ fn handle_rewind(
     // before rewind).
     let from_state = current_state;
 
-    let rewind_payload = EventPayload::Rewound {
-        from: from_state.clone(),
-        to: prev_state.clone(),
-        rationale,
-    };
-
     // A wait the state being rewound out of recorded ends `transition`
     // before the rewind is recorded (crate::engine::wait_on_entry).
     let rewind_template = crate::engine::persistence::derive_machine_state(
@@ -5232,6 +5263,43 @@ fn handle_rewind(
         &backend.session_dir(name),
     )
     .and_then(|m| load_compiled_template(&m.template_path).ok());
+
+    // Only a rewind out of a state that materializes children opens a new
+    // epoch (DESIGN-parent-child-list.md, Decision 3). Any other leaves the
+    // epoch, the registered children and their collected results current, so
+    // a parent rewound toward its batch from a later state finds them again.
+    // The event records which it was, since the log doesn't carry the
+    // template; with no template to read, the log's batch records decide, as
+    // they do for an event an older koto wrote.
+    let has_hook = rewind_template
+        .as_ref()
+        .map(|t| crate::cli::batch::state_has_materialize_children(t, &from_state));
+    let opens_epoch =
+        has_hook.unwrap_or_else(|| crate::cli::child_list::ran_a_batch(&events, &from_state));
+    let rewind_payload = EventPayload::Rewound {
+        from: from_state,
+        to: prev_state.clone(),
+        rationale,
+        opens_epoch: has_hook,
+    };
+
+    // A rewind renames no child, so when it opens an epoch, a batch parent
+    // still read by the header scan has its children registered first, in the
+    // epoch they belong to; the new epoch then starts with none of them.
+    // Nothing is written when that fails.
+    if opens_epoch {
+        if let Err(e) = crate::cli::child_list::backfill_before_rewind(backend, name, &events) {
+            exit_with_error(serde_json::json!({
+                "error": format!(
+                    "the rewind was not recorded: registering the parent's children first \
+                     failed: {:#}",
+                    e
+                ),
+                "command": "rewind"
+            }));
+        }
+    }
+
     if let Err(e) = crate::engine::wait_on_entry::end_before_leaving(
         backend,
         name,
@@ -5252,7 +5320,7 @@ fn handle_rewind(
     }
 
     // Clear the rewound-to state's `clear_on_entry` keys before the response
-    // goes out. A rewind always opens a new epoch, so it owes a clearing
+    // goes out. A rewind always enters the state again, so it owes a clearing
     // whenever the state declares keys. A failure leaves no record, and the
     // state's next tick clears them before anything reads context.
     clear_after_rewind(backend, context_store, name, &header, &events, &prev_state);
@@ -5260,50 +5328,23 @@ fn handle_rewind(
     // A waiter rewound out of its pool state leaves the queue now.
     release_left_pool_waits(backend, name, &events);
 
-    // Re-read events to include the Rewound event we just appended.
-    let (_, events_after) = match backend.read_events(name) {
-        Ok(result) => result,
-        Err(_) => {
-            // Fall back to pre-rewind events if re-read fails. The
-            // epoch count will be computed from those, which is one
-            // short, but that's better than failing the entire command.
-            (header.clone(), events.clone())
-        }
-    };
+    // A rewind moves no child. When it opened an epoch, the old epoch's
+    // children stay at their names, registered in the epoch they ran in, and
+    // the new epoch's spawns take the first free name. `epoch` is the one
+    // the workflow is in now.
+    let epoch = crate::cli::child_list::current_epoch(&events) + u64::from(opens_epoch);
 
-    // Check if the `from` state has a materialize_children hook. If
-    // so, we need to relocate existing children to an epoch branch.
-    let (superseded_branch, children_relocated, not_moved) =
-        rewind_relocate_children(backend, name, &from_state, &header, &events_after);
-
-    // A child renamed here whose objects didn't all move in the bucket: the
-    // rewind and the rename stand on this host, and the objects are owed
-    // under the new name. Once the rewind's own write is confirmed, the
-    // command exits 3 with `push_owed` naming them, so the caller runs
-    // `koto session flush` on the child instead of reading the move as done.
-    if let Some(child) = not_moved.first() {
-        write_contract::finish_quiet();
-        let base = backend
-            .session_dir(child)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        write_contract::exit_push_owed_for(&base, child);
-    }
-
+    // Every session linked to the parent, as before: the old epoch's
+    // children are still linked, since nothing moved them.
+    // `koto workflows --children <parent> --epoch <N>` lists one epoch's.
     let children = query_children(backend, name);
 
-    let mut response = serde_json::json!({
+    let response = serde_json::json!({
         "name": name,
         "state": prev_state,
-        "children": children
+        "children": children,
+        "epoch": epoch,
     });
-    if let Some(branch) = &superseded_branch {
-        response["superseded_branch"] = serde_json::json!(branch);
-    } else {
-        response["superseded_branch"] = serde_json::Value::Null;
-    }
-    response["children_relocated"] = serde_json::json!(children_relocated);
 
     write_contract::emit_value(&response);
     Ok(())
@@ -5489,94 +5530,6 @@ fn clear_after_rewind(
     }
 }
 
-/// If the `from_state` has a `materialize_children` hook, relocate all
-/// children of `parent_name` to an epoch branch (`<parent>~<N>.<task>`).
-///
-/// Returns `(Some(branch_prefix), count, not_moved)` when children were
-/// relocated, or `(None, 0, [])` when the state has no hook or there are
-/// no children. `not_moved` names each relocated child (by its new name)
-/// some of whose bucket objects the rename couldn't move; they are owed
-/// under that name ([`crate::session::ObjectsNotMoved`]).
-fn rewind_relocate_children(
-    backend: &dyn SessionBackend,
-    parent_name: &str,
-    from_state: &str,
-    header: &crate::engine::types::StateFileHeader,
-    events_after: &[Event],
-) -> (Option<String>, usize, Vec<String>) {
-    // Load the compiled template to check for materialize_children.
-    let machine_state =
-        match derive_machine_state(header, events_after, &backend.session_dir(parent_name)) {
-            Some(ms) => ms,
-            None => return (None, 0, Vec::new()),
-        };
-    let template_bytes = match std::fs::read(&machine_state.template_path) {
-        Ok(b) => b,
-        Err(_) => return (None, 0, Vec::new()),
-    };
-    let compiled: CompiledTemplate = match serde_json::from_slice(&template_bytes) {
-        Ok(t) => t,
-        Err(_) => return (None, 0, Vec::new()),
-    };
-
-    // Check if the from_state has a materialize_children hook.
-    let has_hook = compiled
-        .states
-        .get(from_state)
-        .and_then(|s| s.materialize_children.as_ref())
-        .is_some();
-    if !has_hook {
-        return (None, 0, Vec::new());
-    }
-
-    // Compute epoch N: count ALL Rewound events in the full event list
-    // (including the one just appended).
-    let epoch: usize = events_after
-        .iter()
-        .filter(|e| matches!(e.payload, EventPayload::Rewound { .. }))
-        .count();
-
-    let branch_prefix = format!("{}~{}", parent_name, epoch);
-
-    // List children whose parent_workflow == parent_name.
-    let sessions = match backend.list() {
-        Ok(s) => s,
-        Err(_) => return (Some(branch_prefix), 0, Vec::new()),
-    };
-
-    let child_prefix = format!("{}.", parent_name);
-    let mut relocated = 0usize;
-    let mut not_moved = Vec::new();
-    for info in sessions {
-        if info.parent_workflow.as_deref() != Some(parent_name) {
-            continue;
-        }
-        // Only relocate children that match `<parent>.<suffix>`, not
-        // children from previous epochs (which would start with
-        // `<parent>~N.`).
-        if !info.id.starts_with(&child_prefix) {
-            continue;
-        }
-        let suffix = &info.id[child_prefix.len()..];
-        let new_name = format!("{}.{}", branch_prefix, suffix);
-        match backend.relocate(&info.id, &new_name) {
-            Ok(()) => relocated += 1,
-            // Renamed on this host; some objects stayed behind in the
-            // bucket and are owed under the new name.
-            Err(e)
-                if e.downcast_ref::<crate::session::ObjectsNotMoved>()
-                    .is_some() =>
-            {
-                relocated += 1;
-                not_moved.push(new_name);
-            }
-            Err(_) => {}
-        }
-    }
-
-    (Some(branch_prefix), relocated, not_moved)
-}
-
 /// Take the parent's state-file lock for a tick on a batching state, or exit
 /// with the error a caller can act on: `BatchError::ConcurrentTick` when
 /// another tick holds it, a persistence error otherwise. Every path that
@@ -5656,40 +5609,14 @@ fn state_is_batch_scoped(compiled: &CompiledTemplate, state_name: &str, _events:
     crate::cli::batch::state_has_materialize_children(compiled, state_name)
 }
 
-/// Result of the [`append_child_completed_to_parent`] notification
-/// attempt. Drives whether the caller may proceed with
-/// `backend.cleanup(child)` or must defer cleanup so the parent can
-/// still observe the child on disk.
-///
-/// Two "proceed" outcomes collapse to the same caller behavior
-/// (cleanup is safe) but carry different semantic meanings:
-/// * [`ChildCompletedAppend::NoParent`] — the child has no parent
-///   workflow (standalone session) or the parent was already
-///   cleaned up in the same tick. Cleanup must proceed so
-///   non-batch terminal children don't leak.
-/// * [`ChildCompletedAppend::Notified`] — the event was durably
-///   appended; the gate will be able to synthesise a snapshot on
-///   the next parent tick.
-/// * [`ChildCompletedAppend::AppendFailed`] — we found a parent
-///   but the append failed (disk full, permission change, flock
-///   contention bubble-up). The caller MUST skip cleanup so the
-///   next parent tick can classify the child from its on-disk
-///   state. Without this, the gate would lose visibility of the
-///   terminal child entirely.
-#[cfg(unix)]
-enum ChildCompletedAppend {
-    NoParent,
-    Notified,
-    AppendFailed,
-}
-
 /// Project a final state's compiled template flags into the
 /// [`TerminalOutcome`] classification.
 ///
 /// This is the single source of truth for the outcome a child carries
 /// on its terminal tick: the same value flows into the child-log
-/// `RequestStoreResult` event, the parent's `ChildCompleted`, and the
-/// converge read (DESIGN-request-store-converge.md Decision 2). An
+/// `RequestStoreResult` event and the converge read; the parent's own
+/// `ChildCompleted` is built from the child's log when the parent collects
+/// it (`child_list::completion_for`) (DESIGN-request-store-converge.md Decision 2). An
 /// unknown final state (not in the compiled template) defaults to
 /// `Success`, matching the pre-feature projection.
 #[cfg(unix)]
@@ -5915,87 +5842,6 @@ fn terminal_record(
     }
 }
 
-/// Issue #134: append a `ChildCompleted` event to the parent's log.
-///
-/// Called from [`finish_terminal_tick`] on a child's arrival at a terminal,
-/// whether or not the session is then kept, and again on a later tick that
-/// removes a session it did not just land in. The return value tells the
-/// caller whether cleanup is safe:
-///
-/// * [`ChildCompletedAppend::NoParent`] — no parent to notify (standalone
-///   child, or the parent was already cleaned up). Cleanup proceeds.
-/// * [`ChildCompletedAppend::Notified`] — event durably appended.
-///   Cleanup proceeds.
-/// * [`ChildCompletedAppend::AppendFailed`] — parent exists but the
-///   append failed. Caller MUST skip cleanup so the next parent tick
-///   can classify the child from its on-disk state. A warning is
-///   logged here; the caller does not re-log.
-///
-/// The event projects the outcome classification (`Success`, `Failure`,
-/// `Skipped`) from the child's compiled template flags on the final
-/// state. The `children-complete` gate evaluator replays these events
-/// to recover per-task outcomes after cleanup has removed the child's
-/// state file from disk.
-#[cfg(unix)]
-fn append_child_completed_to_parent(
-    backend: &dyn SessionBackend,
-    child_name: &str,
-    child_header: &crate::engine::types::StateFileHeader,
-    compiled: &CompiledTemplate,
-    final_state: &str,
-    result: &WorkflowResult,
-    failure_reason: Option<&str>,
-) -> ChildCompletedAppend {
-    let parent_name = match child_header.parent_workflow.as_deref() {
-        Some(p) => p,
-        None => return ChildCompletedAppend::NoParent,
-    };
-    // Parent cleanup may have already removed the parent session (e.g.
-    // if the parent transitioned to terminal in the same tick). A
-    // missing parent is not an error; cleanup of the child proceeds.
-    if !backend.exists(parent_name) {
-        return ChildCompletedAppend::NoParent;
-    }
-
-    // Project the final state's template flags into the outcome enum.
-    let outcome = project_terminal_outcome(compiled, final_state);
-
-    // Derive the short task name — the piece after `<parent>.`.
-    let prefix = format!("{}.", parent_name);
-    let task_name = if let Some(rest) = child_name.strip_prefix(&prefix) {
-        rest.to_string()
-    } else {
-        // Non-composed child (e.g., legacy `koto init --parent` without
-        // a batch hook). Fall back to the raw session id.
-        child_name.to_string()
-    };
-
-    // Carry a copy of the auto-promoted result on the parent's log so
-    // the converge gate can read it after the child session is
-    // auto-cleaned (DESIGN-request-store-converge.md Decision 3). The
-    // envelope is resolved once, through [`terminal_record`], and shared
-    // with the child-log append and the leg promotion.
-    let payload = EventPayload::ChildCompleted {
-        child_name: child_name.to_string(),
-        task_name,
-        outcome,
-        final_state: final_state.to_string(),
-        result: Some(result.clone()),
-        failure_reason: failure_reason.map(str::to_string),
-    };
-    match backend.append_event(parent_name, &payload, &now_iso8601()) {
-        Ok(_) => ChildCompletedAppend::Notified,
-        Err(e) => {
-            eprintln!(
-                "warning: failed to notify parent of child completion; \
-                 deferring child cleanup so the parent can still observe it: {}",
-                e
-            );
-            ChildCompletedAppend::AppendFailed
-        }
-    }
-}
-
 /// Issue 8: append a workspace-wide terminal-index entry for `session_id`,
 /// once per arrival at a terminal, whether or not the session is then kept.
 ///
@@ -6062,26 +5908,29 @@ fn append_terminal_index_for_session(
 ///    child's own log, once per arrival at the terminal.
 /// 3. **Promote** the envelope onto the bound leg's request log.
 /// 4. Write the terminal-index entry carrying the done-bit from 2.
-/// 5. Append `ChildCompleted`, carrying copies of both, to the parent's log.
-/// 6. Remove the session, unless `retention` keeps it.
+/// 5. Remove the session, unless `retention` keeps it.
 ///
 /// Step 3 sits before 4 because a crash after the index write would
-/// leave a permanently-skipped session with a forever-open leg, and
-/// before 5 because the coordinator's own directive is the canonical
-/// result read, so the request view must not lag it.
+/// leave a permanently-skipped session with a forever-open leg.
+///
+/// The tick writes nothing to a parent. A batch parent collects the
+/// child's result itself, from the child's own log, on its next advance
+/// (DESIGN-parent-child-list.md, Decision 2), so a parent that can't be
+/// written never costs the child its tick, and the child's removal waits on
+/// nothing the parent does.
 ///
 /// **Why this is a function and not two copies.** There are two terminal
 /// write sites in [`handle_next`] — the advance-loop completion path and
 /// the `koto next --to <terminal>` directed-transition path — and the
 /// sequence is identical on both. Adding promotion to only one of them
 /// would mean a directed transition to a terminal state writes the
-/// child's result, the index entry and the parent event, then deletes
-/// the session while the leg stays open forever.
+/// child's result and the index entry, then deletes the session while the
+/// leg stays open forever.
 ///
 /// **Delivery is keyed on the arrival, not on cleanup.** An
 /// already-terminal session ticked again returns immediately from the
 /// advance loop, so this block runs on every tick of a parked session.
-/// Steps 2, 4 and 5 therefore run once per *arrival* at the terminal:
+/// Steps 2 and 4 therefore run once per *arrival* at the terminal:
 /// [`terminal_record`] reports `already_recorded` when the child's own
 /// log already holds a `request_store.result` for the current stay, and a
 /// repeat tick then writes nothing. Step 2 records for every terminal,
@@ -6089,22 +5938,10 @@ fn append_terminal_index_for_session(
 /// because that record is what makes the next tick see the arrival as
 /// delivered. Promotion is gated on the leg having no result yet, which
 /// makes a repeat tick a silent no-op there too. `retention` decides only
-/// step 6, whether the session stays on disk: a failure terminal is always
+/// step 5, whether the session stays on disk: a failure terminal is always
 /// kept, a session with a link or lineage is kept with its hierarchy, and
 /// `--no-cleanup` keeps any other. Keeping a session never withholds its
 /// result from the parent or the leg (koto issue 240).
-///
-/// A tick that is not an arrival and will remove the session re-sends
-/// step 5 before it tries to. That is a tick after
-/// removal was deferred (a failed parent append or a retryable promotion
-/// failure), and the first flagless tick of a terminal an earlier tick
-/// kept with `--no-cleanup`. A removed child therefore always left its
-/// `ChildCompleted` behind; a duplicate is harmless, because the converge
-/// keeps the latest event per task and prefers an on-disk child. A tick
-/// that is not an arrival and keeps the session re-sends step 5 only when
-/// the parent holds no notice for the current arrival
-/// ([`parent_lacks_notice`]): a child has lineage, so it is never removed at
-/// a tick, and a notice whose append failed would otherwise never arrive.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn finish_terminal_tick(
@@ -6124,7 +5961,7 @@ fn finish_terminal_tick(
     held: Option<&crate::session::SessionLock>,
     // Prints the tick's answer through the output check, with the
     // retention reason that replaces the planned one when the removal
-    // couldn't be confirmed. Before a removal (step 6) the output check
+    // couldn't be confirmed. Before a removal (step 5) the output check
     // runs on its own first: the push of everything the tick wrote, and a
     // push the bucket didn't confirm exits 3 there, so the session is never
     // removed, nor its bucket copy deleted, while the bucket lacks its last
@@ -6155,10 +5992,7 @@ fn finish_terminal_tick(
         None => false,
     };
 
-    // Steps 4 and 5, once per arrival, whether or not the session is kept.
-    // The parent notice is also re-sent on a removal tick that is not an
-    // arrival (see the doc comment).
-    let mut defer_for_parent = false;
+    // Step 4, once per arrival, whether or not the session is kept.
     if arrival {
         // The run journal's `terminal` record, once per arrival and before
         // any cleanup below, so it survives the session's removal.
@@ -6170,37 +6004,21 @@ fn finish_terminal_tick(
             .unwrap_or_default();
         append_terminal_index_for_session(backend, name, &post_events, has_result);
     }
-    // A kept session's repeat tick re-sends only a notice its parent lacks:
-    // the arrival's append failed, and since a child with lineage is kept,
-    // no removal tick will ever re-send it.
-    if arrival || remove || parent_lacks_notice(backend, name, header) {
-        let append_result = append_child_completed_to_parent(
-            backend,
-            name,
-            header,
-            compiled,
-            final_state,
-            result,
-            failure_reason,
-        );
-        defer_for_parent = matches!(append_result, ChildCompletedAppend::AppendFailed);
-    }
-
-    // Once per arrival, after the parent's notice: ring every session whose
+    // Once per arrival: ring every session whose
     // wait still names this one (DESIGN-declared-waits.md, Decision 5). A
     // ring never fails the tick.
     if arrival {
         wait::ring_waiters(backend, context_store, name);
     }
 
-    // The terminal record and the parent's notice are journaled. Send the
+    // The terminal record is journaled. Send the
     // queued session records now, while the session directory still
     // exists: what follows may remove it, and a record dropped after that
     // would have nowhere of its own to be counted.
     crate::telemetry::flush();
 
-    // Step 6.
-    if !remove || defer_for_parent || defer_for_promotion {
+    // Step 5.
+    if !remove || defer_for_promotion {
         print(None);
         return;
     }
@@ -6297,45 +6115,6 @@ fn retained_instead(printed: &str, reason: next_types::RetentionReason) -> Strin
         serde_json::Value::from(reason.as_str())
     );
     printed.replacen(REMOVED, &kept, 1)
-}
-
-/// Whether `name`'s parent holds no `ChildCompleted` for the session's
-/// current arrival at its terminal: none naming it at or after the child's
-/// latest `request_store.result`, which the arrival tick records just before
-/// it notifies the parent. Only a parent read cleanly and found without the
-/// notice answers `true`; anything unreadable, or a session with no parent
-/// or no recorded result, answers `false` and so writes nothing.
-#[cfg(unix)]
-fn parent_lacks_notice(
-    backend: &dyn SessionBackend,
-    name: &str,
-    header: &crate::engine::types::StateFileHeader,
-) -> bool {
-    use crate::engine::wake::parse_rfc3339_millis;
-    let Some(parent) = header.parent_workflow.as_deref() else {
-        return false;
-    };
-    if !backend.exists(parent) {
-        return false;
-    }
-    let Ok((_, own)) = backend.read_events(name) else {
-        return false;
-    };
-    let Some(recorded) = own
-        .iter()
-        .rev()
-        .find(|e| matches!(e.payload, EventPayload::RequestStoreResult { .. }))
-        .and_then(|e| parse_rfc3339_millis(&e.timestamp))
-    else {
-        return false;
-    };
-    let Ok((_, parent_events)) = backend.read_events(parent) else {
-        return false;
-    };
-    !parent_events.iter().any(|e| {
-        matches!(&e.payload, EventPayload::ChildCompleted { child_name, .. } if child_name == name)
-            && parse_rfc3339_millis(&e.timestamp).is_none_or(|at| at >= recorded)
-    })
 }
 
 /// Write the finished record of a session koto is about to remove, beside
@@ -8421,7 +8200,9 @@ fn handle_next(
             crate::engine::advance::directed_target_guard_gates(current_template_state, target);
         if !guard_gates.is_empty() {
             // The children-complete evaluator reads the log as the tick found
-            // it: nothing has been appended yet on this path.
+            // it: nothing has been appended yet on this path. It collects
+            // nothing either: no lock is held yet, and a refused `--to` must
+            // leave the log as it was.
             let children_eval =
                 |gate: &crate::template::types::Gate| -> crate::gate::StructuredGateResult {
                     evaluate_children_complete(
@@ -8431,6 +8212,8 @@ fn handle_next(
                         &compiled,
                         current_state,
                         gate,
+                        // `None`: no collection, and no reads to hand on.
+                        None,
                     )
                 };
             let results = match tick_gates.evaluate(&guard_gates, &children_eval) {
@@ -9272,6 +9055,22 @@ fn handle_next(
             None
         };
 
+    // A batch parent that was already running a batch when the child list
+    // shipped registers the children it has, once, under the batch lock and
+    // before this tick reads its log (DESIGN-parent-child-list.md). A parent
+    // already on the list, or with no children spawned, reads nothing here.
+    if _batch_lock.is_some() && !crate::cli::child_list::uses_child_list(&events) {
+        if let Err(e) = crate::cli::child_list::backfill_if_needed(backend, &name) {
+            let ne = NextError {
+                code: NextErrorCode::PersistenceError,
+                message: format!("failed to register the parent's children: {}", e),
+                details: vec![],
+            };
+            let json = serde_json::json!({"error": ne});
+            exit_with_error_code(json, ne.code.exit_code());
+        }
+    }
+
     // 7. Register signal handlers for clean shutdown.
     let shutdown = Arc::new(AtomicBool::new(false));
     if let Err(e) = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&shutdown))
@@ -9389,6 +9188,12 @@ fn handle_next(
     let compiled_for_children = compiled.clone();
     let events_for_children = current_events.clone();
     let current_state_for_children = machine_state.current_state.clone();
+    // What the latest collection read of the parent's open children, handed
+    // to the batch scheduler after the advance, so one `koto next` reads
+    // each open child once (DESIGN-parent-child-list.md, Test Plan item 6).
+    let collection_reads: std::cell::RefCell<Option<crate::cli::batch::ChildReads>> =
+        std::cell::RefCell::new(None);
+    let collection_reads_for_children = &collection_reads;
     let children_eval =
         move |gate: &crate::template::types::Gate| -> crate::gate::StructuredGateResult {
             evaluate_children_complete(
@@ -9398,6 +9203,8 @@ fn handle_next(
                 &compiled_for_children,
                 &current_state_for_children,
                 gate,
+                // `Some`: collect, and leave the reads for the scheduler.
+                Some(collection_reads_for_children),
             )
         };
 
@@ -10443,12 +10250,13 @@ fn handle_next(
                     let (_, post_events) = backend
                         .read_events(&name)
                         .unwrap_or((header.clone(), Vec::new()));
-                    match crate::cli::batch::run_batch_scheduler(
+                    match crate::cli::batch::run_batch_scheduler_with(
                         backend,
                         &compiled,
                         final_state,
                         &name,
                         &post_events,
+                        collection_reads.borrow_mut().take(),
                     ) {
                         Ok(outcome) => Some(outcome),
                         Err(err) => {
@@ -11610,9 +11418,11 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
         });
     }
 
-    // Superseded branches: list sessions whose name starts with
-    // `<name>~`, extract unique branch prefixes. These are children
-    // relocated by batch-aware rewind.
+    // Superseded branches: the `<name>~<N>` names sessions' parent links
+    // still carry from a rewind made before rewinds stopped renaming
+    // children (DESIGN-parent-child-list.md, Decision 3). Read only: no
+    // rewind makes one now, so only a parent rewound by an older koto has
+    // any, and it keeps them after it moves onto the child list.
     let superseded = derive_superseded_branches(backend, name);
     if !superseded.is_empty() {
         response["superseded_branches"] = serde_json::json!(superseded);
@@ -11702,6 +11512,82 @@ fn derive_superseded_branches(backend: &dyn SessionBackend, parent_name: &str) -
     branches.into_iter().collect()
 }
 
+/// What `koto workflows --children <parent> [--epoch <N>]` lists.
+enum EpochChildren {
+    /// The rows to annotate with the parent's batch view: the current
+    /// epoch's registered children, or every linked child of a parent that
+    /// registers none.
+    Current(Vec<crate::engine::types::WorkflowMetadata>),
+    /// An earlier epoch's registered children, each with its task, its
+    /// epoch and its current state.
+    Earlier(Vec<serde_json::Value>),
+    /// `--epoch` was given for a parent whose log holds no registrations.
+    NotRegistered,
+}
+
+/// Choose the children `koto workflows --children` lists from those whose
+/// header links them to `parent_name` (DESIGN-parent-child-list.md,
+/// Decision 3). A rewind moves no child, so a parent on the child list has
+/// every epoch's children linked to it; it lists only the epoch asked for
+/// (the current one by default), and only a session that still carries the
+/// id its registration names. A parent off the list keeps the link filter.
+fn children_by_epoch(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    linked: Vec<crate::engine::types::WorkflowMetadata>,
+    epoch: Option<u64>,
+) -> EpochChildren {
+    use crate::cli::child_list;
+    let events = backend
+        .read_events(parent_name)
+        .map(|(_, events)| events)
+        .unwrap_or_default();
+    if !child_list::uses_child_list(&events) {
+        return match epoch {
+            Some(_) => EpochChildren::NotRegistered,
+            None => EpochChildren::Current(linked),
+        };
+    }
+    let current = child_list::current_epoch(&events);
+    let wanted = epoch.unwrap_or(current);
+    let registered: HashMap<String, child_list::RegisteredChild> =
+        child_list::registered_children_in(&events, wanted)
+            .into_iter()
+            .filter(|c| child_list::holds_registered(backend, c))
+            .map(|c| (c.name.clone(), c))
+            .collect();
+    let mut kept: Vec<_> = linked
+        .into_iter()
+        .filter(|wf| registered.contains_key(&wf.name))
+        .collect();
+    if wanted == current {
+        return EpochChildren::Current(kept);
+    }
+    kept.sort_by(|a, b| a.name.cmp(&b.name));
+    let rows = kept
+        .into_iter()
+        .filter_map(|wf| {
+            let child = registered.get(&wf.name)?;
+            let state = backend
+                .read_events(&wf.name)
+                .ok()
+                .and_then(|(_, events)| derive_state_from_log(&events))
+                .unwrap_or_default();
+            let mut row = match serde_json::to_value(&wf) {
+                Ok(serde_json::Value::Object(m)) => m,
+                _ => return None,
+            };
+            if !child_list::is_unbatched(child) {
+                row.insert("task_name".to_string(), serde_json::json!(child.task_name));
+            }
+            row.insert("epoch".to_string(), serde_json::json!(child.epoch));
+            row.insert("state".to_string(), serde_json::json!(state));
+            Some(serde_json::Value::Object(row))
+        })
+        .collect();
+    EpochChildren::Earlier(rows)
+}
+
 /// Query child workflows for a given parent name.
 ///
 /// Returns a JSON array where each entry has `name` and `state` fields.
@@ -11719,6 +11605,14 @@ fn derive_superseded_branches(backend: &dyn SessionBackend, parent_name: &str) -
 ///
 /// Returns `Failed` when zero children match (no vacuous pass) or any child is
 /// not yet complete. Returns `Passed` when all children are complete.
+///
+/// `collect` says whether the evaluation may record the parent's own
+/// `child_completed` for finished children, and where to leave what the
+/// collection read of the children it didn't collect, for the batch
+/// scheduler that runs after the advance. The advance path passes `Some`.
+/// The `--to` guard check passes `None`: it runs before that path takes any
+/// lock and promises a refused `--to` leaves the log untouched, so there the
+/// gate only reads the children's own logs.
 fn evaluate_children_complete(
     backend: &dyn SessionBackend,
     workflow_name: &str,
@@ -11726,6 +11620,7 @@ fn evaluate_children_complete(
     template: &CompiledTemplate,
     current_state: &str,
     gate: &crate::template::types::Gate,
+    collect: Option<&std::cell::RefCell<Option<crate::cli::batch::ChildReads>>>,
 ) -> crate::gate::StructuredGateResult {
     use crate::gate::{GateOutcome, StructuredGateResult};
 
@@ -11781,13 +11676,59 @@ fn evaluate_children_complete(
     // The gate is non-passing (GateBlocked) while any child is still
     // running OR any non-skipped child's result has not landed
     // (DESIGN-request-store-converge.md Decision 4).
-    let (converge_passes, output) = crate::cli::batch::build_children_complete_output(
+    // The parent collects its finished children before the gate reads them
+    // (DESIGN-parent-child-list.md, Decision 2): each registered, uncollected
+    // child is read by name, and a finished one gets the parent's own
+    // `child_completed`. The log is read afresh because this evaluator runs
+    // once per state an advance reaches, and an earlier run may have
+    // collected already.
+    let fresh_log;
+    let collected_log;
+    let mut parent_events = parent_events;
+    let mut reads = None;
+    if let (Some(reads_out), true) = (
+        collect,
+        crate::cli::child_list::uses_child_list(parent_events),
+    ) {
+        if let Ok((_, fresh)) = backend.read_events(workflow_name) {
+            fresh_log = fresh;
+            parent_events = &fresh_log;
+        }
+        // A batching state's tick already holds the batch lock
+        // (`state_is_batch_scoped`). Any other state takes the parent's lock
+        // only when there is something to record, and when another tick
+        // holds it records nothing this time: the gate reads those children
+        // from their own logs, and a later advance collects them.
+        let holds_batch_lock = template
+            .states
+            .get(current_state)
+            .is_some_and(|s| s.materialize_children.is_some());
+        let collection =
+            crate::cli::child_list::collect(backend, workflow_name, parent_events, || {
+                if holds_batch_lock {
+                    Some(None)
+                } else {
+                    backend.lock_state_file(workflow_name).ok().map(Some)
+                }
+            });
+        if collection.appended {
+            if let Ok((_, fresh)) = backend.read_events(workflow_name) {
+                collected_log = fresh;
+                parent_events = &collected_log;
+            }
+        }
+        *reads_out.borrow_mut() = Some(collection.reads.clone());
+        reads = Some(collection.reads);
+    }
+
+    let (converge_passes, output) = crate::cli::batch::build_children_complete_output_with(
         backend,
         workflow_name,
         parent_events,
         template,
         current_state,
         gate.name_filter.as_deref(),
+        reads,
     );
 
     // Distinguish the `Error` outcome from the normal `Passed/Failed`

@@ -95,6 +95,6 @@ version floor (koto#669); fork.
 - koto#676, koto#1003, koto#1007, koto#967, koto#970 and koto#1023, the
   issues and pull request this brief draws on.
 - `docs/designs/DESIGN-session-replace.md` and
-  `docs/designs/DESIGN-parent-child-list.md`, the designs it builds on.
+  `docs/designs/current/DESIGN-parent-child-list.md`, the designs it builds on.
 - `docs/designs/DESIGN-session-replace-live-tree.md`, the design that
   answers it.

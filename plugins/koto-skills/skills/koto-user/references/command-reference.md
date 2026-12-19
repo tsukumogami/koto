@@ -89,7 +89,7 @@ Initializes a new workflow. Provide the definition one of two ways:
 | `<name>` | Yes | Workflow name. Must match `^[a-zA-Z0-9][a-zA-Z0-9._-]*$`. Dots, underscores, and hyphens are allowed after the first character. |
 | `--template <path>` | One of `--template` / `--from-stdin` | Path to the template `.md` source file. Compiled automatically on first use. |
 | `--from-stdin` | One of `--template` / `--from-stdin` | Read the workflow definition from stdin, strict-compile it into the session directory, and start the session. **Mutually exclusive** with `--template`. **Rejects** `--allow-legacy-gates` (the inline path is strict-only). Does not support `--parent`. |
-| `--parent <parent-name>` | No | Link this workflow as a child of an existing parent workflow. Fails if the parent doesn't exist. Not available with `--from-stdin`. |
+| `--parent <parent-name>` | No | Link this workflow as a child of an existing parent workflow. Fails if the parent doesn't exist. Not available with `--from-stdin`. koto first registers the child in the parent's log, under the parent's lock and with the new session's id, and only then creates the child; when that write fails (the parent is busy past a short wait, or can't be written) the command fails, says the child was not created, and creates nothing. The child is registered as a child outside any batch, so it never takes a batch task's slot. `koto session start --parent` registers the same way. |
 | `--var KEY=VALUE` | No | Set a template variable. Repeatable. Required variables must be supplied; unknown keys are rejected. VALUE is checked against an allowlist (see Notes). |
 | `--execution-dir <path>` | No | Bind the session's execution anchor to this directory instead of the one `koto init` ran in. Canonicalized at init time; a path that doesn't resolve is an error. |
 | `--vars-file <file>` | No | Read variables from a JSON list of `["KEY", "VALUE"]` string pairs (regular file, not a symlink, at most 64 KiB). A repeated key is refused as `duplicate_var`. Variables are validated before the name is looked up. Can't be combined with `--var`; a bad file is `invalid_vars_file`. |
@@ -194,11 +194,14 @@ existing batch aggregate:
 |---|---|
 | `results_in` | `true` once every non-skipped child's result is available to read. |
 | `converge_blocked` | `true` while the batch is terminal-complete but at least one non-skipped child's result is still missing. This is the converge-specific block — distinct from "children still running". |
-| `outstanding` | Array naming the children still missing a result, by their fan-out identity (`<parent>.<task>`). Empty once `results_in` is `true`. |
+| `outstanding` | Array naming the children still missing a result, by the names the parent registered them under: `<parent>.<task>`, or `<parent>.<task>-<N>` when that name was held or after a rewind. Empty once `results_in` is `true`. |
 
 The `children-complete` blocking condition is in the `temporal` (retry-later)
 category: re-tick `koto next <parent>` after the named `outstanding` children
-finish. A `skipped` child never appears in `outstanding` — it carries a
+finish. A child's terminal tick writes only its own log; the parent collects each
+finished child's result on its own advance, so it is that re-tick that lands it.
+A child entry may add `child_missing`, `result_lost` or `unreadable`; see
+error-handling.md, "A missing, lost or unreadable batch child". A `skipped` child never appears in `outstanding` — it carries a
 synthesized skipped-status default result and does not hold the gate.
 
 **Cleared: results inline, no child log opened.** When the last result lands,
@@ -297,16 +300,16 @@ koto rewind <name>
 
 Rolls back the workflow to the previous state by appending a `Rewound` event. Non-destructive — the event log is preserved.
 
-**Batch parent behavior:** When rewinding past a state with a `materialize_children` hook, the rewind relocates all spawned children to a superseded branch. Children are renamed from `<parent>.<task>` to `<parent>~N.<task>` (where N is the epoch counter), freeing the names for a fresh batch submission. Superseded children remain fully queryable via standard commands (`koto status <parent>~N.<task>`, `koto workflows --children <parent>~N`).
+**Batch parent behavior:** A rewind renames no child. Out of a state with `materialize_children` it opens a new epoch; out of any other state the epoch, its children and their collected results stay current. In a new epoch, the earlier epoch's children stay at their names (`<parent>.<task>`), registered in the epoch they ran in, and the next batch submission spawns each task's new child at the first free name (`<parent>.<task>-2`, then `-3` after a second rewind). The gate and `koto workflows --children <parent>` read only the current epoch's children; `koto workflows --children <parent> --epoch <N>` lists an earlier epoch's.
 
 **Success output:**
 ```json
-{"name": "my-workflow", "state": "previous_state_name", "superseded_branch": "my-workflow~1", "children_relocated": 3}
+{"name": "my-workflow", "state": "previous_state_name", "children": [], "epoch": 1}
 ```
 
-The `superseded_branch` and `children_relocated` fields appear only when a batch rewind occurs. For non-batch rewinds they are null/0.
+`epoch` is the workflow's epoch after the rewind: the number of its rewinds that left a state with `materialize_children`, so 0 for a workflow with no batch. `children` lists the sessions linked to the workflow, an earlier epoch's included, since nothing moved them.
 
-**After batch rewind:** `koto status <parent>` includes a `superseded_branches` array listing all prior branch names. Use `koto workflows --children <parent>~N` to inspect children from any prior attempt.
+**Older rewinds:** an older koto renamed a batch parent's children to `<parent>~N.<task>` and reported `superseded_branch` and `children_relocated`. `koto status <parent>` still lists any such branches under `superseded_branches`, and `koto workflows --children <parent>~N` still reads them.
 
 **Error cases:**
 - Exit 1: already at the initial state (cannot rewind further)
@@ -316,7 +319,7 @@ The `superseded_branch` and `children_relocated` fields appear only when a batch
 ## koto workflows
 
 ```
-koto workflows [--roots] [--children <name>] [--orphaned]
+koto workflows [--roots] [--children <name> [--epoch <N>]] [--orphaned]
 ```
 
 Lists active workflows in the current directory as a JSON array.
@@ -325,6 +328,7 @@ Lists active workflows in the current directory as a JSON array.
 |---|---|
 | `--roots` | Show only workflows with no parent (top-level workflows) |
 | `--children <name>` | Show only children of the named parent workflow |
+| `--epoch <N>` | With `--children`, list the children the parent registered in epoch `N` (0 before its first rewind out of a batching state) instead of the current epoch. Refused for a parent that registers no children |
 | `--orphaned` | Show only workflows whose parent no longer exists |
 
 Flags are mutually exclusive. When none are provided, all workflows are listed.
@@ -1035,6 +1039,8 @@ A session holding something an open question depends on is refused before anythi
 So is a session holding the only copy of a removed child's undecided question or need: the same code, with `orphaned_copies` listing each `{"identity", "kind": "question" | "need", "child"}`, and `copies_unreadable` naming copies that couldn't be read. Don't force it as a first resort, since no other record of the item is left: run `koto decisions inherit <identity> --in <name>` to take it over (the session then holds it as its own open item) or `koto decisions dismiss <identity> --in <name> --disposition <obsolete|duplicate|answered_elsewhere|invalid> --reason <text>` to close it, then clean up again. After an inherit, close the inherited item before the session can be removed. A session moved aside to `<name>_r<N>` by `--replace-terminal` can settle the item itself once the child is gone. If the refusal says another session also holds a copy, run the command with `--in` naming that one: its decision releases this session too, for as long as that session exists. A refusal that the child is still running is the one case for `--owner-ended`, and only when you know the owner ended the child's run; a refusal that the bucket or the child's log can't be read isn't lifted by the flag, so try again once the bucket answers. `--force` removes the session and adds the same fields to the output, with a stderr warning.
 
 So is a session that still owes its parent a copy of one of its decisions: the same code, with `owed_copies` listing the decisions' identities, `copies_unchecked: true` when its copies were never checked or one was refused by the session it was sent to, and `ensure_command`, the `koto session ensure <path>` that delivers them. Run that command and clean up again. If it exits 1 saying a copy isn't accepted, the parent still has no usable record of that decision: report the reason it prints rather than forcing. `--force` removes the session with the copies undelivered.
+
+**A finished child the parent hasn't collected.** When the named session is a finished child its parent registered and hasn't collected yet, cleanup first appends that child's `child_completed` to the parent's log, under the parent's lock, the same record the parent's own advance would write, and then removes the child, so the parent's gate still reports its result. A running child, one the parent already collected, and a session no parent registered are removed as before, with nothing written to any parent. When the parent can't be written, the child is still removed and the command exits 0 with a warning on stderr naming the parent; the parent's gate then reports that child with `child_missing: true` and `result_lost: true`.
 
 A pinned session is refused: exit 2, code `pinned` (or `pin_unreadable`), naming the pin's reason, setter and time, and nothing is removed. Unpin it first with `koto session unpin <name>`, and only when the pin's reason says the record can go. A migrated source is the exception: its moved copy holds the pin, so cleanup removes the source and unpin refuses it. If an older release ran the import, check that the moved copy is pinned before removing the source. Under the cloud backend a bucket that can't be checked for a pin refuses with exit 3, code `bucket_unchecked`. `koto cancel --cleanup` refuses the same way, before it cancels.
 
