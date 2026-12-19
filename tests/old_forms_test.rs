@@ -97,6 +97,17 @@ fn a_command_with_no_old_form_writes_nothing() {
     assert!(!home.root().join("_old_forms.jsonl").exists());
 }
 
+/// The deprecated alias is recorded, refused runs included, so what still
+/// runs it can be found before it's removed.
+#[test]
+fn a_session_rebind_is_recorded() {
+    let home = Home::new();
+    home.koto(&["session", "rebind", "no-such-session"]);
+    let lines = home.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["forms"], serde_json::json!(["session rebind"]));
+}
+
 #[test]
 fn a_script_run_and_an_agent_run_are_each_recorded_with_what_ran_them() {
     let home = Home::new();
