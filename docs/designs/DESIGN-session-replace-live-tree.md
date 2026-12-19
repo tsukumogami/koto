@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   `koto session replace`, as designed for a session that stands alone,
   refuses any session with a running child, a parent, an open request leg,
@@ -14,6 +14,34 @@ problem: |
   that never finishes (both reproduced on 0.57.2). koto needs replace to
   carry every live tie to the new session, with no result and no answer
   lost, on one host and, where it can be made safe, between two.
+decision: |
+  With the name kept, every tie another session records by name (children,
+  waiters, dispatched sessions, a bound leg, questions to the session)
+  moves to the successor the moment the seal lands, and the package copies
+  the ties the source records itself before the seal. Readers keyed by an
+  old id resolve it through the successor's absorbed list, confirmed at the
+  tombstone's seal; a parent accepts a replaced child that way and
+  re-registers it in its own log. The successor moves to the replacing
+  caller's anchor, and its absorbed entry records the old anchor, the
+  replacer and the lane of runs whose questions it now carries, so answers
+  are stamped with the absorbed id that vouches for them. A holder fence
+  refuses writes from an anchor that used to drive the session. The sealed
+  source is a tombstone judged alone, its pin goes inert, and an unheld
+  successor gets an idle clock. Catch-up rounds let a busy session seal.
+  `--as`, `--from` and other hosts refuse, by name, the ties they can't
+  carry, including a parent with a running child replaced from another host.
+rationale: |
+  koto already keys nearly every inbound tie by name, so keeping the name
+  moves them without writing into any other session, and the seal stays the
+  one commit point. Recording standing once, in the absorbed entry the seal
+  vouches for, is what keeps answers counting across repeated replaces;
+  koto#1023's history shows read-time judging drifts. Re-pointing peers'
+  records, forwarding writes through the sealed source, keeping the anchor
+  fixed, and a driver epoch or token were each weighed and rejected: they
+  write other sessions' records, add a second commit, sort two holders by
+  name, or refuse every person and script. Refusing what can't move between
+  hosts writes nothing and loses no result, and the bucket has no liveness
+  record that would make moving it safe.
 upstream: docs/briefs/BRIEF-session-replace-live-tree.md
 ---
 
@@ -21,7 +49,7 @@ upstream: docs/briefs/BRIEF-session-replace-live-tree.md
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
