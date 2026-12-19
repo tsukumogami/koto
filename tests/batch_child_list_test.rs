@@ -1167,6 +1167,30 @@ fn tasks_whose_names_collide_after_the_search_each_get_their_own_child() {
     );
 }
 
+/// On a fresh parent, with `parent.task-b` held by a lookalike, the first
+/// tick spawns `parent.task-b-2` and reports no orphan: the orphan list is
+/// read from the registrations this tick wrote, not from the log as it was
+/// before them, which had none and fell back to listing the store.
+#[test]
+fn a_suffixed_child_is_not_an_orphan_on_the_tick_that_spawns_it() {
+    let tmp = TempDir::new().unwrap();
+    init_parent(tmp.path());
+    let (ok, stderr) = init_child(tmp.path(), "parent.task-b", None);
+    assert!(ok, "lookalike init failed: {}", stderr);
+
+    let json = submit_tasks(tmp.path(), &["task-a", "task-b"]);
+    let regs = registrations(tmp.path());
+    assert_eq!(regs["task-b"].0, "parent.task-b-2");
+    let orphans = json["scheduler"]["feedback"]["orphan_candidates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no orphan_candidates: {}", json));
+    assert!(
+        orphans.is_empty(),
+        "a child spawned this tick is reported as an orphan: {}",
+        json
+    );
+}
+
 /// `koto init <child> --parent <p>` leaves one registration in the parent's
 /// log, naming the child and the id its header carries.
 #[test]
