@@ -249,6 +249,8 @@ nextest reads `.config/nextest.toml` at the workspace root. The file defines:
   never killed into a pass or fail by the runner;
 - `[profile.ci.junit]` writing `junit.xml`, which the job uploads as an
   artifact so the executed test names can be diffed against the baseline (R5);
+  since Decision 2's revision each partition uploads its own, `junit-<i>`, and
+  the run's test names are their union;
 - `[test-groups]`, empty at first. A test is added to a group with
   `max-threads = 1` only when it fails under parallel runs or inspection shows
   it writes a shared fixed location, and each `[[profile.default.overrides]]`

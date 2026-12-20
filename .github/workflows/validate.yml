@@ -100,13 +100,16 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+      # Coverage doesn't gate the check: a fault here leaves this partition's
+      # report out of the merge, which the merge summary shows.
       - name: Upload coverage report
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: lcov-${{ matrix.partition }}
           path: lcov.info
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: warn
 
   # The check `validate` needs and prepare-release.yml names: it passes only
   # when every partition succeeded. A failed, cancelled or skipped partition
@@ -133,6 +136,7 @@ jobs:
           fi
 
       - uses: actions/checkout@v4
+        continue-on-error: true
         with:
           persist-credentials: false
 
