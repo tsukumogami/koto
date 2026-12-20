@@ -569,10 +569,28 @@ read or put, the copy stays owed and its retry puts every hop again, create-only
 written before the start-copy lists, so either the re-check sees the marker or the listing sees the
 copy. `koto session needed` keeps the predecessor's path while the predecessor holds the owed record
 and the successor it names has no completion marker, whatever the successor's owed signal says and
-whether or not the successor exists yet; the record is read locally, else from the bucket once the
-predecessor's log shows the fence. A predecessor with no record (one superseded by an older koto)
-is kept while the successor holds the owed signal without its completion marker, and a plain
-`--continues`, with neither, clears as before. A host that never pulled the successor still asks:
+whether or not the successor exists yet; the record is read locally, else from the bucket. A
+predecessor with no record (one superseded by an older koto) is kept while the successor holds the
+owed signal without its completion marker, and a plain `--continues`, with neither, clears as
+before. A predecessor whose log holds a supersede fence with neither the record nor the marker is
+undecided, and the line names the same `koto init <S> --continues <P> --supersede` to run again:
+that is a run stopped between the fence and the record (a crash, or its `persistence_error`
+refusal of a record it couldn't write), whose copies are owed with nothing else to say so. A koto
+from before the marker leaves a fence with neither too, and the two can't be told apart, so that
+predecessor reads undecided as well rather than being released while a run may still owe its
+copies. A fence a replace wrote, and no fence, clear.
+
+Under the cloud backend this host's copy of the predecessor can predate its fence: the fence, the
+record and the marker went into the bucket from the host that ran `init --supersede`. So `needed`
+asks the bucket for the owed record of every session under the path whose log here shows no
+fence, not only of fenced ones: one listing of the record's exact key per session, a GET only of a
+record the listing shows, all of them together inside the call's shared read limit. A session the
+bucket couldn't answer for is undecided, answered only once nothing else, the open copies
+included, keeps the path or is undecided. Such a host still doesn't see a fence with no record
+behind it, nor an older koto's marker with no record: only the bucket's copy of the predecessor's
+log shows the first, and reading every session's log costs far more than the one listing.
+
+A host that never pulled the successor still asks:
 under the cloud backend it finds the successor's prefix from its `continued-by` back-reference
 beside the predecessor (the one pointer whose body names the session id the record or marker
 records) and reads the completion marker, and with no record the owed signal, there, inside the
@@ -1289,6 +1307,9 @@ already written stay as the record.
   `koto init --supersede` is run again elsewhere or the predecessor is forced out. And a crash after
   the owed record and before the successor exists keeps the predecessor until `koto init
   --supersede` is run again, which creates the successor and finishes the copy.
+- A predecessor fenced with neither the owed record nor the marker reads undecided until the same
+  `koto init --supersede` is run again. A predecessor an older koto fenced before the marker
+  existed looks the same and stays undecided until it is forced out.
 - Every keeper site must call the new orphaned-copy function, or one removal path will release a
   holder the others keep.
 - Records written before the feature by a session that's already removed are gone, and a forced
