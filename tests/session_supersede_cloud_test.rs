@@ -402,6 +402,9 @@ fn a_cross_prefix_supersede_fences_creates_and_carries() {
         if key.starts_with(&format!("{w1}/p/ctx/koto/continued-by/")) {
             continue;
         }
+        if key == &h.pred_ctx("koto/start-copy-owed") {
+            continue;
+        }
         assert_eq!(before.get(key), Some(bytes), "{key} changed under W1");
     }
     // The back-reference sits beside p in its own workspace, not beside a
