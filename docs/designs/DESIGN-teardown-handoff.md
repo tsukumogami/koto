@@ -517,13 +517,26 @@ Key assumptions:
 
 #### Chosen: Start-copy at init with an owed mark, a writer re-check for late copies, one shared orphan-copy keeper, carry-up at stop points
 
-*Start-copy.* A new step in `init_supersede::run`, after the fence and the create, first records
-the copy as owed: it writes the owed signal `koto/children-start-owed/<P-session-id>` in the
-successor (write-once, never removed, superseded by the completion marker), then the owed mark
-`<koto root>/fleet/owed-start-copy/<S>` on this host. The mark is what the successor's tick and
-`koto session ensure` act on, so if the copy then doesn't finish and the mark couldn't be written,
-whether or not the signal was, init refuses `start_copy_unrecorded` (exit 1) rather than report
-the copy owed with nothing to finish it; running the same command again finishes it.
+*Start-copy.* `init_supersede::run` first writes the owed record `koto/start-copy-owed` in the
+predecessor, naming the successor by name and session id, after the fence and before the
+`superseded-by` marker (write-once, never removed, superseded by the completion marker; under the
+cloud backend it's PUT beside the predecessor's state object with `If-None-Match: *`, as the marker
+is). The order rule: the owed record lands no later than the marker, so nothing can see the
+predecessor superseded without also seeing that its copies are owed. A record that can't be written
+refuses `persistence_error` (exit 3) before the marker and the create, and a re-run writes it. A
+re-run over a marker with no record beside it (a run stopped between the two, or made by a koto
+that wrote no record) writes the record unless the successor already holds the completion marker.
+The record is its own key rather than a field of the marker because koto 0.58 and 0.59 parse the
+marker with `deny_unknown_fields`: an added field would make every older reader treat the
+predecessor as unreadable.
+
+A new step after the create then queues the copy: it writes the owed signal
+`koto/children-start-owed/<P-session-id>` in the successor (write-once, never removed, superseded
+by the completion marker), then the owed mark `<koto root>/fleet/owed-start-copy/<S>` on this host.
+The mark is what the successor's tick and `koto session ensure` act on, so if the copy then doesn't
+finish and the mark couldn't be written, whether or not the signal was, init refuses
+`start_copy_unrecorded` (exit 1) rather than report the copy owed with nothing to finish it;
+running the same command again finishes it.
 
 The successor then waits, owed, with nothing listed and no completion marker, while its
 predecessor P still owes its own start-copy: P holds an owed signal with no completion marker
@@ -554,14 +567,20 @@ successor may itself be fenced already, so the re-check walks on hop by hop, one
 until a run with no marker, at most `MAX_SUPERSEDE_HOPS` hops; past that bound, or on any failed
 read or put, the copy stays owed and its retry puts every hop again, create-only. The fence is
 written before the start-copy lists, so either the re-check sees the marker or the listing sees the
-copy. `koto session needed` keeps the predecessor's path while the successor holds the owed signal
-without its completion marker. A host that never pulled the successor still asks: under the cloud
-backend it finds the successor's prefix from its `continued-by` back-reference beside the
-predecessor (the one pointer whose body names the session id the marker records) and reads the
-completion marker and the owed signal there, inside the call's bucket read limit. A missing,
-ambiguous or unreadable back-reference leaves the answer undecided, never clear, so a predecessor
-whose copy is still owed isn't released just because this host doesn't hold its successor. Under
-the local backend an unheld successor still clears: a local store can't hold copies made elsewhere.
+copy. `koto session needed` keeps the predecessor's path while the predecessor holds the owed record
+and the successor it names has no completion marker, whatever the successor's owed signal says and
+whether or not the successor exists yet; the record is read locally, else from the bucket once the
+predecessor's log shows the fence. A predecessor with no record (one superseded by an older koto)
+is kept while the successor holds the owed signal without its completion marker, and a plain
+`--continues`, with neither, clears as before. A host that never pulled the successor still asks:
+under the cloud backend it finds the successor's prefix from its `continued-by` back-reference
+beside the predecessor (the one pointer whose body names the session id the record or marker
+records) and reads the completion marker, and with no record the owed signal, there, inside the
+call's bucket read limit. An ambiguous or unreadable back-reference leaves the answer undecided,
+never clear. A missing one keeps the path when the record is there, since the create writes the
+back-reference and the successor may not exist yet, and is undecided when it isn't. Under the
+local backend an unheld successor keeps the path only on the record: a local store can't hold
+copies made elsewhere, but with the record the copy hasn't been seen to land.
 
 *Orphan keeper.* The facts walk stops at `koto/children/` and records a `holds_child_copies` flag.
 One function, `decisions::children::orphaned_open(holder)`, read only when the flag is set and
@@ -726,8 +745,9 @@ whose successor exists counts as ended, so `live_successor` fires for a fenced r
 parent's local `ctx/` under the local backend instead of returning `PointerWrite::NoBucket`.
 
 **The check.** `src/session/needed.rs` gains the item rule and the start-copy completion check,
-which keeps a predecessor while its successor holds the owed signal without the completion marker,
-reading a successor this host doesn't hold from the bucket at the prefix its back-reference names.
+which keeps a predecessor while it holds the owed record, or its successor the owed signal, without
+the successor's completion marker, reading a successor this host doesn't hold from the bucket at
+the prefix its back-reference names.
 `src/session/path_index.rs` gains the `waits` row, written best-effort when a raise names a session
 recipient.
 
@@ -738,8 +758,8 @@ redirects, carry-up, the start-copy retry, and `on_unreached`.
 `moot`'s `src/cli/decisions_lifecycle.rs`. The reader crate's `resolve` gains the late-entry rule, and
 `lifecycle_rule` reads the owner chain from a copy when the raiser is gone (both in
 `koto-session-reader/src/decisions/questions.rs`).
-`koto-session-reader/src/decisions/mod.rs` adds `koto/children/`, `koto/child-links/` and `koto/adopted/` to
-`is_write_once_key`. koto and the reader crate release together, so this ships in one version.
+`koto-session-reader/src/decisions/mod.rs` adds `koto/children/`, `koto/child-links/`, `koto/adopted/`
+and `koto/start-copy-owed` to `is_write_once_key`. koto and the reader crate release together, so this ships in one version.
 
 **Retention.** `src/session/hierarchy/facts.rs` stops the facts walk at `koto/children/` and records
 `holds_child_copies`. `src/session/hierarchy/judge.rs` gains two `Keeper` fields: the orphaned-copy
@@ -759,8 +779,8 @@ in `src/cli/mod.rs` carries once before it reads the holds, so an entry still ow
 cleanup through the carry-pending keeper, and `--force` removes the session and names each entry
 it couldn't carry. A pin still refuses `--force`, in `handle_cleanup`.
 
-**The start-copy.** `src/cli/init_supersede.rs` gains the start-copy step in `run`, after the fence
-and the create. The `--continues` flag itself is declared on `Command::Init` in `src/cli/mod.rs`,
+**The start-copy.** `src/cli/init_supersede.rs` gains the owed record's write in `run`, after the
+fence and before the marker, and the start-copy step, after the create. The `--continues` flag itself is declared on `Command::Init` in `src/cli/mod.rs`,
 where it requires `--supersede`. It doesn't change.
 
 **CLI files that change.**
@@ -790,6 +810,7 @@ where it requires `--supersede`. It doesn't change.
 | `koto/child-links/<C-prefix>/<C>/<session-id>` | a delivery link, with the children pointer's body | koto, for the child |
 | `koto/children/<P-prefix>/<P>/<P-session-id>/carried/<D-session-id>/<record-id>` | a carried envelope | koto, for the parent being torn down |
 | `koto/children/<pred-prefix>/<pred>/<pred-session-id>/carried/<D-session-id>/<record-id>` | a successor's start-copy, as an envelope whose `via` names the predecessor | the successor, in itself |
+| `koto/start-copy-owed` | start-copy owed record naming the successor by name and session id, written after the fence and before `koto/superseded-by`; write-once and never removed; the successor's completion marker supersedes it | `init --supersede`, in the predecessor |
 | `koto/children-start-owed/<P-session-id>` | start-copy owed signal, write-once and never removed; the completion marker supersedes it | the successor, in itself |
 | `koto/children-start-complete/<P-session-id>` | start-copy completion marker | the successor, in itself |
 | `koto/children-carried` | carry-up high-water mark: target, its session id and entry count; a same-name replacement of the target matches no mark | the holder, in itself |
@@ -894,8 +915,9 @@ one `moot` with the disposition and reason. Each re-judges the original afterwar
 cross-session race withdraws its own new item. The next `needed` reads the moot in the responsible
 session's aimed area and counts the item closed.
 
-**At a successor start.** `koto init <S> --continues <P> --supersede` fences P and writes its
-`superseded-by` marker, creates S, and then runs the start-copy. It writes the owed signal
+**At a successor start.** `koto init <S> --continues <P> --supersede` fences P, writes its owed
+record `koto/start-copy-owed` and then its `superseded-by` marker (the owed record lands no later
+than the marker), creates S, and then runs the start-copy. It writes the owed signal
 `koto/children-start-owed/<P-session-id>` in S, then the owed mark `fleet/owed-start-copy/<S>`; if
 the mark can't be written and the copy doesn't finish, it refuses `start_copy_unrecorded` so the
 same command is run again. S waits while P holds an owed signal with no completion marker or P's mark is
@@ -903,8 +925,9 @@ on this host. Then it lists P's position area alone, which holds the whole line 
 done, writes each accepted entry create-only into S nested under P's name, writes
 `koto/children-start-complete/<P-session-id>`, and clears the mark. A copy a worker writes for P
 after the fence goes to S, either because `live_owner` now treats P as ended or because the writer's
-re-check saw the marker and followed the line hop by hop. While S's owed signal has no completion
-marker beside it, `needed` keeps P's path. An unfinished start-copy is retried on S's next tick and
+re-check saw the marker and followed the line hop by hop. While P's owed record (or, for a P an
+older koto superseded, S's owed signal) has no completion marker in S answering it, `needed` keeps
+P's path, also while S doesn't exist yet. An unfinished start-copy is retried on S's next tick and
 by `koto session ensure`, which finishes a line oldest first. When a middle run of the line was made
 by a koto that had no start-copy, entries still held in runs before it aren't copied (the known gap
 under "Start-copy" in the chosen approach).
@@ -1086,11 +1109,12 @@ Proves:
 
 ### Phase 9: Successor start-copy and late copies
 
-This phase adds the start-copy in `init_supersede::run` with its owed signal, owed mark,
-completion marker, the wait on an unfinished predecessor and the tick retry. It also adds the
-fenced-run rule in `live_owner`, the hop-by-hop fence re-check in `put_copy`, ensure's oldest-first
-rounds, and `needed` keeping a predecessor while its successor's owed signal has no completion
-marker. It depends on phases 2 and 7.
+This phase adds the start-copy in `init_supersede::run` with the predecessor's owed record (written
+before the marker), its owed signal, owed mark, completion marker, the wait on an unfinished
+predecessor and the tick retry. It also adds the fenced-run rule in `live_owner`, the hop-by-hop
+fence re-check in `put_copy`, ensure's oldest-first rounds, and `needed` keeping a predecessor while
+its owed record, or its successor's owed signal, has no completion marker. It depends on phases 2
+and 7.
 
 Proves:
 - A `-s3` coordinator lists copies written into `-s1` and `-s2`.
@@ -1260,6 +1284,11 @@ already written stay as the record.
   made by a koto that had no start-copy recorded nothing, so its successor lists only that run's
   area, and entries still in an earlier run's area aren't copied. Only a line that crossed a koto
   version without the start-copy is affected.
+- Two cases keep a predecessor until a person acts. If the host holding a successor's owed mark is
+  gone, nothing retries that start-copy, and the predecessor stays kept until the same
+  `koto init --supersede` is run again elsewhere or the predecessor is forced out. And a crash after
+  the owed record and before the successor exists keeps the predecessor until `koto init
+  --supersede` is run again, which creates the successor and finishes the copy.
 - Every keeper site must call the new orphaned-copy function, or one removal path will release a
   holder the others keep.
 - Records written before the feature by a session that's already removed are gone, and a forced
