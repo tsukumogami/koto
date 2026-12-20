@@ -1360,7 +1360,7 @@ A stale anchor is a report and nothing more: koto never closes an observed ancho
 koto session chain <name> [--json]
 ```
 
-Prints the succession chain `<name>` belongs to, oldest first, from any member: backward through continues links, forward through supersede markers and fences, else through the pointer a `--continues` successor leaves beside its predecessor under the local backend (`ctx/koto/continued-by/<prefix>/<successor>`, verified by id). Read-only; it reads only the chain's own members in the local sessions directory, and the store's `.continued-by-since` stamp once. `--json` prints `{"v", "store", "stretches"}`, each stretch with `complete`, `stop` and `members` (`name`, `session_id`, `joined_by`, `newest`). `stop` is `broken_hop` (also two successor pointers, or one that doesn't verify), `hop_cap`, `request_budget` (the read's object or byte limit) or `pointers_predate_record`: the newest member was created before the store's stamp, or there is none, so a successor may be missing and the newest member is the newest one the records show. Exits 0 for every printed chain, 2 for a bad name, 3 when the session can't be read, 4 when it doesn't exist. `koto session chain` is an old form, due to be removed once nothing runs it.
+Prints the succession chain `<name>` belongs to, oldest first, from any member: backward through continues links, forward through supersede markers and fences, else through the pointer a `--continues` successor leaves beside its predecessor under the local backend (`ctx/koto/continued-by/<prefix>/<successor>`, verified by id). Read-only; it reads only the chain's own members in the local sessions directory, and the store's `.continued-by-since` stamp once. `--json` prints `{"v", "store", "stretches"}`, each stretch with `complete`, `stop` and `members` (`name`, `session_id`, `joined_by`, `newest`; a member a `koto session replace` absorbed also has `held_by`, when an anchor held it, and its `from` and `until` times). `stop` is `broken_hop` (also two successor pointers, or one that doesn't verify), `hop_cap`, `request_budget` (the read's object or byte limit) or `pointers_predate_record`: the newest member was created before the store's stamp, or there is none, so a successor may be missing and the newest member is the newest one the records show. Exits 0 for every printed chain, 2 for a bad name, 3 when the session can't be read, 4 when it doesn't exist. `koto session chain` is an old form, due to be removed once nothing runs it.
 
 ---
 
@@ -1419,6 +1419,24 @@ Lists the workflows an agent session ran: the ones its anchor `anchor-<id>` and 
 Without `--json`: one tab-separated line per workflow (name, state, `3/5`, `3` or `?`, and `current`, `past` or `removed`), then `incomplete: <stop>`.
 
 Exits 0 when it printed (an empty list included), 2 for a missing or malformed id or bad usage, 3 when the store or an anchor can't be read, and 4 when no anchor was opened for the id. Unlike `koto session origin`, every refusal prints nothing on stdout and a JSON object on stderr: `{"error", "command": "session workflows"}`, plus `"unknown": ["<id>"]` on exit 4.
+
+---
+
+## koto session replace
+
+```
+koto session replace <name> [--as <new>] [--restart [--template <path>]] [--expect-state <state>] [--execution-dir <dir>] [--wait <secs>]
+```
+
+Replaces `<name>` with a successor that keeps the name (or takes `<new>` with `--as`) and a new session id. The successor carries the context keys (each checked against its last add; a cleared key isn't carried), the decisions, and copies of entries other sessions recorded aimed at the session, under `ctx/koto/copies/`. Without `--restart` its log continues the old events, so `koto next <name>` resumes at the same state; with `--restart` it starts at the template's first state (or `--template`'s) and the old log and template are kept under `archive/<old id>/`. The old session is sealed and moved to `<name>_r<k>`: its writes refuse with `session_superseded` naming the successor, and its reads still work. The header's `absorbed` list keeps every earlier id, so `koto session chain` and the decision verbs read them with the earlier sessions gone.
+
+The session must stand alone: a running child, a parent, an open request leg, an open question, a wait or a background run each refuse, all together, as `replace_not_alone` with `ties`. stdout on success:
+
+```json
+{"replaced":true,"successor":{"name":"n","id":"...","place":{"prefix":"local","name":"n"}},"source":{"name":"n","id":"...","sealed_at":"n_r1"},"restart":false,"template":"unchanged","resumed":false,"swept":0}
+```
+
+`resumed: true` means the run finished an earlier replace that was killed after its seal; `winner` (`{name, id}`) means another replace already finished from the same point and this one wrote nothing. stderr shows `koto session replace: <stage> <n>/7` per stage and a final `successor` line. Refusals print `{"error":{"code","message","sealed","stage",...},"command":"session replace"}`; the codes are in [error handling](error-handling.md#koto-session-replace-refusals). Local backend only in this build: the cloud backend, `--from` and `--trust-template` refuse `replace_unsupported`.
 
 ---
 
