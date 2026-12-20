@@ -197,8 +197,9 @@ the open after it tries again. `koto session link` writing that link repairs it
 the same way. The `origin_unrecorded` event only explains a missing link: once
 the link is there, the anchor reads `dispatched` and no further event is
 written. Until then the decision lists place the anchor under the dispatcher
-its creating event names, as routing and the cloud walk already do (see the
-decision record design), while this verb keeps reading `unrecorded`. The hook stops
+its creating event names, where routing and the cloud walk already place it
+for every event koto writes (see the decision record design), while this verb
+keeps reading `unrecorded`. The hook stops
 discarding inherited values that miss its own anchor pattern and passes any
 non-empty value through, so koto, not the hook, decides what is malformed.
 

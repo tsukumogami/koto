@@ -906,7 +906,9 @@ dispatcher its creating event names, read in the same pass over its log (koto#11
 was first written before koto kept a dispatcher record in the anchor's own log; once that record
 existed, routing and the cloud walk took the dispatcher from it while this walk still went by the
 link, so an anchor that lost its link dropped out of every list above it while its questions
-were still routed up the tree. The walk now agrees with that record: a dispatcher changed since
+were still routed up the tree. The walk now reads the dispatcher from the anchor's log the way
+the origin read does, which agrees with that record for every event koto writes (they differ only
+for a hand-written legacy event whose dispatcher isn't a valid name): a dispatcher changed since
 (`continues`, `correction`, `adopted`) wins, and an anchor whose open refused its dispatcher
 (malformed, or naming itself) names none and stands nowhere. The name is the same unchecked
 claim a link would carry. Inverting that gives each name's

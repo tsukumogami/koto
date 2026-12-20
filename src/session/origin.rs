@@ -279,9 +279,13 @@ fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result
 /// name, read directly so a held session that also has its own
 /// dispatched-by link is below both. An anchor whose dispatched-by link is
 /// missing stands below the dispatcher its creating event names
-/// ([`AnchorRead::unlinked`]), the one its dispatcher record names
-/// (`fleet::current`), so these lists agree with routing and with the cloud
-/// walk while `koto session origin` still reads `unrecorded`. A session
+/// ([`AnchorRead::unlinked`]), as the origin read takes it from the
+/// anchor's log; a dispatcher changed since reads `dispatched` and wins.
+/// For every event koto writes that is the dispatcher routing and the cloud
+/// walk take from the dispatcher record (`fleet::current`), so these lists
+/// agree with them while `koto session origin` still reads `unrecorded`;
+/// the two differ only for a hand-written legacy event whose dispatcher
+/// isn't a valid name. A session
 /// whose origin can't be read, or reads `none` or `unrecorded` for any other
 /// reason with no holding anchor, has nothing above it. Names are the ones
 /// the links and events carry, so a session recreated under a dispatcher's
