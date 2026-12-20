@@ -738,3 +738,108 @@ fn live_owner_still_skips_a_broken_successor() {
     assert_eq!(owner(&f, "worker"), Ok(p("next")));
     assert!(responsible(&f, "worker").is_err());
 }
+
+// ===== A run handed over by `koto init --supersede` =====
+
+/// A workflow no anchor holds, dispatched by `dispatcher`, with the session
+/// id `sid-<name>` and, when `to` is given, a supersede marker naming the
+/// successor `to` with the id `to_sid`.
+fn run(f: &mut Fake, name: &str, dispatcher: Option<&str>, to: Option<(&str, &str)>) {
+    f.seen.insert(
+        p(name),
+        Seen {
+            kind: SessionKind::Ordinary,
+            dispatched_by: dispatcher.map(p).into_iter().collect(),
+            session_id: format!("sid-{name}"),
+            handed_to: to.map(|(n, id)| Successor {
+                name: n.to_string(),
+                id: id.to_string(),
+            }),
+            ..Seen::default()
+        },
+    );
+}
+
+#[test]
+fn live_owner_passes_a_run_handed_to_an_existing_successor() {
+    let mut f = Fake::default();
+    run(&mut f, "coord", None, Some(("coord-s2", "sid-coord-s2")));
+    run(&mut f, "coord-s2", None, None);
+    f.successors.insert(p("coord"), vec![p("coord-s2")]);
+    run(&mut f, "w", Some("coord"), None);
+    assert_eq!(owner(&f, "w"), Ok(p("coord-s2")));
+}
+
+#[test]
+fn live_owner_follows_a_line_of_two_handovers() {
+    let mut f = Fake::default();
+    run(&mut f, "coord", None, Some(("coord-s2", "sid-coord-s2")));
+    run(
+        &mut f,
+        "coord-s2",
+        None,
+        Some(("coord-s3", "sid-coord-s3")),
+    );
+    run(&mut f, "coord-s3", None, None);
+    f.successors.insert(p("coord"), vec![p("coord-s2")]);
+    f.successors.insert(p("coord-s2"), vec![p("coord-s3")]);
+    run(&mut f, "w", Some("coord"), None);
+    assert_eq!(owner(&f, "w"), Ok(p("coord-s3")));
+    assert_eq!(responsible(&f, "w"), reached("coord-s3"));
+}
+
+#[test]
+fn responsible_for_goes_to_the_successor_of_a_handed_over_run() {
+    let mut f = Fake::default();
+    run(&mut f, "coord", None, Some(("coord-s2", "sid-coord-s2")));
+    run(&mut f, "coord-s2", None, None);
+    f.successors.insert(p("coord"), vec![p("coord-s2")]);
+    run(&mut f, "w", Some("coord"), None);
+    assert_eq!(responsible(&f, "w"), reached("coord-s2"));
+}
+
+#[test]
+fn live_owner_keeps_a_fenced_run_whose_successor_is_missing() {
+    let mut f = Fake::default();
+    run(&mut f, "coord", None, Some(("coord-s2", "sid-coord-s2")));
+    run(&mut f, "w", Some("coord"), None);
+    assert_eq!(owner(&f, "w"), Ok(p("coord")));
+    assert_eq!(responsible(&f, "w"), reached("coord"));
+    // Listed as continuing it but not there: still missing.
+    f.successors.insert(p("coord"), vec![p("coord-s2")]);
+    assert_eq!(owner(&f, "w"), Ok(p("coord")));
+}
+
+#[test]
+fn live_owner_keeps_a_fenced_run_whose_successor_has_another_id() {
+    let mut f = Fake::default();
+    run(&mut f, "coord", None, Some(("coord-s2", "sid-earlier")));
+    run(&mut f, "coord-s2", None, None);
+    f.successors.insert(p("coord"), vec![p("coord-s2")]);
+    run(&mut f, "w", Some("coord"), None);
+    assert_eq!(owner(&f, "w"), Ok(p("coord")));
+    assert_eq!(responsible(&f, "w"), reached("coord"));
+}
+
+#[test]
+fn live_owner_lists_no_successor_of_a_run_without_a_marker() {
+    let mut f = Fake::default();
+    run(&mut f, "coord", None, None);
+    run(&mut f, "w", Some("coord"), None);
+    assert_eq!(owner(&f, "w"), Ok(p("coord")));
+    assert!(f.successor_reads.borrow().is_empty());
+}
+
+#[test]
+fn live_owner_reports_a_successor_read_that_fails_under_a_marker() {
+    let mut f = Fake::default();
+    run(&mut f, "coord", None, Some(("coord-s2", "sid-coord-s2")));
+    run(&mut f, "coord-s2", None, None);
+    f.broken.insert(p("coord-s2"));
+    f.successors.insert(p("coord"), vec![p("coord-s2")]);
+    run(&mut f, "w", Some("coord"), None);
+    assert!(matches!(
+        owner(&f, "w"),
+        Err(RouteError::Unreadable(_))
+    ));
+}
