@@ -68,6 +68,32 @@ pub fn read(local: &LocalBackend, session: &str) -> Result<Vec<Holder>, String> 
 /// Read a regular file at `path` without following a symlink, refusing
 /// more than `max` bytes.
 pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    read_bounded_core(path, max).map_err(|e| match e {
+        Bounded::Missing(e) => format!("can't be opened as a regular file: {e}"),
+        Bounded::Refused(e) => e,
+    })
+}
+
+/// [`read_bounded`], with nothing at `path` when it is opened as its own
+/// answer, `Ok(None)`. Anything else there that isn't a readable regular
+/// file within `max` bytes, a symlink included, is still an error.
+pub(crate) fn read_bounded_if_present(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    match read_bounded_core(path, max) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(Bounded::Missing(_)) => Ok(None),
+        Err(Bounded::Refused(e)) => Err(e),
+    }
+}
+
+/// Why [`read_bounded_core`] read nothing.
+enum Bounded {
+    /// Nothing was at the path when it was opened.
+    Missing(std::io::Error),
+    /// Something was, and it isn't a readable regular file within the cap.
+    Refused(String),
+}
+
+fn read_bounded_core(path: &Path, max: u64) -> Result<Vec<u8>, Bounded> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -75,19 +101,26 @@ pub(crate) fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("can't be opened as a regular file: {e}"))?;
-    let meta = file.metadata().map_err(|e| format!("can't be read: {e}"))?;
+    let file = options.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Bounded::Missing(e)
+        } else {
+            Bounded::Refused(format!("can't be opened as a regular file: {e}"))
+        }
+    })?;
+    let refused = Bounded::Refused;
+    let meta = file
+        .metadata()
+        .map_err(|e| refused(format!("can't be read: {e}")))?;
     if !meta.is_file() {
-        return Err("isn't a regular file".to_string());
+        return Err(refused("isn't a regular file".to_string()));
     }
     let mut bytes = Vec::new();
     file.take(max + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("can't be read: {e}"))?;
+        .map_err(|e| refused(format!("can't be read: {e}")))?;
     if bytes.len() as u64 > max {
-        return Err(format!("is larger than {max} bytes"));
+        return Err(refused(format!("is larger than {max} bytes")));
     }
     Ok(bytes)
 }

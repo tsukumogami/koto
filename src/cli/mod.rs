@@ -12270,6 +12270,7 @@ fn handle_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::test_cache::TestCacheDir;
 
     #[test]
     fn a_removal_that_failed_reports_the_session_retained() {
@@ -12657,30 +12658,6 @@ mod tests {
         );
     }
 
-    /// RAII guard pointing XDG_CACHE_HOME at a temp dir for init tests.
-    struct CacheGuard {
-        _tmp: tempfile::TempDir,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl CacheGuard {
-        fn new() -> Self {
-            let tmp = tempfile::TempDir::new().expect("tmp cache");
-            let prev = std::env::var_os("XDG_CACHE_HOME");
-            std::env::set_var("XDG_CACHE_HOME", tmp.path());
-            Self { _tmp: tmp, prev }
-        }
-    }
-
-    impl Drop for CacheGuard {
-        fn drop(&mut self) {
-            match self.prev.take() {
-                Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
-                None => std::env::remove_var("XDG_CACHE_HOME"),
-            }
-        }
-    }
-
     const INTENT_TEMPLATE: &str = r#"---
 name: intent-wf
 version: "1.0"
@@ -12705,7 +12682,7 @@ Done.
 
     #[test]
     fn init_without_intent_records_default_from_description() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = LocalBackend::with_base_dir(sessions.path().to_path_buf());
 
@@ -12733,7 +12710,7 @@ Done.
 
     #[test]
     fn init_with_explicit_intent_wins_over_default() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = LocalBackend::with_base_dir(sessions.path().to_path_buf());
 
@@ -12764,7 +12741,7 @@ Done.
 
     #[test]
     fn stale_template_source_dir_clause_none_when_directory_exists() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
@@ -12794,7 +12771,7 @@ Done.
 
     #[test]
     fn stale_template_source_dir_clause_some_when_directory_missing() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
@@ -12834,7 +12811,7 @@ Done.
 
     #[test]
     fn stale_template_source_dir_clause_none_when_no_recorded_dir() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
@@ -12882,7 +12859,7 @@ Done.
         // output -- this is the AC's "verified identical between the
         // two" requirement, proven at the single shared call site both
         // paths route through.
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
