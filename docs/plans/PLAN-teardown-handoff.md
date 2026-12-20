@@ -418,7 +418,7 @@ Downstream deliverables:
 
 **Complexity**: testable
 
-**Goal**: Keep a session that holds a removed child's undecided copies, by stopping the facts walk at `koto/children/`, recording a `holds_child_copies` flag, adding one shared `orphaned_open` function that every keeper site calls, and judging a child in another prefix with one HEAD in `bucket_keepers`.
+**Goal**: Keep a session that holds a removed child's undecided copies, by stopping the facts walk at `koto/children/`, recording a `holds_child_copies` flag, adding one shared `orphaned_open` function that every keeper site calls, and judging a child in another prefix by its session id in `bucket_keepers`.
 
 **Acceptance Criteria**:
 
@@ -450,8 +450,8 @@ Every keeper site uses it:
 
 Cross-prefix judgment:
 
-- [ ] `bucket_keepers` judges a child session in another workspace prefix with one HEAD request for it before a delete, and a copy whose child exists there is not orphaned. A test with a counting bucket asserts exactly one HEAD per distinct child and none when `holds_child_copies` is false.
-- [ ] A failed HEAD (network error, not a 404) keeps the holder.
+- [ ] `bucket_keepers` judges a child session in another workspace prefix by its session id before a delete, with one listing of the names it could have and a header read per candidate, and a copy whose child exists there is not orphaned. A test with a counting bucket asserts that each distinct child is looked up once, and that nothing is asked when `holds_child_copies` is false.
+- [ ] A failed listing or header read keeps the holder.
 - [ ] Under the local backend `bucket_keepers` still makes no request.
 
 Downstream deliverables:
