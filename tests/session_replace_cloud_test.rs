@@ -1840,6 +1840,73 @@ fn a_session_left_in_staging_stays_there_once_the_successor_is_in_use() {
     }
 }
 
+/// A run stopped after this host took the successor, before its record went:
+/// the next run finishes without fetching the successor again, so what this
+/// host wrote to it and still owes the bucket stays.
+#[test]
+fn a_rerun_after_the_swap_keeps_what_this_host_still_owes_the_bucket() {
+    for (args, target) in [(&["n", "--as", "new"][..], "new"), (&["n"][..], "n")] {
+        let h = Hosts::new();
+        h.source();
+        let out = h
+            .cmd(1, &h.w1)
+            .args(["session", "replace"])
+            .args(args)
+            .env("KOTO_TEST_REPLACE_FAULT", "after-mirror")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(86), "{target}: {}", text(&out));
+        assert_eq!(h.records("n").len(), 1, "{target}");
+        h.s3.fail_writes(403);
+        let owed = h
+            .cmd(1, &h.w1)
+            .args(["context", "add", target, "owed"])
+            .write_stdin("kept")
+            .output()
+            .unwrap();
+        let here = files_under(&h.sessions(1).join(target));
+        assert!(
+            here.iter().any(|(_, b)| b == b"kept"),
+            "{target}: {}\n{here:?}",
+            text(&owed)
+        );
+        h.s3.clear_faults();
+        let v = h.replaced(args);
+        assert_eq!(v["resumed"], true, "{target}: {v:#}");
+        assert!(h.records("n").is_empty(), "{target}");
+        // The log is the one this host had. A command naming the successor
+        // may have pushed the owed write by now, which is the same outcome.
+        let log = |files: &[(String, Vec<u8>)]| {
+            let name = format!("koto-{target}.state.jsonl");
+            files
+                .iter()
+                .find(|(p, _)| *p == name)
+                .map(|(_, b)| b.clone())
+        };
+        assert_eq!(
+            log(&files_under(&h.sessions(1).join(target))),
+            log(&here),
+            "{target}"
+        );
+        assert_eq!(h.get(1, target, "owed"), "kept", "{target}");
+        let flushed = h.run(1, &h.w1, &["session", "flush", target]);
+        assert_eq!(
+            flushed.status.code(),
+            Some(0),
+            "{target}: {}",
+            text(&flushed)
+        );
+        let place = v["successor"]["place"]["prefix"].as_str().unwrap();
+        let up = h.s3.object(&format!("{place}/{target}/ctx/owed"));
+        assert_eq!(
+            up.as_deref(),
+            Some(&b"kept"[..]),
+            "{target}: {:?}",
+            h.s3.keys()
+        );
+    }
+}
+
 /// No part goes up until the record says the place was free, and the next
 /// run finishes the attempt.
 #[test]
@@ -1883,4 +1950,29 @@ fn an_as_name_with_a_moved_sessions_marker_or_a_back_reference_says_so() {
         assert!(!said.contains("no log yet"), "{left}: {said}");
         assert_eq!(h.bucket(), before, "{left}");
     }
+}
+
+/// A successor that kept its name is replaced again the same way: the next
+/// successor takes the name at a place of its own.
+#[test]
+fn a_successor_that_kept_its_name_is_replaced_again_under_it() {
+    let h = Hosts::new();
+    h.source();
+    let first = h.replaced(&["n"]);
+    h.advance(1, "n");
+    let second = h.replaced(&["n"]);
+    let place = |v: &Value| {
+        v["successor"]["place"]["prefix"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let id = second["successor"]["id"].as_str().unwrap();
+    assert_eq!(place(&second), synthetic(id), "{second:#}");
+    assert_ne!(place(&second), place(&first), "{second:#}");
+    assert_eq!(
+        second["source"]["id"], first["successor"]["id"],
+        "{second:#}"
+    );
+    assert_eq!(h.state(1, "n"), "done");
 }
