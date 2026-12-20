@@ -355,8 +355,9 @@ pub fn replace(
         }
         let last_seq = pulled.events.last().map(|e| e.seq).unwrap_or(0);
         if rec.through_seq < last_seq {
-            remove_attempt(&run, &rec);
-            swept += 1;
+            if remove_attempt(&run, &rec) {
+                swept += 1;
+            }
             continue;
         }
         if resume.is_none()
@@ -950,63 +951,69 @@ fn unsupported_conditional() -> ReplaceError {
     )
 }
 
-/// Delete an attempt that will never seal: its place, its claim, its index
-/// entry, then its record. Best effort; while its log may still be in the
-/// bucket the record stays, since nothing else leads a later run to it.
-fn remove_attempt(run: &Run<'_>, rec: &Record) {
-    let cloud = run.cloud;
-    let place = rec.place_prefix();
-    let log_key = format!("{place}{}", state_file_name(&rec.place.name));
+/// Delete an attempt that will never seal, and say whether all of it went.
+/// When something couldn't be read or deleted the record stays, and the next
+/// replace of the name sweeps the rest.
+fn remove_attempt(run: &Run<'_>, rec: &Record) -> bool {
+    let log_key = format!("{}{}", rec.place_prefix(), state_file_name(&rec.place.name));
     // A place another session holds is never touched: only a pending log
     // with this attempt's id makes it this attempt's. The log goes up before
     // any part, so with none there is nothing of this attempt's to delete,
     // except at a prefix made from its own id. Until a listing has shown the
     // place clean, no part of it went up either, and what is beside the log
     // is another session's.
-    let ours = match cloud.replace_get(&log_key) {
+    let ours = match run.cloud.replace_get(&log_key) {
         Ok(Some(bytes)) => header_of(&bytes).is_some_and(|h| {
             h["session_id"] == rec.sid.as_str()
                 && h["schema_version"].as_u64() == Some(PENDING_SCHEMA_VERSION as u64)
         }),
         Ok(None) => rec.place.prefix == synthetic_prefix(&rec.sid),
-        Err(_) => return,
+        Err(_) => return false,
     };
-    if ours {
+    delete_attempt(run, rec, ours).is_ok()
+}
+
+/// Delete what `rec`'s attempt put in the bucket: with `place`, its parts,
+/// its log and its index entry, then its claim, then its record. It stops at
+/// the first thing that can't be read or deleted, so the record outlives
+/// everything it leads to, and the log, which shows the place is the
+/// attempt's, outlives the parts.
+fn delete_attempt(run: &Run<'_>, rec: &Record, place: bool) -> anyhow::Result<()> {
+    let cloud = run.cloud;
+    if place {
+        let at = rec.place_prefix();
+        let log_key = format!("{at}{}", state_file_name(&rec.place.name));
         if rec.owns_place() {
             let mut keys: Vec<String> = cloud
-                .replace_list(&place)
-                .unwrap_or_default()
+                .replace_list(&at)?
                 .into_iter()
                 .map(|o| o.key)
                 .filter(|k| k != &log_key && !k.ends_with(CLAIM_OBJECT))
                 .collect();
             keys.sort();
             for key in keys {
-                let _ = cloud.replace_delete(&key);
+                cloud.replace_delete(&key)?;
             }
         }
-        if cloud.replace_delete(&log_key).is_err() {
-            return;
-        }
+        cloud.replace_delete(&log_key)?;
         if rec.place.prefix == synthetic_prefix(&rec.sid) {
             if let Ok(entry) =
                 crate::session::name_index::entry_key(&rec.place.name, &rec.place.prefix)
             {
-                let _ = cloud.replace_delete(&entry);
+                cloud.replace_delete(&entry)?;
             }
         }
     }
     if rec.claim {
+        let key = run.claim_key(rec);
         let held = cloud
-            .replace_get(&run.claim_key(rec))
-            .ok()
-            .flatten()
+            .replace_get(&key)?
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         if held.as_ref().and_then(|v| v["sid"].as_str()) == Some(rec.sid.as_str()) {
-            let _ = cloud.replace_delete(&run.claim_key(rec));
+            cloud.replace_delete(&key)?;
         }
     }
-    let _ = cloud.replace_delete(&run.record_key(&rec.sid));
+    cloud.replace_delete(&run.record_key(&rec.sid))
 }
 
 fn header_of(log: &[u8]) -> Option<Value> {
@@ -1730,15 +1737,24 @@ fn finish(
 /// would bring ETag E back and let another attempt cut at E seal again.
 fn revoke(run: &Run<'_>, rec: &Record, sealed_etag: Option<&str>) -> ReplaceError {
     let cloud = run.cloud;
-    let refused = |extra: &str| {
+    let refused = |extra: &str, deleted: bool| {
+        let successor = if deleted {
+            "the successor was deleted and the imported copy is the live one"
+        } else {
+            "the imported copy is the live one, and the successor couldn't all be deleted, so \
+             run the same replace again to delete the rest"
+        };
         migrated(format!(
-            "an import moved '{}' to another workspace after this replace sealed it{extra}; the \
-             successor was deleted and the imported copy is the live one",
+            "an import moved '{}' to another workspace after this replace sealed it{extra}; \
+             {successor}",
             run.name
         ))
     };
     let Ok(Some(now)) = cloud.pull_for_fence(&run.src_prefix, &run.name) else {
-        return refused(", and the seal couldn't be withdrawn because the log can't be read");
+        return refused(
+            ", and the seal couldn't be withdrawn because the log can't be read",
+            false,
+        );
     };
     let ours =
         superseded_by(&now.events).is_some_and(|f| f.attempt.as_deref() == Some(rec.sid.as_str()));
@@ -1780,31 +1796,7 @@ fn revoke(run: &Run<'_>, rec: &Record, sealed_etag: Option<&str>) -> ReplaceErro
             note = ", and the seal couldn't be withdrawn";
         }
     }
-    let place = rec.place_prefix();
-    let log_key = format!("{place}{}", state_file_name(&rec.place.name));
-    let mut keys: Vec<String> = cloud
-        .replace_list(&place)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|o| o.key)
-        .filter(|k| k != &log_key)
-        .collect();
-    keys.sort();
-    for key in keys {
-        let _ = cloud.replace_delete(&key);
-    }
-    let _ = cloud.replace_delete(&log_key);
-    if rec.place.prefix == synthetic_prefix(&rec.sid) {
-        if let Ok(entry) = crate::session::name_index::entry_key(&rec.place.name, &rec.place.prefix)
-        {
-            let _ = cloud.replace_delete(&entry);
-        }
-    }
-    if rec.claim {
-        let _ = cloud.replace_delete(&run.claim_key(rec));
-    }
-    let _ = cloud.replace_delete(&run.record_key(&rec.sid));
-    refused(note)
+    refused(note, delete_attempt(run, rec, true).is_ok())
 }
 
 fn now_at() -> String {

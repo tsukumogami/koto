@@ -678,6 +678,10 @@ apart and not a session started at NEW. These rules cover those:
   re-run of an attempt without it looks again, and a removal of one deletes
   its log and nothing else at the place. A P' made from the attempt's own
   `sid` needs none of this.
+- A removal goes parts, log, index entry, claim, record, and stops at the
+  first thing it can't read or delete. The record then outlives everything it
+  leads to, and the log, which shows the place is the attempt's, outlives the
+  parts, so the next replace of N deletes the rest.
 - A session can also exist on this host alone, its upload still owed. The
   run reads the id of whatever this host holds at the successor's name
   before the record, again just before the seal, and as its mirror is
@@ -746,7 +750,8 @@ so after a power loss either side can surface, and each maps to a row above.
   Replace LISTs `migrated.json` just before the seal, and again after it,
   before release. If an import committed in between, replace appends a
   `seal_revoked` line naming its attempt, with If-Match on the sealed ETag,
-  deletes its successor, and refuses. It doesn't restore the bytes at E: that
+  deletes its successor, and refuses. A successor that can't all be deleted
+  keeps its record, and the next replace of N deletes the rest. It doesn't restore the bytes at E: that
   would bring ETag E back and let another attempt cut at E seal the source
   again. The revoked log reads as migrated, which it is, and older builds
   keep refusing writes on the fence, which is also right for a migrated

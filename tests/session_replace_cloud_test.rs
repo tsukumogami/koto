@@ -959,6 +959,34 @@ fn an_import_refuses_before_anything_is_written_and_one_after_the_seal_revokes_i
         .is_none());
 }
 
+/// A withdrawn seal's successor that can't all be deleted is finished off by
+/// the next run.
+#[test]
+fn a_withdrawn_successor_that_cant_all_be_deleted_is_swept_by_the_next_run() {
+    let h = Hosts::new();
+    h.source();
+    let p = h.p();
+    let place = format!("{p}/new/");
+    let args = ["n", "--as", "new"];
+    h.s3.put_after(
+        "PUT",
+        &Hosts::log_key(&p, "n"),
+        &format!("{p}/n/migrated.json"),
+        b"{}",
+    );
+    h.s3.fail("DELETE", &format!("{place}ctx/notes/a"), 403);
+    let out = h.replace(&args);
+    refusal(&out, "replace_source_migrated", 2);
+    let said = text(&out);
+    assert!(said.contains("couldn't all be deleted"), "{said}");
+    assert!(!said.contains("the successor was deleted"), "{said}");
+    assert_eq!(h.records("n").len(), 1);
+    h.s3.clear_faults();
+    refusal(&h.replace(&args), "replace_source_migrated", 2);
+    assert!(h.records("n").is_empty(), "{:?}", h.records("n"));
+    assert_eq!(h.s3.keys_under(&place), Vec::<String>::new());
+}
+
 #[test]
 fn a_decision_record_written_before_the_seal_is_carried() {
     let h = Hosts::new();
@@ -1703,6 +1731,44 @@ fn a_rerun_still_checks_whose_files_are_at_the_successors_place() {
         );
         assert_taken_before_the_seal(&h, &out);
         assert_eq!(h.s3.keys_under(&place), vec![key], "moved_on {moved_on}");
+    }
+}
+
+/// An attempt that can't all be deleted keeps its record, the one thing that
+/// leads the next sweep to what is left.
+#[test]
+fn a_sweep_that_cant_delete_everything_is_finished_by_the_next_one() {
+    for (method, rel) in [
+        ("DELETE", "ctx/notes/a"),
+        ("LIST", ""),
+        ("DELETE", "replace-target.json"),
+    ] {
+        let h = Hosts::new();
+        h.source();
+        let place = format!("{}/new/", h.p());
+        let out = h
+            .cmd(1, &h.w1)
+            .args(["session", "replace", "n", "--as", "new"])
+            .env("KOTO_TEST_REPLACE_FAULT", "after-pending")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+        assert!(h.s3.keys_under(&place).len() > 2, "{}", text(&out));
+        h.advance(1, "n");
+        // Refused after the sweep and before anything is written.
+        let sweep = ["n", "--expect-state", "nowhere"];
+        h.s3.fail(method, &format!("{place}{rel}"), 403);
+        refusal(&h.replace(&sweep), "stale_state", 2);
+        assert_eq!(h.records("n").len(), 1, "{method} {rel}");
+        h.s3.clear_faults();
+        refusal(&h.replace(&sweep), "stale_state", 2);
+        assert!(h.records("n").is_empty(), "{method} {rel}");
+        assert_eq!(
+            h.s3.keys_under(&place),
+            Vec::<String>::new(),
+            "{method} {rel}"
+        );
+        h.replaced(&["n", "--as", "new"]);
     }
 }
 
