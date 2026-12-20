@@ -348,8 +348,9 @@ fn settle_manifest_untracked(
 
 /// The context keys a session's state log, given as its event lines, leaves
 /// added: each `context_added` key not removed by a later
-/// `context_removed`, leaving out the keys no manifest in the bucket lists
-/// (host-local keys, pin records and koto's reserved area).
+/// `context_removed` or `context_cleared`, leaving out the keys no manifest
+/// in the bucket lists (host-local keys, pin records and koto's reserved
+/// area).
 pub fn keys_the_log_adds<'a>(
     lines: impl IntoIterator<Item = &'a str>,
 ) -> std::collections::BTreeSet<String> {
@@ -358,6 +359,15 @@ pub fn keys_the_log_adds<'a>(
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        // A state's `clear_on_entry` removes its keys in one event.
+        if event["type"].as_str() == Some("context_cleared") {
+            if let Some(keys) = event["payload"]["keys"].as_array() {
+                for key in keys.iter().filter_map(|k| k.as_str()) {
+                    live.remove(key);
+                }
+            }
+            continue;
+        }
         let Some(key) = event["payload"]["key"].as_str() else {
             continue;
         };
@@ -991,6 +1001,20 @@ pub fn remote_list_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key a state's `clear_on_entry` cleared is no longer added, and one
+    /// added again after the clear is.
+    #[test]
+    fn keys_the_log_adds_drops_a_cleared_key() {
+        let lines = [
+            r#"{"seq":1,"type":"context_added","payload":{"key":"a","hash":"h","size":1}}"#,
+            r#"{"seq":2,"type":"context_added","payload":{"key":"b","hash":"h","size":1}}"#,
+            r#"{"seq":3,"type":"context_cleared","payload":{"state":"s","keys":["a","b"],"entry_seq":2}}"#,
+            r#"{"seq":4,"type":"context_added","payload":{"key":"b","hash":"h","size":1}}"#,
+        ];
+        let live = keys_the_log_adds(lines);
+        assert_eq!(live.into_iter().collect::<Vec<_>>(), vec!["b".to_string()]);
+    }
 
     /// A manifest with no host-local key goes up byte for byte; one with
     /// such a key goes up without it; no file is `None`.

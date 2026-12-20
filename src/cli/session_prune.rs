@@ -483,7 +483,7 @@ fn later_rule(
 
 /// Rule e: why a session's request leg keeps it, if it does. A session with
 /// no pointer, or bound to a request that no longer exists, isn't kept.
-fn leg_keeps(session_dir: &Path) -> Option<String> {
+pub(crate) fn leg_keeps(session_dir: &Path) -> Option<String> {
     use crate::engine::request_store::{self, RequestStoreError, ValidatedRequestId};
     use crate::engine::types::{LegDisposition, RequestState};
 

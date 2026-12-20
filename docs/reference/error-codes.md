@@ -365,6 +365,35 @@ Reinitialize the workflow to pick up the new template.
 
 ---
 
+### session replace
+
+Every refusal prints on stdout and writes nothing that a later run depends on:
+
+```json
+{"error":{"code":"replace_not_alone","message":"...","sealed":false,"stage":"checking","ties":[{"kind":"child","session":"n.c","detail":"..."}]},"command":"session replace"}
+```
+
+`sealed` says whether the source carries a seal; `stage` is the stage the refusal came from. `successor` names the session to continue in, and `next` the command to run again, where they apply.
+
+| Code | Exit | When |
+|------|------|------|
+| `replace_not_alone` | 2 | the source has a tie; `ties` lists every one (`child`, `dispatched`, `parent`, `request_leg`, `question`, `waiter`, `background`) |
+| `replace_source_sealed` | 2 | the source was already replaced; `successor` names its successor. Also when another run replaced it from a later point while this one waited |
+| `replace_source_superseded` | 2 | the source was superseded with `koto init --supersede`; `successor` names the session that took it over |
+| `replace_source_migrated` | 2 | the source was imported into another workspace, or an import's takeover of it is half done |
+| `replace_source_is_anchor` | 2 | the source is an anchor, which is never replaced |
+| `replace_name_taken` | 2 | the `--as` name is in use, or names a child or an epoch branch; nothing was sealed. With `sealed: true`, another session took the successor's name after the seal: that session is untouched, the successor is kept, and `next` is the command that finishes the replace once the name is free |
+| `stale_state` | 2 | `--expect-state` doesn't match the source's state |
+| `replace_unsupported` | 2 | the cloud backend, `--from`, `--trust-template`, `--template` without `--restart`, or a filesystem that can't swap two directories in one step (use `--as`) |
+| `session_not_found` | 2 | no session has that name |
+| `session_busy` | 1 | another replace of the name, a tick, or a command holding the source's state log or context manifest stayed busy past `--wait`; nothing was sealed. Run it again |
+| `replace_unreadable` | 3 | a part of the source can't be read or doesn't match what its log says: a key file that is missing or whose hash or size differs from its last add (the message names the key), an unterminated last log line, a compiled template whose hash differs from the header's, or a copy that reads back different |
+| `persistence_error` | 3 | a write failed; with `sealed: true` the next `koto session replace` finishes the run |
+
+A run that finds another replace already finished from the same point of the log exits 0 with `winner` naming the successor, rather than refusing.
+
+---
+
 ### session update
 
 The deprecated `koto session rebind` refuses in the same cases with the same exit codes, and its refusals carry `"command": "session rebind"`.

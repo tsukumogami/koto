@@ -94,6 +94,17 @@ pub struct Member {
     pub joined_by: Option<Join>,
     /// The last member, the newest the records show.
     pub newest: bool,
+    /// For a member read from the header's absorbed list: who held it when
+    /// its package was cut. Left out for a member the walk read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    /// For a member read from the absorbed list: when it was created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// For a member read from the absorbed list: when its package was cut,
+    /// which is when it stopped being the session under its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
 }
 
 /// How a member is joined to the one before it.
@@ -222,6 +233,9 @@ fn prepend_absorbed(stretch: &mut Stretch, absorbed: &[crate::engine::types::Abs
             session_id: non_empty(a.session_id.clone()),
             joined_by: earlier.last().map(|_| Join::Replace),
             newest: false,
+            held_by: a.held_by.clone().filter(|h| !h.is_empty()),
+            from: Some(a.from.clone()).filter(|t| !t.is_empty()),
+            until: Some(a.until.clone()).filter(|t| !t.is_empty()),
         });
     }
     if earlier.is_empty() {
@@ -406,6 +420,9 @@ fn walk(
         session_id: start_id,
         joined_by: None,
         newest: false,
+        held_by: None,
+        from: None,
+        until: None,
     });
 
     // Backward through continues links.
@@ -428,6 +445,9 @@ fn walk(
                 session_id: pred_id,
                 joined_by: None,
                 newest: false,
+                held_by: None,
+                from: None,
+                until: None,
             })
         })();
         let pred = match step {
@@ -498,6 +518,9 @@ fn walk(
                 session_id: next.id,
                 joined_by: Some(join),
                 newest: false,
+                held_by: None,
+                from: None,
+                until: None,
             };
             Ok((member, next.created_at))
         })();

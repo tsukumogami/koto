@@ -33,6 +33,8 @@ pub mod pin;
 pub mod read_spool;
 pub mod recover;
 pub mod remote_feed;
+#[cfg(unix)]
+pub mod replace;
 pub mod reports;
 pub use koto_session_reader::session::row;
 pub mod state_log;
@@ -703,6 +705,12 @@ pub use koto_session_reader::session::{state_file_name, SessionInfo};
 /// import probes exclusive: a held lock means a tick is in flight. Created
 /// empty with the session's state file; never removed by a tick.
 pub const TICK_LOCK_FILE: &str = "tick.lock";
+
+/// The key `koto init --supersede` writes in the successor once the carry
+/// is complete. A re-run that finds it carries nothing. It lives here, not
+/// beside the supersede command, so the session layer (replace's package
+/// reader skips it) needs nothing from the CLI.
+pub const CARRY_COMPLETE_KEY: &str = "koto/superseded-carry-complete";
 
 /// What [`SessionBackend::list_checked`] found.
 #[derive(Default)]

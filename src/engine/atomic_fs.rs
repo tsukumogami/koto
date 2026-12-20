@@ -221,6 +221,45 @@ pub fn reject_symlink(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Write `bytes` to `path` whole or not at all: into a temporary file
+/// beside it, synced, then renamed over `path`, and the directory synced
+/// after. A reader sees the old file or the new one, never part of either,
+/// and a crash leaves at most the temporary file. A symlink at `path` is
+/// refused, so the write never lands elsewhere.
+pub fn write_file_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    reject_symlink(path)?;
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", path.display()),
+        )
+    })?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return written;
+    }
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
 /// Create a directory with mode 0700, rather than relying on the home
 /// directory's mode having been set correctly once. A symlink at `path`
 /// is refused, and an existing directory is left as it is.
