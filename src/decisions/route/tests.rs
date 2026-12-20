@@ -774,12 +774,7 @@ fn live_owner_passes_a_run_handed_to_an_existing_successor() {
 fn live_owner_follows_a_line_of_two_handovers() {
     let mut f = Fake::default();
     run(&mut f, "coord", None, Some(("coord-s2", "sid-coord-s2")));
-    run(
-        &mut f,
-        "coord-s2",
-        None,
-        Some(("coord-s3", "sid-coord-s3")),
-    );
+    run(&mut f, "coord-s2", None, Some(("coord-s3", "sid-coord-s3")));
     run(&mut f, "coord-s3", None, None);
     f.successors.insert(p("coord"), vec![p("coord-s2")]);
     f.successors.insert(p("coord-s2"), vec![p("coord-s3")]);
@@ -838,8 +833,5 @@ fn live_owner_reports_a_successor_read_that_fails_under_a_marker() {
     f.broken.insert(p("coord-s2"));
     f.successors.insert(p("coord"), vec![p("coord-s2")]);
     run(&mut f, "w", Some("coord"), None);
-    assert!(matches!(
-        owner(&f, "w"),
-        Err(RouteError::Unreadable(_))
-    ));
+    assert!(matches!(owner(&f, "w"), Err(RouteError::Unreadable(_))));
 }

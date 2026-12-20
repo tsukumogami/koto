@@ -95,14 +95,28 @@ pub fn is_decision_area_key(key: &str) -> bool {
 /// ([`is_decision_area_key`]), the children area
 /// ([`is_children_area_key`]), the child-links area
 /// ([`is_child_links_key`]), the adopted-history area
-/// ([`is_adopted_area_key`]) or the supersede marker
+/// ([`is_adopted_area_key`]), a successor's start-copy completion marker
+/// ([`is_start_complete_key`]) or the supersede marker
 /// ([`marker::is_marker_key`]), each compared case-insensitively.
 pub fn is_write_once_key(key: &str) -> bool {
     is_decision_area_key(key)
         || is_children_area_key(key)
         || is_child_links_key(key)
         || is_adopted_area_key(key)
+        || is_start_complete_key(key)
         || marker::is_marker_key(key)
+}
+
+/// Whether `key` lies in the area a successor's start-copy completion
+/// markers land in, `koto/children-start-complete/`, compared
+/// case-insensitively. A marker says every entry of the predecessor's area
+/// is in the successor, and the predecessor is released on its word, so no
+/// writer may change or remove one.
+pub fn is_start_complete_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    first.eq_ignore_ascii_case("koto") && second.eq_ignore_ascii_case("children-start-complete")
 }
 
 /// Whether `key` lies in the area an inherit freezes the original's history
@@ -243,6 +257,15 @@ mod write_once_tests {
         assert!(!is_write_once_key("koto/links/held-by/a"));
         assert!(!is_write_once_key("koto/childrenx/a"));
         assert!(!is_write_once_key("notes/koto/children/a"));
+    }
+
+    #[test]
+    fn is_write_once_key_covers_start_complete_markers() {
+        assert!(is_start_complete_key("koto/children-start-complete/s-1"));
+        assert!(is_write_once_key("koto/children-start-complete/s-1"));
+        assert!(is_write_once_key("KOTO/Children-Start-Complete/s-1"));
+        assert!(!is_write_once_key("koto/children-start-completex/a"));
+        assert!(!is_write_once_key("notes/koto/children-start-complete/a"));
     }
 
     #[test]

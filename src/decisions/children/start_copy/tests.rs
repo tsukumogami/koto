@@ -1,0 +1,380 @@
+//! Tests for the successor's start-copy: the order of the mark, the
+//! listing, the puts and the completion marker, what a re-run puts, the cap,
+//! and the flat keys of a line of three runs. Every test runs in its own
+//! temporary koto root.
+
+use super::super::tests::{is_root, link_path, plant_wrong_link, Tree};
+use super::super::{key_path, parse_envelope, Admission};
+use super::*;
+
+/// [`Deliver`] over the store that counts the writes it is asked for and
+/// fails the put numbered `fail_at` (from 1).
+struct Counting<'b> {
+    inner: Direct<'b>,
+    admits: usize,
+    puts: usize,
+    fail_at: Option<usize>,
+}
+
+impl<'b> Counting<'b> {
+    fn new(backend: &'b Backend) -> Counting<'b> {
+        Counting {
+            inner: Direct(backend),
+            admits: 0,
+            puts: 0,
+            fail_at: None,
+        }
+    }
+}
+
+impl Deliver for Counting<'_> {
+    fn admit(
+        &mut self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        self.admits += 1;
+        self.inner.admit(aim, receiver, holder)
+    }
+
+    fn put(&mut self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+        self.puts += 1;
+        if self.fail_at == Some(self.puts) {
+            return Err("the put failed for the test".to_string());
+        }
+        self.inner.put(target, bytes)
+    }
+}
+
+/// `parent` with one child, `child`, that raised `n` questions to it, and
+/// the successor `succ`. Returns the line, the child's session id and the
+/// record ids.
+fn a_parent(t: &Tree, n: usize) -> (Line, String, Vec<String>) {
+    let p_sid = t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let ids = (0..n)
+        .map(|_| t.write("child", "raise").unwrap().id)
+        .collect();
+    let s_sid = t.anchor("succ", None);
+    let line = Line {
+        pred: Place::new("", "parent"),
+        pred_sid: p_sid,
+        succ: Place::new("", "succ"),
+        succ_sid: s_sid,
+    };
+    (line, c_sid, ids)
+}
+
+/// `receiver`'s entry nested under `carrier` (session `carrier_sid`) for
+/// `decider_sid`'s record `id`.
+fn nested(
+    t: &Tree,
+    receiver: &str,
+    carrier: &str,
+    carrier_sid: &str,
+    decider_sid: &str,
+    id: &str,
+) -> PathBuf {
+    key_path(
+        &t.ctx(receiver),
+        &format!(
+            "{AREA}/{}/{carrier}/{carrier_sid}/{CARRIED}/{decider_sid}/{id}",
+            t.prefix()
+        ),
+    )
+}
+
+fn marker_path(t: &Tree, line: &Line) -> PathBuf {
+    key_path(
+        &t.ctx(&line.succ.name),
+        &complete_key(&line.pred_sid).unwrap(),
+    )
+}
+
+fn run_counting(t: &Tree, line: &Line, by: &mut Counting<'_>) -> Result<Done, StartCopyError> {
+    run_with(&t.backend, line, by, &|| false, MAX_START_COPY_ENTRIES)
+}
+
+#[test]
+fn each_entry_lands_under_the_predecessor_create_only() {
+    let t = Tree::new();
+    let (line, c_sid, ids) = a_parent(&t, 1);
+    let original = std::fs::read(t.copy_path("parent", "child", &c_sid, &ids[0])).unwrap();
+
+    let done = run(&t.backend, &line).unwrap();
+    assert_eq!(
+        done,
+        Done {
+            entries: 1,
+            written: 1
+        }
+    );
+
+    let path = nested(&t, "succ", "parent", &line.pred_sid, &c_sid, &ids[0]);
+    let envelope = parse_envelope(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(envelope.bundle, original, "the bundle is byte for byte");
+    assert_eq!(envelope.via, vec![t.holder("parent", &line.pred_sid)]);
+    // S vouches for P by its own delivery link, so its reader accepts it.
+    assert!(link_path(&t, "succ", "parent", &line.pred_sid).is_file());
+    let copies = read::enumerate_in(&t.backend, "succ", None).unwrap();
+    assert_eq!(copies.accepted.len(), 1, "{copies:?}");
+    assert!(copies.unlinked.is_empty(), "{copies:?}");
+    // Nothing was written in P.
+    assert_eq!(t.children_files("parent").len(), 1);
+}
+
+#[test]
+fn completion_then_mark_removed() {
+    let t = Tree::new();
+    let (line, _, _) = a_parent(&t, 2);
+    run(&t.backend, &line).unwrap();
+    assert!(marker_path(&t, &line).is_file());
+    assert!(!has_mark(t.local(), "succ"));
+    // A run once the marker is there puts nothing and reads no entry.
+    let before = super::super::tests::store_hash(&t);
+    let mut by = Counting::new(&t.backend);
+    assert_eq!(
+        run_counting(&t, &line, &mut by).unwrap(),
+        Done {
+            entries: 0,
+            written: 0
+        }
+    );
+    assert_eq!((by.admits, by.puts), (0, 0));
+    assert_eq!(super::super::tests::store_hash(&t), before);
+}
+
+#[test]
+fn an_unlinked_entry_is_not_copied() {
+    let t = Tree::new();
+    let (line, c_sid, _) = a_parent(&t, 1);
+    // P's link for the child now names another session: nothing in P
+    // vouches for the entry.
+    plant_wrong_link(&t, "parent", "child", &c_sid);
+    let done = run(&t.backend, &line).unwrap();
+    assert_eq!(
+        done,
+        Done {
+            entries: 0,
+            written: 0
+        }
+    );
+    assert!(t.children_files("succ").is_empty());
+    assert!(marker_path(&t, &line).is_file());
+}
+
+#[test]
+fn a_failed_put_writes_no_completion_marker() {
+    let t = Tree::new();
+    let (line, _, _) = a_parent(&t, 2);
+    let mut by = Counting::new(&t.backend);
+    by.fail_at = Some(2);
+    match run_counting(&t, &line, &mut by) {
+        Err(StartCopyError::Incomplete { failed }) => assert_eq!(failed.len(), 1),
+        other => panic!("expected an incomplete start-copy, got {other:?}"),
+    }
+    assert!(!marker_path(&t, &line).exists());
+    assert!(has_mark(t.local(), "succ"), "the mark stays");
+    assert_eq!(t.children_files("succ").len(), 1);
+
+    let done = run(&t.backend, &line).unwrap();
+    assert_eq!(
+        done,
+        Done {
+            entries: 2,
+            written: 1
+        }
+    );
+    assert!(marker_path(&t, &line).is_file());
+    assert!(!has_mark(t.local(), "succ"));
+}
+
+#[test]
+fn a_rerun_puts_only_missing_keys() {
+    let t = Tree::new();
+    let (line, c_sid, ids) = a_parent(&t, 3);
+    run(&t.backend, &line).unwrap();
+    // A crash after one entry: the others and the marker are gone.
+    let kept = nested(&t, "succ", "parent", &line.pred_sid, &c_sid, &ids[0]);
+    let kept_bytes = std::fs::read(&kept).unwrap();
+    let kept_time = std::fs::metadata(&kept).unwrap().modified().unwrap();
+    for id in &ids[1..] {
+        std::fs::remove_file(nested(&t, "succ", "parent", &line.pred_sid, &c_sid, id)).unwrap();
+    }
+    std::fs::remove_file(marker_path(&t, &line)).unwrap();
+
+    let mut by = Counting::new(&t.backend);
+    let done = run_counting(&t, &line, &mut by).unwrap();
+    assert_eq!(
+        done,
+        Done {
+            entries: 3,
+            written: 2
+        }
+    );
+    assert_eq!(by.puts, 2, "only the missing keys are put");
+    assert_eq!(std::fs::read(&kept).unwrap(), kept_bytes);
+    assert_eq!(
+        std::fs::metadata(&kept).unwrap().modified().unwrap(),
+        kept_time
+    );
+    assert!(marker_path(&t, &line).is_file());
+    assert!(!has_mark(t.local(), "succ"));
+}
+
+#[test]
+fn over_the_cap_refuses_before_reading() {
+    let t = Tree::new();
+    let (line, _, _) = a_parent(&t, 2);
+    let mut by = Counting::new(&t.backend);
+    let got = run_with(&t.backend, &line, &mut by, &|| false, 1);
+    assert_eq!(got, Err(StartCopyError::OverCap { entries: 2, cap: 1 }));
+    assert!(got.unwrap_err().to_string().contains("cap of 1"));
+    assert_eq!((by.admits, by.puts), (0, 0));
+    assert!(t.children_files("succ").is_empty());
+    assert!(!link_path(&t, "succ", "parent", &line.pred_sid).exists());
+    assert!(!marker_path(&t, &line).exists());
+    assert!(has_mark(t.local(), "succ"), "the refusal stays visible");
+}
+
+#[test]
+fn the_mark_comes_before_the_listing() {
+    if is_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tree::new();
+    let (line, _, _) = a_parent(&t, 1);
+    let area = t.ctx("parent").join("koto").join("children");
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let got = run(&t.backend, &line);
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(got, Err(StartCopyError::Failed(_))), "{got:?}");
+    let mark = read_mark(t.local(), "succ")
+        .unwrap()
+        .expect("the owed mark");
+    assert_eq!(mark.pred, "parent");
+    assert_eq!(mark.pred_session_id, line.pred_sid);
+    assert_eq!(mark.successor_session_id, line.succ_sid);
+    assert!(t.children_files("succ").is_empty());
+}
+
+#[test]
+fn a_mark_naming_another_session_is_refused_and_stays() {
+    let t = Tree::new();
+    let (line, _, _) = a_parent(&t, 1);
+    let earlier = Line {
+        succ_sid: "s-an-earlier-succ".to_string(),
+        ..line.clone()
+    };
+    let mut by = Counting::new(&t.backend);
+    by.fail_at = Some(1);
+    assert!(run_counting(&t, &earlier, &mut by).is_err());
+    let held = std::fs::read(mark_path(t.local(), "succ")).unwrap();
+
+    // The tick reads the mark and finds another session's id in it.
+    assert!(matches!(
+        finish_with(&t.backend, "succ", &mut Direct(&t.backend), &|| false),
+        Err(StartCopyError::Failed(_))
+    ));
+    // And a run for this session leaves the other's mark as it is.
+    assert!(matches!(
+        run(&t.backend, &line),
+        Err(StartCopyError::Failed(_))
+    ));
+    assert_eq!(std::fs::read(mark_path(t.local(), "succ")).unwrap(), held);
+}
+
+#[test]
+fn a_tick_with_no_mark_does_nothing() {
+    let t = Tree::new();
+    let (_, _, _) = a_parent(&t, 1);
+    let before = super::super::tests::store_hash(&t);
+    let mut by = Counting::new(&t.backend);
+    assert_eq!(
+        finish_with(&t.backend, "succ", &mut by, &|| false),
+        Ok(None)
+    );
+    assert_eq!((by.admits, by.puts), (0, 0));
+    assert_eq!(super::super::tests::store_hash(&t), before);
+}
+
+#[test]
+fn a_tick_finishes_from_the_mark() {
+    let t = Tree::new();
+    let (line, _, _) = a_parent(&t, 2);
+    let mut by = Counting::new(&t.backend);
+    by.fail_at = Some(1);
+    // The first put failed and the second went in.
+    assert!(run_counting(&t, &line, &mut by).is_err());
+    assert_eq!(t.children_files("succ").len(), 1);
+    let done = finish_with(&t.backend, "succ", &mut Direct(&t.backend), &|| false).unwrap();
+    assert_eq!(
+        done,
+        Some(Done {
+            entries: 2,
+            written: 1
+        })
+    );
+    assert!(marker_path(&t, &line).is_file());
+    assert!(!has_mark(t.local(), "succ"));
+}
+
+#[test]
+fn a_late_start_copy_puts_nothing_more_and_stays_owed() {
+    let t = Tree::new();
+    let (line, _, _) = a_parent(&t, 2);
+    let mut by = Counting::new(&t.backend);
+    let got = run_with(&t.backend, &line, &mut by, &|| true, MAX_START_COPY_ENTRIES);
+    assert!(
+        matches!(got, Err(StartCopyError::Incomplete { .. })),
+        "{got:?}"
+    );
+    assert_eq!(by.puts, 0);
+    assert!(has_mark(t.local(), "succ"));
+}
+
+#[test]
+fn start_copy_three_run_line_nests_under_the_nearest_predecessor() {
+    let t = Tree::new();
+    let (first, c_sid, ids) = a_parent(&t, 1);
+    run(&t.backend, &first).unwrap();
+    let s3_sid = t.anchor("succ3", None);
+    let second = Line {
+        pred: Place::new("", "succ"),
+        pred_sid: first.succ_sid.clone(),
+        succ: Place::new("", "succ3"),
+        succ_sid: s3_sid,
+    };
+    assert_eq!(run(&t.backend, &second).unwrap().entries, 1);
+
+    let path = nested(&t, "succ3", "succ", &first.succ_sid, &c_sid, &ids[0]);
+    let envelope = parse_envelope(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        envelope.via,
+        vec![
+            t.holder("succ", &first.succ_sid),
+            t.holder("parent", &first.pred_sid)
+        ]
+    );
+    for file in t.children_files("succ3") {
+        let text = file.to_string_lossy().into_owned();
+        assert_eq!(text.matches("/carried/").count(), 1, "nested: {text}");
+    }
+    let copies = read::enumerate_in(&t.backend, "succ3", None).unwrap();
+    assert_eq!(copies.accepted.len(), 1, "{copies:?}");
+    // The cap counts the whole line: S2's area holds S1's entries.
+    let s4_sid = t.anchor("succ4", None);
+    let third = Line {
+        pred: Place::new("", "succ3"),
+        pred_sid: second.succ_sid.clone(),
+        succ: Place::new("", "succ4"),
+        succ_sid: s4_sid,
+    };
+    let mut by = Counting::new(&t.backend);
+    assert_eq!(
+        run_with(&t.backend, &third, &mut by, &|| false, 0),
+        Err(StartCopyError::OverCap { entries: 1, cap: 0 })
+    );
+}

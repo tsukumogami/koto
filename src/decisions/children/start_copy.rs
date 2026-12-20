@@ -1,0 +1,630 @@
+//! The successor's start-copy (DESIGN-teardown-handoff.md, Decision 4,
+//! "Start-copy").
+//!
+//! `koto init <S> --continues <P> --supersede` fences P and creates S. The
+//! decision copies P's children sent it sit in P's reserved area, which goes
+//! when P is removed, so S copies them into its own area as it starts: each
+//! accepted entry of P's area is put in S as a carried envelope, at the flat
+//! key `koto/children/<P-prefix>/<P>/<P-session-id>/carried/<D>/<record>`
+//! ([`Target::carried`]), with `via` naming P and the bundle's bytes
+//! unchanged. An entry P itself holds as an envelope (a carry from below, or
+//! an earlier successor's start-copy) is rewrapped, so a line of three runs
+//! keeps flat keys: S3's area holds S1's entries under S2's segments with
+//! `via` [S2, S1].
+//!
+//! Every write lands in S. S writes its own delivery link for P,
+//! `koto/child-links/<P-prefix>/<P>/<P-session-id>`, through the same
+//! admission a child's copy goes through, since nothing else in S vouches
+//! for P: without it S's reader would list every entry as unlinked.
+//!
+//! The order is what makes the copy safe to cut short anywhere:
+//!
+//! 1. The owed mark, `<koto root>/fleet/owed-start-copy/<S>`, is written
+//!    before anything is listed or put, so a crash past this point leaves a
+//!    mark the next tick of S or `koto session ensure` finishes from.
+//! 2. P's area is listed once and S's once. A line whose entries would put
+//!    more than [`MAX_START_COPY_ENTRIES`] in S is refused before any copy
+//!    is read; the mark stays, so the refusal stays visible.
+//! 3. Each entry S doesn't already hold is put create-only. A re-run puts
+//!    only what is missing, and leaves what is there byte for byte.
+//! 4. Once every entry is in S, `koto/children-start-complete/<P-session-id>`
+//!    is written in S, create-only, and only then is the mark removed. The
+//!    completion marker is never written while an entry is missing; `koto
+//!    session needed` keeps P until it exists.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use super::carry::{carried_entries, envelope_from};
+use super::read::{self, CopyKey, CopySource, PointerRead, Standing};
+use super::{
+    create, hex_prefix, local_of, spool, Aim, Created, Deliver, Direct, Holder, Put, Sender, Sent,
+    Target, AREA, CARRIED,
+};
+use crate::decisions::route::{Place, StoreReads, REQUEST_WAIT};
+use crate::decisions::store::is_target_id;
+use crate::session::fleet::{is_session_name, is_workspace_prefix, shown, FleetBucket};
+use crate::session::local::LocalBackend;
+use crate::session::{Backend, SessionBackend};
+
+#[cfg(test)]
+mod tests;
+
+/// The area the completion marker sits in, under the successor's `ctx/`.
+pub const COMPLETE_AREA: &str = "koto/children-start-complete";
+
+/// The most entries a successor's area may hold across its whole line once
+/// the start-copy is done.
+pub const MAX_START_COPY_ENTRIES: usize = 100_000;
+
+/// The owed marks' directory under the koto root.
+const MARK_ROOT: [&str; 2] = ["fleet", "owed-start-copy"];
+
+/// The owed mark's and the completion marker's format version.
+const VERSION: u32 = 1;
+
+/// The most bytes an owed mark or a completion marker may hold.
+const MAX_MARK_BYTES: usize = 4096;
+
+/// The test seam that lowers the cap to [`SMALL_CAP`], read only by a
+/// debug build ([`crate::cli::decisions::fault`]).
+const CAP_FAULT: &str = "start_copy_cap_small";
+
+/// The cap [`CAP_FAULT`] sets.
+const SMALL_CAP: usize = 2;
+
+/// A predecessor and the successor copying its area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Line {
+    /// P as routing places it: an empty prefix under the local backend, its
+    /// workspace prefix in the bucket.
+    pub pred: Place,
+    pub pred_sid: String,
+    /// S, in this host's store.
+    pub succ: Place,
+    pub succ_sid: String,
+}
+
+/// What `<koto root>/fleet/owed-start-copy/<S>` holds: the predecessor
+/// whose area S still owes itself, and S's own session id, so a mark left
+/// by an earlier session of S's name is never finished by a later one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwedMark {
+    pub v: u32,
+    /// P's workspace prefix as a key segment.
+    pub pred_prefix: String,
+    pub pred: String,
+    pub pred_session_id: String,
+    pub successor_session_id: String,
+}
+
+impl OwedMark {
+    fn check(&self) -> Result<(), String> {
+        if self.v != VERSION {
+            return Err(format!("its version {} isn't {VERSION}", self.v));
+        }
+        let ok = is_workspace_prefix(&self.pred_prefix)
+            && is_session_name(&self.pred)
+            && is_target_id(&self.pred_session_id)
+            && is_target_id(&self.successor_session_id);
+        if !ok {
+            return Err("a segment it names doesn't check out".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// What a start-copy that finished did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Done {
+    /// How many entries of P's area it copies.
+    pub entries: usize,
+    /// How many this run put (a key already holding the entry isn't one).
+    pub written: usize,
+}
+
+/// Why a start-copy didn't finish. The owed mark stays in every case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartCopyError {
+    /// The line would put more than `cap` entries in S: nothing was read
+    /// past the two listings, and nothing was put.
+    OverCap { entries: usize, cap: usize },
+    /// Some entries weren't put: each one's key in P, with why. No
+    /// completion marker was written.
+    Incomplete { failed: Vec<(String, String)> },
+    /// A read or a write the copy needs failed before any entry was judged.
+    Failed(String),
+}
+
+impl std::fmt::Display for StartCopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartCopyError::OverCap { entries, cap } => write!(
+                f,
+                "the successor's area would hold {entries} entries across its line, more than \
+                 the cap of {cap}"
+            ),
+            StartCopyError::Incomplete { failed } => {
+                let (key, why) = &failed[0];
+                write!(
+                    f,
+                    "{} entr{} weren't copied, the first {key}: {why}",
+                    failed.len(),
+                    if failed.len() == 1 { "y" } else { "ies" }
+                )
+            }
+            StartCopyError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// The cap a start-copy is held to.
+pub(crate) fn cap() -> usize {
+    if crate::cli::decisions::fault(CAP_FAULT) {
+        SMALL_CAP
+    } else {
+        MAX_START_COPY_ENTRIES
+    }
+}
+
+// ===== The owed mark =====
+
+/// The owed mark's path for the successor `succ`.
+pub(crate) fn mark_path(local: &LocalBackend, succ: &str) -> PathBuf {
+    let mut p = spool::koto_root(local);
+    for part in MARK_ROOT {
+        p.push(part);
+    }
+    p.join(succ)
+}
+
+/// Whether anything sits at `succ`'s owed mark: one `stat`, and the only
+/// read a tick makes when nothing is owed.
+pub(crate) fn has_mark(local: &LocalBackend, succ: &str) -> bool {
+    is_session_name(succ) && std::fs::symlink_metadata(mark_path(local, succ)).is_ok()
+}
+
+/// `succ`'s owed mark, checked: `Ok(None)` when there is none.
+pub(crate) fn read_mark(local: &LocalBackend, succ: &str) -> Result<Option<OwedMark>, String> {
+    if !is_session_name(succ) {
+        return Ok(None);
+    }
+    let path = mark_path(local, succ);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("the owed start-copy mark can't be read: {e}")),
+        Ok(_) => {}
+    }
+    let bytes = super::read_bounded(&path, MAX_MARK_BYTES as u64)
+        .map_err(|e| format!("the owed start-copy mark {e}"))?;
+    let mark: OwedMark = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("the owed start-copy mark doesn't parse: {e}"))?;
+    mark.check()
+        .map_err(|e| format!("the owed start-copy mark is refused: {e}"))?;
+    Ok(Some(mark))
+}
+
+fn sync_mark_dir(local: &LocalBackend) {
+    if let Some(dir) = mark_path(local, "x").parent() {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+}
+
+/// Write `mark` for `succ`, as the spool writes: a new file, never
+/// following a symlink, mode 0600, synced with its directory. A mark
+/// already there for the same line is left as it is; one naming another
+/// line is refused, and stays.
+fn write_mark(local: &LocalBackend, succ: &str, mark: &OwedMark) -> Result<(), String> {
+    mark.check()
+        .map_err(|e| format!("the owed start-copy mark can't be written: {e}"))?;
+    let mut parent = spool::koto_root(local);
+    spool::private_dir(&parent).map_err(|e| e.to_string())?;
+    for part in MARK_ROOT {
+        parent.push(part);
+        spool::private_dir(&parent).map_err(|e| e.to_string())?;
+    }
+    let path = parent.join(succ);
+    let bytes = serde_json::to_vec(mark)
+        .map_err(|e| format!("the owed start-copy mark can't be serialized: {e}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    match options.open(&path) {
+        Ok(mut file) => {
+            file.write_all(&bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&path);
+                    format!("{} can't be written: {e}", path.display())
+                })?;
+            sync_mark_dir(local);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match read_mark(local, succ)? {
+            Some(held) if &held == mark => Ok(()),
+            Some(_) => Err(format!(
+                "an owed start-copy mark for '{}' names another predecessor or session; it is \
+                 left as it is",
+                shown(succ)
+            )),
+            None => Err(format!("{} vanished as it was read", path.display())),
+        },
+        Err(e) => Err(format!("{} can't be created: {e}", path.display())),
+    }
+}
+
+fn remove_mark(local: &LocalBackend, succ: &str) {
+    if std::fs::remove_file(mark_path(local, succ)).is_ok() {
+        sync_mark_dir(local);
+    }
+}
+
+// ===== The completion marker =====
+
+/// The completion marker's key for the predecessor session `pred_sid`.
+pub(crate) fn complete_key(pred_sid: &str) -> Option<String> {
+    is_target_id(pred_sid).then(|| format!("{COMPLETE_AREA}/{pred_sid}"))
+}
+
+/// What a read of a completion marker found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Complete {
+    Present,
+    Absent,
+    /// The read failed: nothing is known.
+    Unread(String),
+}
+
+/// Whether the successor at `succ` holds the completion marker for
+/// `pred_sid`: this host's copy of it first (one `stat`), then, under the
+/// cloud backend, the bucket.
+pub(crate) fn complete_in(backend: &Backend, succ: &Place, pred_sid: &str) -> Complete {
+    let Some(key) = complete_key(pred_sid) else {
+        return Complete::Unread("the predecessor's session id can't name a key".to_string());
+    };
+    let local = local_of(backend);
+    if local.exists(&succ.name) {
+        let path = crate::decisions::store::key_path(&local.ctx_path(&succ.name), &key);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => return Complete::Present,
+            Ok(_) => return Complete::Unread(format!("{key} isn't a regular file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Complete::Unread(format!("{key} can't be read: {e}")),
+        }
+    }
+    let Backend::Cloud(cloud) = backend else {
+        return Complete::Absent;
+    };
+    let Some(prefix) = hex_prefix(backend, succ) else {
+        return Complete::Unread(format!("'{}' has no workspace prefix", shown(&succ.name)));
+    };
+    let object = format!("{prefix}/{}/ctx/{key}", succ.name);
+    match cloud.fleet_get_within(&object, MAX_MARK_BYTES, REQUEST_WAIT) {
+        Ok(Some(_)) => Complete::Present,
+        Ok(None) => Complete::Absent,
+        Err(e) => Complete::Unread(format!("{object} can't be read: {e}")),
+    }
+}
+
+/// Write the completion marker in S, create-only: in the bucket under the
+/// cloud backend, then best-effort in this host's copy of S so `needed`
+/// finds it with one `stat`.
+fn write_complete(backend: &Backend, line: &Line, entries: usize) -> Result<(), String> {
+    let key = complete_key(&line.pred_sid)
+        .ok_or_else(|| "the predecessor's session id can't name a key".to_string())?;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "v": VERSION,
+        "pred": line.pred.name,
+        "pred_session_id": line.pred_sid,
+        "entries": entries,
+    }))
+    .map_err(|e| format!("the completion marker can't be serialized: {e}"))?;
+    match create(backend, &line.succ, &key, &body)? {
+        Created::Yes | Created::Held(_) => {}
+    }
+    if let Backend::Cloud(cloud) = backend {
+        let local = cloud.local();
+        if local.exists(&line.succ.name) {
+            let _ = crate::decisions::store::publish_create_only(
+                &SessionBackend::session_dir(local, &line.succ.name),
+                &local.ctx_path(&line.succ.name),
+                &key,
+                &body,
+            );
+        }
+    }
+    Ok(())
+}
+
+// ===== The copy =====
+
+/// A source whose listing was taken once: the cap is judged on it and the
+/// entries enumerated from it, so P's area is listed only once.
+struct Listed<'a> {
+    inner: &'a dyn CopySource,
+    keys: Vec<String>,
+}
+
+impl CopySource for Listed<'_> {
+    fn list(&self) -> Result<Vec<String>, String> {
+        Ok(self.keys.clone())
+    }
+    fn get_copy(&self, key: &CopyKey) -> Result<Option<Vec<u8>>, String> {
+        self.inner.get_copy(key)
+    }
+    fn get_pointer(&self, child_prefix: &str, child: &str) -> PointerRead {
+        self.inner.get_pointer(child_prefix, child)
+    }
+    fn get_link(&self, child_prefix: &str, child: &str, session_id: &str) -> PointerRead {
+        self.inner.get_link(child_prefix, child, session_id)
+    }
+    fn get_mark(&self) -> PointerRead {
+        self.inner.get_mark()
+    }
+}
+
+/// P's holder: the segments its entries are nested under in S.
+pub(crate) fn pred_holder(backend: &Backend, line: &Line) -> Result<Holder, String> {
+    let prefix = hex_prefix(backend, &line.pred)
+        .ok_or_else(|| format!("'{}' has no workspace prefix", shown(&line.pred.name)))?;
+    let holder = Holder {
+        prefix,
+        name: line.pred.name.clone(),
+        session_id: line.pred_sid.clone(),
+    };
+    if let Some(p) = holder.problem() {
+        return Err(format!("the predecessor doesn't check out: {p}"));
+    }
+    Ok(holder)
+}
+
+/// The aim every start-copy put is sent with: S receives, for P. Only with
+/// this aim may [`super::admit`] write S's delivery link for P.
+pub(crate) fn aim_of(line: &Line, holder: &Holder) -> Aim {
+    Aim {
+        receiver: line.succ.clone(),
+        position: Some(holder.clone()),
+    }
+}
+
+/// The envelope a copy of P's at `key` (bytes `raw`, sent by `sender`) is
+/// put in S as, at the carried key S nests P's entries under. The start-copy
+/// and the writer's fence re-check both build it here, so a copy both of
+/// them reach lands once, at one key, with one set of bytes.
+pub(crate) fn envelope_for(
+    source: &dyn CopySource,
+    key: &CopyKey,
+    raw: &[u8],
+    sender: &Holder,
+    line: &Line,
+    holder: &Holder,
+) -> Result<(Target, Vec<u8>), String> {
+    let bytes = envelope_from(source, key, raw, sender, holder)?;
+    let target = Target::carried(
+        line.succ.clone(),
+        holder,
+        &key.decider_session_id,
+        &key.record_id,
+    )
+    .ok_or_else(|| "its carried key can't be built".to_string())?;
+    Ok((target, bytes))
+}
+
+/// Run the start-copy for `line` with nothing late, writing straight to
+/// the store.
+pub(crate) fn run(backend: &Backend, line: &Line) -> Result<Done, StartCopyError> {
+    run_with(backend, line, &mut Direct(backend), &|| false, cap())
+}
+
+/// Run the start-copy for `line` through `by`, held to `cap` entries.
+/// `late` is asked before each put; once it answers true nothing more is
+/// put, and the entries left are reported as failed.
+pub(crate) fn run_with(
+    backend: &Backend,
+    line: &Line,
+    by: &mut dyn Deliver,
+    late: &dyn Fn() -> bool,
+    cap: usize,
+) -> Result<Done, StartCopyError> {
+    let failed = StartCopyError::Failed;
+    let local = local_of(backend);
+    let holder = pred_holder(backend, line).map_err(failed)?;
+    let mark = OwedMark {
+        v: VERSION,
+        pred_prefix: holder.prefix.clone(),
+        pred: line.pred.name.clone(),
+        pred_session_id: line.pred_sid.clone(),
+        successor_session_id: line.succ_sid.clone(),
+    };
+    // 1. The mark, before anything is listed or put.
+    write_mark(local, &line.succ.name, &mark).map_err(failed)?;
+
+    // 2. Already finished: a crash came between the marker and the mark's
+    // removal.
+    match complete_in(backend, &line.succ, &line.pred_sid) {
+        Complete::Present => {
+            remove_mark(local, &line.succ.name);
+            return Ok(Done {
+                entries: 0,
+                written: 0,
+            });
+        }
+        Complete::Absent => {}
+        Complete::Unread(why) => return Err(failed(why)),
+    }
+
+    // 3. One listing of each area, and the cap judged on them.
+    let source = read::source_at(backend, &line.pred).map_err(failed)?;
+    let keys = source.list().map_err(failed)?;
+    let held: BTreeSet<String> = read::source_at(backend, &line.succ)
+        .and_then(|s| s.list())
+        .map_err(failed)?
+        .into_iter()
+        .collect();
+    let nested = format!(
+        "{AREA}/{}/{}/{}/{CARRIED}/",
+        holder.prefix, holder.name, holder.session_id
+    );
+    // S's entries under P's segments are copies of P's own, already counted
+    // in P's listing.
+    let others = held.iter().filter(|k| !k.starts_with(&nested)).count();
+    let entries = keys.len() + others;
+    if entries > cap {
+        return Err(StartCopyError::OverCap { entries, cap });
+    }
+
+    // 4. Every accepted entry S doesn't hold yet.
+    let listed = Listed {
+        inner: source.as_ref(),
+        keys,
+    };
+    // The open state isn't what a copy carries, so P's own entries aren't
+    // read for it.
+    let standing = Standing {
+        receiver: line.pred.name.clone(),
+        own: Vec::new(),
+        host: backend,
+    };
+    let copies = read::enumerate(&listed, None, &standing).map_err(failed)?;
+    let wanted = carried_entries(&copies);
+    let aim = aim_of(line, &holder);
+    let mut sender = Sender::new(by);
+    let mut written = 0;
+    let mut missed: Vec<(String, String)> = Vec::new();
+    for entry in &wanted {
+        let key = match CopyKey::parse(&entry.key) {
+            Ok(key) => key,
+            Err(why) => {
+                missed.push((entry.key.clone(), why.to_string()));
+                continue;
+            }
+        };
+        let plain = Target::carried(
+            line.succ.clone(),
+            &holder,
+            &key.decider_session_id,
+            &key.record_id,
+        );
+        // A plain entry whose carried key S already holds was put by an
+        // earlier run: puts are create-only, so it is there as it was.
+        if key.suffix.is_none() && plain.as_ref().is_some_and(|t| held.contains(t.key())) {
+            continue;
+        }
+        if late() {
+            missed.push((
+                entry.key.clone(),
+                "the start-copy's deadline passed before it was put".to_string(),
+            ));
+            continue;
+        }
+        let built = listed
+            .get_copy(&key)
+            .and_then(|raw| {
+                raw.ok_or_else(|| "it was listed and then couldn't be found".to_string())
+            })
+            .and_then(|raw| envelope_for(&listed, &key, &raw, &entry.child, line, &holder));
+        let (target, bytes) = match built {
+            Ok(built) => built,
+            Err(why) => {
+                missed.push((entry.key.clone(), why));
+                continue;
+            }
+        };
+        if key.suffix.is_some() && held.contains(&super::suffixed_key(target.key(), &bytes)) {
+            continue;
+        }
+        match sender.send(Some(&aim), &target, &bytes) {
+            Ok(Sent::Delivered(Put::Written { .. } | Put::Suffixed { .. })) => written += 1,
+            Ok(Sent::Delivered(Put::Present { .. })) => {}
+            Ok(Sent::Refused(why)) => missed.push((
+                entry.key.clone(),
+                format!("the successor doesn't accept it: {why}"),
+            )),
+            Err(why) => missed.push((entry.key.clone(), why)),
+        }
+    }
+    if !missed.is_empty() {
+        return Err(StartCopyError::Incomplete { failed: missed });
+    }
+
+    // 5. The marker only once every entry is in S, then the mark.
+    write_complete(backend, line, wanted.len()).map_err(failed)?;
+    remove_mark(local, &line.succ.name);
+    Ok(Done {
+        entries: wanted.len(),
+        written,
+    })
+}
+
+/// The line `succ`'s owed mark names, with S's session id checked against
+/// the mark: `Ok(None)` when there is no mark. A mark another session of
+/// S's name left is refused and stays.
+pub(crate) fn owed_line(backend: &Backend, succ: &str) -> Result<Option<Line>, String> {
+    let local = local_of(backend);
+    let Some(mark) = read_mark(local, succ)? else {
+        return Ok(None);
+    };
+    let succ_sid = super::session_id_of(backend, succ)?;
+    if succ_sid != mark.successor_session_id {
+        return Err(format!(
+            "the owed start-copy mark for '{}' names session {}, not this one; it is left as it is",
+            shown(succ),
+            mark.successor_session_id
+        ));
+    }
+    let pred = match backend {
+        Backend::Local(_) => Place::new("", mark.pred.clone()),
+        Backend::Cloud(_) => Place::new(mark.pred_prefix.clone(), mark.pred.clone()),
+    };
+    Ok(Some(Line {
+        pred,
+        pred_sid: mark.pred_session_id,
+        succ: StoreReads::new(backend).local_place(succ),
+        succ_sid,
+    }))
+}
+
+/// Finish `succ`'s owed start-copy, if it has one, through `by`.
+/// `Ok(None)` when nothing is owed.
+pub(crate) fn finish_with(
+    backend: &Backend,
+    succ: &str,
+    by: &mut dyn Deliver,
+    late: &dyn Fn() -> bool,
+) -> Result<Option<Done>, StartCopyError> {
+    if !has_mark(local_of(backend), succ) {
+        return Ok(None);
+    }
+    let line = owed_line(backend, succ)
+        .map_err(StartCopyError::Failed)?
+        .ok_or_else(|| StartCopyError::Failed("the owed mark vanished as it was read".into()))?;
+    run_with(backend, &line, by, late, cap()).map(Some)
+}
+
+/// Finish `succ`'s owed start-copy on its tick, warning on stderr when it
+/// can't: the tick goes on, and the mark stays for the next one. With no
+/// mark this is one `stat` and reads nothing of the predecessor's.
+pub(crate) fn resume(backend: &Backend, succ: &str, command: &str) {
+    if let Err(e) = finish_with(backend, succ, &mut Direct(backend), &|| false) {
+        warn_owed(command, succ, &e);
+    }
+}
+
+/// The stderr line for a start-copy left owed.
+pub(crate) fn warn_owed(command: &str, succ: &str, e: &StartCopyError) {
+    eprintln!(
+        "koto: warning: {command}: session {}'s start-copy of its predecessor's decision copies \
+         isn't finished: {e}; its next tick or `koto session ensure` runs it again",
+        shown(succ)
+    );
+}

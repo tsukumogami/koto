@@ -1251,6 +1251,7 @@ pub struct ReverseArgs {
 /// check made before the reversal is written. For `inherit` and `dismiss`,
 /// `handoff_closed_unseen` hides another close from check 2, and
 /// `adopted_cap_small` lowers the frozen-history cap to 1024 bytes.
+/// `start_copy_cap_small` lowers a successor's start-copy cap to 2 entries.
 const FAULT_ENV: &str = "KOTO_TEST_DECISIONS_FAULT";
 
 pub(crate) fn fault(point: &str) -> bool {
