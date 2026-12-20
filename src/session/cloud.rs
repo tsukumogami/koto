@@ -13398,6 +13398,111 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
+    /// A bucket in which every session carries a migration marker, answering
+    /// each request on a thread of its own: `on_list` runs with the prefix
+    /// before a listing is answered. Returns its URL.
+    fn all_migrated(on_list: impl Fn(&str) + Send + Sync + 'static) -> String {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let on_list = Arc::new(on_list);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let on_list = Arc::clone(&on_list);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    let _ = reader.read_line(&mut request_line);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let target = request_line.split_whitespace().nth(1).unwrap_or("");
+                    let body = match listing_prefix(target) {
+                        Some(prefix) => {
+                            on_list(&prefix);
+                            list_body(&[format!("{prefix}{MIGRATED_MARKER}")])
+                        }
+                        None => marker_bytes("wf", "/srv/ws-b"),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Threads asking about one session at once, reads and writes together,
+    /// share one listing and all get its answer.
+    #[test]
+    fn threads_checking_one_session_make_one_listing_between_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listings = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&listings);
+        let url = all_migrated(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // Time for the other threads to ask too, were they able to.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let tmp = TempDir::new().unwrap();
+        let backend = cloud_backend_at(tmp.path(), url);
+        let together = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (backend, together) = (&backend, &together);
+                scope.spawn(move || {
+                    together.wait();
+                    let asked = if i % 2 == 0 {
+                        backend.check_not_migrated("wf")
+                    } else {
+                        backend.check_not_migrated_to_write("wf")
+                    };
+                    let err = asked.unwrap_err();
+                    assert!(err.downcast_ref::<SessionMigrated>().is_some(), "{err}");
+                });
+            }
+        });
+        assert_eq!(listings.load(Ordering::SeqCst), 1);
+    }
+
+    /// Threads asking about different sessions don't wait for each other:
+    /// the bucket answers neither listing until it has both.
+    #[test]
+    fn threads_checking_two_sessions_list_side_by_side() {
+        let asked = Arc::new((Mutex::new(HashSet::new()), std::sync::Condvar::new()));
+        let seen = Arc::clone(&asked);
+        let url = all_migrated(move |prefix| {
+            let (prefixes, both) = &*seen;
+            let mut prefixes = prefixes.lock().unwrap();
+            prefixes.insert(prefix.to_string());
+            both.notify_all();
+            let _unused = both.wait_while(prefixes, |p| p.len() < 2).unwrap();
+        });
+        let tmp = TempDir::new().unwrap();
+        let backend = cloud_backend_at(tmp.path(), url);
+        std::thread::scope(|scope| {
+            for id in ["wf-a", "wf-b"] {
+                let backend = &backend;
+                scope.spawn(move || {
+                    // An unanswered listing lets a read through with a
+                    // warning, so only an answered one refuses here.
+                    let err = backend.check_not_migrated(id).unwrap_err();
+                    assert!(err.downcast_ref::<SessionMigrated>().is_some(), "{err}");
+                });
+            }
+        });
+    }
+
     #[test]
     fn a_missing_marker_costs_one_listing_and_no_retry() {
         use std::sync::atomic::{AtomicUsize, Ordering};

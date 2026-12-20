@@ -25,6 +25,11 @@ use fleet_home::{workspace_prefix, Home, Out, BUCKET, TEMPLATE};
 /// comes as far as the command can tell.
 const NEVER: Duration = Duration::from_secs(120);
 
+/// No answer a moment old stands in for a request. The sessions here were
+/// made just before the run, so by default some checks would be borrowed
+/// from the commands that made them, depending on how long those took.
+const FRESH: &[(&str, &str)] = &[("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")];
+
 /// The run's 5 s deadline, with room for a loaded host.
 const ENDED_BY: Duration = Duration::from_secs(7);
 
@@ -61,7 +66,7 @@ fn ensure_within(home: &Home, within: Duration) -> (Out, Duration) {
     let ws = home.ws.to_str().unwrap();
     let started = Instant::now();
     let mut run = home
-        .command_env(&[], &["session", "ensure", ws])
+        .command_env(FRESH, &["session", "ensure", ws])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -204,36 +209,75 @@ fn ensure_then_needed_on_a_silent_bucket_end_inside_ten_seconds() {
     assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
-/// How many runs of `ensure` it takes to land `children`'s lost copies and
-/// exit 0 on a bucket that answers each request after `latency`; `None` when
-/// `at_most` runs don't.
-fn runs_to_finish(children: usize, latency: Duration, at_most: usize) -> Option<usize> {
-    let s3 = FakeS3::start(BUCKET);
-    let home = Home::new(&s3, "machine-a");
+/// `children` sessions, each reporting to a parent of its own, whose copies
+/// the bucket lost; the copies' keys.
+fn uncopied(s3: &FakeS3, home: &Home, children: usize) -> Vec<String> {
     for i in 0..children {
-        pair(&home, &format!("k{i}-up"), &format!("k{i}"));
+        pair(home, &format!("k{i}-up"), &format!("k{i}"));
     }
-    let missing = lose_copies(&s3);
+    let missing = lose_copies(s3);
     assert_eq!(missing.len(), children, "{missing:?}");
-    s3.set_latency(latency);
+    missing
+}
+
+/// How many runs of `ensure` it takes to exit 0 with `missing` back in the
+/// bucket; `None` when `at_most` runs don't.
+fn runs_to_finish(s3: &FakeS3, home: &Home, missing: &[String], at_most: usize) -> Option<usize> {
     for run in 1..=at_most {
-        let (out, took) = ensure_within(&home, ENDED_BY);
-        eprintln!("{children} children, run {run}: {:?} in {took:?}", out.code);
+        let (out, took) = ensure_within(home, ENDED_BY);
+        eprintln!(
+            "{} children, run {run}: {:?} in {took:?}",
+            missing.len(),
+            out.code
+        );
+        if run == 1 {
+            let waiting = s3.not_gathered();
+            assert!(
+                waiting.iter().all(|keys| keys.is_empty()),
+                "never asked for side by side: {waiting:?}\n{}",
+                out.stderr
+            );
+        }
         if out.code == Some(0) {
-            assert_eq!(copies(&s3), missing);
+            assert_eq!(copies(s3), missing);
             return Some(run);
         }
     }
     None
 }
 
-/// A slow bucket that answers every request doesn't keep these paths for
-/// good: one run lands every copy. Twelve children fit in a run only when
-/// their sessions don't wait for each other.
+/// Sessions don't wait for each other, so on a slow bucket a run costs about
+/// what its slowest session does, not the sum of them all. The bucket here
+/// answers no session's first listing until every child's is waiting, and no
+/// copy's write until every copy's is: a run that checks, or writes, one
+/// session after another never gets past the first. Nothing is timed but the
+/// run's own deadline, and every other reply comes at once.
 #[test]
-fn a_slow_bucket_is_finished_in_one_run() {
-    let slow = Duration::from_millis(300);
-    assert_eq!(runs_to_finish(3, slow, 3), Some(1));
-    assert_eq!(runs_to_finish(6, slow, 3), Some(1));
-    assert_eq!(runs_to_finish(12, slow, 3), Some(1));
+fn every_childs_listing_and_write_wait_side_by_side() {
+    for children in [3, 6, 12] {
+        let s3 = FakeS3::start(BUCKET);
+        let home = Home::new(&s3, "machine-a");
+        let missing = uncopied(&s3, &home, children);
+        let prefix = workspace_prefix(&home.ws);
+        let listings: Vec<String> = (0..children).map(|i| format!("{prefix}/k{i}/")).collect();
+        s3.gather("LIST", &listings);
+        s3.gather("PUT", &missing);
+        assert_eq!(runs_to_finish(&s3, &home, &missing, 1), Some(1));
+    }
+}
+
+/// How long real runs take on a bucket that answers each request after
+/// 300 ms. It measures the host as much as koto, so it isn't part of the
+/// suite: run it by name with `--ignored --nocapture`.
+#[test]
+#[ignore = "a measurement: its result depends on the host's speed"]
+fn runs_needed_at_300_ms_a_request() {
+    for children in [3, 6, 12, 16, 24] {
+        let s3 = FakeS3::start(BUCKET);
+        let home = Home::new(&s3, "machine-a");
+        let missing = uncopied(&s3, &home, children);
+        s3.set_latency(Duration::from_millis(300));
+        let runs = runs_to_finish(&s3, &home, &missing, 5);
+        eprintln!("{children} children: finished in {runs:?} runs");
+    }
 }

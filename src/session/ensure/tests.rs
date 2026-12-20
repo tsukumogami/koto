@@ -812,9 +812,14 @@ fn settled_and_uncopied() -> Tree {
 /// What `needed`'s item rule keeps the path for: the sessions named.
 /// `needed` exits 1 exactly when there is one.
 fn kept(t: &Tree) -> Vec<String> {
-    let names = vec!["child".to_string(), "parent".to_string()];
-    let names: Vec<String> = names
-        .into_iter()
+    kept_among(t, &["child", "parent"])
+}
+
+/// [`kept`] for a path holding those of `sessions` that still exist.
+fn kept_among(t: &Tree, sessions: &[&str]) -> Vec<String> {
+    let names: Vec<String> = sessions
+        .iter()
+        .map(|n| n.to_string())
         .filter(|n| t.session_dir(n).exists())
         .collect();
     let (verdict, _) = items::judge_items(&t.backend, &names, &names, &[], &mut |s| {
@@ -915,6 +920,75 @@ fn a_record_that_cannot_be_read_keeps_the_path_and_is_reported() {
     assert_eq!(ran.report.failed.len(), 1, "{:?}", ran.report);
     assert_eq!(ran.report.exit_code(), 1);
     assert_eq!(kept(&t), ["child"]);
+}
+
+/// [`Counting`], failing only the LISTs of `receiver`'s area.
+struct FailingAt<'b> {
+    inner: BackendStore<'b>,
+    receiver: &'b str,
+}
+
+impl CopyStore for FailingAt<'_> {
+    fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String> {
+        if receiver.name == self.receiver {
+            return Err("the store can't be reached".to_string());
+        }
+        self.inner.list_area(receiver, area)
+    }
+
+    fn admit(
+        &self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        self.inner.admit(aim, receiver, holder)
+    }
+
+    fn source<'s>(&'s self, receiver: &Place) -> Result<Box<dyn CopySource + 's>, String> {
+        self.inner.source(receiver)
+    }
+
+    fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+        self.inner.put(target, bytes)
+    }
+}
+
+/// The child's check fails and its parent's, made after it, doesn't: the
+/// run still fails and the path holding both is still kept, for the child.
+/// The parent's own good check says nothing for its child, whose copy goes
+/// to the next session up when the parent is removed anyway.
+#[test]
+fn a_parent_checked_after_its_child_failed_does_not_release_the_path() {
+    let t = Tree::new();
+    t.anchor("top", None);
+    t.anchor("parent", Some("top"));
+    t.anchor("child", Some("parent"));
+    t.write("child", "settle").unwrap();
+    t.write("parent", "settle").unwrap();
+    forget_copies(&t, "parent");
+    forget_copies(&t, "top");
+    let all = ["child", "parent", "top"];
+    let store = FailingAt {
+        inner: BackendStore(&t.backend),
+        receiver: "parent",
+    };
+    let ran = walk(&t, &store, &all, &now());
+    assert_eq!(ran.report.visited, ["child", "parent"]);
+    assert_eq!(ran.report.failed.len(), 1, "{:?}", ran.report);
+    assert_eq!(ran.report.failed[0].0, "child");
+    assert_eq!(ran.report.exit_code(), 1);
+    assert!(unchecked::is_marked(t.local(), "child").unwrap());
+    assert!(!unchecked::is_marked(t.local(), "parent").unwrap());
+    assert_eq!(kept_among(&t, &all), ["child"]);
+
+    t.remove("parent");
+    assert_eq!(kept_among(&t, &all), ["child"]);
+    let before = copies_in(&t, "top").len();
+    let ran = walk(&t, &Counting::new(&t.backend), &["child", "top"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(copies_in(&t, "top").len(), before + 1);
+    assert_eq!(kept_among(&t, &all), Vec::<String>::new());
 }
 
 /// The parent goes after a run that never got to check the child: the
