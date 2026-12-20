@@ -1285,6 +1285,7 @@ pub fn init_inline_from_stdin_bytes(
 mod tests {
     use super::*;
     use crate::cache::sha256_hex;
+    use crate::cache::test_cache::TestCacheDir;
     use crate::session::local::LocalBackend;
     use std::io::Write;
     use tempfile::TempDir;
@@ -1324,31 +1325,6 @@ Done.
         path
     }
 
-    /// Isolate the XDG cache dir so tests don't share a cache with the
-    /// user's real koto cache (and don't race each other).
-    struct CacheGuard {
-        _tmp: TempDir,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl CacheGuard {
-        fn new() -> Self {
-            let tmp = TempDir::new().expect("tmp cache");
-            let prev = std::env::var_os("XDG_CACHE_HOME");
-            std::env::set_var("XDG_CACHE_HOME", tmp.path());
-            Self { _tmp: tmp, prev }
-        }
-    }
-
-    impl Drop for CacheGuard {
-        fn drop(&mut self) {
-            match self.prev.take() {
-                Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
-                None => std::env::remove_var("XDG_CACHE_HOME"),
-            }
-        }
-    }
-
     /// Two tests' cache guards overlap on different threads, as a parallel
     /// `cargo test` runs them. The first guard ending must not move the
     /// cache the second test is still using (koto#1137).
@@ -1365,7 +1341,7 @@ Done.
         let a = {
             let (a_held, b_held, a_ended) = (a_held.clone(), b_held.clone(), a_ended.clone());
             std::thread::spawn(move || {
-                let guard = CacheGuard::new();
+                let guard = TestCacheDir::new();
                 let mine = crate::cache::cache_dir();
                 a_held.wait();
                 b_held.wait();
@@ -1376,7 +1352,7 @@ Done.
         };
         let b = std::thread::spawn(move || {
             a_held.wait();
-            let _guard = CacheGuard::new();
+            let _guard = TestCacheDir::new();
             let mine = crate::cache::cache_dir();
             b_held.wait();
             a_ended.wait();
@@ -1463,7 +1439,7 @@ Done.
 
     #[test]
     fn atomic_init_leaves_no_tempfile_remnants() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -1512,7 +1488,7 @@ Done.
 
     #[test]
     fn shared_cache_compiles_each_template_once() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -1554,7 +1530,7 @@ Done.
 
     #[test]
     fn collision_maps_to_spawn_error_kind_collision() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -1592,7 +1568,7 @@ Done.
 
     #[test]
     fn missing_template_maps_to_template_not_found() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let backend = backend_in(sessions.path());
         seed_parent(&backend, "parent");
@@ -1620,7 +1596,7 @@ Done.
     /// None` so it stays a top-level workflow on disk, not a child.
     #[test]
     fn root_init_leaves_parent_workflow_none() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -1668,7 +1644,7 @@ Done.
     fn spawn_entry_is_persisted_on_workflow_initialized_event() {
         use std::collections::BTreeMap;
 
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -1744,7 +1720,7 @@ Done.
     /// filename (no directory component, no absolute cache path).
     #[test]
     fn inline_init_stores_artifact_in_session_dir_with_relative_path() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -1805,7 +1781,7 @@ Done.
     fn inline_artifact_survives_cache_eviction_across_repeated_reads() {
         use crate::engine::persistence::derive_machine_state;
 
-        let cache = CacheGuard::new();
+        let cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -1820,7 +1796,7 @@ Done.
         for tick in 0..3 {
             // Empty the global cache between ticks: a cache-dependent run
             // would break here. The session-local artifact must not.
-            let cache_dir = cache._tmp.path().join("koto");
+            let cache_dir = cache.path();
             if cache_dir.exists() {
                 std::fs::remove_dir_all(&cache_dir).expect("evict cache");
             }
@@ -1858,7 +1834,7 @@ Done.
     fn inline_artifact_resolves_after_relocate() {
         use crate::engine::persistence::derive_machine_state;
 
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -1927,7 +1903,7 @@ Done.
     /// fixed [`INLINE_SOURCE_FILENAME`] byte-for-byte identical to input.
     #[test]
     fn inline_from_stdin_bytes_persists_byte_identical_source() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let backend = backend_in(sessions.path());
 
@@ -1957,7 +1933,7 @@ Done.
     /// no half-built session directory; the error names the failing element.
     #[test]
     fn inline_from_stdin_bytes_strict_failure_creates_no_session() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let backend = backend_in(sessions.path());
 
@@ -1996,7 +1972,7 @@ Done.
         // whatever directory the spawning process happens to be in --
         // which is why the asserted value is a directory this test
         // never runs in.
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let anchor = TempDir::new().expect("anchor dir");
@@ -2056,7 +2032,7 @@ Done.
         // reading the spawning process's environment. Batch spawn and retry
         // both go through init_child_from_parent; the skip marker has its
         // own entry point.
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -2113,7 +2089,7 @@ Done.
         // The deterministic half of the race: whichever tick takes the lock
         // second re-reads the header under it, finds the record, and appends
         // no event.
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let backend = backend_in(sessions.path());
         seed_parent_anchored(&backend, "old", None);
@@ -2139,7 +2115,7 @@ Done.
 
     #[test]
     fn the_record_survives_header_rewrites() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let backend = backend_in(sessions.path());
         seed_parent_with_environment(&backend, "wf");
@@ -2167,7 +2143,7 @@ Done.
 
     #[test]
     fn top_level_session_records_the_current_directory() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let backend = backend_in(sessions.path());
@@ -2192,7 +2168,7 @@ Done.
 
     #[test]
     fn explicit_execution_dir_overrides_both_defaults() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let parent_anchor = TempDir::new().expect("parent anchor");
@@ -2226,7 +2202,7 @@ Done.
 
     #[test]
     fn a_recorded_anchor_is_canonical() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = TempDir::new().expect("sessions dir");
         let tpl_dir = TempDir::new().expect("templates dir");
         let anchor = TempDir::new().expect("anchor dir");
