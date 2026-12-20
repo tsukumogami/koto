@@ -53,6 +53,10 @@
 //! reads of one call share one time limit ([`BUCKET_LIMIT`]); what it cuts
 //! off counts as unchecked.
 //!
+//! A session superseded by `koto init --supersede` keeps the path until
+//! its successor holds the completion marker of its start-copy
+//! ([`start_copy`]): until then its decision copies may be nowhere else.
+//!
 //! The local read goes through the same two reads the rest of koto uses:
 //! [`inventory::inspect`] for each session's standing, as
 //! `koto session list --execution-dir` reads it, and the hierarchy
@@ -79,6 +83,7 @@ mod asks;
 mod bucket;
 mod copies;
 pub mod items;
+mod start_copy;
 
 pub use asks::Limit;
 
@@ -414,6 +419,13 @@ fn judge(
             why.text(first)
         ));
     }
+    // A superseded session keeps its path until its successor holds its
+    // decision copies: until then they may be nowhere else. A kept one
+    // answers before anything undecided does, as every keeper above does.
+    let handover = start_copy::look(base, &under, bucket);
+    if let Some(answer @ Answer::Needed(_)) = handover {
+        return answer;
+    }
     if let Some(first) = undecided.first() {
         return Answer::Undecided(format!(
             "can't decide{}: session {first}'s header can't be read, so where it is anchored is \
@@ -428,6 +440,9 @@ fn judge(
             String::new()
         };
         return Answer::Undecided(format!("can't decide{count}: {why}"));
+    }
+    if let Some(answer) = handover {
+        return answer;
     }
     copies::look(base, &under, &no_copies, bucket).unwrap_or(Answer::NotNeeded)
 }

@@ -209,6 +209,22 @@ impl Env {
         out["id"].as_str().unwrap().to_string()
     }
 
+    fn moot(&self, raiser: &str, id: &str) {
+        self.ok(&[
+            "decisions",
+            "moot",
+            "--in",
+            raiser,
+            "--by",
+            "session",
+            "--reason",
+            "no longer needed",
+            "--",
+            raiser,
+            id,
+        ]);
+    }
+
     fn session_id(&self, name: &str) -> String {
         let state = std::fs::read_to_string(
             self.sessions()
@@ -641,6 +657,90 @@ fn start_copy_ensure_finishes_an_owed_copy() {
     assert_eq!(env.nested("coord-s2", "coord").len(), 4);
     assert!(env.marker("coord-s2", &csid).is_file());
     assert!(!env.owed_mark("coord-s2").exists());
+}
+
+/// `coord` dispatched `worker`, which raised one question to it and mooted
+/// it, so no item is open anywhere; `coord-s2` then superseded `coord`.
+/// Returns `coord`'s session id.
+fn a_settled_handover(env: &Env) -> String {
+    env.init("coord", None);
+    env.init("worker", Some("coord"));
+    let id = env.raise("worker", "q1", "coord");
+    env.moot("worker", &id);
+    let csid = env.session_id("coord");
+    env.supersede("coord-s2", "coord");
+    csid
+}
+
+const KEPT: &str = "decision copies aren't copied into its successor coord-s2 yet";
+
+/// The predecessor keeps the path while its successor lacks the completion
+/// marker, and stops keeping it once the start-copy lands.
+#[test]
+fn session_needed_keeps_a_predecessor_until_its_start_copy_lands() {
+    let env = Env::new();
+    let csid = a_settled_handover(&env);
+    let released = env.needed();
+    assert!(!released.stdout.contains(KEPT), "{}", released.stdout);
+
+    std::fs::remove_file(env.marker("coord-s2", &csid)).unwrap();
+    env.write_owed_mark("coord-s2", "coord");
+    let before = files(&env.sessions());
+    let kept = env.needed();
+    assert_eq!(kept.code, 1, "{}\n{}", kept.stdout, kept.stderr);
+    assert!(
+        kept.stdout
+            .contains(&format!("needed: session coord's {KEPT}")),
+        "{}",
+        kept.stdout
+    );
+    assert_eq!(files(&env.sessions()), before, "a read wrote something");
+
+    env.ok(&["next", "coord-s2"]);
+    let after = env.needed();
+    assert!(!after.stdout.contains(KEPT), "{}", after.stdout);
+}
+
+/// A session no one superseded, and one whose marker names a successor
+/// this host doesn't hold, aren't kept by the start-copy rule.
+#[test]
+fn session_needed_ignores_a_session_with_no_successor() {
+    let env = Env::new();
+    env.init("coord", None);
+    let plain = env.needed();
+    assert!(!plain.stdout.contains("successor"), "{}", plain.stdout);
+
+    let env = Env::new();
+    a_settled_handover(&env);
+    std::fs::remove_dir_all(env.sessions().join("coord-s2")).unwrap();
+    let out = env.needed();
+    assert!(!out.stdout.contains("successor"), "{}", out.stdout);
+}
+
+/// What can't be read is undecided: a successor whose header can't be
+/// read, and a supersede marker that doesn't check out.
+#[test]
+fn session_needed_is_undecided_when_the_successor_cant_be_read() {
+    let env = Env::new();
+    let csid = a_settled_handover(&env);
+    // A completion marker that isn't a regular file can't say the copy is
+    // there.
+    let complete = env.marker("coord-s2", &csid);
+    std::fs::remove_file(&complete).unwrap();
+    std::fs::create_dir(&complete).unwrap();
+    let out = env.needed();
+    std::fs::remove_dir(&complete).unwrap();
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        said.contains("whether session coord's decision copies are in its successor"),
+        "{said}"
+    );
+
+    let marker = env.sessions().join("coord/ctx/koto/superseded-by");
+    std::fs::write(&marker, b"{not json").unwrap();
+    let out = env.needed();
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
 }
 
 /// A line of three runs: `coord-s3`'s area lists the copies first written
