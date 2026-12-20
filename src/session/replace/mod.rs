@@ -26,8 +26,9 @@ pub const FAULT_ENV: &str = "KOTO_TEST_REPLACE_FAULT";
 /// The test pause seam: under a debug build, `<point>:<file>` makes the run
 /// write `<file>` on reaching `<point>` and wait while it exists (at most 60
 /// seconds), so a test can overlap a second command with it. The points
-/// are `cut` (the source read, no lock taken) and `locked` (the source's
-/// locks held, nothing sealed).
+/// are `cut` (the source read, no lock taken), `locked` (the source's
+/// locks held, nothing sealed) and `sealed` (the source sealed and marked,
+/// the successor not yet at its name).
 pub const PAUSE_ENV: &str = "KOTO_TEST_REPLACE_PAUSE";
 
 /// Stop dead at `point` when [`FAULT_ENV`] names it (debug builds only).
