@@ -180,6 +180,7 @@ jobs:
           (IFS=,; echo "files=${files[*]}") >> "$GITHUB_OUTPUT"
 
       - name: Upload to Codecov
+        continue-on-error: true
         uses: codecov/codecov-action@v4
         with:
           files: ${{ steps.reports.outputs.files }}
