@@ -662,6 +662,32 @@ fn a_host_holding_the_root_or_the_last_source_reaches_the_live_session() {
 }
 
 #[test]
+fn a_host_whose_copy_already_shows_the_seal_reaches_the_live_session() {
+    let h = two_sessions();
+    h.ok(2, &h.w1, &["status", "n"]);
+    h.ok(2, &h.w1, &["status", "plain"]);
+    let a = h.replaced(&["n"]);
+
+    // The successor can't be read once: the pull brings the sealed root
+    // down, and the follow stops short of the live session.
+    h.s3.fail("GET", &log_key(&a.prefix, "n"), 500);
+    let out = h.run(2, &h.w1, &["status", "n"]);
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+    let held = String::from_utf8(h.local_log(2, "n").unwrap()).unwrap();
+    assert!(held.contains("session_superseded"), "{held}");
+    assert_ne!(h.local_id(2, "n"), a.id);
+    h.s3.clear_faults();
+
+    // The next command starts from the seal it holds.
+    h.ok(1, &h.w1, &["rewind", "plain"]);
+    let (_, plain) = h.counted(2, &["status", "plain"]);
+    let (out, n) = h.counted(2, &["status", "n"]);
+    assert_live(&out);
+    assert_eq!(h.local_id(2, "n"), a.id);
+    n.at_most(&plain, &h.p(), 2, "a copy showing the seal");
+}
+
+#[test]
 fn a_host_holding_an_older_successor_reaches_the_live_session() {
     let h = two_sessions();
     let first = h.replaced(&["n"]);
