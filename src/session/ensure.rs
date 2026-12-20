@@ -988,7 +988,9 @@ fn held_copies(cx: &mut Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, Strin
     match cx.admit(Some(&aim), receiver, position)? {
         Admission::Refused(why) => return Err(not_accepted(visit, "the session", &why)),
         Admission::Accepted(Voucher::Pointer) => {
-            return Ok(names.iter().filter_map(|n| record_of(n)).collect())
+            let mut held: BTreeSet<String> = names.iter().filter_map(|n| record_of(n)).collect();
+            held.extend(held_under_predecessors(cx, visit)?);
+            return Ok(held);
         }
         Admission::Accepted(Voucher::Link) => {}
     }
@@ -1025,6 +1027,63 @@ fn held_copies(cx: &mut Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, Strin
     let mut held = BTreeSet::new();
     for share in judged {
         held.extend(share?);
+    }
+    held.extend(held_under_predecessors(cx, visit)?);
+    Ok(held)
+}
+
+/// The visit's records its receiving session already holds nested under a
+/// run it superseded: an accepted carried envelope at
+/// `koto/children/<P-prefix>/<P>/<P-sid>/carried/<D>/<record>`.
+///
+/// A successor's start-copy moves the predecessor's copies there, and once
+/// the predecessor is handed over the successor is responsible for the
+/// child too. Without this, the copies under the child's own position would
+/// read as missing and be written a second time, so the successor would
+/// hold every record twice. Each predecessor's area is read with one LIST
+/// and judged by the reader's rule, so only an envelope the successor
+/// vouches for (through the link the start-copy writes) counts. A
+/// predecessor whose id or prefix can't be read is passed over: the copy is
+/// then written again, which loses nothing.
+fn held_under_predecessors(cx: &Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, String> {
+    let (store, backend, receiver) = (cx.store, cx.backend, &visit.receiving.receiver);
+    let mut held = BTreeSet::new();
+    let preds = crate::decisions::chain::run_predecessors(local_of(backend), &receiver.name);
+    if preds.is_empty() {
+        return Ok(held);
+    }
+    let reads = crate::decisions::route::StoreReads::new(backend);
+    let source = store.source(receiver)?;
+    let judge = Judge::new(source.as_ref());
+    for pred in preds {
+        let (Some(prefix), Ok(pred_sid)) = (
+            children::hex_prefix(backend, &reads.local_place(&pred)),
+            children::session_id_of(backend, &pred),
+        ) else {
+            continue;
+        };
+        let area = format!(
+            "{AREA}/{prefix}/{pred}/{pred_sid}/{}/{}",
+            children::CARRIED,
+            visit.session_id
+        );
+        for name in store.list_area(receiver, &area)? {
+            let Some(record) = record_of(&name).filter(|r| !held.contains(r)) else {
+                continue;
+            };
+            let Ok(key) = CopyKey::parse(&format!("{area}/{name}")) else {
+                continue;
+            };
+            if cx.deadline.passed() {
+                return Err(STOPPED.to_string());
+            }
+            if judge
+                .holds(&key)
+                .map_err(|e| format!("its copy {area}/{name} can't be checked: {e}"))?
+            {
+                held.insert(record);
+            }
+        }
     }
     Ok(held)
 }

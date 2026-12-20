@@ -650,13 +650,73 @@ fn start_copy_ensure_finishes_an_owed_copy() {
     let csid = a_half_done_start_copy(&env);
     let out = env.run(&["session", "ensure", "--owner-ended", &env.ws()]);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
-    // The four entries nested under the predecessor. The walk's
-    // missing-copy step may also write the worker's records straight into
-    // the successor, now responsible for it; that is the walk's doing, not
-    // the start-copy's, so only the nested entries are counted here.
+    // One file per record: the four nested under the predecessor, and no
+    // second copy of any at the worker's own position.
     assert_eq!(env.nested("coord-s2", "coord").len(), 4);
+    assert_eq!(
+        env.area("coord-s2").len(),
+        4,
+        "{:?}",
+        env.area("coord-s2").keys()
+    );
     assert!(env.marker("coord-s2", &csid).is_file());
     assert!(!env.owed_mark("coord-s2").exists());
+}
+
+/// The successor holds each of the worker's records nested under its
+/// predecessor; ensure, which now sends the worker's copies to the
+/// successor, writes no second copy of any at the worker's own position.
+#[test]
+fn ensure_writes_no_direct_copy_of_a_record_held_nested() {
+    let env = Env::new();
+    a_coordinator(&env, 3);
+    env.supersede("coord-s2", "coord");
+    for _ in 0..2 {
+        let out = env.run(&["session", "ensure", "--owner-ended", &env.ws()]);
+        assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+        assert_eq!(env.nested("coord-s2", "coord").len(), 3);
+        assert_eq!(
+            env.area("coord-s2").len(),
+            3,
+            "{:?}",
+            env.area("coord-s2").keys()
+        );
+    }
+}
+
+/// A record the start-copy didn't put under the predecessor is still a
+/// gap: ensure writes it into the successor exactly once, and a second run
+/// writes nothing.
+#[test]
+fn ensure_writes_a_record_missing_from_the_nested_copy_once() {
+    let env = Env::new();
+    let (wsid, ids) = a_coordinator(&env, 3);
+    env.supersede("coord-s2", "coord");
+    let prefix = env.prefix_in("coord-s2");
+    let csid = env.session_id("coord");
+    let gap = env
+        .sessions()
+        .join("coord-s2")
+        .join(AREA)
+        .join(&prefix)
+        .join("coord")
+        .join(&csid)
+        .join("carried")
+        .join(&wsid)
+        .join(&ids[1]);
+    std::fs::remove_file(&gap).unwrap();
+    for _ in 0..2 {
+        let out = env.run(&["session", "ensure", "--owner-ended", &env.ws()]);
+        assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+        let area = env.area("coord-s2");
+        assert_eq!(area.len(), 3, "{:?}", area.keys());
+        let direct: Vec<&PathBuf> = area
+            .keys()
+            .filter(|p| p.to_string_lossy().contains("/worker/"))
+            .collect();
+        assert_eq!(direct.len(), 1, "{direct:?}");
+        assert!(direct[0].ends_with(&ids[1]), "{direct:?}");
+    }
 }
 
 /// `coord` dispatched `worker`, which raised one question to it and mooted
