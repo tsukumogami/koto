@@ -378,7 +378,7 @@ Every refusal prints on stdout and writes nothing that a later run depends on:
 | Code | Exit | When |
 |------|------|------|
 | `replace_not_alone` | 2 | the source has a tie; `ties` lists every one (`child`, `dispatched`, `parent`, `request_leg`, `question`, `waiter`, `background`) |
-| `replace_source_sealed` | 2 | the source was already replaced; `successor` names its successor. Also when another run replaced it from a later point while this one waited |
+| `replace_source_sealed` | 2 | the source was already replaced; `successor` names its successor. Also when another run replaced it from a later point while this one waited. With `next`, an earlier replace on this host into `successor` hasn't finished and this run named another `--as`: run `next`, then this command again |
 | `replace_source_superseded` | 2 | the source was superseded with `koto init --supersede`; `successor` names the session that took it over |
 | `replace_source_migrated` | 2 | the source was imported into another workspace, or an import's takeover of it is half done. Under the cloud backend, `import: "unfinished"` says an import may still be under way or has moved the source; an import that lands after the seal also refuses this way, after the seal is withdrawn and the successor deleted; when some of the successor couldn't be deleted the message says so, and running the same replace again deletes the rest |
 | `replace_source_is_anchor` | 2 | the source is an anchor, which is never replaced |

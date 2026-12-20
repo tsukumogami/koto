@@ -1952,6 +1952,66 @@ fn an_as_name_with_a_moved_sessions_marker_or_a_back_reference_says_so() {
     }
 }
 
+/// A re-run after the swap whose record DELETE fails keeps the staging
+/// directory and its copy of the record, so the next run still finds the
+/// record, even after a kept name, and deletes it.
+#[test]
+fn a_record_the_rerun_cant_delete_is_deleted_by_the_next_run() {
+    for (args, target) in [(&["n"][..], "n"), (&["n", "--as", "new"][..], "new")] {
+        let h = Hosts::new();
+        h.source();
+        let out = h
+            .cmd(1, &h.w1)
+            .args(["session", "replace"])
+            .args(args)
+            .env("KOTO_TEST_REPLACE_FAULT", "after-mirror")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(86), "{target}: {}", text(&out));
+        let records = h.records("n");
+        assert_eq!(records.len(), 1, "{target}");
+        // Two requests: rust-s3 retries a failed one once.
+        h.s3.fail_times("DELETE", &records[0], 403, 2);
+        let v = h.replaced(args);
+        assert_eq!(v["resumed"], true, "{target}: {v:#}");
+        assert_eq!(h.records("n"), records, "{target}");
+        h.s3.clear_faults();
+        let v = h.replaced(args);
+        assert_eq!(v["resumed"], true, "{target}: {v:#}");
+        assert!(h.records("n").is_empty(), "{target}");
+        let claim = format!("{}/{target}/replace-target.json", h.p());
+        assert!(h.s3.object(&claim).is_none(), "{target}");
+        assert_eq!(h.state(1, target), "middle", "{target}");
+    }
+}
+
+/// A run that asks for another successor than an earlier unfinished attempt
+/// made is refused, before and after the swap, and never reported as that
+/// attempt's result.
+#[test]
+fn a_rerun_asking_for_another_name_doesnt_finish_an_earlier_attempt() {
+    for fault in ["after-seal", "after-mirror"] {
+        let h = Hosts::new();
+        h.source();
+        let out = h
+            .cmd(1, &h.w1)
+            .args(["session", "replace", "n", "--as", "a"])
+            .env("KOTO_TEST_REPLACE_FAULT", fault)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(86), "{fault}: {}", text(&out));
+        let out = h.replace(&["n", "--as", "b"]);
+        let v = refusal(&out, "replace_source_sealed", 2);
+        assert_eq!(v["error"]["next"], "koto session replace n --as a", "{v:#}");
+        assert_eq!(h.records("n").len(), 1, "{fault}");
+        assert!(!h.sessions(1).join("b").exists(), "{fault}");
+        let v = h.replaced(&["n", "--as", "a"]);
+        assert_eq!(v["resumed"], true, "{fault}: {v:#}");
+        assert_eq!(v["successor"]["name"], "a", "{fault}: {v:#}");
+        assert!(h.records("n").is_empty(), "{fault}");
+    }
+}
+
 /// A successor that kept its name is replaced again the same way: the next
 /// successor takes the name at a place of its own.
 #[test]

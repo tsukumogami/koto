@@ -708,7 +708,13 @@ apart and not a session started at NEW. These rules cover those:
   been written to since, with uploads still owed. So the re-run never fetches
   the successor again: it deletes the claim and the record and keeps the
   copy. After a kept name, N leads to the successor, so the copy is also the
-  only way back to the source's prefix, where the record is.
+  only way back to the source's prefix, where the record is. So the staging
+  directory goes only once the claim and the record are deleted, and a
+  failed delete leaves the next run that way back.
+- A re-run may leave out the `--as` the attempt was given. One that names
+  another `--as` never finishes the earlier attempt as its own: before or
+  after the swap, it refuses `replace_source_sealed` with `next` naming the
+  command that finishes it.
 - `koto session cleanup` is how a person frees that name, so it deletes the
   bucket's copy only when that is the session this host held as the command
   started. It also leaves a pending successor, and a source sealed for one,
