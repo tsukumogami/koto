@@ -14,7 +14,7 @@ use crate::template::compile::compile;
 /// cache moves with the rest of the koto root, so a run isolated by that one
 /// variable writes nothing into the home directory.
 ///
-/// In unit tests a [`test_cache::TestCacheDir`] held by the calling thread
+/// In unit tests a `test_cache::TestCacheDir` held by the calling thread
 /// wins over all of these; outside `cfg(test)` that check doesn't exist.
 pub(crate) fn cache_dir() -> PathBuf {
     #[cfg(test)]
