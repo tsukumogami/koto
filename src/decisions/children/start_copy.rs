@@ -12,7 +12,7 @@
 //! keeps flat keys: S3's area holds S1's entries under S2's segments with
 //! `via` [S2, S1].
 //!
-//! Every write lands in S. S writes its own delivery link for P,
+//! Every write of the copy lands in S. S writes its own delivery link for P,
 //! `koto/child-links/<P-prefix>/<P>/<P-session-id>`, through the same
 //! admission a child's copy goes through, since nothing else in S vouches
 //! for P: without it S's reader would list every entry as unlinked.
@@ -20,6 +20,12 @@
 //! The order is what makes the copy safe to cut short anywhere ([`run_with`]
 //! numbers its own steps, which split some of these further):
 //!
+//! - Before any of it, `koto init --supersede` writes the owed record,
+//!   `koto/start-copy-owed` in P ([`OwedRecord`]), after P's fence and
+//!   before P's supersede marker. The order rule: the owed record lands no
+//!   later than the marker, so nothing that sees P superseded can miss that
+//!   its copies are owed. `koto session needed` keeps P on the record
+//!   until S's completion marker lands, even before S exists.
 //! - The owed signal, `koto/children-start-owed/<P-session-id>` in S, and
 //!   then the owed mark, `<koto root>/fleet/owed-start-copy/<S>`, are
 //!   written before anything is listed or put, so a crash past this point
@@ -29,7 +35,8 @@
 //!   host. When the mark isn't written (it, or the signal before it,
 //!   failed), nothing on this host would retry the copy
 //!   ([`StartCopyError::Unrecorded`]), so `koto init --supersede` refuses
-//!   rather than report the copy as owed.
+//!   rather than report the copy as owed; P's owed record keeps P until a
+//!   re-run finishes it.
 //! - P's area is listed once and S's once. A line whose entries would put
 //!   more than [`MAX_START_COPY_ENTRIES`] in S is refused before any copy
 //!   is read; the mark stays, so the refusal stays visible.
@@ -38,7 +45,8 @@
 //! - Once every entry is in S, `koto/children-start-complete/<P-session-id>`
 //!   is written in S, create-only, and only then is the mark removed. The
 //!   completion marker is never written while an entry is missing; `koto
-//!   session needed` keeps P while S holds the owed signal without it.
+//!   session needed` keeps P while P holds the owed record, or S the owed
+//!   signal, without it.
 //!
 //! # Earlier runs of the line
 //!
@@ -87,8 +95,8 @@ use serde::{Deserialize, Serialize};
 use super::carry::{carried_entries, envelope_from};
 use super::read::{self, CopyKey, CopySource, PointerRead, Standing};
 use super::{
-    create, hex_prefix, local_of, spool, Aim, Created, Deliver, Direct, Holder, Put, Sender, Sent,
-    Target, AREA, CARRIED,
+    create, create_local, hex_prefix, local_of, spool, Aim, Created, Deliver, Direct, Holder, Put,
+    Sender, Sent, Target, AREA, CARRIED,
 };
 use crate::decisions::marker::{self, SupersedeMarker, MAX_MARKER_BYTES, SUPERSEDED_BY_KEY};
 use crate::decisions::route::{get_if_listed, Place, StoreReads, TreeReads, REQUEST_WAIT};
@@ -509,6 +517,168 @@ fn owed_in(backend: &Backend, place: &Place) -> Result<Vec<String>, String> {
                 .collect()))
         }
     }
+}
+
+// ===== The owed record =====
+
+/// The owed record's key, under the predecessor's `ctx/`.
+pub const OWED_RECORD_KEY: &str = "koto/start-copy-owed";
+
+/// The most bytes an owed record may hold.
+pub(crate) const MAX_RECORD_BYTES: usize = MAX_MARK_BYTES;
+
+/// The test seam that makes every write of the owed record fail.
+const RECORD_FAULT: &str = "start_copy_record_unwritable";
+
+/// What `koto/start-copy-owed` in P holds: the successor that owes itself
+/// P's decision copies, by name and session id.
+///
+/// It is P's own word that its copies are owed, where the owed signal is
+/// S's. `koto init --supersede` writes it after the fence and before the
+/// supersede marker, so nothing can see P superseded without also seeing
+/// that its start-copy is owed: `koto session needed` keeps P on it until
+/// the successor's completion marker lands, whatever the successor holds
+/// besides, and also while the successor doesn't exist yet. It is a record
+/// of its own and not a field of the marker because koto 0.58 and 0.59
+/// parse the marker with `deny_unknown_fields`: a field added there would
+/// make every older reader take P as unreadable. Write-once
+/// ([`crate::decisions::is_write_once_key`]) and never removed: the
+/// completion marker supersedes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwedRecord {
+    pub v: u32,
+    pub successor: marker::Successor,
+}
+
+impl OwedRecord {
+    /// The record naming the successor `name` with session id `id`.
+    pub(crate) fn new(name: &str, id: &str) -> Self {
+        OwedRecord {
+            v: VERSION,
+            successor: marker::Successor {
+                name: name.to_string(),
+                id: id.to_string(),
+            },
+        }
+    }
+
+    /// Parse and check a record body: at most [`MAX_RECORD_BYTES`], version
+    /// 1, no field it doesn't know, and a successor name and session id
+    /// that can name a session.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(format!("is larger than {MAX_RECORD_BYTES} bytes"));
+        }
+        let record: OwedRecord =
+            serde_json::from_slice(bytes).map_err(|e| format!("doesn't parse: {e}"))?;
+        if record.v != VERSION {
+            return Err(format!("has version {}, not {VERSION}", record.v));
+        }
+        if !is_session_name(&record.successor.name) || !is_target_id(&record.successor.id) {
+            return Err("names an invalid successor".to_string());
+        }
+        Ok(record)
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        // A struct of strings always serializes.
+        serde_json::to_vec(self).expect("an owed record serializes")
+    }
+}
+
+/// The owed record in the local session whose context directory is
+/// `ctx_dir`: one `stat`, and a read when the file is there. `Ok(None)`
+/// when there is none. A record that isn't a regular file, is too large or
+/// doesn't check is `Err`, never taken as absent.
+pub(crate) fn read_record(ctx_dir: &std::path::Path) -> Result<Option<OwedRecord>, String> {
+    let path = crate::decisions::store::key_path(ctx_dir, OWED_RECORD_KEY);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("its start-copy owed record can't be read: {e}")),
+        Ok(_) => {}
+    }
+    let bytes = super::read_bounded(&path, MAX_RECORD_BYTES as u64)
+        .map_err(|e| format!("its start-copy owed record {e}"))?;
+    OwedRecord::parse(&bytes)
+        .map(Some)
+        .map_err(|e| format!("its start-copy owed record {e}"))
+}
+
+/// Whether P at `pred` holds an owed record, without reading it: one
+/// `stat` in this host's store, or in the bucket (when `pred` names a
+/// workspace prefix under the cloud backend) one listing of its exact key.
+/// A re-run of `koto init --supersede` asks this first, so a record its
+/// earlier run wrote costs no GET.
+pub(crate) fn has_record(backend: &Backend, pred: &Place) -> Result<bool, String> {
+    match backend {
+        Backend::Cloud(cloud) if !pred.prefix.is_empty() => {
+            let object = format!("{}/{}/ctx/{OWED_RECORD_KEY}", pred.prefix, pred.name);
+            let listed = cloud
+                .fleet_list_within(&object, REQUEST_WAIT)
+                .map_err(|e| format!("listing {object} in the bucket failed: {e}"))?;
+            Ok(listed.iter().any(|l| l.key == object))
+        }
+        _ => {
+            let ctx = local_of(backend).ctx_path(&pred.name);
+            let path = crate::decisions::store::key_path(&ctx, OWED_RECORD_KEY);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(format!("{} can't be read: {e}", path.display())),
+            }
+        }
+    }
+}
+
+/// Write `record` in P at `pred`, create-only: in the bucket under P's
+/// workspace prefix (`If-None-Match: *`) when `pred` names one under the
+/// cloud backend, then best-effort in this host's copy of P; else in this
+/// host's store, as the supersede marker is written. `Ok(true)` when this
+/// call wrote it, `Ok(false)` when the same record was already there. A
+/// record already there naming another successor, or one that doesn't
+/// check, is left as it is and is `Err`.
+pub(crate) fn write_record(
+    backend: &Backend,
+    pred: &Place,
+    record: &OwedRecord,
+) -> Result<bool, String> {
+    if crate::decisions::fault(RECORD_FAULT) {
+        return Err("refused by the test seam".to_string());
+    }
+    let body = record.to_bytes();
+    let created = match backend {
+        Backend::Cloud(_) if !pred.prefix.is_empty() => {
+            create(backend, pred, OWED_RECORD_KEY, &body)?
+        }
+        _ => create_local(local_of(backend), pred, OWED_RECORD_KEY, &body)?,
+    };
+    let written = match created {
+        Created::Yes => true,
+        Created::Held(held) => match OwedRecord::parse(&held) {
+            Ok(found) if &found == record => false,
+            Ok(_) => {
+                return Err(format!(
+                    "the start-copy owed record in '{}' names another successor; it is left as \
+                     it is",
+                    shown(&pred.name)
+                ))
+            }
+            Err(e) => return Err(format!("the start-copy owed record already there {e}")),
+        },
+    };
+    if let Backend::Cloud(cloud) = backend {
+        let local = cloud.local();
+        if !pred.prefix.is_empty() && local.exists(&pred.name) {
+            let _ = crate::decisions::store::publish_create_only(
+                &SessionBackend::session_dir(local, &pred.name),
+                &local.ctx_path(&pred.name),
+                OWED_RECORD_KEY,
+                &body,
+            );
+        }
+    }
+    Ok(written)
 }
 
 // ===== The copy =====

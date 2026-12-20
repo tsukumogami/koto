@@ -529,11 +529,16 @@ fn session_needed_keeps_a_predecessor_whose_unpulled_successor_owes_its_copy() {
 /// When the unpulled successor's prefix can't be found (no back-reference
 /// beside the predecessor names it) or read (the listing fails), whether
 /// its start-copy landed isn't known: undecided, exit 2, never released.
+/// The predecessor's owed record is removed, as a koto that wrote none
+/// leaves it: with the record, no back-reference keeps the predecessor
+/// (see `session_needed_keeps_a_predecessor_on_its_owed_record_alone`).
 #[test]
 fn session_needed_is_undecided_when_an_unpulled_successors_prefix_isnt_known() {
     let h = Host::new();
     let (_, _, pointer) = an_unpulled_successor_owing_its_copy(&h);
     let ws = h.ws.to_str().unwrap();
+    h.s3.remove(&h.ctx("coord", RECORD));
+    let _ = std::fs::remove_file(h.sessions().join("coord/ctx").join(RECORD));
     let pointer_bytes = h.s3.object(&pointer).unwrap();
     h.s3.remove(&pointer);
 
@@ -556,4 +561,76 @@ fn session_needed_is_undecided_when_an_unpulled_successors_prefix_isnt_known() {
         said.contains("whether session coord's decision copies are in its successor"),
         "{said}"
     );
+}
+
+/// The start-copy owed record's context key, in the predecessor.
+const RECORD: &str = "koto/start-copy-owed";
+
+/// The predecessor's owed record alone keeps it, read from the bucket when
+/// this host's copy lacks it: with the unpulled successor's owed signal
+/// gone, `coord` is still kept while `coord-s2` has no completion marker,
+/// and so it is with no back-reference naming `coord-s2` either (the create
+/// writes it, so the successor may not exist yet). Once the completion
+/// marker is there, `coord` is released.
+#[test]
+fn session_needed_keeps_a_predecessor_on_its_owed_record_alone() {
+    let h = Host::new();
+    let (done, bytes, pointer) = an_unpulled_successor_owing_its_copy(&h);
+    let ws = h.ws.to_str().unwrap();
+    let csid = h.session_id("coord");
+    h.s3.remove(&h.ctx("coord-s2", &format!("koto/children-start-owed/{csid}")));
+    let record = h.ctx("coord", RECORD);
+    let held: Value = serde_json::from_slice(&h.s3.object(&record).expect("no owed record"))
+        .unwrap_or_else(|e| panic!("the owed record isn't JSON: {e}"));
+    assert_eq!(held["successor"]["name"], "coord-s2");
+    // This host's copy may hold it too; without it only the bucket can say.
+    let _ = std::fs::remove_file(h.sessions().join("coord/ctx").join(RECORD));
+
+    h.s3.clear_requests();
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(KEPT), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        h.s3.requests().iter().any(|r| r.key == record),
+        "the owed record wasn't read from the bucket"
+    );
+
+    let pointer_bytes = h.s3.object(&pointer).unwrap();
+    h.s3.remove(&pointer);
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(KEPT), "{}\n{}", out.stdout, out.stderr);
+
+    h.s3.put(&pointer, &pointer_bytes);
+    h.s3.put(&done, &bytes);
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(!said.contains("successor"), "{said}");
+}
+
+/// The owed record is put beside the predecessor's state object with
+/// `If-None-Match: *`, after the fence and before the supersede marker.
+#[test]
+fn init_supersede_puts_the_owed_record_before_the_marker() {
+    let h = Host::new();
+    h.init("coord", None);
+    h.s3.clear_requests();
+    h.supersede("coord-s2", "coord");
+    let record = h.ctx("coord", RECORD);
+    let marker = h.ctx("coord", "koto/superseded-by");
+    let reqs = h.s3.requests();
+    let first_put = |key: &str| {
+        reqs.iter()
+            .position(|r| r.method == "PUT" && r.key == key)
+            .unwrap_or_else(|| panic!("no PUT of {key}"))
+    };
+    let (at_record, at_marker) = (first_put(&record), first_put(&marker));
+    assert!(
+        at_record < at_marker,
+        "record {at_record} after marker {at_marker}"
+    );
+    assert_eq!(reqs[at_record].if_none_match.as_deref(), Some("*"));
+    let held: Value = serde_json::from_slice(&h.s3.object(&record).unwrap()).unwrap();
+    assert_eq!(held["successor"]["name"], "coord-s2");
+    assert_eq!(held["successor"]["id"], h.session_id("coord-s2").as_str());
 }

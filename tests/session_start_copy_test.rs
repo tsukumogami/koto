@@ -283,6 +283,11 @@ impl Env {
             .join(pred_sid)
     }
 
+    /// The start-copy owed record `init --supersede` writes in `pred`.
+    fn record(&self, pred: &str) -> PathBuf {
+        self.sessions().join(pred).join("ctx/koto/start-copy-owed")
+    }
+
     fn owed_mark(&self, succ: &str) -> PathBuf {
         self.root.join("fleet/owed-start-copy").join(succ)
     }
@@ -426,8 +431,8 @@ fn init_supersede_skips_an_entry_its_pointer_doesnt_name() {
 
 /// The start-copy writes nothing in the predecessor: a re-run of init that
 /// has the whole copy to put again leaves every file of the predecessor as
-/// it was, and the first run changes only its log and its supersede marker
-/// there.
+/// it was, and the first run changes only its log, its start-copy owed
+/// record and its supersede marker there.
 #[test]
 fn init_supersede_changes_only_the_marker_and_log_in_the_predecessor() {
     let env = Env::new();
@@ -454,10 +459,14 @@ fn init_supersede_changes_only_the_marker_and_log_in_the_predecessor() {
         }))
         .filter(|p| !p.ends_with(".lock"))
         .collect();
-    // The fence's log line and marker, and the continued-by back-reference
-    // the create records beside the predecessor: all written before the
-    // start-copy runs.
-    let expected = ["ctx/koto/superseded-by", "koto-coord.state.jsonl"];
+    // The fence's log line, the owed record and the marker, and the
+    // continued-by back-reference the create records beside the
+    // predecessor: all written before the start-copy runs.
+    let expected = [
+        "ctx/koto/start-copy-owed",
+        "ctx/koto/superseded-by",
+        "koto-coord.state.jsonl",
+    ];
     assert!(
         changed
             .iter()
@@ -865,7 +874,8 @@ fn session_needed_keeps_a_predecessor_until_its_start_copy_lands() {
 }
 
 /// A session no one superseded, and one whose marker names a successor
-/// this host doesn't hold, aren't kept by the start-copy rule.
+/// this host doesn't hold, with no owed record (as a koto with no
+/// start-copy leaves it), aren't kept by the start-copy rule.
 #[test]
 fn session_needed_ignores_a_session_with_no_successor() {
     let env = Env::new();
@@ -876,6 +886,7 @@ fn session_needed_ignores_a_session_with_no_successor() {
     let env = Env::new();
     a_settled_handover(&env);
     std::fs::remove_dir_all(env.sessions().join("coord-s2")).unwrap();
+    std::fs::remove_file(env.record("coord")).unwrap();
     let out = env.needed();
     assert!(!out.stdout.contains("successor"), "{}", out.stdout);
 }
@@ -900,10 +911,187 @@ fn session_needed_is_undecided_when_the_successor_cant_be_read() {
         "{said}"
     );
 
+    // With no owed record, the marker is what `coord` is judged by; one
+    // that doesn't parse is undecided.
+    std::fs::remove_file(env.record("coord")).unwrap();
     let marker = env.sessions().join("coord/ctx/koto/superseded-by");
     std::fs::write(&marker, b"{not json").unwrap();
     let out = env.needed();
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+
+    // So is an owed record that doesn't parse.
+    std::fs::write(env.record("coord"), b"{not json").unwrap();
+    let out = env.needed();
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+}
+
+/// `coord` dispatched `worker`, which raised one question to it and mooted
+/// it, so no item is open anywhere. Returns `coord`'s session id.
+fn a_settled_coordinator(env: &Env) -> String {
+    env.init("coord", None);
+    env.init("worker", Some("coord"));
+    let id = env.raise("worker", "q1", "coord");
+    env.moot("worker", &id);
+    env.session_id("coord")
+}
+
+/// Whether `out` says `coord` is kept for its start-copy.
+fn kept_for_the_copy(out: &Out) -> bool {
+    out.code == 1
+        && out
+            .stdout
+            .contains(&format!("needed: session coord's {KEPT}"))
+}
+
+/// A crash after the owed record and the marker and before the successor
+/// exists keeps the predecessor: the record says its copies are owed, and a
+/// successor that doesn't exist can't hold them. The same command run again
+/// creates the successor and finishes the copy, and the predecessor is
+/// released once the completion marker is there. The sessions directory,
+/// read-only, stops the create where a crash would.
+#[test]
+fn session_needed_keeps_a_predecessor_whose_successor_isnt_created_yet() {
+    if is_root() {
+        return;
+    }
+    let env = Env::new();
+    let csid = a_settled_coordinator(&env);
+    let sessions = env.sessions();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = env.supersede_env("coord-s2", "coord", &[]);
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(env.record("coord").is_file(), "no owed record");
+    assert!(env
+        .sessions()
+        .join("coord/ctx/koto/superseded-by")
+        .is_file());
+    assert!(!env.sessions().join("coord-s2").exists());
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(env.record("coord")).unwrap()).unwrap();
+    assert_eq!(record["successor"]["name"], "coord-s2");
+
+    let kept = env.needed();
+    assert!(kept_for_the_copy(&kept), "{}\n{}", kept.stdout, kept.stderr);
+
+    let out = env.supersede("coord-s2", "coord");
+    assert_eq!(out["outcome"], "unchanged", "{out}");
+    assert_eq!(
+        record["successor"]["id"],
+        env.session_id("coord-s2").as_str()
+    );
+    assert!(env.marker("coord-s2", &csid).is_file());
+    let released = env.needed();
+    assert!(
+        !released.stdout.contains(KEPT),
+        "{}\n{}",
+        released.stdout,
+        released.stderr
+    );
+}
+
+/// A re-run over a fenced predecessor whose marker has no owed record
+/// beside it (a run stopped before the record, or made by a koto that wrote
+/// none) writes the record while the copy isn't complete, so the
+/// predecessor is kept until it is, even with no owed signal in the
+/// successor. Here the re-run's copy can't read the predecessor's area, so
+/// it stays owed; the successor's next tick finishes it.
+#[test]
+fn init_supersede_rerun_writes_a_missing_owed_record() {
+    if is_root() {
+        return;
+    }
+    let env = Env::new();
+    let csid = a_settled_coordinator(&env);
+    env.supersede("coord-s2", "coord");
+    let s2 = env.sessions().join("coord-s2");
+    std::fs::remove_dir_all(s2.join(AREA)).unwrap();
+    std::fs::remove_dir_all(s2.join("ctx/koto/child-links")).unwrap();
+    std::fs::remove_dir_all(s2.join("ctx/koto/children-start-owed")).unwrap();
+    std::fs::remove_file(env.marker("coord-s2", &csid)).unwrap();
+    std::fs::remove_file(env.record("coord")).unwrap();
+    // As a koto with no record leaves it: nothing keeps `coord`.
+    let before = env.needed();
+    assert!(!before.stdout.contains(KEPT), "{}", before.stdout);
+
+    let area = env.sessions().join("coord").join(AREA);
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = env.supersede_env("coord-s2", "coord", &[]);
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["start_copy"], "owed");
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(env.record("coord")).unwrap()).unwrap();
+    assert_eq!(record["successor"]["name"], "coord-s2");
+    assert_eq!(
+        record["successor"]["id"],
+        env.session_id("coord-s2").as_str()
+    );
+    let kept = env.needed();
+    assert!(kept_for_the_copy(&kept), "{}\n{}", kept.stdout, kept.stderr);
+
+    env.ok(&["next", "coord-s2"]);
+    assert!(env.marker("coord-s2", &csid).is_file());
+    let released = env.needed();
+    assert!(!released.stdout.contains(KEPT), "{}", released.stdout);
+}
+
+/// A run whose owed signal couldn't be written (the test seam fails every
+/// write of it) no longer leaves the predecessor clear: its owed record
+/// went in before the marker, so `koto session needed` keeps it while the
+/// successor holds no completion marker and no signal. The signal comes
+/// before the owed mark, so with it failed the copy isn't queued and init
+/// refuses `start_copy_unrecorded`; the same command run again finishes the
+/// copy and releases the predecessor.
+#[test]
+fn session_needed_keeps_a_predecessor_whose_owed_signal_failed() {
+    let env = Env::new();
+    let csid = a_settled_coordinator(&env);
+    let out = env.supersede_env(
+        "coord-s2",
+        "coord",
+        &[("KOTO_TEST_DECISIONS_FAULT", "start_copy_owed_unwritable")],
+    );
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["code"], "start_copy_unrecorded");
+    let signal = env
+        .sessions()
+        .join("coord-s2/ctx/koto/children-start-owed")
+        .join(&csid);
+    assert!(!signal.exists());
+    assert!(env.record("coord").is_file());
+    let kept = env.needed();
+    assert!(kept_for_the_copy(&kept), "{}\n{}", kept.stdout, kept.stderr);
+
+    env.supersede("coord-s2", "coord");
+    assert!(env.marker("coord-s2", &csid).is_file());
+    let released = env.needed();
+    assert!(!released.stdout.contains(KEPT), "{}", released.stdout);
+}
+
+/// An owed record that can't be written refuses `persistence_error`, exit
+/// 3, with the predecessor fenced and neither its marker nor the successor
+/// written; the same command run again writes both and finishes.
+#[test]
+fn init_supersede_refuses_an_owed_record_it_cant_write() {
+    let env = Env::new();
+    let csid = a_settled_coordinator(&env);
+    let out = env.supersede_env(
+        "coord-s2",
+        "coord",
+        &[("KOTO_TEST_DECISIONS_FAULT", "start_copy_record_unwritable")],
+    );
+    assert_eq!(out.code, 3, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["code"], "persistence_error");
+    assert!(!env.record("coord").exists());
+    assert!(!env.sessions().join("coord/ctx/koto/superseded-by").exists());
+    assert!(!env.sessions().join("coord-s2").exists());
+
+    let out = env.supersede("coord-s2", "coord");
+    assert_eq!(out["outcome"], "unchanged", "{out}");
+    assert_eq!(out["marker"], "written", "{out}");
+    assert!(env.record("coord").is_file());
+    assert!(env.marker("coord-s2", &csid).is_file());
 }
 
 /// `coord-s2`'s own start-copy is left owed when `coord-s3` supersedes it:
@@ -953,10 +1141,11 @@ fn start_copy_waits_for_an_owed_predecessor_copy_and_ensure_finishes_the_line() 
     assert_eq!(names, vec!["coord-s2", "coord"]);
 }
 
-/// A line made by a koto with no start-copy: `coord-s2` holds neither an
-/// owed signal nor a completion marker for `coord`. `koto session needed`
-/// doesn't keep `coord` for it, and `coord-s3`'s start-copy doesn't wait on
-/// it: it finishes and writes its completion marker.
+/// A line made by a koto with no start-copy: `coord` holds no owed record
+/// and `coord-s2` neither an owed signal nor a completion marker for
+/// `coord`. `koto session needed` doesn't keep `coord` for it, and
+/// `coord-s3`'s start-copy doesn't wait on it: it finishes and writes its
+/// completion marker.
 #[test]
 fn start_copy_and_needed_pass_a_line_never_owed_a_copy() {
     let env = Env::new();
@@ -965,6 +1154,7 @@ fn start_copy_and_needed_pass_a_line_never_owed_a_copy() {
     assert!(ctx.join("children-start-owed").join(&csid).is_file());
     std::fs::remove_dir_all(ctx.join("children-start-owed")).unwrap();
     std::fs::remove_dir_all(ctx.join("children-start-complete")).unwrap();
+    std::fs::remove_file(env.record("coord")).unwrap();
     let out = env.needed();
     assert!(
         !out.stdout.contains("aren't copied into its successor"),
