@@ -229,6 +229,16 @@ The remedy is the same: continue in the session `newest` names.
 - `replace_unsupported` (exit 2): `--from`, `--trust-template` or `--child-gone` under the local backend, or a bucket without conditional writes.
 - `replace_floor_unmet` (exit 2, cloud backend): the bucket's version floor is missing or below the release whose readers honour a replace, so nothing was sealed. The attempt is kept: once someone with authority over the bucket raises the floor (`koto session floor raise`), run `next`. Don't raise the floor yourself unless you were told to.
 
+### A replaced session on another host
+
+Under the cloud backend you can keep using a session's name after another host replaced it: the first command that names it follows the name to the live session and runs there, so nothing changes for you. Three refusals can come out of that, each exit 2 with nothing changed on this host:
+
+- `session_replace_pending`: the replace that made the successor hasn't released it. `next` is `koto session replace <name>`, to run on the host the message names, which started it. If that isn't you, tell the user and wait; then run your command again.
+- `session_follow_refused`: a place the replaces lead to doesn't check out, holds no log, or the chain loops; `place` says where it stopped. If the message says a log couldn't be read, run the command again. Otherwise tell the user: something in the bucket wasn't written by a replace of this name. Don't edit the bucket to get past it.
+- `session_superseded` naming a successor and its `place`: your command read the session before the replace landed. Nothing was written. Run the next command and it runs on the live session; re-submit what the refused write carried only after reading that session's state.
+
+When this host's copy held writes the bucket never took, koto keeps that copy whole under `.kept-follow/<name>-<session id>` in the sessions directory, says so on stderr, and runs on the live session. Tell the user where it is; don't delete it.
+
 ## session_unlocated
 
 Under the cloud backend a session records the prefix it was created under (`origin.store.prefix`), and koto reads and writes a named session at that prefix from any directory: `koto status`, the `koto context` commands, `koto decisions`, `koto overrides`, `koto rewind`, `koto cancel` and `koto session resolve` all work on the session's own copy wherever they run. Run from anywhere but the session's own workspace, the copy is read strictly: a bucket that can't answer fails the command rather than answer from this host's copy.
