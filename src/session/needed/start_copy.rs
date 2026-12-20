@@ -18,8 +18,10 @@
 //! marker the bucket couldn't be asked about.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use super::{read_header, read_prefix, Answer, Bucket};
+use super::asks::{self, Limit, Missed};
+use super::{read_header, read_prefix, Answer, Bucket, PathReads};
 use crate::decisions::children::start_copy::complete_key;
 use crate::decisions::marker;
 use crate::decisions::route::get_if_listed;
@@ -43,8 +45,8 @@ enum Seen {
 
 /// `Needed` for the first session under the path whose successor hasn't
 /// copied its decision copies yet, else `Undecided` for the first that
-/// couldn't be judged, else `None`. Every read is local or one bucket GET;
-/// nothing is written.
+/// couldn't be judged, else `None`. Every read is local or a bucket read
+/// inside the call's shared limit ([`get_within`]); nothing is written.
 pub(super) fn look(base: &Path, under: &[String], bucket: &Bucket) -> Option<Answer> {
     let mut unread: Option<String> = None;
     for pred in under {
@@ -118,12 +120,12 @@ fn judge(base: &Path, pred: &str, bucket: &Bucket) -> Seen {
     match bucket {
         Bucket::None => Seen::Owed { succ },
         Bucket::Unavailable => Seen::Unread("the bucket can't be read".to_string()),
-        Bucket::Reads(reads, _) => {
+        Bucket::Reads(reads, limit) => {
             let Some(prefix) = read_prefix(base, &succ) else {
                 return Seen::Owed { succ };
             };
             let object = format!("{prefix}/{succ}/ctx/{key}");
-            match get_if_listed(reads.as_ref(), &object, MAX_COMPLETE_BYTES) {
+            match get_within(reads, *limit, object, MAX_COMPLETE_BYTES) {
                 Ok(Some(_)) => Seen::Clear,
                 Ok(None) => Seen::Owed { succ },
                 Err(why) => Seen::Unread(why),
@@ -149,8 +151,7 @@ fn bucket_marker(
     // Only a session whose log here holds the supersede fence is asked
     // about: `init --supersede` appends the fence before it writes the
     // marker, so a log with no fence has no marker, and every other session
-    // under the path costs no request. That keeps this check out of the
-    // call's bucket limit, which the copies look shares out.
+    // under the path costs no request.
     let log = base.join(pred).join(state_file_name(pred));
     let fenced = std::fs::read_to_string(&log)
         .ok()
@@ -158,18 +159,130 @@ fn bucket_marker(
     if !fenced {
         return Ok(None);
     }
-    let reads = match bucket {
-        Bucket::Reads(reads, _) => reads,
+    let (reads, limit) = match bucket {
+        Bucket::Reads(reads, limit) => (reads, *limit),
         _ => return Err("the bucket can't be read".to_string()),
     };
     let Some(prefix) = read_prefix(base, pred) else {
         return Ok(None);
     };
     let object = format!("{prefix}/{pred}/ctx/{}", marker::SUPERSEDED_BY_KEY);
-    match get_if_listed(reads.as_ref(), &object, marker::MAX_MARKER_BYTES)? {
+    match get_within(reads, limit, object, marker::MAX_MARKER_BYTES)? {
         None => Ok(None),
         Some(bytes) => marker::SupersedeMarker::parse(&bytes)
             .map(Some)
             .map_err(|e| format!("its supersede marker in the bucket {e}")),
+    }
+}
+
+/// `key` read from the bucket ([`get_if_listed`]) inside the call's shared
+/// `limit`, the one the copies look spends the rest of: the caller waits a
+/// fixed time for the whole answer, so these reads may not add to it. The
+/// read runs on a thread [`asks::run`] leaves behind once the limit passes;
+/// a read cut off by the limit, or never started because the limit had
+/// already passed, is unchecked, which the caller takes as undecided.
+fn get_within(
+    reads: &Arc<dyn PathReads>,
+    limit: Limit,
+    key: String,
+    max: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let reads = Arc::clone(reads);
+    let got = asks::run(vec![key], 1, limit, move |key: &String| {
+        get_if_listed(reads.as_ref(), key, max)
+    });
+    match got.into_iter().next() {
+        Some(Ok(answer)) => answer,
+        Some(Err(Missed::Ended)) => Err("the bucket read ended without an answer".to_string()),
+        Some(Err(Missed::Late)) | None => Err(format!(
+            "the bucket didn't answer within the {}s limit",
+            limit.whole().as_secs_f64()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::continues_bucket::{BucketReads, Listed};
+    use crate::session::fleet::FleetBucket;
+    use crate::session::hierarchy::UncheckedError;
+    use std::time::{Duration, Instant};
+
+    /// A bucket whose listings take `delay` and then show `key`, whose
+    /// object is `b"x"`.
+    struct Slow {
+        delay: Duration,
+        key: String,
+    }
+
+    impl BucketReads for Slow {
+        fn list(&self, _prefix: &str) -> Result<Listed, UncheckedError> {
+            unreachable!("only the marker reads are asked")
+        }
+        fn get(&self, _key: &str, _max: usize) -> Result<Option<Vec<u8>>, UncheckedError> {
+            unreachable!("only the marker reads are asked")
+        }
+        fn cached_template(&self, _hash: &str) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    impl FleetBucket for Slow {
+        fn fleet_list(&self, _prefix: &str) -> Result<Vec<crate::session::fleet::Listed>, String> {
+            std::thread::sleep(self.delay);
+            Ok(vec![crate::session::fleet::Listed {
+                key: self.key.clone(),
+                size: 1,
+            }])
+        }
+        fn fleet_get(&self, _key: &str, _max: usize) -> Result<Option<Vec<u8>>, String> {
+            Ok(Some(b"x".to_vec()))
+        }
+        fn fleet_create(&self, _key: &str, _bytes: &[u8]) -> Result<bool, String> {
+            unreachable!("needed writes nothing")
+        }
+    }
+
+    fn reads(delay: Duration) -> Arc<dyn PathReads> {
+        Arc::new(Slow {
+            delay,
+            key: "p/s/ctx/k".to_string(),
+        })
+    }
+
+    #[test]
+    fn a_read_inside_the_limit_answers() {
+        let got = get_within(
+            &reads(Duration::ZERO),
+            Limit::from_now(Duration::from_secs(30)),
+            "p/s/ctx/k".to_string(),
+            16,
+        );
+        assert_eq!(got, Ok(Some(b"x".to_vec())));
+    }
+
+    #[test]
+    fn a_read_after_the_limit_passed_is_unchecked_and_never_asked() {
+        let limit = Limit::from_now(Duration::ZERO);
+        let got = get_within(&reads(Duration::ZERO), limit, "p/s/ctx/k".to_string(), 16);
+        assert!(got.unwrap_err().contains("limit"));
+    }
+
+    #[test]
+    fn a_read_the_limit_cuts_off_is_unchecked_once_it_passes() {
+        let started = Instant::now();
+        let got = get_within(
+            &reads(Duration::from_secs(3)),
+            Limit::from_now(Duration::from_millis(200)),
+            "p/s/ctx/k".to_string(),
+            16,
+        );
+        assert!(got.unwrap_err().contains("limit"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
