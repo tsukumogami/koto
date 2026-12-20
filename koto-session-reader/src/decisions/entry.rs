@@ -191,10 +191,11 @@ impl OwnIds {
 /// Read the entries a listing found, as the session `own` names. `own` is
 /// asked only when the listing holds an entry, so an empty listing never
 /// reaches the bucket for the session's ids (koto#841). A body is the session's
-/// own when it names the session with its header id, an absorbed pair, or
-/// the id its copy was imported from. An entry in `koto/copies/<r>/` must
-/// be an aimed kind recorded by session id `r` and aimed at one of the
-/// session's own ids.
+/// own when it carries the session's header id, whatever name it was recorded
+/// under, an absorbed pair, or the id its copy was imported from. With no
+/// header id to compare, it must name the session. An entry in
+/// `koto/copies/<r>/` must be an aimed kind recorded by session id `r` and
+/// aimed at one of the session's own ids.
 pub fn read_listed_owned(
     session: &str,
     listing: Listing,
@@ -292,14 +293,20 @@ pub fn read_listed_owned(
                 let carried = imported_id.as_deref() == Some(body.session.id.as_str());
                 // A body a replace carried names an absorbed pair.
                 let absorbed = own.absorbs(&body.session.name, &body.session.id);
-                if body.session.name != session && !carried && !absorbed {
-                    return Err("the body names another session".to_string());
-                }
-                if !carried
-                    && !absorbed
-                    && own_id.as_deref().is_some_and(|id| id != body.session.id)
-                {
-                    return Err("the body's session id isn't the session's".to_string());
+                // Otherwise the session id decides. A session moved aside
+                // keeps its id under a new name, and its decisions keep the
+                // name they were recorded under, so the name is compared
+                // only when the session's own id can't be read.
+                if !carried && !absorbed {
+                    match own_id.as_deref() {
+                        Some(id) if id != body.session.id => {
+                            return Err("the body's session id isn't the session's".to_string());
+                        }
+                        None if body.session.name != session => {
+                            return Err("the body names another session".to_string());
+                        }
+                        _ => {}
+                    }
                 }
                 match &f.area {
                     Area::Copies(_) => unreachable!("copied entries return above"),
