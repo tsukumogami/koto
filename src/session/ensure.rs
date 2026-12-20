@@ -1048,16 +1048,26 @@ fn held_copies(cx: &mut Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, Strin
 fn held_under_predecessors(cx: &Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, String> {
     let (store, backend, receiver) = (cx.store, cx.backend, &visit.receiving.receiver);
     let mut held = BTreeSet::new();
-    let preds = crate::decisions::chain::run_predecessors(local_of(backend), &receiver.name);
+    let preds = crate::decisions::chain::run_predecessors_placed(local_of(backend), &receiver.name);
     if preds.is_empty() {
         return Ok(held);
     }
     let reads = crate::decisions::route::StoreReads::new(backend);
     let source = store.source(receiver)?;
     let judge = Judge::new(source.as_ref());
-    for pred in preds {
+    for (pred, recorded) in preds {
+        // The start-copy nests a predecessor's copies under the prefix it
+        // was pulled from, which the continues link records, so that is the
+        // one looked under. A link recording none (`null` under the local
+        // backend, where the store's own prefix is the one used) or one that
+        // can't be read leaves the predecessor's home prefix: no other record
+        // of where it lived is kept.
+        let place = match recorded {
+            Some(prefix) => Place::new(prefix, pred.clone()),
+            None => reads.local_place(&pred),
+        };
         let (Some(prefix), Ok(pred_sid)) = (
-            children::hex_prefix(backend, &reads.local_place(&pred)),
+            children::hex_prefix(backend, &place),
             children::session_id_of(backend, &pred),
         ) else {
             continue;
