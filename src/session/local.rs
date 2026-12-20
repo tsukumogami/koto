@@ -495,6 +495,18 @@ impl SessionBackend for LocalBackend {
         rename_state_file(&to_dir, from, to)?;
         rewrite_header_identity(&to_dir, to)?;
 
+        // This host's notes of the person's answers it checked name the
+        // directory. Without this, an answered question would read as open
+        // again in the moved session.
+        if let Some(home) = crate::koto_home::koto_home() {
+            if let Err(e) = crate::decisions::prompt::carry_verified_here(&home, &to_dir, from, to)
+            {
+                eprintln!(
+                    "warning: some answers checked on this host read unverified in '{to}': {e}"
+                );
+            }
+        }
+
         // A live session now holds `to`, so a finished record left under that
         // name must not answer for it once it is removed later; `init_state_file`
         // makes the same removal for a new session. The session moved here is

@@ -45,6 +45,65 @@ pub(crate) fn session_id(backend: &Backend, session: &str, remote: bool) -> Opti
     }
 }
 
+/// The key `session`'s fence cutoff has in an index: its session id, read
+/// from this host's copy only, or its name when that can't be read.
+pub(crate) fn fence_key(backend: &Backend, session: &str) -> String {
+    session_id(backend, session, false)
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| session.to_string())
+}
+
+/// `name` without the parts a rename adds: `_r<N>` from a move aside and
+/// `~<N>` from a retry, where one ends the name or a dotted segment. Two
+/// names a rename could connect read the same here, which proves nothing
+/// about the sessions: only their ids do.
+pub(crate) fn name_before_moves(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(c) = rest.chars().next() {
+        let after = rest
+            .strip_prefix("_r")
+            .or_else(|| rest.strip_prefix('~'))
+            .and_then(|number| {
+                let after = number.trim_start_matches(|c: char| c.is_ascii_digit());
+                let ends =
+                    after.is_empty() || after.starts_with(['.', '~']) || after.starts_with("_r");
+                (after.len() < number.len() && ends).then_some(after)
+            });
+        match after {
+            Some(after) => rest = after,
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+/// The name this host's store holds session `id` under, which was recorded
+/// as `name`: `name` itself, or the one a rename gave it since. `name` when
+/// the session is under neither, so a caller reads what it would have read.
+pub(crate) fn holder_now(backend: &Backend, name: &str, id: &str) -> String {
+    let is_it = |n: &str| local_session_id(backend, n).as_deref() == Some(id);
+    if is_it(name) {
+        return name.to_string();
+    }
+    let base = match backend {
+        Backend::Local(l) => l.base_dir(),
+        Backend::Cloud(c) => c.local().base_dir(),
+    };
+    let plain = name_before_moves(name);
+    std::fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n != name && name_before_moves(n) == plain)
+        .find(|n| is_it(n))
+        .unwrap_or_else(|| name.to_string())
+}
+
 /// The session id `session`'s copy was imported from, as its
 /// `koto/imported-from` records it in this host's copy. A body carrying
 /// that id was carried by the import and reads as the session's own.
@@ -306,4 +365,27 @@ pub fn local_sessions(backend: &Backend) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::name_before_moves;
+
+    #[test]
+    fn a_name_loses_only_the_parts_a_rename_adds() {
+        for (name, plain) in [
+            ("cp", "cp"),
+            ("cp_r1", "cp"),
+            ("cp_r1_r12", "cp"),
+            ("cp_r1.w", "cp.w"),
+            ("cp~2.w", "cp.w"),
+            ("cp_r1~2", "cp"),
+            ("cp_r", "cp_r"),
+            ("cp_r1x", "cp_r1x"),
+            ("cp_review", "cp_review"),
+            ("_r1", ""),
+        ] {
+            assert_eq!(name_before_moves(name), plain, "{name}");
+        }
+    }
 }

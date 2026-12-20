@@ -1254,7 +1254,7 @@ fn open_positions_with(
     });
     for (s, (cutoff, entries)) in pending.into_iter().zip(read_all.into_iter().flatten()) {
         if let Some(c) = cutoff {
-            cutoffs.insert(s.clone(), c);
+            cutoffs.insert(read::fence_key(backend, &s), c);
         }
         let entries = position_entries.remove(&s).unwrap_or(entries);
         sessions.insert(s, entries);

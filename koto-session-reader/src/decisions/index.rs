@@ -56,8 +56,11 @@ pub fn winner<'a>(
         .min_by(|a, b| race_key(a).cmp(&race_key(b)))
 }
 
+/// Whether `a` and `b` are one decision. Sessions are told apart by id: one
+/// moved aside and the one that took its name both hold decisions recorded
+/// under that name, with the same decision ids.
 pub fn same(a: &DecisionBody, b: &DecisionBody) -> bool {
-    a.session.name == b.session.name && a.id == b.id
+    a.session.id == b.session.id && a.id == b.id
 }
 
 /// The session a decider entered through: the deciding session for a
@@ -72,10 +75,17 @@ pub fn entered_through(decider: &Decider) -> &str {
 /// Whether `body` sits in a fenced session whose marker's
 /// `decisions_through` is below its id, or is `null` (R37). Decision ids
 /// are fixed-width digits, so their byte order is the order a session
-/// recorded them in.
+/// recorded them in. `cutoffs` is keyed as [`Maps::cutoffs`] says.
+///
+/// A body an import or a replace carried in has an older session id, so it
+/// finds no cutoff here. It needs none: it was there when the session was
+/// fenced, so `decisions_through` covers it, and an import refuses a source
+/// that is already fenced. A command that carries decisions out of a fenced
+/// session would have to add the cutoff under their id too.
 fn past_cutoff(cutoffs: &BTreeMap<String, Option<String>>, body: &DecisionBody) -> bool {
     cutoffs
-        .get(&body.session.name)
+        .get(&body.session.id)
+        .or_else(|| cutoffs.get(&body.session.name))
         .is_some_and(|through| through.as_deref().is_none_or(|t| body.id.as_str() > t))
 }
 
@@ -102,7 +112,9 @@ pub struct Maps {
     pub readdresses: BTreeMap<(String, String), Vec<DecisionBody>>,
     /// The lifecycle entries (`carried`, `moot`, `settled-on-intent`).
     pub lifecycle: BTreeMap<(String, String), Vec<DecisionBody>>,
-    /// Each fenced session's `decisions_through`, by session name (R37).
+    /// Each fenced session's `decisions_through` (R37), by session id, or by
+    /// name when its id can't be read. A name alone isn't enough: after a
+    /// move aside, two sessions hold decisions recorded under one name.
     pub cutoffs: BTreeMap<String, Option<String>>,
     /// Every absorbed session id and who holds it now, under the claim
     /// rules ([`super::claims::resolve`]), so a lookup of an old id needs

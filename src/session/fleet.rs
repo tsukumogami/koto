@@ -370,19 +370,6 @@ pub trait FleetBucket: Sync {
     /// left as it is.
     fn fleet_create(&self, key: &str, bytes: &[u8]) -> Result<bool, String>;
 
-    /// HEAD `key`: whether an object is there. `Err` for any answer that
-    /// settles neither, so a failed request never reads as absent.
-    fn fleet_head(&self, key: &str) -> Result<bool, String> {
-        Ok(self.fleet_get(key, 0)?.is_some())
-    }
-
-    /// [`FleetBucket::fleet_head`], waiting at most `wait` for the answer,
-    /// as [`FleetBucket::fleet_list_within`] does.
-    fn fleet_head_within(&self, key: &str, wait: std::time::Duration) -> Result<bool, String> {
-        let _ = wait;
-        self.fleet_head(key)
-    }
-
     /// [`FleetBucket::fleet_list`], waiting at most `wait` for the answer:
     /// past it the read fails and its request is left to end by itself.
     /// A store with no network (a test's) may ignore `wait`.
@@ -393,6 +380,20 @@ pub trait FleetBucket: Sync {
     ) -> Result<Vec<Listed>, String> {
         let _ = wait;
         self.fleet_list(prefix)
+    }
+
+    /// The names of the sessions under workspace prefix `prefix` that start
+    /// with `start`, each once, waiting at most `wait` for the answer, as
+    /// [`FleetBucket::fleet_list_within`] does. A name is given when any
+    /// object is under it, its state file or not.
+    fn fleet_names_within(
+        &self,
+        prefix: &str,
+        start: &str,
+        wait: std::time::Duration,
+    ) -> Result<Vec<String>, String> {
+        let listed = self.fleet_list_within(&format!("{prefix}/{start}"), wait)?;
+        Ok(names_under(prefix, listed.iter().map(|o| o.key.as_str())))
     }
 
     /// [`FleetBucket::fleet_get`], waiting at most `wait` for the answer,
@@ -406,6 +407,16 @@ pub trait FleetBucket: Sync {
         let _ = wait;
         self.fleet_get(key, max)
     }
+}
+
+/// The session names `keys` hold under workspace prefix `prefix`, each
+/// once: what sits between the prefix and the next `/`.
+pub(crate) fn names_under<'a>(prefix: &str, keys: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let names: std::collections::BTreeSet<String> = keys
+        .filter_map(|k| k.strip_prefix(prefix)?.strip_prefix('/')?.split_once('/'))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    names.into_iter().collect()
 }
 
 /// How a wait shows in a reason: whole seconds as `3 s`, else
