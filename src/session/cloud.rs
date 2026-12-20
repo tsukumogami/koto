@@ -8423,6 +8423,10 @@ mod chain;
 #[path = "cloud_push_tests.rs"]
 mod push_tests;
 
+#[cfg(test)]
+#[path = "../../tests/support/refused_addr.rs"]
+pub(crate) mod refused_addr;
+
 #[path = "cloud_supersede.rs"]
 mod supersede;
 pub(crate) use supersede::{

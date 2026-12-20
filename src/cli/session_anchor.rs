@@ -264,6 +264,14 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                     println!("prefix={prefix}");
                 }
             }
+            if outcome.opened == anchor::Opened::Continued {
+                // The open is done and printed. Its exit code is settled
+                // here too, so a repair that fails changes neither.
+                if let Some(code) = super::write_contract::after_run() {
+                    crate::exit::exit(code);
+                }
+                repair_dispatcher_link(backend, &outcome.anchor);
+            }
             Ok(())
         }
         AnchorCommand::Observe {
@@ -406,6 +414,26 @@ pub fn close_without_store(key: &str, harness: &str, why: anyhow::Error) -> Resu
              included, is available"
         )),
     )
+}
+
+/// Write the dispatched-by link an earlier open of `anchor` left missing,
+/// cut off before writing it or recording its write as failed
+/// ([`anchor::repair_dispatcher_link`]), then the children
+/// pointer that open may not have reached either, and print the origin that
+/// leaves. A failure warns on stderr and never fails the open: the next
+/// open tries again.
+fn repair_dispatcher_link(backend: &Backend, anchor: &str) {
+    match anchor::repair_dispatcher_link(backend, anchor) {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            println!("origin=dispatched");
+            write_pointer(backend, anchor);
+        }
+        Err(e) => eprintln!(
+            "warning: could not check or write anchor '{anchor}'s dispatched-by link; the next \
+             open of the anchor tries again: {e:#}"
+        ),
+    }
 }
 
 /// Write the children pointer a newly created anchor owes its dispatcher
