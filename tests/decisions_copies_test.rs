@@ -499,7 +499,9 @@ fn a_replaced_parent_keeps_its_copies_and_the_new_one_is_linked_afresh() {
 
 /// `cp` dispatched an anchor that dispatched the child's, and is the
 /// nearest session left once the one between them is removed: the copy goes
-/// to it, it accepts it, and it is kept for it after the child is gone.
+/// to it, it accepts it, and it is kept for it after the child is gone. The
+/// copy the removed anchor held was carried up to `cp` as it went, so `cp`
+/// holds both questions.
 #[test]
 fn a_child_past_a_removed_parent_is_heard_by_its_parents_parent() {
     let env = Env::new();
@@ -507,15 +509,21 @@ fn a_child_past_a_removed_parent_is_heard_by_its_parents_parent() {
     let between = env.child("cp", HARNESS_A, "midw");
     let own = env.child(&between, HARNESS_B, "cpw");
     // The first copy is what records the chain the next one climbs.
-    env.raise("cpw", "q0", "session:cp");
+    let first = env.raise("cpw", "q0", "session:cp");
     env.remove("midw");
     env.remove(&between);
     let id = env.raise("cpw", "q1", &format!("session:{own}"));
     let doc = env.copies("cp", &["--open"]);
     let items = group(&doc, "items");
-    assert_eq!(items.len(), 1, "{}", env.copies("cp", &[]));
-    let identity = items[0]["identity"].as_str().unwrap();
-    assert!(identity.ends_with(&format!("/{id}")), "{doc}");
+    assert_eq!(items.len(), 2, "{}", env.copies("cp", &[]));
+    for want in [&first, &id] {
+        assert!(
+            items.iter().any(|i| i["identity"]
+                .as_str()
+                .is_some_and(|s| s.ends_with(&format!("/{want}")))),
+            "{want} isn't held: {doc}"
+        );
+    }
     env.remove("cpw");
     let out = env.run(&["session", "cleanup", "cp"]);
     assert_ne!(out.code, 0, "cp is kept for it: {}", out.stdout);

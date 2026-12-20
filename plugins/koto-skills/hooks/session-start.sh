@@ -178,9 +178,10 @@ log_open() {
 # its whole environment, so they write to the store the open created the
 # anchor in.
 # The call is killed after KOTO_LIMIT seconds, or what is left before the
-# deadline when that is less; its output is then whatever it printed, which
-# for an open is no valid `anchor=` line. A call with no time left isn't run
-# and returns 124. Each call appends its outcome to the log.
+# deadline when that is less; its output is then whatever it printed. For an
+# open that is no `anchor=` line, or, when it was killed in the link repair
+# it does last, its whole answer. A call with no time left isn't run and
+# returns 124. Each call appends its outcome to the log.
 koto_clean() {
   local cmd dog status limit end started err="" watch=no flag=""
   limit="$KOTO_LIMIT"

@@ -426,7 +426,17 @@ where
     }
 
     let key = link_key(kind, peer);
-    if store.ctx_exists(session, &key) {
+    // Not held when the manifest can be read and doesn't list it: a writer
+    // killed between the key's file and its manifest entry leaves a file no
+    // listing shows, and [`read_links`] and the origin read go by the
+    // listing. A manifest that can't be read says nothing against the file.
+    let unlisted = || {
+        store.meta(session, &key).is_none()
+            && store
+                .list_keys(session, Some(&key))
+                .is_ok_and(|keys| !keys.contains(&key))
+    };
+    if store.ctx_exists(session, &key) && !unlisted() {
         return Ok(LinkWrite::Unchanged);
     }
 

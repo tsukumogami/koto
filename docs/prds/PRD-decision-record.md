@@ -653,8 +653,10 @@ to an id-shaped value, and both say so.
   store that was raised at the position, waits on it now, or was raised in a session below it,
   each exactly once. The position is the named session or anchor and the sessions it continues
   through a confirmed succession. A session is directly below the dispatcher `koto session origin`
-  reports for it and below the anchor holding it, both when it has both; "below" follows those
-  links through any number of
+  reports for it and below the anchor holding it, both when it has both. An anchor whose
+  dispatched-by link is missing, which `koto session origin` reports as `unrecorded`, is directly
+  below the dispatcher its creating event names, unless a later change of dispatcher names
+  another; "below" follows those links through any number of
   steps. Each entry says in `relation` whether the position raised the question, is its current
   addressee, both, or neither and the question comes from below. The read takes exactly one of
   `--person` and `--at`, refuses an `--at` that names no session or anchor, writes nothing and

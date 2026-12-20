@@ -27,6 +27,9 @@
 //! can stop the command waiting on it at that exact point.
 //! [`FakeS3::stall`] holds every matching request's reply, so a request
 //! asked again stalls too.
+//! [`FakeS3::gather`] answers none of a set of requests until all of them are
+//! waiting, so a test can tell requests sent side by side from requests sent
+//! one after another without timing anything.
 //!
 //! A PUT honours `If-Match` and `If-None-Match: *` as S3 does: when the
 //! stored object's ETag isn't the one named, or an object is there for
@@ -40,6 +43,13 @@
 //! `If-None-Match` headers and how many body bytes
 //! its reply put on the connection, so a test can see how far a read went.
 //!
+//! Each endpoint has an id of its own in the path of its URL
+//! ([`FakeS3::endpoint`]), which koto sends at the start of every request's
+//! path. A request without it was meant for another test's endpoint that had
+//! this port before, so its connection is closed with no answer and it isn't
+//! recorded (koto#1109). The id isn't part of the bucket's name: hosts given
+//! one endpoint and one bucket name share the bucket.
+//!
 //! Authentication is ignored. A missing object or bucket answers 404 with an
 //! S3 XML error body, as a real endpoint does. Each connection is read and
 //! answered in full on its own thread and then closed, so it holds up under
@@ -49,7 +59,9 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -140,6 +152,15 @@ struct Hold {
     duration: Duration,
 }
 
+/// See [`FakeS3::gather`].
+#[derive(Debug, Clone)]
+struct Gather {
+    method: String,
+    /// The keys still to be asked for; the replies go out once it is empty.
+    missing: BTreeSet<String>,
+    keys: BTreeSet<String>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     objects: BTreeMap<String, Vec<u8>>,
@@ -154,6 +175,7 @@ struct State {
     holds: Vec<Hold>,
     /// Holds that are never used up: see [`FakeS3::stall`].
     stalls: Vec<Hold>,
+    gathers: Vec<Gather>,
     latency: Duration,
     /// Store a PUT whatever its `If-None-Match` says.
     ignore_if_none_match: bool,
@@ -163,6 +185,9 @@ struct State {
 /// The running endpoint. Dropping it stops the accept loop.
 pub struct FakeS3 {
     addr: SocketAddr,
+    /// What tells this endpoint's requests from another's: see
+    /// [`FakeS3::endpoint`].
+    id: String,
     bucket: String,
     state: Arc<Mutex<State>>,
 }
@@ -175,6 +200,10 @@ impl FakeS3 {
         let state = Arc::new(Mutex::new(State::default()));
         let accept_state = Arc::clone(&state);
         let served = bucket.to_string();
+        // std's hasher is seeded at random, so two test processes' ids
+        // differ as two endpoints' in one process do.
+        let id = format!("{:016x}", RandomState::new().build_hasher().finish());
+        let own_id = id.clone();
         thread::spawn(move || {
             for conn in listener.incoming() {
                 if lock(&accept_state).shutdown {
@@ -183,19 +212,23 @@ impl FakeS3 {
                 let Ok(stream) = conn else { continue };
                 let state = Arc::clone(&accept_state);
                 let bucket = served.clone();
-                thread::spawn(move || serve(stream, &bucket, &state));
+                let id = own_id.clone();
+                thread::spawn(move || serve(stream, &id, &bucket, &state));
             }
         });
         FakeS3 {
             addr,
+            id,
             bucket: bucket.to_string(),
             state,
         }
     }
 
-    /// `http://127.0.0.1:<port>`, the value for `session.cloud.endpoint`.
+    /// `http://127.0.0.1:<port>/<id>`, the value for
+    /// `session.cloud.endpoint`. Use it whole: a request sent to the port
+    /// without the id gets no answer.
     pub fn endpoint(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("http://{}/{}", self.addr, self.id)
     }
 
     pub fn bucket(&self) -> &str {
@@ -398,6 +431,29 @@ impl FakeS3 {
         });
     }
 
+    /// Answer no `method` request for any of `keys` until there has been one
+    /// for each of them; every one after that is answered at once. `method`
+    /// `LIST` takes prefixes as `keys`. A command that sends them one after
+    /// another waits for the first reply and never gets it.
+    pub fn gather(&self, method: &str, keys: &[String]) {
+        let keys: BTreeSet<String> = keys.iter().cloned().collect();
+        lock(&self.state).gathers.push(Gather {
+            method: method.to_string(),
+            missing: keys.clone(),
+            keys,
+        });
+    }
+
+    /// The keys each [`FakeS3::gather`] is still waiting for, in the order
+    /// they were set up.
+    pub fn not_gathered(&self) -> Vec<Vec<String>> {
+        lock(&self.state)
+            .gathers
+            .iter()
+            .map(|g| g.missing.iter().cloned().collect())
+            .collect()
+    }
+
     /// Store every PUT whatever its `If-None-Match` header says, as a bucket
     /// that ignores conditional writes would.
     pub fn ignore_if_none_match(&self) {
@@ -584,11 +640,37 @@ impl Reply {
     }
 }
 
-fn serve(stream: TcpStream, bucket: &str, state: &Mutex<State>) {
+/// Take the endpoint's `id` off the front of `req`'s path, which leaves
+/// `/<bucket>/<key>`. False when the path doesn't start with it: the request
+/// was meant for another endpoint.
+fn take_id(req: &mut Incoming, id: &str) -> bool {
+    let rest = req
+        .path
+        .strip_prefix('/')
+        .and_then(|p| p.strip_prefix(id))
+        .filter(|p| p.starts_with('/'))
+        .map(str::to_string);
+    match rest {
+        Some(path) => {
+            req.path = path;
+            true
+        }
+        None => false,
+    }
+}
+
+fn serve(stream: TcpStream, id: &str, bucket: &str, state: &Mutex<State>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let Some(req) = read_request(&stream) else {
+    let Some(mut req) = read_request(&stream) else {
         return;
     };
+    if !take_id(&mut req, id) {
+        eprintln!(
+            "fake s3: ignored {} {}, which isn't addressed to this endpoint",
+            req.method, req.path
+        );
+        return;
+    }
     let (reply, seq) = answer(&req, bucket, state);
     // Before the reply goes out, so the client's next request already
     // sees what the trigger stored.
@@ -599,6 +681,7 @@ fn serve(stream: TcpStream, bucket: &str, state: &Mutex<State>) {
     if let Some(stall) = find_stall(&req, bucket, state) {
         thread::sleep(stall);
     }
+    wait_gathered(&req, bucket, state);
     let latency = lock(state).latency;
     if !latency.is_zero() {
         thread::sleep(latency);
@@ -653,6 +736,30 @@ fn find_stall(req: &Incoming, bucket: &str, state: &Mutex<State>) -> Option<Dura
         .iter()
         .position(|h| h.method == method && h.key == key)?;
     Some(st.stalls[at].duration)
+}
+
+/// Count `req` towards the gathers it belongs to, and wait until each has
+/// every request it waits for.
+fn wait_gathered(req: &Incoming, bucket: &str, state: &Mutex<State>) {
+    let Some((method, key)) = target(req, bucket) else {
+        return;
+    };
+    for g in &mut lock(state).gathers {
+        if g.method == method {
+            g.missing.remove(key);
+        }
+    }
+    loop {
+        {
+            let st = lock(state);
+            let waits =
+                |g: &Gather| g.method == method && g.keys.contains(key) && !g.missing.is_empty();
+            if st.shutdown || !st.gathers.iter().any(waits) {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Run, and forget, the triggers `req` matches.
