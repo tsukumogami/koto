@@ -1150,12 +1150,22 @@ impl CloudBackend {
                 }
             }
             let mut index = LookupIndex::Unknown;
-            let mut indexed = Vec::new();
+            let mut indexed = IndexSeen::default();
             return match self.held_elsewhere(id, run, bucket, &mut index, &mut indexed) {
+                // The index still names this workspace's prefix, which holds
+                // no log: a root removed by hand. A successor under its own
+                // prefix whose root is this workspace's is the session.
+                Ok(true)
+                    if pull
+                        && indexed.own_listed
+                        && self.adopt_by_index(id, &indexed.prefixes)? =>
+                {
+                    self.sync_pull_state(id)
+                }
                 Ok(true) => Err(anyhow::Error::new(Unlocated {
                     session: id.to_string(),
                     reason: UnlocatedReason::NoLocalCopy {
-                        live: self.live_places_elsewhere(id, &indexed),
+                        live: self.live_places_elsewhere(id, &indexed.prefixes),
                         prefix: home.prefix,
                     },
                 })),
@@ -1368,7 +1378,7 @@ impl CloudBackend {
         run: LookupRun,
         bucket: &GatedBucket,
         read_as: &mut LookupIndex,
-        indexed: &mut Vec<String>,
+        indexed: &mut IndexSeen,
     ) -> anyhow::Result<bool> {
         use crate::session::name_index::Memo;
 
@@ -1430,7 +1440,8 @@ impl CloudBackend {
             // listing changes nothing unless the sweep needs it.
             let read = index?;
             if !read.capped {
-                indexed.clone_from(&read.prefixes);
+                indexed.prefixes.clone_from(&read.prefixes);
+                indexed.own_listed = read.own_listed;
                 return any_holds(run, bucket, id, &read.prefixes);
             }
             return Self::sweep(run, bucket, id, &top_level()?, &[]);
@@ -1445,7 +1456,8 @@ impl CloudBackend {
         // would turn a lookup the sweep can still answer into "can't tell".
         let confirmed_absent = match index {
             Ok(read) if !read.capped => {
-                indexed.clone_from(&read.prefixes);
+                indexed.prefixes.clone_from(&read.prefixes);
+                indexed.own_listed = read.own_listed;
                 if any_holds(run, bucket, id, &read.prefixes)? {
                     return Ok(true);
                 }
@@ -10490,6 +10502,17 @@ struct IndexRead {
     /// [`name_index::MAX_ENTRIES_PER_LOOKUP`] entries: the name is treated
     /// as polluted and no entry of it is confirmed.
     capped: bool,
+    /// Whether the listing holds `own`'s entry too.
+    own_listed: bool,
+}
+
+/// What [`CloudBackend::held_elsewhere`] read of the name index, for the
+/// refusal that follows it: the other prefixes an uncapped listing named,
+/// and whether it named this workspace's own.
+#[derive(Debug, Default)]
+pub(super) struct IndexSeen {
+    pub(super) prefixes: Vec<String>,
+    pub(super) own_listed: bool,
 }
 
 /// Read `koto-names/<id>/`, at most up to the page that reaches
@@ -10509,9 +10532,15 @@ fn read_index(
             without_url_userinfo(&e.to_string())
         )
     })?;
+    let own_key = name_index::entry_key(id, own).ok();
+    let own_listed = pages
+        .iter()
+        .flat_map(|page| page.contents.iter())
+        .any(|obj| Some(&obj.key) == own_key.as_ref());
     Ok(IndexRead {
         prefixes: name_index::prefixes_from(&pages, id, own),
         capped,
+        own_listed,
     })
 }
 

@@ -1008,3 +1008,46 @@ fn another_workspace_is_refused_naming_the_live_place() {
         assert!(h.local_log(2, "n").is_none());
     }
 }
+
+#[test]
+fn with_the_root_removed_by_hand_the_name_index_leads_to_the_live_session() {
+    for replaces in [1, 3] {
+        let h = two_sessions();
+        let mut live = h.replaced(&["n"]);
+        for _ in 1..replaces {
+            live = h.replaced(&["n"]);
+        }
+        h.s3.remove(&log_key(&h.p(), "n"));
+
+        let out = h.run(2, &h.w1, &["status", "n"]);
+        assert_live(&out);
+        assert_eq!(h.local_id(2, "n"), live.id, "{replaces}");
+
+        // A write goes to the live session's place.
+        h.advance(2, "n", "on");
+        let lines = h.lines(&log_key(&live.prefix, "n"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["type"] == "transitioned" && l["payload"]["to"] == "done"),
+            "{replaces}: {lines:#?}"
+        );
+    }
+}
+
+#[test]
+fn with_the_root_removed_by_hand_a_name_with_no_successor_reads_as_before() {
+    let h = two_sessions();
+    let before = h.run(2, &h.w2, &["status", "n"]);
+    h.s3.remove(&log_key(&h.p(), "n"));
+    let out = h.run(2, &h.w1, &["status", "n"]);
+    let after = h.run(2, &h.w2, &["status", "n"]);
+    assert_eq!(
+        before.status.code(),
+        after.status.code(),
+        "{}",
+        text(&after)
+    );
+    assert!(h.local_log(2, "n").is_none(), "{}", text(&out));
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+}

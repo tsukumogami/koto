@@ -692,6 +692,74 @@ impl CloudBackend {
     }
 }
 
+impl CloudBackend {
+    /// Take the session `id` from the name index when its first place, this
+    /// workspace's, holds no log any more: the first of `indexed`'s prefixes
+    /// (at most [`MAX_ELSEWHERE`]) whose log is a successor under its own
+    /// synthetic prefix, released, with this workspace's place of `id` as its
+    /// root. A sealed one is followed on as a seal at any place is. `true`
+    /// when a live session was put here as this host's copy; `false`, with
+    /// nothing changed, when no copy is such a successor. A walk that stops
+    /// short refuses, as it does from a seal.
+    pub(super) fn adopt_by_index(&self, id: &str, indexed: &[String]) -> anyhow::Result<bool> {
+        let root = SessionPlace {
+            prefix: self.prefix.clone(),
+            name: id.to_string(),
+        };
+        let mut fetch = |place: &SessionPlace| {
+            self.replace_get_etag(&format!(
+                "{}/{}/{}",
+                place.prefix,
+                place.name,
+                state_file_name(&place.name)
+            ))
+        };
+        for prefix in indexed.iter().take(MAX_ELSEWHERE) {
+            let at = SessionPlace {
+                prefix: prefix.clone(),
+                name: id.to_string(),
+            };
+            let Some((bytes, etag)) = fetch(&at)? else {
+                continue;
+            };
+            let Some(header) = header_of(&bytes) else {
+                continue;
+            };
+            let sid = header["session_id"].as_str().unwrap_or_default();
+            let successor = !sid.is_empty()
+                && *prefix == synthetic_prefix(sid)
+                && place_of(&header["root"]).as_ref() == Some(&root)
+                && header["absorbed"].as_array().is_some_and(|a| !a.is_empty())
+                && header["schema_version"].as_u64() != Some(u64::from(PENDING_SCHEMA_VERSION));
+            if !successor {
+                continue;
+            }
+            let live = match walk(id, &self.prefix, &at, &bytes, &mut fetch) {
+                Ok(Some(live)) => live,
+                Ok(None) if superseded_by_in_log(&String::from_utf8_lossy(&bytes)).is_none() => {
+                    Live {
+                        place: at,
+                        bytes,
+                        etag,
+                    }
+                }
+                Ok(None) => continue,
+                Err(stop) => return Err(met(stop.refusal(id))),
+            };
+            // A host with no copy may have no sessions directory yet.
+            std::fs::create_dir_all(self.local.base_dir())?;
+            let staging = tempfile::Builder::new()
+                .prefix(&format!(".follow-{id}-"))
+                .tempdir_in(self.local.base_dir())?;
+            let staged = staging.path().join(id);
+            std::fs::create_dir_all(&staged)?;
+            std::fs::write(staged.join(state_file_name(id)), &live.bytes)?;
+            return self.replace_adopt_mirror(id, &staged, &live.bytes, Some(&live.etag), &[]);
+        }
+        Ok(false)
+    }
+}
+
 /// How many copies under other prefixes a refusal reads to name the live
 /// session.
 const MAX_ELSEWHERE: usize = 8;
