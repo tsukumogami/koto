@@ -387,6 +387,39 @@ fn try_hop(
     Ok(Some((checked, bytes, etag)))
 }
 
+/// A GET of a bucket key: `None` when nothing is there.
+pub type KeyGet<'a> = &'a mut dyn FnMut(&str) -> Result<Option<Vec<u8>>, String>;
+
+/// Where the session `name`, whose log `start` was read at `at`, lives
+/// now, for a reader that walks the bucket without a copy of its own (a
+/// fleet walk from a seat): its place and log, read through `get`.
+/// `Ok(None)` when `start` holds no replace seal that kept the name. `own`
+/// is the prefix of the name's workspace, the one a successor that isn't
+/// under its own synthetic prefix must be under. `Err` says why the walk
+/// stopped short.
+pub fn live_place(
+    name: &str,
+    own: &str,
+    at: &SessionPlace,
+    start: &[u8],
+    get: KeyGet<'_>,
+) -> Result<Option<(SessionPlace, Vec<u8>)>, String> {
+    let mut fetch = |place: &SessionPlace| {
+        get(&format!(
+            "{}/{}/{}",
+            place.prefix,
+            place.name,
+            state_file_name(&place.name)
+        ))
+        .map(|b| b.map(|b| (b, String::new())))
+        .map_err(|e| anyhow::anyhow!(e))
+    };
+    match walk(name, own, at, start, &mut fetch) {
+        Ok(live) => Ok(live.map(|l| (l.place, l.bytes))),
+        Err(stop) => Err(stop.refusal(name).message),
+    }
+}
+
 impl Stop {
     fn refusal(self, name: &str) -> FollowRefused {
         let refused = |place: SessionPlace, message: String| FollowRefused {

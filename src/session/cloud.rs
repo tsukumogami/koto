@@ -8521,7 +8521,9 @@ mod replace;
 
 #[path = "cloud_follow.rs"]
 mod follow;
-pub use follow::{follow_refused, note_named, refusal_in as follow_refusal_in, FollowRefused};
+pub use follow::{
+    follow_refused, live_place, note_named, refusal_in as follow_refusal_in, FollowRefused,
+};
 pub(crate) use replace::{ListedObject, PutIf};
 pub(crate) use supersede::{
     check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudFence, PulledState,

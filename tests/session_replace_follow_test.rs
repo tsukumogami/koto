@@ -857,3 +857,70 @@ fn a_write_that_read_the_name_before_a_replace_refuses_naming_the_place() {
         .iter()
         .any(|l| l["type"] == "transitioned" && l["payload"]["to"] == "done"));
 }
+
+impl Hosts {
+    /// A question `name` raises on `host`, waiting on session `to`.
+    fn ask(&self, host: u8, name: &str, to: &str) -> String {
+        let out = self.ok(
+            host,
+            &self.w1,
+            &[
+                "decisions",
+                "record",
+                name,
+                "--kind",
+                "escalate",
+                "--outcome",
+                "escalated",
+                "--subject",
+                "question=which one",
+                "--subject",
+                "text=which one",
+                "--subject",
+                &format!("recipient=session:{to}"),
+                "--by",
+                "session",
+                "--reason",
+                "r",
+            ],
+        );
+        str_of(&parse(&out)["decision"]["id"])
+    }
+}
+
+#[test]
+fn an_answer_in_a_replaced_name_from_a_host_holding_the_root_lands_in_the_live_session() {
+    let h = two_sessions();
+    h.init("m");
+    // Host 2 holds n's root and m; after the replace, m asks n there.
+    h.ok(2, &h.w1, &["status", "n"]);
+    h.ok(2, &h.w1, &["status", "m"]);
+    let a = h.replaced(&["n"]);
+    let q = h.ask(2, "m", "n");
+
+    let out = h.run(
+        2,
+        &h.w1,
+        &[
+            "decisions",
+            "answer",
+            "m",
+            &q,
+            "--in",
+            "n",
+            "--by",
+            "session",
+            "--text",
+            "yes",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(h.local_id(2, "n"), a.id);
+
+    // The asker reads its question answered, and the answer sits in the
+    // live session's copy.
+    let raised = parse(&h.ok(2, &h.w1, &["decisions", "raised", "m"]));
+    assert_eq!(raised["needs"][0]["state"], "settled", "{raised:#}");
+    let held = h.local_dir(2, "n").join("ctx/koto/aimed");
+    assert!(held.is_dir(), "the answer is held by the live session");
+}
