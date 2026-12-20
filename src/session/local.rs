@@ -10,7 +10,9 @@ use crate::engine::persistence;
 use crate::engine::types::{now_iso8601, Event, EventPayload, StateFileHeader};
 use crate::session::context::{ContextStore, KeyMeta, Manifest};
 use crate::session::validate::{validate_context_key, validate_session_id};
-use crate::session::{state_file_name, SessionBackend, SessionError, SessionInfo, SessionLock};
+use crate::session::{
+    state_file_name, CheckedListing, SessionBackend, SessionError, SessionInfo, SessionLock,
+};
 
 /// Filename prefix for `init_state_file` tempfiles.
 ///
@@ -234,67 +236,15 @@ impl SessionBackend for LocalBackend {
     }
 
     fn list(&self) -> anyhow::Result<Vec<SessionInfo>> {
-        let mut results = Vec::new();
+        Ok(self.walk()?.sessions)
+    }
 
-        let entries = match fs::read_dir(&self.base_dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(results),
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "failed to read directory {}: {}",
-                    self.base_dir.display(),
-                    e
-                ))
-            }
-        };
-
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-
-            let dir_name = match entry.file_name().to_str() {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-            // A close session being staged is not a session yet.
-            if dir_name.starts_with(crate::session::anchor::STAGING_PREFIX) {
-                continue;
-            }
-
-            // A directory with no state file fails the read and is skipped
-            // with the unreadable ones, so no separate existence check: one
-            // fewer `stat` per session on a walk of the whole store.
-            let state_path = entry.path().join(state_file_name(&dir_name));
-            match persistence::read_header(&state_path) {
-                Ok(header) => {
-                    let session_id = (!header.session_id.is_empty()).then_some(header.session_id);
-                    results.push(SessionInfo {
-                        id: dir_name,
-                        created_at: header.created_at,
-                        template_hash: header.template_hash,
-                        parent_workflow: header.parent_workflow,
-                        template_source_status: None,
-                        template_source_dir: header.template_source_dir,
-                        execution_dir: header.execution_dir,
-                        session_id,
-                        kind: header.kind,
-                    });
-                }
-                Err(_) => {
-                    // Silently skip sessions with an unreadable/corrupt header.
-                    // `list()` is called on every dashboard refresh tick, so
-                    // emitting a per-session warning here would flood the TUI's
-                    // alternate screen via stderr. Unreadable sessions are
-                    // tallied separately by `count_unreadable()` and surfaced
-                    // once (the `--once` note and the TUI's rendered count).
-                }
-            }
-        }
-
-        results.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(results)
+    /// A directory with no state log holds no session, so only one that has
+    /// a log counts as unread.
+    fn list_checked(&self) -> anyhow::Result<CheckedListing> {
+        let mut listing = self.walk()?;
+        listing.unread.retain(|id| self.exists(id));
+        Ok(listing)
     }
 
     fn store_identity(&self) -> Option<crate::engine::types::SessionStoreIdentity> {
@@ -614,6 +564,74 @@ impl SessionBackend for LocalBackend {
 }
 
 impl LocalBackend {
+    /// The store's sessions in name order, and the directories whose header
+    /// couldn't be read, one with no state log among them.
+    fn walk(&self) -> anyhow::Result<CheckedListing> {
+        let mut found = CheckedListing::default();
+
+        let entries = match fs::read_dir(&self.base_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "failed to read directory {}: {}",
+                    self.base_dir.display(),
+                    e
+                ))
+            }
+        };
+
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+
+            let dir_name = match entry.file_name().to_str() {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            // A close session being staged is not a session yet.
+            if dir_name.starts_with(crate::session::anchor::STAGING_PREFIX) {
+                continue;
+            }
+
+            // A directory with no state file fails the read and is skipped
+            // with the unreadable ones, so no separate existence check: one
+            // fewer `stat` per session on a walk of the whole store.
+            let state_path = entry.path().join(state_file_name(&dir_name));
+            match persistence::read_header(&state_path) {
+                Ok(header) => {
+                    let session_id = (!header.session_id.is_empty()).then_some(header.session_id);
+                    found.sessions.push(SessionInfo {
+                        id: dir_name,
+                        created_at: header.created_at,
+                        template_hash: header.template_hash,
+                        parent_workflow: header.parent_workflow,
+                        template_source_status: None,
+                        template_source_dir: header.template_source_dir,
+                        execution_dir: header.execution_dir,
+                        session_id,
+                        kind: header.kind,
+                    });
+                }
+                Err(_) => {
+                    // `list()` silently skips a session with an unreadable or
+                    // corrupt header. It is called on every dashboard refresh
+                    // tick, so emitting a per-session warning here would flood
+                    // the TUI's alternate screen via stderr. Unreadable
+                    // sessions are tallied separately by `count_unreadable()`
+                    // and surfaced once (the `--once` note and the TUI's
+                    // rendered count).
+                    found.unread.push(dir_name);
+                }
+            }
+        }
+
+        found.sessions.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(found)
+    }
+
     /// Return the `ctx/` directory path for a session.
     fn ctx_dir(&self, session: &str) -> PathBuf {
         self.base_dir.join(session).join(CTX_DIR)

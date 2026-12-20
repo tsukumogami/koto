@@ -315,3 +315,306 @@ fn a_parent_on_a_host_without_the_child_reads_it_from_the_bucket() {
         gate
     );
 }
+
+// ---- a batch an older koto started, converted on a host with no copies ----
+
+/// [`PARENT_TEMPLATE`] behind an `intake` state, so a rewind out of `plan`
+/// has somewhere to go.
+fn parent_with_intake() -> String {
+    PARENT_TEMPLATE
+        .replace("initial_state: plan", "initial_state: intake")
+        .replace(
+            "states:\n  plan:",
+            "states:\n  intake:\n    accepts:\n      go:\n        type: enum\n        \
+             required: true\n        values: [yes]\n    transitions:\n      - target: plan\n        \
+             when:\n          go: yes\n  plan:",
+        )
+        .replace("## plan\n", "## intake\n\nStart.\n\n## plan\n")
+}
+
+/// The bucket key of `name`'s state log.
+fn log_key(ws: &Path, name: &str) -> String {
+    format!("{}/{}/koto-{}.state.jsonl", prefix_of(ws), name, name)
+}
+
+/// The bucket's copy of `name`'s log, one JSON value a line.
+fn remote_log(s3: &FakeS3, ws: &Path, name: &str) -> Vec<serde_json::Value> {
+    let key = log_key(ws, name);
+    lines_of(
+        &s3.object(&key)
+            .unwrap_or_else(|| panic!("the bucket holds no {}", key)),
+    )
+}
+
+/// Take the child list out of the bucket's copy of the parent's log, as a
+/// koto from before the list would have written it.
+fn strip_remote_child_list(s3: &FakeS3, ws: &Path) {
+    let mut out = String::new();
+    for (seq, mut line) in remote_log(s3, ws, "parent")
+        .into_iter()
+        .filter(|l| l["type"] != "child_registered" && l["type"] != "child_list_begun")
+        .enumerate()
+    {
+        if seq > 0 {
+            line["seq"] = serde_json::json!(seq);
+        }
+        out.push_str(&format!("{}\n", line));
+    }
+    s3.put(&log_key(ws, "parent"), out.as_bytes());
+}
+
+/// `(name, task, session id, epoch)` of each registration in `log`, sorted.
+fn registrations(log: &[serde_json::Value]) -> Vec<(String, String, String, u64)> {
+    let mut found: Vec<_> = log
+        .iter()
+        .filter(|l| l["type"] == "child_registered")
+        .map(|l| {
+            let p = &l["payload"];
+            let text = |k: &str| p[k].as_str().unwrap().to_string();
+            (
+                text("name"),
+                text("task_name"),
+                text("session_id"),
+                p["epoch"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn count(log: &[serde_json::Value], kind: &str) -> usize {
+    log.iter().filter(|l| l["type"] == kind).count()
+}
+
+/// The bucket's sessions named `parent.*`.
+fn remote_children(s3: &FakeS3, ws: &Path) -> Vec<String> {
+    let mut names: Vec<String> = s3
+        .keys_under(&format!("{}/parent.", prefix_of(ws)))
+        .iter()
+        .filter_map(|k| k.split('/').nth(1).map(str::to_string))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// A batch of `alpha` (finished) and `beta` (running) host A ran under a
+/// koto with no child list, and host B, which holds a copy of none of it.
+struct OlderBatch {
+    s3: FakeS3,
+    a: Host,
+    b: Host,
+    /// The registrations a conversion owes, from the children's own headers.
+    owed: Vec<(String, String, String, u64)>,
+}
+
+impl OlderBatch {
+    fn start() -> Self {
+        let s3 = FakeS3::start(BUCKET);
+        let a = Host::new(&s3);
+        std::fs::write(a.ws.join("parent.md"), parent_with_intake()).unwrap();
+        std::fs::write(a.ws.join("child.md"), CHILD_TEMPLATE).unwrap();
+        let done = r#"{"marker":"done"}"#;
+        let tasks = r#"{"tasks":[{"name":"alpha"},{"name":"beta"}]}"#;
+        for args in [
+            vec!["init", "parent", "--template", "parent.md"],
+            vec!["next", "parent", "--with-data", r#"{"go":"yes"}"#],
+            vec!["next", "parent", "--with-data", tasks],
+            vec!["next", "parent.alpha", "--with-data", done],
+        ] {
+            let out = a.koto(&args);
+            assert!(out.ok(), "{:?}: {}", args, out.describe());
+        }
+        let owed = ["alpha", "beta"]
+            .iter()
+            .map(|task| {
+                let name = format!("parent.{}", task);
+                let id = remote_log(&s3, &a.ws, &name)[0]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                (name, task.to_string(), id, 0)
+            })
+            .collect();
+        strip_remote_child_list(&s3, &a.ws);
+        let b = Host::sharing(&s3, &a.ws);
+        OlderBatch { s3, a, b, owed }
+    }
+
+    fn parent_log(&self) -> Vec<serde_json::Value> {
+        remote_log(&self.s3, &self.b.ws, "parent")
+    }
+
+    /// The children are the two the batch started, and the parent's log
+    /// registers exactly those, once.
+    fn assert_converted(&self) {
+        let log = self.parent_log();
+        assert_eq!(registrations(&log), self.owed);
+        assert_eq!(count(&log, "child_list_begun"), 1);
+        assert_eq!(
+            remote_children(&self.s3, &self.b.ws),
+            vec!["parent.alpha", "parent.beta"],
+            "a child was started again"
+        );
+    }
+
+    /// Neither copy of the parent's log says anything about its children,
+    /// and no child was started.
+    fn assert_not_converted(&self) {
+        let mut logs = vec![self.parent_log()];
+        if self.b.session_dir("parent").exists() {
+            logs.push(self.b.log("parent"));
+        }
+        for log in logs {
+            assert_eq!(registrations(&log), vec![]);
+            assert_eq!(count(&log, "child_list_begun"), 0);
+            assert_eq!(count(&log, "rewound"), 0);
+        }
+        assert!(
+            !remote_children(&self.s3, &self.b.ws)
+                .iter()
+                .any(|n| n.ends_with("-2")),
+            "a child was started again"
+        );
+    }
+}
+
+/// The first advance on a host with no copies registers the children the
+/// batch has, under their own names and ids, starts none of them again, and
+/// records the finished one's result.
+#[test]
+fn an_older_batch_converts_on_a_host_without_its_children() {
+    let t = OlderBatch::start();
+    let out = t.b.koto(&["next", "parent"]);
+    assert!(out.ok(), "B's first advance: {}", out.describe());
+    t.assert_converted();
+    let alpha = t.owed[0].2.clone();
+    assert_eq!(
+        completions(&t.parent_log()),
+        vec![("alpha".to_string(), Some(alpha))]
+    );
+
+    let out = t.b.koto(&["next", "parent"]);
+    assert!(out.ok(), "B's second advance: {}", out.describe());
+    t.assert_converted();
+}
+
+/// A rewind that opens a new epoch registers them first, in the epoch they
+/// belong to.
+#[test]
+fn a_rewind_on_a_host_without_the_children_registers_them_first() {
+    let t = OlderBatch::start();
+    let out = t.b.koto(&["rewind", "parent"]);
+    assert!(out.ok(), "B's rewind: {}", out.describe());
+    t.assert_converted();
+    let log = t.parent_log();
+    let at = |kind: &str| log.iter().position(|l| l["type"] == kind).unwrap();
+    assert!(at("child_list_begun") < at("rewound"));
+    assert_eq!(log[at("rewound")]["payload"]["opens_epoch"], true);
+}
+
+/// A child whose header the bucket won't serve fails the advance and the
+/// rewind with nothing recorded and nothing started; once the bucket
+/// answers, the next advance converts the batch.
+#[test]
+fn an_unreadable_child_stops_the_conversion_and_the_next_advance_makes_it() {
+    let t = OlderBatch::start();
+    t.s3.fail("GET", &log_key(&t.b.ws, "parent.beta"), 500);
+    for args in [["next", "parent"], ["rewind", "parent"]] {
+        let out = t.b.koto(&args);
+        assert!(!out.ok(), "{:?} went on: {}", args, out.describe());
+        assert!(
+            out.describe().contains("parent.beta"),
+            "{:?} doesn't name the child: {}",
+            args,
+            out.describe()
+        );
+        t.assert_not_converted();
+    }
+    t.s3.clear_faults();
+    let out = t.b.koto(&["next", "parent"]);
+    assert!(out.ok(), "the advance after it: {}", out.describe());
+    t.assert_converted();
+}
+
+/// A listing the bucket can't answer says nothing about which children
+/// exist, so it stops the conversion the same way.
+#[test]
+fn a_failed_listing_stops_the_conversion() {
+    let t = OlderBatch::start();
+    t.s3.garble_listing(&format!("{}/", prefix_of(&t.b.ws)));
+    for args in [["next", "parent"], ["rewind", "parent"]] {
+        let out = t.b.koto(&args);
+        assert!(!out.ok(), "{:?} went on: {}", args, out.describe());
+        t.assert_not_converted();
+    }
+    t.s3.clear_faults();
+    let out = t.b.koto(&["next", "parent"]);
+    assert!(out.ok(), "the advance after it: {}", out.describe());
+    t.assert_converted();
+}
+
+/// Names under the parent's prefix that aren't its children are left out: a
+/// session whose header names another parent, one with none, and what a
+/// removed session left in the bucket with no log.
+#[test]
+fn a_name_under_the_parents_that_is_not_its_child_is_not_registered() {
+    let t = OlderBatch::start();
+    let beta = t.s3.object(&log_key(&t.a.ws, "parent.beta")).unwrap();
+    for (name, parent) in [
+        ("parent.theirs", serde_json::json!("someone-else")),
+        ("parent.nobodys", serde_json::Value::Null),
+    ] {
+        let mut lines = lines_of(&beta);
+        lines[0]["workflow"] = serde_json::json!(name);
+        lines[0]["parent_workflow"] = parent;
+        lines[0]["session_id"] = serde_json::json!(format!("id-of-{}", name));
+        let text: String = lines.iter().map(|l| format!("{}\n", l)).collect();
+        t.s3.put(&log_key(&t.a.ws, name), text.as_bytes());
+    }
+    t.s3.put(
+        &format!("{}/parent.gone/ctx/notes.md", prefix_of(&t.a.ws)),
+        b"left behind",
+    );
+    let out = t.b.koto(&["next", "parent"]);
+    assert!(out.ok(), "B's first advance: {}", out.describe());
+    let log = t.parent_log();
+    assert_eq!(registrations(&log), t.owed);
+    assert_eq!(count(&log, "child_list_begun"), 1);
+}
+
+/// Under `--offline` the bucket can't say which children exist, so an older
+/// batch isn't converted there. A parent that started no batch still gets a
+/// child.
+#[test]
+fn an_offline_command_converts_no_older_batch_and_still_makes_a_first_child() {
+    let t = OlderBatch::start();
+    let out = t.b.koto(&["status", "parent"]);
+    assert!(out.ok(), "B's read of the parent: {}", out.describe());
+    let out = t.b.koto(&["--offline", "next", "parent"]);
+    assert!(!out.ok(), "the advance went on: {}", out.describe());
+    assert!(
+        out.describe().contains("without --offline"),
+        "{}",
+        out.describe()
+    );
+    t.assert_not_converted();
+
+    for args in [
+        vec!["--offline", "init", "solo", "--template", "parent.md"],
+        vec![
+            "--offline",
+            "init",
+            "helper",
+            "--parent",
+            "solo",
+            "--template",
+            "child.md",
+        ],
+    ] {
+        let out = t.b.koto(&args);
+        assert!(out.ok(), "{:?}: {}", args, out.describe());
+    }
+    assert_eq!(registrations(&t.b.log("solo")).len(), 1);
+}

@@ -704,6 +704,18 @@ pub use koto_session_reader::session::{state_file_name, SessionInfo};
 /// empty with the session's state file; never removed by a tick.
 pub const TICK_LOCK_FILE: &str = "tick.lock";
 
+/// What [`SessionBackend::list_checked`] found.
+#[derive(Default)]
+pub struct CheckedListing {
+    /// The sessions whose header the listing read.
+    pub sessions: Vec<SessionInfo>,
+    /// The names listed without their header: a session only the bucket
+    /// holds, or one whose local header can't be parsed. Reading the header
+    /// says which session it is, or that there is none (a name can be left
+    /// over with no state log).
+    pub unread: Vec<String>,
+}
+
 /// Abstraction over where session artifacts are stored.
 ///
 /// All backends produce a local filesystem path that agents can use
@@ -766,6 +778,21 @@ pub trait SessionBackend: Send + Sync {
     ///
     /// List all sessions with metadata extracted from state file headers.
     fn list(&self) -> anyhow::Result<Vec<SessionInfo>>;
+
+    /// # Stability: additive-only
+    ///
+    /// [`list`](Self::list) for a caller that must not miss a session: it
+    /// fails when any part of the store can't be listed, and names the
+    /// sessions whose header the listing doesn't show, which `list` leaves
+    /// out or returns with no metadata.
+    ///
+    /// The default is `list` with nothing unread.
+    fn list_checked(&self) -> anyhow::Result<CheckedListing> {
+        Ok(CheckedListing {
+            sessions: self.list()?,
+            unread: Vec::new(),
+        })
+    }
 
     /// # Stability: additive-only (Issue 19 / Decision 5)
     ///
@@ -1513,6 +1540,13 @@ impl SessionBackend for Backend {
         match self {
             Backend::Local(b) => b.list(),
             Backend::Cloud(b) => b.list(),
+        }
+    }
+
+    fn list_checked(&self) -> anyhow::Result<CheckedListing> {
+        match self {
+            Backend::Local(b) => b.list_checked(),
+            Backend::Cloud(b) => b.list_checked(),
         }
     }
 
