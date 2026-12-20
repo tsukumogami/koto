@@ -128,6 +128,13 @@ pub trait CopySource {
     /// [`MAX_POINTER_BYTES`]. An id that can't name a key segment can have
     /// no link, so it reads as missing.
     fn get_link(&self, child_prefix: &str, child: &str, session_id: &str) -> PointerRead;
+
+    /// The receiving session's carry mark ([`super::carry::MARK_KEY`]),
+    /// within [`MAX_POINTER_BYTES`]. A source that holds none reads as
+    /// missing.
+    fn get_mark(&self) -> PointerRead {
+        PointerRead::Missing
+    }
 }
 
 /// The reserved area as files on this host: a session's `ctx/` directory.
@@ -209,6 +216,10 @@ impl CopySource for LocalSource {
             Some(key) => read_voucher(&key_path(&self.ctx, &key), "the link"),
             None => PointerRead::Missing,
         }
+    }
+
+    fn get_mark(&self) -> PointerRead {
+        read_voucher(&key_path(&self.ctx, super::carry::MARK_KEY), "the mark")
     }
 }
 
@@ -319,6 +330,21 @@ impl CopySource for BucketSource<'_> {
         match child_link_key(child_prefix, child, session_id) {
             Some(key) => self.voucher(&format!("{}{key}", self.root())),
             None => PointerRead::Missing,
+        }
+    }
+
+    /// The mark in the bucket, else this host's copy of it: koto writes it
+    /// to both, and a failed push leaves only the local one.
+    fn get_mark(&self) -> PointerRead {
+        let object = format!("{}{}", self.root(), super::carry::MARK_KEY);
+        let from_bucket = self.voucher(&object);
+        let Some(local) = &self.local else {
+            return from_bucket;
+        };
+        match (from_bucket, local.get_mark()) {
+            (PointerRead::Bytes(b), _) | (_, PointerRead::Bytes(b)) => PointerRead::Bytes(b),
+            (PointerRead::Failed(e), _) => PointerRead::Failed(e),
+            (PointerRead::Missing, here) => here,
         }
     }
 }
