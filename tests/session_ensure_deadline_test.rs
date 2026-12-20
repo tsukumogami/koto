@@ -102,3 +102,103 @@ fn a_bucket_that_never_answers_ends_at_the_deadline() {
     assert_eq!(out.code, Some(1), "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["stopped"], true, "{}", out.stdout);
 }
+
+/// The keys of the decision copies in the bucket.
+fn copies(s3: &FakeS3) -> Vec<String> {
+    s3.keys()
+        .into_iter()
+        .filter(|k| k.contains("/ctx/koto/children/"))
+        .collect()
+}
+
+/// Remove every decision copy from the bucket and return their keys, as if
+/// the records had been written before copies existed.
+fn lose_copies(s3: &FakeS3) -> Vec<String> {
+    let keys = copies(s3);
+    for key in &keys {
+        s3.remove(key);
+    }
+    keys
+}
+
+/// The names `field` of a run's summary lists.
+fn names(out: &Out, field: &str) -> Vec<String> {
+    out.json()[field]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Sessions the run couldn't read are named and counted as unread, never
+/// passed over as having nothing to copy, and the next run, with the bucket
+/// answering, writes what the first one missed.
+#[test]
+fn what_a_silent_bucket_hid_is_unread_and_the_next_run_writes_it() {
+    let s3 = FakeS3::start(BUCKET);
+    let home = Home::new(&s3, "machine-a");
+    let children = ["cpw-a", "cpw-b", "cpw-c"];
+    for child in children {
+        pair(&home, &format!("{child}-up"), child);
+    }
+    let missing = lose_copies(&s3);
+    assert_eq!(missing.len(), children.len(), "{missing:?}");
+
+    s3.set_latency(NEVER);
+    let (out, _) = ensure_within(&home, ENDED_BY);
+    assert_eq!(out.code, Some(1), "{}\n{}", out.stdout, out.stderr);
+    let unread = names(&out, "unread");
+    for child in children {
+        assert!(unread.iter().any(|s| s == child), "{child}: {unread:?}");
+    }
+    let count = format!("{} session(s) not checked", unread.len());
+    assert!(out.stderr.contains(&count), "{}", out.stderr);
+    assert!(copies(&s3).is_empty());
+
+    s3.set_latency(Duration::ZERO);
+    let (again, _) = ensure_within(&home, ENDED_BY);
+    assert_eq!(again.code, Some(0), "{}\n{}", again.stdout, again.stderr);
+    assert!(names(&again, "unread").is_empty(), "{}", again.stdout);
+    assert_eq!(copies(&s3), missing);
+}
+
+/// A put the deadline cuts off leaves the copy owed, and when it landed
+/// after all, the next run finds it in place rather than writing a second.
+#[test]
+fn a_put_cut_off_by_the_deadline_stays_owed_and_is_found_in_place() {
+    let s3 = FakeS3::start(BUCKET);
+    let home = Home::new(&s3, "machine-a");
+    pair(&home, "cp", "cpw");
+    let missing = lose_copies(&s3);
+    assert_eq!(missing.len(), 1, "{missing:?}");
+
+    s3.hold("PUT", &missing[0], NEVER);
+    let (out, _) = ensure_within(&home, ENDED_BY);
+    assert_eq!(out.code, Some(1), "{}\n{}", out.stdout, out.stderr);
+    let summary = out.json();
+    assert_eq!(summary["stopped"], true, "{}", out.stdout);
+    assert_eq!(summary["owed"][0]["session"], "cpw", "{}", out.stdout);
+    assert_eq!(copies(&s3), missing, "it landed, unknown to the run");
+
+    let (again, _) = ensure_within(&home, ENDED_BY);
+    assert_eq!(again.code, Some(0), "{}\n{}", again.stdout, again.stderr);
+    assert_eq!(copies(&s3), missing);
+}
+
+/// What niwa runs before it removes an instance: `ensure`, then `needed`,
+/// inside 10 s, with the path kept.
+#[test]
+fn ensure_then_needed_on_a_silent_bucket_end_inside_ten_seconds() {
+    let s3 = FakeS3::start(BUCKET);
+    let home = Home::new(&s3, "machine-a");
+    pair(&home, "cp", "cpw");
+    s3.set_latency(NEVER);
+    let started = Instant::now();
+    let (out, _) = ensure_within(&home, ENDED_BY);
+    assert_eq!(out.code, Some(1), "{}\n{}", out.stdout, out.stderr);
+    let needed = home.run(&["session", "needed", home.ws.to_str().unwrap()]);
+    let took = started.elapsed();
+    assert_ne!(needed.code, Some(0), "{}\n{}", needed.stdout, needed.stderr);
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
