@@ -269,6 +269,10 @@ changes. The header also gains `root`, the name's first place `(P, N)`.
 - A replace from another workspace (`--from`) puts the successor at
   `(cwd prefix, N)`, and refuses `replace_name_taken` if a session is already
   there.
+- A successor that kept its name is replaced again the same way: its own P'
+  is where the next replace reads it from, and the next successor gets a P'
+  of its own. Reading that P' as another workspace would send the next
+  successor back to `(P, N)`, where the sealed root still is.
 
 Reproduced on the test suite's in-process fake bucket: a steady tick at P'
 makes the same requests in the same order as at an own prefix (11 against
@@ -697,6 +701,14 @@ apart and not a session started at NEW. These rules cover those:
   reads it before anything else and puts the other session back. When the
   successor has been used since, neither copy moves: the run refuses
   `replace_name_taken` with `sealed: true` and names the directory.
+- From just before the swap until the record is deleted, the staging
+  directory also holds a copy of the attempt record. A re-run reads it before
+  anything else. When this host's copy at the target already has the
+  attempt's `sid`, the release and the swap are done, and that copy may have
+  been written to since, with uploads still owed. So the re-run never fetches
+  the successor again: it deletes the claim and the record and keeps the
+  copy. After a kept name, N leads to the successor, so the copy is also the
+  only way back to the source's prefix, where the record is.
 - `koto session cleanup` is how a person frees that name, so it deletes the
   bucket's copy only when that is the session this host held as the command
   started. It also leaves a pending successor, and a source sealed for one,
@@ -712,6 +724,7 @@ apart and not a session started at NEW. These rules cover those:
 | Seal sent, response lost | source sealed, successor pending | its own retry gets a 412; the fence carries its attempt id, so it continues | keep the source's bulk while the successor is pending |
 | Seal, before release | sealed source, steps 3-6 partly done | any host finishes from the fence's `place` | same |
 | Release, records left | finished | sees its own seal: exit 0, `resumed: true`; deletes the records | deletes the records |
+| This host's copy swapped, records left | finished; staging holds the record copy | finds the attempt's `sid` at the target on this host and keeps that copy: exit 0, `resumed: true`; deletes the claim and the record | deletes the records |
 
 **Crash points (local).** The run stages into `.replace-<N>-<sid>/`, appends
 the fence under the source's locks, then swaps and renames. A crash before

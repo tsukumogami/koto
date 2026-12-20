@@ -84,6 +84,12 @@ const RECORD_VERSION: u32 = 1;
 /// The `--as` claim, in the new name's prefix.
 const CLAIM_OBJECT: &str = "replace-target.json";
 
+/// A copy of the attempt record, kept in the staging directory from just
+/// before this host takes the successor until the record is deleted. After a
+/// replace that keeps the name, the name leads to the successor, and the copy
+/// is what still says where the source and its record are.
+const RECORD_COPY: &str = "record.json";
+
 /// The packs marker, under the source's `ctx/`.
 fn marker_rel() -> String {
     format!("ctx/{}", koto_session_reader::decisions::REPLACED_MARKER)
@@ -180,12 +186,17 @@ impl Run<'_> {
         format!("{}/{}/{CLAIM_OBJECT}", self.src_prefix, rec.target)
     }
 
-    /// Where a successor with id `sid` lives.
-    fn place_for(&self, sid: &str) -> SessionPlace {
+    /// Where a successor with id `sid` of the session `source_id` lives.
+    fn place_for(&self, sid: &str, source_id: &str) -> SessionPlace {
+        // A successor that kept its name lives at its own P', so replacing it
+        // again keeps the name the same way.
+        let kept = self.src_prefix == self.cloud.replace_own_prefix()
+            || self.src_prefix == synthetic_prefix(source_id);
         let prefix = if self.req.as_name.is_some() {
             self.src_prefix.clone()
-        } else if self.src_prefix != self.cloud.replace_own_prefix() {
-            // --from: the successor is this workspace's.
+        } else if !kept {
+            // --from, or a session that lives in another workspace: the
+            // successor is this workspace's.
             self.cloud.replace_own_prefix().to_string()
         } else {
             synthetic_prefix(sid)
@@ -195,6 +206,61 @@ impl Run<'_> {
             name: self.target.clone(),
         }
     }
+}
+
+fn machine_id() -> Result<String, ReplaceError> {
+    crate::session::version::get_or_create_machine_id().map_err(|e| {
+        ReplaceError::failed(
+            "checking",
+            false,
+            format!("this machine's id can't be read: {e:#}"),
+        )
+    })
+}
+
+/// Finish an attempt on `name` that stopped after this host took its
+/// successor, from the record copy its staging directory still holds. Its
+/// release and the swap are done, and this host's copy of the successor may
+/// have been written to since, so all that's left is its claim and record.
+fn finish_taken_here(
+    cloud: &CloudBackend,
+    req: &ReplaceRequest,
+    opts: &CloudOptions,
+    base: &Path,
+    name: &str,
+) -> Result<Option<ReplaceOutcome>, ReplaceError> {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Ok(None);
+    };
+    for entry in entries.flatten() {
+        let Some(rec) = std::fs::read(entry.path().join(RECORD_COPY))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
+        else {
+            continue;
+        };
+        if rec.source != name || entry.file_name().to_str() != Some(&staging_name(name, &rec.sid)) {
+            continue;
+        }
+        let run = Run {
+            cloud,
+            req,
+            name: name.to_string(),
+            target: rec.target.clone(),
+            src_prefix: rec.source_prefix.clone(),
+            machine: machine_id()?,
+            options: options_digest(req, opts),
+        };
+        if !adopted_here(&run, &rec) {
+            continue;
+        }
+        eprintln!("koto session replace: finishing the replace of '{name}' an earlier run sealed");
+        return Ok(Some(ReplaceOutcome {
+            resumed: true,
+            ..released_here(&run, &rec, &entry.path(), None)
+        }));
+    }
+    Ok(None)
 }
 
 /// P': the first 16 hex characters of the SHA-256 of the successor's id.
@@ -267,6 +333,9 @@ pub fn replace(
     let _name_lock = lock_name(&base, &name, req.wait)?;
     // Before anything reads this host's copy of N: it says where N lives.
     settle_swaps(cloud, &base, &name)?;
+    if let Some(done) = finish_taken_here(cloud, req, opts, &base, &name)? {
+        return Ok(done);
+    }
 
     let src_prefix = match &opts.from {
         Some(dir) => crate::session::local::prefix_for_workspace(dir).map_err(|e| {
@@ -283,20 +352,13 @@ pub fn replace(
             .map(|h| h.prefix)
             .unwrap_or_else(|_| cloud.replace_own_prefix().to_string()),
     };
-    let machine = crate::session::version::get_or_create_machine_id().map_err(|e| {
-        ReplaceError::failed(
-            "checking",
-            false,
-            format!("this machine's id can't be read: {e:#}"),
-        )
-    })?;
     let run = Run {
         cloud,
         req,
         name: name.clone(),
         target: req.target().to_string(),
         src_prefix,
-        machine,
+        machine: machine_id()?,
         options: options_digest(req, opts),
     };
 
@@ -423,7 +485,7 @@ pub fn replace(
         Some(rec) => rec,
         None => {
             let sid = mint_session_id()?;
-            let place = run.place_for(&sid);
+            let place = run.place_for(&sid, cut.session_id());
             if place.prefix != synthetic_prefix(&sid) {
                 refuse_taken_place(&run, &place)?;
             }
@@ -1593,6 +1655,13 @@ fn finish(
 ) -> Result<ReplaceOutcome, ReplaceError> {
     let cloud = run.cloud;
     let sealed_err = |e: ReplaceError| e.sealed().run_again();
+    // A run stopped after this host took the successor and before its record
+    // went had done everything up to and including the release. Fetching the
+    // successor again would drop what this host has written to it since,
+    // uploads it still owes among them, so only the claim and record go.
+    if adopted_here(run, rec) {
+        return Ok(released_here(run, rec, staging, template));
+    }
     let src = run.src();
     let place = rec.place_prefix();
 
@@ -1723,6 +1792,8 @@ fn finish(
 
     // ---- this host's mirror ----
     write(&succ.join(&log_rel), &released, "releasing").map_err(sealed_err)?;
+    let copy = serde_json::to_vec(rec).unwrap_or_default();
+    write(&staging.join(RECORD_COPY), &copy, "releasing").map_err(sealed_err)?;
     pause("mirror");
     let adopted = cloud
         .replace_adopt_mirror(&rec.target, &succ, &released, etag.as_deref(), &replaceable)
@@ -1737,18 +1808,46 @@ fn finish(
     if !adopted {
         return Err(taken_here_after_seal(run, rec));
     }
+    fault("after-mirror");
+    Ok(released_here(run, rec, staging, template))
+}
 
+/// Whether this host already holds `rec`'s successor, released, at its name:
+/// what a run stopped after it swapped this host's copy leaves.
+fn adopted_here(run: &Run<'_>, rec: &Record) -> bool {
+    let log = run
+        .cloud
+        .replace_base()
+        .join(&rec.target)
+        .join(state_file_name(&rec.target));
+    std::fs::read(log)
+        .ok()
+        .and_then(|b| header_of(&b))
+        .is_some_and(|h| {
+            h["session_id"] == rec.sid.as_str()
+                && h["schema_version"].as_u64() != Some(PENDING_SCHEMA_VERSION as u64)
+        })
+}
+
+/// The end of a replace whose successor is released and is this host's copy
+/// of its name: the claim, the record and the staging directory go.
+fn released_here(
+    run: &Run<'_>,
+    rec: &Record,
+    staging: &Path,
+    template: Option<&str>,
+) -> ReplaceOutcome {
     if rec.claim {
-        let _ = cloud.replace_delete(&run.claim_key(rec));
+        let _ = run.cloud.replace_delete(&run.claim_key(rec));
     }
-    let _ = cloud.replace_delete(&run.record_key(&rec.sid));
+    let _ = run.cloud.replace_delete(&run.record_key(&rec.sid));
     let _ = std::fs::remove_dir_all(staging);
 
     eprintln!(
         "koto session replace: successor {} {} at {}/{}",
         rec.target, rec.sid, rec.place.prefix, rec.place.name
     );
-    Ok(ReplaceOutcome {
+    ReplaceOutcome {
         successor_name: rec.target.clone(),
         successor_id: rec.sid.clone(),
         place: rec.place_json(),
@@ -1761,7 +1860,7 @@ fn finish(
         swept: 0,
         winner: false,
         children_gone: rec.children_gone.clone(),
-    })
+    }
 }
 
 /// An import committed between the seal and the release: withdraw the
