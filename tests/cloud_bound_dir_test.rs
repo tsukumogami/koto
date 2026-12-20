@@ -35,9 +35,12 @@
 mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/refused_addr.rs"]
+mod refused_addr;
 
 use assert_cmd::Command;
 use fake_s3::FakeS3;
+use refused_addr::refused_endpoint;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -1591,9 +1594,7 @@ fn a_finished_record_is_served_when_the_bucket_is_unreachable() {
     assert_lookup_failed(&h.koto(&dir, &["status", DONE]), "status", DONE);
     s3.clear_faults();
 
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    h.endpoint = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    h.endpoint = refused_endpoint();
     answered(&h);
 }
 
@@ -1763,9 +1764,7 @@ fn an_unreachable_bucket_refuses_a_name_with_no_local_copy_as_lookup_failed() {
     const NEVER: &str = "never_used";
     let s3 = FakeS3::start(BUCKET);
     let mut h = Host::new(&s3, true);
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    h.endpoint = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    h.endpoint = refused_endpoint();
     let dir = h.dir("offline");
 
     for (args, command) in [

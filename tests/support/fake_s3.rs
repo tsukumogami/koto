@@ -43,6 +43,13 @@
 //! `If-None-Match` headers and how many body bytes
 //! its reply put on the connection, so a test can see how far a read went.
 //!
+//! Each endpoint has an id of its own in the path of its URL
+//! ([`FakeS3::endpoint`]), which koto sends at the start of every request's
+//! path. A request without it was meant for another test's endpoint that had
+//! this port before, so its connection is closed with no answer and it isn't
+//! recorded (koto#1109). The id isn't part of the bucket's name: hosts given
+//! one endpoint and one bucket name share the bucket.
+//!
 //! Authentication is ignored. A missing object or bucket answers 404 with an
 //! S3 XML error body, as a real endpoint does. Each connection is read and
 //! answered in full on its own thread and then closed, so it holds up under
@@ -52,7 +59,9 @@
 
 #![allow(dead_code)]
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -176,6 +185,9 @@ struct State {
 /// The running endpoint. Dropping it stops the accept loop.
 pub struct FakeS3 {
     addr: SocketAddr,
+    /// What tells this endpoint's requests from another's: see
+    /// [`FakeS3::endpoint`].
+    id: String,
     bucket: String,
     state: Arc<Mutex<State>>,
 }
@@ -188,6 +200,10 @@ impl FakeS3 {
         let state = Arc::new(Mutex::new(State::default()));
         let accept_state = Arc::clone(&state);
         let served = bucket.to_string();
+        // std's hasher is seeded at random, so two test processes' ids
+        // differ as two endpoints' in one process do.
+        let id = format!("{:016x}", RandomState::new().build_hasher().finish());
+        let own_id = id.clone();
         thread::spawn(move || {
             for conn in listener.incoming() {
                 if lock(&accept_state).shutdown {
@@ -196,19 +212,23 @@ impl FakeS3 {
                 let Ok(stream) = conn else { continue };
                 let state = Arc::clone(&accept_state);
                 let bucket = served.clone();
-                thread::spawn(move || serve(stream, &bucket, &state));
+                let id = own_id.clone();
+                thread::spawn(move || serve(stream, &id, &bucket, &state));
             }
         });
         FakeS3 {
             addr,
+            id,
             bucket: bucket.to_string(),
             state,
         }
     }
 
-    /// `http://127.0.0.1:<port>`, the value for `session.cloud.endpoint`.
+    /// `http://127.0.0.1:<port>/<id>`, the value for
+    /// `session.cloud.endpoint`. Use it whole: a request sent to the port
+    /// without the id gets no answer.
     pub fn endpoint(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("http://{}/{}", self.addr, self.id)
     }
 
     pub fn bucket(&self) -> &str {
@@ -620,11 +640,37 @@ impl Reply {
     }
 }
 
-fn serve(stream: TcpStream, bucket: &str, state: &Mutex<State>) {
+/// Take the endpoint's `id` off the front of `req`'s path, which leaves
+/// `/<bucket>/<key>`. False when the path doesn't start with it: the request
+/// was meant for another endpoint.
+fn take_id(req: &mut Incoming, id: &str) -> bool {
+    let rest = req
+        .path
+        .strip_prefix('/')
+        .and_then(|p| p.strip_prefix(id))
+        .filter(|p| p.starts_with('/'))
+        .map(str::to_string);
+    match rest {
+        Some(path) => {
+            req.path = path;
+            true
+        }
+        None => false,
+    }
+}
+
+fn serve(stream: TcpStream, id: &str, bucket: &str, state: &Mutex<State>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let Some(req) = read_request(&stream) else {
+    let Some(mut req) = read_request(&stream) else {
         return;
     };
+    if !take_id(&mut req, id) {
+        eprintln!(
+            "fake s3: ignored {} {}, which isn't addressed to this endpoint",
+            req.method, req.path
+        );
+        return;
+    }
     let (reply, seq) = answer(&req, bucket, state);
     // Before the reply goes out, so the client's next request already
     // sees what the trigger stored.

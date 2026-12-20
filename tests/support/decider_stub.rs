@@ -14,12 +14,15 @@
 //! queues a [`Reply`] (any status, headers such as `Location`, any body, an
 //! optional delay, or a hold until [`DeciderStub::release`]). When the queue
 //! is empty the default reply (HTTP 500, empty body, unless changed with
-//! [`DeciderStub::set_default`]) is used. [`closed_port`] yields a port with
-//! nothing listening on it.
+//! [`DeciderStub::set_default`]) is used. [`closed_port`] yields a port that
+//! refuses connections.
 //!
 //! No async runtime and no dev-dependency: this is the whole server.
 
 #![allow(dead_code)]
+
+#[path = "refused_addr.rs"]
+mod refused_addr;
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -255,12 +258,9 @@ impl Drop for DeciderStub {
     }
 }
 
-/// A loopback port with nothing listening on it.
+/// A loopback port that refuses connections until the process exits.
 pub fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    port
+    refused_addr::refused_addr().port()
 }
 
 /// `http://127.0.0.1:<closed port>/v1/systemone`.
