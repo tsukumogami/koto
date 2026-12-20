@@ -208,6 +208,15 @@ impl Hosts {
             .collect()
     }
 
+    /// The `name_forwarded` payloads on W1's log for `name`.
+    fn forwards(&self, name: &str) -> Vec<Value> {
+        self.lines(&log_key(&self.p(), name))
+            .into_iter()
+            .filter(|l| l["type"] == "name_forwarded")
+            .map(|l| l["payload"].clone())
+            .collect()
+    }
+
     /// The header of the log at `prefix/name` in the bucket.
     fn header(&self, prefix: &str, name: &str) -> Value {
         self.lines(&log_key(prefix, name)).remove(0)
@@ -312,4 +321,160 @@ fn a_name_brought_to_another_workspace_belongs_there_from_then_on() {
         h.header(&m.prefix, "m")["root"],
         json!({"prefix": h.p(), "name": "n"})
     );
+}
+
+// ---- the forward on the root's log ----
+
+#[test]
+fn each_replace_after_the_first_leaves_one_forward_on_the_root() {
+    let h = Hosts::new();
+    h.init("n");
+    let root_log = log_key(&h.p(), "n");
+    let a = h.replaced(&["n"]);
+    assert_eq!(h.forwards("n"), Vec::<Value>::new());
+
+    let sealed = h.s3.object(&root_log).unwrap();
+    let mut expected = Vec::new();
+    for _ in 0..2 {
+        let etag = h.s3.etag_of(&root_log).unwrap();
+        h.s3.clear_requests();
+        let next = h.replaced(&["n"]);
+        let package = h.header(&next.prefix, "n")["absorbed"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["package"]
+            .clone();
+        assert!(package.is_string(), "{package}");
+        expected.push(json!({
+            "place": {"prefix": next.prefix, "name": "n"},
+            "by_session_id": next.id,
+            "package": package,
+        }));
+
+        // One PUT on the root, on the ETag it was read at, before the last
+        // PUT of the successor's log, which releases it.
+        let puts: Vec<_> =
+            h.s3.requests()
+                .into_iter()
+                .filter(|r| r.method == "PUT")
+                .collect();
+        let on_root: Vec<usize> = (0..puts.len())
+            .filter(|i| puts[*i].key == root_log)
+            .collect();
+        let release = puts
+            .iter()
+            .rposition(|r| r.key == log_key(&next.prefix, "n"))
+            .unwrap();
+        assert_eq!(on_root.len(), 1, "{puts:#?}");
+        assert!(on_root[0] < release, "{puts:#?}");
+        let condition = puts[on_root[0]].if_match.as_deref().unwrap();
+        assert_eq!(condition.trim_matches('"'), etag);
+    }
+    let mut found = h.forwards("n");
+    for f in &mut found {
+        assert!(f.as_object_mut().unwrap().remove("at").is_some());
+    }
+    assert_eq!(found, expected);
+    // The sealed log is kept whole under the forwards, and the sealed
+    // successor between carries none.
+    assert!(h.s3.object(&root_log).unwrap().starts_with(&sealed));
+    assert!(!h
+        .lines(&log_key(&a.prefix, "n"))
+        .iter()
+        .any(|l| l["type"] == "name_forwarded"));
+    let seqs: Vec<u64> = h.lines(&root_log)[1..]
+        .iter()
+        .map(|l| l["seq"].as_u64().unwrap())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+}
+
+#[test]
+fn a_root_that_moves_under_the_forward_is_read_again() {
+    let h = Hosts::new();
+    h.init("n");
+    let root_log = log_key(&h.p(), "n");
+    h.replaced(&["n"]);
+
+    // Another writer's line lands between the read of the root and the
+    // forward's PUT.
+    let mut moved = h.s3.object(&root_log).unwrap();
+    let last = h.lines(&root_log).pop().unwrap();
+    let other = json!({
+        "seq": last["seq"].as_u64().unwrap() + 1,
+        "timestamp": last["timestamp"],
+        "type": "name_forwarded",
+        "payload": {
+            "place": {"prefix": "0123456789abcdef", "name": "n"},
+            "by_session_id": "other",
+            "at": last["timestamp"],
+        },
+    });
+    moved.extend_from_slice(format!("{other}\n").as_bytes());
+    h.s3.put_after("GET", &root_log, &root_log, &moved);
+    h.s3.clear_requests();
+    let next = h.replaced(&["n"]);
+
+    // The client sends a refused PUT twice, so count the ETags tried.
+    let mut tried: Vec<String> =
+        h.s3.requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.key == root_log)
+            .map(|r| r.if_match.unwrap())
+            .collect();
+    tried.dedup();
+    assert_eq!(tried.len(), 2, "{tried:?}");
+    let by: Vec<String> = h
+        .forwards("n")
+        .iter()
+        .map(|f| str_of(&f["by_session_id"]))
+        .collect();
+    assert_eq!(by, ["other".to_string(), next.id]);
+}
+
+#[test]
+fn a_replace_killed_around_the_forward_is_finished_without_a_second_one() {
+    for (point, written) in [("after-carry", 0), ("after-forward", 1)] {
+        let h = Hosts::new();
+        h.init("n");
+        h.replaced(&["n"]);
+        let out = h
+            .cmd(1, &h.w1)
+            .args(["session", "replace", "n"])
+            .env("KOTO_TEST_REPLACE_FAULT", point)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(86), "{point}: {}", text(&out));
+        assert_eq!(h.forwards("n").len(), written, "{point}");
+
+        let next = h.replaced(&["n"]);
+        let forwards = h.forwards("n");
+        assert_eq!(forwards.len(), 1, "{point}: {forwards:#?}");
+        assert_eq!(forwards[0]["by_session_id"], next.id.as_str(), "{point}");
+        assert_eq!(h.header(&next.prefix, "n")["schema_version"], 1, "{point}");
+    }
+}
+
+#[test]
+fn a_root_that_is_gone_or_anothers_gets_no_forward() {
+    for anothers in [false, true] {
+        let h = Hosts::new();
+        h.init("n");
+        let root_log = log_key(&h.p(), "n");
+        h.replaced(&["n"]);
+        let planted = if anothers {
+            h.init("other");
+            Some(h.s3.object(&log_key(&h.p(), "other")).unwrap())
+        } else {
+            None
+        };
+        match &planted {
+            Some(bytes) => h.s3.put(&root_log, bytes),
+            None => h.s3.remove(&root_log),
+        }
+        let next = h.replaced(&["n"]);
+        assert_eq!(h.s3.object(&root_log), planted);
+        assert_eq!(h.header(&next.prefix, "n")["schema_version"], 1);
+    }
 }

@@ -9,7 +9,8 @@
 //! refusal are the engine's. No log, attempt record, claim or marker is
 //! written without a condition: the attempt record, the claim, the marker
 //! and the successor's log are created only where nothing is, and the seal,
-//! the revocation and the release are PUT on the ETag they were read at.
+//! the revocation, the forward on the name's root log and the release are PUT
+//! on the ETag they were read at.
 //! Only parts at the successor's own place are PUT without one.
 
 use std::path::Path;

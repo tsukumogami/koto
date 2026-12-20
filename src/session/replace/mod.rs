@@ -24,9 +24,11 @@ use std::path::PathBuf;
 /// `after-exchange` (the successor at the name, the sealed source not yet
 /// moved aside). A cloud replace adds `after-record` (the attempt record
 /// written, nothing placed), `after-pending` (the successor's pending log
-/// placed, nothing sealed) and `after-carry` (late records carried, the
-/// successor not yet released); its `during-copy` fires halfway through the
-/// upload and its `after-seal` once the packs marker is in the bucket.
+/// placed, nothing sealed), `after-carry` (late records carried, the
+/// successor not yet released) and `after-forward` (the name's root log
+/// pointed at the successor, which is still pending); its `during-copy` fires
+/// halfway through the upload and its `after-seal` once the packs marker is
+/// in the bucket.
 pub const FAULT_ENV: &str = "KOTO_TEST_REPLACE_FAULT";
 
 /// The test pause seam: under a debug build, `<point>:<file>` makes the run
