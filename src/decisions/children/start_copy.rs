@@ -17,27 +17,28 @@
 //! admission a child's copy goes through, since nothing else in S vouches
 //! for P: without it S's reader would list every entry as unlinked.
 //!
-//! The order is what makes the copy safe to cut short anywhere:
+//! The order is what makes the copy safe to cut short anywhere ([`run_with`]
+//! numbers its own steps, which split some of these further):
 //!
-//! 1. The owed signal, `koto/children-start-owed/<P-session-id>` in S, and
-//!    then the owed mark, `<koto root>/fleet/owed-start-copy/<S>`, are
-//!    written before anything is listed or put, so a crash past this point
-//!    leaves a mark the next tick of S or `koto session ensure` finishes
-//!    from. The mark is this host's; the signal is in S's own store, where a
-//!    later successor of S, and `koto session needed`, read it from any
-//!    host. When the mark isn't written (it, or the signal before it,
-//!    failed), nothing on this host would retry the copy
-//!    ([`StartCopyError::Unrecorded`]), so `koto init --supersede` refuses
-//!    rather than report the copy as owed.
-//! 2. P's area is listed once and S's once. A line whose entries would put
-//!    more than [`MAX_START_COPY_ENTRIES`] in S is refused before any copy
-//!    is read; the mark stays, so the refusal stays visible.
-//! 3. Each entry S doesn't already hold is put create-only. A re-run puts
-//!    only what is missing, and leaves what is there byte for byte.
-//! 4. Once every entry is in S, `koto/children-start-complete/<P-session-id>`
-//!    is written in S, create-only, and only then is the mark removed. The
-//!    completion marker is never written while an entry is missing; `koto
-//!    session needed` keeps P while S holds the owed signal without it.
+//! - The owed signal, `koto/children-start-owed/<P-session-id>` in S, and
+//!   then the owed mark, `<koto root>/fleet/owed-start-copy/<S>`, are
+//!   written before anything is listed or put, so a crash past this point
+//!   leaves a mark the next tick of S or `koto session ensure` finishes
+//!   from. The mark is this host's; the signal is in S's own store, where a
+//!   later successor of S, and `koto session needed`, read it from any
+//!   host. When the mark isn't written (it, or the signal before it,
+//!   failed), nothing on this host would retry the copy
+//!   ([`StartCopyError::Unrecorded`]), so `koto init --supersede` refuses
+//!   rather than report the copy as owed.
+//! - P's area is listed once and S's once. A line whose entries would put
+//!   more than [`MAX_START_COPY_ENTRIES`] in S is refused before any copy
+//!   is read; the mark stays, so the refusal stays visible.
+//! - Each entry S doesn't already hold is put create-only. A re-run puts
+//!   only what is missing, and leaves what is there byte for byte.
+//! - Once every entry is in S, `koto/children-start-complete/<P-session-id>`
+//!   is written in S, create-only, and only then is the mark removed. The
+//!   completion marker is never written while an entry is missing; `koto
+//!   session needed` keeps P while S holds the owed signal without it.
 //!
 //! # Earlier runs of the line
 //!
@@ -191,7 +192,10 @@ pub(crate) struct Done {
     pub already_complete: bool,
 }
 
-/// Why a start-copy didn't finish. The owed mark stays in every case.
+/// Why a start-copy didn't finish. Every variant but `Unrecorded` comes
+/// after this line's owed mark was written, and leaves it on this host for
+/// S's tick or `koto session ensure` to finish from; `Unrecorded` means no
+/// mark of this line is on this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StartCopyError {
     /// The line would put more than `cap` entries in S: nothing was read
@@ -210,7 +214,11 @@ pub(crate) enum StartCopyError {
     /// with no signal either, `needed` wouldn't keep P). Nothing was listed
     /// or put.
     Unrecorded(String),
-    /// A read or a write the copy needs failed before any entry was judged.
+    /// A read or a write the copy needs failed: one before any entry was
+    /// judged (a completion-marker check, a listing, the enumeration), or
+    /// the completion marker's own write once every entry was in S. No
+    /// completion marker was written, and the mark stays, so the tick or
+    /// `koto session ensure` finishes the copy.
     Failed(String),
 }
 
@@ -815,8 +823,8 @@ fn pred_unfinished(backend: &Backend, line: &Line) -> Result<Option<String>, Str
     Ok(None)
 }
 
-/// Run the start-copy for `line` with nothing late, writing straight to
-/// the store.
+/// Run the start-copy for `line` with no deadline, so every entry is tried,
+/// writing straight to the store.
 pub(crate) fn run(backend: &Backend, line: &Line) -> Result<Done, StartCopyError> {
     run_with(backend, line, &mut Direct(backend), &|| false, cap())
 }

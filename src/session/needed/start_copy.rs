@@ -1,18 +1,18 @@
-//! The start-copy keeper of `koto session needed`: a predecessor whose
-//! decision copies its successor hasn't copied yet keeps its path.
+//! The start-copy keeper of `koto session needed`: a predecessor P keeps
+//! its path while its successor S holds the owed signal
+//! `koto/children-start-owed/<P-session-id>` and no completion marker
+//! `koto/children-start-complete/<P-session-id>`. A successor with neither,
+//! such as one made by a koto that had no start-copy, doesn't keep it.
 //!
-//! `koto init --supersede` copies the predecessor's reserved area into the
-//! successor and then writes `koto/children-start-complete/<P-session-id>`
-//! in the successor. Until that marker is there, the predecessor's copies
-//! may exist nowhere else, so removing its directory could lose an open
-//! item. [`look`] reads, for each session under the path, its supersede
-//! marker, here or else in the bucket (under the cloud backend a session's
-//! context lives there); when the marker names a successor this host holds under the id
-//! it records, the completion marker is looked for in the successor, here
-//! first and then in the bucket. A missing marker keeps the path only when
-//! the successor's owed signal (`koto/children-start-owed/<P-session-id>`)
-//! says its start-copy was owed: a successor made by a koto that had no
-//! start-copy writes neither.
+//! `koto init --supersede` writes the owed signal in S, copies P's reserved
+//! area into S and then writes the completion marker. While the signal has
+//! no marker beside it, P's copies may exist nowhere else, so removing its
+//! directory could lose an open item. [`look`] reads, for each session
+//! under the path, its supersede marker, here or else in the bucket (under
+//! the cloud backend a session's context lives there); when the marker
+//! names a successor this host holds under the id it records, the
+//! completion marker is looked for in the successor, here first and then in
+//! the bucket, and when it is missing, the owed signal the same way.
 //!
 //! A marker naming a successor this host doesn't hold, or one under another
 //! id, hands nothing over, as routing reads it: the path isn't kept for it.
