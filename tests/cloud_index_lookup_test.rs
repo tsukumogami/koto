@@ -24,9 +24,12 @@ mod declaration;
 mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/refused_addr.rs"]
+mod refused_addr;
 
 use assert_cmd::Command;
 use fake_s3::FakeS3;
+use refused_addr::refused_endpoint;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1364,9 +1367,7 @@ fn an_unreachable_declared_bucket_refuses_a_never_used_name_as_lookup_failed() {
     const NEVER: &str = "never_used";
     let s3 = FakeS3::start(BUCKET);
     let (mut h, dir) = declared_host(&s3, "offline");
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    h.endpoint = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    h.endpoint = refused_endpoint();
     let endpoint = h.endpoint.clone();
     write_memo(&h, &endpoint, true, Duration::from_secs(120));
 
@@ -1855,12 +1856,29 @@ fn a_failed_index_listing_on_a_declared_bucket_names_no_remedy() {
 fn an_unreachable_bucket_is_reason_unreachable_with_index_unknown() {
     let s3 = FakeS3::start(BUCKET);
     let (mut h, dir) = declared_host(&s3, "offline");
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    h.endpoint = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    h.endpoint = refused_endpoint();
 
     let out = h.koto(&dir, &["status", GHOST]);
     let message = assert_lookup_failed(&out, "status", GHOST);
     assert_reason(&out, "unreachable", "unknown");
     assert!(!names_declare_remedy(&message), "{message}");
+}
+
+/// Another test's fake bucket, started on the port of an address this host
+/// takes for unreachable, doesn't make the lookup report the name as absent,
+/// and records none of its requests. It serves a bucket of the same name, so
+/// before koto#1125 and koto#1109 it answered with an empty listing and koto
+/// said `not found`, exit 2.
+#[test]
+fn a_fake_bucket_on_a_reused_port_does_not_answer_for_an_unreachable_one() {
+    let s3 = FakeS3::start(BUCKET);
+    let (mut h, dir) = declared_host(&s3, "offline");
+    let other = FakeS3::start(BUCKET);
+    let port = url::Url::parse(&other.endpoint()).unwrap().port().unwrap();
+    h.endpoint = format!("http://127.0.0.1:{port}");
+
+    let out = h.koto(&dir, &["status", GHOST]);
+    assert_lookup_failed(&out, "status", GHOST);
+    assert_reason(&out, "unreachable", "unknown");
+    assert_eq!(other.requests(), vec![]);
 }

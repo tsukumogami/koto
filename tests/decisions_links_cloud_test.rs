@@ -91,11 +91,13 @@ fn a_copy_redirected_past_a_removed_parent_is_accepted() {
     let p = prefix_of(&s3, &a, &top);
     let mid = a.child_of("mid", &top, &a, &s3);
     unanchored(&a, "leaf", &mid);
-    // The first copy is what records the chain the next one climbs.
-    a.raise("leaf", "q0", &format!("session:{mid}"));
+    // The first copy is what records the chain the next one climbs. Removing
+    // `mid` carries the copy it held up to `top`, so `top` holds both.
+    let q0 = a.raise("leaf", "q0", &format!("session:{mid}"));
     remove(&a, &mid);
     let q = a.raise("leaf", "q1", "session:leaf");
-    assert_eq!(opened(&open_copies(&a, &top)), vec![q.clone()]);
+    let both = vec![q0, q.clone()];
+    assert_eq!(opened(&open_copies(&a, &top)), both);
     let links = s3.keys_under(&area(&p, &top, "child-links"));
     let sid = q.split('/').next().unwrap();
     assert_eq!(
@@ -104,7 +106,7 @@ fn a_copy_redirected_past_a_removed_parent_is_accepted() {
     );
 
     remove(&a, "leaf");
-    assert_eq!(opened(&open_copies(&a, &top)), vec![q]);
+    assert_eq!(opened(&open_copies(&a, &top)), both);
     let kept = a.run(&["session", "cleanup", &top]);
     assert_ne!(kept.code, Some(0), "kept for it: {}", kept.stdout);
 }

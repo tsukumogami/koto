@@ -753,7 +753,7 @@ fn an_unreachable_receiver_leaves_the_copy_owed_until_it_can_be_put() {
         "the record committed"
     );
     let raw = spool::raw(t.local(), &c_sid, &first.id).unwrap();
-    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap();
+    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap().unwrap();
     let key = spooled.target.key().to_string();
     assert!(raw.ends_with(&spooled.bytes));
 
@@ -761,7 +761,10 @@ fn an_unreachable_receiver_leaves_the_copy_owed_until_it_can_be_put() {
     assert_eq!(err.code, codes::COPY_OWED);
     assert!(err.message.contains(&key), "{}", err.message);
     assert_eq!(store::list_local(&t.ctx("child")).found.len(), 1);
-    assert_eq!(spool::read(t.local(), &c_sid, &first.id).unwrap(), spooled);
+    assert_eq!(
+        spool::read(t.local(), &c_sid, &first.id).unwrap().unwrap(),
+        spooled
+    );
 
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o700)).unwrap();
     let second = t.write("child", "settle").unwrap();
@@ -1012,7 +1015,7 @@ fn a_re_aimed_spool_keeps_its_bytes_and_changes_the_target_key() {
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o500)).unwrap();
 
     let first = t.write("child", "raise").unwrap();
-    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap();
+    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap().unwrap();
     assert_eq!(spooled.target.receiver(), &local_place("parent"));
     let before = key_path(&t.ctx("parent"), spooled.target.key());
 
@@ -1354,45 +1357,29 @@ fn a_refused_copy_marks_the_child_and_lets_it_record_again() {
     assert!(spool::list(t.local(), &c_sid).is_empty());
 }
 
-/// A carried copy rests on its carrier: the child's own position is linked
-/// and its envelope delivered; one naming another session of that name is
-/// refused and stays owed, since nothing could build it again.
+/// A carried copy is never spooled: its carrier's own area entry is what a
+/// later carry builds it from again (`carry`), so the spool refuses one and
+/// writes nothing, and a retry has nothing of it to send.
 #[test]
-fn a_carried_copy_is_delivered_only_when_its_carrier_is_vouched_for() {
+fn a_carried_copy_is_never_spooled() {
     let t = Tree::new();
     let (bundle, inner) = some_bundle(&t);
     t.anchor("grand", None);
     let sid = t.anchor("carrier", Some("grand"));
-    let spool_from = |carrier: &str, id: &str| {
-        let holder = t.holder("carrier", carrier);
-        let bytes = Envelope::wrap(&bundle, holder.clone(), pointer())
-            .unwrap()
-            .to_bytes()
-            .unwrap();
-        let record = read_bundle(&t.copy_path("parent", "child", &inner, id)).record;
-        let target = Target::carried(local_place("grand"), &holder, &inner, &record.id).unwrap();
-        spool::write(t.local(), &inner, &target, &bytes)
-    };
+    let holder = t.holder("carrier", &sid);
+    let bytes = Envelope::wrap(&bundle, holder.clone(), pointer())
+        .unwrap()
+        .to_bytes()
+        .unwrap();
     let id = parse_bundle(&bundle).unwrap().record.id;
+    let target = Target::carried(local_place("grand"), &holder, &inner, &id).unwrap();
 
-    spool_from("s-earlier", &id).unwrap();
+    let refused = spool::write(t.local(), &inner, &target, &bytes).unwrap_err();
+    assert!(refused.contains("never spooled"), "{refused}");
+    assert!(spool::list(t.local(), &inner).is_empty());
     let retried = retry_spooled_with(&t.backend, "carrier", &inner, &mut Direct(&t.backend));
-    assert_eq!(retried.refused, vec![]);
-    assert_eq!(retried.owed.len(), 1, "{retried:?}");
-    assert!(!link_path(&t, "grand", "carrier", "s-earlier").exists());
-    for s in spool::list(t.local(), &inner) {
-        spool::remove(t.local(), &inner, &s);
-    }
-    for p in t.children_files("grand") {
-        std::fs::remove_file(p).unwrap();
-    }
-
-    spool_from(&sid, &id).unwrap();
-    let retried = retry_spooled_with(&t.backend, "carrier", &inner, &mut Direct(&t.backend));
-    assert_eq!(retried.owed, vec![], "{retried:?}");
-    assert_eq!(retried.refused, vec![]);
-    assert!(link_path(&t, "grand", "carrier", &sid).is_file());
-    assert_eq!(t.children_files("grand").len(), 1);
+    assert_eq!((retried.owed, retried.refused), (vec![], vec![]));
+    assert!(t.children_files("grand").is_empty());
 }
 
 /// A copy whose own bytes fail the reader's check isn't put: no receiving
@@ -1413,4 +1400,134 @@ fn a_copy_that_fails_its_own_check_is_refused_and_not_put() {
     assert!(spool::list(t.local(), &c_sid).is_empty());
     assert!(unchecked::is_marked(t.local(), "child").unwrap());
     assert!(!written.id.is_empty());
+}
+
+// ===== A spool removed between the retry's list and its read (koto#1110) =====
+
+/// A copy owed by `child` to `parent`: the parent's area is unwritable
+/// while the child records, then restored. Returns the child's session id,
+/// the record id, the copy's path and the spooled bytes.
+fn owed_by_child(t: &Tree) -> (String, String, std::path::PathBuf, Vec<u8>) {
+    use std::os::unix::fs::PermissionsExt;
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let ctx = t.ctx("parent");
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let first = t.write("child", "raise").unwrap();
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = t.copy_path("parent", "child", &c_sid, &first.id);
+    let bytes = spool::raw(t.local(), &c_sid, &first.id).unwrap();
+    let cut = bytes.iter().position(|b| *b == b'\n').unwrap();
+    (c_sid, first.id, path, bytes[cut + 1..].to_vec())
+}
+
+/// Between the next retry's list and its read, deliver the copy and remove
+/// its spool, as a command sending after its lock is released does.
+pub(crate) fn deliver_after_the_list(
+    spool: std::path::PathBuf,
+    copy: std::path::PathBuf,
+    bytes: Vec<u8>,
+) {
+    AFTER_SPOOL_LIST.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::write(&copy, &bytes).unwrap();
+            std::fs::remove_file(&spool).unwrap();
+        }))
+    });
+}
+
+#[test]
+fn a_spool_delivered_between_the_list_and_the_read_does_not_refuse_the_write() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (c_sid, id, copy, bytes) = owed_by_child(&t);
+    deliver_after_the_list(
+        spool::path(t.local(), &c_sid, &id),
+        copy.clone(),
+        bytes.clone(),
+    );
+
+    let second = t.write("child", "settle");
+    assert!(
+        AFTER_SPOOL_LIST.with(|h| h.borrow().is_none()),
+        "the hook ran"
+    );
+    let second = second.unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    assert!(t.copy_path("parent", "child", &c_sid, &second.id).exists());
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+}
+
+/// Put `what` at the spool path of `child`'s owed record and check the
+/// retry keeps it owed and leaves it in place.
+fn stays_owed(t: &Tree, c_sid: &str, id: &str) {
+    let path = spool::path(t.local(), c_sid, id);
+    let owed = retry_spooled(&t.backend, "child", c_sid);
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert!(owed[0].1.starts_with("the spool is refused: "), "{owed:?}");
+    assert!(std::fs::symlink_metadata(&path).is_ok(), "left in place");
+    let err = t.write("child", "settle").unwrap_err();
+    assert_eq!(err.code, codes::COPY_OWED, "{}", err.message);
+}
+
+#[test]
+fn a_spool_that_is_there_but_does_not_parse_stays_owed() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (c_sid, id, _, _) = owed_by_child(&t);
+    let path = spool::path(t.local(), &c_sid, &id);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"not a spool\n{}").unwrap();
+    stays_owed(&t, &c_sid, &id);
+}
+
+#[test]
+fn a_spool_that_is_there_but_cannot_be_read_stays_owed() {
+    if is_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tree::new();
+    let (c_sid, id, _, _) = owed_by_child(&t);
+    let path = spool::path(t.local(), &c_sid, &id);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    stays_owed(&t, &c_sid, &id);
+}
+
+#[test]
+fn a_symlink_at_the_spool_path_stays_owed_whether_or_not_it_points_anywhere() {
+    if is_root() {
+        return;
+    }
+    for dangling in [false, true] {
+        let t = Tree::new();
+        let (c_sid, id, _, _) = owed_by_child(&t);
+        let path = spool::path(t.local(), &c_sid, &id);
+        let elsewhere = t._tmp.path().join("elsewhere");
+        std::fs::rename(&path, &elsewhere).unwrap();
+        if dangling {
+            std::fs::remove_file(&elsewhere).unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        stays_owed(&t, &c_sid, &id);
+    }
+}
+
+#[test]
+fn a_directory_at_the_spool_path_stays_owed() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (c_sid, id, _, _) = owed_by_child(&t);
+    let path = spool::path(t.local(), &c_sid, &id);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    stays_owed(&t, &c_sid, &id);
 }

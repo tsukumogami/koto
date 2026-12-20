@@ -1180,8 +1180,9 @@ pub enum SessionCommand {
     /// `dispatched` is a claim the starting environment made, not a proof.
     ///
     /// For an anchor, reads the origin its creating `anchor_started` event
-    /// recorded, with its dispatched-by link and any `origin_unrecorded`
-    /// event; `via` is the anchor. For a workflow session, a dispatched-by
+    /// recorded, with its dispatched-by link: a named dispatcher with no
+    /// link reads `unrecorded`, with the reason an `origin_unrecorded`
+    /// event gives or `link not found`; `via` is the anchor. For a workflow session, a dispatched-by
     /// link of its own comes first (`dispatcher_kind: workflow`, `via:
     /// null`); otherwise the anchor its first held-by link names is read
     /// (`via` names it). Reads through the configured store backend and
@@ -1325,8 +1326,11 @@ pub enum SessionCommand {
     /// `.copies-unchecked` in the directory of each session that holds a
     /// decision or whose decisions it can't list, and removes it once that
     /// session's copies are all in place or spooled; `needed` keeps the path
-    /// while it is there. The run starts no put after 6 seconds
-    /// (`RUN_DEADLINE`); what it didn't write or check stays owed.
+    /// while it is there. The run starts no put after 5 seconds
+    /// (`RUN_DEADLINE`), and a request the bucket hasn't answered by then is
+    /// cut off; what it didn't write or check stays owed. The sessions whose
+    /// copies it hadn't finished checking are listed under `unread` on
+    /// stdout and counted on stderr.
     /// Exits 0 when every copy it tried landed, 1 when something is still
     /// owed, couldn't be read, or the deadline stopped it, 2 when PATH or
     /// the sessions directory can't be read, and 3 when a session under PATH
@@ -3860,8 +3864,24 @@ fn run_command(app: App) -> Result<()> {
                 SessionCommand::Cleanup { name, force } => {
                     // A session holding what an open question depends on, or
                     // whose decisions can't be read to tell, is refused before
-                    // anything is stopped or removed.
-                    let holds = if crate::session::validate::validate_session_id(&name).is_ok() {
+                    // anything is stopped or removed. The decision copies it
+                    // holds are carried up to the session responsible for it
+                    // first, once, so the holds read what is left: without
+                    // `--force` an entry not carried refuses, and with it the
+                    // warning names each one the removal loses. The carry runs
+                    // before the pin and the other refusals too, so a session
+                    // they keep may already have put envelopes upward. That's
+                    // harmless: every put is create-only, and a later carry
+                    // finds them present and writes nothing again.
+                    let valid = crate::session::validate::validate_session_id(&name).is_ok();
+                    if valid {
+                        crate::decisions::children::carry::carry_on_stop(
+                            &backend,
+                            &name,
+                            "session cleanup",
+                        );
+                    }
+                    let holds = if valid {
                         session::question_holds(&backend, backend.local_base_dir(), &name)
                     } else {
                         Default::default()
@@ -6494,6 +6514,12 @@ fn terminal_retention(
         Guard::BucketUnchecked { .. } => Some(next_types::RetentionReason::BucketUnchecked),
         _ => Some(next_types::RetentionReason::Pinned),
     };
+    // The session has stopped: what its reserved area holds goes up to the
+    // session responsible for it first, whatever keeps it below, so a
+    // removal later finds it carried. Bounded, and a warning names what
+    // didn't go; that keeps the session (`orphaned_copy`, through the
+    // copies check).
+    crate::decisions::children::carry::carry_on_stop(backend, name, "next");
     let mut guard = local_guard(backend, name);
     if project_terminal_outcome(compiled, final_state) == TerminalOutcome::Failure {
         return (Some(next_types::RetentionReason::FailureTerminal), guard);
@@ -12291,6 +12317,7 @@ fn handle_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::test_cache::TestCacheDir;
 
     #[test]
     fn a_removal_that_failed_reports_the_session_retained() {
@@ -12678,30 +12705,6 @@ mod tests {
         );
     }
 
-    /// RAII guard pointing XDG_CACHE_HOME at a temp dir for init tests.
-    struct CacheGuard {
-        _tmp: tempfile::TempDir,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl CacheGuard {
-        fn new() -> Self {
-            let tmp = tempfile::TempDir::new().expect("tmp cache");
-            let prev = std::env::var_os("XDG_CACHE_HOME");
-            std::env::set_var("XDG_CACHE_HOME", tmp.path());
-            Self { _tmp: tmp, prev }
-        }
-    }
-
-    impl Drop for CacheGuard {
-        fn drop(&mut self) {
-            match self.prev.take() {
-                Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
-                None => std::env::remove_var("XDG_CACHE_HOME"),
-            }
-        }
-    }
-
     const INTENT_TEMPLATE: &str = r#"---
 name: intent-wf
 version: "1.0"
@@ -12726,7 +12729,7 @@ Done.
 
     #[test]
     fn init_without_intent_records_default_from_description() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = LocalBackend::with_base_dir(sessions.path().to_path_buf());
 
@@ -12754,7 +12757,7 @@ Done.
 
     #[test]
     fn init_with_explicit_intent_wins_over_default() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = LocalBackend::with_base_dir(sessions.path().to_path_buf());
 
@@ -12785,7 +12788,7 @@ Done.
 
     #[test]
     fn stale_template_source_dir_clause_none_when_directory_exists() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
@@ -12815,7 +12818,7 @@ Done.
 
     #[test]
     fn stale_template_source_dir_clause_some_when_directory_missing() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
@@ -12855,7 +12858,7 @@ Done.
 
     #[test]
     fn stale_template_source_dir_clause_none_when_no_recorded_dir() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
@@ -12903,7 +12906,7 @@ Done.
         // output -- this is the AC's "verified identical between the
         // two" requirement, proven at the single shared call site both
         // paths route through.
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 

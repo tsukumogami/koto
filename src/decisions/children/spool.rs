@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{parse_bundle, parse_envelope, Holder, Kind, Target, MAX_ENVELOPE_BYTES};
+use super::{parse_bundle, Holder, Kind, Target, MAX_ENVELOPE_BYTES};
 use crate::decisions::is_decision_id;
 use crate::decisions::route::Place;
 use crate::decisions::store::is_target_id;
@@ -33,6 +33,10 @@ const HEAD_VERSION: u32 = 1;
 /// The most bytes a spool's head line may hold.
 const MAX_HEAD_BYTES: usize = 4096;
 
+/// Why a carried envelope has no spool: the carrier's own area entry is its
+/// durable source, and its carry mark says what went ([`super::carry`]).
+const NOT_SPOOLED: &str = "a carried copy is never spooled: its carrier's area holds it";
+
 /// A spooled copy's target, as segments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,7 +45,7 @@ struct Head {
     kind: Kind,
     receiver_prefix: String,
     receiver_name: String,
-    /// The position (a bundle) or the holder carried for (an envelope).
+    /// The position the bundle was sent from.
     holder: Holder,
     decider_session_id: String,
     record_id: String,
@@ -120,11 +124,7 @@ fn head_of(target: &Target, decider: &str, bytes: &[u8]) -> Result<Head, String>
         .to_string();
     let holder = match target.kind() {
         Kind::Bundle => parse_bundle(bytes)?.position,
-        Kind::Envelope => parse_envelope(bytes)?
-            .via
-            .into_iter()
-            .next()
-            .ok_or("the envelope names no holder")?,
+        Kind::Envelope => return Err(NOT_SPOOLED.to_string()),
     };
     let head = Head {
         v: HEAD_VERSION,
@@ -156,12 +156,7 @@ fn rebuild(head: &Head) -> Result<Target, String> {
             &head.decider_session_id,
             &head.record_id,
         ),
-        Kind::Envelope => Target::carried(
-            receiver,
-            &head.holder,
-            &head.decider_session_id,
-            &head.record_id,
-        ),
+        Kind::Envelope => return Err(NOT_SPOOLED.to_string()),
     }
     .ok_or("a segment of the spooled target doesn't check out")?;
     if target.key() != head.key {
@@ -258,10 +253,24 @@ pub(crate) fn remove_unsynced(local: &LocalBackend, decider: &str, record: &str)
 
 /// Read one spool file: its head checked and its target rebuilt, its bytes
 /// parsed as the target's kind, and its path's segments matching the head.
-pub(crate) fn read(local: &LocalBackend, decider: &str, record: &str) -> Result<Spooled, String> {
+/// `Ok(None)` when nothing is at its path any more: every place that
+/// removes a spool does so once its copy is settled (put, discarded with a
+/// record that never committed, or refused and recorded), so a file listed
+/// and then gone was removed by another command and isn't owed. Anything
+/// else there that can't be read or checked, a symlink included, is an
+/// error, so a damaged or tampered file is never dropped silently.
+pub(crate) fn read(
+    local: &LocalBackend,
+    decider: &str,
+    record: &str,
+) -> Result<Option<Spooled>, String> {
     let p = path(local, decider, record);
-    let raw = super::read_bounded(&p, (MAX_HEAD_BYTES + 1 + MAX_ENVELOPE_BYTES) as u64)
-        .map_err(|e| format!("the spool {} {e}", p.display()))?;
+    let Some(raw) =
+        super::read_bounded_if_present(&p, (MAX_HEAD_BYTES + 1 + MAX_ENVELOPE_BYTES) as u64)
+            .map_err(|e| format!("the spool {} {e}", p.display()))?
+    else {
+        return Ok(None);
+    };
     let cut = raw
         .iter()
         .position(|b| *b == b'\n')
@@ -283,17 +292,16 @@ pub(crate) fn read(local: &LocalBackend, decider: &str, record: &str) -> Result<
                 return Err("the spooled copy's record disagrees with its key".to_string());
             }
         }
-        Kind::Envelope => {
-            parse_envelope(&bytes)?;
-        }
+        // `rebuild` refused it above.
+        Kind::Envelope => return Err(NOT_SPOOLED.to_string()),
     }
-    Ok(Spooled {
+    Ok(Some(Spooled {
         target,
         bytes,
         holder: head.holder,
         decider_session_id: head.decider_session_id,
         record_id: head.record_id,
-    })
+    }))
 }
 
 /// The record ids `decider` has spooled, in order. Names that aren't

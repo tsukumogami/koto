@@ -45,6 +45,14 @@
 //! trusted, sends the call to the exact scan of every session, with one
 //! notice on stderr; the answer is the same either way.
 //!
+//! Under the cloud backend a child's question or need is copied to the
+//! session responsible for it in the bucket alone, so the local item rule
+//! ([`items`]) can't see it. When nothing else keeps the path, the copies
+//! those sessions hold in the bucket are read too ([`copies`]), and an open
+//! one keeps the path as it does under the local backend. All the bucket
+//! reads of one call share one time limit ([`BUCKET_LIMIT`]); what it cuts
+//! off counts as unchecked.
+//!
 //! The local read goes through the same two reads the rest of koto uses:
 //! [`inventory::inspect`] for each session's standing, as
 //! `koto session list --execution-dir` reads it, and the hierarchy
@@ -55,20 +63,24 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read as _};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::engine::types::SessionKind;
-use crate::session::continues_bucket::{is_workspace_prefix, BucketReads};
-use crate::session::hierarchy::Graph;
+use crate::session::continues_bucket::{is_workspace_prefix, BucketReads, Listed, Pointer};
+use crate::session::fleet::FleetBucket;
+use crate::session::hierarchy::{Graph, UncheckedError};
 use crate::session::inventory::{self, under_dir, SessionStatus, TemplateCache};
 use crate::session::path_index;
 use crate::session::state_file_name;
 
+mod asks;
 mod bucket;
+mod copies;
 pub mod items;
+
+pub use asks::Limit;
 
 /// The longest line the verb prints, in bytes.
 pub const MAX_LINE_BYTES: usize = 200;
@@ -79,6 +91,12 @@ const MAX_HEADER_BYTES: u64 = 256 * 1024;
 /// The most bucket walks one call has in flight. A constant, not a setting:
 /// a configurable bound would let a configuration flood the bucket.
 const MAX_CONCURRENT_WALKS: usize = 8;
+
+/// How long one call waits for the bucket in all. niwa stops waiting for a
+/// koto command after 10 s, and runs `koto session ensure` first, which
+/// takes up to 5 ([`crate::session::ensure::RUN_DEADLINE`]); this leaves a
+/// second and a half for the local reads.
+pub const BUCKET_LIMIT: Duration = Duration::from_millis(3500);
 
 /// The verb's answer, and the one line it prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,15 +129,24 @@ impl Answer {
     }
 }
 
+/// The bucket as the verb reads it: the walks' reads, and the fleet reads
+/// the copies rule makes. Owned and shared, since a read still waiting when
+/// the time limit passes is left behind on its own thread.
+pub trait PathReads: BucketReads + FleetBucket + Send + Sync {}
+
+impl<T: BucketReads + FleetBucket + Send + Sync> PathReads for T {}
+
 /// What the verb may ask the bucket.
-pub enum Bucket<'a> {
+pub enum Bucket {
     /// The local backend: there is no bucket.
     None,
     /// The cloud backend, whose bucket can't be read: every running session
-    /// it would be asked about stays needed.
+    /// it would be asked about stays needed, and a path only the bucket
+    /// could release is undecided.
     Unavailable,
-    /// The cloud backend's bucket, which is only listed and read.
-    Reads(&'a (dyn BucketReads + Sync)),
+    /// The cloud backend's bucket, which is only listed and read, until the
+    /// limit.
+    Reads(Arc<dyn PathReads>, Limit),
 }
 
 /// Why a session needs the path.
@@ -159,7 +186,7 @@ type Anchor = Result<Option<PathBuf>, String>;
 /// cloud backend, `bucket`. With `owner_ended`, a running session that is
 /// readable and whose lineage was fully read doesn't need the path; every
 /// case that can't be judged answers as it does without it.
-pub fn needed(base: &Path, path: &Path, bucket: &Bucket<'_>, owner_ended: bool) -> Answer {
+pub fn needed(base: &Path, path: &Path, bucket: &Bucket, owner_ended: bool) -> Answer {
     needed_noted(base, path, bucket, owner_ended).0
 }
 
@@ -169,7 +196,7 @@ pub fn needed(base: &Path, path: &Path, bucket: &Bucket<'_>, owner_ended: bool) 
 pub fn needed_noted(
     base: &Path,
     path: &Path,
-    bucket: &Bucket<'_>,
+    bucket: &Bucket,
     owner_ended: bool,
 ) -> (Answer, Option<String>) {
     let target = match fs::canonicalize(path) {
@@ -257,7 +284,7 @@ fn judge(
     waits: &[path_index::Wait],
     base: &Path,
     target: &Path,
-    bucket: &Bucket<'_>,
+    bucket: &Bucket,
     owner_ended: bool,
 ) -> Answer {
     let mut cache = TemplateCache::new();
@@ -314,7 +341,7 @@ fn judge(
                     Bucket::Unavailable => {
                         Slot::Judged(name.clone(), bucket::Found::Unchecked, why)
                     }
-                    Bucket::Reads(_) => match read_prefix(base, name) {
+                    Bucket::Reads(..) => match read_prefix(base, name) {
                         Some(prefix) => Slot::Walk {
                             name: name.clone(),
                             prefix,
@@ -333,7 +360,7 @@ fn judge(
     }
 
     let walked = match bucket {
-        Bucket::Reads(reads) => run_walks(*reads, &slots, target),
+        Bucket::Reads(reads, limit) => run_walks(reads, *limit, &slots, target),
         _ => Vec::new(),
     };
 
@@ -341,6 +368,8 @@ fn judge(
     // however the walks finished.
     let mut needing: Vec<(String, Why)> = Vec::new();
     let mut walked = walked.into_iter();
+    // Sessions whose whole prefix a walk listed and found no copy in.
+    let mut no_copies: BTreeSet<String> = BTreeSet::new();
     for slot in slots {
         let (name, found, why) = match slot {
             Slot::Needs(name, why) => {
@@ -349,7 +378,11 @@ fn judge(
             }
             Slot::Judged(name, found, why) => (name, found, why),
             Slot::Walk { name, why, .. } => {
-                (name, walked.next().unwrap_or(bucket::Found::Unchecked), why)
+                let walked = walked.next().unwrap_or(bucket::Walked::UNCHECKED);
+                if walked.no_copies {
+                    no_copies.insert(name.clone());
+                }
+                (name, walked.found, why)
             }
         };
         match (found, why) {
@@ -396,7 +429,7 @@ fn judge(
         };
         return Answer::Undecided(format!("can't decide{count}: {why}"));
     }
-    Answer::NotNeeded
+    copies::look(base, &under, &no_copies, bucket).unwrap_or(Answer::NotNeeded)
 }
 
 /// One session under the path, in the order the line names them.
@@ -414,57 +447,71 @@ enum Slot {
     },
 }
 
+/// A bucket read by a walk, each failed request asked once more
+/// ([`asks::twice`]).
+struct Retried<'a>(&'a dyn PathReads);
+
+impl BucketReads for Retried<'_> {
+    fn list(&self, prefix: &str) -> Result<Listed, UncheckedError> {
+        asks::twice(|| self.0.list(prefix), Result::is_err)
+    }
+
+    fn get(&self, key: &str, max: usize) -> Result<Option<Vec<u8>>, UncheckedError> {
+        asks::twice(|| self.0.get(key, max), Result::is_err)
+    }
+
+    fn cached_template(&self, hash: &str) -> Option<Vec<u8>> {
+        self.0.cached_template(hash)
+    }
+
+    fn marker_target(
+        &self,
+        prefix: &str,
+        name: &str,
+    ) -> (Result<Option<Pointer>, UncheckedError>, usize) {
+        asks::twice(|| self.0.marker_target(prefix, name), |(r, _)| r.is_err())
+    }
+}
+
 /// Run the walks `slots` hold, at most [`MAX_CONCURRENT_WALKS`] at once, and
-/// return their answers in slot order. A walk that panics, or that no thread
-/// could be started for, is [`bucket::Found::Unchecked`], which keeps the
-/// path as a read that failed does.
+/// return their answers in slot order. A walk that panics, that no thread
+/// could be started for, or that hasn't ended when `limit` passes is
+/// [`bucket::Found::Unchecked`], which keeps the path as a read that failed
+/// does.
 fn run_walks(
-    reads: &(dyn BucketReads + Sync),
+    reads: &Arc<dyn PathReads>,
+    limit: Limit,
     slots: &[Slot],
     target: &Path,
-) -> Vec<bucket::Found> {
-    let pending: Vec<(&str, &str, Option<&str>)> = slots
+) -> Vec<bucket::Walked> {
+    let pending: Vec<(String, String, Option<String>)> = slots
         .iter()
         .filter_map(|slot| match slot {
             Slot::Walk {
                 name, prefix, id, ..
-            } => Some((name.as_str(), prefix.as_str(), id.as_deref())),
+            } => Some((name.clone(), prefix.clone(), id.clone())),
             _ => None,
         })
         .collect();
-    let results: Vec<Mutex<bucket::Found>> = pending
-        .iter()
-        .map(|_| Mutex::new(bucket::Found::Unchecked))
-        .collect();
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..MAX_CONCURRENT_WALKS.min(pending.len()) {
-            let worker = || loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                let Some((name, prefix, id)) = pending.get(i) else {
-                    break;
-                };
-                let found = catch_unwind(AssertUnwindSafe(|| {
-                    bucket::walk(reads, prefix, name, *id, target)
-                }));
-                if let Ok(found) = found {
-                    *results[i].lock().unwrap_or_else(|e| e.into_inner()) = found;
-                }
-            };
-            // A thread that can't start leaves its share to the others, or
-            // to Unchecked when none started.
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, worker)
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    results
-        .into_iter()
-        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-        .collect()
+    let reads = Arc::clone(reads);
+    let target = target.to_path_buf();
+    asks::run(
+        pending,
+        MAX_CONCURRENT_WALKS,
+        limit,
+        move |(name, prefix, id): &(String, String, Option<String>)| {
+            bucket::walk(
+                &Retried(reads.as_ref()),
+                prefix,
+                name,
+                id.as_deref(),
+                &target,
+            )
+        },
+    )
+    .into_iter()
+    .map(|walked| walked.unwrap_or(bucket::Walked::UNCHECKED))
+    .collect()
 }
 
 /// Whether running session `name`, anchored under `target`, still holds it
@@ -658,12 +705,9 @@ mod tests {
 
     mod walks {
         use super::*;
-        use crate::session::continues_bucket::Listed;
-        use crate::session::hierarchy::UncheckedError;
         use serde_json::json;
-        use std::collections::BTreeMap;
-        use std::sync::atomic::AtomicUsize;
-        use std::time::{Duration, Instant};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
 
         const PREFIX: &str = "aaaaaaaaaaaaaaaa";
         const TEMPLATE: &str = "---\nname: scope\nversion: \"1.0\"\ninitial_state: work\n\
@@ -787,15 +831,59 @@ mod tests {
             }
         }
 
+        /// The copies step's reads: an empty bucket.
+        impl FleetBucket for Slow {
+            fn fleet_list(
+                &self,
+                _prefix: &str,
+            ) -> Result<Vec<crate::session::fleet::Listed>, String> {
+                Ok(Vec::new())
+            }
+
+            fn fleet_get(&self, _key: &str, _max: usize) -> Result<Option<Vec<u8>>, String> {
+                Ok(None)
+            }
+
+            fn fleet_create(&self, _key: &str, _bytes: &[u8]) -> Result<bool, String> {
+                unreachable!("needed writes nothing")
+            }
+        }
+
+        fn judged(store: &Store, reader: &Arc<Slow>, within: Duration, ended: bool) -> Answer {
+            let reads: Arc<dyn PathReads> = reader.clone();
+            let bucket = Bucket::Reads(reads, Limit::from_now(within));
+            needed(&store.base, &store.path, &bucket, ended)
+        }
+
+        /// Longer than any of these tests takes.
+        const LONG: Duration = Duration::from_secs(60);
+
+        #[test]
+        fn a_walk_that_never_ends_keeps_the_path_once_the_limit_passes() {
+            let store = store(&names(3));
+            let reader = Arc::new(Slow {
+                delays: BTreeMap::from([("s01".to_string(), LONG)]),
+                ..Slow::default()
+            });
+            let started = Instant::now();
+            let answer = judged(&store, &reader, Duration::from_secs(2), true);
+            assert!(started.elapsed() < LONG / 2, "{:?}", started.elapsed());
+            let Answer::Needed(line) = &answer else {
+                panic!("{answer:?}");
+            };
+            assert!(line.starts_with("needed: session s01 "), "{line}");
+            assert!(line.ends_with("in the bucket can't be checked"), "{line}");
+        }
+
         #[test]
         fn sixteen_walks_overlap_eight_at_a_time() {
             let store = store(&names(16));
-            let reader = Slow {
+            let reader = Arc::new(Slow {
                 delay: Duration::from_millis(100),
                 ..Slow::default()
-            };
+            });
             let started = Instant::now();
-            let answer = needed(&store.base, &store.path, &Bucket::Reads(&reader), false);
+            let answer = judged(&store, &reader, LONG, false);
             let took = started.elapsed();
             assert_eq!(answer.exit_code(), 1, "{answer:?}");
             // Sixteen walks of 100 ms take 1.6 s one after another; overlap
@@ -808,11 +896,11 @@ mod tests {
         #[test]
         fn the_line_names_the_first_sorted_session_though_its_walk_ends_last() {
             let store = store(&names(4));
-            let mut reader = Slow::default();
-            reader
-                .delays
-                .insert("s00".to_string(), Duration::from_millis(200));
-            let answer = needed(&store.base, &store.path, &Bucket::Reads(&reader), false);
+            let reader = Arc::new(Slow {
+                delays: BTreeMap::from([("s00".to_string(), Duration::from_millis(200))]),
+                ..Slow::default()
+            });
+            let answer = judged(&store, &reader, LONG, false);
             let Answer::Needed(line) = &answer else {
                 panic!("{answer:?}");
             };
@@ -827,13 +915,13 @@ mod tests {
         #[test]
         fn a_walk_that_panics_keeps_the_path_and_the_others_still_run() {
             let store = store(&names(3));
-            let reader = Slow {
+            let reader = Arc::new(Slow {
                 panics: vec!["s01".to_string()],
                 ..Slow::default()
-            };
+            });
             // With the owner ended, a fully read lineage doesn't need the
             // path, so only the walk that panicked does.
-            let answer = needed(&store.base, &store.path, &Bucket::Reads(&reader), true);
+            let answer = judged(&store, &reader, LONG, true);
             let Answer::Needed(line) = &answer else {
                 panic!("{answer:?}");
             };

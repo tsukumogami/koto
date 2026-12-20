@@ -186,8 +186,11 @@ only its own current position, never one read from a spool, and only under the s
 *Delivered means accepted.* A copy is delivered once the receiving session's own rule, below,
 accepts it. When the pointer or the link can't be read or written, the copy stays owed. When the
 answer is no, the spool goes and the child is marked `.copies-unchecked`: sending the same bytes
-again changes nothing, and a spool left in place would refuse the child's next record. A refused
-carried envelope stays owed, since the carrier's own records can't rebuild it.
+again changes nothing, and a spool left in place would refuse the child's next record. A carried
+envelope is never spooled: the carrier's own records can't rebuild it, and its entry in the
+holder's area is already the bytes. One the target refuses, or that can't be put, stays in that
+area above the holder's `koto/children-carried` mark, so the carry-pending keeper keeps the holder
+until a later carry puts it, and the carrier still records meanwhile.
 
 *Acceptance.* The reader lists `ctx/koto/children/` from the bucket and this host, groups by
 `<C-prefix>/<C>`, validates the segments with `is_workspace_prefix` and `is_session_name`, and
@@ -408,6 +411,26 @@ read the item rule needed but couldn't make gives exit 2. The count goes ahead o
 truncating at `MAX_LINE_BYTES` (200) never cuts it. A test-only store read counter proves the
 read-once bound.
 
+*Copies only the bucket holds.* Under the cloud backend a copy goes to the bucket alone, so the read
+above can't see one. An earlier version of this design had the check make no new bucket request; that
+let a path go while a removed child's question was undecided (#1106). Now, when nothing else keeps
+the path, the check also lists each session's reserved area in the bucket. It skips a session whose
+bucket walk in the same call already listed it and found no copy. It reads the copies it finds, with
+the pointers and links that vouch for them, and applies the same open-copy rule, so both backends
+give the same answer, whichever host wrote the copy. At most 64 requests run at once, and every
+bucket read of the call, the walks included, shares one limit of 3.5 s. A failed read is asked once
+more. What still can't be read, a throttled request included, gives exit 2 with a line of its own:
+`can't decide: <n> of <m> sessions' bucket copies weren't checked[ (the 3500 ms limit was reached)];
+session <name>: <why>`. An open copy that was read keeps the path by name even when others weren't
+checked. A copy the session responsible for its child has settled keeps nothing, as under the local
+backend, even when its holder was moved aside. A copy dismissed on another host keeps the path here
+until this host has the dismissal.
+
+The limit bounds how many sessions a path can hold and still be released. On 2026-12-19, with a
+listing at 174 ms, a path of 316 sessions took 2.0 s. If listings took twice as long, a path that
+size would use up the limit on every call and never be released; the count in the line is what shows
+it. One listing of a shared prefix, in place of one per session, is the change to compare then.
+
 *Ensure.* `koto session ensure <PATH> [--owner-ended]` walks the same sessions, children first. It
 runs `fleet::ensure`, then for each session retries owed spools, writes missing copies after one
 LIST of the target's area (which also covers records from before the feature, D7), redirects open
@@ -422,6 +445,22 @@ the chain can be reached any more. A path that also holds another store's sessio
 exit 3: ensure marks this store's sessions first, puts nothing, and leaves the other store's
 sessions alone. A second run puts nothing and leaves the store as it was.
 
+The deadline covers the bucket's answers too, not only the writes: a request still waiting when it
+passes is cut off, the client's own retry included, and none is started after it. The sessions whose
+copies ensure hadn't finished checking by then are listed under `unread` in its summary and counted
+on stderr, and the run exits 1, so a session that couldn't be read never looks like one with nothing
+to copy. A put cut off that way may still land. It was marked first and is create-only, so the next
+run finds it in place and clears it.
+
+One run has to check every session before ensure exits 0, so what a run can check inside its
+deadline bounds the paths ensure can finish. Sessions at one depth are therefore checked side by
+side, 16 at once, and the depth above starts once they are all done. Every run checks every session
+itself; none relies on what an earlier run found. On 2026-12-20, against a stand-in bucket taking
+300 ms a request, with every copy missing, one run finished 16 dispatched children with a parent
+each, 24 took four runs, and 48 weren't finished after five. The sessions in `unread` that were
+already marked before the run began are also listed under `stuck` and named on stderr, with a line
+saying another run may not finish them either unless the bucket answers faster.
+
 *No reachable session.* The check exits 1 with a line ending `for no reachable session`, and
 `on_unreached` writes nothing beyond a note on stderr. The way out is a person's `niwa --force`. A
 live session may adopt the child and become responsible, but nothing requires it to.
@@ -430,8 +469,9 @@ This is the only option that meets every fixed constraint at once. The check wri
 decides from its own reads, so it's right even when ensure never ran (D4). One resolver makes the
 line and the redirect agree, and marking first makes a cut-off ensure fail safe. Cost stays
 bounded: three local reads per session, one aimed listing per responsible session and one climb in
-the check, and one LIST plus the missing PUTs per child per level in ensure, inside 10 s on 50
-sessions and 500 open items.
+the check, plus one LIST per session under the cloud backend when nothing else keeps the path, and one
+LIST plus the missing PUTs per child per level in ensure, inside 10 s on 50 sessions and 500 open
+items.
 
 #### Alternatives Considered
 
@@ -501,7 +541,7 @@ Plain cleanup refuses such a holder; `--force` removes it, and a pin still refus
 
 *Carry-up.* A stopped holder with an accepted area and a responsible session other than itself is
 carried up by `koto session ensure`, its own terminal tick and anchor close, all through the same
-create-only routine. Each records `koto/children-carried` (target and entry count), and a read-only
+create-only routine. Each records `koto/children-carried` (target, its session id and entry count), and a read-only
 carry-pending keeper holds the session while the area's count is above that mark and a responsible
 session is reachable. A top-level line has no responsible session, so its area ends with its last
 run. Cleanup carries first without `--force`; with it, it tries once and names what it couldn't
@@ -579,8 +619,9 @@ can be cut off. Ensure marks before it writes, so a run cut off by niwa's 10 s b
 leaves debts the check can see. `koto session needed` stays read-only. It reads each session under
 the path once (items, owed spools, reserved area), plus the responsible sessions' aimed entries for
 closures, and keeps the path with exit 1 while anything is open or owed, whatever `--owner-ended`
-says. When no session in a child's chain is reachable, `on_unreached` writes nothing. The child is
-kept, the line ends `for no reachable session`, and a person's `niwa --force` or a live session
+says. Under the cloud backend it reads the reserved areas from the bucket before it lets a path go,
+and gives exit 2 when it can't. When no session in a child's chain is reachable, `on_unreached`
+writes nothing. The child is kept, the line ends `for no reachable session`, and a person's `niwa --force` or a live session
 adopting the child are the ways out. Retention keeps a holder while it has an orphaned undecided
 copy or an area it hasn't carried up yet. A successor run copies its predecessor's area at
 `koto init --continues --supersede`, and copy writers re-check the fence so a late copy lands at the
@@ -669,15 +710,20 @@ redirects, carry-up, the start-copy retry, and `on_unreached`.
 **Retention.** `src/session/hierarchy/facts.rs` stops the facts walk at `koto/children/` and records
 `holds_child_copies`. `src/session/hierarchy/judge.rs` gains two `Keeper` fields: the orphaned-copy
 keeper, and the carry-pending keeper, which holds a stopped holder while its area's entry count is
-above its `koto/children-carried` mark (target and entry count) and a responsible session is
+above its `koto/children-carried` mark (target, its session id and entry count) and a responsible session is
 reachable. `tick_hold` and `sweep_hold` in `src/decisions/questions.rs`, cleanup's `orphans`, and
 `bucket_keepers` in `src/session/continues_bucket.rs` call the same functions.
 
 **Carry-up writers.** Three callers carry a holder's area up through `children::put_copy` and
 advance `koto/children-carried`: ensure, the holder's own terminal tick (the tick path in
 `src/cli/mod.rs` that calls `tick_hold`), and anchor close (`AnchorCommand::Close` in
-`src/cli/session_anchor.rs`). `handle_cleanup` in `src/cli/session.rs` carries first and refuses on
-failure unless `--force` is given.
+`src/cli/session_anchor.rs`). The terminal tick and anchor close spend at most five seconds and
+warn on stderr about each entry left behind. Under the cloud backend a child's copy is in the
+bucket only, so these read the area there rather than skipping on an empty local directory. An
+entry that lands after the holder's carry is carried by the next ensure. Cleanup's dispatch arm
+in `src/cli/mod.rs` carries once before it reads the holds, so an entry still owed refuses plain
+cleanup through the carry-pending keeper, and `--force` removes the session and names each entry
+it couldn't carry. A pin still refuses `--force`, in `handle_cleanup`.
 
 **The start-copy.** `src/cli/init_supersede.rs` gains the start-copy step in `run`, after the fence
 and the create. The `--continues` flag itself is declared on `Command::Init` in `src/cli/mod.rs`,
@@ -688,8 +734,8 @@ where it requires `--supersede`. It doesn't change.
   `Dismiss`, `Copies` and `BackfillCopies`, with their dispatch arms beside `Record`, `Answer`,
   `Moot` and `History`.
 - `src/cli/store_guard.rs`: classify `Ensure` as a writer. `Needed` stays `ReadOnly`.
-- `src/cli/session.rs`: `handle_ensure` beside `handle_needed`, and the carry-first rule in
-  `handle_cleanup`.
+- `src/cli/session.rs`: `handle_ensure` beside `handle_needed`. Cleanup's carry-first step sits in
+  its dispatch arm in `src/cli/mod.rs`.
 - `src/cli/decisions.rs`: `handle_record` (the raise path) surfaces the cap, owed and secret
   refusals. `handle_answer` lets a verified person answer through after a session's close. `handle_history` prints
   `late: true` with the successor or disposition, and `overtaken` and `through_original`. The new `handle_copies` and
@@ -711,7 +757,7 @@ where it requires `--supersede`. It doesn't change.
 | `koto/children/<P-prefix>/<P>/<P-session-id>/carried/<D-session-id>/<record-id>` | a carried envelope | koto, for the parent being torn down |
 | `koto/children/<pred-prefix>/<pred>/<pred-session-id>/carried/<D-session-id>/<record-id>` | a successor's start-copy, as an envelope whose `via` names the predecessor | the successor, in itself |
 | `koto/children-start-complete/<P-session-id>` | start-copy completion marker | the successor, in itself |
-| `koto/children-carried` | carry-up high-water mark: target and entry count | the holder, in itself |
+| `koto/children-carried` | carry-up high-water mark: target, its session id and entry count; a same-name replacement of the target matches no mark | the holder, in itself |
 | `koto/adopted/<new id>` | the original's history, frozen at inherit | the inheriting session, in itself |
 
 Local files under `<koto root>/fleet/`: `owed-copies/<D>/<record-id>` (spooled bundle bytes and
@@ -795,8 +841,10 @@ target's area once and writes the missing copies, redirects open items and owed 
 resolver names a session other than the parent, and carries a holder's area up to its own
 responsible session. It hands an unreached child to `on_unreached`. Then `needed` reads each session
 under the path once and the responsible sessions' aimed entries, and decides. Any open item or owed
-copy gives exit 1 with the item line. Otherwise the run reasons apply as today. Anything it needed
-but couldn't read, with nothing keeping, gives exit 2. niwa quotes the line unchanged in its
+copy gives exit 1 with the item line. Otherwise the run reasons apply as today. When none does, under
+the cloud backend, it reads the sessions' reserved areas from the bucket, and an open copy there gives
+exit 1 too. Anything it needed but couldn't read, with nothing keeping, gives exit 2. niwa quotes the
+line unchanged in its
 `held: reason from before_remove: "<line>"` form.
 
 **At inherit and dismiss.** The responsible session runs the verb with the item's identity. koto
@@ -824,9 +872,10 @@ call `orphaned_open`, and keep the holder while an accepted undecided copy's chi
 cloud backend, `bucket_keepers` judges a child in another prefix by its session id before the
 delete, with one listing and a header read per candidate. A stopped holder whose area holds entries
 past its `koto/children-carried` mark, with a reachable responsible session, is kept by the
-carry-pending keeper until ensure, its own terminal tick or anchor close carries it up. `cleanup`
-without `--force` carries first and refuses if that fails. `--force` tries once and names what it
-couldn't carry. `deletable_keys` is unchanged, so the area goes with its session once nothing keeps
+carry-pending keeper until ensure, its own terminal tick or anchor close carries it up; an entry
+that lands after that carry waits for the next ensure. `cleanup` carries first and, without
+`--force`, refuses while an entry is still owed. `--force` tries once and names what it couldn't
+carry. `deletable_keys` is unchanged, so the area goes with its session once nothing keeps
 it. A top-level line has no responsible session, so its area ends with its last run.
 
 ### No reachable session
@@ -967,6 +1016,8 @@ Proves:
   path.
 - The kept line matches its form within 200 bytes, `for no reachable session` included.
 - The store hash is unchanged, and each session is read once.
+- A removed child's undecided question keeps the path under both backends, and a bucket that can't be
+  read, or doesn't answer within the limit, gives exit 2.
 
 ### Phase 7: The ensure command
 

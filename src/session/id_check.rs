@@ -12,10 +12,26 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-/// The key a log is recorded under: its canonical path, else the path as
-/// given.
+/// The key a log is recorded under: its canonical path. A log that is gone
+/// (a session removed) is keyed by its nearest directory that still exists,
+/// canonical, with the rest of the path after it, so forgetting a removed
+/// session's id finds the record made while its log was there, even under
+/// a symlinked directory such as macOS's `/var`.
 fn key(state_path: &Path) -> PathBuf {
-    std::fs::canonicalize(state_path).unwrap_or_else(|_| state_path.to_path_buf())
+    let mut rest = Vec::new();
+    let mut at = state_path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return state_path.to_path_buf(),
+        }
+    }
 }
 
 /// The first session id read of each log, by its canonical path.
@@ -173,6 +189,26 @@ mod tests {
         forget_id(&log);
         std::fs::write(&log, "{\"workflow\":\"r\",\"session_id\":\"other\"}\n").unwrap();
         assert!(check_id_log("r", &log).is_ok());
+    }
+
+    /// A session removed under a symlinked directory (macOS's `/var` is
+    /// one) is forgotten by the path it was read through: its log is gone,
+    /// so the key can't come from the log itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_session_under_a_symlinked_directory_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("sessions/g")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let log = dir.path().join("link/sessions/g/koto-g.state.jsonl");
+        std::fs::write(&log, "{\"workflow\":\"g\",\"session_id\":\"old\"}\n").unwrap();
+        note_id(&log, "old");
+        std::fs::remove_dir_all(dir.path().join("link/sessions/g")).unwrap();
+        forget_id(&log);
+        std::fs::create_dir_all(dir.path().join("link/sessions/g")).unwrap();
+        std::fs::write(&log, "{\"workflow\":\"g\",\"session_id\":\"new\"}\n").unwrap();
+        assert!(check_id_log("g", &log).is_ok());
     }
 
     #[test]

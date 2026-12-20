@@ -2129,12 +2129,8 @@ mod tests {
 
     #[test]
     fn failure_class_unreachable_for_a_refused_connection_dns_a_5xx_or_a_bad_body() {
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
         let refused = list_error(&bucket_at(
-            &format!("http://127.0.0.1:{port}"),
+            &crate::session::cloud::refused_addr::refused_endpoint(),
             Duration::from_secs(5),
         ));
         assert!(matches!(refused, S3Error::Atto(_)), "{refused:?}");

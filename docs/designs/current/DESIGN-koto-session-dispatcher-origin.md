@@ -188,7 +188,18 @@ dispatched-by link is still a second write, and its failure is what the
 created and records `unrecorded` with `malformed: not an anchor name` as its reason.
 An empty value records `none`. When the dispatched-by link write fails after
 the anchor exists, `open` appends an `origin_unrecorded` event with the
-error and still prints its `anchor=` line, instead of failing. The hook stops
+error and still prints its `anchor=` line, instead of failing. An open killed
+between the event and the link writes neither the link nor that event. The next
+open that continues the anchor writes the link to the dispatcher its creating
+event names, as its last step, whether or not the failure was recorded, and
+leaves a dispatcher changed since alone. When it can't, it records nothing, so
+the open after it tries again. `koto session link` writing that link repairs it
+the same way. The `origin_unrecorded` event only explains a missing link: once
+the link is there, the anchor reads `dispatched` and no further event is
+written. Until then the decision lists place the anchor under the dispatcher
+its creating event names, where routing and the cloud walk already place it
+for every event koto writes (see the decision record design), while this verb
+keeps reading `unrecorded`. The hook stops
 discarding inherited values that miss its own anchor pattern and passes any
 non-empty value through, so koto, not the hook, decides what is malformed.
 
@@ -317,7 +328,9 @@ reader: koto session origin <workflow session | anchor>  -> JSON
   rules in Decision 3, folds the creating event, the link and any
   `origin_unrecorded` event into one state, and prints it. A creating event
   that names a dispatcher with no dispatched-by link beside it reads as
-  `unrecorded` whether or not the event recording the failure got written.
+  `unrecorded` whether or not the event recording the failure got written;
+  the event gives the reason, and a link written later makes it
+  `dispatched`.
   It reads through the configured store backend, the path `koto status`
   uses, not the local-directory helpers in `src/session/anchor.rs`, writes
   nothing, and exits 0 for any of the three states.
