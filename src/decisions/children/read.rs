@@ -1,7 +1,9 @@
 //! The reader of a session's reserved area (DESIGN-teardown-handoff.md,
 //! phase 3 and Key Interfaces): it lists the copies a session's children
 //! wrote into its `ctx/koto/children/`, and accepts one only through the
-//! membership check against the receiving session's own children pointer.
+//! membership check against the receiving session's own children pointer
+//! and delivery links ([`membership`]). The writer asks the same rule
+//! before it counts a copy as delivered, so the two can't disagree.
 //!
 //! Anyone who can put an object under that prefix can make one appear
 //! there, so sitting under it proves nothing. A copy is accepted when:
@@ -10,26 +12,35 @@
 //!   [`is_session_name`], [`is_target_id`] or [`is_decision_id`], and a
 //!   suffix is 16 lowercase hex digits. A key that doesn't is listed as
 //!   invalid and is never read, and no key is ever built from its text;
-//! - the receiving session's pointer at `koto/dispatched/<C-prefix>/<C>`
-//!   exists (read once per `<C-prefix>/<C>` group) and its
-//!   `holder_session_id` is the bundle's `position.session_id` (for a
-//!   carried envelope, the key's carrier session id);
 //! - the bundle parses within its cap, and its position, decider and record
 //!   id are the key's segments, with a suffix that is the first 16 hex
-//!   digits of the bytes' sha256.
+//!   digits of the bytes' sha256;
+//! - the receiving session vouches for the copy's holder, the bundle's
+//!   `position.session_id` (for a carried envelope, the key's carrier
+//!   session id): its pointer at `koto/dispatched/<C-prefix>/<C>` names that
+//!   id, or the link at `koto/child-links/<C-prefix>/<C>/<that id>` exists
+//!   and names it. Each is read once per enumeration, the link only when the
+//!   pointer doesn't name the holder.
 //!
-//! A missing pointer, or one naming another holder, makes the copy
-//! unlinked; a pointer that can't be read makes it unread, never empty; a
-//! key and a bundle that disagree make it unreadable. A plain copy and a
-//! suffixed copy of one record whose bytes differ are conflicting. A
-//! carried envelope's outer level is checked here; the levels inside it are
-//! vouched for by the carrier, never checked by the reader.
+//! Otherwise it is listed as one of these, never dropped:
+//!
+//! - unlinked: neither the pointer nor the link names the holder;
+//! - unread: one of them couldn't be read and the other doesn't name it;
+//! - unreadable: the key and the bundle disagree, or the bytes fail a check
+//!   of their own. When the pointer is missing or unread, such a copy is
+//!   reported by that instead, so garbage nothing vouches for is unlinked;
+//! - conflicting: a plain copy and a suffixed copy of one record hold
+//!   different bytes.
+//!
+//! A carried envelope's outer level is checked here; the levels inside it
+//! are vouched for by the carrier, never checked by the reader.
 //!
 //! The reader opens nothing for writing and builds no standing index of
 //! the store: copies never count in `koto decisions open` or a gate.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{
@@ -44,8 +55,8 @@ use crate::decisions::route::{Place, REQUEST_WAIT};
 use crate::decisions::standing::Index;
 use crate::decisions::store::{is_target_id, key_path};
 use crate::session::fleet::{
-    is_session_name, is_workspace_prefix, parse_pointer_body, pointer_key, shown, FleetBucket,
-    PointerBody, DISPATCHED_AREA, MAX_POINTER_BYTES,
+    child_link_key, is_session_name, is_workspace_prefix, parse_pointer_body, pointer_key, shown,
+    FleetBucket, PointerBody, DISPATCHED_AREA, MAX_POINTER_BYTES,
 };
 use crate::session::{Backend, SessionBackend};
 
@@ -71,6 +82,7 @@ pub mod reasons {
         "the key's suffix isn't the first 16 hex digits of the copy's sha256";
     pub const POINTER_MISSING: &str = "the receiving session holds no children pointer for it";
     pub const POINTER_OTHER: &str = "the children pointer names another holder";
+    pub const LINK_OTHER: &str = "its delivery link names another session";
     pub const COPY_GONE: &str = "the copy was listed and then couldn't be found";
     pub const POSITION: &str = "the bundle's position isn't the key's";
     pub const DECIDER: &str = "the bundle's decider session id isn't the key's";
@@ -83,13 +95,13 @@ pub mod reasons {
 
 // ===== The source =====
 
-/// What a pointer read found. A failed read is never folded into
-/// [`PointerRead::Missing`].
+/// What reading a children pointer or a delivery link found. A failed read
+/// is never folded into [`PointerRead::Missing`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointerRead {
-    /// No object at the pointer key.
+    /// No object at the key.
     Missing,
-    /// The pointer's bytes, within [`MAX_POINTER_BYTES`].
+    /// The object's bytes, within [`MAX_POINTER_BYTES`].
     Bytes(Vec<u8>),
     /// The read failed or timed out.
     Failed(String),
@@ -110,6 +122,12 @@ pub trait CopySource {
     /// The receiving session's children pointer for the child at
     /// `child_prefix`/`child` (both checked), within [`MAX_POINTER_BYTES`].
     fn get_pointer(&self, child_prefix: &str, child: &str) -> PointerRead;
+
+    /// The receiving session's delivery link for the child session
+    /// `session_id` named `child` at `child_prefix`, within
+    /// [`MAX_POINTER_BYTES`]. An id that can't name a key segment can have
+    /// no link, so it reads as missing.
+    fn get_link(&self, child_prefix: &str, child: &str, session_id: &str) -> PointerRead;
 }
 
 /// The reserved area as files on this host: a session's `ctx/` directory.
@@ -177,19 +195,34 @@ impl CopySource for LocalSource {
         if !is_workspace_prefix(child_prefix) || !is_session_name(child) {
             return PointerRead::Failed("the pointer key can't be built".to_string());
         }
-        let path = key_path(
-            &self.ctx,
-            &format!("{DISPATCHED_AREA}/{child_prefix}/{child}"),
-        );
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PointerRead::Missing,
-            Err(e) => return PointerRead::Failed(format!("the pointer can't be read: {e}")),
-            Ok(_) => {}
+        read_voucher(
+            &key_path(
+                &self.ctx,
+                &format!("{DISPATCHED_AREA}/{child_prefix}/{child}"),
+            ),
+            "the pointer",
+        )
+    }
+
+    fn get_link(&self, child_prefix: &str, child: &str, session_id: &str) -> PointerRead {
+        match child_link_key(child_prefix, child, session_id) {
+            Some(key) => read_voucher(&key_path(&self.ctx, &key), "the link"),
+            None => PointerRead::Missing,
         }
-        match read_bounded(&path, MAX_POINTER_BYTES as u64) {
-            Ok(bytes) => PointerRead::Bytes(bytes),
-            Err(e) => PointerRead::Failed(format!("the pointer {e}")),
-        }
+    }
+}
+
+/// The children pointer or delivery link at `path`, which `what` names in a
+/// failure.
+fn read_voucher(path: &Path, what: &str) -> PointerRead {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PointerRead::Missing,
+        Err(e) => return PointerRead::Failed(format!("{what} can't be read: {e}")),
+        Ok(_) => {}
+    }
+    match read_bounded(path, MAX_POINTER_BYTES as u64) {
+        Ok(bytes) => PointerRead::Bytes(bytes),
+        Err(e) => PointerRead::Failed(format!("{what} {e}")),
     }
 }
 
@@ -226,6 +259,18 @@ impl<'a> BucketSource<'a> {
 
     fn root(&self) -> String {
         format!("{}/{}/ctx/", self.prefix, self.receiver)
+    }
+
+    /// The children pointer or delivery link at `object`.
+    fn voucher(&self, object: &str) -> PointerRead {
+        match self
+            .bucket
+            .fleet_get_within(object, MAX_POINTER_BYTES, self.wait)
+        {
+            Ok(None) => PointerRead::Missing,
+            Ok(Some(bytes)) => PointerRead::Bytes(bytes),
+            Err(e) => PointerRead::Failed(e),
+        }
     }
 }
 
@@ -267,13 +312,13 @@ impl CopySource for BucketSource<'_> {
         let Some(key) = pointer_key(&self.prefix, &self.receiver, child_prefix, child) else {
             return PointerRead::Failed("the pointer key can't be built".to_string());
         };
-        match self
-            .bucket
-            .fleet_get_within(&key, MAX_POINTER_BYTES, self.wait)
-        {
-            Ok(None) => PointerRead::Missing,
-            Ok(Some(bytes)) => PointerRead::Bytes(bytes),
-            Err(e) => PointerRead::Failed(e),
+        self.voucher(&key)
+    }
+
+    fn get_link(&self, child_prefix: &str, child: &str, session_id: &str) -> PointerRead {
+        match child_link_key(child_prefix, child, session_id) {
+            Some(key) => self.voucher(&format!("{}{key}", self.root())),
+            None => PointerRead::Missing,
         }
     }
 }
@@ -285,16 +330,28 @@ pub fn source_for<'a>(
     backend: &'a Backend,
     receiver: &str,
 ) -> Result<Box<dyn CopySource + 'a>, String> {
+    source_at(backend, &Place::new("", receiver.to_string()))
+}
+
+/// [`source_for`] the session at `receiver`, which may belong to another
+/// workspace. This host's files are merged in only for the workspace its
+/// own session of that name belongs to.
+pub(crate) fn source_at<'a>(
+    backend: &'a Backend,
+    receiver: &Place,
+) -> Result<Box<dyn CopySource + 'a>, String> {
+    let name = &receiver.name;
     match backend {
-        Backend::Local(local) => Ok(Box::new(LocalSource::new(local.ctx_path(receiver)))),
+        Backend::Local(local) => Ok(Box::new(LocalSource::new(local.ctx_path(name)))),
         Backend::Cloud(cloud) => {
-            let prefix = hex_prefix(backend, &Place::new("", receiver.to_string()))
-                .ok_or_else(|| format!("'{}' has no workspace prefix", shown(receiver)))?;
+            let prefix = hex_prefix(backend, receiver)
+                .ok_or_else(|| format!("'{}' has no workspace prefix", shown(name)))?;
             let local = cloud.local();
-            let ctx = local.exists(receiver).then(|| local.ctx_path(receiver));
-            BucketSource::new(cloud, &prefix, receiver, ctx, REQUEST_WAIT)
+            let ours = receiver.prefix.is_empty() || cloud.home(name) == prefix;
+            let ctx = (ours && local.exists(name)).then(|| local.ctx_path(name));
+            BucketSource::new(cloud, &prefix, name, ctx, REQUEST_WAIT)
                 .map(|s| Box::new(s) as Box<dyn CopySource + 'a>)
-                .ok_or_else(|| format!("'{}' can't name a bucket key", shown(receiver)))
+                .ok_or_else(|| format!("'{}' can't name a bucket key", shown(name)))
         }
     }
 }
@@ -418,8 +475,8 @@ pub struct Carried {
 #[derive(Debug, Clone)]
 pub struct Accepted {
     pub key: String,
-    /// The pointer holder: the key's `<prefix>/<session>` with the
-    /// pointer's holder session id.
+    /// The holder the receiving session vouches for: the key's
+    /// `<prefix>/<session>` with the session id its pointer or link names.
     pub child: Holder,
     pub kind: Kind,
     /// The bundle, the envelope's inner one for a carried entry.
@@ -438,47 +495,95 @@ pub struct Accepted {
 pub enum Refusal {
     /// The key failed its checks; nothing was read.
     Invalid(&'static str),
-    /// No pointer, or one naming another holder.
+    /// Neither the pointer nor a delivery link names the copy's holder.
     Unlinked(String),
-    /// The pointer couldn't be read.
+    /// The pointer or the delivery link couldn't be read, and the other
+    /// doesn't name the holder.
     Unread(String),
     /// The copy couldn't be read, or its key and bundle disagree.
     Unreadable(String),
 }
 
 /// Parse `bytes` as a pointer body, or say why it can't be used.
-fn pointer_of(read: PointerRead) -> Result<PointerBody, Refusal> {
+fn pointer_of(read: &PointerRead) -> Result<PointerBody, Refusal> {
     match read {
         PointerRead::Missing => Err(Refusal::Unlinked(reasons::POINTER_MISSING.to_string())),
         PointerRead::Failed(e) => Err(Refusal::Unread(format!(
             "the children pointer can't be read: {e}"
         ))),
-        PointerRead::Bytes(bytes) => parse_pointer_body(&bytes)
+        PointerRead::Bytes(bytes) => parse_pointer_body(bytes)
             .map_err(|e| Refusal::Unread(format!("the children pointer can't be used: {e}"))),
     }
 }
 
-/// The membership check of the copy at `key`, under `pointer`, the
-/// receiving session's pointer for the key's group.
-fn check(
-    source: &dyn CopySource,
-    key: &CopyKey,
-    pointer: &PointerBody,
-) -> Result<Accepted, Refusal> {
-    let unreadable = |m: &str| Refusal::Unreadable(m.to_string());
-    let bytes = match source.get_copy(key) {
-        Ok(Some(b)) => b,
-        Ok(None) => return Err(unreadable(reasons::COPY_GONE)),
-        Err(e) => return Err(Refusal::Unreadable(format!("the copy {e}"))),
+/// Which of the receiving session's two records names a holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Voucher {
+    Pointer,
+    Link,
+}
+
+/// The one rule for whether a receiving session vouches for the child
+/// session `holder`: its children pointer names that id, or its delivery
+/// link for exactly that id names it. Any other id is refused. `link` is
+/// read only when the pointer doesn't name the holder.
+///
+/// Neither record can refuse what the other accepts: an unreadable pointer
+/// with a good link still accepts, and one that can't be read while the
+/// other doesn't accept leaves the answer unread, never unlinked.
+pub(crate) fn membership(
+    pointer: &PointerRead,
+    link: impl FnOnce() -> PointerRead,
+    holder: &str,
+) -> Result<Voucher, Refusal> {
+    let refusal = match pointer_of(pointer) {
+        Ok(p) if p.holder_session_id == holder => return Ok(Voucher::Pointer),
+        Ok(_) => Refusal::Unlinked(reasons::POINTER_OTHER.to_string()),
+        Err(refusal) => refusal,
     };
+    let bytes = match link() {
+        PointerRead::Missing => return Err(refusal),
+        PointerRead::Failed(e) => {
+            return Err(Refusal::Unread(format!(
+                "its delivery link can't be read: {e}"
+            )))
+        }
+        PointerRead::Bytes(bytes) => bytes,
+    };
+    match parse_pointer_body(&bytes) {
+        Ok(l) if l.holder_session_id == holder => Ok(Voucher::Link),
+        Ok(_) => Err(match refusal {
+            Refusal::Unread(_) => refusal,
+            _ => Refusal::Unlinked(reasons::LINK_OTHER.to_string()),
+        }),
+        Err(e) => Err(Refusal::Unread(format!(
+            "its delivery link can't be used: {e}"
+        ))),
+    }
+}
+
+/// A copy whose bytes agree with its key, before anyone vouches for it.
+pub(crate) struct Parsed {
+    /// Whom the receiving session must vouch for: the child's own position
+    /// for a direct copy, the carrier for an envelope.
+    pub holder: Holder,
+    bundle: Bundle,
+    record: DecisionBody,
+    carried: Option<Carried>,
+}
+
+/// Check `bytes` against `key`, the copy key they sit at or are about to:
+/// the reader's whole check but the membership rule.
+pub(crate) fn parse_copy(key: &CopyKey, bytes: &[u8]) -> Result<Parsed, Refusal> {
+    let unreadable = |m: &str| Refusal::Unreadable(m.to_string());
     if let Some(s) = &key.suffix {
-        if suffixed_key("", &bytes) != format!("~{s}") {
+        if suffixed_key("", bytes) != format!("~{s}") {
             return Err(unreadable(reasons::SUFFIX_MISMATCH));
         }
     }
     let (bundle, carried) = match &key.carrier_session_id {
         None => {
-            let bundle = parse_bundle(&bytes).map_err(Refusal::Unreadable)?;
+            let bundle = parse_bundle(bytes).map_err(Refusal::Unreadable)?;
             let at_key =
                 bundle.position.prefix == key.child_prefix && bundle.position.name == key.child;
             if !at_key {
@@ -487,7 +592,7 @@ fn check(
             (bundle, None)
         }
         Some(p) => {
-            let envelope = parse_envelope(&bytes).map_err(Refusal::Unreadable)?;
+            let envelope = parse_envelope(bytes).map_err(Refusal::Unreadable)?;
             let carrier = envelope.via[0].clone();
             let at_key = carrier.prefix == key.child_prefix
                 && carrier.name == key.child
@@ -514,35 +619,143 @@ fn check(
     {
         return Err(unreadable(reasons::RECORD_SELF));
     }
-    // The holder the pointer must name: the child's own position for a
-    // direct copy, the carrier for an envelope.
     let holder = match &carried {
-        None => &bundle.position.session_id,
-        Some(c) => &c.carrier.session_id,
+        None => bundle.position.clone(),
+        Some(c) => c.carrier.clone(),
     };
-    if &pointer.holder_session_id != holder {
-        return Err(Refusal::Unlinked(reasons::POINTER_OTHER.to_string()));
-    }
-    Ok(Accepted {
-        key: key.key(),
-        child: Holder {
-            prefix: key.child_prefix.clone(),
-            name: key.child.clone(),
-            session_id: pointer.holder_session_id.clone(),
-        },
-        kind: key.kind(),
-        identity: key.identity(),
-        sha256: crate::cache::sha256_hex(&bytes),
+    Ok(Parsed {
+        holder,
         bundle,
         record,
         carried,
     })
 }
 
+/// The reads of one receiving session's reserved area, with each children
+/// pointer and delivery link read at most once.
+pub(crate) struct Judge<'a> {
+    source: &'a dyn CopySource,
+    pointers: RefCell<BTreeMap<(String, String), PointerRead>>,
+    links: RefCell<BTreeMap<(String, String, String), PointerRead>>,
+}
+
+impl<'a> Judge<'a> {
+    pub(crate) fn new(source: &'a dyn CopySource) -> Judge<'a> {
+        Judge {
+            source,
+            pointers: RefCell::default(),
+            links: RefCell::default(),
+        }
+    }
+
+    fn pointer(&self, prefix: &str, child: &str) -> PointerRead {
+        self.pointers
+            .borrow_mut()
+            .entry((prefix.to_string(), child.to_string()))
+            .or_insert_with(|| self.source.get_pointer(prefix, child))
+            .clone()
+    }
+
+    fn link(&self, prefix: &str, child: &str, session_id: &str) -> PointerRead {
+        self.links
+            .borrow_mut()
+            .entry((
+                prefix.to_string(),
+                child.to_string(),
+                session_id.to_string(),
+            ))
+            .or_insert_with(|| self.source.get_link(prefix, child, session_id))
+            .clone()
+    }
+
+    /// [`membership`] of the child session `holder` named `child` at
+    /// `prefix`.
+    pub(crate) fn vouched(
+        &self,
+        prefix: &str,
+        child: &str,
+        holder: &str,
+    ) -> Result<Voucher, Refusal> {
+        membership(
+            &self.pointer(prefix, child),
+            || self.link(prefix, child, holder),
+            holder,
+        )
+    }
+
+    /// The whole check of the copy at `key`, with the session id of its
+    /// holder when the key or the bytes tell it.
+    fn check(&self, key: &CopyKey) -> (Option<String>, Result<Accepted, Refusal>) {
+        let carrier = key.carrier_session_id.clone();
+        // What a copy whose own bytes tell nothing is reported by: its
+        // pointer when nothing can be judged by that, else `own`.
+        let unparsed = |own: Refusal| match pointer_of(&self.pointer(&key.child_prefix, &key.child))
+        {
+            Ok(_) => own,
+            Err(refusal) => refusal,
+        };
+        let bytes = match self.source.get_copy(key) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                let gone = Refusal::Unreadable(reasons::COPY_GONE.to_string());
+                return (carrier, Err(unparsed(gone)));
+            }
+            // A failed read says nothing about the copy, and a link may
+            // vouch for it, so it is never reported as unlinked.
+            Err(e) => {
+                let failed = Refusal::Unreadable(format!("the copy {e}"));
+                return (
+                    carrier,
+                    Err(match unparsed(failed) {
+                        Refusal::Unlinked(_) => Refusal::Unread(format!("the copy {e}")),
+                        other => other,
+                    }),
+                );
+            }
+        };
+        let parsed = match parse_copy(key, &bytes) {
+            Ok(parsed) => parsed,
+            Err(refusal) => return (carrier, Err(unparsed(refusal))),
+        };
+        let holder = parsed.holder.session_id.clone();
+        let accepted = self
+            .vouched(&key.child_prefix, &key.child, &holder)
+            .map(|_| Accepted {
+                key: key.key(),
+                child: parsed.holder,
+                kind: key.kind(),
+                identity: key.identity(),
+                sha256: crate::cache::sha256_hex(&bytes),
+                bundle: parsed.bundle,
+                record: parsed.record,
+                carried: parsed.carried,
+            });
+        (Some(holder), accepted)
+    }
+
+    /// Whether the copy at `key` is there and passes the whole check, for a
+    /// writer deciding whether it must write it again. `Err` when a read
+    /// failed, so a passing failure never causes a rewrite: a second
+    /// accepted copy with other bytes would read as conflicting.
+    pub(crate) fn holds(&self, key: &CopyKey) -> Result<bool, String> {
+        let Some(bytes) = self.source.get_copy(key)? else {
+            return Ok(false);
+        };
+        let Ok(parsed) = parse_copy(key, &bytes) else {
+            return Ok(false);
+        };
+        match self.vouched(&key.child_prefix, &key.child, &parsed.holder.session_id) {
+            Ok(_) => Ok(true),
+            Err(Refusal::Unread(why)) => Err(why),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
 /// The membership-checked read of the one copy at `key` (relative to the
 /// receiving session's `ctx/`, with or without its `koto/children/`
-/// root): the pointer is read once, then the copy. Reads nothing from the
-/// child's store, so it returns the same copy after the child is gone.
+/// root). Reads nothing from the child's store, so it returns the same copy
+/// after the child is gone.
 pub fn read_copy(source: &dyn CopySource, key: &str) -> Result<Accepted, Refusal> {
     let whole = if key.starts_with(&format!("{AREA}/")) {
         key.to_string()
@@ -550,8 +763,7 @@ pub fn read_copy(source: &dyn CopySource, key: &str) -> Result<Accepted, Refusal
         format!("{AREA}/{key}")
     };
     let parsed = CopyKey::parse(&whole).map_err(Refusal::Invalid)?;
-    let pointer = pointer_of(source.get_pointer(&parsed.child_prefix, &parsed.child))?;
-    check(source, &parsed, &pointer)
+    Judge::new(source).check(&parsed).1
 }
 
 /// [`read_copy`] in `receiver`'s reserved area under `backend`.
@@ -631,10 +843,12 @@ pub struct Standing<'a> {
 }
 
 /// Every copy in the area `source` reads, through the membership check,
-/// one pointer read per `<C-prefix>/<C>` group. `child` keeps only the
-/// child with that name (from the key segments, reading no bundle) or, when
-/// no group has that name, the one whose pointer holder or carrier session
-/// id it is.
+/// one pointer read per `<C-prefix>/<C>` group and one link read per holder
+/// the pointer doesn't name. Each copy is judged on its own, since one
+/// child's name can cover several sessions. `child` keeps only the child
+/// with that name (from the key segments, reading no other group's bundle)
+/// or, when no group has that name, the copies whose holder has that
+/// session id, with those whose holder couldn't be told.
 pub fn enumerate(
     source: &dyn CopySource,
     child: Option<&str>,
@@ -660,55 +874,28 @@ pub fn enumerate(
         }
     }
     let by_name = child.is_some_and(|c| groups.keys().any(|(_, n)| n == c));
+    let judge_of = Judge::new(source);
     let mut accepted = Vec::new();
     for ((cp, c), keys) in groups {
         if by_name && child != Some(c.as_str()) {
             continue;
         }
-        let read = source.get_pointer(&cp, &c);
-        let pointer = pointer_of(read);
-        // The keys an id filter keeps: those whose carrier is the id, and
-        // every key when the pointer holder is.
-        let keys: Vec<CopyKey> = match (child, by_name) {
-            (Some(id), false) => {
-                let holder = pointer.as_ref().ok().map(|p| p.holder_session_id.as_str());
-                let unread = matches!(pointer, Err(Refusal::Unread(_)));
-                keys.into_iter()
-                    .filter(|k| {
-                        unread || holder == Some(id) || k.carrier_session_id.as_deref() == Some(id)
-                    })
-                    .collect()
+        for k in &keys {
+            let (holder, checked) = judge_of.check(k);
+            if !by_name && child.is_some_and(|id| holder.as_deref().is_some_and(|h| h != id)) {
+                continue;
             }
-            _ => keys,
-        };
-        let refused = |k: &CopyKey, reason: String| Refused {
-            key: k.key(),
-            child: Some((cp.clone(), c.clone())),
-            reason,
-        };
-        match &pointer {
-            Err(Refusal::Unlinked(r)) => {
-                out.unlinked
-                    .extend(keys.iter().map(|k| refused(k, r.clone())));
-            }
-            Err(Refusal::Unread(r) | Refusal::Unreadable(r)) => {
-                out.unread
-                    .extend(keys.iter().map(|k| refused(k, r.clone())));
-            }
-            Err(Refusal::Invalid(r)) => {
-                out.unread
-                    .extend(keys.iter().map(|k| refused(k, r.to_string())));
-            }
-            Ok(p) => {
-                for k in &keys {
-                    match check(source, k, p) {
-                        Ok(a) => accepted.push(a),
-                        Err(Refusal::Unlinked(r)) => out.unlinked.push(refused(k, r)),
-                        Err(Refusal::Unread(r)) => out.unread.push(refused(k, r)),
-                        Err(Refusal::Unreadable(r)) => out.unreadable.push(refused(k, r)),
-                        Err(Refusal::Invalid(r)) => out.invalid.push(refused(k, r.to_string())),
-                    }
-                }
+            let refused = |reason: String| Refused {
+                key: k.key(),
+                child: Some((cp.clone(), c.clone())),
+                reason,
+            };
+            match checked {
+                Ok(a) => accepted.push(a),
+                Err(Refusal::Unlinked(r)) => out.unlinked.push(refused(r)),
+                Err(Refusal::Unread(r)) => out.unread.push(refused(r)),
+                Err(Refusal::Unreadable(r)) => out.unreadable.push(refused(r)),
+                Err(Refusal::Invalid(r)) => out.invalid.push(refused(r.to_string())),
             }
         }
     }
@@ -812,6 +999,54 @@ pub fn find_copy(backend: &Backend, receiver: &str, identity: &str) -> Result<It
     }
 }
 
+/// Whether the session at `holder` holds an accepted copy of the record
+/// whose identity is `identity`. `Err` when its area can't be listed, or
+/// when a copy of that record is there and can't be read to tell: unlike
+/// the listing, which calls a copy with neither a readable body nor a
+/// pointer unlinked, this never takes one for absent.
+pub(crate) fn holds_copy(
+    backend: &Backend,
+    holder: &Place,
+    identity: &str,
+) -> Result<bool, String> {
+    let source = source_at(backend, holder)?;
+    let judge = Judge::new(source.as_ref());
+    let mut unknown = None;
+    for key in source.list()? {
+        let Some(key) = CopyKey::parse(&key)
+            .ok()
+            .filter(|k| k.identity() == identity)
+        else {
+            continue;
+        };
+        let verdict = match source.get_copy(&key) {
+            Ok(Some(bytes)) => parse_copy(&key, &bytes).and_then(|parsed| {
+                // A body that parsed and that no pointer or link vouches
+                // for is no copy of this session's.
+                match judge.vouched(&key.child_prefix, &key.child, &parsed.holder.session_id) {
+                    Ok(_) => Ok(true),
+                    Err(Refusal::Unlinked(_)) => Ok(false),
+                    Err(refusal) => Err(refusal),
+                }
+            }),
+            Ok(None) => Err(Refusal::Unreadable(reasons::COPY_GONE.to_string())),
+            Err(e) => Err(Refusal::Unread(e)),
+        };
+        match verdict {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(refusal) => {
+                let why = match refusal {
+                    Refusal::Invalid(why) => why.to_string(),
+                    Refusal::Unlinked(why) | Refusal::Unread(why) | Refusal::Unreadable(why) => why,
+                };
+                unknown.get_or_insert(format!("copy {}: {why}", key.key()));
+            }
+        }
+    }
+    unknown.map_or(Ok(false), Err)
+}
+
 /// The reads a copied record is judged by: an index of the copy's record
 /// and the decider's aimed entries it carries, beside `receiver`'s own
 /// entries, and the copy host (the decider's place on the tree as its
@@ -850,7 +1085,7 @@ pub fn copy_reads<'a>(backend: &'a Backend, receiver: &str, copy: &Accepted) -> 
             inner: backend,
             copied: BTreeSet::from([holder.clone()]),
             copied_ids: BTreeSet::from([bundle.decider.session_id.clone()]),
-            trees: BTreeMap::from([(holder, tree_of(bundle))]),
+            trees: BTreeMap::from([(holder, tree_of(bundle, receiver))]),
         },
     }
 }
@@ -873,6 +1108,13 @@ impl QuestionHost for CopyHost<'_> {
             return Vec::new();
         }
         self.inner.run_predecessors(session)
+    }
+
+    // Anchors are taken over in this host's store, whoever holds the copy,
+    // so a copied question a successor answered closes here as it does in
+    // the open read (koto#1007).
+    fn takeovers(&self) -> questions::Takeovers {
+        self.inner.takeovers()
     }
 
     // A person's answer in a copy reads as attested: it counts toward
@@ -907,9 +1149,12 @@ impl QuestionHost for CopyHost<'_> {
     }
 }
 
-/// The decider's place on the tree as `bundle` records it.
-fn tree_of(bundle: &Bundle) -> RaiserTree {
-    let above: Vec<String> = bundle
+/// The decider's place on the tree as `bundle` records it, with `receiver`,
+/// the session whose accepted copy it is, above it. A copy is accepted only
+/// in a session that was responsible for the child, and one moved aside
+/// since has a name the recorded chain doesn't know.
+fn tree_of(bundle: &Bundle, receiver: &str) -> RaiserTree {
+    let mut above: Vec<String> = bundle
         .decider
         .owner_chain
         .iter()
@@ -919,6 +1164,9 @@ fn tree_of(bundle: &Bundle) -> RaiserTree {
         .last()
         .cloned()
         .unwrap_or_else(|| bundle.position.name.clone())];
+    if !above.iter().any(|a| a == receiver) {
+        above.push(receiver.to_string());
+    }
     RaiserTree {
         position: bundle.position.name.clone(),
         above,
@@ -959,7 +1207,7 @@ fn judge(items: &mut [Item], standing: &Standing<'_>) {
         copied_ids.insert(bundle.decider.session_id.clone());
         trees
             .entry(holder.clone())
-            .or_insert_with(|| tree_of(bundle));
+            .or_insert_with(|| tree_of(bundle, &standing.receiver));
         let mut bodies = vec![item.copy.record.clone()];
         bodies.extend(aimed_of(bundle));
         for body in bodies {

@@ -42,6 +42,7 @@ pub mod sync;
 pub mod sync_stamp;
 pub mod tick_lock;
 pub mod tombstone;
+pub mod uncollected;
 pub use koto_session_reader::session::validate;
 pub mod version;
 

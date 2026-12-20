@@ -1075,12 +1075,14 @@ fn open_positions_with(
     let local_names: BTreeSet<String> = local_list.iter().cloned().collect();
     // The anchors a superseding run took over: they widen the position's
     // lane and say where each listed question stands now (koto#1006).
-    let taken = {
+    // The same listing gives the names standing for each such anchor, for
+    // the writer rules (koto#1007), so judging them lists the store no more.
+    let (taken, takeovers) = {
         let local = match backend {
             Backend::Local(l) => l,
             Backend::Cloud(c) => c.local(),
         };
-        chain::taken_over(local, &local_list)
+        chain::takeovers(local, &local_list)
     };
     // The store's parent links, read once for every position.
     let children = crate::session::origin::Children::read(local_store(backend), &local_list);
@@ -1252,7 +1254,7 @@ fn open_positions_with(
     });
     for (s, (cutoff, entries)) in pending.into_iter().zip(read_all.into_iter().flatten()) {
         if let Some(c) = cutoff {
-            cutoffs.insert(s.clone(), c);
+            cutoffs.insert(read::fence_key(backend, &s), c);
         }
         let entries = position_entries.remove(&s).unwrap_or(entries);
         sessions.insert(s, entries);
@@ -1273,7 +1275,7 @@ fn open_positions_with(
             .map(|n| super::route::Place::new(n.prefix.clone(), n.name.clone()))
             .collect(),
     };
-    let runs = Runs::new(&placed);
+    let runs = Runs::with_takeovers(&placed, takeovers);
 
     // The records aimed at each candidate question, wherever the bucket's
     // index says they are held, so an answer given outside the tree and

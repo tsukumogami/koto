@@ -96,6 +96,7 @@ struct Item {
 /// either not held here or its copy was pushed to or pulled from the
 /// bucket. With no copy held, the read refuses the question anyway.
 fn remote_may_hold(
+    backend: &Backend,
     cloud: &crate::session::cloud::CloudBackend,
     held: &std::collections::BTreeMap<String, Vec<Entry>>,
     sid: &str,
@@ -106,7 +107,10 @@ fn remote_may_hold(
         _ => None,
     });
     match raiser {
-        Some(name) => !held.contains_key(name) || cloud.ever_synced(name),
+        Some(name) => {
+            let name = super::read::holder_now(backend, name, sid);
+            !held.contains_key(&name) || cloud.ever_synced(&name)
+        }
         None => false,
     }
 }
@@ -121,7 +125,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
     // met the bucket, nothing elsewhere is aimed at the question and the
     // read asks nothing of the bucket.
     let index = Index::scan_then(backend, |held| match backend {
-        Backend::Cloud(cloud) if remote_may_hold(cloud, held, sid, id) => {
+        Backend::Cloud(cloud) if remote_may_hold(backend, cloud, held, sid, id) => {
             super::fleet::aimed_in_bucket(cloud, backend, sid, held)
         }
         _ => Vec::new(),
@@ -445,8 +449,9 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
             out
         });
     let packet = questions::subject_str(q, "packet");
+    let raiser = super::read::holder_now(backend, &q.session.name, &q.session.id);
     let content_stored =
-        packet.is_some() && matches!(packets::read(backend, &q.session.name, &q.id), Ok(Some(_)));
+        packet.is_some() && matches!(packets::read(backend, &raiser, &q.id), Ok(Some(_)));
     let status = index.status(q);
     let open = status == "in-effect" && resolution.in_effect.is_none();
     let mut question = json!({

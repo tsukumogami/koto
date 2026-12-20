@@ -1579,6 +1579,44 @@ pub struct DispatcherCorrected {
     pub cause: String,
 }
 
+/// The event type a batch parent appends to its own log before it creates a
+/// child: the parent's record that the child is its own
+/// (DESIGN-parent-child-list.md, Decision 1).
+pub const CHILD_REGISTERED: &str = "child_registered";
+
+/// The event type a parent appends once, after the backfill that registered
+/// the children of a batch it was already running when the child list
+/// shipped (DESIGN-parent-child-list.md, Decision 5). A log holding it is
+/// never listed for children again.
+pub const CHILD_LIST_BEGUN: &str = "child_list_begun";
+
+/// The payload of a [`CHILD_REGISTERED`] event. Additive: an older build
+/// lands it in `Unknown`, and a payload this build can't parse does the same
+/// rather than failing the read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildRegistered {
+    /// The `session_id` the child's header carries. The parent mints it
+    /// before the child exists; a backfill copies it from the header.
+    pub session_id: String,
+    /// The child's session name.
+    pub name: String,
+    /// The batch task the child runs.
+    pub task_name: String,
+    /// The number of `rewound` events in the parent's log when the child was
+    /// registered.
+    pub epoch: u64,
+}
+
+/// The payload of a [`CHILD_LIST_BEGUN`] event. Additive, and degrades like
+/// [`ChildRegistered`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildListBegun {
+    /// The epoch the backfill registered children for.
+    pub epoch: u64,
+    /// What registered them: `backfill`.
+    pub source: String,
+}
+
 /// The event type `koto wait set` appends to the waiting session's own log
 /// when it records a wait (DESIGN-declared-waits.md, Decision 1).
 pub const WAIT_RECORDED: &str = "wait_recorded";
@@ -1894,6 +1932,13 @@ pub enum EventPayload {
         /// Optional human-readable reason for this rewind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,
+        /// Whether this rewind opened a new epoch of batch children: true
+        /// when the state it left declares `materialize_children`. Absent on
+        /// an event an older koto wrote, or when the template couldn't be
+        /// read; the parent then reads it from the rest of its log
+        /// (DESIGN-parent-child-list.md, Decision 3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opens_epoch: Option<bool>,
     },
     /// Emitted when a context artifact is stored: by `koto context add`, and
     /// by koto's own writes to the store (the batch final view, the
@@ -2141,6 +2186,11 @@ pub enum EventPayload {
         /// log is gone. Additive field, omitted from the wire when `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure_reason: Option<String>,
+        /// The child's header `session_id`, when the writer knew it
+        /// (DESIGN-parent-child-list.md). Additive field, omitted from the
+        /// wire when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// Emitted by `koto session update --intent` to update the workflow's
     /// stated goal concurrently with execution. Multiple events may appear;
@@ -2611,6 +2661,12 @@ pub enum EventPayload {
     /// A wait ended by koto or the engine. Additive, and degrades like
     /// `wait_recorded`.
     WaitEnded(WaitEnded),
+    /// A parent registered a child it is about to create, or one a backfill
+    /// found. Additive: an older build lands it in `Unknown`.
+    ChildRegistered(ChildRegistered),
+    /// A parent's backfill registered the children it already had.
+    /// Additive, and degrades like `child_registered`.
+    ChildListBegun(ChildListBegun),
     /// `koto session replace` made this session from an earlier one: the
     /// newest entry of the header's `absorbed` list, plus the earlier
     /// session's surroundings. Written once, at `through_seq + 1`.
@@ -3059,6 +3115,8 @@ impl EventPayload {
             EventPayload::StoreExceptionRecorded(_) => STORE_EXCEPTION_RECORDED,
             EventPayload::WaitRecorded(_) => WAIT_RECORDED,
             EventPayload::WaitEnded(_) => WAIT_ENDED,
+            EventPayload::ChildRegistered(_) => CHILD_REGISTERED,
+            EventPayload::ChildListBegun(_) => CHILD_LIST_BEGUN,
             EventPayload::SessionAbsorbed(_) => SESSION_ABSORBED,
             EventPayload::NameForwarded(_) => NAME_FORWARDED,
             EventPayload::SealRevoked(_) => SEAL_REVOKED,
@@ -3267,6 +3325,7 @@ impl<'de> Deserialize<'de> for Event {
                     from: p.from,
                     to: p.to,
                     rationale: p.rationale,
+                    opens_epoch: p.opens_epoch,
                 }
             }
             "context_added" => {
@@ -3400,6 +3459,7 @@ impl<'de> Deserialize<'de> for Event {
                     final_state: p.final_state,
                     result: p.result,
                     failure_reason: p.failure_reason,
+                    session_id: p.session_id,
                 }
             }
             "intent_updated" => {
@@ -3868,6 +3928,24 @@ impl<'de> Deserialize<'de> for Event {
                     raw_payload: payload_val.clone(),
                 },
             },
+            CHILD_REGISTERED => {
+                match serde_json::from_value::<ChildRegistered>(payload_val.clone()) {
+                    Ok(r) => EventPayload::ChildRegistered(r),
+                    Err(_) => EventPayload::Unknown {
+                        type_name: event_type.clone(),
+                        raw_payload: payload_val.clone(),
+                    },
+                }
+            }
+            CHILD_LIST_BEGUN => {
+                match serde_json::from_value::<ChildListBegun>(payload_val.clone()) {
+                    Ok(b) => EventPayload::ChildListBegun(b),
+                    Err(_) => EventPayload::Unknown {
+                        type_name: event_type.clone(),
+                        raw_payload: payload_val.clone(),
+                    },
+                }
+            }
             "instructions_delivered" => {
                 let p: InstructionsDeliveredPayload = serde_json::from_value(payload_val.clone())
                     .map_err(serde::de::Error::custom)?;
@@ -3960,6 +4038,8 @@ struct RewoundPayload {
     to: String,
     #[serde(default)]
     rationale: Option<String>,
+    #[serde(default)]
+    opens_epoch: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -4090,6 +4170,8 @@ struct ChildCompletedPayload {
     result: Option<WorkflowResult>,
     #[serde(default)]
     failure_reason: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4867,6 +4949,7 @@ mod tests {
                 from: "analyze".to_string(),
                 to: "gather".to_string(),
                 rationale: None,
+                opens_epoch: None,
             },
             idempotency_hash: None,
         };
@@ -4954,6 +5037,7 @@ mod tests {
             from: "b".to_string(),
             to: "a".to_string(),
             rationale: None,
+            opens_epoch: None,
         };
         assert_eq!(p2.type_name(), "rewound");
     }
@@ -5868,6 +5952,7 @@ mod tests {
                 from: "implementation".to_string(),
                 to: "analysis".to_string(),
                 rationale: Some("Scope changed after review".to_string()),
+                opens_epoch: None,
             },
             idempotency_hash: None,
         };
@@ -5887,6 +5972,7 @@ mod tests {
                 from: "implementation".to_string(),
                 to: "analysis".to_string(),
                 rationale: None,
+                opens_epoch: None,
             },
             idempotency_hash: None,
         };
@@ -7426,6 +7512,7 @@ mod tests {
                     payload: None,
                 }),
                 failure_reason: None,
+                session_id: None,
             },
             idempotency_hash: None,
         };
@@ -7452,5 +7539,66 @@ mod tests {
             }
             other => panic!("expected ChildCompleted, got {:?}", other),
         }
+    }
+
+    // ===== The parent's child list (DESIGN-parent-child-list.md) =====
+
+    #[test]
+    fn child_registered_and_child_list_begun_round_trip() {
+        let reg = EventPayload::ChildRegistered(ChildRegistered {
+            session_id: "id-1".to_string(),
+            name: "orch.a".to_string(),
+            task_name: "a".to_string(),
+            epoch: 2,
+        });
+        let begun = EventPayload::ChildListBegun(ChildListBegun {
+            epoch: 0,
+            source: "backfill".to_string(),
+        });
+        for (seq, payload) in [(1u64, reg), (2, begun)] {
+            let line = serde_json::json!({
+                "seq": seq, "timestamp": "2026-04-13T10:00:00Z",
+                "type": payload.type_name(), "payload": serde_json::to_value(&payload).unwrap(),
+            });
+            let e: Event = serde_json::from_value(line).unwrap();
+            assert_eq!(e.payload, payload);
+        }
+    }
+
+    #[test]
+    fn a_malformed_child_list_payload_degrades_to_unknown() {
+        for type_name in [CHILD_REGISTERED, CHILD_LIST_BEGUN] {
+            let line = serde_json::json!({
+                "seq": 1, "timestamp": "2026-04-13T10:00:00Z",
+                "type": type_name, "payload": {"epoch": "not a number"},
+            });
+            let e: Event = serde_json::from_value(line).unwrap();
+            match e.payload {
+                EventPayload::Unknown { type_name: t, .. } => assert_eq!(t, type_name),
+                other => panic!("{:?}", other),
+            }
+        }
+    }
+
+    /// An older reader knows neither type string, which is the path every
+    /// unrecognized type takes: it lands in `Unknown` and the log still
+    /// reads.
+    #[test]
+    fn an_unrecognized_child_list_type_lands_in_unknown() {
+        let line = r#"{"seq":3,"timestamp":"2026-04-13T10:00:00Z","type":"child_registered_v2","payload":{"session_id":"x","name":"o.a","task_name":"a","epoch":0}}"#;
+        let e: Event = serde_json::from_str(line).unwrap();
+        assert!(matches!(e.payload, EventPayload::Unknown { .. }));
+    }
+
+    #[test]
+    fn child_completed_carries_an_optional_session_id() {
+        let line = r#"{"seq":3,"timestamp":"2026-04-13T10:00:00Z","type":"child_completed","payload":{"child_name":"o.a","task_name":"a","outcome":"success","final_state":"done"}}"#;
+        let e: Event = serde_json::from_str(line).unwrap();
+        match &e.payload {
+            EventPayload::ChildCompleted { session_id, .. } => assert_eq!(*session_id, None),
+            other => panic!("{:?}", other),
+        }
+        let v = serde_json::to_value(&e.payload).unwrap();
+        assert!(v.get("session_id").is_none(), "None is omitted: {}", v);
     }
 }

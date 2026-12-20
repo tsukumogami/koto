@@ -278,13 +278,66 @@ dismiss <id> --in <session>`, or answered by a person in an accepted copy. An
 inherit makes the item the session's own, so that session is then kept for its
 own open item until that one is closed. No prune or age removes the copy.
 
+**Who decides a removed child's item.** The session responsible for the child
+does. `koto init <name> --replace-terminal` can leave that session without a
+copy: the finished session that received it moves aside to `<name>_r<N>`, and
+the new session under the name is now the responsible one. So once the child
+is gone, another session holding an accepted copy may inherit or dismiss the
+item too, as long as the responsible session holds no copy. When both hold
+one, the responsible session decides, the other is refused with a message
+naming it, and its inherit or dismissal releases the other's copy. koto reads
+that decision where it was made and writes nothing into the moved session. So
+if the session that decided is removed later, the item reads as open again in
+the moved one, which may then settle it.
+
+The responsible session may be on another machine. Under the cloud backend
+koto reads it, and whether it holds a copy, from the bucket, and refuses when
+that read fails. Its decision releases a copy only on its own machine, though.
+A moved session on another machine stays, and is still refused, after the item
+is decided there, until
+[koto#1104](https://github.com/tsukumogami/koto/issues/1104) is fixed or the
+responsible session is removed from its machine. After that removal the moved
+session may settle the item itself.
+
+When no responsible session can be reached, as when the bucket doesn't hold
+it, a session holding a copy may settle the item. Two machines could then each
+settle the same one. The other's copy stays open until it is settled there.
+
+While the child exists, only the responsible session may act, and the child
+has to have finished, or the caller has to pass `--owner-ended`. koto judges
+whether it exists by its session id, not its name: a child renamed along with
+its parent (`cp.w` to `cp_r1.w`) is still there, and a later session that took
+a removed child's name isn't the child. Under the cloud backend a child this
+host doesn't hold may be on another machine, so koto asks the bucket:
+
+- The bucket doesn't hold it: the child is gone.
+- The bucket holds it and its pushed log shows it finished or was cancelled:
+  it is treated like a child that finished here.
+- The bucket holds it and its log doesn't show that: refused as still
+  running, unless `--owner-ended` is passed.
+- The bucket, or the child's log in it, can't be read: refused, with or
+  without `--owner-ended`, and nothing is written. A child that
+  `koto session import` moved to another workspace is refused the same way,
+  since koto doesn't follow it there. Once the copy left in its old workspace
+  has been cleaned up, the bucket no longer holds it there, and the child
+  reads as gone.
+
+Two more cases are refused as unreadable, under any flag. One is a session on
+this host whose name a rename could have given the child and whose header can't
+be read, since it may be the child. The other is a bucket holding more than 64
+sessions with such names: koto reads each one's header to find the child, and
+stops at 64.
+
 **A copy a session still owes keeps it too.** A copy is written to a spool on
 this host, `fleet/owed-copies/`, before its record is committed, and removed
 from it once the copy is in place. When the put fails, the copy stays there,
 owed, and removing the session would lose its way to the parent. The same
 places keep a session marked `.copies-unchecked`, the mark `koto session
 ensure` leaves until it has checked that every copy of the session arrived.
-At the session's terminal tick:
+A copy has arrived only once the session it was sent to accepts it. When that
+session refuses one, koto warns on stderr and sets the same mark instead of
+leaving the copy owed, so the child can go on recording. At the session's
+terminal tick:
 
 ```json
 "retention": {"retained": true, "reason": "owed_copy",
@@ -294,9 +347,10 @@ At the session's terminal tick:
 
 `owed_copies` lists the decisions whose copies are owed, and
 `copies_unchecked` is `true` under the mark. Running `ensure_command` delivers
-them, and the session is then judged like any other. The field is absent when
-the session records no directory, since `koto session ensure` finds sessions by
-theirs. A session that also holds a removed child's item reads
+them, and the session is then judged like any other. If a copy is still
+refused, the command exits 1 saying why and the mark stays. The field is absent
+when the session records no directory, since `koto session ensure` finds
+sessions by theirs. A session that also holds a removed child's item reads
 `orphaned_copy` and carries both lists. `koto session hierarchy` gives the
 keeper the same fields, and its reason reads `kept: an undelivered copy is
 owed in its hierarchy: <name> owes its parent a copy of <id> (deliver with:
@@ -307,6 +361,35 @@ they judge the session, so one put that failed doesn't hold it. They don't
 check a marked session's copies: only `koto session ensure` does. The prunes,
 `koto session cleanup`, `koto cancel --cleanup` and `--replace-terminal` retry
 nothing.
+
+**Which children a session accepts copies from.** A session accepts a copy from
+a child session it has a record of. An anchor leaves that record, the children
+pointer `koto/dispatched/<prefix>/<child>`, under its dispatcher when it opens.
+The pointer names one session id and is never rewritten, so it doesn't cover a
+child redirected here because its own parent is gone, a child no anchor holds
+(`koto init --dispatched-by`), or a child under an anchor that was removed and
+opened again. For those, koto writes a delivery link before the copy:
+`koto/child-links/<prefix>/<child>/<session id>`, one create-only object per
+child session, under the session responsible for the child at that moment and
+no other. A copy from a session id that neither names is listed as `unlinked`
+by `koto decisions copies` and keeps nothing.
+
+A link vouches for every copy from its session id, so copies refused before koto
+wrote links are accepted once `koto session ensure` or the child's next record
+links the child. That works only while the child still exists: nothing links a
+child that is gone.
+
+Links and copies move with a parent that `--replace-terminal` moves aside to
+`<name>_r<N>`, and stay accepted there. Later copies go to the new session under
+the old name, which gets links of its own. `koto session import` carries none of
+the pointers, links or copies.
+
+A koto older than delivery links doesn't read them. It lists a copy accepted
+through one as `unlinked`, and keeps or removes the parent as if the link
+weren't there. Where it has `koto session ensure`, that command counts a copy as
+landed when the object is there, without asking whether the session accepts it,
+so it can report success for a refused copy and clear the mark a newer koto set
+for it.
 
 **Prunes that take part of a hierarchy.** `koto workspace prune --root`,
 `koto session prune --older-than` and `koto session prune --execution-dir`
@@ -343,8 +426,8 @@ holding session's id and the answer's decision id), and the message names
 both the answer and the question it answered. A session holding the only copy
 of a removed child's open item is refused with the same code; the error
 carries `orphaned_copies` (and `copies_unreadable`), and the message says to
-take each item over with `koto decisions inherit` or close it with `koto
-decisions dismiss` first. So is a session that owes a copy or carries
+take each item over with `koto decisions inherit <identity> --in <session>` or
+close it with `koto decisions dismiss <identity> --in <session>` first. So is a session that owes a copy or carries
 `.copies-unchecked`: the error carries `owed_copies`, `copies_unchecked` and
 `ensure_command`, and the message says to run that command first. A pin is
 refused first, with code `pinned`, whatever the flags. `koto cancel <name> --cleanup`

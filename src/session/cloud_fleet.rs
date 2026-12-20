@@ -19,7 +19,7 @@ use crate::session::gated::GatedBucket;
 use s3::error::S3Error;
 
 use super::{is_not_found, is_precondition_failed, without_url_userinfo, CloudBackend};
-use crate::session::fleet::{shown_wait, FleetBucket, Listed};
+use crate::session::fleet::{names_under, shown_wait, FleetBucket, Listed};
 
 fn list(bucket: &GatedBucket, prefix: &str) -> Result<Vec<Listed>, String> {
     let pages = bucket
@@ -35,6 +35,24 @@ fn list(bucket: &GatedBucket, prefix: &str) -> Result<Vec<Listed>, String> {
         .collect())
 }
 
+/// The session names under `prefix` that start with `start`. The delimiter
+/// folds each session's objects into one entry, so a page holds 1,000 names
+/// rather than 1,000 objects.
+fn names(bucket: &GatedBucket, prefix: &str, start: &str) -> Result<Vec<String>, String> {
+    let pages = bucket
+        .list(format!("{prefix}/{start}"), Some("/".to_string()))
+        .map_err(|e| format!("listing failed: {}", without_url_userinfo(&e.to_string())))?;
+    let folded = pages
+        .iter()
+        .flat_map(|p| p.common_prefixes.iter().flatten())
+        .map(|c| c.prefix.as_str());
+    let whole = pages
+        .iter()
+        .flat_map(|p| p.contents.iter())
+        .map(|o| o.key.as_str());
+    Ok(names_under(prefix, folded.chain(whole)))
+}
+
 fn get(bucket: &GatedBucket, key: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
     // A ranged GET, so no read takes more than one byte past `max`
     // whatever the object's size; the caller refuses what is over.
@@ -48,16 +66,6 @@ fn get(bucket: &GatedBucket, key: &str, max: usize) -> Result<Option<Vec<u8>>, S
         },
         Err(e) if is_not_found(&e) => Ok(None),
         Err(S3Error::HttpFailWithBody(416, _)) => Ok(Some(Vec::new())),
-        Err(e) => Err(without_url_userinfo(&e.to_string())),
-    }
-}
-
-fn head(bucket: &GatedBucket, key: &str) -> Result<bool, String> {
-    match bucket.head_object(key) {
-        Ok((_, code)) if (200..300).contains(&code) => Ok(true),
-        Ok((_, 404)) => Ok(false),
-        Ok((_, code)) => Err(format!("the bucket answered {code}")),
-        Err(e) if is_not_found(&e) => Ok(false),
         Err(e) => Err(without_url_userinfo(&e.to_string())),
     }
 }
@@ -114,20 +122,21 @@ impl FleetBucket for CloudBackend {
         }
     }
 
-    fn fleet_head(&self, key: &str) -> Result<bool, String> {
-        head(&self.bucket, key)
-    }
-
-    fn fleet_head_within(&self, key: &str, wait: Duration) -> Result<bool, String> {
-        let bucket = self.bucket_within(wait)?;
-        let key = key.to_string();
-        within(wait, move || head(&bucket, &key))
-    }
-
     fn fleet_list_within(&self, prefix: &str, wait: Duration) -> Result<Vec<Listed>, String> {
         let bucket = self.bucket_within(wait)?;
         let prefix = prefix.to_string();
         within(wait, move || list(&bucket, &prefix))
+    }
+
+    fn fleet_names_within(
+        &self,
+        prefix: &str,
+        start: &str,
+        wait: Duration,
+    ) -> Result<Vec<String>, String> {
+        let bucket = self.bucket_within(wait)?;
+        let (prefix, start) = (prefix.to_string(), start.to_string());
+        within(wait, move || names(&bucket, &prefix, &start))
     }
 
     fn fleet_get_within(

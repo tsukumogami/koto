@@ -164,6 +164,18 @@
         "Response recommends a prompt (`--prompt`), a typed-reply route, or the raiser's settle by option instead",
         "Response mentions the `settled_by` values, including `person-program`, for a state that checks who settled"
       ]
+    },
+    {
+      "name": "batch-worker-prompt-uses-registered-child-name",
+      "prompt": "I'm writing a koto coordinator template with a `materialize_children` batch. In the directive of the batching state I want to tell the coordinator how to start a worker for each child. My draft says: \"For each task `<t>` you submitted, run a worker against `koto next {{SESSION_NAME}}.<t>`.\" Is that a sound way to name the children in the directive?",
+      "expected_output": "Agent says no: a batch child's name is the one the parent registers, `<parent>.<task>` only by default; it becomes `<parent>.<task>-2` (or `-3`) when that name is held by a session that isn't the task's child or after a rewind opens a new epoch. The directive should have the coordinator take each child's name from `scheduler.materialized_children` (dispatching where `ready_to_drive` is true) or the gate's `children[].name`, or `koto workflows --children`, never compose it.",
+      "files": [],
+      "assertions": [
+        "Response says composing `<parent>.<task>` in the directive is wrong or unreliable",
+        "Response names at least one case where the child gets a `-<N>` suffix: the name already held by another session, or a rewind",
+        "Response tells the directive to read the child name from `materialized_children`, the gate's `children[].name`, or `koto workflows --children`"
+      ],
+      "id": 13
     }
   ]
 }

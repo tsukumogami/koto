@@ -363,6 +363,7 @@ mod tests {
                     from: "a".into(),
                     to: "a".into(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
         ];

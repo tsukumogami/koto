@@ -155,6 +155,25 @@ impl Env {
         assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     }
 
+    /// [`Env::init`] with `extra` flags.
+    fn init_args(&self, name: &str, extra: &[&str]) {
+        let template = self.root.join("work.md");
+        let mut args = vec!["init", name, "--template", template.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        self.ok(&args);
+    }
+
+    /// The prefix copies and links are keyed by in this store, as the
+    /// children pointer of an anchor opened for it names it.
+    fn store_prefix(&self) -> String {
+        self.init("prefix-probe");
+        self.anchor(Some("prefix-probe"));
+        let dispatched = self.sessions().join("prefix-probe/ctx/koto/dispatched");
+        let mut names = std::fs::read_dir(dispatched).unwrap();
+        let name = names.next().unwrap().unwrap().file_name();
+        name.to_string_lossy().into_owned()
+    }
+
     fn init_env(&self, envs: &[(&str, &str)], name: &str) {
         let template = self.root.join("work.md");
         let args = ["init", name, "--template", template.to_str().unwrap()];
@@ -347,6 +366,41 @@ impl Env {
     }
 }
 
+/// Raise an action need in `raiser` for the owner; its identity.
+fn raise_need(env: &Env, raiser: &str) -> String {
+    let need = serde_json::json!({
+        "need_kind": "action",
+        "context": "The release is cut from main tonight.",
+        "problem": "The new default changes every user's cache path.",
+        "options": [
+            {"label": "yes", "meaning": "done", "reason": "The migration note covers it."},
+            {"label": "no", "meaning": "declined", "reason": "Users would lose their caches."}
+        ]
+    });
+    let file = env.root.join("need.json");
+    std::fs::write(&file, serde_json::to_vec(&need).unwrap()).unwrap();
+    let out = env.ok(&[
+        "decisions",
+        "record",
+        raiser,
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        "question=Ship the new cache default?",
+        "--subject",
+        "text=cache default",
+        "--subject",
+        "recipient=person:owner",
+        "--need-file",
+        file.to_str().unwrap(),
+        "--by",
+        "session",
+    ]);
+    identity_of(&out.json())
+}
+
 /// `<session id>/<decision id>` of the record a `decisions record` printed.
 fn identity_of(out: &Value) -> String {
     format!(
@@ -443,37 +497,7 @@ fn needed_items_a_need_and_the_count() {
     let env = Env::new();
     env.init("cp");
     env.child("cp", "cpw");
-    let need = serde_json::json!({
-        "need_kind": "action",
-        "context": "The release is cut from main tonight.",
-        "problem": "The new default changes every user's cache path.",
-        "options": [
-            {"label": "yes", "meaning": "done", "reason": "The migration note covers it."},
-            {"label": "no", "meaning": "declined", "reason": "Users would lose their caches."}
-        ]
-    });
-    let file = env.root.join("need.json");
-    std::fs::write(&file, serde_json::to_vec(&need).unwrap()).unwrap();
-    let out = env.ok(&[
-        "decisions",
-        "record",
-        "cpw",
-        "--kind",
-        "escalate",
-        "--outcome",
-        "escalated",
-        "--subject",
-        "question=Ship the new cache default?",
-        "--subject",
-        "text=cache default",
-        "--subject",
-        "recipient=person:owner",
-        "--need-file",
-        file.to_str().unwrap(),
-        "--by",
-        "session",
-    ]);
-    let identity = identity_of(&out.json());
+    let identity = raise_need(&env, "cpw");
     env.finish("cpw");
     assert_eq!(
         env.answer(&[]),
@@ -1254,6 +1278,67 @@ fn copies_never_checked_keep_their_session_at_every_site_until_ensure_checks_the
     assert_eq!(env.ensure(&[]).code, 0);
     assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
     env.ok(&["session", "cleanup", "cpw"]);
+}
+
+/// `cpw`'s only open item is a need, which doesn't keep it at its terminal
+/// tick, and `cp` refuses its copies: the refusal keeps it, at every place,
+/// so the need isn't lost with it. Once a copy is accepted it is released.
+#[test]
+fn a_refused_copy_keeps_a_finished_child_whose_only_open_item_is_a_need() {
+    let env = Env::new();
+    env.init("cp");
+    env.init_args("cpw", &["--dispatched-by", "cp"]);
+    let sid = env.session_id("cpw");
+    // A link under this child's id whose body names another session: nothing
+    // vouches for the child, and no write replaces it.
+    let prefix = env.store_prefix();
+    let link = env
+        .sessions()
+        .join("cp/ctx/koto/child-links")
+        .join(&prefix)
+        .join("cpw")
+        .join(&sid);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::fs::write(
+        &link,
+        r#"{"v":1,"holder_session_id":"s-other","machine":"m","at":"2026-12-04T10:00:00.000Z"}"#,
+    )
+    .unwrap();
+
+    raise_need(&env, "cpw");
+    assert!(env.spooled("cpw").is_empty(), "refused, so not owed");
+    // It isn't stopped from recording.
+    let second = env.raise("cpw", "q2", "session:cp");
+    env.ok(&[
+        "decisions",
+        "moot",
+        "--in",
+        "cpw",
+        "--by",
+        "session",
+        "--reason",
+        "not needed",
+        "--",
+        "cpw",
+        did(&second),
+    ]);
+    let tick = env
+        .ok(&["next", "cpw", "--with-data", r#"{"go":"go"}"#])
+        .json();
+    assert_eq!(tick["retention"]["reason"], "owed_copy", "{tick}");
+    assert_eq!(tick["retention"]["copies_unchecked"], true, "{tick}");
+    assert!(env.sessions().join("cpw").exists());
+    assert_eq!(env.ensure(&[]).code, 1, "nothing vouches for it yet");
+    assert!(env.sessions().join("cpw/.copies-unchecked").exists());
+
+    std::fs::remove_file(&link).unwrap();
+    let out = env.ensure(&[]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(!env.sessions().join("cpw/.copies-unchecked").exists());
+    let doc = env
+        .ok(&["decisions", "copies", "--in", "cp", "--open", "--json"])
+        .json();
+    assert_eq!(doc["items"].as_array().unwrap().len(), 1, "{doc}");
 }
 
 /// The terminal tick delivers an owed copy itself, so one put that never

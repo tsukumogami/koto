@@ -580,6 +580,30 @@ fn drive_skip_child_to_fail(dir: &Path, name: &str) {
     );
 }
 
+/// Rewind `<parent>.<task>` back to `work` and register it again in the
+/// parent's log with the id it already has, the two things `retry_failed`'s
+/// in-place rewind does. The parent reads a child it has collected only once
+/// a new registration marks it uncollected, so a bare `koto rewind` of the
+/// child would leave the parent reading its collected record.
+fn rewind_in_place(dir: &Path, parent: &str, task: &str) {
+    use koto::session::SessionBackend;
+    let child = format!("{}.{}", parent, task);
+    let (ok, _, stderr) = run_koto(dir, &["rewind", &child]);
+    assert!(ok, "rewind {} failed: {}", child, stderr);
+    let backend = koto::session::local::LocalBackend::with_base_dir(sessions_base(dir));
+    let header = backend.read_header(&child).unwrap();
+    let (_, parent_events) = backend.read_events(parent).unwrap();
+    koto::cli::child_list::register_child(
+        &backend,
+        parent,
+        koto::cli::child_list::current_epoch(&parent_events),
+        &child,
+        task,
+        &header.session_id,
+    )
+    .unwrap();
+}
+
 /// Return the path of a child's state file under the sessions base.
 fn child_state_path(dir: &Path, name: &str) -> PathBuf {
     sessions_base(dir)
@@ -790,13 +814,12 @@ fn scenario_18_stale_skip_marker_respawns_as_real_child() {
         d_state_contents
     );
 
-    // 4. Retry A. A kept its session at the failure terminal and has
-    // already told the parent it failed, so deleting its directory would
+    // 4. Retry A. A kept its session at the failure terminal and the
+    // parent has collected its failure, so deleting its directory would
     // leave the parent reading that record rather than respawning A.
-    // Rewind it back to `work` instead, which is what `retry_failed`
-    // does to a failed child.
-    let (ok, _, stderr) = run_koto(tmp.path(), &["rewind", "parent.A"]);
-    assert!(ok, "rewind parent.A failed: {}", stderr);
+    // Rewind it back to `work` in place instead, which is what
+    // `retry_failed` does to a failed child.
+    rewind_in_place(tmp.path(), "parent", "A");
 
     // 5. Tick: A is live again, so its earlier failure no longer counts.
     run_koto(tmp.path(), &["next", "parent"]);
@@ -929,10 +952,9 @@ fn scenario_19_running_child_respawns_as_skip_marker_after_upstream_fails() {
     );
 
     // 4. Retroactively fail A: A kept its session at `done`, so rewind
-    // it to `work` and drive it to failed. (Deleting its directory no
-    // longer simulates this: A already told the parent it succeeded.)
-    let (ok, _, stderr) = run_koto(tmp.path(), &["rewind", "parent.A"]);
-    assert!(ok, "rewind parent.A failed: {}", stderr);
+    // it to `work` in place and drive it to failed. (Deleting its
+    // directory doesn't simulate this: the parent collected its success.)
+    rewind_in_place(tmp.path(), "parent", "A");
     drive_skip_child_to_fail(tmp.path(), "parent.A");
 
     // 5. Tick: B is Running on disk but its upstream A is now
@@ -1421,8 +1443,7 @@ fn scheduler_ran_appended_on_reclassification_tick() {
     // Retry A the way `retry_failed` does, by rewinding its kept
     // session, and drive it to done. The next tick finds D's skip marker
     // stale and respawns D as a real child: a reclassification tick.
-    let (ok, _, stderr) = run_koto(tmp.path(), &["rewind", "parent.A"]);
-    assert!(ok, "rewind parent.A failed: {}", stderr);
+    rewind_in_place(tmp.path(), "parent", "A");
     drive_skip_child_to_done(tmp.path(), "parent.A");
 
     let (_, json, _) = run_koto(tmp.path(), &["next", "parent"]);

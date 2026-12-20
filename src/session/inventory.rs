@@ -384,6 +384,7 @@ mod tests {
             from: "start".to_string(),
             to: "start".to_string(),
             rationale: None,
+            opens_epoch: None,
         };
         assert!(cancelled_last(&[event(1, cancel())]));
         assert!(!cancelled_last(&[event(1, cancel()), event(2, rewind())]));

@@ -25,6 +25,20 @@
 //!
 //! The pointer is written directly, never through the context store, so no
 //! manifest lists it and no push deletes it.
+//!
+//! A pointer names one session, the first anchor opened under that name, so
+//! it can't vouch for a child no anchor opened, one opened again under a
+//! name already used, or one whose own dispatcher is gone. A session that
+//! delivers a decision copy to a receiver whose pointer doesn't name it
+//! writes a delivery link there instead, one object for each child session
+//! id and with the pointer's own body shape:
+//!
+//! ```text
+//! <R-prefix>/<R>/ctx/koto/child-links/<C-prefix>/<C>/<C's session id>
+//! ```
+//!
+//! A link is create-only too. It vouches for copies and nothing else: no
+//! walk reads it, and it never says who dispatched the child.
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +49,12 @@ pub mod record;
 
 /// Where a dispatcher's children pointers sit, under its `ctx/`.
 pub const DISPATCHED_AREA: &str = "koto/dispatched";
+
+/// Where the delivery links of a receiving session's children sit, under
+/// its `ctx/`: `<child-prefix>/<child>/<child session id>`. The depth is as
+/// far as the hierarchy scan descends under `koto/`, so a link's key takes
+/// no further level.
+pub const CHILD_LINKS_AREA: &str = "koto/child-links";
 
 /// The pointer body's format version.
 pub const POINTER_VERSION: u32 = 1;
@@ -201,6 +221,16 @@ pub fn pointer_key(
     })
 }
 
+/// The key, relative to the receiving session's `ctx/`, of the delivery
+/// link for the child session `session_id` named `child` at `child_prefix`,
+/// built from checked parts only.
+pub fn child_link_key(child_prefix: &str, child: &str, session_id: &str) -> Option<String> {
+    (is_workspace_prefix(child_prefix)
+        && is_session_name(child)
+        && crate::decisions::store::is_target_id(session_id))
+    .then(|| format!("{CHILD_LINKS_AREA}/{child_prefix}/{child}/{session_id}"))
+}
+
 /// Why a pointer's key or body wasn't taken. Each is a fixed text.
 pub mod reasons {
     pub const KEY_SHAPE: &str = "the pointer key isn't <prefix>/<session>";
@@ -340,19 +370,6 @@ pub trait FleetBucket: Sync {
     /// left as it is.
     fn fleet_create(&self, key: &str, bytes: &[u8]) -> Result<bool, String>;
 
-    /// HEAD `key`: whether an object is there. `Err` for any answer that
-    /// settles neither, so a failed request never reads as absent.
-    fn fleet_head(&self, key: &str) -> Result<bool, String> {
-        Ok(self.fleet_get(key, 0)?.is_some())
-    }
-
-    /// [`FleetBucket::fleet_head`], waiting at most `wait` for the answer,
-    /// as [`FleetBucket::fleet_list_within`] does.
-    fn fleet_head_within(&self, key: &str, wait: std::time::Duration) -> Result<bool, String> {
-        let _ = wait;
-        self.fleet_head(key)
-    }
-
     /// [`FleetBucket::fleet_list`], waiting at most `wait` for the answer:
     /// past it the read fails and its request is left to end by itself.
     /// A store with no network (a test's) may ignore `wait`.
@@ -363,6 +380,20 @@ pub trait FleetBucket: Sync {
     ) -> Result<Vec<Listed>, String> {
         let _ = wait;
         self.fleet_list(prefix)
+    }
+
+    /// The names of the sessions under workspace prefix `prefix` that start
+    /// with `start`, each once, waiting at most `wait` for the answer, as
+    /// [`FleetBucket::fleet_list_within`] does. A name is given when any
+    /// object is under it, its state file or not.
+    fn fleet_names_within(
+        &self,
+        prefix: &str,
+        start: &str,
+        wait: std::time::Duration,
+    ) -> Result<Vec<String>, String> {
+        let listed = self.fleet_list_within(&format!("{prefix}/{start}"), wait)?;
+        Ok(names_under(prefix, listed.iter().map(|o| o.key.as_str())))
     }
 
     /// [`FleetBucket::fleet_get`], waiting at most `wait` for the answer,
@@ -376,6 +407,16 @@ pub trait FleetBucket: Sync {
         let _ = wait;
         self.fleet_get(key, max)
     }
+}
+
+/// The session names `keys` hold under workspace prefix `prefix`, each
+/// once: what sits between the prefix and the next `/`.
+pub(crate) fn names_under<'a>(prefix: &str, keys: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let names: std::collections::BTreeSet<String> = keys
+        .filter_map(|k| k.strip_prefix(prefix)?.strip_prefix('/')?.split_once('/'))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    names.into_iter().collect()
 }
 
 /// How a wait shows in a reason: whole seconds as `3 s`, else
@@ -459,7 +500,7 @@ pub fn local_store_prefix(local: &crate::session::local::LocalBackend) -> Option
 }
 
 /// The children pointer body for the anchor whose session id is `sid`.
-fn pointer_bytes(sid: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn pointer_bytes(sid: &str) -> Result<Vec<u8>, String> {
     let body = PointerBody {
         v: POINTER_VERSION,
         holder_session_id: sid.to_string(),

@@ -203,6 +203,7 @@ mod tests {
             from: "a".into(),
             to: "done".into(),
             rationale: None,
+            opens_epoch: None,
         });
         let rec = ev(EventPayload::RequestStoreResult {
             result: result.clone(),

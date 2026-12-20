@@ -609,6 +609,7 @@ mod tests {
                 from: "a".into(),
                 to: "b".into(),
                 rationale: None,
+                opens_epoch: None,
             },
             "2026-01-01T00:00:01Z",
         )
@@ -630,6 +631,7 @@ mod tests {
                 from: "b".into(),
                 to: "a".into(),
                 rationale: None,
+                opens_epoch: None,
             },
             "2026-01-01T00:00:02Z",
         )

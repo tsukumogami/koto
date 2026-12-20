@@ -604,13 +604,17 @@ fn send_prepared(
 ) {
     if let Some(p) = prepared {
         crash_at("after-publish");
-        if let Err(e) = super::children::send_after_lock(backend, &p) {
-            eprintln!(
+        match super::children::send_after_lock(backend, session, &p) {
+            Ok(super::children::Sent::Delivered(_)) => {}
+            Ok(super::children::Sent::Refused(why)) => {
+                super::children::warn_refused(session, p.target.key(), &why);
+            }
+            Err(e) => eprintln!(
                 "warning: decision {} is recorded, but its copy at {} isn't put yet ({e}); \
                  the next decision command in '{session}' retries it",
                 body.id,
                 p.target.key()
-            );
+            ),
         }
     }
 }

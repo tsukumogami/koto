@@ -1156,6 +1156,7 @@ mod tests {
                     from: "a".to_string(),
                     to: "z".to_string(),
                     rationale: None,
+                    opens_epoch: None,
                 },
             ),
             ev(

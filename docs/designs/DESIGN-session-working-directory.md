@@ -13,9 +13,10 @@ problem: |
   names is to start a new session, because the command that used to re-record
   the environment (`rebind --whole`) is gone.
 decision: |
-  Replace `koto session rebind` with two options on the existing `koto session
-  update`: `--execution-dir DIR` sets the working directory and
-  `--refresh-environment` re-records the command environment. Neither changes
+  Replace `koto session rebind`, kept as a deprecated alias, with two options
+  on the existing `koto session update`: `--execution-dir DIR` sets the working
+  directory and `--refresh-environment` re-records the command environment.
+  Neither changes
   identity, name or stored location. A session's bucket prefix is recorded at
   creation, and any session that lacks one has it recorded the first time it
   is updated, so no move ever changes it. The rebind fence (epoch, retired
@@ -265,17 +266,30 @@ lists live (non-terminal) children whose directory differs from the new one
 (`left`). With `--children` each is updated the same way, each with its own
 event, no cascade for terminal children. Children are found from the
 hierarchy read; once a parent's list of children by id exists
-(`docs/designs/DESIGN-parent-child-list.md`, koto#1034), that list is the source and the name-prefix walk goes.
+(`docs/designs/current/DESIGN-parent-child-list.md`, koto#1034), that list is the source and the name-prefix walk goes.
 
 ## Decision Outcome
 
 `koto session update NAME [--intent S] [--execution-dir DIR]
 [--refresh-environment] [--children]`, at least one change required.
-`koto session rebind` is removed in the same release (its forms are recorded by
-`old-forms` only if they have a caller; none known). The header drops the epoch
-and the retired list from new writes (older headers carrying them still parse:
-no field denies unknown fields) and records `origin.store.prefix` for every
-updated session. A directory change on the cloud backend writes the pointer.
+
+`koto session rebind NAME [--to DIR]` stays as a deprecated alias of `session
+update NAME --execution-dir DIR` and is removed in a later release. It was first
+removed outright; released callers turned out to run it, so it came back before
+any release went out without it. It runs the update's own code, so it has the
+same checks and writes, with none of the fence, epochs or context carry. What
+its callers read stays as it was: `DIR` defaulting to the current directory, the
+stdout object (`name`, `rebound`, `from`, `to`), the exit codes, its place in the
+help, and the event. It logs `execution_anchor_rebound {from, to}` rather than
+`execution_dir_changed`, one event per change, because callers find a session's
+directory by the latest `execution_anchor_rebound` and would otherwise keep
+using an earlier one. Readers take either event as the same change. Each run
+prints a deprecation line on stderr and is recorded by `koto old-forms`, which
+shows when nothing runs it any more.
+
+The header drops the epoch and the retired list from new writes (older headers
+carrying them still parse: no field denies unknown fields) and records
+`origin.store.prefix` for every updated session. A directory change on the cloud backend writes the pointer.
 The context carry (`carry_context_after_rebind`, koto#524's machinery) is
 deleted since no home moves.
 
@@ -293,8 +307,8 @@ same verb (Decision 5), which closes the need in koto#971.
 
 ## Solution Architecture
 
-- `src/cli/mod.rs`: `SessionCommand::Update` gains the flags; `Rebind` is
-  removed; `rebind_guard` goes with it (it existed only for the unrecorded
+- `src/cli/mod.rs`: `SessionCommand::Update` gains the flags; `Rebind` becomes
+  an alias that calls the same handler; `rebind_guard` goes with it (it existed only for the unrecorded
   prefix, which is now recorded first).
 - `src/cli/session.rs`: `handle_update` becomes the one writer: validate the
   directory (exists, is a directory, canonical), refuse during a background
@@ -322,7 +336,7 @@ same verb (Decision 5), which closes the need in koto#971.
    `command_environment_note`. One PR.
 3. The pointer and its read, the tests of scenario 3. One PR.
 4. `--children` and the `left` list. One PR (shares code with the child list in
-   `docs/designs/DESIGN-parent-child-list.md`; order after it if it lands first).
+   `docs/designs/current/DESIGN-parent-child-list.md`; order after it if it lands first).
 
 Each is a behaviour change in koto's engine paths; none changes a template.
 
@@ -353,14 +367,15 @@ concern other code and stay open).
 
 Negative: a stale process in an old directory is no longer refused by the
 directory (replace's seal covers it); `koto session rebind` callers (docs,
-`execution_anchor_*` error messages, skills) must change to the new verb; sessions
-never updated keep the old derivation code alive; the pointer adds one object
-per move.
+`execution_anchor_*` error messages, skills) must change to the new verb before
+the alias goes, and until then a log can hold two event types for one kind of
+change; sessions never updated keep the old derivation code alive; the pointer
+adds one object per move.
 
 Mitigations: the error messages that name `rebind` are rewritten in the same
-PR; `koto old-forms` isn't needed since there is no kept form.
+PR; `koto old-forms` records each run of the alias.
 
-Overlap noted: the parent's child list (`docs/designs/DESIGN-parent-child-list.md`, koto#702, #705) and the
+Overlap noted: the parent's child list (`docs/designs/current/DESIGN-parent-child-list.md`, koto#702, #705) and the
 authority lane's pending work touch `init_child` and `session cleanup`; the
 pointer's removal on cleanup belongs with whoever changes cleanup first.
 Nothing here edits koto#889's scope.
@@ -371,8 +386,9 @@ Reproduced: the fence refusals including the refused move-back; the
 unchanged bucket after a move for a session with a recorded prefix; scenario 2
 for such a session; `session_unlocated` on a second host and the `--workspace`
 results. Verified by reading only: legacy header handling, tick lock use by
-rebind, the fate of whole-move leftovers. Inferred: that no caller outside this
-workspace uses `rebind`; that an exclusive tick lock can be taken for update
+rebind, the fate of whole-move leftovers. Inferred, and since found wrong: that
+nothing released still ran `rebind` (see the alias in Decision Outcome).
+Inferred: that an exclusive tick lock can be taken for update
 (the exclusive form was removed in #1032 and must be restored in a narrow
 form); that the first-update backfill reaches legacy sessions in practice. The
 legacy case (stripped prefix) and the pointer were not run, since the pointer

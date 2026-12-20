@@ -124,9 +124,7 @@ pub fn handle_start(
     inputs: Option<&str>,
     coordinator_of_record: Option<&str>,
 ) -> Result<()> {
-    use crate::engine::types::{
-        generate_session_id, now_iso8601, Event, EventPayload, StateFileHeader,
-    };
+    use crate::engine::types::{now_iso8601, Event, EventPayload, StateFileHeader};
 
     // -- Companion-flag contract (Decision 1) --
     //
@@ -334,7 +332,8 @@ pub fn handle_start(
         template_source_file: None,
         origin: None,
         execution_dir: None,
-        session_id: generate_session_id(),
+        // Set from the child's registration, just before it is created.
+        session_id: String::new(),
         intent: None,
         template_name,
         needs_agent: if needs_agent { Some(true) } else { None },
@@ -394,6 +393,23 @@ pub fn handle_start(
         payload: init_payload,
         idempotency_hash: None,
     }];
+
+    // The child registers in its parent's log, under the parent's lock,
+    // before it exists, and is not created when that write fails
+    // (DESIGN-parent-child-list.md). The registration's id is the header's.
+    let session_id =
+        crate::cli::child_list::register_unbatched(backend, validated_parent.as_str(), name)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "the child was not created: registering it in parent '{}''s log failed: {}",
+                    validated_parent,
+                    e
+                )
+            })?;
+    let header = StateFileHeader {
+        session_id,
+        ..header
+    };
 
     backend
         .create(name)
@@ -537,9 +553,50 @@ pub fn record_intent(backend: &dyn SessionBackend, name: &str, intent: &str) -> 
     Ok(())
 }
 
+/// The command a session update runs as. Both run [`handle_update`]; they
+/// differ in the name their refusals carry and the event a directory change
+/// is logged as.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateVerb {
+    /// `koto session update`, which logs `execution_dir_changed`.
+    #[default]
+    Update,
+    /// The deprecated `koto session rebind`, which logs
+    /// `execution_anchor_rebound`, as it always has: its callers read a
+    /// session's directory back from the latest of those events, so a
+    /// change logged as the new event would leave them with the old
+    /// directory.
+    Rebind,
+}
+
+impl UpdateVerb {
+    /// The command's name, as `command` in its refusals.
+    pub fn command(self) -> &'static str {
+        match self {
+            UpdateVerb::Update => "session update",
+            UpdateVerb::Rebind => "session rebind",
+        }
+    }
+
+    /// The event that records a change of directory from `from` to `to`.
+    fn dir_event(
+        self,
+        from: Option<std::path::PathBuf>,
+        to: std::path::PathBuf,
+    ) -> crate::engine::types::EventPayload {
+        use crate::engine::types::EventPayload;
+        match self {
+            UpdateVerb::Update => EventPayload::ExecutionDirChanged { from, to },
+            UpdateVerb::Rebind => EventPayload::ExecutionAnchorRebound { from, to },
+        }
+    }
+}
+
 /// What one `koto session update` changes. At least one field is set.
 #[derive(Debug, Default)]
 pub struct UpdateRequest<'a> {
+    /// The command this runs as.
+    pub verb: UpdateVerb,
     /// `--intent`: the workflow's intent description.
     pub intent: Option<&'a str>,
     /// `--execution-dir`: the directory every tick runs its gates and
@@ -638,7 +695,7 @@ pub fn handle_update(
     if target.is_some() {
         let carried: &[String] = if request.children { &behind } else { &[] };
         for session in std::iter::once(name).chain(carried.iter().map(String::as_str)) {
-            refuse_if_background_run(backend, session);
+            refuse_if_background_run(backend, session, request.verb);
         }
     }
     // A tick holds `tick.lock` shared for its whole run; taking it exclusive
@@ -646,17 +703,17 @@ pub fn handle_update(
     // the old directory or environment and half in the new one.
     #[cfg(unix)]
     let _tick = (target.is_some() || request.refresh_environment)
-        .then(|| hold_tick_lock_exclusive(backend, name))
+        .then(|| hold_tick_lock_exclusive(backend, name, request.verb))
         .flatten();
 
     if let Some(target) = target {
-        let mut change = change_execution_dir(backend, name, &target)?;
+        let mut change = change_execution_dir(backend, name, &target, request.verb)?;
         if request.children {
             let mut carried = Vec::new();
             for child in &behind {
                 #[cfg(unix)]
-                let _child_tick = hold_tick_lock_exclusive(backend, child);
-                let mut one = change_execution_dir(backend, child, &target)?;
+                let _child_tick = hold_tick_lock_exclusive(backend, child, request.verb);
+                let mut one = change_execution_dir(backend, child, &target, request.verb)?;
                 one["name"] = serde_json::json!(child);
                 carried.push(one);
             }
@@ -675,18 +732,18 @@ pub fn handle_update(
 }
 
 /// Set session `name`'s working directory to `target` and return
-/// `{"from", "to", "changed"}`. Setting the directory it already has writes
-/// nothing. On the cloud backend a session that records no home prefix has
-/// it recorded first, and the home pointer under `target`'s prefix is
-/// written whether or not the directory changed now, so running the update
-/// again finishes one whose pointer write failed.
+/// `{"from", "to", "changed"}`, logging the change as `verb`'s event. Setting
+/// the directory it already has writes nothing. On the cloud backend a
+/// session that records no home prefix has it recorded first, and the home
+/// pointer under `target`'s prefix is written whether or not the directory
+/// changed now, so running the update again finishes one whose pointer write
+/// failed.
 fn change_execution_dir(
     backend: &Backend,
     name: &str,
     target: &std::path::Path,
+    verb: UpdateVerb,
 ) -> Result<serde_json::Value> {
-    use crate::engine::types::{now_iso8601, EventPayload};
-
     let from = backend.read_header(name)?.execution_dir;
     let changed = from.as_deref() != Some(target);
     if changed {
@@ -696,11 +753,8 @@ fn change_execution_dir(
         // Event first, header second: a crash between the two leaves a
         // visible record of the change rather than a silent one, and
         // running the update again finishes it.
-        let payload = EventPayload::ExecutionDirChanged {
-            from: from.clone(),
-            to: target.to_path_buf(),
-        };
-        backend.append_event(name, &payload, &now_iso8601())?;
+        let payload = verb.dir_event(from.clone(), target.to_path_buf());
+        backend.append_event(name, &payload, &crate::engine::types::now_iso8601())?;
         backend.rewrite_header(name, &|mut h| {
             h.execution_dir = Some(target.to_path_buf());
             h
@@ -740,7 +794,7 @@ fn children_behind(backend: &Backend, name: &str, target: &std::path::Path) -> R
 /// Refuse a directory change of `name` while a `background: true` run of
 /// it is in flight, exit 2, with nothing written.
 #[cfg(unix)]
-fn refuse_if_background_run(backend: &Backend, name: &str) {
+fn refuse_if_background_run(backend: &Backend, name: &str, verb: UpdateVerb) {
     if let Some(run_id) = crate::engine::background::run_in_flight(&backend.session_dir(name)) {
         super::exit_with_error_code(
             serde_json::json!({
@@ -749,7 +803,7 @@ fn refuse_if_background_run(backend: &Backend, name: &str) {
                     "message": crate::engine::background::in_flight_refusal(name, &run_id),
                     "run_id": run_id,
                 },
-                "command": "session update",
+                "command": verb.command(),
             }),
             super::EXIT_CALLER_ERROR,
         );
@@ -945,7 +999,11 @@ fn record_home_pointer(
 /// directory, or a lock that can't be opened, takes no lock, as a tick
 /// does in the same case.
 #[cfg(unix)]
-fn hold_tick_lock_exclusive(backend: &Backend, name: &str) -> Option<std::fs::File> {
+fn hold_tick_lock_exclusive(
+    backend: &Backend,
+    name: &str,
+    verb: UpdateVerb,
+) -> Option<std::fs::File> {
     let dir = backend.session_dir(name);
     let file = crate::session::tick_lock::open(&dir).ok().flatten()?;
     let wait = super::tick_lock_wait();
@@ -957,18 +1015,44 @@ fn hold_tick_lock_exclusive(backend: &Backend, name: &str) -> Option<std::fs::Fi
                     "code": "concurrent_access",
                     "message": format!(
                         "session '{}' has a tick in progress, which still held {} after {} ms; \
-                         nothing was written. Run the update again once it finishes",
+                         nothing was written. Run the command again once it finishes",
                         name,
                         dir.join(crate::session::TICK_LOCK_FILE).display(),
                         wait.as_millis(),
                     ),
                 },
-                "command": "session update",
+                "command": verb.command(),
             }),
             1,
         ),
         Err(_) => None,
     }
+}
+
+/// `koto session rebind NAME [--to DIR]`, the deprecated alias of `koto
+/// session update NAME --execution-dir DIR`, `to` defaulting to the current
+/// directory. It runs [`handle_update`], so every check and write is the
+/// update's; only the event ([`UpdateVerb::Rebind`]) and the object it
+/// returns are the old command's own: `{"name", "rebound", "from", "to"}`,
+/// `rebound` false when the session already had the directory.
+pub fn handle_rebind(backend: &Backend, name: &str, to: Option<&str>) -> Result<serde_json::Value> {
+    let out = handle_update(
+        backend,
+        name,
+        &UpdateRequest {
+            verb: UpdateVerb::Rebind,
+            // A relative path resolves against the current directory.
+            execution_dir: Some(to.unwrap_or(".")),
+            ..Default::default()
+        },
+    )?;
+    let change = &out["execution_dir"];
+    Ok(serde_json::json!({
+        "name": out["name"],
+        "rebound": change["changed"],
+        "from": change["from"],
+        "to": change["to"],
+    }))
 }
 
 /// `koto session link <session> --dispatched-by <name>`: record a
@@ -2134,12 +2218,10 @@ pub(crate) fn holds_way_out(
     if !orphans.holds.is_empty() {
         first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
     }
-    if !orphans.copies.orphaned.is_empty() {
-        first.push(
-            "Take each removed child's item over with koto decisions inherit or close it with \
-             koto decisions dismiss first"
-                .to_string(),
-        );
+    if let Some((inherit, dismiss)) = orphans.copies.settle_commands(name) {
+        first.push(format!(
+            "Take each removed child's item over with {inherit} or close it with {dismiss} first"
+        ));
     }
     if let Some(command) = orphans.copies.owed.command() {
         first.push(format!("Deliver the copies it owes with {command} first"));
@@ -2666,11 +2748,30 @@ pub fn handle_cleanup(backend: &dyn SessionBackend, name: &str) -> Result<()> {
             let _ = super::stop_session_pool_work(backend, name, &events);
         }
     }
+    // A finished child its parent hasn't collected yet is collected now,
+    // while its log can still be read (DESIGN-parent-child-list.md,
+    // Decision 4). When the parent can't be written the removal goes ahead,
+    // and the uncollected record is what tells the parent's gate the child
+    // finished and its result was lost.
+    #[cfg(unix)]
+    let lost_record = if had_session
+        && crate::session::pin::guard_removal(backend, name)
+            .refusal(name)
+            .is_none()
+    {
+        collect_before_cleanup(backend, name)
+    } else {
+        false
+    };
     // Through the pin guard: a pinned session is refused with exit 2 and
     // nothing removed, naming the pin and saying to unpin first.
-    if let crate::session::pin::Removal::Kept(guard) =
-        crate::session::pin::remove_guarded(backend, name)?
-    {
+    let removal = crate::session::pin::remove_guarded(backend, name);
+    #[cfg(unix)]
+    if lost_record && !matches!(removal, Ok(crate::session::pin::Removal::Removed)) {
+        // The child is still there, so its parent can collect it.
+        forget_uncollected_record(backend, name);
+    }
+    if let crate::session::pin::Removal::Kept(guard) = removal? {
         let refusal = guard
             .refusal(name)
             .expect("a guard that keeps has a refusal");
@@ -2684,6 +2785,57 @@ pub fn handle_cleanup(backend: &dyn SessionBackend, name: &str) -> Result<()> {
         super::forget_finished_record(backend, name);
     }
     Ok(())
+}
+
+/// Run the parent's collection of `name` before cleanup removes it. Returns
+/// true when the child is finished and uncollected and its parent couldn't
+/// be written: then a warning naming the parent is on stderr and the
+/// uncollected record is written (or a second warning says it couldn't be).
+#[cfg(unix)]
+fn collect_before_cleanup(backend: &dyn SessionBackend, name: &str) -> bool {
+    use crate::cli::child_list::{collect_before_removal, RemovalCollection};
+    use crate::session::uncollected;
+    let RemovalCollection::Lost {
+        parent,
+        child,
+        reason,
+    } = collect_before_removal(backend, name)
+    else {
+        return false;
+    };
+    eprintln!(
+        "warning: {name} finished but its parent {parent} couldn't record its result, \
+         so the result is not collected; the parent will report it as lost: {reason}"
+    );
+    let session_dir = backend.session_dir(name);
+    let Some(base) = crate::session::finished::base_of(&session_dir) else {
+        return false;
+    };
+    let record = uncollected::UncollectedRecord {
+        v: uncollected::RECORD_VERSION,
+        name: name.to_string(),
+        session_id: child.session_id,
+        parent,
+        task_name: child.task_name,
+        removed_at: crate::engine::types::now_iso8601(),
+    };
+    if let Err(e) = uncollected::write(base, &record) {
+        eprintln!("warning: could not write the uncollected record for {name}: {e:#}");
+        return false;
+    }
+    true
+}
+
+/// Delete the uncollected record under `name`, after a removal that didn't
+/// happen.
+#[cfg(unix)]
+fn forget_uncollected_record(backend: &dyn SessionBackend, name: &str) {
+    let session_dir = backend.session_dir(name);
+    if let Some(base) = crate::session::finished::base_of(&session_dir) {
+        if let Err(e) = crate::session::uncollected::remove(base, name) {
+            eprintln!("warning: could not remove the uncollected record for {name}: {e:#}");
+        }
+    }
 }
 
 /// Resolve a session version conflict by keeping either the local or

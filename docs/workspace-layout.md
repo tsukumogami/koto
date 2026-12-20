@@ -158,7 +158,8 @@ would with the pointer deleted.
 `<session dir>/.copies-unchecked` is an empty file, mode 0600, that
 `koto session ensure` leaves in a session holding decisions until it has
 checked that each one's copy is in its receiving session or spooled under
-`~/.koto/fleet/owed-copies/`. A run that stopped early leaves it, `koto
+`~/.koto/fleet/owed-copies/`. A copy the receiving session refuses leaves it
+too, whichever command sent it. A run that stopped early leaves it, `koto
 session needed` keeps the path for it, and the next run that finishes
 removes it. If no session up the chain can be reached by then, no run
 removes it, and the path stays until a person forces the removal. The
@@ -166,6 +167,15 @@ same goes for a path that also holds another store's session: `ensure`
 refuses it (exit 3) and leaves the mark in this store's sessions that
 hold decisions. Don't delete it by hand: without it the path can be
 removed while a settled decision has no copy.
+
+`<session dir>/ctx/koto/child-links/<prefix>/<child>/<session id>` is a
+delivery link: koto's record that this session accepts decision copies from
+that child session, for a child its children pointer
+(`ctx/koto/dispatched/<prefix>/<child>`) doesn't name. The body is the
+pointer's, `{"v":1,"holder_session_id","machine","at"}`, written once and
+never replaced. Under the cloud backend it is written to the bucket. Don't
+delete one by hand: the copies it vouches for stop counting, and the session
+can then be removed with their questions open.
 
 `sessions/.migration-conflicts/` is session state too, not a cache: it
 holds sessions the layout migration could not place because their name
@@ -418,8 +428,8 @@ and reader rules, the settings and how to remove the journal by hand.
 One JSON line for each run of a command form that still works but is due
 to be removed once nothing runs it (`koto init --continues --supersede`
 with its `--carry` and `--expect-state`, `koto session import`,
-`koto session link --adopted-by`, `koto session anchor correct` and
-`koto session chain`). A line names the forms, the time, the koto
+`koto session link --adopted-by`, `koto session anchor correct`,
+`koto session chain` and `koto session rebind`). A line names the forms, the time, the koto
 version, the directory, and what ran koto: the parent process's command
 line, a guess at whether that was a script, an agent or a person, and
 `KOTO_ANCHOR` when set. `koto old-forms` reads it back; the

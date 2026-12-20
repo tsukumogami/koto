@@ -1108,9 +1108,9 @@ impl LineageTree {
 /// reaches this: the call stays as the safety net it always was, for a
 /// child the tick's edge test could not see. A session can have children
 /// when its template declares a `materialize_children` hook, which is how
-/// koto recognises a coordinator, or when its own log holds a
-/// `ChildCompleted` from a child created with `koto init --parent`. A leaf
-/// session, which is most terminal ticks, never lists sessions.
+/// koto recognises a coordinator, when its own log records a child, or when
+/// a session's parent link names it ([`may_have_children`]). A leaf session,
+/// which is most terminal ticks, never lists sessions.
 pub(crate) fn sweep_if_parent(
     backend: &dyn SessionBackend,
     context_store: &dyn crate::session::context::ContextStore,
@@ -1394,14 +1394,22 @@ fn pinned_children_outside_lineage(
         .collect()
 }
 
-/// The sessions in `root`'s store, outside `walked`, whose parent link
-/// names a session in `walked`: by name, and by the header id it recorded
-/// when both sides have one, so a session that took a parent's name later
-/// claims none of the old one's children. One read of a small file per
+/// The sessions in `root`'s store, outside `walked`, that are a child of a
+/// session in `walked` by their parent link. One read of a small file per
 /// session, in this host's copy; a session whose link is missing or
 /// unreadable names nothing. The store is the directory holding `root`'s
 /// own: every entry in it is taken as a session, and one that isn't holds
 /// no link.
+///
+/// A session is a child of walked session `w` when its link names `w` as
+/// [`crate::session::parent_link::ParentLink::names`] judges it against
+/// `w`'s header: by name, by the parent id the child recorded when both
+/// sides have one, and otherwise by the child not predating `w`. So a
+/// session that took a parent's name later claims none of the old one's
+/// children. When `w` registers its children (it is on the child list),
+/// the session must also be one of `w`'s registrations, in any epoch, by
+/// its name and header id: a session that took a registered child's name
+/// under another id isn't `w`'s child, whatever its link says.
 fn children_linked_to(
     backend: &dyn SessionBackend,
     root: &str,
@@ -1413,22 +1421,91 @@ fn children_linked_to(
     let Ok(entries) = std::fs::read_dir(&base) else {
         return Vec::new();
     };
+    let mut parents: HashMap<&str, Option<WalkedParent>> = HashMap::new();
     entries
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| !walked.contains(n.as_str()))
         .filter(|n| {
-            crate::session::parent_link::read_at(&base.join(n)).is_some_and(|link| {
-                walked.contains(link.session.as_str()) && {
-                    let id = backend
-                        .read_header(&link.session)
-                        .map(|h| h.session_id)
-                        .unwrap_or_default();
-                    link.names(&link.session, &id)
-                }
-            })
+            let Some(link) = crate::session::parent_link::read_at(&base.join(n)) else {
+                return false;
+            };
+            let Some(&w) = walked.get(link.session.as_str()) else {
+                return false;
+            };
+            let parent = parents
+                .entry(w)
+                .or_insert_with(|| WalkedParent::read(backend, w));
+            let child = backend.read_header(n).ok();
+            match parent {
+                Some(p) => p.claims(&link, n, child.as_ref()),
+                // A parent whose header can't be read is judged by name.
+                None => true,
+            }
         })
         .collect()
+}
+
+/// What [`children_linked_to`] reads of a walked session, once.
+struct WalkedParent {
+    name: String,
+    session_id: String,
+    created_at: String,
+    /// Every `(name, session id)` it registered, in any epoch, when it is on
+    /// the child list; `None` when it isn't.
+    registered: Option<HashSet<(String, String)>>,
+}
+
+impl WalkedParent {
+    /// `name`'s header and registrations, or `None` when its header can't
+    /// be read. A log that can't be read past the header leaves it off the
+    /// child list, judged by the name-and-id rule alone.
+    fn read(backend: &dyn SessionBackend, name: &str) -> Option<Self> {
+        let (header, events) = match backend.read_events(name) {
+            Ok((h, ev)) => (h, Some(ev)),
+            Err(_) => (backend.read_header(name).ok()?, None),
+        };
+        let registered = events
+            .filter(|ev| super::child_list::uses_child_list(ev))
+            .map(|ev| {
+                ev.into_iter()
+                    .filter_map(|e| match e.payload {
+                        EventPayload::ChildRegistered(r) => Some((r.name, r.session_id)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+        Some(Self {
+            name: name.to_string(),
+            session_id: header.session_id,
+            created_at: header.created_at,
+            registered,
+        })
+    }
+
+    /// Whether the session `child_name`, holding `link` and whose header is
+    /// `child` (`None` when unreadable), is this parent's child.
+    fn claims(
+        &self,
+        link: &crate::session::parent_link::ParentLink,
+        child_name: &str,
+        child: Option<&StateFileHeader>,
+    ) -> bool {
+        let side = crate::session::parent_link::ParentSide {
+            name: &self.name,
+            session_id: &self.session_id,
+            created_at: &self.created_at,
+        };
+        if !link.names(side, child.and_then(|h| h.parent_session_id.as_deref())) {
+            return false;
+        }
+        match &self.registered {
+            None => true,
+            Some(registered) => child.is_some_and(|h| {
+                registered.contains(&(child_name.to_string(), h.session_id.clone()))
+            }),
+        }
+    }
 }
 
 /// The `kept_children` entry for a child the sweep keeps because it raised
@@ -1480,7 +1557,7 @@ fn question_kept_child(backend: &dyn SessionBackend, child: &str) -> Option<Kept
             let detail = format!(
                 "kept: it {}; it is kept until {}",
                 held.text(),
-                held.until()
+                held.until(child)
             );
             (RetentionReason::for_copies(&held), detail)
         }
@@ -1611,12 +1688,15 @@ pub(crate) fn kept_children(
 }
 
 /// Whether `name` can have koto children: its template declares a batch
-/// hook, which is how koto recognises a coordinator, or its own log holds a
-/// `ChildCompleted` from a child created with `koto init --parent`. A leaf
-/// session, which is most terminal ticks, never walks the store's lineage.
-/// A leaf the tick keeps still reads every session's parent link, one small
-/// file per session in this host's store, for a pinned child that names it
-/// ([`kept_children`]).
+/// hook, which is how koto recognises a coordinator; its own log records a
+/// child (a registration, the child-list marker, or a `ChildCompleted` the
+/// parent collected); or a session in this host's store holds a parent link
+/// naming it, which is how a child created with `koto init --parent` that no
+/// log records yet is found. A child writes nothing to its parent's log, so
+/// the link is the only sign of such a child. The link read is one small
+/// file per session, the read a leaf the tick keeps already makes for a
+/// pinned child that names it ([`kept_children`]); a session with neither
+/// sign and no linked child never walks the store's lineage.
 fn may_have_children(
     backend: &dyn SessionBackend,
     name: &str,
@@ -1627,10 +1707,16 @@ fn may_have_children(
         .values()
         .any(|s| s.materialize_children.is_some())
         || backend.read_events(name).is_ok_and(|(_, events)| {
-            events
-                .iter()
-                .any(|e| matches!(e.payload, EventPayload::ChildCompleted { .. }))
+            events.iter().any(|e| {
+                matches!(
+                    e.payload,
+                    EventPayload::ChildCompleted { .. }
+                        | EventPayload::ChildRegistered(_)
+                        | EventPayload::ChildListBegun(_)
+                )
+            })
         })
+        || !children_linked_to(backend, name, &std::iter::once(name).collect()).is_empty()
 }
 
 /// True when `id` is bound to a request leg that is still open, so its
@@ -2000,12 +2086,180 @@ mod tests {
                     final_state: "done".to_string(),
                     result: None,
                     failure_reason: None,
+                    session_id: None,
                 },
                 "2026-01-01T00:00:01Z",
             )
             .unwrap();
         sweep_if_parent(&backend, &backend.inner, "leaf", &leaf_template());
         assert_eq!(backend.lists.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // ----- children_linked_to: a link is judged against the parent -----
+
+    /// A session with header id `id`, created at `created_at`, whose header
+    /// names `parent` (by name and `parent_id`) when given.
+    fn linked_session(
+        backend: &crate::session::local::LocalBackend,
+        name: &str,
+        id: &str,
+        created_at: &str,
+        parent: Option<(&str, Option<&str>)>,
+    ) {
+        let mut h = header(name);
+        h.session_id = id.to_string();
+        h.created_at = created_at.to_string();
+        if let Some((p, pid)) = parent {
+            h.parent_workflow = Some(p.to_string());
+            h.parent_session_id = pid.map(str::to_string);
+        }
+        backend.init_state_file(name, h, vec![]).unwrap();
+    }
+
+    /// Write `child`'s parent link naming `parent`, as `koto init --parent`
+    /// writes it, with the parent id `parent_id` and time `at`.
+    fn write_link(
+        backend: &crate::session::local::LocalBackend,
+        child: &str,
+        parent: &str,
+        parent_id: Option<&str>,
+        at: &str,
+    ) {
+        let link = crate::session::parent_link::ParentLink {
+            v: crate::session::parent_link::RECORD_VERSION,
+            session: parent.to_string(),
+            session_id: parent_id.map(str::to_string),
+            at: at.to_string(),
+        };
+        let dir = backend.session_dir(child).join("ctx").join("koto");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("parent"), serde_json::to_vec(&link).unwrap()).unwrap();
+    }
+
+    fn linked_to(backend: &crate::session::local::LocalBackend, parent: &str) -> Vec<String> {
+        let mut names = children_linked_to(backend, parent, &std::iter::once(parent).collect());
+        names.sort();
+        names
+    }
+
+    fn register(
+        backend: &crate::session::local::LocalBackend,
+        parent: &str,
+        child: &str,
+        id: &str,
+        epoch: u64,
+    ) {
+        backend
+            .append_event(
+                parent,
+                &EventPayload::ChildRegistered(crate::engine::types::ChildRegistered {
+                    session_id: id.to_string(),
+                    name: child.to_string(),
+                    task_name: child.rsplit('.').next().unwrap().to_string(),
+                    epoch,
+                }),
+                "2026-01-01T00:00:01Z",
+            )
+            .unwrap();
+    }
+
+    /// koto#951: a link written with no parent id, naming a parent that was
+    /// cleaned up, doesn't make the child the child of an unrelated session
+    /// that took the name later. With the link's id set to the new
+    /// session's header id, it does.
+    #[test]
+    fn a_link_without_an_id_names_no_later_session_of_that_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = crate::session::local::LocalBackend::with_base_dir(tmp.path().to_path_buf());
+        // The child, created under an earlier X that is gone now; its link
+        // and header recorded no parent id.
+        linked_session(
+            &backend,
+            "C",
+            "id-c",
+            "2026-01-01T00:00:00.000Z",
+            Some(("X", None)),
+        );
+        write_link(&backend, "C", "X", None, "2026-01-01T00:00:00.000Z");
+        // The unrelated X that took the name a day later, off the child list.
+        linked_session(&backend, "X", "id-x2", "2026-01-02T00:00:00.000Z", None);
+        assert!(linked_to(&backend, "X").is_empty());
+        assert!(!may_have_children(&backend, "X", &leaf_template()));
+
+        // The child's header recorded the old X's id: not the new X's child
+        // either, whatever the times say.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = crate::session::local::LocalBackend::with_base_dir(tmp.path().to_path_buf());
+        linked_session(
+            &backend,
+            "C",
+            "id-c",
+            "2026-01-03T00:00:00.000Z",
+            Some(("X", Some("id-x1"))),
+        );
+        write_link(&backend, "C", "X", None, "2026-01-03T00:00:00.000Z");
+        linked_session(&backend, "X", "id-x2", "2026-01-02T00:00:00.000Z", None);
+        assert!(linked_to(&backend, "X").is_empty());
+
+        // The same child with the link's id matching the new X's header is
+        // its child.
+        write_link(
+            &backend,
+            "C",
+            "X",
+            Some("id-x2"),
+            "2026-01-01T00:00:00.000Z",
+        );
+        assert_eq!(linked_to(&backend, "X"), vec!["C"]);
+        assert!(may_have_children(&backend, "X", &leaf_template()));
+    }
+
+    /// A parent on the child list claims only its registrations, in any
+    /// epoch, by name and header id: a session that took a registered
+    /// child's name under another id isn't its child, whatever its link
+    /// says, and an earlier epoch's registered child still is.
+    #[test]
+    fn a_registering_parent_claims_only_its_registered_children() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = crate::session::local::LocalBackend::with_base_dir(tmp.path().to_path_buf());
+        let at = "2026-01-01T00:00:00.000Z";
+        linked_session(&backend, "p", "id-p", at, None);
+        // Epoch 0's child, then a rewind and epoch 1's child at `-2`.
+        register(&backend, "p", "p.a", "id-a", 0);
+        backend
+            .append_event(
+                "p",
+                &EventPayload::Rewound {
+                    from: "plan".to_string(),
+                    to: "plan".to_string(),
+                    rationale: None,
+                    opens_epoch: None,
+                },
+                "2026-01-01T00:00:02Z",
+            )
+            .unwrap();
+        register(&backend, "p", "p.a-2", "id-a2", 1);
+        // The registered `p.b` is gone and another session took its name,
+        // with a link that names p by its id.
+        register(&backend, "p", "p.b", "id-b", 1);
+        for (name, id) in [("p.a", "id-a"), ("p.a-2", "id-a2"), ("p.b", "id-other")] {
+            linked_session(&backend, name, id, at, Some(("p", Some("id-p"))));
+            write_link(&backend, name, "p", Some("id-p"), at);
+        }
+        // An unregistered session whose link names p.
+        linked_session(&backend, "q", "id-q", at, Some(("p", Some("id-p"))));
+        write_link(&backend, "q", "p", Some("id-p"), at);
+        assert_eq!(linked_to(&backend, "p"), vec!["p.a", "p.a-2"]);
+
+        // A parent off the child list keeps the name-and-id rule alone.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = crate::session::local::LocalBackend::with_base_dir(tmp.path().to_path_buf());
+        linked_session(&backend, "p", "id-p", at, None);
+        for (name, pid) in [("p.a", "id-p"), ("q", "id-p"), ("r", "id-old")] {
+            linked_session(&backend, name, name, at, Some(("p", Some(pid))));
+            write_link(&backend, name, "p", Some(pid), at);
+        }
+        assert_eq!(linked_to(&backend, "p"), vec!["p.a", "q"]);
     }
 
     /// The sweep tries a copy a child owes once more before it judges the

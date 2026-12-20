@@ -845,8 +845,8 @@ impl CloudBackend {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{
-        cloud_backend_at, cloud_backend_under, seed_session, serve, serve_failing_heads, Endpoint,
-        PREFIX,
+        cloud_backend_at, cloud_backend_under, seed_session, serve, serve_failing_listings,
+        Endpoint, PREFIX,
     };
     use super::*;
     use crate::decisions::children::orphaned::tests::plant_copy;
@@ -951,15 +951,19 @@ mod tests {
         objects
     }
 
-    fn heads(endpoint: &Endpoint) -> usize {
+    /// How many times a child was looked up: the listings under the
+    /// workspace prefix the copies record for it.
+    fn lookups(endpoint: &Endpoint) -> usize {
+        let under = format!("{PRED_WS}/");
         let requests = endpoint.requests();
-        requests.iter().filter(|r| r.method == "HEAD").count()
+        requests
+            .iter()
+            .filter(|r| r.listing.as_ref().is_some_and(|p| p.starts_with(&under)))
+            .count()
     }
 
     /// Copies only the bucket holds keep the session at the removal check,
-    /// each child looked up once in a pass, and again in the next. The test
-    /// endpoint answers every HEAD 200, so each child's state is then read,
-    /// and found missing.
+    /// each child looked up once in a pass, and again in the next.
     #[test]
     fn a_removal_check_keeps_a_session_for_the_copies_the_bucket_holds() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -972,18 +976,15 @@ mod tests {
             assert!(verdict.copies.unreadable.is_empty(), "{verdict:?}");
             assert_eq!(verdict.copies.identities(), vec!["s-dec/000000000001"]);
         }
-        assert_eq!(heads(&endpoint), 1);
+        assert_eq!(lookups(&endpoint), 1);
         let held = backend.orphaned_at_removal("v1").unwrap();
         assert_eq!(held.identities(), vec!["s-dec/000000000001"]);
-        assert_eq!(heads(&endpoint), 1);
+        assert_eq!(lookups(&endpoint), 1);
 
         backend.begin_relation_pass();
         assert!(backend.relation_walk("v1", &clock, false).copies.keeps());
-        assert_eq!(heads(&endpoint), 2);
-        assert!(endpoint
-            .requests()
-            .iter()
-            .all(|r| r.method == "GET" || r.method == "HEAD"));
+        assert_eq!(lookups(&endpoint), 2);
+        assert!(endpoint.requests().iter().all(|r| r.method == "GET"));
     }
 
     /// What a session owes is this host's to know: the removal check keeps
@@ -1001,7 +1002,7 @@ mod tests {
             assert!(verdict.copies.owed.unchecked, "{verdict:?}");
         }
         assert!(backend.orphaned_at_removal("v1").unwrap().owed.unchecked);
-        assert_eq!(heads(&endpoint), 0);
+        assert_eq!(lookups(&endpoint), 0);
     }
 
     /// A child whose state the bucket holds under its recorded prefix still
@@ -1019,16 +1020,17 @@ mod tests {
         let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
         let verdict = backend.relation_walk("v1", &Clock::configured(), false);
         assert!(!verdict.keeps(), "{verdict:?}");
-        assert_eq!(heads(&endpoint), 1);
+        assert_eq!(lookups(&endpoint), 1);
     }
 
-    /// A HEAD the bucket fails (not a 404) tells nothing about the child, so
+    /// A lookup the bucket fails tells nothing about the child, so
     /// the session stays, at the judgment, right before a delete and at an
     /// explicit removal.
     #[test]
     fn a_removal_check_keeps_a_session_when_its_child_cant_be_looked_up() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let endpoint = serve_failing_heads(copies_in_the_bucket(&["child"]));
+        let endpoint =
+            serve_failing_listings(copies_in_the_bucket(&["child"]), &format!("{PRED_WS}/"));
         let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
         let clock = Clock::configured();
         let unknown = |held: &HeldCopies| {
@@ -1045,18 +1047,18 @@ mod tests {
             unknown(&verdict.copies);
         }
         unknown(&backend.orphaned_at_removal("v1").unwrap());
-        assert!(heads(&endpoint) >= 1);
+        assert!(lookups(&endpoint) >= 1);
     }
 
     /// A session without copies is asked about no child.
     #[test]
-    fn a_removal_check_sends_no_head_without_copies() {
+    fn a_removal_check_looks_up_no_child_without_copies() {
         let tmp = tempfile::TempDir::new().unwrap();
         let endpoint = serve(vec![(format!("/{PREFIX}/v1/ctx/koto/x"), b"{}".to_vec())]);
         let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
         let verdict = backend.relation_walk("v1", &Clock::configured(), false);
         assert!(!verdict.copies.keeps(), "{verdict:?}");
-        assert_eq!(heads(&endpoint), 0);
+        assert_eq!(lookups(&endpoint), 0);
     }
 
     #[test]

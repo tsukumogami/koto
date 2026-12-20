@@ -24,6 +24,16 @@
 //! copy is re-aimed at the session responsible when it is retried, with the
 //! same bytes and the same key.
 //!
+//! The receiving session accepts a copy only from a child session it has a
+//! record of ([`read::membership`]): the children pointer the child's anchor
+//! wrote as it opened, or a *delivery link*. [`admit`] writes the link,
+//! create-only, under the session routing has just found, when the pointer
+//! doesn't name the child's current session: it was redirected here, no
+//! anchor holds it, or its anchor was reopened. A copy is delivered only
+//! once the receiving session accepts it. One it refuses leaves the child
+//! marked unchecked ([`unchecked`]) rather than its spool in place, which
+//! would refuse every later record.
+//!
 //! The child keeps two records of its own beside its state file, outside
 //! `ctx/`, so no context-store write reaches them: its owner chain
 //! ([`owner_chain`]), rewritten at each copy write, and its first-copy time,
@@ -46,15 +56,19 @@ use super::body::DecisionBody;
 use super::route::{self, Place, Responsible, RouteError, StoreReads, TreeReads};
 use super::store::{is_target_id, key_path, Area};
 use super::{is_decision_id, DecisionError, DECISIONS_AREA};
-use crate::session::fleet::{is_session_name, is_workspace_prefix, FleetBucket, PointerBody};
+use crate::session::fleet::{
+    child_link_key, is_session_name, is_workspace_prefix, pointer_bytes, FleetBucket, PointerBody,
+};
 use crate::session::local::LocalBackend;
 use crate::session::{Backend, SessionBackend};
 
 pub mod orphaned;
 pub mod owed;
 pub mod read;
+pub(crate) mod settlers;
 pub mod spool;
 pub(crate) mod unchecked;
+pub(crate) mod whereabouts;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -610,22 +624,13 @@ pub(crate) fn reception(backend: &Backend, session: &str) -> Result<Reception, S
         Responsible::Reached(p) => p,
         Responsible::Unreached { climbed } => return Ok(Reception::Unreached { climbed }),
     };
-    let holder_of = |place: &Place, sid: String| -> Result<Holder, String> {
-        let prefix = hex_prefix(backend, place)
-            .ok_or_else(|| format!("'{}' has no workspace prefix", place.name))?;
-        Ok(Holder {
-            prefix,
-            name: place.name.clone(),
-            session_id: sid,
-        })
-    };
-    let position = holder_of(&position, seen.session_id.clone())?;
+    let position = holder_of(backend, &position, seen.session_id.clone())?;
     let mut owner_chain = Vec::new();
     for place in route::chain_up(&reads, &receiver)? {
         let Some(s) = reads.read(&place)? else {
             break;
         };
-        owner_chain.push(holder_of(&place, s.session_id)?);
+        owner_chain.push(holder_of(backend, &place, s.session_id)?);
     }
     Ok(Reception::Receiving(Receiving {
         receiver,
@@ -634,16 +639,216 @@ pub(crate) fn reception(backend: &Backend, session: &str) -> Result<Reception, S
     }))
 }
 
-/// The receiving session for `session`'s spooled copies, asked again
-/// before a retry: the session responsible for it
-/// ([`route::responsible_for`]). `None` when none is reachable or a read
-/// failed, so the spooled target is kept.
-pub(crate) fn reaim_receiver(backend: &Backend, session: &str) -> Option<Place> {
+/// The session at `place`, whose session id is `sid`, as a holder.
+fn holder_of(backend: &Backend, place: &Place, sid: String) -> Result<Holder, String> {
+    let prefix = hex_prefix(backend, place)
+        .ok_or_else(|| format!("'{}' has no workspace prefix", place.name))?;
+    Ok(Holder {
+        prefix,
+        name: place.name.clone(),
+        session_id: sid,
+    })
+}
+
+/// Where a session's copies go as routing has just resolved it: the only
+/// session a delivery link may be written under, and the only holder one
+/// may be written for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Aim {
+    pub receiver: Place,
+    /// The session's own position, when it has one to send from.
+    pub position: Option<Holder>,
+}
+
+/// The aim of `session`'s spooled copies, asked again before a retry: the
+/// session responsible for it ([`route::responsible_for`]). `None` when
+/// none is reachable, so the spooled target is kept; `Err` when a read
+/// failed, so nothing is known about where they go.
+pub(crate) fn aim(backend: &Backend, session: &str) -> Result<Option<Aim>, String> {
     let reads = StoreReads::new(backend);
-    match route::responsible_for(&reads, &reads.local_place(session)) {
-        Ok(Responsible::Reached(p)) => Some(p),
-        _ => None,
+    let me = reads.local_place(session);
+    let (responsible, position) = match route::position_of(&reads, &me) {
+        Ok((place, seen)) => (
+            route::responsible_from(&reads, &me, &place, &seen)?,
+            Some(holder_of(backend, &place, seen.session_id.clone())?),
+        ),
+        Err(RouteError::Unreadable(e)) => return Err(e),
+        Err(RouteError::Unknown) => (route::responsible_for(&reads, &me)?, None),
+        Err(_) => return Ok(None),
+    };
+    Ok(match responsible {
+        Responsible::Reached(receiver) => Some(Aim { receiver, position }),
+        Responsible::Unreached { .. } => None,
+    })
+}
+
+// ===== Delivery =====
+
+/// What a receiving session says of a copy's holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// It vouches for the holder, by the record named.
+    Accepted(read::Voucher),
+    /// It doesn't, and no link may be written that would make it: why.
+    Refused(String),
+}
+
+/// Ask `receiver` whether it vouches for `holder`, by the reader's own rule
+/// ([`read::membership`]), writing the holder's delivery link when nothing
+/// does and the link is the sender's to write: only when `aim` names both
+/// this receiver and this holder, so a target or a holder that came from a
+/// file is checked and never linked. `Err` when a read or the link's write
+/// failed, so nothing was decided and the copy is still owed.
+pub(crate) fn admit(
+    backend: &Backend,
+    aim: Option<&Aim>,
+    receiver: &Place,
+    holder: &Holder,
+) -> Result<Admission, String> {
+    let source = read::source_at(backend, receiver)?;
+    let (prefix, name, sid) = (&holder.prefix, &holder.name, &holder.session_id);
+    let ask = || {
+        read::membership(
+            &source.get_pointer(prefix, name),
+            || source.get_link(prefix, name, sid),
+            sid,
+        )
+    };
+    let mut refusal = match ask() {
+        Ok(by) => return Ok(Admission::Accepted(by)),
+        Err(refusal) => refusal,
+    };
+    let own = aim.is_some_and(|a| &a.receiver == receiver && a.position.as_ref() == Some(holder));
+    if let Some(key) = child_link_key(prefix, name, sid).filter(|_| own) {
+        match create(backend, receiver, &key, &pointer_bytes(sid)?)? {
+            Created::Yes => return Ok(Admission::Accepted(read::Voucher::Link)),
+            // The link is there after all: another command wrote it since
+            // the rule was asked, or the read of it failed then. Ask again.
+            Created::Held(_) => match ask() {
+                Ok(by) => return Ok(Admission::Accepted(by)),
+                Err(again) => refusal = again,
+            },
+        }
     }
+    match refusal {
+        Refusal::Unread(why) => Err(why),
+        Refusal::Unlinked(why) | Refusal::Unreadable(why) => Ok(Admission::Refused(why)),
+        Refusal::Invalid(why) => Ok(Admission::Refused(why.to_string())),
+    }
+}
+
+/// The two writes a delivery makes: straight to the store ([`Direct`]), or
+/// through a stand-in that counts or refuses them. `koto session ensure`
+/// passes one that refuses once its deadline has passed.
+pub(crate) trait Deliver {
+    fn admit(
+        &mut self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String>;
+    fn put(&mut self, target: &Target, bytes: &[u8]) -> Result<Put, String>;
+}
+
+/// [`Deliver`] over the backend itself.
+pub(crate) struct Direct<'b>(pub &'b Backend);
+
+impl Deliver for Direct<'_> {
+    fn admit(
+        &mut self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        admit(self.0, aim, receiver, holder)
+    }
+
+    fn put(&mut self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+        put_copy(self.0, target, bytes, None)
+    }
+}
+
+/// How a send that didn't fail ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// The copy is in place and the receiving session accepts it.
+    Delivered(Put),
+    /// The receiving session doesn't accept it: why. Sending the same bytes
+    /// again can't change that.
+    Refused(String),
+}
+
+/// One run of sends, asking each receiving session about each holder once.
+struct Sender<'d> {
+    by: &'d mut dyn Deliver,
+    asked: Vec<((Place, Holder), Result<Admission, String>)>,
+}
+
+impl<'d> Sender<'d> {
+    fn new(by: &'d mut dyn Deliver) -> Sender<'d> {
+        Sender {
+            by,
+            asked: Vec::new(),
+        }
+    }
+
+    /// Put `bytes` at `target` and say whether the receiving session
+    /// accepts them, by the reader's whole check. Bytes that fail the check
+    /// themselves aren't put. A copy nothing vouches for is put all the
+    /// same, so it shows as unlinked where a person looks for it. `Err` when
+    /// a read or a write failed: the copy is still owed.
+    fn send(&mut self, aim: Option<&Aim>, target: &Target, bytes: &[u8]) -> Result<Sent, String> {
+        let parsed = CopyKey::parse(target.key())
+            .map_err(Refusal::Invalid)
+            .and_then(|key| read::parse_copy(&key, bytes));
+        let holder = match parsed {
+            Ok(parsed) => parsed.holder,
+            Err(Refusal::Invalid(why)) => return Ok(Sent::Refused(why.to_string())),
+            Err(Refusal::Unlinked(why) | Refusal::Unread(why) | Refusal::Unreadable(why)) => {
+                return Ok(Sent::Refused(why))
+            }
+        };
+        let about = (target.receiver().clone(), holder);
+        let admission = match self.asked.iter().find(|(asked, _)| *asked == about) {
+            Some((_, answer)) => answer.clone(),
+            None => {
+                let answer = self.by.admit(aim, &about.0, &about.1);
+                self.asked.push((about, answer.clone()));
+                answer
+            }
+        }?;
+        let put = self.by.put(target, bytes)?;
+        Ok(match admission {
+            Admission::Accepted(_) => Sent::Delivered(put),
+            Admission::Refused(why) => Sent::Refused(why),
+        })
+    }
+}
+
+/// Record that the copy of `decider`'s record `record` was refused: the
+/// session's unchecked mark first, then its spool removed. A spool would
+/// refuse every later record in the session while it stayed, and sending it
+/// again changes nothing; the mark keeps the session until `koto session
+/// ensure` finds each copy accepted. Run under the session's lock, so no
+/// run of `ensure` clears the mark in between. `Err`, with the spool left,
+/// when the mark can't be made.
+fn refuse_copy(
+    local: &LocalBackend,
+    session: &str,
+    decider: &str,
+    record: &str,
+) -> Result<(), String> {
+    unchecked::mark(local, session)?;
+    spool::remove(local, decider, record);
+    Ok(())
+}
+
+/// The warning for a copy that was sent and refused.
+pub(crate) fn warn_refused(session: &str, key: &str, why: &str) {
+    eprintln!(
+        "warning: the decision copy at {key} from '{session}' isn't accepted by the session it \
+         was sent to ({why}); '{session}' is kept until `koto session ensure` finds it accepted"
+    );
 }
 
 // ===== The child's own records =====
@@ -718,8 +923,25 @@ pub(crate) struct Prepared {
     pub target: Target,
     pub bytes: Vec<u8>,
     pub decider_session_id: String,
+    /// The child's own position, as routing resolved it with the target.
+    position: Holder,
     owner_chain: Vec<Holder>,
     first_copy_at: String,
+}
+
+impl Prepared {
+    /// Where this copy goes, resolved by the command that built it.
+    fn aim(&self) -> Aim {
+        Aim {
+            receiver: self.target.receiver().clone(),
+            position: Some(self.position.clone()),
+        }
+    }
+
+    /// The record the copy is of, as its spool names it.
+    fn record(&self) -> &str {
+        self.target.key().rsplit('/').next().unwrap_or_default()
+    }
 }
 
 fn local_of(backend: &Backend) -> &LocalBackend {
@@ -914,6 +1136,7 @@ pub(crate) fn prepare(
         target,
         bytes,
         decider_session_id,
+        position: receiving.position.clone(),
         owner_chain: receiving.owner_chain.clone(),
         first_copy_at: first,
     })
@@ -948,34 +1171,17 @@ pub(crate) fn spool_prepared(
     })
 }
 
-/// Put a spooled copy once the session's lock is released, and remove its
-/// spool once it is put. A put that fails leaves the spool, so the copy is
-/// owed.
-pub(crate) fn send_after_lock(backend: &Backend, prepared: &Prepared) -> Result<Put, String> {
-    send_after_lock_with(backend, prepared, &mut |t, b| put_copy(backend, t, b, None))
-}
-
-/// The put of a copy: [`put_copy`] with no fence, or a stand-in that counts
-/// or refuses puts. `koto session ensure` passes one that refuses once its
-/// deadline has passed.
-pub(crate) type PutWith<'a> = dyn FnMut(&Target, &[u8]) -> Result<Put, String> + 'a;
-
-/// [`send_after_lock`] through `put`.
-pub(crate) fn send_after_lock_with(
+/// Send a spooled copy of `session`'s once its lock is released
+/// ([`send_all_after_lock_with`], for one copy).
+pub(crate) fn send_after_lock(
     backend: &Backend,
+    session: &str,
     prepared: &Prepared,
-    put: &mut PutWith<'_>,
-) -> Result<Put, String> {
-    let put = put(&prepared.target, &prepared.bytes)?;
-    let record = prepared
-        .target
-        .key()
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    spool::remove(local_of(backend), &prepared.decider_session_id, &record);
-    Ok(put)
+) -> Result<Sent, String> {
+    let one = std::slice::from_ref(prepared);
+    send_all_after_lock_with(backend, session, one, &mut Direct(backend))
+        .pop()
+        .unwrap_or_else(|| Err("nothing was sent".to_string()))
 }
 
 /// Spool every copy in `prepared`, all built for `session`'s records under
@@ -1012,28 +1218,61 @@ pub(crate) fn spool_all_prepared(
     out
 }
 
-/// [`send_after_lock_with`] for every copy in `prepared`, all spooled for
-/// one session: each put in turn and its spool removed, with the spool
-/// directory synced once at the end. One result per copy, in order.
+/// Send every copy in `prepared`, all spooled for `session`, once its lock
+/// is released: each put in turn and its spool removed, with the spool
+/// directory synced once at the end. One result per copy, in order. A copy
+/// whose send fails keeps its spool, so it is owed; a refused one is
+/// recorded as such ([`refuse_copy`]) under the lock, taken again for it,
+/// and stays owed when that can't be done.
 pub(crate) fn send_all_after_lock_with(
     backend: &Backend,
+    session: &str,
     prepared: &[Prepared],
-    put: &mut PutWith<'_>,
-) -> Vec<Result<Put, String>> {
+    by: &mut dyn Deliver,
+) -> Vec<Result<Sent, String>> {
     let local = local_of(backend);
+    let mut sender = Sender::new(by);
     let mut removed = false;
-    let out = prepared
+    let mut out: Vec<Result<Sent, String>> = prepared
         .iter()
         .map(|p| {
-            let done = put(&p.target, &p.bytes)?;
-            let record = p.target.key().rsplit('/').next().unwrap_or_default();
-            removed |= spool::remove_unsynced(local, &p.decider_session_id, record);
-            Ok(done)
+            let sent = sender.send(Some(&p.aim()), &p.target, &p.bytes)?;
+            if matches!(sent, Sent::Delivered(_)) {
+                removed |= spool::remove_unsynced(local, &p.decider_session_id, p.record());
+            }
+            Ok(sent)
         })
         .collect();
     if removed {
         if let Some(p) = prepared.first() {
             spool::sync_dir(local, &p.decider_session_id);
+        }
+    }
+    if out.iter().any(|r| matches!(r, Ok(Sent::Refused(_)))) {
+        let recorded = super::store::under_session_lock(backend, session, || {
+            for (p, sent) in prepared.iter().zip(out.iter_mut()) {
+                let Ok(Sent::Refused(why)) = &*sent else {
+                    continue;
+                };
+                let sid = &p.decider_session_id;
+                // Gone when another command retried it since: that command
+                // recorded how it went.
+                let spooled = spool::path(local, sid, p.record()).exists();
+                if !spooled {
+                    continue;
+                }
+                if let Err(e) = refuse_copy(local, session, sid, p.record()) {
+                    *sent = Err(format!("{why}; {e}"));
+                }
+            }
+            Ok(Ok(()))
+        });
+        if let Err(e) = recorded {
+            for sent in out.iter_mut() {
+                if let Ok(Sent::Refused(why)) = &*sent {
+                    *sent = Err(format!("{why}; {}", e.message));
+                }
+            }
         }
     }
     out
@@ -1065,30 +1304,48 @@ fn record_matches(local: &LocalBackend, session: &str, bundle: &Bundle) -> bool 
 /// a later record committed with other bytes: that spool came from a
 /// failed attempt, and the record now at the id was written with its own
 /// copy. A spool that can't be read stays owed rather than being deleted,
-/// so nothing is put from, or silently dropped with, a tampered file.
-/// Returns what is still
-/// owed: for each, the key and why it is.
+/// so nothing is put from, or silently dropped with, a tampered file. A
+/// copy the receiving session refuses is recorded ([`refuse_copy`]), said on
+/// stderr, and no longer owed. Returns what is still owed: for each, the key
+/// and why it is.
 pub(crate) fn retry_spooled(
     backend: &Backend,
     session: &str,
     decider_session_id: &str,
 ) -> Vec<(String, String)> {
-    retry_spooled_with(backend, session, decider_session_id, &mut |t, b| {
-        put_copy(backend, t, b, None)
-    })
+    let retried = retry_spooled_with(backend, session, decider_session_id, &mut Direct(backend));
+    for (key, why) in &retried.refused {
+        warn_refused(session, key, why);
+    }
+    retried.owed
 }
 
-/// [`retry_spooled`] through `put`, the routine `koto session ensure`
+/// What a retry left undelivered: for each copy, its key and why.
+#[derive(Debug, Default)]
+pub(crate) struct Retried {
+    /// Still spooled: the next retry sends them again.
+    pub owed: Vec<(String, String)>,
+    /// Refused by the receiving session: the session is marked unchecked
+    /// and their spools are gone.
+    pub refused: Vec<(String, String)>,
+}
+
+/// [`retry_spooled`] through `by`, the routine `koto session ensure`
 /// retries a session's owed copies with: the same discard, re-aim and
-/// removal, with its own put.
+/// removal, with its own writes and its own report.
 pub(crate) fn retry_spooled_with(
     backend: &Backend,
     session: &str,
     decider_session_id: &str,
-    put: &mut PutWith<'_>,
-) -> Vec<(String, String)> {
+    by: &mut dyn Deliver,
+) -> Retried {
     let local = local_of(backend);
-    let mut owed = Vec::new();
+    let Retried {
+        mut owed,
+        mut refused,
+    } = Retried::default();
+    let mut sender = Sender::new(by);
+    let mut resolved: Option<Result<Option<Aim>, String>> = None;
     for record in spool::list(local, decider_session_id) {
         let spooled = match spool::read(local, decider_session_id, &record) {
             Ok(s) => s,
@@ -1110,19 +1367,39 @@ pub(crate) fn retry_spooled_with(
                 continue;
             }
         }
-        let target = match reaim_receiver(backend, session) {
-            Some(now) if &now != spooled.target.receiver() => spooled
+        let aim = match resolved.get_or_insert_with(|| aim(backend, session)) {
+            Ok(aim) => aim.as_ref(),
+            Err(e) => {
+                owed.push((
+                    spooled.target.key().to_string(),
+                    format!("the session responsible for it can't be read: {e}"),
+                ));
+                continue;
+            }
+        };
+        let target = match aim.map(|a| &a.receiver) {
+            Some(now) if now != spooled.target.receiver() => spooled
                 .target
-                .reaimed(now)
+                .reaimed(now.clone())
                 .unwrap_or(spooled.target.clone()),
             _ => spooled.target.clone(),
         };
-        match put(&target, &spooled.bytes) {
-            Ok(_) => spool::remove(local, decider_session_id, &record),
-            Err(e) => owed.push((target.key().to_string(), e)),
+        let key = target.key().to_string();
+        match sender.send(aim, &target, &spooled.bytes) {
+            Ok(Sent::Delivered(_)) => spool::remove(local, decider_session_id, &record),
+            // Nothing can build a carried copy again from this session's own
+            // records, so its spool is the only one left: it stays owed.
+            Ok(Sent::Refused(why)) if target.kind() == Kind::Envelope => owed.push((key, why)),
+            Ok(Sent::Refused(why)) => {
+                match refuse_copy(local, session, decider_session_id, &record) {
+                    Ok(()) => refused.push((key, why)),
+                    Err(e) => owed.push((key, format!("{why}; {e}"))),
+                }
+            }
+            Err(e) => owed.push((key, e)),
         }
     }
-    owed
+    Retried { owed, refused }
 }
 
 /// Retry once what `session` owes, right before a removal by rule decides

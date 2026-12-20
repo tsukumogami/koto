@@ -29,6 +29,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session prune` | Runner and operator — removing finished sessions in bulk |
 | `koto session recover` | Operator — lists sessions the old-layout migration set aside; reports only |
 | `koto session update` | Runner — recording intent, changing the session's directory after a checkout moves, or re-recording its command environment |
+| `koto session rebind` | Nobody new — a deprecated alias of `koto session update --execution-dir` |
 | `koto session link` | Runner — the dispatched session's own driver, after a dispatch with no request leg; or an owner adopting an anchor with `--adopted-by` (an old form) |
 | `koto session anchor open/observe/correct/close` | Hooks and operators — an agent session's start hook, its watcher, a launcher fixing a wrong dispatcher, and a workspace's reap command |
 | `koto session mode set/launch/lease/activity/get` | Agents and workspace commands — whether a session counts as interactive now and why; a launcher, a window or a person recording the mode and presence it reads |
@@ -89,7 +90,7 @@ Initializes a new workflow. Provide the definition one of two ways:
 | `<name>` | Yes | Workflow name. Must match `^[a-zA-Z0-9][a-zA-Z0-9._-]*$`. Dots, underscores, and hyphens are allowed after the first character. |
 | `--template <path>` | One of `--template` / `--from-stdin` | Path to the template `.md` source file. Compiled automatically on first use. |
 | `--from-stdin` | One of `--template` / `--from-stdin` | Read the workflow definition from stdin, strict-compile it into the session directory, and start the session. **Mutually exclusive** with `--template`. **Rejects** `--allow-legacy-gates` (the inline path is strict-only). Does not support `--parent`. |
-| `--parent <parent-name>` | No | Link this workflow as a child of an existing parent workflow. Fails if the parent doesn't exist. Not available with `--from-stdin`. |
+| `--parent <parent-name>` | No | Link this workflow as a child of an existing parent workflow. Fails if the parent doesn't exist. Not available with `--from-stdin`. koto first registers the child in the parent's log, under the parent's lock and with the new session's id, and only then creates the child; when that write fails (the parent is busy past a short wait, or can't be written) the command fails, says the child was not created, and creates nothing. The child is registered as a child outside any batch, so it never takes a batch task's slot. `koto session start --parent` registers the same way. |
 | `--var KEY=VALUE` | No | Set a template variable. Repeatable. Required variables must be supplied; unknown keys are rejected. VALUE is checked against an allowlist (see Notes). |
 | `--execution-dir <path>` | No | Bind the session's execution anchor to this directory instead of the one `koto init` ran in. Canonicalized at init time; a path that doesn't resolve is an error. |
 | `--vars-file <file>` | No | Read variables from a JSON list of `["KEY", "VALUE"]` string pairs (regular file, not a symlink, at most 64 KiB). A repeated key is refused as `duplicate_var`. Variables are validated before the name is looked up. Can't be combined with `--var`; a bad file is `invalid_vars_file`. |
@@ -194,11 +195,14 @@ existing batch aggregate:
 |---|---|
 | `results_in` | `true` once every non-skipped child's result is available to read. |
 | `converge_blocked` | `true` while the batch is terminal-complete but at least one non-skipped child's result is still missing. This is the converge-specific block — distinct from "children still running". |
-| `outstanding` | Array naming the children still missing a result, by their fan-out identity (`<parent>.<task>`). Empty once `results_in` is `true`. |
+| `outstanding` | Array naming the children still missing a result, by the names the parent registered them under: `<parent>.<task>`, or `<parent>.<task>-<N>` when that name was held or after a rewind. Empty once `results_in` is `true`. |
 
 The `children-complete` blocking condition is in the `temporal` (retry-later)
 category: re-tick `koto next <parent>` after the named `outstanding` children
-finish. A `skipped` child never appears in `outstanding` — it carries a
+finish. A child's terminal tick writes only its own log; the parent collects each
+finished child's result on its own advance, so it is that re-tick that lands it.
+A child entry may add `child_missing`, `result_lost` or `unreadable`; see
+error-handling.md, "A missing, lost or unreadable batch child". A `skipped` child never appears in `outstanding` — it carries a
 synthesized skipped-status default result and does not hold the gate.
 
 **Cleared: results inline, no child log opened.** When the last result lands,
@@ -297,16 +301,16 @@ koto rewind <name>
 
 Rolls back the workflow to the previous state by appending a `Rewound` event. Non-destructive — the event log is preserved.
 
-**Batch parent behavior:** When rewinding past a state with a `materialize_children` hook, the rewind relocates all spawned children to a superseded branch. Children are renamed from `<parent>.<task>` to `<parent>~N.<task>` (where N is the epoch counter), freeing the names for a fresh batch submission. Superseded children remain fully queryable via standard commands (`koto status <parent>~N.<task>`, `koto workflows --children <parent>~N`).
+**Batch parent behavior:** A rewind renames no child. Out of a state with `materialize_children` it opens a new epoch; out of any other state the epoch, its children and their collected results stay current. In a new epoch, the earlier epoch's children stay at their names (`<parent>.<task>`), registered in the epoch they ran in, and the next batch submission spawns each task's new child at the first free name (`<parent>.<task>-2`, then `-3` after a second rewind). The gate and `koto workflows --children <parent>` read only the current epoch's children; `koto workflows --children <parent> --epoch <N>` lists an earlier epoch's.
 
 **Success output:**
 ```json
-{"name": "my-workflow", "state": "previous_state_name", "superseded_branch": "my-workflow~1", "children_relocated": 3}
+{"name": "my-workflow", "state": "previous_state_name", "children": [], "epoch": 1}
 ```
 
-The `superseded_branch` and `children_relocated` fields appear only when a batch rewind occurs. For non-batch rewinds they are null/0.
+`epoch` is the workflow's epoch after the rewind: the number of its rewinds that left a state with `materialize_children`, so 0 for a workflow with no batch. `children` lists the sessions linked to the workflow, an earlier epoch's included, since nothing moved them.
 
-**After batch rewind:** `koto status <parent>` includes a `superseded_branches` array listing all prior branch names. Use `koto workflows --children <parent>~N` to inspect children from any prior attempt.
+**Older rewinds:** an older koto renamed a batch parent's children to `<parent>~N.<task>` and reported `superseded_branch` and `children_relocated`. `koto status <parent>` still lists any such branches under `superseded_branches`, and `koto workflows --children <parent>~N` still reads them.
 
 **Error cases:**
 - Exit 1: already at the initial state (cannot rewind further)
@@ -316,7 +320,7 @@ The `superseded_branch` and `children_relocated` fields appear only when a batch
 ## koto workflows
 
 ```
-koto workflows [--roots] [--children <name>] [--orphaned]
+koto workflows [--roots] [--children <name> [--epoch <N>]] [--orphaned]
 ```
 
 Lists active workflows in the current directory as a JSON array.
@@ -325,6 +329,7 @@ Lists active workflows in the current directory as a JSON array.
 |---|---|
 | `--roots` | Show only workflows with no parent (top-level workflows) |
 | `--children <name>` | Show only children of the named parent workflow |
+| `--epoch <N>` | With `--children`, list the children the parent registered in epoch `N` (0 before its first rewind out of a batching state) instead of the current epoch. Refused for a parent that registers no children |
 | `--orphaned` | Show only workflows whose parent no longer exists |
 
 Flags are mutually exclusive. When none are provided, all workflows are listed.
@@ -929,7 +934,7 @@ Each records one entry, written by a session (`--by person:...` is refused; `--a
 - **moot** closes the question as no longer needing an answer, under the same writer rule. `--superseded-by` names the question replacing it.
 - **settle-on-intent** closes the question on the owner's relayed words, and counts only when written by the root of the question's tree. A verified person answer given later replaces it.
 
-A session that superseded another (`koto init <new> --continues <old> --supersede`, directly or through a chain of supersedes) takes over its place: it, and every session dispatched below it, is in every tree `<old>` was in, with or without a dispatched-by link of its own; it may write what `<old>` could from its place on the chain; and the successor of a root is the root. Only a confirmed supersede counts: a plain `--continues`, or a continues link the predecessor's fence doesn't name, gives no standing, and a predecessor that can't be read gives none either. So when a lane is replaced, carry its workers' questions to the new lane with `--to session:<new>`. Once carried, a question lists at `<new>` (`koto decisions open --at <new>`) with its original raiser and raise time, and no longer at the fenced `<old>`.
+A session that superseded another (`koto init <new> --continues <old> --supersede`, directly or through a chain of supersedes) takes over its place: it, and every session dispatched below it, is in every tree `<old>` was in, with or without a dispatched-by link of its own; it may write what `<old>` could from its place on the chain; and the successor of a root is the root. Only a confirmed supersede counts: a plain `--continues`, or a continues link the predecessor's fence doesn't name, gives no standing, and a predecessor that can't be read gives none either. So when a lane is replaced, carry its workers' questions to the new lane with `--to session:<new>`. When the successor runs under a new anchor and the old anchor was taken over with it (every run the old anchor held was handed to the same successor, or has ended, or the anchor reads closed), the successor and its anchor also stand for the old anchor: they may answer, pass up and carry a question waiting on `anchor:<old>` where it is, and a carry they write counts as one from the old anchor would. koto stamps such an entry `stood_for: anchor:<old>`, and it keeps counting after a later hand-over or a live run opened under the old anchor, but not once the superseded run is removed: the question then reads open again. Once carried, a question lists at `<new>` (`koto decisions open --at <new>`) with its original raiser and raise time, and no longer at the fenced `<old>`.
 
 Writer rules are checked when the question is read, not when the entry is written: an entry from a writer outside them is written, shown as an anomaly (`writer_not_allowed`) in the fleet read and in `koto decisions history`, and leaves the question open. Under the cloud backend the writer may be on another machine than the raiser; koto finds the raiser below the writer's chain and reads only that question's records and its holders, never the whole store. Success prints `{v, session, id, status, question, counts, decision}`, with `anomaly` when the entry won't count. Refusals write nothing, print one JSON line, and exit 2.
 
@@ -1034,9 +1039,11 @@ Under the cloud backend the bucket's copy is deleted first and this host's copy 
 
 A session holding something an open question depends on is refused before anything is stopped or written: exit 2, code `holds_question`, with `questions` listing each `{"question": "<session id>/<decision id>", "held": "raised" | "answer" | "pass_up" | "person_answer"}` (it raised the open question, holds the answer in effect for it, holds a pass-up that counts and that its current addressee rests on, or holds a person's answer that reads `verified` on this host) and `force_command`. A `person_answer` entry adds `answer`, the answer's `<session id>/<decision id>`, and holds whether or not the question is still open or its raiser still exists: the answer is the precedent that keeps the person from being asked again, so only `--force` removes it. Open, counted and in effect are the decisions rules (`counted` and `governs` on `koto decisions show`), judged as the cleanup runs. These hold nothing, so a plain cleanup removes the session: a question its raiser withdrew or settled; an answer reading `counted` false; an answer that counts but doesn't govern, as when a person's verified answer outranks a session's (the person-answer holder is refused with `held: "person_answer"`, the outranked holder is released); a session's answer, or a person's answer reading remote, whose raiser is gone; a pass-up reading `counted` false; and a pass-up of a closed question. When the session's own decisions, or the question one of its answers or pass-ups points at, can't be read, it is refused the same way with `decisions_unreadable` naming what couldn't be read, since koto can't tell what removing it would orphan. Answer, reverse or pass the question first. `--force` removes it anyway and adds `orphaned_questions` (the same list) to the output, with a stderr warning per question: removing the answer in effect hands the question to the next entry that counts or, with none, reopens it, removing a pass-up returns it to its earlier addressee, and removing the raiser drops it from every open read. `koto cancel --cleanup` is refused the same way, before it cancels, naming `koto session cleanup <name> --force`. Without `--force`, a session holding none of these prints exactly what it printed before.
 
-So is a session holding the only copy of a removed child's undecided question or need: the same code, with `orphaned_copies` listing each `{"identity", "kind": "question" | "need", "child"}`, and `copies_unreadable` naming copies that couldn't be read. Don't force it as a first resort, since no other record of the item is left: run `koto decisions inherit <identity> --in <name>` to take it over (the session then holds it as its own open item) or `koto decisions dismiss <identity> --in <name>` to close it, then clean up again. `--force` removes the session and adds the same fields to the output, with a stderr warning.
+So is a session holding the only copy of a removed child's undecided question or need: the same code, with `orphaned_copies` listing each `{"identity", "kind": "question" | "need", "child"}`, and `copies_unreadable` naming copies that couldn't be read. Don't force it as a first resort, since no other record of the item is left: run `koto decisions inherit <identity> --in <name>` to take it over (the session then holds it as its own open item) or `koto decisions dismiss <identity> --in <name> --disposition <obsolete|duplicate|answered_elsewhere|invalid> --reason <text>` to close it, then clean up again. After an inherit, close the inherited item before the session can be removed. A session moved aside to `<name>_r<N>` by `--replace-terminal` can settle the item itself once the child is gone. If the refusal says another session also holds a copy, run the command with `--in` naming that one: its decision releases this session too, for as long as that session exists. A refusal that the child is still running is the one case for `--owner-ended`, and only when you know the owner ended the child's run; a refusal that the bucket or the child's log can't be read isn't lifted by the flag, so try again once the bucket answers. `--force` removes the session and adds the same fields to the output, with a stderr warning.
 
-So is a session that still owes its parent a copy of one of its decisions: the same code, with `owed_copies` listing the decisions' identities, `copies_unchecked: true` when its copies were never checked, and `ensure_command`, the `koto session ensure <path>` that delivers them. Run that command and clean up again; `--force` removes the session with the copies undelivered.
+So is a session that still owes its parent a copy of one of its decisions: the same code, with `owed_copies` listing the decisions' identities, `copies_unchecked: true` when its copies were never checked or one was refused by the session it was sent to, and `ensure_command`, the `koto session ensure <path>` that delivers them. Run that command and clean up again. If it exits 1 saying a copy isn't accepted, the parent still has no usable record of that decision: report the reason it prints rather than forcing. `--force` removes the session with the copies undelivered.
+
+**A finished child the parent hasn't collected.** When the named session is a finished child its parent registered and hasn't collected yet, cleanup first appends that child's `child_completed` to the parent's log, under the parent's lock, the same record the parent's own advance would write, and then removes the child, so the parent's gate still reports its result. A running child, one the parent already collected, and a session no parent registered are removed as before, with nothing written to any parent. When the parent can't be written, the child is still removed and the command exits 0 with a warning on stderr naming the parent; the parent's gate then reports that child with `child_missing: true` and `result_lost: true`.
 
 A pinned session is refused: exit 2, code `pinned` (or `pin_unreadable`), naming the pin's reason, setter and time, and nothing is removed. Unpin it first with `koto session unpin <name>`, and only when the pin's reason says the record can go. A migrated source is the exception: its moved copy holds the pin, so cleanup removes the source and unpin refuses it. If an older release ran the import, check that the moved copy is pinned before removing the source. Under the cloud backend a bucket that can't be checked for a pin refuses with exit 3, code `bucket_unchecked`. `koto cancel --cleanup` refuses the same way, before it cancels.
 
@@ -1181,7 +1188,15 @@ Which refusal you are repairing matters. On the same host, `execution_anchor_unr
 
 A change appends an `environment_refreshed` event (the changed names and the dropped entries, never a value) before rewriting the header's `command_environment`. A session created with `--legacy-environment` is refused, `{"error", "command": "session update"}` on stdout, exit 2, with nothing written. With `--execution-dir` in the same call both apply, the directory first, each with its own event.
 
-A log written by an older koto may hold `execution_anchor_rebound` events from its `rebind` verb, which this koto no longer has; they record the same change.
+---
+
+## koto session rebind
+
+```
+koto session rebind <name> [--to <dir>]
+```
+
+Deprecated: use `koto session update <name> --execution-dir <dir>`. It will be removed in a later release. It makes the same change with the same checks, refusals and exit codes, and takes the current directory when `--to` is omitted. It prints `{"name", "rebound", "from", "to"}`, `rebound` being `false` when the session already had the directory, and one line on stderr naming the new command. It logs the change as an `execution_anchor_rebound` event, which records what `execution_dir_changed` does; a log can hold both types, one event per change.
 
 ---
 
@@ -1926,7 +1941,7 @@ Flags:
 koto old-forms [--json]
 ```
 
-Lists the old command forms this host has run, and what ran each. These forms still work but are due to be removed once nothing runs them: `init --supersede` (with `--continues`), `init --expect-state`, `init --carry`, `session import` (and its `--as` and `--trust-template`), `session link --adopted-by`, `session anchor correct` and `session chain`.
+Lists the old command forms this host has run, and what ran each. These forms still work but are due to be removed once nothing runs them: `init --supersede` (with `--continues`), `init --expect-state`, `init --carry`, `session import` (and its `--as` and `--trust-template`), `session link --adopted-by`, `session anchor correct`, `session chain` and `session rebind`.
 
 Each run of one, successful or not, appends a JSON line to `<koto root>/_old_forms.jsonl` (mode 0600): `v`, `at`, `forms`, `koto` (the version), `cwd`, and `caller` with `kind`, `ran_by` (the parent process's command line, cut to 400 bytes) and `anchor` (`KOTO_ANCHOR`, only when set). The write is best effort and never fails the command. `kind` is judged from the parent process, and is a hint, not proof:
 

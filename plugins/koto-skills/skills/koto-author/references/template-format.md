@@ -1644,7 +1644,7 @@ its own across iterations, and point an agent that has lost the procedure at
 
 ### Terminal `result:` maps
 
-A terminal state can declare the result the workflow reports when it lands there. koto resolves the map once, on that tick, into the result's `payload`, and the same value appears on the terminal `koto next` response, `koto status`, a bound request leg, and a parent's `ChildCompleted` event.
+A terminal state can declare the result the workflow reports when it lands there. koto resolves the map once, on that tick, into the result's `payload`, and the same value appears on the terminal `koto next` response, `koto status`, a bound request leg, and the `ChildCompleted` event a batch parent appends to its own log when it collects the child.
 
 ```yaml
 done_error:
