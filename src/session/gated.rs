@@ -18,9 +18,22 @@
 //! call site handles it as it handles a bucket it couldn't reach: the
 //! write is owed, and nothing reads the refusal as an object that's
 //! absent or a precondition that failed. [`write_refusal`] finds it again.
+//!
+//! A command with a deadline can end every request at it
+//! ([`GatedBucket::end_requests_at`]). The bound sits here because the
+//! client has none that covers a whole request: its timeout starts once the
+//! connection is up, and it asks a failed request again after a second. So
+//! each request then runs on a thread of its own, and koto stops waiting at
+//! the end time. That covers writes too, and one may land after koto
+//! stopped waiting, or be sent once more by the client's retry if koto is
+//! still running: only a command whose writes are create-only, and owed
+//! until they're seen to land, may set an end time. Once set it can't be
+//! moved or lifted, and it cuts off every later request of the backend, so
+//! a command that does more bucket work afterwards mustn't set one.
 
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use http::HeaderMap;
 use s3::error::S3Error;
@@ -37,6 +50,51 @@ pub struct GatedBucket {
     /// The bucket's version floor, checked before every write. `None` for
     /// a handle a test builds on a raw bucket.
     floor: Option<Arc<FloorGuard>>,
+    /// When koto stops waiting for this handle's requests, once set. Every
+    /// clone and copy shares it, one made before it was set included.
+    until: Arc<OnceLock<Instant>>,
+}
+
+/// A request the handle's end time cut off, or kept from being sent.
+#[derive(Debug)]
+struct CutOff {
+    what: String,
+    sent: bool,
+}
+
+impl std::fmt::Display for CutOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.sent {
+            write!(f, "{} had no answer by the command's deadline", self.what)
+        } else {
+            write!(
+                f,
+                "{} wasn't sent: the command's deadline had passed",
+                self.what
+            )
+        }
+    }
+}
+
+impl std::error::Error for CutOff {}
+
+fn cut_off(method: &str, key: &str, sent: bool) -> S3Error {
+    S3Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        CutOff {
+            what: format!("S3 {method} of {key}"),
+            sent,
+        },
+    ))
+}
+
+/// Whether the handle's end time ([`GatedBucket::end_requests_at`]) is why
+/// a request failed. Asking again can't help: no later request is started.
+pub(crate) fn is_cut_off(e: &S3Error) -> bool {
+    match e {
+        S3Error::Io(io) => io.get_ref().is_some_and(|inner| inner.is::<CutOff>()),
+        _ => false,
+    }
 }
 
 /// Why the gate refused a write: what was asked and why, in a sentence a
@@ -67,7 +125,85 @@ pub fn write_refusal(e: &S3Error) -> Option<&WriteRefused> {
 impl GatedBucket {
     /// Gate `inner`'s writes. Makes no request.
     pub fn new(inner: Box<Bucket>) -> Self {
-        Self { inner, floor: None }
+        Self {
+            inner,
+            floor: None,
+            until: Arc::default(),
+        }
+    }
+
+    /// Stop waiting for every request of this handle, its clones and its
+    /// copies at `until`, and start none after it. The first end time set
+    /// stands. A request it ends fails with an error [`is_cut_off`] accepts.
+    ///
+    /// A write koto stopped waiting for may still land: the module docs say
+    /// which commands may set this.
+    pub(crate) fn end_requests_at(&self, until: Instant) {
+        let _ = self.until.set(until);
+    }
+
+    /// Whether the end time, if one is set, has passed.
+    fn ended(&self) -> bool {
+        self.until
+            .get()
+            .is_some_and(|until| Instant::now() >= *until)
+    }
+
+    /// Make `request`, named by `method` and `key` in an error: on this
+    /// thread when no end time is set, else as [`Self::ask_until`] does.
+    fn ask<T: Send + 'static>(
+        &self,
+        method: &str,
+        key: &str,
+        request: impl FnOnce(&Bucket) -> Result<T, S3Error> + Send + 'static,
+    ) -> Result<T, S3Error> {
+        match self.until.get() {
+            None => request(&self.inner),
+            Some(until) => self.ask_until(*until, method, key, request),
+        }
+    }
+
+    /// Make `request` on a thread of its own and wait for it until `until`:
+    /// the name lookup, the connection, the reply and the client's own
+    /// retry are all inside the wait. The answer to a request koto stopped
+    /// waiting for is dropped.
+    fn ask_until<T: Send + 'static>(
+        &self,
+        until: Instant,
+        method: &str,
+        key: &str,
+        request: impl FnOnce(&Bucket) -> Result<T, S3Error> + Send + 'static,
+    ) -> Result<T, S3Error> {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(cut_off(method, key, false));
+        }
+        // With a timeout of its own the abandoned request ends soon after.
+        let timeout = self
+            .inner
+            .request_timeout()
+            .map_or(left, |set| set.min(left));
+        let bucket = self.inner.with_request_timeout(timeout)?;
+        let (tx, rx) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("koto-bucket-request".to_string())
+            .spawn(move || {
+                let _ = tx.send(request(&bucket));
+            })
+            .map_err(S3Error::Io)?;
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Ok(answer)) => Ok(answer),
+            // The request's own timeout, cut to the time left, can end it
+            // just before the wait does.
+            Ok(Err(S3Error::Atto(_) | S3Error::Io(_))) if self.ended() => {
+                Err(cut_off(method, key, true))
+            }
+            Ok(Err(e)) => Err(e),
+            Err(RecvTimeoutError::Timeout) => Err(cut_off(method, key, true)),
+            Err(RecvTimeoutError::Disconnected) => Err(S3Error::Io(std::io::Error::other(
+                format!("the S3 {method} of {key} ended without an answer"),
+            ))),
+        }
     }
 
     /// The same handle, with every write first checked against the
@@ -85,7 +221,7 @@ impl GatedBucket {
     /// The floor listing the guard makes: one page of `koto-floor.`, with
     /// no delimiter.
     pub(crate) fn list_floor(&self) -> crate::session::floor::ListResult {
-        let (page, _) = self.inner.list_page(
+        let (page, _) = self.list_page(
             crate::session::floor::FLOOR_PREFIX.to_string(),
             None,
             None,
@@ -106,6 +242,9 @@ impl GatedBucket {
     /// Whether a write of `key` may be sent.
     fn admit(&self, method: &str, key: &str) -> Result<(), S3Error> {
         admit_when(crate::session::store_context::offline(), method, key)?;
+        if self.ended() {
+            return Err(cut_off(method, key, false));
+        }
         let Some(guard) = self.floor.as_ref() else {
             return Ok(());
         };
@@ -115,6 +254,8 @@ impl GatedBucket {
                 crate::session::floor::note_refusal(&refusal);
                 Err(S3Error::Io(std::io::Error::other(refusal)))
             }
+            // The floor's own listing ran out the time.
+            Err(GateDenial::Withheld) if self.ended() => Err(cut_off(method, key, false)),
             Err(GateDenial::Withheld) => Err(refused(
                 format!("S3 {method} of {key}"),
                 "the bucket's version floor couldn't be read, so the write is held back",
@@ -135,7 +276,7 @@ impl GatedBucket {
         &self,
         path: S,
     ) -> Result<(ResponseData, Option<SystemTime>), S3Error> {
-        let response = self.inner.get_object(path)?;
+        let response = self.get_object(path)?;
         let date = response
             .headers()
             .iter()
@@ -150,8 +291,14 @@ impl GatedBucket {
         path: S,
         content: &[u8],
     ) -> Result<ResponseData, S3Error> {
-        self.admit("PUT", path.as_ref())?;
-        self.inner.put_object(path, content)
+        let path = path.as_ref();
+        self.admit("PUT", path)?;
+        // Only a request on its own thread needs a copy of `content`.
+        let Some(until) = self.until.get() else {
+            return self.inner.put_object(path, content);
+        };
+        let (key, content) = (path.to_string(), content.to_vec());
+        self.ask_until(*until, "PUT", path, move |b| b.put_object(key, &content))
     }
 
     /// PUT `content` at `path` with `custom_headers`, such as a
@@ -162,20 +309,32 @@ impl GatedBucket {
         content: &[u8],
         custom_headers: Option<HeaderMap>,
     ) -> Result<ResponseData, S3Error> {
-        self.admit("PUT", path.as_ref())?;
-        self.inner
-            .put_object_with_headers(path, content, custom_headers)
+        let path = path.as_ref();
+        self.admit("PUT", path)?;
+        let Some(until) = self.until.get() else {
+            return self
+                .inner
+                .put_object_with_headers(path, content, custom_headers);
+        };
+        let (key, content) = (path.to_string(), content.to_vec());
+        self.ask_until(*until, "PUT", path, move |b| {
+            b.put_object_with_headers(key, &content, custom_headers)
+        })
     }
 
     /// DELETE `path`.
     pub fn delete_object<S: AsRef<str>>(&self, path: S) -> Result<ResponseData, S3Error> {
-        self.admit("DELETE", path.as_ref())?;
-        self.inner.delete_object(path)
+        let path = path.as_ref();
+        self.admit("DELETE", path)?;
+        let key = path.to_string();
+        self.ask("DELETE", path, move |b| b.delete_object(key))
     }
 
     /// GET `path`.
     pub fn get_object<S: AsRef<str>>(&self, path: S) -> Result<ResponseData, S3Error> {
-        self.inner.get_object(path)
+        let path = path.as_ref();
+        let key = path.to_string();
+        self.ask("GET", path, move |b| b.get_object(key))
     }
 
     /// GET bytes `start..=end` of `path` (to its end when `end` is `None`).
@@ -185,10 +344,14 @@ impl GatedBucket {
         start: u64,
         end: Option<u64>,
     ) -> Result<ResponseData, S3Error> {
-        self.inner.get_object_range(path, start, end)
+        let path = path.as_ref();
+        let key = path.to_string();
+        self.ask("GET", path, move |b| b.get_object_range(key, start, end))
     }
 
-    /// [`GatedBucket::get_object_range`], streamed into `writer`.
+    /// [`GatedBucket::get_object_range`], streamed into `writer`. With an
+    /// end time set the range is read whole first: `writer` is borrowed, so
+    /// it can't go to a thread koto may stop waiting for.
     pub fn get_object_range_to_writer<T, S>(
         &self,
         path: S,
@@ -200,13 +363,21 @@ impl GatedBucket {
         T: std::io::Write + Send + ?Sized,
         S: AsRef<str>,
     {
-        self.inner
-            .get_object_range_to_writer(path, start, end, writer)
+        if self.until.get().is_none() {
+            return self
+                .inner
+                .get_object_range_to_writer(path, start, end, writer);
+        }
+        let response = self.get_object_range(path, start, end)?;
+        writer.write_all(response.bytes()).map_err(S3Error::Io)?;
+        Ok(response.status_code())
     }
 
     /// HEAD `path`.
     pub fn head_object<S: AsRef<str>>(&self, path: S) -> Result<(HeadObjectResult, u16), S3Error> {
-        self.inner.head_object(path)
+        let path = path.as_ref();
+        let key = path.to_string();
+        self.ask("HEAD", path, move |b| b.head_object(key))
     }
 
     /// Every page of the listing of `prefix`.
@@ -215,7 +386,8 @@ impl GatedBucket {
         prefix: String,
         delimiter: Option<String>,
     ) -> Result<Vec<ListBucketResult>, S3Error> {
-        self.inner.list(prefix, delimiter)
+        let under = prefix.clone();
+        self.ask("LIST", &under, move |b| b.list(prefix, delimiter))
     }
 
     /// One page of the listing of `prefix`.
@@ -227,8 +399,10 @@ impl GatedBucket {
         start_after: Option<String>,
         max_keys: Option<usize>,
     ) -> Result<(ListBucketResult, u16), S3Error> {
-        self.inner
-            .list_page(prefix, delimiter, continuation_token, start_after, max_keys)
+        let under = prefix.clone();
+        self.ask("LIST", &under, move |b| {
+            b.list_page(prefix, delimiter, continuation_token, start_after, max_keys)
+        })
     }
 
     /// A copy whose requests time out after `timeout`, gated the same way.
@@ -236,6 +410,7 @@ impl GatedBucket {
         Ok(Self {
             inner: self.inner.with_request_timeout(timeout)?,
             floor: self.floor.clone(),
+            until: Arc::clone(&self.until),
         })
     }
 
@@ -247,6 +422,7 @@ impl GatedBucket {
         Ok(Self {
             inner: Box::new(self.inner.with_extra_query(query)?),
             floor: self.floor.clone(),
+            until: Arc::clone(&self.until),
         })
     }
 
@@ -255,6 +431,7 @@ impl GatedBucket {
         Self {
             inner: self.inner.with_path_style(),
             floor: self.floor.clone(),
+            until: Arc::clone(&self.until),
         }
     }
 
@@ -311,15 +488,18 @@ impl FloorRecords<'_> {
         headers: Option<HeaderMap>,
     ) -> Result<ResponseData, S3Error> {
         self.admit("PUT", key)?;
-        self.bucket
-            .inner
-            .put_object_with_headers(key, body, headers)
+        let (path, body) = (key.to_string(), body.to_vec());
+        self.bucket.ask("PUT", key, move |b| {
+            b.put_object_with_headers(path, &body, headers)
+        })
     }
 
     /// DELETE a floor key.
     pub fn delete(&self, key: &str) -> Result<ResponseData, S3Error> {
         self.admit("DELETE", key)?;
-        self.bucket.inner.delete_object(key)
+        let path = key.to_string();
+        self.bucket
+            .ask("DELETE", key, move |b| b.delete_object(path))
     }
 }
 
@@ -350,6 +530,8 @@ fn refused(what: String, reason: &str) -> S3Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -377,5 +559,122 @@ mod tests {
     fn other_errors_carry_no_refusal() {
         assert!(write_refusal(&S3Error::HttpFailWithBody(404, String::new())).is_none());
         assert!(write_refusal(&S3Error::Io(std::io::Error::other("reset"))).is_none());
+    }
+
+    /// A handle on an endpoint that takes connections and never answers,
+    /// with how many it has taken.
+    fn silent() -> (GatedBucket, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let region = s3::Region::Custom {
+            region: "us-east-1".into(),
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                open.push(stream);
+            }
+        });
+        let credentials =
+            s3::creds::Credentials::new(Some("k"), Some("s"), None, None, None).unwrap();
+        let bucket = Bucket::new("b", region, credentials)
+            .unwrap()
+            .with_path_style();
+        (GatedBucket::new(bucket), taken)
+    }
+
+    #[test]
+    fn a_request_waiting_at_the_end_time_is_cut_off_there() {
+        let (bucket, taken) = silent();
+        let started = Instant::now();
+        bucket.end_requests_at(started + Duration::from_millis(300));
+        let e = bucket.get_object("k").unwrap_err();
+        let took = started.elapsed();
+        assert!(is_cut_off(&e), "{e}");
+        assert!(e.to_string().contains("had no answer"), "{e}");
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        // The client asks again a second after a failure, so a wait that
+        // let it would be past this.
+        assert!(took < Duration::from_millis(1300), "{took:?}");
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn no_request_of_any_kind_is_sent_after_the_end_time() {
+        let (bucket, taken) = silent();
+        bucket.end_requests_at(Instant::now());
+        let mut sink = Vec::new();
+        let refused = [
+            ("floor", bucket.list_floor().unwrap_err()),
+            ("dated", bucket.get_with_date("k").unwrap_err()),
+            ("put", bucket.put_object("k", b"v").unwrap_err()),
+            (
+                "conditional put",
+                bucket.put_object_with_headers("k", b"v", None).unwrap_err(),
+            ),
+            ("delete", bucket.delete_object("k").unwrap_err()),
+            ("get", bucket.get_object("k").unwrap_err()),
+            ("range", bucket.get_object_range("k", 0, None).unwrap_err()),
+            (
+                "stream",
+                bucket
+                    .get_object_range_to_writer("k", 0, None, &mut sink)
+                    .unwrap_err(),
+            ),
+            ("head", bucket.head_object("k").unwrap_err()),
+            ("list", bucket.list("k".into(), None).unwrap_err()),
+            (
+                "page",
+                bucket
+                    .list_page("k".into(), None, None, None, None)
+                    .unwrap_err(),
+            ),
+        ];
+        for (kind, e) in &refused {
+            assert!(is_cut_off(e), "{kind}: {e}");
+            assert!(e.to_string().contains("wasn't sent"), "{kind}: {e}");
+        }
+        assert_eq!(taken.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn clones_and_copies_made_before_it_was_set_share_the_end_time() {
+        let (bucket, _) = silent();
+        let copies = [
+            bucket.clone(),
+            bucket.with_path_style(),
+            bucket.with_list_encoding("url").unwrap(),
+            bucket
+                .with_request_timeout(Duration::from_secs(30))
+                .unwrap(),
+        ];
+        bucket.end_requests_at(Instant::now());
+        // The first one set stands.
+        bucket.end_requests_at(Instant::now() + Duration::from_secs(60));
+        for copy in &copies {
+            assert!(is_cut_off(&copy.get_object("k").unwrap_err()));
+        }
+    }
+
+    #[test]
+    fn a_handle_with_no_end_time_cuts_nothing_off() {
+        let (bucket, taken) = silent();
+        let bucket = bucket
+            .with_request_timeout(Duration::from_millis(50))
+            .unwrap();
+        let e = bucket.get_object("k").unwrap_err();
+        assert!(!is_cut_off(&e), "{e}");
+        assert!(taken.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn a_request_cut_off_is_not_asked_again() {
+        use crate::session::cloud::is_transient;
+        assert!(!is_transient(&cut_off("GET", "k", true)));
+        assert!(!is_transient(&cut_off("GET", "k", false)));
+        assert!(is_transient(&S3Error::Io(std::io::Error::other("reset"))));
     }
 }

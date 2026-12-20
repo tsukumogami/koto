@@ -29,11 +29,13 @@
 //! security boundary, and a child whose original is gone would otherwise
 //! be held until a person forced it.
 //!
-//! Every read is local and made at most once per call: each session's
+//! Every read here is local and made at most once per call: each session's
 //! decision areas, its spool listing, its unchecked mark, its reserved
 //! area, and each responsible session's entries. A debug build prints one
 //! stderr line per read under `KOTO_TEST_NEEDED_READ_PROBE`, which the
-//! read-once tests count. Nothing is written.
+//! read-once tests count. Nothing is written. Under the cloud backend a
+//! session's reserved area is in the bucket, not here; the last look of
+//! [`super::copies`] reads it there, when nothing found here keeps the path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -42,7 +44,7 @@ use crate::decisions::body::{DecisionBody, Recipient};
 use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
 use crate::decisions::children::owed::{self, OwedRead};
 use crate::decisions::children::settlers::Settlers;
-use crate::decisions::children::{self, unchecked};
+use crate::decisions::children::{self, carry, unchecked};
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::Entry;
 use crate::decisions::route::{self, Responsible, StoreReads};
@@ -54,16 +56,21 @@ use crate::session::Backend;
 /// The environment variable that turns the read probe on in a debug build.
 pub const READ_PROBE_ENV: &str = "KOTO_TEST_NEEDED_READ_PROBE";
 
+/// The kind of item a session's reserved area keeps while its entries
+/// aren't all carried up to the session responsible for it.
+pub const UNCARRIED: &str = "uncarried copies";
+
 /// One undecided item that keeps the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept {
     /// The session under the path the item belongs to.
     pub session: String,
-    /// `question`, `need`, or `owed copy` for a spooled copy and for copies
-    /// not checked yet.
+    /// `question`, `need`, `owed copy` for a spooled copy and for copies
+    /// not checked yet, or [`UNCARRIED`] for reserved-area entries not
+    /// carried up yet.
     pub what: &'static str,
-    /// `<raiser's session id>/<decision id>`, the spool file's name, or
-    /// [`unchecked::MARK`].
+    /// `<raiser's session id>/<decision id>`, the spool file's name,
+    /// [`unchecked::MARK`], or [`carry::MARK_KEY`].
     pub identity: String,
 }
 
@@ -77,21 +84,6 @@ pub struct Verdict {
     pub unread: Option<String>,
     /// How many reads the rule couldn't make.
     pub unread_count: usize,
-}
-
-/// The sessions, spools and reserved areas a path's removal would lose,
-/// as the item rule reads them: what the ensure command (#1050) will walk.
-#[derive(Debug, Default)]
-pub struct Enumeration {
-    /// Every session anchored under the path, whatever its kind or status,
-    /// in name order.
-    pub sessions: Vec<String>,
-    /// The spooled copies each of them still owes, by session: its session
-    /// id (which names its spool directory) and the record ids.
-    pub owed: BTreeMap<String, (String, Vec<String>)>,
-    /// The accepted copies each holds in its reserved area, by session, as
-    /// copy keys.
-    pub copies: BTreeMap<String, Vec<String>>,
 }
 
 fn probe(what: &str, session: &str) {
@@ -198,6 +190,9 @@ pub fn judge_items(
     let mut owing: BTreeMap<String, OwedRead> = BTreeMap::new();
     // Accepted open copies, already judged by the reader.
     let mut copy_items: BTreeMap<String, Vec<OpenCopy>> = BTreeMap::new();
+    // Sessions whose reserved area isn't all carried up yet, answered and
+    // settled entries included.
+    let mut carrying: BTreeSet<String> = BTreeSet::new();
 
     for s in under {
         // The session's own questions and its run predecessors'.
@@ -249,6 +244,13 @@ pub fn judge_items(
                             );
                         }
                         copy_items.entry(s.clone()).or_default().extend(copies.open);
+                        match carry::pending(backend, source.as_ref(), s, copies.entries) {
+                            Ok(Some(_)) => {
+                                carrying.insert(s.clone());
+                            }
+                            Ok(None) => {}
+                            Err(why) => unread(&mut verdict, format!("session {s} {why}")),
+                        }
                     }
                     Err(why) => unread(
                         &mut verdict,
@@ -307,6 +309,7 @@ pub fn judge_items(
     for s in under {
         let has_any = candidates.get(s).is_some_and(|c| !c.is_empty())
             || owing.contains_key(s)
+            || carrying.contains(s)
             || copy_items.get(s).is_some_and(|c| !c.is_empty());
         if has_any {
             responsibles.insert(s.clone(), responsible(s));
@@ -407,6 +410,13 @@ pub fn judge_items(
                 });
             }
         }
+        if carrying.contains(s) {
+            verdict.kept.push(Kept {
+                session: s.clone(),
+                what: UNCARRIED,
+                identity: carry::MARK_KEY.to_string(),
+            });
+        }
     }
     (verdict, responsibles)
 }
@@ -453,43 +463,24 @@ fn fit(lead: &str, session: &str, mid: &str, identity: &str, tail: &str, whom: &
     while cap > 3 && total(cap) > max {
         cap -= 1;
     }
-    let cut = |name: &str| -> String {
-        if name.len() <= cap {
-            return name.to_string();
-        }
-        let mut end = cap.saturating_sub(3);
-        while end > 0 && !name.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &name[..end])
-    };
     format!(
         "{lead}{}{mid}{}{tail}{}",
-        cut(session),
-        cut(identity),
-        cut(whom)
+        cut(session, cap),
+        cut(identity, cap),
+        cut(whom, cap)
     )
 }
 
-/// What [`Enumeration`] says for the sessions `under`.
-pub fn enumerate(backend: &Backend, under: &[String]) -> Enumeration {
-    let mut out = Enumeration {
-        sessions: under.to_vec(),
-        ..Enumeration::default()
-    };
-    for s in under {
-        let owes = owed_by(backend, s);
-        if !owes.records.is_empty() {
-            out.owed.insert(s.clone(), (owes.session_id, owes.records));
-        }
-        if let Ok(copies) = children::enumerate_in(backend, s, None) {
-            let keys: Vec<String> = copies.accepted.iter().map(|i| i.copy.key.clone()).collect();
-            if !keys.is_empty() {
-                out.copies.insert(s.clone(), keys);
-            }
-        }
+/// `name` in at most `cap` bytes, `...` at its end when it was cut.
+pub(super) fn cut(name: &str, cap: usize) -> String {
+    if name.len() <= cap {
+        return name.to_string();
     }
-    out
+    let mut end = cap.saturating_sub(3);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &name[..end])
 }
 
 /// The sessions anchored under `path`, whatever their kind or status, from

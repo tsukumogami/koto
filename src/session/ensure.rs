@@ -2,13 +2,19 @@
 //! still owe, before `koto session needed` judges the path
 //! (DESIGN-teardown-handoff.md, "Ensure").
 //!
-//! The walk visits the sessions `needed` enumerates, children before the
-//! sessions they report to, and runs a list of steps for each under one
-//! deadline. The default steps retry the session's owed copies through the
-//! spool routine its next decision command would use ([`RetryOwed`]), then
-//! write the copies its records are missing, after one LIST of the receiving
-//! session's area ([`WriteMissing`]). Later steps (a start-copy mark, the
-//! carry-up of a holder's area) join the list through [`Step`].
+//! The walk visits the sessions `needed` reads for the path, children
+//! before the sessions they report to, and runs a list of steps for each
+//! under one deadline. Sessions at one depth are visited side by side, up to
+//! [`AT_ONCE`] of them: a visit is a few bucket requests one after another,
+//! and a run has to finish every visit before `needed` releases the path, so
+//! visits made in turn would never get through a path on a slow bucket.
+//!
+//! The default steps retry the session's owed copies through the spool
+//! routine its next decision command would use ([`RetryOwed`]), then write
+//! the copies its records are missing, after one LIST of the receiving
+//! session's area ([`WriteMissing`]), and last carry a stopped session's
+//! reserved area up to the session responsible for it ([`CarryUp`]). Later
+//! steps join the list through [`Step`].
 //!
 //! Both default steps write to the session [`children::reception`] names as
 //! responsible. When the parent is gone and a session further up the chain
@@ -31,6 +37,12 @@
 //! copied record as unchecked ([`unchecked`]), and clears that once the
 //! session's missing copies are spooled or found in place. So a run stopped
 //! anywhere leaves something `needed` keeps the path for.
+//!
+//! The deadline covers the bucket too ([`Deadline::bound`]): a request still
+//! waiting when it passes is cut off, and none is started after it. A session
+//! whose copies weren't checked by then is reported as unread, never as
+//! having nothing to copy. A put cut off may still land; it was spooled
+//! first and is create-only, so the next run finds it in place.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -38,24 +50,27 @@ use std::time::{Duration, Instant};
 use crate::decisions::body::DecisionBody;
 use crate::decisions::children::read::{self, CopyKey, CopySource, Judge, Voucher};
 use crate::decisions::children::{
-    self, spool, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put, Receiving, Reception,
-    Sent, Target, AREA,
+    self, carry, spool, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put, Receiving,
+    Reception, Sent, Target, AREA,
 };
-use crate::decisions::is_decision_id;
 use crate::decisions::route::Place;
 use crate::decisions::store::{self, key_path, Found};
+use crate::decisions::{fan_out, is_decision_id, OBJECT_WORKERS};
 use crate::session::fleet::{is_workspace_prefix, FleetBucket};
 use crate::session::local::LocalBackend;
-use crate::session::needed::items::Enumeration;
 use crate::session::store_context;
 use crate::session::Backend;
 use crate::session::SessionBackend;
 
-/// How long one run may spend before it starts no new write. niwa runs
-/// `ensure` and then `needed` inside the 10 s a teardown waits; 6 s leaves
-/// `needed` the rest. What a run cut off here didn't write stays owed, the
-/// run exits 1, and `needed` keeps the path.
-pub const RUN_DEADLINE: Duration = Duration::from_secs(6);
+/// How long one run may spend before it starts no new write and waits on no
+/// bucket request. niwa runs `ensure` and then `needed` inside the 10 s a
+/// teardown waits; 5 s leaves `needed` the rest. What a run cut off here
+/// didn't write stays owed, the run exits 1, and `needed` keeps the path.
+pub const RUN_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How many sessions a run works on at once. Each has up to
+/// [`OBJECT_WORKERS`] requests of its own in flight.
+const AT_ONCE: usize = 16;
 
 /// The reason an owed copy carries when the deadline stopped its put.
 const STOPPED: &str = "the run's deadline passed before it was put";
@@ -63,7 +78,7 @@ const STOPPED: &str = "the run's deadline passed before it was put";
 // ===== The clock and the deadline =====
 
 /// Where a run reads the time: the system clock, or a test's.
-pub trait Clock {
+pub trait Clock: Sync {
     fn now(&self) -> Instant;
 }
 
@@ -76,7 +91,8 @@ impl Clock for SystemClock {
     }
 }
 
-/// The time past which a run starts no new write.
+/// The time past which a run starts no new write and waits on no bucket
+/// request.
 pub struct Deadline<'c> {
     clock: &'c dyn Clock,
     until: Instant,
@@ -94,13 +110,21 @@ impl<'c> Deadline<'c> {
     pub fn passed(&self) -> bool {
         self.clock.now() >= self.until
     }
+
+    /// End `backend`'s bucket requests at this deadline too, the ones
+    /// already waiting included.
+    fn bound(&self, backend: &Backend) {
+        if let Backend::Cloud(cloud) = backend {
+            cloud.end_requests_at(self.until);
+        }
+    }
 }
 
 // ===== The store =====
 
 /// The store operations the copy steps make, so a test can count them and
 /// make them fail.
-pub(crate) trait CopyStore {
+pub(crate) trait CopyStore: Sync {
     /// The object names under `area`, a key under `receiver`'s `ctx/`, read
     /// with one LIST: record ids, and the hash-suffixed names of copies that
     /// moved aside for other bytes.
@@ -217,6 +241,12 @@ pub struct Report {
     pub failed: Vec<(String, String)>,
     /// The sessions handed to [`on_unreached`].
     pub unreached: Vec<String>,
+    /// The sessions whose copies the run hadn't finished checking when its
+    /// deadline passed, so what they owe isn't known.
+    pub unread: Vec<String>,
+    /// Those of `unread` that were already marked unchecked when the run
+    /// began, so no run has finished checking them since they were marked.
+    pub stuck: Vec<String>,
     /// Whether the deadline stopped the run.
     pub stopped: bool,
 }
@@ -225,7 +255,46 @@ impl Report {
     /// Whether everything the run tried landed: the command's exit 0. An
     /// unreached session doesn't count against it ([`on_unreached`]).
     pub fn landed(&self) -> bool {
-        self.owed.is_empty() && self.failed.is_empty() && !self.stopped
+        self.owed.is_empty() && self.failed.is_empty() && self.unread.is_empty() && !self.stopped
+    }
+
+    /// Whether `deadline` has passed, with the run reported as stopped once
+    /// it has.
+    fn late(&mut self, deadline: &Deadline<'_>) -> bool {
+        self.stopped |= deadline.passed();
+        self.stopped
+    }
+
+    /// Report that `session` couldn't be read because of `why`: as unread
+    /// when `deadline` has passed, which is what cut the read off, else as
+    /// failed.
+    fn not_read(&mut self, deadline: &Deadline<'_>, session: &str, why: String) {
+        if self.late(deadline) {
+            self.leave_unread(session);
+        } else {
+            self.failed.push((session.to_string(), why));
+        }
+    }
+
+    /// Report `session` as unread, once.
+    fn leave_unread(&mut self, session: &str) {
+        if !self.unread.iter().any(|s| s == session) {
+            self.unread.push(session.to_string());
+        }
+    }
+
+    /// Add what `other`, the report of one session's part of the run, says.
+    fn absorb(&mut self, other: Report) {
+        self.visited.extend(other.visited);
+        self.written.extend(other.written);
+        self.owed.extend(other.owed);
+        self.failed.extend(other.failed);
+        self.unreached.extend(other.unreached);
+        for session in &other.unread {
+            self.leave_unread(session);
+        }
+        self.stuck.extend(other.stuck);
+        self.stopped |= other.stopped;
     }
 
     /// The command's stdout: one JSON object of counts and keys.
@@ -236,6 +305,8 @@ impl Report {
             "owed": self.owed.iter().map(|(s, k, _)| serde_json::json!({"session": s, "key": k})).collect::<Vec<_>>(),
             "failed": self.failed.iter().map(|(s, _)| s).collect::<Vec<_>>(),
             "unreached": self.unreached,
+            "unread": self.unread,
+            "stuck": self.stuck,
             "stopped": self.stopped,
         })
     }
@@ -256,6 +327,23 @@ impl Report {
                 RUN_DEADLINE.as_secs()
             );
         }
+        if !self.unread.is_empty() {
+            eprintln!(
+                "koto: {command}: {} session(s) not checked before the deadline, so what they \
+                 owe isn't known: {}",
+                self.unread.len(),
+                self.unread.join(", ")
+            );
+        }
+        if !self.stuck.is_empty() {
+            eprintln!(
+                "koto: {command}: stuck on {} session(s) that were already unchecked before \
+                 this run; another run may not finish them either unless the bucket answers \
+                 faster: {}",
+                self.stuck.len(),
+                self.stuck.join(", ")
+            );
+        }
     }
 
     /// The command's exit code: 0 when everything landed, 1 otherwise.
@@ -266,21 +354,22 @@ impl Report {
 
 /// A session the walk visits, with where its copies go.
 pub(crate) struct Visit {
+    /// How many of the sessions above it, from its receiving session up, the
+    /// run covers. A session is always deeper than the one it reports to.
+    depth: usize,
     pub session: String,
     pub session_id: String,
     pub receiving: Receiving,
 }
 
-/// What a step has to work with. Every put goes through [`Cx::put`], which
-/// refuses once the deadline has passed.
+/// What a step has to work with for one session. Every put goes through
+/// [`Cx::put`], which refuses once the deadline has passed.
 pub(crate) struct Cx<'a> {
     pub backend: &'a Backend,
     pub store: &'a dyn CopyStore,
     pub deadline: &'a Deadline<'a>,
     /// The owner-ended signal, as the command was given it. The copy steps
-    /// don't read it; the carry-up step treats a running raiser as released
-    /// under it.
-    #[allow(dead_code)]
+    /// don't read it; [`CarryUp`] carries a session still running under it.
     pub owner_ended: bool,
     pub report: Report,
 }
@@ -288,16 +377,34 @@ pub(crate) struct Cx<'a> {
 impl Cx<'_> {
     /// `Err`, with the run reported as stopped, once the deadline passed.
     fn in_time(&mut self) -> Result<(), String> {
-        if self.deadline.passed() {
-            self.report.stopped = true;
+        if self.late() {
             return Err(STOPPED.to_string());
         }
         Ok(())
     }
+
+    /// `asked`, with the run reported as stopped when it failed and the
+    /// deadline has passed, which may be what cut it off.
+    fn noting_cut_off<T>(&mut self, asked: Result<T, String>) -> Result<T, String> {
+        if asked.is_err() {
+            self.late();
+        }
+        asked
+    }
+
+    /// Whether the deadline has passed; the run is then reported as stopped.
+    fn late(&mut self) -> bool {
+        self.report.late(self.deadline)
+    }
+
+    /// Report that `session` couldn't be read, as [`Report::not_read`] does.
+    fn not_read(&mut self, session: &str, why: String) {
+        self.report.not_read(self.deadline, session, why);
+    }
 }
 
-/// The sends of one run, through its store. Once the deadline has passed
-/// nothing is asked, linked or put, and the copy stays owed.
+/// The sends of one visit, through the run's store. Once the deadline has
+/// passed nothing is asked, linked or put, and the copy stays owed.
 impl Deliver for Cx<'_> {
     fn admit(
         &mut self,
@@ -306,21 +413,24 @@ impl Deliver for Cx<'_> {
         holder: &Holder,
     ) -> Result<Admission, String> {
         self.in_time()?;
-        self.store.admit(aim, receiver, holder)
+        let admitted = self.store.admit(aim, receiver, holder);
+        self.noting_cut_off(admitted)
     }
 
     fn put(&mut self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
         self.in_time()?;
-        let put = self.store.put(target, bytes)?;
+        let put = self.store.put(target, bytes);
+        let put = self.noting_cut_off(put)?;
         let (Put::Written { key } | Put::Present { key } | Put::Suffixed { key }) = &put;
         self.report.written.push(key.clone());
         Ok(put)
     }
 }
 
-/// One thing the walk does for each session it visits.
-pub(crate) trait Step {
-    fn run(&mut self, cx: &mut Cx<'_>, visit: &Visit);
+/// One thing the walk does for each session it visits. It runs for several
+/// sessions at once, never for one and a session it reports to.
+pub(crate) trait Step: Sync {
+    fn run(&self, cx: &mut Cx<'_>, visit: &Visit);
 }
 
 /// Hand `child`, from which no session up its chain can be reached, to
@@ -340,59 +450,77 @@ pub fn on_unreached(child: &str, climbed: &[String]) {
     );
 }
 
-/// Visit every session of `enumeration` and run `steps` for each, children
-/// first, until the deadline passes. A session from which no session up its
-/// chain can be reached is handed to `unreached` instead, once, and visited
-/// by no step.
+/// Visit every one of `sessions` and run `steps` for each, children first,
+/// until the deadline passes; the ones it didn't get to are unread. A
+/// session from which no session up its chain can be reached is handed to
+/// `unreached` instead, once, and visited by no step.
 ///
 /// Every session holding a copied record is marked unchecked first, with
 /// local reads only and whatever the deadline says, so one the run never
 /// gets to still keeps the path.
+///
+/// The sessions at one depth are visited side by side, and the next depth
+/// starts once they are all done.
 pub(crate) fn run(
     backend: &Backend,
     store: &dyn CopyStore,
-    enumeration: &Enumeration,
+    sessions: &[String],
     deadline: &Deadline<'_>,
     owner_ended: bool,
-    steps: &mut [&mut dyn Step],
+    steps: &[&dyn Step],
     unreached: &mut dyn FnMut(&str, &[String]),
 ) -> Report {
-    let mut cx = Cx {
-        backend,
-        store,
-        deadline,
-        owner_ended,
-        report: Report::default(),
-    };
-    let fresh = mark_unchecked(backend, &enumeration.sessions, &mut cx.report);
-    let visits = order(backend, enumeration, &fresh, &mut cx.report, unreached);
-    for visit in &visits {
-        if deadline.passed() {
-            cx.report.stopped = true;
-            break;
-        }
-        cx.report.visited.push(visit.session.clone());
-        for step in steps.iter_mut() {
-            step.run(&mut cx, visit);
+    deadline.bound(backend);
+    let mut report = Report::default();
+    let fresh = mark_unchecked(backend, sessions, &mut report);
+    let visits = order(backend, sessions, &fresh, deadline, &mut report, unreached);
+    for depth in visits.chunk_by(|a, b| a.depth == b.depth) {
+        let reports = fan_out(depth, AT_ONCE, |visit| {
+            let mut cx = Cx {
+                backend,
+                store,
+                deadline,
+                owner_ended,
+                report: Report::default(),
+            };
+            if cx.late() {
+                cx.report.leave_unread(&visit.session);
+                return cx.report;
+            }
+            cx.report.visited.push(visit.session.clone());
+            for step in steps {
+                step.run(&mut cx, visit);
+            }
+            cx.report
+        });
+        for one in reports {
+            report.absorb(one);
         }
     }
-    cx.report
+    report.stuck = report
+        .unread
+        .iter()
+        .filter(|s| !fresh.contains(*s))
+        .filter(|s| unchecked::is_marked(local_of(backend), s).unwrap_or(false))
+        .cloned()
+        .collect();
+    report
 }
 
 /// [`run`] with the default steps over the command's store.
 pub(crate) fn ensure(
     backend: &Backend,
-    enumeration: &Enumeration,
+    sessions: &[String],
     deadline: &Deadline<'_>,
     owner_ended: bool,
 ) -> Report {
     run(
         backend,
         &BackendStore(backend),
-        enumeration,
+        sessions,
         deadline,
         owner_ended,
-        &mut [&mut RetryOwed, &mut WriteMissing],
+        &[&RetryOwed, &WriteMissing, &CarryUp],
         &mut |child, climbed| on_unreached(child, climbed),
     )
 }
@@ -401,18 +529,21 @@ pub(crate) fn ensure(
 /// before it refuses a path that also holds another store's: mark them
 /// unchecked as [`run`] does, and put nothing. `needed` then keeps the path
 /// for what the refused run never checked. A mark this call made on a session
-/// with nowhere to send a copy is cleared, as in a full run.
-pub(crate) fn mark_refused(backend: &Backend, sessions: Vec<String>) -> Report {
-    let enumeration = Enumeration {
-        sessions,
-        ..Enumeration::default()
-    };
+/// with nowhere to send a copy is cleared, as in a full run. `deadline`
+/// ends it as it ends a full run.
+pub(crate) fn mark_refused(
+    backend: &Backend,
+    sessions: &[String],
+    deadline: &Deadline<'_>,
+) -> Report {
+    deadline.bound(backend);
     let mut report = Report::default();
-    let fresh = mark_unchecked(backend, &enumeration.sessions, &mut report);
+    let fresh = mark_unchecked(backend, sessions, &mut report);
     order(
         backend,
-        &enumeration,
+        sessions,
         &fresh,
+        deadline,
         &mut report,
         &mut |child, climbed| on_unreached(child, climbed),
     );
@@ -427,17 +558,13 @@ pub(crate) fn backfill_copies(
     session: &str,
     deadline: &Deadline<'_>,
 ) -> Report {
-    let enumeration = Enumeration {
-        sessions: vec![session.to_string()],
-        ..Enumeration::default()
-    };
     run(
         backend,
         store,
-        &enumeration,
+        &[session.to_string()],
         deadline,
         false,
-        &mut [&mut WriteMissing],
+        &[&WriteMissing],
         &mut |child, climbed| on_unreached(child, climbed),
     )
 }
@@ -475,70 +602,123 @@ fn clear_unchecked(backend: &Backend, session: &str, report: &mut Report) {
 /// deeper sessions go first, then by name.
 ///
 /// A session with nothing to land loses its unchecked mark here. One whose
-/// chain is gone loses it only when this run made it (`fresh`): a mark an
-/// earlier run left may mean its copies were never checked while there was
-/// a session to copy them to, so it stays, and only a person's force or a
-/// session that adopts the child releases the path.
+/// chain is gone loses it only when this run made it (`fresh`) and its
+/// records could be listed: a mark an earlier run left may mean its copies
+/// were never checked while there was a session to copy them to, so it
+/// stays, and only a person's force or a session that adopts the child
+/// releases the path.
+///
+/// Finding the session responsible may ask the bucket, so the deadline
+/// counts here too: a session it got to first keeps its mark and is unread.
 fn order(
     backend: &Backend,
-    enumeration: &Enumeration,
+    sessions: &[String],
     fresh: &BTreeSet<String>,
+    deadline: &Deadline<'_>,
     report: &mut Report,
     unreached: &mut dyn FnMut(&str, &[String]),
 ) -> Vec<Visit> {
-    let set: BTreeSet<&str> = enumeration.sessions.iter().map(String::as_str).collect();
-    let mut visits: Vec<(usize, Visit)> = Vec::new();
-    for s in &enumeration.sessions {
-        match children::reception(backend, s) {
-            Err(e) => report.failed.push((
-                s.clone(),
-                format!("the session responsible for it can't be read: {e}"),
-            )),
-            // A session that reports to no one (nothing to climb) has no
-            // copies to land; only a child whose chain is gone, and that
-            // holds a record a copy would carry, is handed on.
-            Ok(Reception::Unplaced) => clear_unchecked(backend, s, report),
-            Ok(Reception::Unreached { climbed }) if climbed.is_empty() => {
-                clear_unchecked(backend, s, report);
-            }
-            Ok(Reception::Unreached { climbed }) => {
-                if fresh.contains(s) {
-                    clear_unchecked(backend, s, report);
-                }
-                if holds_copies(backend, s) {
-                    unreached(s, &climbed);
-                    report.unreached.push(s.clone());
-                }
-            }
+    let set: BTreeSet<&str> = sessions.iter().map(String::as_str).collect();
+    let placed = fan_out(sessions, AT_ONCE, |s| {
+        let mut own = Report::default();
+        let place = place(backend, s, &set, fresh.contains(s), deadline, &mut own);
+        (own, place)
+    });
+    let mut visits = Vec::new();
+    for (s, (own, place)) in sessions.iter().zip(placed) {
+        report.absorb(own);
+        match place {
             // A receiver whose header records another store isn't written:
             // the copy would land in a store that isn't its own. The session
             // goes to `failed` and the run exits 1.
-            Ok(Reception::Receiving(receiving)) => {
-                match receiver_mismatch(backend, &receiving.receiver)
-                    .map_or_else(|| children::session_id_of(backend, s), Err)
-                {
-                    Ok(session_id) => {
-                        let depth = receiving
-                            .owner_chain
-                            .iter()
-                            .filter(|h| set.contains(h.name.as_str()))
-                            .count();
-                        visits.push((
-                            depth,
-                            Visit {
-                                session: s.clone(),
-                                session_id,
-                                receiving,
-                            },
-                        ));
-                    }
-                    Err(e) => report.failed.push((s.clone(), e)),
-                }
+            Placed::Visit(visit) => match receiver_mismatch(backend, &visit.receiving.receiver) {
+                Some(why) => report.not_read(deadline, s, why),
+                None => visits.push(visit),
+            },
+            Placed::Unreached { climbed } => {
+                unreached(s, &climbed);
+                report.unreached.push(s.clone());
             }
+            Placed::Nowhere => {}
         }
     }
-    visits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.session.cmp(&b.1.session)));
-    visits.into_iter().map(|(_, v)| v).collect()
+    visits.sort_by(|a, b| {
+        b.depth
+            .cmp(&a.depth)
+            .then_with(|| a.session.cmp(&b.session))
+    });
+    visits
+}
+
+/// What [`order`] does with a session.
+enum Placed {
+    Visit(Visit),
+    /// It holds what a copy would carry, and no session up its chain can be
+    /// reached.
+    Unreached {
+        climbed: Vec<String>,
+    },
+    /// It has nothing to land, or `report` says why it isn't visited.
+    Nowhere,
+}
+
+/// [`order`] for `session` alone. `set` is every session of the run, and
+/// `fresh` whether this run marked it.
+fn place(
+    backend: &Backend,
+    session: &str,
+    set: &BTreeSet<&str>,
+    fresh: bool,
+    deadline: &Deadline<'_>,
+    report: &mut Report,
+) -> Placed {
+    if report.late(deadline) {
+        report.leave_unread(session);
+        return Placed::Nowhere;
+    }
+    match children::reception(backend, session) {
+        Err(e) => report.not_read(
+            deadline,
+            session,
+            format!("the session responsible for it can't be read: {e}"),
+        ),
+        // A session that reports to no one (nothing to climb) has no
+        // copies to land; only a child whose chain is gone, and that
+        // holds a record a copy would carry, is handed on.
+        Ok(Reception::Unplaced) => clear_unchecked(backend, session, report),
+        Ok(Reception::Unreached { climbed }) if climbed.is_empty() => {
+            clear_unchecked(backend, session, report);
+        }
+        Ok(Reception::Unreached { climbed }) => {
+            let holds = holds_copies(backend, session);
+            if fresh && holds.is_ok() {
+                clear_unchecked(backend, session, report);
+            }
+            let holds = holds.unwrap_or_else(|e| {
+                report.not_read(deadline, session, e);
+                true
+            });
+            if holds {
+                return Placed::Unreached { climbed };
+            }
+        }
+        Ok(Reception::Receiving(receiving)) => match children::session_id_of(backend, session) {
+            Ok(session_id) => {
+                return Placed::Visit(Visit {
+                    depth: receiving
+                        .owner_chain
+                        .iter()
+                        .filter(|h| set.contains(h.name.as_str()))
+                        .count(),
+                    session: session.to_string(),
+                    session_id,
+                    receiving,
+                })
+            }
+            Err(e) => report.not_read(deadline, session, e),
+        },
+    }
+    Placed::Nowhere
 }
 
 /// Why `receiver` can't take copies from this process: its header, as this
@@ -556,18 +736,26 @@ fn receiver_mismatch(backend: &Backend, receiver: &Place) -> Option<String> {
 }
 
 /// Whether `session` owes a copy or holds a record in an area that is
-/// copied: what an unreached child would have had copied. A session that
-/// can't be read counts as holding one, so it is reported. This is wider
-/// than what `needed` keeps the path for: an owed copy, an open item or an
-/// unchecked mark an earlier run left keeps it, a settled record with no
-/// copy doesn't by itself.
-fn holds_copies(backend: &Backend, session: &str) -> bool {
+/// copied: what an unreached child would have had copied. A session whose
+/// id can't be read counts as holding one, so it is reported. `Err` when
+/// its decisions can't all be listed and none of those listed is one. This
+/// is wider than what `needed` keeps the path for: an owed copy, an open
+/// item or an unchecked mark an earlier run left keeps it, a settled record
+/// with no copy doesn't by itself.
+fn holds_copies(backend: &Backend, session: &str) -> Result<bool, String> {
     match children::session_id_of(backend, session) {
-        Ok(sid) if !spool::list(local_of(backend), &sid).is_empty() => return true,
+        Ok(sid) if !spool::list(local_of(backend), &sid).is_empty() => return Ok(true),
         Ok(_) => {}
-        Err(_) => return true,
+        Err(_) => return Ok(true),
     }
-    store::list(backend, session).found.iter().any(is_copied)
+    let listing = store::list(backend, session);
+    if listing.found.iter().any(is_copied) {
+        return Ok(true);
+    }
+    match listing.problem {
+        Some(problem) => Err(format!("its decisions can't be listed: {problem}")),
+        None => Ok(false),
+    }
 }
 
 /// Whether `found` is a record the record-time writer copies: a decision id
@@ -588,7 +776,7 @@ fn is_copied(found: &Found) -> bool {
 pub(crate) struct RetryOwed;
 
 impl Step for RetryOwed {
-    fn run(&mut self, cx: &mut Cx<'_>, visit: &Visit) {
+    fn run(&self, cx: &mut Cx<'_>, visit: &Visit) {
         let backend = cx.backend;
         let (s, sid) = (visit.session.as_str(), visit.session_id.as_str());
         if spool::list(local_of(backend), sid).is_empty() {
@@ -603,7 +791,41 @@ impl Step for RetryOwed {
                     cx.report.owed.push((s.to_string(), key, why));
                 }
             }
-            Err(e) => cx.report.failed.push((s.to_string(), e.message)),
+            Err(e) => cx.not_read(s, e.message),
+        }
+    }
+}
+
+/// Carry a stopped session's reserved area up to the session responsible
+/// for it ([`carry::carry_up`]): each entry the target doesn't hold yet is
+/// put there as a carried envelope, and the mark advances to what it holds.
+/// It runs after the copy steps, and a session's children are visited
+/// before it, so their copies are in its area by then. A session still
+/// running is passed over unless the owner ended; a top-level one writes
+/// nothing. An entry not carried stays owed, and the run exits 1.
+pub(crate) struct CarryUp;
+
+impl Step for CarryUp {
+    fn run(&self, cx: &mut Cx<'_>, visit: &Visit) {
+        let (backend, deadline) = (cx.backend, cx.deadline);
+        let s = visit.session.as_str();
+        if !cx.owner_ended && !carry::stopped(backend, s) {
+            return;
+        }
+        if cx.late() {
+            cx.report.leave_unread(s);
+            return;
+        }
+        match carry::carry_up(backend, s, cx, &|| deadline.passed()) {
+            Ok(carried) => {
+                for (key, why) in carried.failed() {
+                    cx.report
+                        .owed
+                        .push((s.to_string(), key.clone(), why.clone()));
+                }
+                cx.late();
+            }
+            Err(e) => cx.not_read(s, e),
         }
     }
 }
@@ -632,19 +854,17 @@ impl Step for RetryOwed {
 pub(crate) struct WriteMissing;
 
 impl Step for WriteMissing {
-    fn run(&mut self, cx: &mut Cx<'_>, visit: &Visit) {
+    fn run(&self, cx: &mut Cx<'_>, visit: &Visit) {
         let backend = cx.backend;
         let s = visit.session.as_str();
-        if cx.deadline.passed() {
-            cx.report.stopped = true;
+        if cx.late() {
+            cx.report.leave_unread(s);
             return;
         }
         let held = match held_copies(cx, visit) {
             Ok(held) => held,
             Err(e) => {
-                if !cx.report.stopped {
-                    cx.report.failed.push((s.to_string(), e));
-                }
+                cx.not_read(s, e);
                 return;
             }
         };
@@ -660,7 +880,7 @@ impl Step for WriteMissing {
         let marked = match locked {
             Ok(marked) => marked,
             Err(e) => {
-                cx.report.failed.push((s.to_string(), e.message));
+                cx.not_read(s, e.message);
                 return;
             }
         };
@@ -711,23 +931,39 @@ fn held_copies(cx: &mut Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, Strin
         }
         Admission::Accepted(Voucher::Link) => {}
     }
-    let source = store.source(receiver)?;
-    let judge = Judge::new(source.as_ref());
-    let mut held = BTreeSet::new();
-    for name in &names {
-        let Some(record) = record_of(name).filter(|r| !held.contains(r)) else {
-            continue;
-        };
-        let Ok(key) = CopyKey::parse(&format!("{area}/{name}")) else {
-            continue;
-        };
-        cx.in_time()?;
-        if judge
-            .holds(&key)
-            .map_err(|e| format!("its copy {name} can't be checked: {e}"))?
-        {
-            held.insert(record);
+    // One read per copy, so the copies are shared out among the workers, each
+    // with a judge of its own.
+    let names: Vec<&String> = names.iter().collect();
+    let shares: Vec<&[&String]> = names
+        .chunks(names.len().div_ceil(OBJECT_WORKERS).max(1))
+        .collect();
+    let deadline = cx.deadline;
+    let judged = fan_out(&shares, OBJECT_WORKERS, |share| {
+        let source = store.source(receiver)?;
+        let judge = Judge::new(source.as_ref());
+        let mut held = BTreeSet::new();
+        for name in *share {
+            let Some(record) = record_of(name).filter(|r| !held.contains(r)) else {
+                continue;
+            };
+            let Ok(key) = CopyKey::parse(&format!("{area}/{name}")) else {
+                continue;
+            };
+            if deadline.passed() {
+                return Err(STOPPED.to_string());
+            }
+            if judge
+                .holds(&key)
+                .map_err(|e| format!("its copy {name} can't be checked: {e}"))?
+            {
+                held.insert(record);
+            }
         }
+        Ok(held)
+    });
+    let mut held = BTreeSet::new();
+    for share in judged {
+        held.extend(share?);
     }
     Ok(held)
 }
@@ -747,15 +983,19 @@ fn mark_missing(cx: &mut Cx<'_>, visit: &Visit, held: &BTreeSet<String>) -> (Vec
     let mut all = true;
     if let Some(problem) = &listing.problem {
         all = false;
-        cx.report.failed.push((
-            s.to_string(),
-            format!("its decisions can't be listed: {problem}"),
-        ));
+        cx.not_read(s, format!("its decisions can't be listed: {problem}"));
     }
     let mut built = Vec::new();
     for found in &listing.found {
         if !is_copied(found) || held.contains(&found.name) || owed.contains(&found.name) {
             continue;
+        }
+        // Before the bytes are looked at: the deadline may be why they
+        // weren't read.
+        if cx.late() {
+            all = false;
+            cx.report.leave_unread(s);
+            break;
         }
         let read = match &found.bytes {
             Some(Ok(bytes)) => serde_json::from_slice::<DecisionBody>(bytes)
@@ -775,11 +1015,6 @@ fn mark_missing(cx: &mut Cx<'_>, visit: &Visit, held: &BTreeSet<String>) -> (Vec
                 continue;
             }
         };
-        if cx.deadline.passed() {
-            all = false;
-            cx.report.stopped = true;
-            break;
-        }
         match children::prepare(
             backend,
             s,

@@ -1354,45 +1354,29 @@ fn a_refused_copy_marks_the_child_and_lets_it_record_again() {
     assert!(spool::list(t.local(), &c_sid).is_empty());
 }
 
-/// A carried copy rests on its carrier: the child's own position is linked
-/// and its envelope delivered; one naming another session of that name is
-/// refused and stays owed, since nothing could build it again.
+/// A carried copy is never spooled: its carrier's own area entry is what a
+/// later carry builds it from again (`carry`), so the spool refuses one and
+/// writes nothing, and a retry has nothing of it to send.
 #[test]
-fn a_carried_copy_is_delivered_only_when_its_carrier_is_vouched_for() {
+fn a_carried_copy_is_never_spooled() {
     let t = Tree::new();
     let (bundle, inner) = some_bundle(&t);
     t.anchor("grand", None);
     let sid = t.anchor("carrier", Some("grand"));
-    let spool_from = |carrier: &str, id: &str| {
-        let holder = t.holder("carrier", carrier);
-        let bytes = Envelope::wrap(&bundle, holder.clone(), pointer())
-            .unwrap()
-            .to_bytes()
-            .unwrap();
-        let record = read_bundle(&t.copy_path("parent", "child", &inner, id)).record;
-        let target = Target::carried(local_place("grand"), &holder, &inner, &record.id).unwrap();
-        spool::write(t.local(), &inner, &target, &bytes)
-    };
+    let holder = t.holder("carrier", &sid);
+    let bytes = Envelope::wrap(&bundle, holder.clone(), pointer())
+        .unwrap()
+        .to_bytes()
+        .unwrap();
     let id = parse_bundle(&bundle).unwrap().record.id;
+    let target = Target::carried(local_place("grand"), &holder, &inner, &id).unwrap();
 
-    spool_from("s-earlier", &id).unwrap();
+    let refused = spool::write(t.local(), &inner, &target, &bytes).unwrap_err();
+    assert!(refused.contains("never spooled"), "{refused}");
+    assert!(spool::list(t.local(), &inner).is_empty());
     let retried = retry_spooled_with(&t.backend, "carrier", &inner, &mut Direct(&t.backend));
-    assert_eq!(retried.refused, vec![]);
-    assert_eq!(retried.owed.len(), 1, "{retried:?}");
-    assert!(!link_path(&t, "grand", "carrier", "s-earlier").exists());
-    for s in spool::list(t.local(), &inner) {
-        spool::remove(t.local(), &inner, &s);
-    }
-    for p in t.children_files("grand") {
-        std::fs::remove_file(p).unwrap();
-    }
-
-    spool_from(&sid, &id).unwrap();
-    let retried = retry_spooled_with(&t.backend, "carrier", &inner, &mut Direct(&t.backend));
-    assert_eq!(retried.owed, vec![], "{retried:?}");
-    assert_eq!(retried.refused, vec![]);
-    assert!(link_path(&t, "grand", "carrier", &sid).is_file());
-    assert_eq!(t.children_files("grand").len(), 1);
+    assert_eq!((retried.owed, retried.refused), (vec![], vec![]));
+    assert!(t.children_files("grand").is_empty());
 }
 
 /// A copy whose own bytes fail the reader's check isn't put: no receiving
