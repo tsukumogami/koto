@@ -363,6 +363,18 @@ parent whose log holds the marker never lists again. The registrations
 carry the child's actual session id, read from its header. Legacy
 `ChildCompleted` events in the parent's log count as collected, by `child_name`.
 
+On the cloud backend the listing shows only the name of a session this host
+holds no copy of, so the backfill reads the header of each such session named
+`<parent>.<something>` before it applies the conditions. It reads every child
+before it registers the first. When the bucket can't be listed, or a header
+can't be read, it fails with nothing written and the next advance tries again:
+a marker written over a missing child would have the scheduler start that
+child a second time, under the next free name. The same holds for the backfill
+a rewind makes and the one a first `koto init --parent` makes. A child only the
+bucket holds under a name outside `<parent>.` isn't found, since that would
+take reading every session in the bucket; the header scan didn't find it
+either.
+
 Condition 3 is what rejects a lookalike created after the batch started
 (its header has no parent, or another parent). It can't reject a lookalike
 that was created with `--parent <this parent>` by hand before the change:

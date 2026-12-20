@@ -13,6 +13,7 @@
 //! A parent that was running a batch when the list shipped gets its
 //! registrations from [`backfill_if_needed`]: one store listing, then a
 //! `child_list_begun` marker, after which the parent is never listed again.
+//! It registers every child or, when one can't be read, none.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,7 +21,7 @@ use crate::engine::types::{
     generate_session_id, now_iso8601, ChildListBegun, ChildRegistered, Event, EventPayload,
     StateFileHeader,
 };
-use crate::session::SessionBackend;
+use crate::session::{CheckedListing, SessionBackend};
 
 /// The `source` a backfill records on its `child_list_begun` marker.
 pub const BACKFILL_SOURCE: &str = "backfill";
@@ -831,6 +832,11 @@ pub enum Backfill {
 /// registrations carry each child's own header id. One `child_list_begun`
 /// marker follows, so the listing never runs again.
 ///
+/// Fails with nothing written when a child can't be read or the store can't
+/// be listed, so the parent's next advance tries again: a log that says the
+/// children are registered when one is missing would have the scheduler
+/// start that one a second time.
+///
 /// The caller holds the parent's batch lock.
 pub fn backfill_if_needed(
     backend: &dyn SessionBackend,
@@ -855,6 +861,9 @@ pub fn backfill_if_needed(
 /// registered under [`unbatched_task`], as a newer koto registers such a
 /// child, so it keeps its parent and never takes a batch task's slot.
 ///
+/// Every child is read before the first is registered, so a failed read
+/// leaves the log as it was.
+///
 /// The caller holds the parent's lock.
 fn backfill(
     backend: &dyn SessionBackend,
@@ -862,23 +871,10 @@ fn backfill(
 ) -> anyhow::Result<Vec<RegisteredChild>> {
     let (parent_header, events) = backend.read_events(parent_name)?;
     let epoch = current_epoch(&events);
-    let prefix = format!("{}.", parent_name);
-    let mut sessions = backend.list()?;
-    sessions.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut registered = Vec::new();
-    for info in sessions {
-        if info.parent_workflow.as_deref() != Some(parent_name) {
+    let mut children = Vec::new();
+    for name in child_candidates(backend, parent_name, &events)? {
+        let Some(header) = header_of(backend, &name)? else {
             continue;
-        }
-        let task_name = match info.id.strip_prefix(&prefix) {
-            Some("") => continue,
-            Some(task) => task.to_string(),
-            None if is_rewind_branch(parent_name, &info.id) => continue,
-            None => unbatched_task(&info.id),
-        };
-        let header = match backend.read_header(&info.id) {
-            Ok(h) => h,
-            Err(_) => continue,
         };
         if header.parent_workflow.as_deref() != Some(parent_name) {
             continue;
@@ -888,12 +884,18 @@ fn backfill(
                 continue;
             }
         }
-        let child = RegisteredChild {
-            session_id: header.session_id.clone(),
-            name: info.id.clone(),
+        let task_name = match task_under(parent_name, &name) {
+            Some(task) => task.to_string(),
+            None => unbatched_task(&name),
+        };
+        children.push(RegisteredChild {
+            session_id: header.session_id,
+            name,
             task_name,
             epoch,
-        };
+        });
+    }
+    for child in &children {
         register_child(
             backend,
             parent_name,
@@ -902,14 +904,84 @@ fn backfill(
             &child.task_name,
             &child.session_id,
         )?;
-        registered.push(child);
     }
     let marker = EventPayload::ChildListBegun(ChildListBegun {
         epoch,
         source: BACKFILL_SOURCE.to_string(),
     });
     backend.append_event(parent_name, &marker, &now_iso8601())?;
-    Ok(registered)
+    Ok(children)
+}
+
+/// The `<task>` of a name of the form `<parent>.<task>`.
+fn task_under<'a>(parent_name: &str, name: &'a str) -> Option<&'a str> {
+    name.strip_prefix(parent_name)?
+        .strip_prefix('.')
+        .filter(|task| !task.is_empty())
+}
+
+/// The names in the store that may be `parent_name`'s children, in order,
+/// from one listing: each session whose header names it as parent, and each
+/// name of the form `<parent>.<task>` whose header the listing doesn't show
+/// (a session only the bucket holds, mostly).
+///
+/// A child the bucket alone holds under an unrelated name, one made with
+/// `--parent` by an older koto, isn't found: the listing shows only its
+/// name, and telling it from the others would take reading every session in
+/// the bucket. The header scan this replaces didn't find it either.
+fn child_candidates(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    events: &[Event],
+) -> anyhow::Result<Vec<String>> {
+    let listing = match backend.list_checked() {
+        // Under `--offline` a parent that started no batch still gets its
+        // first child, from the sessions on this host: there is no task the
+        // scheduler could start twice.
+        Err(_) if crate::session::store_context::offline() && !epoch_spawned_children(events) => {
+            CheckedListing {
+                sessions: backend.list()?,
+                unread: Vec::new(),
+            }
+        }
+        listing => listing
+            .map_err(|e| anyhow::anyhow!("its existing children couldn't be listed: {:#}", e))?,
+    };
+    let linked = listing
+        .sessions
+        .into_iter()
+        .filter(|s| s.parent_workflow.as_deref() == Some(parent_name))
+        .map(|s| s.id);
+    let unread = listing
+        .unread
+        .into_iter()
+        .filter(|id| task_under(parent_name, id).is_some());
+    let mut names: Vec<String> = linked
+        .chain(unread)
+        .filter(|id| !is_rewind_branch(parent_name, id))
+        .filter(|id| id.strip_prefix(parent_name) != Some("."))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// `name`'s header, or `None` when the store holds no session by that name
+/// (the bucket can keep objects of one that was removed). A header that
+/// can't be read is an error, since the session may be a child.
+fn header_of(backend: &dyn SessionBackend, name: &str) -> anyhow::Result<Option<StateFileHeader>> {
+    let failed = match backend.read_header(name) {
+        Ok(header) => return Ok(Some(header)),
+        Err(e) => e,
+    };
+    if matches!(backend.exists_checked(name), Ok(false)) {
+        return Ok(None);
+    }
+    Err(anyhow::anyhow!(
+        "session '{}' may be one of its children and couldn't be read, so nothing was \
+         registered or started; run the command again once it can be: {:#}",
+        name,
+        failed
+    ))
 }
 
 /// Whether `id` is `<parent>~<N>.<rest>`, the name an older koto's rewind

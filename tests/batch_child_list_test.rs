@@ -552,6 +552,42 @@ fn the_backfill_registers_only_this_parents_children() {
     assert_eq!(backend.list_count(), 0);
 }
 
+/// A child whose header can't be read stops the backfill: no registration,
+/// no marker and no new child, and the advance after it is repaired
+/// registers every child.
+#[test]
+fn a_child_with_an_unreadable_header_stops_the_backfill() {
+    let tmp = TempDir::new().unwrap();
+    spawn_batch(tmp.path());
+    strip_child_list(tmp.path());
+    let parent = std::fs::read(state_path(tmp.path(), "parent")).unwrap();
+    let beta = state_path(tmp.path(), "parent.beta");
+    let good = std::fs::read(&beta).unwrap();
+    std::fs::write(&beta, "not a header\n").unwrap();
+
+    let (ok, json, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(!ok, "the advance went on: {} {}", json, stderr);
+    assert!(json.to_string().contains("parent.beta"), "{}", json);
+    assert_eq!(
+        std::fs::read(state_path(tmp.path(), "parent")).unwrap(),
+        parent,
+        "the parent's log changed"
+    );
+    assert!(!state_path(tmp.path(), "parent.beta-2").exists());
+
+    std::fs::write(&beta, good).unwrap();
+    let (ok, _, stderr) = run_koto(tmp.path(), &["next", "parent"]);
+    assert!(ok, "the advance after the repair failed: {}", stderr);
+    assert_eq!(
+        events_of_type(tmp.path(), "parent", "child_registered").len(),
+        3
+    );
+    assert_eq!(
+        events_of_type(tmp.path(), "parent", "child_list_begun").len(),
+        1
+    );
+}
+
 /// A parent whose log shows no spawned children has nothing to backfill and
 /// is not listed.
 #[test]
