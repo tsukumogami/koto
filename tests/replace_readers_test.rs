@@ -402,6 +402,14 @@ fn writers_on_a_sealed_source_are_refused_naming_the_successor_and_its_id() {
         vec!["next", r.sealed.as_str()],
         vec!["context", "add", r.sealed.as_str(), "notes/x"],
         vec![
+            "session",
+            "update",
+            r.sealed.as_str(),
+            "--execution-dir",
+            "/",
+        ],
+        vec!["session", "rebind", r.sealed.as_str(), "--to", "/"],
+        vec![
             "decisions",
             "record",
             r.sealed.as_str(),
@@ -445,6 +453,8 @@ fn a_pending_successor_is_refused_with_its_own_message() {
         vec!["status", "n"],
         vec!["context", "add", "n", "notes/x"],
         vec!["rewind", "n"],
+        vec!["session", "update", "n", "--execution-dir", "/"],
+        vec!["session", "rebind", "n", "--to", "/"],
     ] {
         let out = env.cmd().args(&args).write_stdin("x").output().unwrap();
         assert!(!out.status.success(), "koto {args:?} wasn't refused");
@@ -731,11 +741,34 @@ fn session_chain_lists_the_absorbed_sessions_then_the_session_with_them_gone() {
     assert_eq!(members[1]["joined_by"], "replace", "{chain:#}");
     assert_eq!(members[2]["joined_by"], "replace", "{chain:#}");
     assert_eq!(members[2]["newest"], true, "{chain:#}");
-    // The same keys every member has had, and nothing more.
-    for m in members {
-        let mut keys: Vec<&str> = m.as_object().unwrap().keys().map(String::as_str).collect();
-        keys.sort();
-        assert_eq!(keys, ["joined_by", "name", "newest", "session_id"], "{m:#}");
+    // Every member keeps the keys members have always had. A member read
+    // from the absorbed list may add only its holder and its times, and
+    // carries both times; the live session adds nothing.
+    let base = ["joined_by", "name", "newest", "session_id"];
+    for (i, m) in members.iter().enumerate() {
+        let obj = m.as_object().unwrap();
+        for k in base {
+            assert!(obj.contains_key(k), "{k} missing: {m:#}");
+        }
+        let extra: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !base.contains(k))
+            .collect();
+        if i + 1 == members.len() {
+            assert!(extra.is_empty(), "the live session added {extra:?}: {m:#}");
+        } else {
+            assert!(
+                extra
+                    .iter()
+                    .all(|k| ["held_by", "from", "until"].contains(k)),
+                "{m:#}"
+            );
+            assert!(
+                obj.contains_key("from") && obj.contains_key("until"),
+                "{m:#}"
+            );
+        }
     }
 }
 

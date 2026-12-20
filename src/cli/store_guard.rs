@@ -119,6 +119,7 @@ pub(super) fn classify(command: &Command) -> Guard {
                 PathIndexCommand::Rebuild => Unfloored,
             },
             SessionCommand::Import { .. } | SessionCommand::Recover { .. } => Unguarded,
+            SessionCommand::Replace { old, .. } => w(old),
         },
         Command::Context { subcommand } => match subcommand {
             ContextCommand::Add { session, .. } | ContextCommand::Remove { session, .. } => {
