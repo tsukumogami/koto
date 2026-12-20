@@ -282,8 +282,10 @@ scheduler read only the current epoch's registrations. The epoch filter on
 `ChildCompleted` (`last_rewind_seq`) is replaced by the `epoch` on the
 registration, which is the same boundary stated on the thing it filters.
 `koto workflows --children <parent>` lists the current epoch;
-`--epoch <N>` lists an earlier one, from the registrations. The
-`superseded_branch` and `children_relocated` fields of the `rewind`
+`--epoch <N>` lists an earlier one, from the registrations. A child is
+matched by its registered id, not its name: a same-name replace that moves
+a finished parent aside renames its children and leaves its log as it was.
+The `superseded_branch` and `children_relocated` fields of the `rewind`
 response go away; it reports `epoch` (the new number) instead.
 
 Rejected:
