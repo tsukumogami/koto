@@ -50,6 +50,8 @@ jobs:
       matrix:
         # The partition count is the length of this list; strategy.job-total
         # carries it into --partition. To raise it, add the next number here.
+        # The numbers start at 1: doctests run in partition 1, and each
+        # partition's artifacts are named lcov-<i> and junit-<i>.
         partition: [1, 2]
     steps:
       - uses: actions/checkout@v4
@@ -140,6 +142,8 @@ jobs:
         with:
           persist-credentials: false
 
+      # The pattern takes lcov-<i> from every partition; the merged report
+      # below is uploaded as `lcov`, which it doesn't match.
       - name: Download coverage reports
         continue-on-error: true
         uses: actions/download-artifact@v4
@@ -233,7 +237,7 @@ jobs:
           SUITE_EVENT: ${{ github.event_name == 'pull_request' && 'pr' || 'push' }}
         run: bash scripts/ci/run-suites.sh --list scripts/ci/static-checks.list --report-not-run
 
-  # The suites that build koto in the debug profile outside the `tests` job:
+  # The suites that build koto in the debug profile outside the test partitions:
   # the stability tests, the v0.23.0 pin test and the exported-function
   # reproduction, which is last in scripts/ci/debug-suites.list because it
   # links /bin/sh to bash. `validate` fails unless this job succeeded.
@@ -253,7 +257,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Same pinned, retried install as the `tests` job.
+      # Same pinned, retried install as the `tests-partition` job.
       - name: Install cargo-nextest
         uses: ./.github/actions/ci-download
         with:

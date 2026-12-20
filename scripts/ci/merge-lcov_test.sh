@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # merge-lcov_test.sh - tests for scripts/ci/merge-lcov.sh
 #
-# Merges small lcov fixtures and checks the union of lines and functions, the
-# summed hit counts, the recounted LF and LH, the summary table, the
-# agreement line both ways, and the usage errors.
+# Merges small lcov fixtures and checks the union of lines, the summed hit
+# counts, the recounted LF and LH, the summary table, the agreement line both
+# ways, a DA checksum field, and the usage errors.
 #
 # validate.yml runs it in the Tests and Coverage job with continue-on-error:
 # it warns about a fault in the merge and never turns the job red.
@@ -47,9 +47,7 @@ fi
 expect "hit counts are summed" "$work/merged.info" 'DA:1,5'
 expect "a line either input hits is hit" "$work/merged.info" 'DA:3,2'
 expect "a line neither input hits stays at zero" "$work/merged.info" 'DA:4,0'
-expect "function calls are summed" "$work/merged.info" 'FNDA:4,f'
-expect "a function either input calls is called" "$work/merged.info" 'FNDA:2,g'
-expect "functions hit are recounted" "$work/merged.info" 'FNH:2'
+if grep -q '^FN' "$work/merged.info"; then fail "function records are left out"; else pass "function records are left out"; fi
 expect "lines found are recounted" "$work/merged.info" 'LF:4'
 expect "lines hit are recounted for a.rs" "$work/merged.info" 'LH:3'
 expect "lines hit are recounted for b.rs" "$work/merged.info" 'LH:1'
@@ -63,10 +61,20 @@ expect "the summary gives the merged figure" "$work/summary.md" '| merged | 2 | 
 expect "inputs that agree say so" "$work/summary.md" 'Every input lists the same 2 files, with the same lines found in each.'
 
 # A third input missing b.rs and with an extra line in a.rs.
-printf '%s\n' 'SF:/src/a.rs' 'DA:1,0' 'DA:2,0' 'DA:3,0' 'DA:4,0' 'DA:5,1' 'end_of_record' 'BRDA:1,0,0,1' >"$work/p3.info"
+printf '%s\n' 'SF:/src/a.rs' 'DA:1,0' 'DA:2,0' 'DA:3,0' 'DA:4,0' 'DA:5,1' 'end_of_record' >"$work/p3.info"
 bash "$script" --out "$work/m3.info" "$work/p1.info" "$work/p3.info" >"$work/s3.md" 2>&1
 expect "inputs that differ say how many files" "$work/s3.md" 'The inputs differ: 2 of 2 files are missing from an input or have different lines found.'
-expect "dropped branch records are named" "$work/s3.md" "$work/p3.info had 1 branch records; the merged report leaves them out."
+
+# A DA line with a checksum field is read by its line and count.
+printf '%s\n' 'SF:/src/a.rs' 'DA:1,3,abc' 'DA:2,0,def' 'DA:3,0' 'DA:4,0' 'end_of_record' 'SF:/src/b.rs' 'DA:1,0' 'DA:2,0' 'end_of_record' >"$work/p4.info"
+bash "$script" --out "$work/m4.info" "$work/p1.info" "$work/p4.info" >"$work/s4.md" 2>&1
+expect "a checksum field doesn't stop the count" "$work/m4.info" 'DA:1,7'
+expect "inputs with checksums still agree" "$work/s4.md" 'Every input lists the same 2 files, with the same lines found in each.'
+
+# An input with no file records differs from one that has them.
+printf '%s\n' 'TN:' >"$work/p5.info"
+bash "$script" --out "$work/m5.info" "$work/p1.info" "$work/p5.info" >"$work/s5.md" 2>&1
+expect "an input with no files is reported" "$work/s5.md" 'The inputs differ: 2 of 2 files are missing from an input or have different lines found.'
 
 # Usage errors exit 2.
 for args in "" "--out" "--out $work/x.info" "--out $work/x.info $work/missing.info" "--bogus $work/p1.info"; do
