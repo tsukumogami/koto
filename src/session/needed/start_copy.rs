@@ -14,11 +14,27 @@
 //! completion marker is looked for in the successor, here first and then in
 //! the bucket, and when it is missing, the owed signal the same way.
 //!
-//! A marker naming a successor this host doesn't hold, or one under another
-//! id, hands nothing over, as routing reads it: the path isn't kept for it.
+//! A successor this host doesn't hold is judged by what backend this is.
+//! Under the cloud backend it may have been made on another host and never
+//! pulled here, its start-copy of P still owed, and nothing may be dropped
+//! by default; so its completion marker, then its owed signal, are read
+//! from the bucket under the successor's own workspace prefix, and judged
+//! as for a held successor. That prefix comes from the successor's
+//! `continued-by` back-reference beside P in the bucket
+//! (`<P prefix>/<P>/ctx/koto/continued-by/<S prefix>/<S>`), whose body
+//! must name the session id P's supersede marker records: the marker names
+//! no prefix, and a successor usually lives under the prefix of the host
+//! that ran `init --supersede`, not P's. A prefix that can't be found that
+//! way (no such back-reference, or more than one) or read is undecided.
+//! Under the local backend an unheld successor doesn't keep the path, since
+//! a local store can't hold copies made elsewhere. A held successor under
+//! another id than the marker records hands nothing over, as routing reads
+//! it: the path isn't kept for it.
+//!
 //! What can't be read is undecided, never taken as absent: a marker that
 //! doesn't check out, a successor whose header can't be read, a completion
-//! marker the bucket couldn't be asked about.
+//! marker the bucket couldn't be asked about, a bucket that can't be read
+//! at all.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -27,13 +43,18 @@ use super::asks::{self, Limit, Missed};
 use super::{read_header, read_prefix, Answer, Bucket, PathReads};
 use crate::decisions::children::start_copy::{complete_key, owed_key};
 use crate::decisions::marker;
-use crate::decisions::route::get_if_listed;
+use crate::decisions::route::{get_if_listed, REQUEST_WAIT};
 use crate::engine::persistence::superseded_by_in_log;
+use crate::session::continues_bucket;
 use crate::session::fleet::shown;
 use crate::session::state_file_name;
 
 /// The most bytes of a completion marker read from the bucket.
 const MAX_COMPLETE_BYTES: usize = 4096;
+
+/// The most bytes of a `continued-by` back-reference read from the bucket:
+/// its body is only a version and a session id.
+const MAX_POINTER_BYTES: usize = 1024;
 
 /// What one session under the path says.
 #[derive(Debug, PartialEq, Eq)]
@@ -85,9 +106,9 @@ fn judge(base: &Path, pred: &str, bucket: &Bucket) -> Seen {
         },
         Err(why) => return Seen::Unread(why),
     };
-    let succ = found.successor.name;
+    let succ = found.successor.name.clone();
     if !base.join(&succ).exists() {
-        return Seen::Clear;
+        return unheld(base, pred, &found, bucket);
     }
     let succ_header = match read_header(base, &succ) {
         Ok(h) => h,
@@ -171,6 +192,117 @@ fn judge(base: &Path, pred: &str, bucket: &Bucket) -> Seen {
     }
 }
 
+/// `pred`, superseded by `found`'s successor, which this host doesn't hold.
+///
+/// Under the local backend a store can't hold copies made elsewhere, so
+/// there is nothing to wait for: the path isn't kept. Under the cloud
+/// backend the successor may have been made on another host and never
+/// pulled here, with its start-copy of `pred` still owed; releasing `pred`
+/// then would let a cleanup delete copies the successor never got. So its
+/// completion marker and owed signal are read from the bucket, at the
+/// prefix its `continued-by` back-reference beside `pred` names
+/// ([`successor_prefix`]): the marker clears it, the signal with no marker
+/// keeps the path, and neither (a successor made by a koto with no
+/// start-copy) clears it, as for a successor held here. A prefix that
+/// can't be found or read, or a bucket that can't be read, is undecided.
+fn unheld(base: &Path, pred: &str, found: &marker::SupersedeMarker, bucket: &Bucket) -> Seen {
+    let succ = &found.successor.name;
+    let (reads, limit) = match bucket {
+        Bucket::None => return Seen::Clear,
+        Bucket::Unavailable => return Seen::Unread("the bucket can't be read".to_string()),
+        Bucket::Reads(reads, limit) => (reads, *limit),
+    };
+    let pred_sid = match read_header(base, pred) {
+        Ok(h) => match h["session_id"].as_str() {
+            Some(sid) => sid.to_string(),
+            None => return Seen::Unread("its header names no session id".to_string()),
+        },
+        Err(why) => return Seen::Unread(why),
+    };
+    let (Some(key), Some(owed)) = (complete_key(&pred_sid), owed_key(&pred_sid)) else {
+        return Seen::Unread("its session id can't name a key".to_string());
+    };
+    let prefix = match successor_prefix(base, pred, found, reads, limit) {
+        Ok(prefix) => prefix,
+        Err(why) => {
+            return Seen::Unread(format!(
+                "its successor {} isn't on this host, and {why}",
+                shown(succ)
+            ))
+        }
+    };
+    let object = format!("{prefix}/{succ}/ctx/{key}");
+    match get_within(reads, limit, object, MAX_COMPLETE_BYTES) {
+        Ok(Some(_)) => return Seen::Clear,
+        Ok(None) => {}
+        Err(why) => return Seen::Unread(why),
+    }
+    let object = format!("{prefix}/{succ}/ctx/{owed}");
+    match get_within(reads, limit, object, MAX_COMPLETE_BYTES) {
+        Ok(Some(_)) => Seen::Owed { succ: succ.clone() },
+        Ok(None) => Seen::Clear,
+        Err(why) => Seen::Unread(why),
+    }
+}
+
+/// The workspace prefix of `found`'s successor, from the back-reference it
+/// keeps beside `pred` in the bucket, `<pred prefix>/<pred>/ctx/koto/
+/// continued-by/<succ prefix>/<succ>` ([`continues_bucket::pointer_key`]).
+/// The supersede marker names the successor by name and id only, and a
+/// successor usually lives under the workspace prefix of the host that ran
+/// `init --supersede`, not `pred`'s, so the back-reference is the one
+/// record that says where it is. The pointer's body names the successor's
+/// session id, which must be the marker's, so a same-named session under
+/// another prefix isn't taken for it. One listing of `pred`'s back-reference
+/// area, then one GET per pointer naming the successor, all inside `limit`.
+/// `Err` when `pred`'s own prefix isn't known here, the reads fail, or no
+/// single pointer names the successor under its id.
+fn successor_prefix(
+    base: &Path,
+    pred: &str,
+    found: &marker::SupersedeMarker,
+    reads: &Arc<dyn PathReads>,
+    limit: Limit,
+) -> Result<String, String> {
+    let succ = &found.successor.name;
+    let pred_prefix = read_prefix(base, pred)
+        .ok_or_else(|| "its own workspace prefix can't be read here".to_string())?;
+    let session = format!("{pred_prefix}/{pred}/");
+    let area = format!("{session}ctx/{}", continues_bucket::CONTINUED_BY);
+    let listed = ask_within(reads, limit, move |r| {
+        r.fleet_list_within(&area, REQUEST_WAIT)
+            .map_err(|e| format!("listing {area} in the bucket failed: {e}"))
+    })?;
+    let mut prefixes = Vec::new();
+    for l in listed {
+        let Some(pointer) = continues_bucket::is_backref_key(&session, &l.key) else {
+            continue;
+        };
+        if &pointer.name != succ {
+            continue;
+        }
+        let body = get_within(reads, limit, l.key.clone(), MAX_POINTER_BYTES)?;
+        let names = body
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v["holder_session_id"].as_str().map(str::to_string));
+        if names.as_deref() == Some(found.successor.id.as_str()) {
+            prefixes.push(pointer.prefix);
+        }
+    }
+    match prefixes.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!(
+            "no back-reference beside it in the bucket names {} under the session id its \
+             supersede marker records, so where to read its start-copy isn't known",
+            shown(succ)
+        )),
+        _ => Err(format!(
+            "more than one back-reference beside it names {} under the same session id",
+            shown(succ)
+        )),
+    }
+}
+
 /// `pred`'s supersede marker as the bucket holds it, when this host's copy
 /// has none. Under the cloud backend a session's context lives in the
 /// bucket, so the local copy usually holds no marker even once it is
@@ -224,10 +356,18 @@ fn get_within(
     key: String,
     max: usize,
 ) -> Result<Option<Vec<u8>>, String> {
+    ask_within(reads, limit, move |r| get_if_listed(r, &key, max))
+}
+
+/// One bucket request, `ask`, inside the call's shared `limit`, as
+/// [`get_within`] runs its read.
+fn ask_within<R: Send + 'static>(
+    reads: &Arc<dyn PathReads>,
+    limit: Limit,
+    ask: impl Fn(&dyn PathReads) -> Result<R, String> + Send + Sync + 'static,
+) -> Result<R, String> {
     let reads = Arc::clone(reads);
-    let got = asks::run(vec![key], 1, limit, move |key: &String| {
-        get_if_listed(reads.as_ref(), key, max)
-    });
+    let got = asks::run(vec![()], 1, limit, move |_: &()| ask(reads.as_ref()));
     match got.into_iter().next() {
         Some(Ok(answer)) => answer,
         Some(Err(Missed::Ended)) => Err("the bucket read ended without an answer".to_string()),

@@ -470,3 +470,90 @@ fn session_needed_is_undecided_when_the_successor_cant_be_read() {
     let said = format!("{}{}", out.stdout, out.stderr);
     assert!(!said.contains("successor"), "{said}");
 }
+
+/// The line `coord` -> `coord-s2` -> `coord-s3`, settled, then left as a
+/// host that never pulled the successors sees it: `coord-s2`'s start-copy
+/// of `coord` owed (its owed signal in the bucket, its completion marker
+/// not), and no local copy of `coord-s2` or `coord-s3`. Returns the bucket
+/// key of `coord-s2`'s completion marker for `coord`, with its bytes, and
+/// the key of `coord-s2`'s back-reference beside `coord`.
+fn an_unpulled_successor_owing_its_copy(h: &Host) -> (String, Vec<u8>, String) {
+    h.init("coord", None);
+    h.init("worker", Some("coord"));
+    let id = h.raise("worker", "q1", "coord");
+    h.moot("worker", &id);
+    let csid = h.session_id("coord");
+    h.supersede("coord-s2", "coord");
+    h.supersede("coord-s3", "coord-s2");
+    let pointer = h.ctx(
+        "coord",
+        &format!("koto/continued-by/{}/coord-s2", prefix_of(&h.ws)),
+    );
+    assert!(h.s3.object(&pointer).is_some(), "no back-reference");
+    let owed = h.ctx("coord-s2", &format!("koto/children-start-owed/{csid}"));
+    assert!(
+        h.s3.object(&owed).is_some(),
+        "the signal isn't in the bucket"
+    );
+    let done = h.ctx("coord-s2", &format!("koto/children-start-complete/{csid}"));
+    let bytes = h.s3.object(&done).expect("the marker isn't in the bucket");
+    h.s3.remove(&done);
+    for s in ["coord-s2", "coord-s3"] {
+        std::fs::remove_dir_all(h.sessions().join(s)).unwrap();
+    }
+    (done, bytes, pointer)
+}
+
+const KEPT: &str = "session coord's decision copies aren't copied into its successor coord-s2 yet";
+
+/// A successor this host never pulled, whose start-copy is owed, still
+/// keeps its predecessor: its owed signal and completion marker are read
+/// from the bucket at the prefix its back-reference names. Once the
+/// marker is there, the predecessor is released.
+#[test]
+fn session_needed_keeps_a_predecessor_whose_unpulled_successor_owes_its_copy() {
+    let h = Host::new();
+    let (done, bytes, _) = an_unpulled_successor_owing_its_copy(&h);
+    let ws = h.ws.to_str().unwrap();
+
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(KEPT), "{}\n{}", out.stdout, out.stderr);
+
+    h.s3.put(&done, &bytes);
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(!said.contains("successor"), "{said}");
+}
+
+/// When the unpulled successor's prefix can't be found (no back-reference
+/// beside the predecessor names it) or read (the listing fails), whether
+/// its start-copy landed isn't known: undecided, exit 2, never released.
+#[test]
+fn session_needed_is_undecided_when_an_unpulled_successors_prefix_isnt_known() {
+    let h = Host::new();
+    let (_, _, pointer) = an_unpulled_successor_owing_its_copy(&h);
+    let ws = h.ws.to_str().unwrap();
+    let pointer_bytes = h.s3.object(&pointer).unwrap();
+    h.s3.remove(&pointer);
+
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        said.contains("whether session coord's decision copies are in its successor"),
+        "{said}"
+    );
+    assert!(said.contains("no back-reference"), "{said}");
+
+    h.s3.put(&pointer, &pointer_bytes);
+    let area = h.ctx("coord", "koto/continued-by/");
+    h.s3.fail("LIST", &area, 500);
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        said.contains("whether session coord's decision copies are in its successor"),
+        "{said}"
+    );
+}
