@@ -406,8 +406,9 @@ pub fn close_without_store(key: &str, harness: &str, why: anyhow::Error) -> Resu
     )
 }
 
-/// Write the dispatched-by link an earlier open of `anchor` was cut off
-/// before writing ([`anchor::repair_dispatcher_link`]), then the children
+/// Write the dispatched-by link an earlier open of `anchor` left missing,
+/// cut off before writing it or recording its write as failed
+/// ([`anchor::repair_dispatcher_link`]), then the children
 /// pointer that open may not have reached either, and print the origin that
 /// leaves. A failure warns on stderr and never fails the open: the next
 /// open tries again.

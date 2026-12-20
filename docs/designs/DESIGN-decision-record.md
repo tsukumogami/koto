@@ -899,7 +899,17 @@ downward builds, for every session in the local store, the names directly above 
 `koto session origin` reports for it (from a `dispatched-by` link, or for an anchor from its
 `anchor_started` event) and, for a workflow session held by an anchor, that anchor, read from the
 `held-by` link directly so a held session that also has its own `dispatched-by` link is below
-both. A session held by an anchor therefore counts as at that anchor's position. Inverting that gives each name's
+both. A session held by an anchor therefore counts as at that anchor's position. An anchor whose
+`dispatched-by` link is missing, which `koto session origin` reports as `unrecorded` (`link not
+found`, or `link write failed: store error` when the open recorded the failure), is below the
+dispatcher its creating event names, read in the same pass over its log (koto#1126). This rule
+was first written before koto kept a dispatcher record in the anchor's own log; once that record
+existed, routing and the cloud walk took the dispatcher from it while this walk still went by the
+link, so an anchor that lost its link dropped out of every list above it while its questions
+were still routed up the tree. The walk now agrees with that record: a dispatcher changed since
+(`continues`, `correction`, `adopted`) wins, and an anchor whose open refused its dispatcher
+(malformed, or naming itself) names none and stands nowhere. The name is the same unchecked
+claim a link would carry. Inverting that gives each name's
 children, and the walk goes down from the position through any number of links, keeping a set of
 names already seen so a loop of links ends. "Below" follows the session names the links carry, not
 the session ids recorded on them, the way `koto session origin` reports a dispatcher: a session
