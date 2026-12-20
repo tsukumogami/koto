@@ -25,7 +25,8 @@
 //! connection is up, and it asks a failed request again after a second. So
 //! each request then runs on a thread of its own, and koto stops waiting at
 //! the end time. That covers writes too, and one may land after koto
-//! stopped waiting: only a command whose writes are create-only, and owed
+//! stopped waiting, or be sent once more by the client's retry if koto is
+//! still running: only a command whose writes are create-only, and owed
 //! until they're seen to land, may set an end time. Once set it can't be
 //! moved or lifted, and it cuts off every later request of the backend, so
 //! a command that does more bucket work afterwards mustn't set one.
@@ -88,7 +89,7 @@ fn cut_off(method: &str, key: &str, sent: bool) -> S3Error {
 }
 
 /// Whether the handle's end time ([`GatedBucket::end_requests_at`]) is why
-/// a request failed. Asking again can't help: no later request is sent.
+/// a request failed. Asking again can't help: no later request is started.
 pub(crate) fn is_cut_off(e: &S3Error) -> bool {
     match e {
         S3Error::Io(io) => io.get_ref().is_some_and(|inner| inner.is::<CutOff>()),
@@ -132,7 +133,7 @@ impl GatedBucket {
     }
 
     /// Stop waiting for every request of this handle, its clones and its
-    /// copies at `until`, and send none after it. The first end time set
+    /// copies at `until`, and start none after it. The first end time set
     /// stands. A request it ends fails with an error [`is_cut_off`] accepts.
     ///
     /// A write koto stopped waiting for may still land: the module docs say

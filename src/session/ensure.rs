@@ -33,7 +33,7 @@
 //! anywhere leaves something `needed` keeps the path for.
 //!
 //! The deadline covers the bucket too ([`Deadline::bound`]): a request still
-//! waiting when it passes is cut off, and none is sent after it. A session
+//! waiting when it passes is cut off, and none is started after it. A session
 //! whose copies weren't checked by then is reported as unread, never as
 //! having nothing to copy. A put cut off may still land; it was spooled
 //! first and is create-only, so the next run finds it in place.
@@ -354,10 +354,12 @@ impl Cx<'_> {
         asked
     }
 
+    /// Whether the deadline has passed; the run is then reported as stopped.
     fn late(&mut self) -> bool {
         self.report.late(self.deadline)
     }
 
+    /// Report that `session` couldn't be read, as [`Report::not_read`] does.
     fn not_read(&mut self, session: &str, why: String) {
         self.report.not_read(self.deadline, session, why);
     }

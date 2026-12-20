@@ -443,7 +443,7 @@ exit 3: ensure marks this store's sessions first, puts nothing, and leaves the o
 sessions alone. A second run puts nothing and leaves the store as it was.
 
 The deadline covers the bucket's answers too, not only the writes: a request still waiting when it
-passes is cut off, the client's own retry included, and none is sent after it. The sessions whose
+passes is cut off, the client's own retry included, and none is started after it. The sessions whose
 copies ensure hadn't finished checking by then are listed under `unread` in its summary and counted
 on stderr, and the run exits 1, so a session that couldn't be read never looks like one with nothing
 to copy. A put cut off that way may still land. It was marked first and is create-only, so the next
