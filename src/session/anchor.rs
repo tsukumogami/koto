@@ -946,6 +946,10 @@ fn count_clear_scan(listings: usize, stats: usize, opens: usize, bytes: usize) {
 /// whose log changed since the process start in `token`, newest first, the
 /// first whose `anchor_started` carries the token's digest. A token with no
 /// readable start time finds nothing.
+///
+/// Every listing, metadata read and log read here goes through
+/// `count_clear_scan`: a test bounds the scan by those counts, so a new
+/// file call belongs there too.
 pub fn find_clear_predecessor(base: &Path, token: &str) -> Option<String> {
     let start = token_start(token)?;
     let want = digest(token);
