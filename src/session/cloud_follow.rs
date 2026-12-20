@@ -462,46 +462,75 @@ impl Stop {
 }
 
 impl CloudBackend {
-    /// Follow `id` to its live session when this host's copy, as the pull
-    /// just left it, is sealed by a replace that kept the name. Nothing is
-    /// changed unless the walk reaches a live session that checks out and
-    /// this host's copy holds nothing it never pushed.
-    pub(super) fn follow_named(&self, id: &str, held: Option<&HeldLogLock>) -> anyhow::Result<()> {
-        if super::offline(id) || self.journal(id).is_open() {
-            return Ok(());
+    /// Follow `id` to its live session when the log this host's copy was
+    /// replaced from, as the pull just left it, is sealed by a replace that
+    /// kept the name. A copy holding writes the bucket never took (a batch
+    /// still open, or a log past its last sync) starts from the bucket's
+    /// copy at its home instead, one GET. `true` when the live session was
+    /// taken; nothing is changed unless the walk reaches one that checks
+    /// out.
+    pub(super) fn follow_named(
+        &self,
+        id: &str,
+        held: Option<&HeldLogLock>,
+    ) -> anyhow::Result<bool> {
+        if super::offline(id) {
+            return Ok(false);
         }
         let Some(local) = self.read_local_state_bytes(id) else {
-            return Ok(());
+            return Ok(false);
         };
         let Ok(home) = self.home_prefix(id) else {
-            return Ok(());
+            return Ok(false);
         };
         let at = SessionPlace {
             prefix: home.prefix.clone(),
             name: id.to_string(),
         };
-        let live = walk(id, &self.prefix, &at, &local, &mut |place| {
+        let mut fetch = |place: &SessionPlace| {
             self.replace_get_etag(&format!(
                 "{}/{}/{}",
                 place.prefix,
                 place.name,
                 state_file_name(&place.name)
             ))
-        })
-        .map_err(|stop| met(stop.refusal(id)))?;
-        let Some(live) = live else {
-            return Ok(());
         };
-        self.adopt_followed(id, &local, live, held)
+        let unpushed =
+            self.journal(id).is_open() || !self.stamp(id).is_some_and(|s| s.matches(&local));
+        let sealed = |log: &[u8]| {
+            superseded_by_in_log(&String::from_utf8_lossy(log))
+                .is_some_and(|f| f.is_replace_seal() && f.by == id)
+        };
+        let start = if sealed(&local) {
+            local.clone()
+        } else if unpushed {
+            match fetch(&at)? {
+                Some((bytes, _)) if sealed(&bytes) => bytes,
+                _ => return Ok(false),
+            }
+        } else {
+            return Ok(false);
+        };
+        let live = walk(id, &self.prefix, &at, &start, &mut fetch)
+            .map_err(|stop| met(stop.refusal(id)))?;
+        let Some(live) = live else {
+            return Ok(false);
+        };
+        self.adopt_followed(id, &local, unpushed, live, held)?;
+        Ok(true)
     }
 
     /// Swap `live`'s log in for this host's copy of `id`, which read `local`,
     /// under the copy's append lock. The live log is staged in a directory
     /// with nothing else, so the old copy's context isn't left beside it.
+    /// A copy holding writes the bucket never took (`unpushed`) is copied
+    /// whole to `.kept-follow/<id>-<its session id>` under the sessions
+    /// directory first, and the command says where.
     fn adopt_followed(
         &self,
         id: &str,
         local: &[u8],
+        unpushed: bool,
         live: Live,
         held: Option<&HeldLogLock>,
     ) -> anyhow::Result<()> {
@@ -515,14 +544,6 @@ impl CloudBackend {
                 message,
             })
         };
-        // Writes this host made and never pushed would go with the old copy.
-        if !self.stamp(id).is_some_and(|s| s.matches(local)) {
-            return Err(refused(format!(
-                "session '{id}' was replaced by the session at {}, and this host's copy holds \
-                 writes it never pushed; they were kept, and nothing was changed",
-                shown(&live.place)
-            )));
-        }
         let local_sid = header_of(local)
             .and_then(|h| h["session_id"].as_str().map(str::to_string))
             .unwrap_or_default();
@@ -538,6 +559,11 @@ impl CloudBackend {
         if tick.is_file() {
             let _ = std::fs::hard_link(&tick, staged.join("tick.lock"));
         }
+        let kept = self
+            .local
+            .base_dir()
+            .join(KEPT_DIR)
+            .join(format!("{id}-{local_sid}"));
         let swap = || {
             if std::fs::read(&state_path).ok().as_deref() != Some(local) {
                 return Err(refused(format!(
@@ -545,6 +571,17 @@ impl CloudBackend {
                      reaching the session at {}; nothing was changed, so run the command again",
                     shown(&live.place)
                 )));
+            }
+            if unpushed {
+                copy_tree(&dir, &kept).map_err(|e| {
+                    refused(format!(
+                        "session '{id}' was replaced by the session at {}, and this host's copy \
+                         holds writes the bucket never took, which koto couldn't keep at {}: \
+                         {e}; nothing was changed",
+                        shown(&live.place),
+                        kept.display()
+                    ))
+                })?;
             }
             let adopted = self.replace_adopt_mirror(
                 id,
@@ -563,14 +600,46 @@ impl CloudBackend {
             Ok(())
         };
         match held {
-            Some(held) => crate::engine::persistence::with_held_log_lock(held, &state_path, swap),
+            Some(held) => crate::engine::persistence::with_held_log_lock(held, &state_path, swap)?,
             None => crate::engine::persistence::with_log_replace_lock(
                 &state_path,
                 crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
                 swap,
-            ),
+            )?,
+        }
+        if unpushed {
+            eprintln!(
+                "warning: session '{id}' was replaced by the session at {}, and this host's copy \
+                 held writes the bucket never took; that copy was kept whole at {}, and this \
+                 command runs on the live session",
+                shown(&live.place),
+                kept.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Where, under the sessions directory, a follow keeps a copy that held
+/// writes the bucket never took. Not a session name, so no listing reads it.
+const KEPT_DIR: &str = ".kept-follow";
+
+/// Copy the directory `from` to `to`, replacing what `to` held.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    if to.exists() {
+        std::fs::remove_dir_all(to)?;
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

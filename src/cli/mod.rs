@@ -2268,7 +2268,11 @@ fn superseded_refusal(
     // backend the successor carries the same name at another place, so the
     // name alone doesn't say which session to continue in.
     let id = if superseded.fence.is_replace_seal() {
-        format!(" (session {})", superseded.fence.by_session_id)
+        format!(
+            " (session {}{})",
+            superseded.fence.by_session_id,
+            crate::engine::persistence::superseded_at(&superseded.fence)
+        )
     } else {
         String::new()
     };
@@ -2277,12 +2281,8 @@ fn superseded_refusal(
          was written; continue in '{}'",
         superseded.fence.by, superseded.newest
     );
-    let fields = serde_json::json!({
-        "superseded_by": superseded.fence.by,
-        "superseded_by_session_id": superseded.fence.by_session_id,
-        "newest": superseded.newest,
-        "actor": superseded.fence.actor,
-    });
+    let mut fields = crate::engine::persistence::superseded_fields(&superseded.fence);
+    fields["newest"] = superseded.newest.into();
     Some((message, fields))
 }
 

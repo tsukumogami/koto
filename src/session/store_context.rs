@@ -379,6 +379,9 @@ pub struct PushRefusal {
     pub code: &'static str,
     /// The refusal's message, which begins with its code.
     pub message: String,
+    /// The fields printed beside the error: for a replace seal, the
+    /// successor's id and its place.
+    pub fields: serde_json::Value,
 }
 
 /// Record that the bucket refused a push of `session` outright: the

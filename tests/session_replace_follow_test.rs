@@ -798,3 +798,62 @@ fn a_place_that_breaks_one_condition_is_refused_naming_it() {
     assert_eq!(v["code"], "session_follow_refused", "{v}");
     assert!(v["error"].as_str().unwrap().contains("prefix"), "{v}");
 }
+
+#[test]
+fn a_write_that_read_the_name_before_a_replace_refuses_naming_the_place() {
+    let h = two_sessions();
+    h.ok(2, &h.w1, &["status", "n"]);
+    let root = log_key(&h.p(), "n");
+    let live_root = h.s3.object(&root).unwrap();
+    let a = h.replaced(&["n"]);
+    let sealed = h.s3.object(&root).unwrap();
+    // Host 2's command reads the root as it was; the replace lands between
+    // that read and its write.
+    h.s3.put(&root, &live_root);
+    h.s3.put_after("LIST", &format!("{}/n/", h.p()), &root, &sealed);
+    let data = r#"{"go":"on"}"#;
+    let out = h.run(
+        2,
+        &h.w1,
+        &["next", "n", "--no-cleanup", "--with-data", data],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let v = parse(&out);
+    assert_eq!(v["error"]["code"], "session_superseded", "{v}");
+    assert_eq!(v["superseded_by_session_id"], a.id.as_str(), "{v}");
+    assert_eq!(v["place"]["prefix"], a.prefix.as_str(), "{v}");
+    assert_eq!(v["place"]["name"], "n", "{v}");
+    // Nothing reached the sealed log or the successor.
+    assert_eq!(h.s3.object(&root).unwrap(), sealed);
+    let successor = h.lines(&log_key(&a.prefix, "n"));
+    assert!(
+        !successor
+            .iter()
+            .any(|l| l["type"] == "transitioned" && l["payload"]["to"] == "done"),
+        "{successor:#?}"
+    );
+
+    // The next command runs on the live session.
+    let out = h.ok(2, &h.w1, &["status", "n"]);
+    assert_live(&out);
+    assert_eq!(h.local_id(2, "n"), a.id);
+    // The refused write wasn't dropped without a word: the old copy is kept
+    // whole, and the command says where.
+    let warned = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(warned.contains(".kept-follow"), "{warned}");
+    let kept = h.root.join("koto-home2/sessions/.kept-follow");
+    let copy = std::fs::read_dir(&kept)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let log = std::fs::read_to_string(copy.join("koto-n.state.jsonl")).unwrap();
+    assert!(log.contains(r#""to":"done""#), "{log}");
+    // A write after it lands on the live session.
+    h.advance(2, "n", "on");
+    let lines = h.lines(&log_key(&a.prefix, "n"));
+    assert!(lines
+        .iter()
+        .any(|l| l["type"] == "transitioned" && l["payload"]["to"] == "done"));
+}

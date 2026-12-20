@@ -3235,11 +3235,23 @@ impl CloudBackend {
         // The first pull of a name the command named follows a replace seal
         // it leaves here to the live session (`cloud_follow.rs`).
         let named = follow::take_named(id);
-        self.pull_state(id, held)?;
-        if named {
-            self.follow_named(id, held)?;
+        let pulled = self.pull_state(id, held);
+        if !named {
+            return pulled;
         }
-        Ok(())
+        // A batch this host never pushed meets the seal when the pull
+        // flushes it: the follow still goes on, from the bucket's copy.
+        if let Err(e) = &pulled {
+            let sealed_here = crate::engine::persistence::session_superseded(e)
+                .is_some_and(|s| s.fence.is_replace_seal() && s.fence.by == id);
+            if !sealed_here {
+                return pulled;
+            }
+        }
+        if self.follow_named(id, held)? {
+            return Ok(());
+        }
+        pulled
     }
 
     /// [`CloudBackend::sync_pull_state_held`]'s pull, with no follow.
@@ -10776,12 +10788,14 @@ pub(crate) fn push_refusal_of(
         return Some(PushRefusal {
             code: "session_migrated",
             message: migrated.to_string(),
+            fields: serde_json::Value::Null,
         });
     }
     if let Some(superseded) = crate::engine::persistence::session_superseded(e) {
         return Some(PushRefusal {
             code: "session_superseded",
             message: superseded.to_string(),
+            fields: crate::engine::persistence::superseded_fields(&superseded.fence),
         });
     }
     None
