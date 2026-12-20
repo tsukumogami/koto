@@ -21,13 +21,17 @@
 //!    every placed part against the package index.
 //! 5. Take N's tick lock (waiting up to `--wait`), its state lock and its
 //!    manifest lock; under them check the log still holds exactly the cut's
-//!    bytes and the same session id, and seal it with a `replaced` fence.
+//!    bytes and the same session id, and that an `--as` name is still free,
+//!    then seal it with a `replaced` fence.
 //!    The packs marker follows, written by the finishing step so a re-run
 //!    after a kill between the fence and the marker writes it.
 //! 6. Swap the successor into N's directory with one exchange, so the name
 //!    is never empty; move the sealed source aside to `N_r<k>`; carry
 //!    entries recorded aimed at N since the cut; release the successor's
 //!    header to the current schema version; remove the staging directory.
+//!    A name another session took meanwhile refuses and is left as it is:
+//!    from the seal until the successor is at its name, the staging
+//!    directory holds its only copy.
 //!
 //! The package is built without N's locks and checked byte for byte under
 //! them, so a large copy never holds up N's ticks. A kill before the seal
@@ -61,6 +65,11 @@ const ATTEMPT_FILE: &str = "attempt.json";
 
 /// The package index in a staging directory's root.
 const PACKAGE_FILE: &str = "package.json";
+
+/// Written in a staging directory's root just before the seal: the source
+/// may carry this attempt's seal from here on. It answers for a source that
+/// was removed afterwards, whose log can't say.
+const SEALING_FILE: &str = "sealing";
 
 /// The highest `k` tried for the sealed source's `N_r<k>`.
 const MAX_SUFFIX: u32 = 10_000;
@@ -385,6 +394,15 @@ pub fn replace(
         if let Err(e) = crate::session::id_check::check_id_log(name, &log) {
             return Ok(Err(busy(e.to_string()).stage("sealing")));
         }
+        // Another session may have taken the `--as` name while the package
+        // was built. After the seal the source can't turn back, so this is
+        // the last point where nothing is lost by refusing.
+        if req.as_name.is_some() && base.join(&target).exists() {
+            return Ok(Err(name_in_use(&target).stage("sealing")));
+        }
+        if let Err(e) = write(&staging.join(SEALING_FILE), b"", "sealing") {
+            return Ok(Err(e));
+        }
         let outcome = crate::engine::persistence::append_supersede_fence(
             &log,
             &built.fence,
@@ -473,13 +491,38 @@ fn refuse_states(
     }
     if let Some(new) = &req.as_name {
         if base.join(new).exists() {
-            return Err(ReplaceError::new(
-                ReplaceErrorCode::NameTaken,
-                format!("a session named '{new}' already exists; pick another name for --as"),
-            ));
+            return Err(name_in_use(new));
         }
     }
     Ok(())
+}
+
+/// The `--as` name is in use and nothing is sealed.
+fn name_in_use(new: &str) -> ReplaceError {
+    ReplaceError::new(
+        ReplaceErrorCode::NameTaken,
+        format!("a session named '{new}' already exists; pick another name for --as"),
+    )
+}
+
+/// The source is sealed and another session holds the name its successor
+/// was to take. The seal names that name, so the successor can't go
+/// elsewhere; it waits in staging until the name is free.
+fn name_taken_after_seal(attempt: &Attempt, staging: &Path) -> ReplaceError {
+    let (name, target) = (&attempt.source, &attempt.target);
+    ReplaceError::new(
+        ReplaceErrorCode::NameTaken,
+        format!(
+            "'{name}' is sealed, but another session holds the name '{target}' its successor \
+             takes; that session was left as it is, and the successor is kept in {}. Free the \
+             name, then run the replace again to finish. `koto session cleanup {target}` frees \
+             it by deleting the session there, so finish or save that one first",
+            staging.display()
+        ),
+    )
+    .stage("carrying")
+    .sealed()
+    .run_again()
 }
 
 pub(super) fn sealed_refusal(name: &str, fence: &SupersedeFence) -> ReplaceError {
@@ -598,12 +641,26 @@ fn attempts(base: &Path, name: &str) -> Vec<(PathBuf, Attempt)> {
 /// Whether `attempt`'s seal is in place: in N's log, in the sealed source
 /// the swap moved into staging, or past the swap with the successor at its
 /// name. Before that, the attempt is dead and N is as it was.
+///
+/// A source that is gone, or whose name holds another session, can't say.
+/// The attempt then counts as sealed when it got as far as sealing, so its
+/// successor is finished rather than swept.
 fn attempt_sealed(base: &Path, staging: &Path, attempt: &Attempt) -> bool {
     let ours = |path: &Path| fence_of(path).is_some_and(|f| f.by_session_id == attempt.sid);
     ours(&log_of(&base.join(&attempt.source), &attempt.source))
         || ours(&log_of(&staging.join(&attempt.source), &attempt.source))
-        || header_of(&log_of(&base.join(&attempt.target), &attempt.target))
-            .is_some_and(|h| h["session_id"] == attempt.sid.as_str())
+        || holds_id(&base.join(&attempt.target), &attempt.target, &attempt.sid)
+        || (staging.join(SEALING_FILE).exists()
+            && !holds_id(
+                &base.join(&attempt.source),
+                &attempt.source,
+                &attempt.source_id,
+            ))
+}
+
+/// Whether the session `name` in `dir` has the id `id`.
+fn holds_id(dir: &Path, name: &str, id: &str) -> bool {
+    header_of(&log_of(dir, name)).is_some_and(|h| h["session_id"] == id)
 }
 
 /// Finish an earlier attempt whose seal is in place, or `None` when it
@@ -617,6 +674,15 @@ fn finish_attempt(
         return Ok(None);
     }
     if !attempt_sealed(local.base_dir(), staging, attempt) {
+        return Ok(None);
+    }
+    // Nothing is left to place, and the successor isn't at its name either:
+    // an earlier run placed it, and it was removed or replaced since. The
+    // directory holds no session, so it can go.
+    let target = attempt.target.as_str();
+    if !staging.join(target).exists()
+        && !holds_id(&local.base_dir().join(target), target, &attempt.sid)
+    {
         return Ok(None);
     }
     eprintln!(
@@ -646,9 +712,22 @@ fn finish_sealed(
     let target = attempt.target.as_str();
     let staged = staging.join(target);
     let at_target = base.join(target);
-    let is_successor = |dir: &Path| {
-        header_of(&log_of(dir, target)).is_some_and(|h| h["session_id"] == attempt.sid.as_str())
+    let is_successor = |dir: &Path| holds_id(dir, target, &attempt.sid);
+    // The source this attempt sealed, and no other session that may sit at
+    // its name now.
+    let is_sealed_source =
+        |dir: &Path| fence_of(&log_of(dir, name)).is_some_and(|f| f.by_session_id == attempt.sid);
+
+    // The successor still waits in staging and its name is another
+    // session's: refuse before writing anything.
+    let name_is_free = || {
+        !at_target.exists() || is_successor(&at_target) || {
+            target == name && is_sealed_source(&at_target)
+        }
     };
+    if is_successor(&staged) && !name_is_free() {
+        return Err(name_taken_after_seal(attempt, staging));
+    }
 
     // The packs marker, in the sealed source wherever it is now: decision
     // verbs meet it through the listing they already make. It travels with
@@ -657,10 +736,10 @@ fn finish_sealed(
     let source_dir = if target == name {
         [&at_target, &staged]
             .into_iter()
-            .find(|d| d.is_dir() && !is_successor(d) && log_of(d, name).exists())
+            .find(|d| is_sealed_source(d))
             .cloned()
     } else {
-        Some(base.join(name)).filter(|d| log_of(d, name).exists())
+        Some(base.join(name)).filter(|d| is_sealed_source(d))
     };
     if let Some(dir) = source_dir {
         let marker = dir
@@ -676,15 +755,38 @@ fn finish_sealed(
         }
     }
     fault("after-seal");
+    pause("sealed");
+
+    // Put the successor at its name, which must hold nothing: the rename
+    // refuses an existing target, so a session that took the name since the
+    // check above is never written over.
+    let place_successor = || {
+        use crate::engine::atomic_fs::AtomicCreateError;
+        crate::engine::atomic_fs::atomic_rename_dir(&staged, &at_target).map_err(|e| match e {
+            AtomicCreateError::Collision => name_taken_after_seal(attempt, staging),
+            AtomicCreateError::Io(e) => io_failed(
+                "carrying",
+                true,
+                "the successor can't be moved to its name",
+                e,
+            ),
+        })
+    };
 
     let mut sealed_at = name.to_string();
     if target == name {
         // The swap: the successor takes N's directory and the sealed
         // source lands in staging, in one step.
-        if staged.is_dir() && is_successor(&staged) && !is_successor(&at_target) {
-            crate::engine::atomic_fs::exchange_dirs(&staged, &at_target)
-                .map_err(|e| io_failed("carrying", true, "the successor can't be swapped in", e))?;
-            fault("after-exchange");
+        if is_successor(&staged) && !is_successor(&at_target) {
+            if is_sealed_source(&at_target) {
+                crate::engine::atomic_fs::exchange_dirs(&staged, &at_target).map_err(|e| {
+                    io_failed("carrying", true, "the successor can't be swapped in", e)
+                })?;
+                fault("after-exchange");
+            } else {
+                // The sealed source was removed: the name is free, or taken.
+                place_successor()?;
+            }
         }
         // The sealed source, now in staging, moves aside to N_r<k>.
         if staged.is_dir() && !is_successor(&staged) {
@@ -730,15 +832,23 @@ fn finish_sealed(
         } else if let Some(found) = sealed_source_name(&base, name, &attempt.sid) {
             sealed_at = found;
         }
-    } else if staged.is_dir() && !at_target.exists() {
-        crate::engine::atomic_fs::atomic_rename_dir(&staged, &at_target).map_err(|e| {
-            io_failed(
-                "carrying",
-                true,
-                "the successor can't be moved to its name",
-                e,
-            )
-        })?;
+    } else if is_successor(&staged) {
+        place_successor()?;
+    }
+
+    // Everything below writes to the session at the name and then removes
+    // the staging directory, so that session must be this successor.
+    if !is_successor(&at_target) {
+        return Err(ReplaceError::failed(
+            "carrying",
+            true,
+            format!(
+                "the session at '{target}' isn't the successor {} this replace made, so \
+                 nothing was written to it and {} was kept",
+                attempt.sid,
+                staging.display()
+            ),
+        ));
     }
 
     // Late entries: anything recorded aimed at N's ids since the cut.

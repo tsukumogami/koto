@@ -51,6 +51,15 @@ pub fn created_id(state_path: &Path, session_id: &str) {
     }
 }
 
+/// The id this process first read of the log at `state_path`, if it read one.
+pub fn noted_id(state_path: &Path) -> Option<String> {
+    ids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key(state_path))
+        .cloned()
+}
+
 /// Forget the id this process read of the log at `state_path`, as it
 /// removes that session itself.
 pub fn forget_id(state_path: &Path) {

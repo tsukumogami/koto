@@ -56,7 +56,52 @@ pub trait QuestionHost {
         let _ = (raiser, name);
         false
     }
+
+    /// The anchors superseding runs took over, read once for a whole read
+    /// ([`Takeovers`]). A host that can't tell keeps the default, none, so
+    /// only an anchor itself acts for it, and a stamped entry counts only
+    /// from the anchor or a run continuing the addressee: the conservative
+    /// reading.
+    fn takeovers(&self) -> Takeovers {
+        Takeovers::default()
+    }
 }
+
+/// Which names stand for an anchor a superseding run took over, as one
+/// read of the store gives them (koto#1007).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Takeovers {
+    /// Each anchor taken over now, with the names standing for it: every
+    /// later member of the run it handed over, from the first hop to the
+    /// newest, and the anchor holding each. Such a name may answer, pass up
+    /// and carry a question waiting on the anchor, as a run may one waiting
+    /// on a run it continues.
+    pub now: BTreeMap<String, BTreeSet<String>>,
+    /// Each anchor some run of which was ever handed, through confirmed
+    /// hops, to a run under another anchor, with the later members of that
+    /// run and the anchors holding them. It reads only supersede markers
+    /// and links, so unlike `now` it holds through a later hand-over or a
+    /// live run opened under the old anchor. It lasts only while the
+    /// sessions it reads are in the store: removing the superseded run, or
+    /// a later member between it and the writer, ends it, and a question
+    /// closed only by a stamped entry then reads open again, as one
+    /// answered for a `session:` addressee does when that run is removed.
+    /// A [`STOOD_FOR`] stamp is honoured by it. It is looser than `now`: it
+    /// skips the single-newest and no-live-run checks, so a stamp written
+    /// by hand would count for either of two runs an anchor's runs were
+    /// split between. koto never writes one that way; it stamps only an
+    /// entry `now` allowed when it was written.
+    pub once: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// The subject field koto stamps on an answer, pass-up or carry it
+/// accepted because its writer's run took over an anchor
+/// ([`Runs::took_over`]): `anchor:<name>`. The entry keeps counting while
+/// [`Takeovers::once`] holds for the writer and that anchor: through
+/// another hand-over or a live run opened under the old anchor, but not
+/// past the superseded run's removal. koto refuses these kinds through `decisions
+/// record`, so only its own writers set the field.
+pub const STOOD_FOR: &str = "stood_for";
 
 /// A raiser's place on the fleet tree, as the lifecycle writer rules read
 /// it. Each is a session or anchor name.
@@ -331,6 +376,7 @@ pub struct Runs<'a> {
     cache: RefCell<BTreeMap<String, Vec<String>>>,
     trees: RefCell<BTreeMap<String, Option<RaiserTree>>>,
     in_tree: RefCell<BTreeMap<(String, String), bool>>,
+    takeovers: RefCell<Option<Takeovers>>,
 }
 
 impl<'a> Runs<'a> {
@@ -340,7 +386,36 @@ impl<'a> Runs<'a> {
             cache: RefCell::new(BTreeMap::new()),
             trees: RefCell::new(BTreeMap::new()),
             in_tree: RefCell::new(BTreeMap::new()),
+            takeovers: RefCell::new(None),
         }
+    }
+
+    /// [`Runs::new`], with the takeovers a caller already read from its own
+    /// listing of the store, so the read doesn't list it again.
+    pub fn with_takeovers(backend: &'a dyn QuestionHost, takeovers: Takeovers) -> Self {
+        let runs = Runs::new(backend);
+        *runs.takeovers.borrow_mut() = Some(takeovers);
+        runs
+    }
+
+    /// Whether `anchor`'s names in `pick` of the takeovers include `name`.
+    /// The host's takeovers are read once, the first time a read needs
+    /// them, unless the caller handed them in.
+    fn in_takeovers(
+        &self,
+        pick: fn(&Takeovers) -> &BTreeMap<String, BTreeSet<String>>,
+        name: &str,
+        anchor: &str,
+    ) -> bool {
+        if self.takeovers.borrow().is_none() {
+            let t = self.backend.takeovers();
+            *self.takeovers.borrow_mut() = Some(t);
+        }
+        self.takeovers
+            .borrow()
+            .as_ref()
+            .and_then(|t| pick(t).get(anchor))
+            .is_some_and(|names| names.contains(name))
     }
 
     /// The raiser's place on the tree ([`QuestionHost::raiser_tree`]),
@@ -372,6 +447,20 @@ impl<'a> Runs<'a> {
         self.backend
     }
 
+    /// Whether `name` stands for `anchor` because its run took the anchor
+    /// over ([`Takeovers::now`]).
+    pub fn took_over(&self, name: &str, anchor: &str) -> bool {
+        self.in_takeovers(|t| &t.now, name, anchor)
+    }
+
+    /// Whether entry `e`, recorded or written by `name`, carries koto's
+    /// [`STOOD_FOR`] stamp for `anchor` and `name` once took that anchor
+    /// over ([`Takeovers::once`]).
+    pub fn stood_for(&self, e: &DecisionBody, name: &str, anchor: &str) -> bool {
+        subject_str(e, STOOD_FOR) == Some(format!("anchor:{anchor}").as_str())
+            && self.in_takeovers(|t| &t.once, name, anchor)
+    }
+
     /// `name` and every session it continues.
     pub fn stands_for(&self, name: &str) -> Vec<String> {
         if let Some(hit) = self.cache.borrow().get(name) {
@@ -396,11 +485,22 @@ pub fn raised_by(runs: &Runs, question: &DecisionBody, recorder: &str, recorder_
 }
 
 /// Whether the session `recorder` is, or continues, the session or anchor
-/// `current` names.
+/// `current` names, or stands for an anchor `current` names because its
+/// run took that anchor over ([`Runs::took_over`]).
 pub fn addressed_to(runs: &Runs, current: &Recipient, recorder: &str) -> bool {
     runs.stands_for(recorder)
         .iter()
         .any(|s| waits_on_session(current, s))
+        || matches!(current, Recipient::Anchor(a) if runs.took_over(recorder, a))
+}
+
+/// [`addressed_to`] for a stored entry `e` recorded in `recorder`: also
+/// true when koto stamped `e` as written for the anchor `current` names
+/// and the recorder once took that anchor over ([`Runs::stood_for`]), so
+/// an answer or pass-up that counted when written keeps counting.
+pub fn addressed_entry(runs: &Runs, current: &Recipient, recorder: &str, e: &DecisionBody) -> bool {
+    addressed_to(runs, current, recorder)
+        || matches!(current, Recipient::Anchor(a) if runs.stood_for(e, recorder, a))
 }
 
 /// Whether the session `recorder` (whose header id is `recorder_id`) may
@@ -470,8 +570,10 @@ pub fn is_lifecycle(kind: &str) -> bool {
 ///
 /// - `carried` from the raiser (or a session continuing it, which is how a
 ///   replacement run's open step writes), a session at the raiser's place,
-///   or one above it on its dispatcher chain, and only to a session or
-///   anchor in the raiser's tree.
+///   one above it on its dispatcher chain, or one standing for an anchor
+///   at that place or on that chain because its run took the anchor over
+///   ([`Runs::took_over`]), and only to a session or anchor in the
+///   raiser's tree.
 /// - `moot` from the raiser, a session continuing it, or its dispatcher
 ///   chain.
 /// - `settled-on-intent` only from a root of the question's own tree.
@@ -503,9 +605,21 @@ pub fn lifecycle_rule(
             .iter()
             .any(|w| &t.position == w || t.above.contains(w))
     });
+    // A writer standing for an anchor on the chain because its run took
+    // that anchor over holds the anchor's place for a carry (koto#1007).
+    // So does one whose carry koto stamped as written for such an anchor
+    // when it took it over, whatever the lane did since. Read only when
+    // nothing else lets the writer carry, since it reads the whole store.
+    let took_over_chain = || {
+        tree.as_ref().is_some_and(|t| {
+            std::iter::once(&t.position)
+                .chain(t.above.iter())
+                .any(|p| runs.took_over(writer, p) || runs.stood_for(e, writer, p))
+        })
+    };
     match e.kind.as_str() {
         "carried" => {
-            if !(by_raiser || on_chain) {
+            if !(by_raiser || on_chain || took_over_chain()) {
                 return Some(reasons::WRITER);
             }
             match subject_str(e, "to").map(Recipient::parse) {
@@ -565,7 +679,8 @@ fn walk<'i>(
             }
             recipient_of(r).is_some_and(|to| {
                 !matches!(to, Recipient::Untyped(_)) && &to != current && destination_kept(r, &to)
-            }) && may_pass(runs, question, current, &r.session.name, &r.session.id)
+            }) && (may_pass(runs, question, current, &r.session.name, &r.session.id)
+                || addressed_entry(runs, current, &r.session.name, r))
         });
         let Some(i) = next else { break };
         let r = pending.remove(i);
@@ -1170,7 +1285,7 @@ fn judge_closing(
             if is_program_answer(e) {
                 return (false, Some(reasons::NOT_ADDRESSEE), false);
             }
-            if holders.iter().any(|h| addressed_to(runs, current, h)) {
+            if holders.iter().any(|h| addressed_entry(runs, current, h, e)) {
                 (true, None, false)
             } else {
                 (false, Some(reasons::NOT_ADDRESSEE), false)

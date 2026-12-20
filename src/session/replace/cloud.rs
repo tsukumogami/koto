@@ -24,8 +24,12 @@
 //!    scratch copy of N, where step 2's build hashes each against the log,
 //!    and the successor is built and checked in staging.
 //! 6. The successor goes up at its place: the name index entry first, then
-//!    every part a listing of the place doesn't already show, then its log,
-//!    create-only and pending.
+//!    its log, create-only and pending, which takes the place before
+//!    anything else is written there. A listing of the place then shows
+//!    whether another session has files there with no log yet, the attempt
+//!    record notes that it doesn't (`place_clean`), and every part the
+//!    listing doesn't already show follows. Until that is noted, only the
+//!    log counts as this attempt's there.
 //! 7. One listing of N's migration marker, then the floor read, then one read
 //!    of each child `--child-gone` named, the last reads before the seal.
 //! 8. The seal: N's log as read plus one `session_superseded` line, PUT
@@ -42,6 +46,13 @@
 //!
 //! A run killed anywhere from step 4 on leaves its record, and running the
 //! same command again on the same machine finishes it.
+//!
+//! A session that isn't the source or this attempt's successor is never
+//! written to or deleted. In the bucket the create-only log sees to that. On
+//! this host, where a session can exist with no copy in the bucket, the one
+//! at the successor's name is checked before the record, before the seal and
+//! before the mirror is swapped ([`refuse_taken_here`]), and a run that stopped
+//! inside that swap is settled by the next one ([`settle_swaps`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -64,7 +75,7 @@ use crate::engine::types::{
     AbsorbedSession, Event, EventPayload, NameForwarded, SealRevoked, SessionPlace,
     CURRENT_SCHEMA_VERSION, NAME_FORWARDED, PENDING_SCHEMA_VERSION, SEAL_REVOKED,
 };
-use crate::session::cloud::{CloudBackend, PulledState, PutIf};
+use crate::session::cloud::{CloudBackend, PulledState, PutIf, REPLACE_RECORD_AREA as RECORD_AREA};
 use crate::session::floor::{FloorEffect, FloorUnmet};
 use crate::session::state_file_name;
 
@@ -74,8 +85,11 @@ const RECORD_VERSION: u32 = 1;
 /// The `--as` claim, in the new name's prefix.
 const CLAIM_OBJECT: &str = "replace-target.json";
 
-/// Where an attempt record sits under the source's prefix.
-const RECORD_AREA: &str = "replace/";
+/// A copy of the attempt record, kept in the staging directory from just
+/// before this host takes the successor until the record is deleted. After a
+/// replace that keeps the name, the name leads to the successor, and the copy
+/// is what still says where the source and its record are.
+const RECORD_COPY: &str = "record.json";
 
 /// The packs marker, under the source's `ctx/`.
 fn marker_rel() -> String {
@@ -111,9 +125,21 @@ struct Record {
     claim: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     children_gone: Vec<String>,
+    /// A listing made after this attempt's log took the place showed no
+    /// other session's files there. No part is placed before this is
+    /// recorded, and until it is, a run looks again and a removal deletes
+    /// only the log.
+    #[serde(default)]
+    place_clean: bool,
 }
 
 impl Record {
+    /// Whether nothing but this attempt writes at its place: the prefix is
+    /// made from its own id, or a listing has shown no one else's files.
+    fn owns_place(&self) -> bool {
+        self.place_clean || self.place.prefix == synthetic_prefix(&self.sid)
+    }
+
     fn same_cut(&self, cut: &Cut) -> bool {
         self.through_seq == cut.through_seq
             && self.events_sha256 == crate::session::sync_stamp::sha256_hex(&cut.event_bytes)
@@ -161,12 +187,18 @@ impl Run<'_> {
         format!("{}{RECORD_AREA}{sid}.json", self.src())
     }
 
-    /// Where a successor with id `sid` of the source with `header` lives.
-    /// `from` is whether `--from` brings the source here from its workspace.
-    fn place_for(&self, sid: &str, header: &Value, from: bool) -> SessionPlace {
+    /// Where a successor with id `sid` of the session `source_id`, whose
+    /// log's header is `header`, lives.
+    fn place_for(&self, sid: &str, source_id: &str, header: &Value) -> SessionPlace {
+        // A successor that kept its name lives at its own P', so replacing it
+        // again keeps the name the same way.
+        let kept = self.src_prefix == self.cloud.replace_own_prefix()
+            || self.src_prefix == synthetic_prefix(source_id);
         let prefix = if self.req.as_name.is_some() {
             name_workspace(&self.src_prefix, header)
-        } else if from {
+        } else if !kept {
+            // --from, or a session that lives in another workspace: the
+            // successor is this workspace's.
             self.cloud.replace_own_prefix().to_string()
         } else {
             synthetic_prefix(sid)
@@ -200,6 +232,91 @@ fn name_workspace(prefix: &str, header: &Value) -> String {
         .or_else(|| header["root"]["prefix"].as_str())
         .unwrap_or(prefix)
         .to_string()
+}
+
+fn machine_id() -> Result<String, ReplaceError> {
+    crate::session::version::get_or_create_machine_id().map_err(|e| {
+        ReplaceError::failed(
+            "checking",
+            false,
+            format!("this machine's id can't be read: {e:#}"),
+        )
+    })
+}
+
+/// Finish an attempt on `name` that stopped after this host took its
+/// successor, from the record copy its staging directory still holds. Its
+/// release and the swap are done, and this host's copy of the successor may
+/// have been written to since, so all that's left is its claim and record.
+fn finish_taken_here(
+    cloud: &CloudBackend,
+    req: &ReplaceRequest,
+    opts: &CloudOptions,
+    base: &Path,
+    name: &str,
+) -> Result<Option<ReplaceOutcome>, ReplaceError> {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Ok(None);
+    };
+    for entry in entries.flatten() {
+        let Some(rec) = std::fs::read(entry.path().join(RECORD_COPY))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
+        else {
+            continue;
+        };
+        if rec.source != name || entry.file_name().to_str() != Some(&staging_name(name, &rec.sid)) {
+            continue;
+        }
+        let run = Run {
+            cloud,
+            req,
+            name: name.to_string(),
+            target: rec.target.clone(),
+            src_prefix: rec.source_prefix.clone(),
+            machine: machine_id()?,
+            options: options_digest(req, opts),
+        };
+        if !adopted_here(&run, &rec) {
+            continue;
+        }
+        refuse_other_target(&run, &rec)?;
+        eprintln!("koto session replace: finishing the replace of '{name}' an earlier run sealed");
+        return Ok(Some(ReplaceOutcome {
+            resumed: true,
+            ..released_here(&run, &rec, &entry.path(), None)
+        }));
+    }
+    Ok(None)
+}
+
+/// The command that finishes an attempt on `name` into `target`.
+fn rerun(name: &str, target: &str) -> String {
+    if target == name {
+        format!("koto session replace {name}")
+    } else {
+        format!("koto session replace {name} --as {target}")
+    }
+}
+
+/// Refuse to finish the earlier attempt `rec` for a run that asked for
+/// another successor, so its result is never reported as this run's. A re-run
+/// may leave out the `--as` the attempt was given.
+fn refuse_other_target(run: &Run<'_>, rec: &Record) -> Result<(), ReplaceError> {
+    match &run.req.as_name {
+        Some(asked) if *asked != rec.target => Err(ReplaceError::new(
+            ReplaceErrorCode::SourceSealed,
+            format!(
+                "an earlier replace of '{}' into '{}' (session id {}) hasn't finished, and this \
+                 run asks for '{asked}'; finish that one first, then run this one again",
+                run.name, rec.target, rec.sid
+            ),
+        )
+        .successor(rec.target.clone())
+        .sealed()
+        .next(rerun(&run.name, &rec.target))),
+        _ => Ok(()),
+    }
 }
 
 /// P': the first 16 hex characters of the SHA-256 of the successor's id.
@@ -266,6 +383,15 @@ pub fn replace(
     cloud
         .replace_writable()
         .map_err(|e| ReplaceError::new(ReplaceErrorCode::Unsupported, format!("{e:#}")))?;
+    let base = cloud.replace_base().to_path_buf();
+    std::fs::create_dir_all(&base)
+        .map_err(|e| io_failed("checking", false, "the sessions directory can't be made", e))?;
+    let _name_lock = lock_name(&base, &name, req.wait)?;
+    // Before anything reads this host's copy of N: it says where N lives.
+    settle_swaps(cloud, &base, &name)?;
+    if let Some(done) = finish_taken_here(cloud, req, opts, &base, &name)? {
+        return Ok(done);
+    }
 
     let src_prefix = match &opts.from {
         Some(dir) => crate::session::local::prefix_for_workspace(dir).map_err(|e| {
@@ -282,26 +408,15 @@ pub fn replace(
             .map(|h| h.prefix)
             .unwrap_or_else(|_| cloud.replace_own_prefix().to_string()),
     };
-    let machine = crate::session::version::get_or_create_machine_id().map_err(|e| {
-        ReplaceError::failed(
-            "checking",
-            false,
-            format!("this machine's id can't be read: {e:#}"),
-        )
-    })?;
     let run = Run {
         cloud,
         req,
         name: name.clone(),
         target: req.target().to_string(),
         src_prefix,
-        machine,
+        machine: machine_id()?,
         options: options_digest(req, opts),
     };
-    let base = cloud.replace_base().to_path_buf();
-    std::fs::create_dir_all(&base)
-        .map_err(|e| io_failed("checking", false, "the sessions directory can't be made", e))?;
-    let _name_lock = lock_name(&base, &name, req.wait)?;
 
     // ---- the source, read once ----
     let pulled = cloud
@@ -348,6 +463,7 @@ pub fn replace(
                     .successor(f.by.clone())
                     .sealed());
                 }
+                refuse_other_target(&run, &rec)?;
                 eprintln!(
                     "koto session replace: finishing the replace of '{name}' an earlier run sealed"
                 );
@@ -363,8 +479,9 @@ pub fn replace(
         }
         let last_seq = pulled.events.last().map(|e| e.seq).unwrap_or(0);
         if rec.through_seq < last_seq {
-            remove_attempt(&run, &rec);
-            swept += 1;
+            if remove_attempt(&run, &rec) {
+                swept += 1;
+            }
             continue;
         }
         if resume.is_none()
@@ -411,17 +528,21 @@ pub fn replace(
     // The kept attempt's log already says which children the caller was told
     // had stopped, so one that says otherwise is built again from the start.
     if let Some(told_of_others) = resume.take_if(|r| r.children_gone != gone.names()) {
-        remove_attempt(&run, &told_of_others);
-        swept += 1;
+        if remove_attempt(&run, &told_of_others) {
+            swept += 1;
+        }
     }
+
+    let replaceable = replaceable_here(&run, &run.target, None, &cut.header);
+    refuse_taken_here(&run, &run.target, &replaceable)?;
 
     // ---- the record, the first write ----
     let resumed_before_seal = resume.is_some();
-    let rec = match resume {
+    let mut rec = match resume {
         Some(rec) => rec,
         None => {
             let sid = mint_session_id()?;
-            let place = run.place_for(&sid, &cut.header, opts.from.is_some());
+            let place = run.place_for(&sid, cut.session_id(), &cut.header);
             if place.prefix != synthetic_prefix(&sid) {
                 refuse_taken_place(&run, &place)?;
             }
@@ -442,6 +563,7 @@ pub fn replace(
                 restart: req.restart,
                 claim: req.as_name.is_some(),
                 children_gone: gone.names(),
+                place_clean: false,
             };
             match cloud.replace_put_if(
                 &run.record_key(&sid),
@@ -497,7 +619,7 @@ pub fn replace(
     std::fs::create_dir_all(&staging)
         .map_err(|e| io_failed("copying", false, "the staging directory can't be made", e))?;
     let result = place_and_seal(
-        &run, &rec, &cut, &listing, &pulled, opts, ctx, &gone, &staging,
+        &run, &mut rec, &cut, &listing, &pulled, opts, ctx, &gone, &staging,
     );
     match result {
         Ok(Sealed::Ours { etag, template }) => {
@@ -538,6 +660,124 @@ pub fn replace(
             let _ = std::fs::remove_dir_all(&staging);
             Err(e)
         }
+    }
+}
+
+/// Record that nothing at `rec`'s place but its log is there, before its
+/// first part goes up. On the ETag the record is read at: a sweep on another
+/// host may have deleted it, and it isn't brought back.
+fn note_place_clean(run: &Run<'_>, rec: &mut Record) -> Result<(), Failed> {
+    let key = run.record_key(&rec.sid);
+    let cant = |e: String| {
+        Box::new((
+            bucket_failed(
+                "copying",
+                false,
+                "that the successor's place is free can't be recorded",
+                e,
+            ),
+            true,
+        ))
+    };
+    let Some((_, etag)) = run
+        .cloud
+        .replace_get_etag(&key)
+        .map_err(|e| cant(format!("{e:#}")))?
+    else {
+        return Err(Box::new((
+            ReplaceError::failed(
+                "copying",
+                false,
+                "another replace removed this one's attempt record; run the replace again",
+            ),
+            false,
+        )));
+    };
+    let noted = Record {
+        place_clean: true,
+        ..rec.clone()
+    };
+    match run
+        .cloud
+        .replace_put_if(&key, &serde_json::to_vec(&noted).unwrap(), Some(&etag))
+    {
+        PutIf::Done(_) => {
+            *rec = noted;
+            Ok(())
+        }
+        PutIf::Refused => Err(cant("it changed while it was being written".to_string())),
+        PutIf::Unsupported => Err(Box::new((unsupported_conditional(), true))),
+        PutIf::Failed(e) => Err(cant(e)),
+    }
+}
+
+/// Why an attempt stopped before its seal, and whether it stays for a re-run
+/// to finish (`true`) or is removed.
+type Failed = Box<(ReplaceError, bool)>;
+
+/// Put the successor's log, pending, at `key`, its place: create-only, or
+/// the one an earlier run of this attempt put there. Returns the log the
+/// place holds.
+///
+/// An earlier run's log is kept, so the mirror and the bucket agree byte for
+/// byte, unless this run gathered a different package (a record another
+/// session aimed at the source in between, say). The seal names the package,
+/// so the log has to name the same one.
+fn place_log(
+    cloud: &CloudBackend,
+    rec: &Record,
+    key: &str,
+    built: &super::local::Built,
+) -> Result<Vec<u8>, Failed> {
+    let keep = |e: ReplaceError| Box::new((e, true));
+    let cant = |e: String| {
+        keep(bucket_failed(
+            "copying",
+            false,
+            "the successor's log can't be placed",
+            e,
+        ))
+    };
+    match cloud.replace_put_if(key, &built.log_bytes, None) {
+        PutIf::Done(_) => return Ok(built.log_bytes.clone()),
+        PutIf::Refused => {}
+        PutIf::Unsupported => return Err(keep(unsupported_conditional())),
+        PutIf::Failed(e) => return Err(cant(e)),
+    }
+    let (remote, etag) = cloud
+        .replace_get_etag(key)
+        .map_err(|e| {
+            keep(unread(
+                &e,
+                format!("the successor's log can't be read back: {e:#}"),
+            ))
+        })?
+        .ok_or_else(|| cant("it was refused as already there, and is gone".to_string()))?;
+    let header = header_of(&remote).unwrap_or(Value::Null);
+    if header["session_id"] != rec.sid.as_str() {
+        return Err(Box::new((
+            ReplaceError::new(
+                ReplaceErrorCode::NameTaken,
+                format!(
+                    "a session named '{}' is already at {}/{}; pick another name with --as",
+                    rec.place.name, rec.place.prefix, rec.place.name
+                ),
+            ),
+            false,
+        )));
+    }
+    let package = header["absorbed"]
+        .as_array()
+        .and_then(|a| a.last())
+        .and_then(|a| a["package"].as_str());
+    if package == built.fence.package.as_deref() {
+        return Ok(remote);
+    }
+    match cloud.replace_put_if(key, &built.log_bytes, Some(&etag)) {
+        PutIf::Done(_) => Ok(built.log_bytes.clone()),
+        PutIf::Refused => Err(cant("it changed while it was being written".to_string())),
+        PutIf::Unsupported => Err(keep(unsupported_conditional())),
+        PutIf::Failed(e) => Err(cant(e)),
     }
 }
 
@@ -608,29 +848,186 @@ fn refuse_migration(
 /// Refuse a place another session already holds: under `--as` or
 /// `--from`, the successor's natural place.
 fn refuse_taken_place(run: &Run<'_>, place: &SessionPlace) -> Result<(), ReplaceError> {
-    let key = format!(
-        "{}/{}/{}",
-        place.prefix,
-        place.name,
-        state_file_name(&place.name)
-    );
-    match run.cloud.replace_listed(&key) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(ReplaceError::new(
-            ReplaceErrorCode::NameTaken,
-            format!(
-                "a session named '{}' is already at {}/{}; pick another name with --as",
-                place.name, place.prefix, place.name
-            ),
-        )),
-        Err(e) => Err(unread(
+    let at = format!("{}/{}/", place.prefix, place.name);
+    let log_key = format!("{at}{}", state_file_name(&place.name));
+    let there = run.cloud.replace_list(&at).map_err(|e| {
+        unread(
             &e,
             format!(
                 "whether {}/{} is free can't be read: {e:#}",
                 place.prefix, place.name
             ),
-        )),
+        )
+    })?;
+    if there.iter().any(|o| o.key == log_key) {
+        return Err(ReplaceError::new(
+            ReplaceErrorCode::NameTaken,
+            format!(
+                "a session named '{}' is already at {}/{}; pick another name with --as",
+                place.name, place.prefix, place.name
+            ),
+        ));
     }
+    match held_by_another(place, there.iter().map(|o| o.key.as_str())) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// The refusal for a place where `keys`, its objects other than a log, are
+/// another session's, or `None` when they aren't. They are never written
+/// over:
+///
+/// - a migration marker outlives a cleanup, and a session placed beside it
+///   would read as moved;
+/// - so do the back-references of a session that was continued, and one
+///   placed beside them would read as the one continued;
+/// - anything else belongs to a session whose log hasn't been uploaded yet.
+///
+/// Another replace's claim isn't a session's file, and is the claim's to
+/// report.
+fn held_by_another<'a>(
+    place: &SessionPlace,
+    keys: impl Iterator<Item = &'a str>,
+) -> Option<ReplaceError> {
+    let at = format!("{}/{}/", place.prefix, place.name);
+    let keys: Vec<&str> = keys.filter(|k| !k.ends_with(CLAIM_OBJECT)).collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let marker = format!("{at}{}", crate::session::cloud::MIGRATED_MARKER);
+    let (name, prefix) = (&place.name, &place.prefix);
+    let why = if keys.contains(&marker.as_str()) {
+        format!(
+            "a session named '{name}' moved to another workspace from {prefix}/{name}, and the \
+             marker that says so is still in the bucket, so a successor there would be taken for \
+             the moved session"
+        )
+    } else if keys
+        .iter()
+        .all(|k| crate::session::continues_bucket::in_backref_area(&at, k))
+    {
+        format!(
+            "another session continues an earlier one named '{name}' at {prefix}/{name}, and the \
+             bucket still holds the record of that, so a successor there would be taken for the \
+             earlier one"
+        )
+    } else {
+        format!(
+            "the bucket holds files of a session named '{name}' at {prefix}/{name}, with no log \
+             yet; they were left as they are"
+        )
+    };
+    Some(ReplaceError::new(
+        ReplaceErrorCode::NameTaken,
+        format!("{why}. Pick another name with --as"),
+    ))
+}
+
+/// Settle every swap of this host's copy that an earlier replace of `name`
+/// stopped in, before anything reads that copy. Refuses when one can't be
+/// undone: the directory it names holds a session's only copy.
+fn settle_swaps(cloud: &CloudBackend, base: &Path, name: &str) -> Result<(), ReplaceError> {
+    let unlisted =
+        |e: std::io::Error| io_failed("checking", false, "the sessions directory can't be read", e);
+    let under = format!(".replace-{name}-");
+    for entry in std::fs::read_dir(base).map_err(unlisted)? {
+        let entry = entry.map_err(unlisted)?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        // `.replace-a-<sid>` isn't an attempt on `a-b`.
+        if file_name.strip_prefix(&under).map(str::len) != Some(36) {
+            continue;
+        }
+        let held = cloud.replace_settle_swap(&entry.path()).map_err(|e| {
+            io_failed(
+                "checking",
+                true,
+                "an earlier replace stopped while it was swapping this host's copy, and that \
+                 can't be settled",
+                format!("{e:#}"),
+            )
+        })?;
+        if let Some(held) = held {
+            return Err(ReplaceError::new(
+                ReplaceErrorCode::NameTaken,
+                format!(
+                    "an earlier replace of '{name}' stopped while it was swapping this host's \
+                     copy, and the only copy of the session that held the name is in {}. The \
+                     name has been used since, so it can't go back there by itself: move that \
+                     directory somewhere safe, then run the replace again",
+                    held.display()
+                ),
+            )
+            .sealed()
+            .run_again());
+        }
+    }
+    Ok(())
+}
+
+/// The sessions whose copy on this host the successor may take the place
+/// of: the source and every session it absorbed, when the successor keeps
+/// the name, and the successor `sid` itself.
+fn replaceable_here(run: &Run<'_>, target: &str, sid: Option<&str>, header: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = sid.map(str::to_string).into_iter().collect();
+    if target == run.name {
+        ids.extend(header["session_id"].as_str().map(str::to_string));
+        ids.extend(
+            header["absorbed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["session_id"].as_str().map(str::to_string)),
+        );
+    }
+    ids
+}
+
+/// Refuse when this host holds a session at `target` that isn't one of
+/// `ids`. The bucket doesn't show it when its upload never landed, and the
+/// swap of this host's mirror would delete the only copy.
+fn refuse_taken_here(run: &Run<'_>, target: &str, ids: &[String]) -> Result<(), ReplaceError> {
+    if run.cloud.replace_mirror_free(target, ids) {
+        return Ok(());
+    }
+    Err(ReplaceError::new(
+        ReplaceErrorCode::NameTaken,
+        if target == run.name {
+            format!(
+                "this machine holds another session named '{target}', which isn't the one in \
+                 the bucket at {}/{target}; nothing was sealed and it was left as it is. The \
+                 replace would take its place here, so finish or remove it first, or pick \
+                 another name with --as",
+                run.src_prefix
+            )
+        } else {
+            format!(
+                "this machine holds a session named '{target}'; nothing was sealed and it was \
+                 left as it is. Pick another name with --as"
+            )
+        },
+    ))
+}
+
+/// [`refuse_taken_here`] once the source is sealed. The seal names the
+/// successor's place, so it can't go elsewhere: the attempt stays, and the
+/// same command finishes it once the name is free on this machine.
+fn taken_here_after_seal(run: &Run<'_>, rec: &Record) -> ReplaceError {
+    let (name, target) = (&run.name, &rec.target);
+    ReplaceError::new(
+        ReplaceErrorCode::NameTaken,
+        format!(
+            "'{name}' is sealed, but this machine holds another session named '{target}', the \
+             name its successor takes; that session was left as it is, and the successor is \
+             kept at {}/{target} in the bucket. Free the name here, then run the replace again \
+             to finish. `koto session cleanup {target}` frees it by deleting the session on \
+             this machine, so finish or save that one first",
+            rec.place.prefix
+        ),
+    )
+    .stage("releasing")
+    .sealed()
+    .run_again()
 }
 
 /// Write the `--as` claim, or find this attempt's own.
@@ -678,55 +1075,69 @@ fn unsupported_conditional() -> ReplaceError {
     )
 }
 
-/// Delete an attempt that will never seal: its place, its claim, its index
-/// entry, then its record. Best effort; an object left behind is swept by
-/// a later run.
-fn remove_attempt(run: &Run<'_>, rec: &Record) {
-    let cloud = run.cloud;
-    let place = rec.place_prefix();
-    let log_key = format!("{place}{}", state_file_name(&rec.place.name));
+/// Delete an attempt that will never seal, and say whether all of it went.
+/// When something couldn't be read or deleted the record stays, and the next
+/// replace of the name sweeps the rest.
+fn remove_attempt(run: &Run<'_>, rec: &Record) -> bool {
+    let log_key = format!("{}{}", rec.place_prefix(), state_file_name(&rec.place.name));
     // A place another session holds is never touched: only a pending log
-    // with this attempt's id, or no log at all, is this attempt's.
-    let ours = match cloud.replace_get(&log_key) {
+    // with this attempt's id makes it this attempt's. The log goes up before
+    // any part, so with none there is nothing of this attempt's to delete,
+    // except at a prefix made from its own id. Until a listing has shown the
+    // place clean, no part of it went up either, and what is beside the log
+    // is another session's.
+    let ours = match run.cloud.replace_get(&log_key) {
         Ok(Some(bytes)) => header_of(&bytes).is_some_and(|h| {
             h["session_id"] == rec.sid.as_str()
                 && h["schema_version"].as_u64() == Some(PENDING_SCHEMA_VERSION as u64)
         }),
-        Ok(None) => true,
-        Err(_) => false,
+        Ok(None) => rec.place.prefix == synthetic_prefix(&rec.sid),
+        Err(_) => return false,
     };
-    if ours {
-        let mut keys: Vec<String> = cloud
-            .replace_list(&place)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|o| o.key)
-            .filter(|k| k != &log_key && !k.ends_with(CLAIM_OBJECT))
-            .collect();
-        keys.sort();
-        for key in keys {
-            let _ = cloud.replace_delete(&key);
+    delete_attempt(run, rec, ours).is_ok()
+}
+
+/// Delete what `rec`'s attempt put in the bucket: with `place`, its parts,
+/// its log and its index entry, then its claim, then its record. It stops at
+/// the first thing that can't be read or deleted, so the record outlives
+/// everything it leads to, and the log, which shows the place is the
+/// attempt's, outlives the parts.
+fn delete_attempt(run: &Run<'_>, rec: &Record, place: bool) -> anyhow::Result<()> {
+    let cloud = run.cloud;
+    if place {
+        let at = rec.place_prefix();
+        let log_key = format!("{at}{}", state_file_name(&rec.place.name));
+        if rec.owns_place() {
+            let mut keys: Vec<String> = cloud
+                .replace_list(&at)?
+                .into_iter()
+                .map(|o| o.key)
+                .filter(|k| k != &log_key && !k.ends_with(CLAIM_OBJECT))
+                .collect();
+            keys.sort();
+            for key in keys {
+                cloud.replace_delete(&key)?;
+            }
         }
-        let _ = cloud.replace_delete(&log_key);
+        cloud.replace_delete(&log_key)?;
         if rec.place.prefix == synthetic_prefix(&rec.sid) {
             if let Ok(entry) =
                 crate::session::name_index::entry_key(&rec.place.name, &rec.place.prefix)
             {
-                let _ = cloud.replace_delete(&entry);
+                cloud.replace_delete(&entry)?;
             }
         }
     }
     if rec.claim {
+        let key = rec.claim_key();
         let held = cloud
-            .replace_get(&rec.claim_key())
-            .ok()
-            .flatten()
+            .replace_get(&key)?
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         if held.as_ref().and_then(|v| v["sid"].as_str()) == Some(rec.sid.as_str()) {
-            let _ = cloud.replace_delete(&rec.claim_key());
+            cloud.replace_delete(&key)?;
         }
     }
-    let _ = cloud.replace_delete(&run.record_key(&rec.sid));
+    cloud.replace_delete(&run.record_key(&rec.sid))
 }
 
 fn header_of(log: &[u8]) -> Option<Value> {
@@ -740,7 +1151,7 @@ fn header_of(log: &[u8]) -> Option<Value> {
 #[allow(clippy::too_many_arguments)]
 fn place_and_seal(
     run: &Run<'_>,
-    rec: &Record,
+    rec: &mut Record,
     cut: &Cut,
     listing: &[crate::session::cloud::ListedObject],
     pulled: &crate::session::cloud::PulledState,
@@ -748,7 +1159,7 @@ fn place_and_seal(
     ctx: &Context<'_>,
     gone: &Gone,
     staging: &Path,
-) -> Result<Sealed, Box<(ReplaceError, bool)>> {
+) -> Result<Sealed, Failed> {
     let cloud = run.cloud;
     let keep = |e: ReplaceError| Box::new((e, true));
     let dead = |e: ReplaceError| Box::new((e, false));
@@ -869,6 +1280,13 @@ fn place_and_seal(
                 format!("{e:#}"),
             ))
         })?;
+    pause("placing");
+    // The log first, create-only: from here the place is this attempt's, and
+    // a session that got there before it keeps everything it has.
+    let log_rel = state_file_name(&rec.target);
+    let log_key = format!("{place}{log_rel}");
+    let log_bytes = place_log(cloud, rec, &log_key, &built)?;
+    write(&succ.join(&log_rel), &log_bytes, "copying").map_err(keep)?;
     let there: BTreeMap<String, u64> = cloud
         .replace_list(&place)
         .map_err(|e| {
@@ -880,35 +1298,25 @@ fn place_and_seal(
         .into_iter()
         .map(|o| (o.key, o.size))
         .collect();
-    let log_rel = state_file_name(&rec.target);
-    let log_key = format!("{place}{log_rel}");
-    let mut log_bytes = built.log_bytes.clone();
-    let mut log_placed = false;
-    if there.contains_key(&log_key) {
-        let remote = cloud
-            .replace_get(&log_key)
-            .map_err(|e| {
-                keep(unread(
-                    &e,
-                    format!("the successor's log can't be read back: {e:#}"),
-                ))
-            })?
-            .unwrap_or_default();
-        let ours = header_of(&remote).is_some_and(|h| h["session_id"] == rec.sid.as_str());
-        if !ours {
-            return Err(keep(ReplaceError::new(
-                ReplaceErrorCode::NameTaken,
-                format!(
-                    "a session named '{}' is already at {}/{}; pick another name with --as",
-                    rec.place.name, rec.place.prefix, rec.place.name
-                ),
-            )));
+    // Files beside the log, before this attempt has put any there, are a
+    // session's whose own log hasn't landed. The place goes back to it: only
+    // the log is this attempt's.
+    if !rec.owns_place() {
+        let beside = there.keys().map(String::as_str).filter(|k| *k != log_key);
+        if let Some(mut refusal) = held_by_another(&rec.place, beside) {
+            return match cloud.replace_delete(&log_key) {
+                Ok(()) => Err(dead(refusal)),
+                Err(e) => {
+                    refusal.message = format!(
+                        "{}. This replace's own log is still there, because deleting it failed \
+                         ({e:#}); run the same replace again to delete it",
+                        refusal.message
+                    );
+                    Err(keep(refusal))
+                }
+            };
         }
-        // An earlier run of this attempt placed its log: keep it, so the
-        // mirror and the bucket agree byte for byte.
-        write(&succ.join(&log_rel), &remote, "copying").map_err(keep)?;
-        log_bytes = remote;
-        log_placed = true;
+        note_place_clean(run, rec)?;
     }
     let mut rels = Vec::new();
     list_rel(&succ, &succ, &mut rels);
@@ -968,29 +1376,6 @@ fn place_and_seal(
             })?;
         }
     }
-    if !log_placed {
-        match cloud.replace_put_if(&log_key, &log_bytes, None) {
-            PutIf::Done(_) => {}
-            PutIf::Refused => {
-                return Err(keep(ReplaceError::new(
-                    ReplaceErrorCode::NameTaken,
-                    format!(
-                        "a session took {}/{} while the successor was being placed",
-                        rec.place.prefix, rec.place.name
-                    ),
-                )))
-            }
-            PutIf::Unsupported => return Err(keep(unsupported_conditional())),
-            PutIf::Failed(e) => {
-                return Err(keep(bucket_failed(
-                    "copying",
-                    false,
-                    "the successor's log can't be placed",
-                    e,
-                )))
-            }
-        }
-    }
     fault("after-pending");
 
     // ---- the last reads, then the seal ----
@@ -1046,6 +1431,8 @@ fn place_and_seal(
 
     pause("seal");
     still_gone(run, gone)?;
+    let replaceable = replaceable_here(run, &rec.target, None, &cut.header);
+    refuse_taken_here(run, &rec.target, &replaceable).map_err(|e| dead(e.stage("sealing")))?;
     let mut sealed = pulled.bytes().to_vec();
     if !sealed.ends_with(b"\n") {
         sealed.push(b'\n');
@@ -1325,6 +1712,13 @@ fn finish(
 ) -> Result<ReplaceOutcome, ReplaceError> {
     let cloud = run.cloud;
     let sealed_err = |e: ReplaceError| e.sealed().run_again();
+    // A run stopped after this host took the successor and before its record
+    // went had done everything up to and including the release. Fetching the
+    // successor again would drop what this host has written to it since,
+    // uploads it still owes among them, so only the claim and record go.
+    if adopted_here(run, rec) {
+        return Ok(released_here(run, rec, staging, template));
+    }
     let src = run.src();
     let place = rec.place_prefix();
 
@@ -1436,28 +1830,33 @@ fn finish(
         }
     }
 
-    let log_key = format!("{place}{}", state_file_name(&rec.target));
-    forward(run, rec, &log_key).map_err(sealed_err)?;
-    fault("after-forward");
-
-    // ---- the release ----
+    // ---- this host's name, then the release ----
     progress("releasing");
-    let (released, etag) = release(cloud, &log_key).map_err(sealed_err)?;
-
-    // ---- this host's mirror ----
-    let mirror_ready = succ.join(state_file_name(&rec.target)).is_file();
-    if !mirror_ready {
+    let log_rel = state_file_name(&rec.target);
+    if !succ.join(&log_rel).is_file() {
         let _ = std::fs::remove_dir_all(&succ);
         download(cloud, &place, &succ).map_err(sealed_err)?;
     }
-    write(
-        &succ.join(state_file_name(&rec.target)),
-        &released,
-        "releasing",
-    )
-    .map_err(sealed_err)?;
-    cloud
-        .replace_adopt_mirror(&rec.target, &succ, &released, etag.as_deref())
+    let header = std::fs::read(succ.join(&log_rel))
+        .ok()
+        .and_then(|b| header_of(&b))
+        .unwrap_or(Value::Null);
+    let replaceable = replaceable_here(run, &rec.target, Some(&rec.sid), &header);
+    if !cloud.replace_mirror_free(&rec.target, &replaceable) {
+        return Err(taken_here_after_seal(run, rec));
+    }
+    let log_key = format!("{place}{log_rel}");
+    forward(run, rec, &log_key).map_err(sealed_err)?;
+    fault("after-forward");
+    let (released, etag) = release(cloud, &log_key).map_err(sealed_err)?;
+
+    // ---- this host's mirror ----
+    write(&succ.join(&log_rel), &released, "releasing").map_err(sealed_err)?;
+    let copy = serde_json::to_vec(rec).unwrap_or_default();
+    write(&staging.join(RECORD_COPY), &copy, "releasing").map_err(sealed_err)?;
+    pause("mirror");
+    let adopted = cloud
+        .replace_adopt_mirror(&rec.target, &succ, &released, etag.as_deref(), &replaceable)
         .map_err(|e| {
             sealed_err(io_failed(
                 "releasing",
@@ -1466,18 +1865,58 @@ fn finish(
                 format!("{e:#}"),
             ))
         })?;
-
-    if rec.claim {
-        let _ = cloud.replace_delete(&rec.claim_key());
+    if !adopted {
+        return Err(taken_here_after_seal(run, rec));
     }
-    let _ = cloud.replace_delete(&run.record_key(&rec.sid));
-    let _ = std::fs::remove_dir_all(staging);
+    fault("after-mirror");
+    Ok(released_here(run, rec, staging, template))
+}
+
+/// Whether this host already holds `rec`'s successor, released, at its name:
+/// what a run stopped after it swapped this host's copy leaves.
+fn adopted_here(run: &Run<'_>, rec: &Record) -> bool {
+    let log = run
+        .cloud
+        .replace_base()
+        .join(&rec.target)
+        .join(state_file_name(&rec.target));
+    std::fs::read(log)
+        .ok()
+        .and_then(|b| header_of(&b))
+        .is_some_and(|h| {
+            h["session_id"] == rec.sid.as_str()
+                && h["schema_version"].as_u64() != Some(PENDING_SCHEMA_VERSION as u64)
+        })
+}
+
+/// The end of a replace whose successor is released and is this host's copy
+/// of its name: the claim, the record and the staging directory go. The
+/// staging directory holds the record's copy, which after a kept name is the
+/// only way back to the record, so it goes only once the claim and the record
+/// have; otherwise the next replace of the name finishes from it.
+fn released_here(
+    run: &Run<'_>,
+    rec: &Record,
+    staging: &Path,
+    template: Option<&str>,
+) -> ReplaceOutcome {
+    let claim_gone = !rec.claim || run.cloud.replace_delete(&rec.claim_key()).is_ok();
+    let record_gone = run.cloud.replace_delete(&run.record_key(&rec.sid)).is_ok();
+    if claim_gone && record_gone {
+        let _ = std::fs::remove_dir_all(staging);
+    } else {
+        eprintln!(
+            "koto session replace: the attempt's record couldn't be deleted from the bucket; \
+             run `{}` again to delete it",
+            rerun(&run.name, &rec.target)
+        );
+    }
 
     eprintln!(
         "koto session replace: successor {} {} at {}/{}",
         rec.target, rec.sid, rec.place.prefix, rec.place.name
     );
-    Ok(ReplaceOutcome {
+    ReplaceOutcome {
         successor_name: rec.target.clone(),
         successor_id: rec.sid.clone(),
         place: rec.place_json(),
@@ -1490,7 +1929,7 @@ fn finish(
         swept: 0,
         winner: false,
         children_gone: rec.children_gone.clone(),
-    })
+    }
 }
 
 /// An import committed between the seal and the release: withdraw the
@@ -1499,15 +1938,24 @@ fn finish(
 /// would bring ETag E back and let another attempt cut at E seal again.
 fn revoke(run: &Run<'_>, rec: &Record, sealed_etag: Option<&str>) -> ReplaceError {
     let cloud = run.cloud;
-    let refused = |extra: &str| {
+    let refused = |extra: &str, deleted: bool| {
+        let successor = if deleted {
+            "the successor was deleted and the imported copy is the live one"
+        } else {
+            "the imported copy is the live one, and the successor couldn't all be deleted, so \
+             run the same replace again to delete the rest"
+        };
         migrated(format!(
-            "an import moved '{}' to another workspace after this replace sealed it{extra}; the \
-             successor was deleted and the imported copy is the live one",
+            "an import moved '{}' to another workspace after this replace sealed it{extra}; \
+             {successor}",
             run.name
         ))
     };
     let Ok(Some(now)) = cloud.pull_for_fence(&run.src_prefix, &run.name) else {
-        return refused(", and the seal couldn't be withdrawn because the log can't be read");
+        return refused(
+            ", and the seal couldn't be withdrawn because the log can't be read",
+            false,
+        );
     };
     let ours =
         superseded_by(&now.events).is_some_and(|f| f.attempt.as_deref() == Some(rec.sid.as_str()));
@@ -1541,31 +1989,7 @@ fn revoke(run: &Run<'_>, rec: &Record, sealed_etag: Option<&str>) -> ReplaceErro
             note = ", and the seal couldn't be withdrawn";
         }
     }
-    let place = rec.place_prefix();
-    let log_key = format!("{place}{}", state_file_name(&rec.place.name));
-    let mut keys: Vec<String> = cloud
-        .replace_list(&place)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|o| o.key)
-        .filter(|k| k != &log_key)
-        .collect();
-    keys.sort();
-    for key in keys {
-        let _ = cloud.replace_delete(&key);
-    }
-    let _ = cloud.replace_delete(&log_key);
-    if rec.place.prefix == synthetic_prefix(&rec.sid) {
-        if let Ok(entry) = crate::session::name_index::entry_key(&rec.place.name, &rec.place.prefix)
-        {
-            let _ = cloud.replace_delete(&entry);
-        }
-    }
-    if rec.claim {
-        let _ = cloud.replace_delete(&rec.claim_key());
-    }
-    let _ = cloud.replace_delete(&run.record_key(&rec.sid));
-    refused(note)
+    refused(note, delete_attempt(run, rec, true).is_ok())
 }
 
 fn now_at() -> String {

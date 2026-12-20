@@ -36,8 +36,11 @@ pub const FAULT_ENV: &str = "KOTO_TEST_REPLACE_FAULT";
 /// seconds), so a test can overlap a second command with it. The points
 /// are `cut` (the source read, no lock taken on the local backend; under
 /// the cloud backend, the source's log and listing read), `locked` (local:
-/// the source's locks held, nothing sealed) and `seal` (cloud: the floor
-/// read, the seal's PUT not yet made).
+/// the source's locks held, nothing sealed), `sealed` (local: the source
+/// sealed and marked, the successor not yet at its name), `placing` (cloud:
+/// the attempt recorded, the successor's log not yet placed), `seal` (cloud:
+/// the floor read, the seal's PUT not yet made) and `mirror` (cloud: the
+/// successor released, not yet at its name on this host).
 pub const PAUSE_ENV: &str = "KOTO_TEST_REPLACE_PAUSE";
 
 /// Stop dead at `point` when [`FAULT_ENV`] names it (debug builds only).
@@ -187,6 +190,9 @@ pub struct ReplaceError {
     /// Whether running the same command again is what to do next. Reported
     /// as `next`, the command with every option the caller gave.
     pub again: bool,
+    /// What to run next when it isn't this command, reported as `next` in
+    /// its place.
+    pub next: Option<String>,
     /// What the refusal lists: every tie, for `replace_not_alone`, reported
     /// as `ties`; each name `--child-gone` can't take, with what it is
     /// instead of missing, for any other code, reported as `children`.
@@ -208,6 +214,7 @@ impl ReplaceError {
             stage: "checking",
             successor: None,
             again: false,
+            next: None,
             listed: Vec::new(),
             import_unfinished: false,
             network: false,
@@ -248,6 +255,11 @@ impl ReplaceError {
         self
     }
 
+    pub fn next(mut self, next: impl Into<String>) -> Self {
+        self.next = Some(next.into());
+        self
+    }
+
     pub fn failed(stage: &'static str, sealed: bool, message: impl Into<String>) -> Self {
         let mut e = Self::new(ReplaceErrorCode::Failed, message).stage(stage);
         e.sealed = sealed;
@@ -266,7 +278,9 @@ impl ReplaceError {
         if let Some(s) = &self.successor {
             error["successor"] = s.clone().into();
         }
-        if self.again {
+        if let Some(next) = &self.next {
+            error["next"] = next.clone().into();
+        } else if self.again {
             error["next"] = command.into();
         }
         if !self.listed.is_empty() {

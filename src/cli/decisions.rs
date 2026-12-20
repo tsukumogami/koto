@@ -2101,9 +2101,23 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             ),
         );
     }
+    // One read of the run chains and takeovers serves the checks and the
+    // stamp, so an answer for a taken-over anchor lists the store once.
+    let runs = crate::decisions::questions::Runs::new(backend);
     check_closing(
-        backend, &index, &question, &answerer, &outcome, person, &basis, &evidence,
+        backend, &runs, &index, &question, &answerer, &outcome, person, &basis, &evidence,
     );
+    // A session's answer it may give because its run took over the anchor
+    // the question waits on says so, so it keeps counting whatever the
+    // lane does later (koto#1007).
+    if !person && outcome == "answered" {
+        if let Some(stood) = stood_for(&runs, &index, &question, &answerer) {
+            subject.insert(
+                crate::decisions::questions::STOOD_FOR.to_string(),
+                serde_json::Value::String(stood),
+            );
+        }
+    }
     if typed.is_some() {
         if let Err(e) = check_person_open(
             backend,
@@ -3062,6 +3076,31 @@ fn live_anchor(backend: &Backend, name: &str) -> Option<String> {
     (current != name && !anchor::close_check(backend, &current).is_closed()).then_some(current)
 }
 
+/// `anchor:<name>` when `answerer` is the question's addressee only
+/// because its run took over the anchor the question waits on now
+/// ([`crate::decisions::questions::Runs::took_over`]), for the answer's
+/// `stood_for` field.
+fn stood_for(
+    runs: &crate::decisions::questions::Runs,
+    index: &Index,
+    question: &DecisionBody,
+    answerer: &str,
+) -> Option<String> {
+    use crate::decisions::body::Recipient;
+    use crate::decisions::questions;
+    let current = questions::resolve(index, runs, question)
+        .current()
+        .cloned()?;
+    let Recipient::Anchor(a) = &current else {
+        return None;
+    };
+    let own = runs
+        .stands_for(answerer)
+        .iter()
+        .any(|s| questions::waits_on_session(&current, s));
+    (!own && runs.took_over(answerer, a)).then(|| format!("anchor:{a}"))
+}
+
 /// The checks `answer` makes against the question's resolution before
 /// anything is written: the same rule every read applies, so nothing is
 /// written that would read as not counted. A person's `answered` answer is
@@ -3074,6 +3113,7 @@ fn live_anchor(backend: &Backend, name: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn check_closing(
     backend: &Backend,
+    runs: &crate::decisions::questions::Runs,
     index: &Index,
     question: &DecisionBody,
     answerer: &str,
@@ -3098,13 +3138,12 @@ fn check_closing(
         }
         return;
     }
-    let runs = questions::Runs::new(backend);
-    let resolution = questions::resolve(index, &runs, question);
+    let resolution = questions::resolve(index, runs, question);
     let current = resolution
         .current()
         .cloned()
         .expect("a question has a typed recipient");
-    let history = || questions::history_labels(index, &runs, question).join(" -> ");
+    let history = || questions::history_labels(index, runs, question).join(" -> ");
     if let Some(c) = resolution.in_effect {
         let what = if closing_own {
             format!("it isn't {outcome}")
@@ -3137,7 +3176,7 @@ fn check_closing(
                 ),
             );
         }
-        if !questions::addressed_to(&runs, &current, answerer) {
+        if !questions::addressed_to(runs, &current, answerer) {
             refuse(
                 COMMAND,
                 &DecisionError::invalid(
@@ -3157,7 +3196,7 @@ fn check_closing(
         .unwrap_or_else(|e| refuse(COMMAND, &e))
         .session
         .id;
-    if !questions::raised_by(&runs, question, answerer, &answerer_id) {
+    if !questions::raised_by(runs, question, answerer, &answerer_id) {
         refuse(
             COMMAND,
             &DecisionError::invalid(
@@ -3525,7 +3564,10 @@ pub fn handle_readdress(
             ),
         );
     }
-    let index = Index::scan(backend, false);
+    // One listing of the store serves the index and, should a rule need
+    // them, the takeovers (koto#1007).
+    let listed = crate::decisions::read::local_sessions(backend);
+    let index = Index::scan_listed(backend, false, listed.clone());
     let status = index.status(&question);
     if status != "in-effect" {
         refuse(
@@ -3539,7 +3581,11 @@ pub fn handle_readdress(
             ),
         );
     }
-    let runs = questions::Runs::new(backend);
+    let listed_host = questions::Listed {
+        backend,
+        sessions: &listed,
+    };
+    let runs = questions::Runs::new(&listed_host);
     let resolution = questions::resolve(&index, &runs, &question);
     if let Some(closing) = resolution.in_effect {
         refuse(
@@ -3664,6 +3710,22 @@ pub fn handle_readdress(
         decision: id.to_string(),
     };
 
+    // A pass-up its recorder may make because its run took over the anchor
+    // the question waits on says so (koto#1007).
+    if let Recipient::Anchor(a) = &current {
+        if !questions::raised_by(&runs, &question, &recorder, &stamp.session.id)
+            && !runs
+                .stands_for(&recorder)
+                .iter()
+                .any(|s| questions::waits_on_session(&current, s))
+            && runs.took_over(&recorder, a)
+        {
+            subject.insert(
+                questions::STOOD_FOR.to_string(),
+                serde_json::Value::String(format!("anchor:{a}")),
+            );
+        }
+    }
     // The dispatcher the destination was judged against, so a later read
     // judges the entry from what it recorded.
     if let Some(d) = &dispatcher {
@@ -3933,14 +3995,17 @@ pub fn handle_raised(backend: &Backend, name: &str, format: Option<&str>) -> Res
 }
 
 /// The content stored for `question`: its `packet` subject's bytes from
-/// the raiser's `koto/packets/`, which must hash to that subject.
+/// the raiser's `koto/packets/`, which must hash to that subject. The
+/// raiser is found by session id, since it may have been moved aside.
 fn question_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>, prompt::Check> {
     let packet = question
         .subject
         .get("packet")
         .and_then(serde_json::Value::as_str)
         .ok_or(prompt::Check::Content)?;
-    let bytes = packets::read(backend, &question.session.name, &question.id)
+    let raiser =
+        crate::decisions::read::holder_now(backend, &question.session.name, &question.session.id);
+    let bytes = packets::read(backend, &raiser, &question.id)
         .ok()
         .flatten()
         .ok_or(prompt::Check::Content)?;
@@ -4608,17 +4673,6 @@ fn refused_json(r: &crate::decisions::children::Refused) -> serde_json::Value {
     })
 }
 
-/// The command lines `--open` prints for an open item.
-fn item_commands(identity: &str, session: &str) -> (String, String) {
-    (
-        format!("koto decisions inherit {identity} --in {session}"),
-        format!(
-            "koto decisions dismiss {identity} --in {session} --disposition \
-             <obsolete|duplicate|answered_elsewhere|invalid> --reason <text>"
-        ),
-    )
-}
-
 /// A record's one-line summary: kind, outcome, time and its question or
 /// text, escaped.
 fn copy_summary(body: &DecisionBody) -> String {
@@ -4807,7 +4861,8 @@ pub fn handle_copies(backend: &Backend, args: &CopiesArgs) -> Result<()> {
             let list: Vec<serde_json::Value> = items
                 .iter()
                 .map(|(identity, child, record, conflicting, keys)| {
-                    let (inherit, dismiss) = item_commands(identity, name);
+                    let (inherit, dismiss) =
+                        crate::decisions::children::orphaned::settle_commands(identity, name);
                     serde_json::json!({
                         "identity": identity,
                         "child": holder_json(child),
@@ -4836,7 +4891,8 @@ pub fn handle_copies(backend: &Backend, args: &CopiesArgs) -> Result<()> {
                     shown(&child.name),
                     copy_summary(record)
                 );
-                let (inherit, dismiss) = item_commands(identity, name);
+                let (inherit, dismiss) =
+                    crate::decisions::children::orphaned::settle_commands(identity, name);
                 println!("    {inherit}");
                 println!("    {dismiss}");
             }

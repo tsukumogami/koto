@@ -269,6 +269,10 @@ changes. The header also gains `root`, the name's first place `(P, N)`.
 - A replace from another workspace (`--from`) puts the successor at
   `(cwd prefix, N)`, and refuses `replace_name_taken` if a session is already
   there.
+- A successor that kept its name is replaced again the same way: its own P'
+  is where the next replace reads it from, and the next successor gets a P'
+  of its own. Reading that P' as another workspace would send the next
+  successor back to `(P, N)`, where the sealed root still is.
 
 Reproduced on the test suite's in-process fake bucket: a steady tick at P'
 makes the same requests in the same order as at an own prefix (11 against
@@ -339,8 +343,9 @@ prefix still holds the tombstone, and `audit --prune` keeps it (read:
 **The order.**
 
 1. Read the package at the source log's ETag E and copy it whole, with
-   Decision 2's checks. The successor's log goes last, create-only, with
-   `schema_version = u32::MAX` as the pending marker.
+   Decision 2's checks. The successor's log goes first, create-only, with
+   `schema_version = u32::MAX` as the pending marker. It takes the place, so
+   no part is written over a session that got to `(P, NEW)` before it.
 2. The seal.
 3. A create-only `<source>/ctx/koto/packs/replaced`.
 4. Re-list the source's decision areas and carry any late record verbatim.
@@ -659,23 +664,84 @@ It's never deleted on a changed ETag or on age.
 
 For `--as NEW`, the run first writes a create-only claim
 `<P>/NEW/replace-target.json`. A claim held by another `sid` refuses
-`replace_name_taken`.
+`replace_name_taken`. Only replace reads the claim, so it keeps two replaces
+apart and not a session started at NEW. These rules cover those:
+
+- The run refuses `replace_name_taken` when `<P>/NEW/` holds anything but a
+  claim.
+- That includes what a cleanup leaves behind. A successor beside a migration
+  marker would read as moved, and one beside the back-references of a
+  session that was continued would read as that session. The refusal says
+  which it is.
+- The pending log is create-only and goes before any part. Files that turn
+  up beside it then belong to a session whose own log hasn't landed, so the
+  run deletes its log, and only that, and refuses. When that delete fails,
+  the record stays and the same command tries again.
+- Once a listing made after the log went up shows no such files, the run
+  adds `place_clean` to the attempt record, and only then places a part. A
+  re-run of an attempt without it looks again, and a removal of one deletes
+  its log and nothing else at the place. A P' made from the attempt's own
+  `sid` needs none of this.
+- A removal goes parts, log, index entry, claim, record, and stops at the
+  first thing it can't read or delete. The record then outlives everything it
+  leads to, and the log, which shows the place is the attempt's, outlives the
+  parts, so the next replace of N deletes the rest.
+- A session can also exist on this host alone, its upload still owed. The
+  run reads the id of whatever this host holds at the successor's name
+  before the record, again just before the seal, and as its mirror is
+  swapped in. The swap may drop only the source, a session the source
+  absorbed, or this attempt's own successor. Any other session there refuses
+  `replace_name_taken` and is left as it is. After the seal the refusal says
+  `sealed: true` and the record stays, so the same command finishes once the
+  name is free on this host. A kept name gets the same check.
+- The swap puts whatever held the name in the staging directory until its id
+  is read, and a run killed there would leave another session's only copy in
+  staging. So the run first writes `.swap.json` there: the name, the
+  successor's log digest and the ids it may drop. The next replace of N
+  reads it before anything else and puts the other session back. When the
+  successor has been used since, neither copy moves: the run refuses
+  `replace_name_taken` with `sealed: true` and names the directory.
+- From just before the swap until the record is deleted, the staging
+  directory also holds a copy of the attempt record. A re-run reads it before
+  anything else. When this host's copy at the target already has the
+  attempt's `sid`, the release and the swap are done, and that copy may have
+  been written to since, with uploads still owed. So the re-run never fetches
+  the successor again: it deletes the claim and the record and keeps the
+  copy. After a kept name, N leads to the successor, so the copy is also the
+  only way back to the source's prefix, where the record is. So the staging
+  directory goes only once the claim and the record are deleted, and a
+  failed delete leaves the next run that way back.
+- A re-run may leave out the `--as` the attempt was given. One that names
+  another `--as` never finishes the earlier attempt as its own: before or
+  after the swap, it refuses `replace_source_sealed` with `next` naming the
+  command that finishes it.
+- `koto session cleanup` is how a person frees that name, so it deletes the
+  bucket's copy only when that is the session this host held as the command
+  started. It also leaves a pending successor, and a source sealed for one,
+  in the bucket: the re-run finishes from them.
 
 **Crash points (cloud).**
 
 | Killed after | What's left | A re-run | Cleanup and prune |
 |---|---|---|---|
 | Attempt record | the record; source untouched | resumes if machine, cut and options match | delete it once the source moves past its cut |
-| Some parts at P' | the record and part of P' | PUTs only missing or wrong parts | as above, P' objects first, then the record |
-| Pending log | a whole pending successor nothing names | runs the checks and seals | as above |
+| Pending log | the record and a pending log nothing names | keeps the log, or replaces it when the package differs, and under `--as` checks the place for another session's files | as above, P' objects first, then the record |
+| Some or all parts at P' | the same, with part of P' | PUTs only missing or wrong parts, then runs the checks and seals | as above |
 | Seal sent, response lost | source sealed, successor pending | its own retry gets a 412; the fence carries its attempt id, so it continues | keep the source's bulk while the successor is pending |
 | Seal, before release | sealed source, steps 3-6 partly done | any host finishes from the fence's `place` | same |
 | Release, records left | finished | sees its own seal: exit 0, `resumed: true`; deletes the records | deletes the records |
+| This host's copy swapped, records left | finished; staging holds the record copy | finds the attempt's `sid` at the target on this host and keeps that copy: exit 0, `resumed: true`; deletes the claim and the record | deletes the records |
 
 **Crash points (local).** The run stages into `.replace-<N>-<sid>/`, appends
 the fence under the source's locks, then swaps and renames. A crash before
 the fence leaves only staging. After the fence, the fence names the `sid`,
 so the re-run knows the staging name and finishes the swap or the rename.
+Until the successor is at its name, staging holds its only copy. It's
+removed only once the session at that name has the attempt's `sid`. The
+name is checked again under the source's locks, just before the fence, and
+another session there refuses `replace_name_taken` with nothing sealed. One
+that takes the name after the fence is left as it is: the run refuses the
+same code with `sealed: true`, and a re-run finishes once the name is free.
 `exchange_dirs` can't be torn by a process crash. It isn't fsync-durable,
 so after a power loss either side can surface, and each maps to a row above.
 
@@ -703,7 +769,8 @@ so after a power loss either side can surface, and each maps to a row above.
   Replace LISTs `migrated.json` just before the seal, and again after it,
   before release. If an import committed in between, replace appends a
   `seal_revoked` line naming its attempt, with If-Match on the sealed ETag,
-  deletes its successor, and refuses. It doesn't restore the bytes at E: that
+  deletes its successor, and refuses. A successor that can't all be deleted
+  keeps its record, and the next replace of N deletes the rest. It doesn't restore the bytes at E: that
   would bring ETag E back and let another attempt cut at E seal the source
   again. The revoked log reads as migrated, which it is, and older builds
   keep refusing writes on the fence, which is also right for a migrated
@@ -827,7 +894,11 @@ array, so one run shows them all. The ties:
   refuses. A child whose result the source collected is read as well, and
   refuses when it can't be read or has been taken back out of its end. An
   import moves a session without its children, so the children are also
-  looked for under the workspace each `session_imported` event names.
+  looked for under the workspace each `session_imported` event names. A
+  source that a later run of its name moved aside (`run` to `run_r1`) took
+  its children with it, while its log keeps the names they were registered
+  under. A child whose session id isn't at its registered name is looked
+  for at the name the move gave it, which costs one more read per prefix.
 - **A child the bucket has no log for** (`child_missing`, cloud backend
   only). A child's registration is written before the child exists, and a
   spawn counts as done even when the child's upload was refused. So a
@@ -1069,9 +1140,9 @@ required: replace never copies from a mirror.
 1. Check that N stands alone, then take a per-name host lock.
 2. Write an attempt record beside N, then cut a package from N at the
    version E it just read.
-3. Place the package at a new place, P' or `(P, NEW)`, check it against the
-   package index, and write the successor's log last, create-only and
-   pending.
+3. Check the package against its index, then place it at a new place, P' or
+   `(P, NEW)`: the successor's log first, create-only and pending, then the
+   parts.
 4. Seal N: one If-Match PUT on N's log at E, adding a `replaced` fence.
 5. Write the packs marker, carry late decision records, and write the root
    forward when this isn't the name's first replace.
@@ -1220,9 +1291,9 @@ The objects:
 
 | Object | Where | Written | Kept |
 |---|---|---|---|
-| Attempt record `replace/<sid>.json` | `<P>/N/` (local: the staging directory's name) | create-only, the run's first write | until the deletion rule or the run's release |
+| Attempt record `replace/<sid>.json` | `<P>/N/` (local: the staging directory's name) | create-only, the run's first write; `place_clean` added by If-Match | until the deletion rule or the run's release |
 | Target claim `replace-target.json` | `<P>/NEW/`, `--as` only | create-only | until release |
-| Successor log, pending | `<P'>/N/` or `<P>/NEW/` | create-only, last part | released by an If-Match header-only PUT |
+| Successor log, pending | `<P'>/N/` or `<P>/NEW/` | create-only, before any part | released by an If-Match header-only PUT |
 | Seal (`session_superseded`, `replaced: true`) | the source log | If-Match E | for good, as the tombstone |
 | `ctx/koto/packs/replaced` | the source | create-only | for good, as the tombstone |
 | `name_forwarded` line | the root log | If-Match on the root's ETag | for good |
@@ -1245,11 +1316,13 @@ attempt record (create-only) ─── the only pointer to P' until the log land
   │
 cut at E: package index from N's log, ctx, decision areas, aimed index, template
   │
-place parts at P' (hash before PUT; Content-MD5) ── resume skips good parts
-  │
 verify checks 1-6 against the receiving store
   │
 successor log, create-only, schema_version = MAX (pending)
+  │
+LIST the place ── another session's files? delete the log, refuse : note `place_clean`
+  │
+place parts at P' (hash before PUT; Content-MD5) ── resume skips good parts
   │
 LIST migrated.json ── read the --child-gone children again ── SEAL: If-Match E on N's log ── 412: re-read, own fence? continue : refuse
   │
