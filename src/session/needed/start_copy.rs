@@ -9,7 +9,10 @@
 //! marker, here or else in the bucket (under the cloud backend a session's
 //! context lives there); when the marker names a successor this host holds under the id
 //! it records, the completion marker is looked for in the successor, here
-//! first and then in the bucket.
+//! first and then in the bucket. A missing marker keeps the path only when
+//! the successor's owed signal (`koto/children-start-owed/<P-session-id>`)
+//! says its start-copy was owed: a successor made by a koto that had no
+//! start-copy writes neither.
 //!
 //! A marker naming a successor this host doesn't hold, or one under another
 //! id, hands nothing over, as routing reads it: the path isn't kept for it.
@@ -22,7 +25,7 @@ use std::sync::Arc;
 
 use super::asks::{self, Limit, Missed};
 use super::{read_header, read_prefix, Answer, Bucket, PathReads};
-use crate::decisions::children::start_copy::complete_key;
+use crate::decisions::children::start_copy::{complete_key, owed_key};
 use crate::decisions::marker;
 use crate::decisions::route::get_if_listed;
 use crate::engine::persistence::superseded_by_in_log;
@@ -115,19 +118,53 @@ fn judge(base: &Path, pred: &str, bucket: &Bucket) -> Seen {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Seen::Unread(format!("the completion marker can't be read: {e}")),
     }
-    // The local copy is published best-effort under the cloud backend, so
-    // only the bucket's answer settles that it is missing.
+    // A missing completion marker keeps the path only when the successor's
+    // start-copy was owed: its owed signal is there. A successor made by a
+    // koto with no start-copy writes neither, and keeping its predecessor on
+    // a marker that never comes would keep it forever.
+    let Some(owed) = owed_key(&pred_sid) else {
+        return Seen::Unread("its session id can't name a key".to_string());
+    };
+    let owed_here = crate::decisions::store::key_path(&base.join(&succ).join("ctx"), &owed);
+    let owed_here = match std::fs::symlink_metadata(&owed_here) {
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => {
+            return Seen::Unread(format!(
+                "the owed signal in {} isn't a regular file",
+                shown(&succ)
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Seen::Unread(format!("the owed signal can't be read: {e}")),
+    };
+    let owed_or_clear = |owed: bool| {
+        if owed {
+            Seen::Owed { succ: succ.clone() }
+        } else {
+            Seen::Clear
+        }
+    };
+    // The local copies are published best-effort under the cloud backend,
+    // so only the bucket's answer settles that either is missing.
     match bucket {
-        Bucket::None => Seen::Owed { succ },
+        Bucket::None => owed_or_clear(owed_here),
         Bucket::Unavailable => Seen::Unread("the bucket can't be read".to_string()),
         Bucket::Reads(reads, limit) => {
             let Some(prefix) = read_prefix(base, &succ) else {
-                return Seen::Owed { succ };
+                return owed_or_clear(owed_here);
             };
             let object = format!("{prefix}/{succ}/ctx/{key}");
             match get_within(reads, *limit, object, MAX_COMPLETE_BYTES) {
-                Ok(Some(_)) => Seen::Clear,
-                Ok(None) => Seen::Owed { succ },
+                Ok(Some(_)) => return Seen::Clear,
+                Ok(None) => {}
+                Err(why) => return Seen::Unread(why),
+            }
+            if owed_here {
+                return owed_or_clear(true);
+            }
+            let object = format!("{prefix}/{succ}/ctx/{owed}");
+            match get_within(reads, *limit, object, MAX_COMPLETE_BYTES) {
+                Ok(found) => owed_or_clear(found.is_some()),
                 Err(why) => Seen::Unread(why),
             }
         }

@@ -850,6 +850,33 @@ fn start_copy_waits_for_an_owed_predecessor_copy_and_ensure_finishes_the_line() 
     assert_eq!(names, vec!["coord-s2", "coord"]);
 }
 
+/// A line made by a koto with no start-copy: `coord-s2` holds neither an
+/// owed signal nor a completion marker for `coord`. `koto session needed`
+/// doesn't keep `coord` for it, and `coord-s3`'s start-copy doesn't wait on
+/// it: it finishes and writes its completion marker.
+#[test]
+fn start_copy_and_needed_pass_a_line_never_owed_a_copy() {
+    let env = Env::new();
+    let csid = a_settled_handover(&env);
+    let ctx = env.sessions().join("coord-s2").join("ctx/koto");
+    assert!(ctx.join("children-start-owed").join(&csid).is_file());
+    std::fs::remove_dir_all(ctx.join("children-start-owed")).unwrap();
+    std::fs::remove_dir_all(ctx.join("children-start-complete")).unwrap();
+    let out = env.needed();
+    assert!(
+        !out.stdout.contains("aren't copied into its successor"),
+        "{}\n{}",
+        out.stdout,
+        out.stderr
+    );
+
+    let s2sid = env.session_id("coord-s2");
+    let out = env.supersede("coord-s3", "coord-s2");
+    assert!(out["start_copy"].is_object(), "{out}");
+    assert!(env.marker("coord-s3", &s2sid).is_file());
+    assert!(!env.owed_mark("coord-s3").exists());
+}
+
 /// A line of three runs: `coord-s3`'s area lists the copies first written
 /// into `coord` and into `coord-s2`, every one nested under `coord-s2`,
 /// the nearest predecessor, with flat keys; `coord`'s carry `via` both.

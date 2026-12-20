@@ -569,6 +569,50 @@ fn start_copy_waits_while_its_predecessor_owes_its_own() {
     assert_eq!(copies.accepted.len(), 1, "{copies:?}");
 }
 
+/// A line made by a koto with no start-copy: S1 -> S2 is a confirmed
+/// supersede hop, but S2 holds neither an owed signal nor a completion
+/// marker for S1, and no mark is here. S2 was never owed a copy, so S3's
+/// start-copy doesn't wait for one: it finishes and writes its marker.
+#[test]
+fn start_copy_doesnt_wait_on_a_predecessor_never_owed_a_copy() {
+    let t = Tree::new();
+    let (_, second, _, _) = a_line_of_three(&t, 1);
+    assert!(!key_path(&t.ctx("succ"), OWED_AREA).exists());
+    let done = run(&t.backend, &second).unwrap();
+    assert_eq!(
+        done,
+        Done {
+            entries: 0,
+            written: 0
+        }
+    );
+    assert!(marker_path(&t, &second).is_file());
+    assert!(!has_mark(t.local(), "succ3"));
+}
+
+/// The owed signal is written in S before anything is listed and stays
+/// once the copy is done, superseded by the completion marker; a P whose
+/// signal is there with no marker beside it makes S wait from any host,
+/// with no mark of P's here.
+#[test]
+fn the_owed_signal_outlives_the_mark_and_drives_the_wait() {
+    let t = Tree::new();
+    let (first, second, _, _) = a_line_of_three(&t, 1);
+    owe(&t.backend, &first).unwrap();
+    let signal = key_path(&t.ctx("succ"), &owed_key(&first.pred_sid).unwrap());
+    assert!(signal.is_file());
+    remove_mark(t.local(), "succ");
+    assert!(matches!(
+        run(&t.backend, &second),
+        Err(StartCopyError::Waiting(_))
+    ));
+    run(&t.backend, &first).unwrap();
+    assert!(signal.is_file(), "the signal stays");
+    assert!(marker_path(&t, &first).is_file());
+    run(&t.backend, &second).unwrap();
+    assert!(marker_path(&t, &second).is_file());
+}
+
 /// A late copy written to S1 after S3 fenced S2, with both start-copies
 /// done, reaches S3: the re-check goes on from S2 to S3, and S3 holds it as
 /// its own start-copy of S2 would have, nested under S2 with `via` both.

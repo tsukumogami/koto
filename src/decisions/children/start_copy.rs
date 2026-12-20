@@ -19,9 +19,12 @@
 //!
 //! The order is what makes the copy safe to cut short anywhere:
 //!
-//! 1. The owed mark, `<koto root>/fleet/owed-start-copy/<S>`, is written
-//!    before anything is listed or put, so a crash past this point leaves a
-//!    mark the next tick of S or `koto session ensure` finishes from.
+//! 1. The owed signal, `koto/children-start-owed/<P-session-id>` in S, and
+//!    then the owed mark, `<koto root>/fleet/owed-start-copy/<S>`, are
+//!    written before anything is listed or put, so a crash past this point
+//!    leaves a mark the next tick of S or `koto session ensure` finishes
+//!    from. The mark is this host's; the signal is in S's own store, where a
+//!    later successor of S reads it from any host.
 //! 2. P's area is listed once and S's once. A line whose entries would put
 //!    more than [`MAX_START_COPY_ENTRIES`] in S is refused before any copy
 //!    is read; the mark stays, so the refusal stays visible.
@@ -37,10 +40,13 @@
 //! The design has S list the areas of every earlier member of P's line as
 //! well as P's own. This module uses a simpler rule that loses nothing
 //! either: S's start-copy waits, owed and with no completion marker, while
-//! P's own start-copy of its predecessor isn't finished
-//! ([`StartCopyError::Waiting`]). Once P's is finished, P's area holds every
-//! entry of the line (P waited for its own predecessor in turn), so listing
-//! P's area alone is enough.
+//! P's own start-copy of its predecessor is owed and unfinished
+//! ([`StartCopyError::Waiting`]): P's owed mark is on this host, or P holds
+//! an owed signal with no completion marker beside it. Once P's is
+//! finished, P's area holds every entry of the line (P waited for its own
+//! predecessor in turn), so listing P's area alone is enough. A P with no
+//! owed signal and no mark was never owed a start-copy (a line from a koto
+//! that had none), so S doesn't wait for it.
 //!
 //! Copying an earlier run's entries straight into S isn't something S can
 //! do on its own. Such an entry belongs in S under P's segments with `via`
@@ -74,8 +80,9 @@ use super::{
     Target, AREA, CARRIED,
 };
 use crate::decisions::marker::{self, SupersedeMarker, MAX_MARKER_BYTES, SUPERSEDED_BY_KEY};
-use crate::decisions::route::{get_if_listed, Place, StoreReads, TreeReads};
+use crate::decisions::route::{get_if_listed, Place, StoreReads, TreeReads, REQUEST_WAIT};
 use crate::decisions::store::is_target_id;
+use crate::session::fleet::FleetBucket;
 use crate::session::fleet::{is_session_name, is_workspace_prefix, shown};
 use crate::session::links::MAX_SUPERSEDE_HOPS;
 use crate::session::local::LocalBackend;
@@ -86,6 +93,9 @@ mod tests;
 
 /// The area the completion marker sits in, under the successor's `ctx/`.
 pub const COMPLETE_AREA: &str = "koto/children-start-complete";
+
+/// The area the owed signal sits in, under the successor's `ctx/`.
+pub const OWED_AREA: &str = "koto/children-start-owed";
 
 /// The most entries a successor's area may hold across its whole line once
 /// the start-copy is done.
@@ -364,7 +374,14 @@ fn write_complete(backend: &Backend, line: &Line, entries: usize) -> Result<(), 
         "entries": entries,
     }))
     .map_err(|e| format!("the completion marker can't be serialized: {e}"))?;
-    match create(backend, &line.succ, &key, &body)? {
+    write_in_succ(backend, line, &key, &body)
+}
+
+/// Write `body` at `key` in S, create-only: in the bucket under the cloud
+/// backend, then best-effort in this host's copy of S so a local read finds
+/// it with one `stat`. A key already held is left as it is.
+fn write_in_succ(backend: &Backend, line: &Line, key: &str, body: &[u8]) -> Result<(), String> {
+    match create(backend, &line.succ, key, body)? {
         Created::Yes | Created::Held(_) => {}
     }
     if let Backend::Cloud(cloud) = backend {
@@ -373,12 +390,80 @@ fn write_complete(backend: &Backend, line: &Line, entries: usize) -> Result<(), 
             let _ = crate::decisions::store::publish_create_only(
                 &SessionBackend::session_dir(local, &line.succ.name),
                 &local.ctx_path(&line.succ.name),
-                &key,
-                &body,
+                key,
+                body,
             );
         }
     }
     Ok(())
+}
+
+// ===== The owed signal =====
+
+/// The owed signal's key for the predecessor session `pred_sid`.
+pub(crate) fn owed_key(pred_sid: &str) -> Option<String> {
+    is_target_id(pred_sid).then(|| format!("{OWED_AREA}/{pred_sid}"))
+}
+
+/// Write the owed signal in S: `koto/children-start-owed/<P-session-id>`.
+///
+/// The owed mark says the same, but only on the host that wrote it. The
+/// signal is in S's own store, the bucket under the cloud backend, so a
+/// later successor of S on any host can tell S's own start-copy was owed.
+/// It is write-once and never removed: the completion marker for the same
+/// predecessor supersedes it. A run with neither (a line from a koto that
+/// had no start-copy) was never owed anything, so nothing waits on it.
+fn write_owed(backend: &Backend, line: &Line) -> Result<(), String> {
+    let key = owed_key(&line.pred_sid)
+        .ok_or_else(|| "the predecessor's session id can't name a key".to_string())?;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "v": VERSION,
+        "pred": line.pred.name,
+        "pred_session_id": line.pred_sid,
+    }))
+    .map_err(|e| format!("the owed signal can't be serialized: {e}"))?;
+    write_in_succ(backend, line, &key, &body)
+        .map_err(|e| format!("the owed signal can't be written: {e}"))
+}
+
+/// The predecessor session ids the owed signals in `session` (at `place`)
+/// name: a read of one directory locally, or one listing in the bucket.
+/// Under the cloud backend only the bucket is read, since this host's copy
+/// of a session another host wrote may lack them.
+fn owed_in(backend: &Backend, place: &Place) -> Result<Vec<String>, String> {
+    let ids = |names: Vec<String>| -> Vec<String> {
+        names.into_iter().filter(|n| is_target_id(n)).collect()
+    };
+    match backend {
+        Backend::Local(local) => {
+            let dir = crate::decisions::store::key_path(&local.ctx_path(&place.name), OWED_AREA);
+            match std::fs::read_dir(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(e) => Err(format!("{OWED_AREA} can't be read: {e}")),
+                Ok(rd) => {
+                    let mut names = Vec::new();
+                    for entry in rd {
+                        let entry = entry.map_err(|e| format!("{OWED_AREA} can't be read: {e}"))?;
+                        names.push(entry.file_name().to_string_lossy().into_owned());
+                    }
+                    Ok(ids(names))
+                }
+            }
+        }
+        Backend::Cloud(cloud) => {
+            let Some(prefix) = hex_prefix(backend, place) else {
+                return Err(format!("'{}' has no workspace prefix", shown(&place.name)));
+            };
+            let root = format!("{prefix}/{}/ctx/{OWED_AREA}/", place.name);
+            let listed = cloud
+                .fleet_list_within(&root, REQUEST_WAIT)
+                .map_err(|e| format!("listing {root} in the bucket failed: {e}"))?;
+            Ok(ids(listed
+                .into_iter()
+                .filter_map(|l| l.key.strip_prefix(&root).map(str::to_string))
+                .collect()))
+        }
+    }
 }
 
 // ===== The copy =====
@@ -466,12 +551,25 @@ fn mark_of(line: &Line, holder: &Holder) -> OwedMark {
     }
 }
 
-/// Write `line`'s owed mark, and nothing else: `koto init --supersede`
-/// writes it right after the create, so a carry or a crash between there
-/// and the start-copy still leaves the copy owed and visible.
+/// Write `line`'s owed signal in S and its owed mark, and nothing else:
+/// `koto init --supersede` writes them right after the create, so a carry
+/// or a crash between there and the start-copy still leaves the copy owed
+/// and visible.
 pub(crate) fn owe(backend: &Backend, line: &Line) -> Result<(), String> {
     let holder = pred_holder(backend, line)?;
-    write_mark(local_of(backend), &line.succ.name, &mark_of(line, &holder))
+    owe_as(backend, line, &holder)
+}
+
+/// [`owe`] with P's holder already built. The signal comes first: a mark on
+/// this host with no signal in S would let a later successor on another
+/// host go on without waiting. When the mark is already here, the run that
+/// wrote it wrote the signal first, so nothing more is asked of the bucket.
+fn owe_as(backend: &Backend, line: &Line, holder: &Holder) -> Result<(), String> {
+    let local = local_of(backend);
+    if !has_mark(local, &line.succ.name) {
+        write_owed(backend, line)?;
+    }
+    write_mark(local, &line.succ.name, &mark_of(line, holder))
 }
 
 // ===== Late copies =====
@@ -630,41 +728,44 @@ fn hand_on(
     }
 }
 
-/// Why P's own start-copy isn't finished, or `None` when it is (or P never
-/// had one). Two signs, either enough: P's owed mark on this host, and,
-/// when P's continues link names a predecessor Q the supersede hop from Q
-/// to P confirms ([`crate::decisions::chain::run_predecessors`]), no
-/// completion marker for Q in P. The second is what a host that doesn't
-/// hold P's mark sees. A plain `--continues` leaves no supersede hop, so it
-/// never makes S wait. `Err` when the completion marker can't be read.
+/// Why P's own start-copy isn't finished, or `None` when it is or was never
+/// owed. Only positive evidence that it was owed counts: P's owed mark on
+/// this host, or an owed signal in P ([`write_owed`]) with no completion
+/// marker for the same predecessor beside it. A missing completion marker
+/// alone means nothing: a run made by a koto that had no start-copy, or by
+/// a plain `--continues`, never writes one, and waiting on it would wait
+/// forever. A host without P's mark finds the signal in P's store, the
+/// bucket under the cloud backend, with one listing; this runs only in a
+/// start-copy, never on a read of a session that owes nothing. `Err` when
+/// the signals or a completion marker can't be read.
 fn pred_unfinished(backend: &Backend, line: &Line) -> Result<Option<String>, String> {
-    let local = local_of(backend);
     let pred = &line.pred.name;
-    if has_mark(local, pred) {
+    if has_mark(local_of(backend), pred) {
         return Ok(Some(format!(
             "its predecessor '{}' still owes its own start-copy",
             shown(pred)
         )));
     }
-    let Some(earlier) = crate::decisions::chain::run_predecessors(local, pred)
-        .into_iter()
-        .next()
-    else {
-        return Ok(None);
-    };
-    let earlier_sid = super::session_id_of(backend, &earlier)?;
-    match complete_in(backend, &line.pred, &earlier_sid) {
-        Complete::Present => Ok(None),
-        Complete::Absent => Ok(Some(format!(
-            "its predecessor '{}' hasn't finished copying '{}''s decision copies",
-            shown(pred),
-            shown(&earlier)
-        ))),
-        Complete::Unread(why) => Err(format!(
+    let unread = |why: String| {
+        format!(
             "whether its predecessor '{}' finished its own start-copy can't be read: {why}",
             shown(pred)
-        )),
+        )
+    };
+    for earlier_sid in owed_in(backend, &line.pred).map_err(unread)? {
+        match complete_in(backend, &line.pred, &earlier_sid) {
+            Complete::Present => {}
+            Complete::Absent => {
+                return Ok(Some(format!(
+                    "its predecessor '{}' hasn't finished copying the decision copies of \
+                     session {earlier_sid}",
+                    shown(pred)
+                )))
+            }
+            Complete::Unread(why) => return Err(unread(why)),
+        }
     }
+    Ok(None)
 }
 
 /// Run the start-copy for `line` with nothing late, writing straight to
@@ -686,8 +787,8 @@ pub(crate) fn run_with(
     let failed = StartCopyError::Failed;
     let local = local_of(backend);
     let holder = pred_holder(backend, line).map_err(failed)?;
-    // 1. The mark, before anything is listed or put.
-    write_mark(local, &line.succ.name, &mark_of(line, &holder)).map_err(failed)?;
+    // 1. The signal and the mark, before anything is listed or put.
+    owe_as(backend, line, &holder).map_err(failed)?;
 
     // 2. Already finished: a crash came between the marker and the mark's
     // removal.

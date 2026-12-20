@@ -381,6 +381,57 @@ fn live_owner_reads_of_an_unfenced_local_workflow_ask_the_bucket_nothing() {
     assert_eq!(coord.len(), 1, "{coord:#?}");
 }
 
+/// `coord-s2`'s start-copy left owed as another host would leave it: its
+/// owed signal is in the bucket, its completion marker isn't, and neither
+/// this host's copy of either nor an owed mark is here. `coord-s3`'s
+/// start-copy still waits, from the signal the bucket holds.
+#[test]
+fn start_copy_waits_on_an_owed_signal_only_the_bucket_holds() {
+    let h = Host::new();
+    h.init("coord", None);
+    h.init("worker", Some("coord"));
+    h.raise("worker", "q1", "coord");
+    let csid = h.session_id("coord");
+    h.supersede("coord-s2", "coord");
+    let owed = h.ctx("coord-s2", &format!("koto/children-start-owed/{csid}"));
+    let done = h.ctx("coord-s2", &format!("koto/children-start-complete/{csid}"));
+    assert!(
+        h.s3.object(&owed).is_some(),
+        "the signal isn't in the bucket"
+    );
+    assert!(
+        h.s3.object(&done).is_some(),
+        "the marker isn't in the bucket"
+    );
+    h.s3.remove(&done);
+    let here = h.sessions().join("coord-s2").join("ctx").join("koto");
+    for area in ["children-start-owed", "children-start-complete"] {
+        let _ = std::fs::remove_dir_all(here.join(area));
+    }
+    assert!(!h
+        .root
+        .join("koto-home/fleet/owed-start-copy/coord-s2")
+        .exists());
+
+    let s2sid = h.session_id("coord-s2");
+    let out = h.run(&[
+        "init",
+        "coord-s3",
+        "--template",
+        h.template.to_str().unwrap(),
+        "--continues",
+        "coord-s2",
+        "--supersede",
+    ]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let body: Value = serde_json::from_str(out.stdout.trim())
+        .unwrap_or_else(|e| panic!("not JSON: {e}\n{}", out.stdout));
+    assert_eq!(body["start_copy"], "owed", "{body}\n{}", out.stderr);
+    assert!(out.stderr.contains("coord-s2"), "{}", out.stderr);
+    let s3_done = h.ctx("coord-s3", &format!("koto/children-start-complete/{s2sid}"));
+    assert!(h.s3.object(&s3_done).is_none());
+}
+
 /// With this host's copy of the completion marker gone, only the bucket
 /// can say whether the start-copy landed; a GET of it that fails makes the
 /// answer undecided (exit 2), never released.
