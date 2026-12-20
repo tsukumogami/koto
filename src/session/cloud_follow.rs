@@ -653,6 +653,49 @@ impl CloudBackend {
     }
 }
 
+impl CloudBackend {
+    /// The live sessions that copies of `id` under other prefixes lead to
+    /// when a replace sealed them, for a refusal to name. `indexed` is the
+    /// name index's prefixes for `id` that the lookup already listed, this
+    /// workspace's left out. A name never replaced has one entry there, so
+    /// nothing more is asked; a replace adds one for the successor, and only
+    /// then is each copy's log read, at most [`MAX_ELSEWHERE`] of them, and a
+    /// sealed one walked to the session that holds the name now, checked as
+    /// a command naming it would check it. Anything that can't be read is
+    /// left out.
+    pub(super) fn live_places_elsewhere(&self, id: &str, indexed: &[String]) -> Vec<SessionPlace> {
+        if indexed.len() < 2 {
+            return Vec::new();
+        }
+        let mut get = |key: &str| {
+            self.replace_get_etag(key)
+                .map(|found| found.map(|(bytes, _)| bytes))
+                .map_err(|e| format!("{e:#}"))
+        };
+        let mut live = Vec::new();
+        for prefix in indexed.iter().take(MAX_ELSEWHERE) {
+            let at = SessionPlace {
+                prefix: prefix.clone(),
+                name: id.to_string(),
+            };
+            let key = format!("{prefix}/{id}/{}", state_file_name(id));
+            let Ok(Some(log)) = get(&key) else {
+                continue;
+            };
+            if let Ok(Some((place, _))) = live_place(id, prefix, &at, &log, &mut get) {
+                if !live.contains(&place) {
+                    live.push(place);
+                }
+            }
+        }
+        live
+    }
+}
+
+/// How many copies under other prefixes a refusal reads to name the live
+/// session.
+const MAX_ELSEWHERE: usize = 8;
+
 /// Where, under the sessions directory, a follow keeps a copy that held
 /// writes the bucket never took. Not a session name, so no listing reads it.
 const KEPT_DIR: &str = ".kept-follow";

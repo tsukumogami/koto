@@ -982,3 +982,29 @@ fn an_answer_in_a_replaced_name_from_a_host_holding_the_root_lands_in_the_live_s
     let held = h.local_dir(2, "n").join("ctx/koto/aimed");
     assert!(held.is_dir(), "the answer is held by the live session");
 }
+
+#[test]
+fn another_workspace_is_refused_naming_the_live_place() {
+    let h = two_sessions();
+    let mut a = h.replaced(&["n"]);
+    for replaces in [1, 2] {
+        if replaces == 2 {
+            a = h.replaced(&["n"]);
+        }
+        let out = h.run(2, &h.w2, &["status", "n"]);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        let v = parse(&out);
+        let shown = text(&out);
+        assert!(shown.contains("session_unlocated"), "{shown}");
+        assert!(shown.contains(&a.prefix), "{replaces}: {shown}");
+        let locations: Vec<String> = v["locations"]
+            .as_array()
+            .or_else(|| v["error"]["locations"].as_array())
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .map(str_of)
+            .collect();
+        assert!(locations.contains(&a.prefix), "{replaces}: {v}");
+        assert!(h.local_log(2, "n").is_none());
+    }
+}

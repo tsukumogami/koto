@@ -1150,10 +1150,12 @@ impl CloudBackend {
                 }
             }
             let mut index = LookupIndex::Unknown;
-            return match self.held_elsewhere(id, run, bucket, &mut index) {
+            let mut indexed = Vec::new();
+            return match self.held_elsewhere(id, run, bucket, &mut index, &mut indexed) {
                 Ok(true) => Err(anyhow::Error::new(Unlocated {
                     session: id.to_string(),
                     reason: UnlocatedReason::NoLocalCopy {
+                        live: self.live_places_elsewhere(id, &indexed),
                         prefix: home.prefix,
                     },
                 })),
@@ -1366,6 +1368,7 @@ impl CloudBackend {
         run: LookupRun,
         bucket: &GatedBucket,
         read_as: &mut LookupIndex,
+        indexed: &mut Vec<String>,
     ) -> anyhow::Result<bool> {
         use crate::session::name_index::Memo;
 
@@ -1427,6 +1430,7 @@ impl CloudBackend {
             // listing changes nothing unless the sweep needs it.
             let read = index?;
             if !read.capped {
+                indexed.clone_from(&read.prefixes);
                 return any_holds(run, bucket, id, &read.prefixes);
             }
             return Self::sweep(run, bucket, id, &top_level()?, &[]);
@@ -1441,6 +1445,7 @@ impl CloudBackend {
         // would turn a lookup the sweep can still answer into "can't tell".
         let confirmed_absent = match index {
             Ok(read) if !read.capped => {
+                indexed.clone_from(&read.prefixes);
                 if any_holds(run, bucket, id, &read.prefixes)? {
                     return Ok(true);
                 }
