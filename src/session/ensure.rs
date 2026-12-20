@@ -2,9 +2,9 @@
 //! still owe, before `koto session needed` judges the path
 //! (DESIGN-teardown-handoff.md, "Ensure").
 //!
-//! The walk visits the sessions `needed` reads for the path, children before the
-//! sessions they report to, and runs a list of steps for each under one
-//! deadline. The default steps retry the session's owed copies through the
+//! The walk visits the sessions `needed` reads for the path, children
+//! before the sessions they report to, and runs a list of steps for each
+//! under one deadline. The default steps retry the session's owed copies through the
 //! spool routine its next decision command would use ([`RetryOwed`]), then
 //! write the copies its records are missing, after one LIST of the receiving
 //! session's area ([`WriteMissing`]). Later steps (a start-copy mark, the
@@ -57,10 +57,9 @@ use crate::session::Backend;
 use crate::session::SessionBackend;
 
 /// How long one run may spend before it starts no new write and waits on no
-/// bucket request. niwa runs
-/// `ensure` and then `needed` inside the 10 s a teardown waits; 6 s leaves
-/// `needed` the rest. What a run cut off here didn't write stays owed, the
-/// run exits 1, and `needed` keeps the path.
+/// bucket request. niwa runs `ensure` and then `needed` inside the 10 s a
+/// teardown waits; 6 s leaves `needed` the rest. What a run cut off here
+/// didn't write stays owed, the run exits 1, and `needed` keeps the path.
 pub const RUN_DEADLINE: Duration = Duration::from_secs(6);
 
 /// The reason an owed copy carries when the deadline stopped its put.
@@ -553,10 +552,10 @@ fn clear_unchecked(backend: &Backend, session: &str, report: &mut Report) {
 ///
 /// A session with nothing to land loses its unchecked mark here. One whose
 /// chain is gone loses it only when this run made it (`fresh`) and its
-/// records could be listed: a mark an
-/// earlier run left may mean its copies were never checked while there was
-/// a session to copy them to, so it stays, and only a person's force or a
-/// session that adopts the child releases the path.
+/// records could be listed: a mark an earlier run left may mean its copies
+/// were never checked while there was a session to copy them to, so it
+/// stays, and only a person's force or a session that adopts the child
+/// releases the path.
 ///
 /// Finding the session responsible may ask the bucket, so the deadline
 /// counts here too: a session it got to first keeps its mark and is unread.
