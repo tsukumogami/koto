@@ -19,9 +19,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use crate::session::gated::GatedBucket;
+use crate::session::gated::{is_cut_off, GatedBucket};
 use anyhow::Context;
 use s3::creds::Credentials;
 use s3::error::S3Error;
@@ -485,7 +485,10 @@ pub struct CloudBackend {
     /// Each answer is kept with whether a listing this process made (or a
     /// tick check its local copy still matches) confirmed it, rather than a
     /// read borrowing it (koto#439); a write asks again for a borrowed one.
-    migration_checks: Mutex<HashMap<String, (Option<SessionMigrated>, bool)>>,
+    /// Each session has a lock of its own, held while its request runs:
+    /// threads asking for one session make one request between them, and
+    /// threads asking for different sessions don't wait for each other.
+    migration_checks: Mutex<HashMap<String, Arc<Mutex<MigrationCheck>>>>,
     /// Per-process answers of the local half of the migration check
     /// ([`CloudBackend::local_guard`]): `Some` when the local copy at the
     /// name is a session imported from this very workspace's copy, which a
@@ -505,6 +508,11 @@ pub struct CloudBackend {
     /// `local_migration_checks`.
     probes: Box<Probes>,
 }
+
+/// A session's migration answer, and whether a listing this process made
+/// confirmed it; `None` until it is asked for
+/// ([`CloudBackend::check_migration`]).
+type MigrationCheck = Option<(Option<SessionMigrated>, bool)>;
 
 /// One probe answer: the listing, and whether it was another koto
 /// process's, reused for the check window, which only a read takes.
@@ -742,15 +750,32 @@ impl CloudBackend {
     /// unchanged by this.
     fn confirm_borrowed_migration_check(&self, id: &str) -> anyhow::Result<()> {
         let borrowed = self
-            .migration_checks
+            .migration_check_of(id)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(id)
+            .as_ref()
             .is_some_and(|(_, confirmed)| !confirmed);
         if borrowed {
             self.check_not_migrated_to_write(id)?;
         }
         Ok(())
+    }
+
+    /// The place `id`'s migration answer is kept, behind `id`'s own lock.
+    ///
+    /// The map's lock is dropped before the session's is taken, and nothing
+    /// run under a session's lock may check a migration again, for that
+    /// session (it would wait for itself) or for another: a thread never
+    /// holds two, so there is no order to take them in. The lock guards
+    /// this process's answer only, not anything a check or a caller writes;
+    /// what sessions share, such as a parent's copies, has its own rules.
+    fn migration_check_of(&self, id: &str) -> Arc<Mutex<MigrationCheck>> {
+        self.migration_checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_string())
+            .or_default()
+            .clone()
     }
 
     /// The migration check behind [`CloudBackend::check_not_migrated`] and
@@ -775,12 +800,10 @@ impl CloudBackend {
         if self.home_prefix(id).is_err() {
             return Ok(());
         }
-        let mut checks = self
-            .migration_checks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let cached = checks
-            .get(id)
+        let check = self.migration_check_of(id);
+        let mut check = check.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = check
+            .as_ref()
             .filter(|(_, confirmed)| *confirmed || !write)
             .map(|(answer, _)| answer.clone());
         let answer = match cached {
@@ -824,7 +847,7 @@ impl CloudBackend {
                         None
                     }
                 };
-                checks.insert(id.to_string(), (answer.clone(), confirmed));
+                *check = Some((answer.clone(), confirmed));
                 answer
             }
         };
@@ -3610,6 +3633,12 @@ impl CloudBackend {
     /// The local store this backend keeps its copies in.
     pub(crate) fn local(&self) -> &LocalBackend {
         &self.local
+    }
+
+    /// End every bucket request of this backend at `until`
+    /// ([`GatedBucket::end_requests_at`]).
+    pub(crate) fn end_requests_at(&self, until: std::time::Instant) {
+        self.bucket.end_requests_at(until);
     }
 
     /// Whether this host's copy of `id` was ever pushed to or pulled from
@@ -9845,9 +9874,10 @@ fn is_answered_failure(e: &S3Error) -> bool {
 /// Whether a failed request is worth asking again: the bucket answered it
 /// with a [throttle or a failure on its side](is_answered_failure), or the
 /// connection failed. A refusal such as a 403, or an answer koto can't
-/// parse, would only fail again.
+/// parse, would only fail again, and so would a request the command's
+/// deadline [cut off](is_cut_off).
 pub(crate) fn is_transient(e: &S3Error) -> bool {
-    is_answered_failure(e) || matches!(e, S3Error::Atto(_) | S3Error::Io(_))
+    is_answered_failure(e) || (matches!(e, S3Error::Atto(_) | S3Error::Io(_)) && !is_cut_off(e))
 }
 
 /// A failed listing of `prefix`, with the request's error kept whole so a
@@ -13377,6 +13407,111 @@ mod tests {
         }
         // The listing and the marker's body, once.
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// A bucket in which every session carries a migration marker, answering
+    /// each request on a thread of its own: `on_list` runs with the prefix
+    /// before a listing is answered. Returns its URL.
+    fn all_migrated(on_list: impl Fn(&str) + Send + Sync + 'static) -> String {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let on_list = Arc::new(on_list);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let on_list = Arc::clone(&on_list);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    let _ = reader.read_line(&mut request_line);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let target = request_line.split_whitespace().nth(1).unwrap_or("");
+                    let body = match listing_prefix(target) {
+                        Some(prefix) => {
+                            on_list(&prefix);
+                            list_body(&[format!("{prefix}{MIGRATED_MARKER}")])
+                        }
+                        None => marker_bytes("wf", "/srv/ws-b"),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Threads asking about one session at once, reads and writes together,
+    /// share one listing and all get its answer.
+    #[test]
+    fn threads_checking_one_session_make_one_listing_between_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listings = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&listings);
+        let url = all_migrated(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // Time for the other threads to ask too, were they able to.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let tmp = TempDir::new().unwrap();
+        let backend = cloud_backend_at(tmp.path(), url);
+        let together = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (backend, together) = (&backend, &together);
+                scope.spawn(move || {
+                    together.wait();
+                    let asked = if i % 2 == 0 {
+                        backend.check_not_migrated("wf")
+                    } else {
+                        backend.check_not_migrated_to_write("wf")
+                    };
+                    let err = asked.unwrap_err();
+                    assert!(err.downcast_ref::<SessionMigrated>().is_some(), "{err}");
+                });
+            }
+        });
+        assert_eq!(listings.load(Ordering::SeqCst), 1);
+    }
+
+    /// Threads asking about different sessions don't wait for each other:
+    /// the bucket answers neither listing until it has both.
+    #[test]
+    fn threads_checking_two_sessions_list_side_by_side() {
+        let asked = Arc::new((Mutex::new(HashSet::new()), std::sync::Condvar::new()));
+        let seen = Arc::clone(&asked);
+        let url = all_migrated(move |prefix| {
+            let (prefixes, both) = &*seen;
+            let mut prefixes = prefixes.lock().unwrap();
+            prefixes.insert(prefix.to_string());
+            both.notify_all();
+            let _unused = both.wait_while(prefixes, |p| p.len() < 2).unwrap();
+        });
+        let tmp = TempDir::new().unwrap();
+        let backend = cloud_backend_at(tmp.path(), url);
+        std::thread::scope(|scope| {
+            for id in ["wf-a", "wf-b"] {
+                let backend = &backend;
+                scope.spawn(move || {
+                    // An unanswered listing lets a read through with a
+                    // warning, so only an answered one refuses here.
+                    let err = backend.check_not_migrated(id).unwrap_err();
+                    assert!(err.downcast_ref::<SessionMigrated>().is_some(), "{err}");
+                });
+            }
+        });
     }
 
     #[test]

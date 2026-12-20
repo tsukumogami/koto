@@ -1601,12 +1601,11 @@ pub fn handle_ensure(backend: &Backend, path: &str, owner_ended: bool) -> Result
             }
         }
         if let Some(mismatch) = refused {
-            ensure::mark_refused(backend, ours).complain("session ensure");
+            ensure::mark_refused(backend, &ours, &deadline).complain("session ensure");
             super::store_guard::exit_with_store_mismatch(&mismatch);
         }
     }
-    let enumeration = items::enumerate(backend, &sessions);
-    let report = ensure::ensure(backend, &enumeration, &deadline, owner_ended);
+    let report = ensure::ensure(backend, &sessions, &deadline, owner_ended);
     report.complain("session ensure");
     println!("{}", report.summary());
     crate::exit::exit(report.exit_code());

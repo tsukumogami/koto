@@ -27,6 +27,9 @@
 //! can stop the command waiting on it at that exact point.
 //! [`FakeS3::stall`] holds every matching request's reply, so a request
 //! asked again stalls too.
+//! [`FakeS3::gather`] answers none of a set of requests until all of them are
+//! waiting, so a test can tell requests sent side by side from requests sent
+//! one after another without timing anything.
 //!
 //! A PUT honours `If-Match` and `If-None-Match: *` as S3 does: when the
 //! stored object's ETag isn't the one named, or an object is there for
@@ -57,7 +60,7 @@
 #![allow(dead_code)]
 
 use std::collections::hash_map::RandomState;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -149,6 +152,15 @@ struct Hold {
     duration: Duration,
 }
 
+/// See [`FakeS3::gather`].
+#[derive(Debug, Clone)]
+struct Gather {
+    method: String,
+    /// The keys still to be asked for; the replies go out once it is empty.
+    missing: BTreeSet<String>,
+    keys: BTreeSet<String>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     objects: BTreeMap<String, Vec<u8>>,
@@ -163,6 +175,7 @@ struct State {
     holds: Vec<Hold>,
     /// Holds that are never used up: see [`FakeS3::stall`].
     stalls: Vec<Hold>,
+    gathers: Vec<Gather>,
     latency: Duration,
     /// Store a PUT whatever its `If-None-Match` says.
     ignore_if_none_match: bool,
@@ -418,6 +431,29 @@ impl FakeS3 {
         });
     }
 
+    /// Answer no `method` request for any of `keys` until there has been one
+    /// for each of them; every one after that is answered at once. `method`
+    /// `LIST` takes prefixes as `keys`. A command that sends them one after
+    /// another waits for the first reply and never gets it.
+    pub fn gather(&self, method: &str, keys: &[String]) {
+        let keys: BTreeSet<String> = keys.iter().cloned().collect();
+        lock(&self.state).gathers.push(Gather {
+            method: method.to_string(),
+            missing: keys.clone(),
+            keys,
+        });
+    }
+
+    /// The keys each [`FakeS3::gather`] is still waiting for, in the order
+    /// they were set up.
+    pub fn not_gathered(&self) -> Vec<Vec<String>> {
+        lock(&self.state)
+            .gathers
+            .iter()
+            .map(|g| g.missing.iter().cloned().collect())
+            .collect()
+    }
+
     /// Store every PUT whatever its `If-None-Match` header says, as a bucket
     /// that ignores conditional writes would.
     pub fn ignore_if_none_match(&self) {
@@ -645,6 +681,7 @@ fn serve(stream: TcpStream, id: &str, bucket: &str, state: &Mutex<State>) {
     if let Some(stall) = find_stall(&req, bucket, state) {
         thread::sleep(stall);
     }
+    wait_gathered(&req, bucket, state);
     let latency = lock(state).latency;
     if !latency.is_zero() {
         thread::sleep(latency);
@@ -699,6 +736,30 @@ fn find_stall(req: &Incoming, bucket: &str, state: &Mutex<State>) -> Option<Dura
         .iter()
         .position(|h| h.method == method && h.key == key)?;
     Some(st.stalls[at].duration)
+}
+
+/// Count `req` towards the gathers it belongs to, and wait until each has
+/// every request it waits for.
+fn wait_gathered(req: &Incoming, bucket: &str, state: &Mutex<State>) {
+    let Some((method, key)) = target(req, bucket) else {
+        return;
+    };
+    for g in &mut lock(state).gathers {
+        if g.method == method {
+            g.missing.remove(key);
+        }
+    }
+    loop {
+        {
+            let st = lock(state);
+            let waits =
+                |g: &Gather| g.method == method && g.keys.contains(key) && !g.missing.is_empty();
+            if st.shutdown || !st.gathers.iter().any(waits) {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Run, and forget, the triggers `req` matches.
