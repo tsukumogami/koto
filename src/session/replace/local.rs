@@ -694,7 +694,7 @@ fn finish_attempt(
     // an earlier run placed it, and it was removed or replaced since. The
     // directory holds no session, so it can go.
     let target = attempt.target.as_str();
-    if !log_of(&staging.join(target), target).exists()
+    if !staging.join(target).exists()
         && !holds_id(&local.base_dir().join(target), target, &attempt.sid)
     {
         return Ok(None);

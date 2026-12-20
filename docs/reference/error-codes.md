@@ -382,7 +382,7 @@ Every refusal prints on stdout and writes nothing that a later run depends on:
 | `replace_source_superseded` | 2 | the source was superseded with `koto init --supersede`; `successor` names the session that took it over |
 | `replace_source_migrated` | 2 | the source was imported into another workspace, or an import's takeover of it is half done |
 | `replace_source_is_anchor` | 2 | the source is an anchor, which is never replaced |
-| `replace_name_taken` | 2 | the `--as` name is in use, or names a child or an epoch branch |
+| `replace_name_taken` | 2 | the `--as` name is in use, or names a child or an epoch branch; nothing was sealed. With `sealed: true`, another session took the successor's name after the seal: that session is untouched, the successor is kept, and `next` is the command that finishes the replace once the name is free |
 | `stale_state` | 2 | `--expect-state` doesn't match the source's state |
 | `replace_unsupported` | 2 | the cloud backend, `--from`, `--trust-template`, `--template` without `--restart`, or a filesystem that can't swap two directories in one step (use `--as`) |
 | `session_not_found` | 2 | no session has that name |
