@@ -223,6 +223,8 @@ fn the_reserved_keys_an_import_leaves_behind() {
         "koto/anchor/observed",
         "koto/anchor/authority",
         "koto/anchor/mode",
+        "koto/wake/watcher",
+        "koto/wake/watcher_on",
         "koto/anchor-close",
         "koto/links/closes/anchor-x",
         "koto/links/continues/v1",

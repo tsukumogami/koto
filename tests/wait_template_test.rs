@@ -219,7 +219,7 @@ fn declare(dir: &Path) -> Value {
             "set",
             "wf",
             "--items",
-            r#"[{"kind":"event","event":"the owner says go"}]"#,
+            r#"[{"kind":"event","event":"the owner says go","signal":{"kind":"schedule"}}]"#,
         ],
     )
 }
@@ -477,6 +477,108 @@ fn under_an_anchor_the_record_writes_the_pointer_and_raises_the_flag() {
         0,
     );
     assert!(!flag.exists(), "the flag is dropped");
+}
+
+// ===== Items with no signal =====
+
+/// A marked state whose items name no signal: a time, and checks on a ref
+/// taken from a variable.
+const SIGNALLESS: &str = r#"---
+name: sl
+version: "1.0"
+initial_state: hold
+variables:
+  PR_URL:
+    description: "the pull request"
+    required: true
+states:
+  hold:
+    wait:
+      - kind: time
+        at: "2999-01-01T00:00:00Z"
+      - kind: checks
+        ref: "{{PR_URL}}"
+        checks: ["build"]
+    accepts:
+      go:
+        type: enum
+        values: [done]
+        required: true
+    transitions:
+      - target: done
+        when:
+          go: done
+  done:
+    terminal: true
+---
+
+## hold
+
+Hold.
+
+## done
+
+Done.
+"#;
+
+/// The wait `wf` records from [`SIGNALLESS`] with `pr` as its ref, ticked
+/// twice under `anchor-h1`, whose start was handed `wake` flags; the read,
+/// having checked that neither tick warned and the second wrote nothing.
+fn signalless(pr: &str, wake: &[&str]) -> Value {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
+    koto(dir.path())
+        .args(["session", "anchor", "open", "--harness-session", "h1"])
+        .args(["--source", "startup"])
+        .args(wake)
+        .assert()
+        .success();
+    koto(dir.path())
+        .args(["init", "wf", "--from-stdin", "--var"])
+        .arg(format!("PR_URL={pr}"))
+        .write_stdin(SIGNALLESS)
+        .assert()
+        .success();
+    for _ in 0..2 {
+        let out = koto(dir.path())
+            .env("KOTO_ANCHOR", "anchor-h1")
+            .args(["next", "wf"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(of_type(&lines(dir.path()), "wait_recorded").len(), 1);
+    show(dir.path())
+}
+
+#[test]
+fn a_state_waits_signalless_items_get_the_wake_programs_signal_once_resolved() {
+    let waker = json!({"kind": "watcher", "name": "waker"});
+    let wake = ["--wake-watcher", "waker"];
+    let r = signalless(PR, &wake);
+    assert_eq!(r["wait"]["items"][0]["signal"], waker, "{r}");
+    assert_eq!(r["wait"]["items"][1]["signal"], waker, "{r}");
+    assert_eq!(r["reason"], "watcher", "{r}");
+
+    // A ref in another form is judged as it resolved: it gets no signal.
+    let r = signalless("https://github.com/o/r/pull/1/files", &wake);
+    assert_eq!(r["wait"]["items"][0]["signal"], waker, "{r}");
+    assert!(r["wait"]["items"][1].get("signal").is_none(), "{r}");
+}
+
+#[test]
+fn a_state_waits_signalless_items_are_recorded_as_they_are_with_no_wake_program() {
+    let r = signalless(PR, &[]);
+    for item in r["wait"]["items"].as_array().unwrap() {
+        assert!(item.get("signal").is_none(), "{r}");
+    }
+    assert_eq!(r["armed"], false, "{r}");
+    assert_eq!(r["reason"], "no-signal", "{r}");
 }
 
 // ===== children: true =====

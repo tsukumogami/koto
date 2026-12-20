@@ -19,6 +19,7 @@ default list and passes the gate without the checks this file names for them: ru
 For `scripts/ci/**` the JSON runs the first two commands of that entry below, the two test scripts. The third, `scripts/check-workflow-reservations.sh`, is run by hand like the rest: the JSON can't read its exit 1 as cannot-verify.
 Each JSON command runs through `scripts/without-session-env.sh`, which removes `KOTO_SESSIONS_BASE`,
 every `KOTO_SESSION_*` variable, `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR`, `KOTO_AUTHORITY`,
+`KOTO_WAKE_WATCHER`, `KOTO_WAKE_WATCHER_ON`,
 `CLAUDE_CODE_SESSION_ID`, `KOTO_WORKFLOWS_DIR`, `KOTO_TICK_SESSION`, `KOTO_WORKFLOWS_HOST_SESSION`,
 `KOTO_DECIDER`, `KOTO_DECIDER_API_KEY` and `KOTO_DECIDER_ENDPOINT` and refuses to start the command
 while any is still set, since the koto driving the gate or the session around it can set them. Each `cargo` command in the JSON also runs as `env CARGO_INCREMENTAL=0 cargo ...`,

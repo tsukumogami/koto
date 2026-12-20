@@ -119,6 +119,12 @@ pub fn end_before_leaving(
 /// can't touch the file system. `substitute` resolves `{{VAR}}` references
 /// as the tick's directive does.
 ///
+/// Once resolved, a `time` or `checks` item with no signal gets the wake
+/// program's, by the rule `koto wait set` uses. One that gets none is
+/// recorded as it is and reads `no-signal`: a template can't pick a signal
+/// by the session that runs it, and refusing would hide what the state
+/// waits for.
+///
 /// A target that can't be resolved (an unset context key, a value that
 /// fails its item's check once substituted) records nothing and is reported
 /// as a warning: the tick itself has already happened.
@@ -152,7 +158,7 @@ pub fn settle(
     if template_state.wait.is_empty() || !pending_wait(&events, state) {
         return Ok(());
     }
-    let items = match resolve_items(backend, store, name, &template_state.wait, substitute) {
+    let mut items = match resolve_items(backend, store, name, &template_state.wait, substitute) {
         Ok(items) => items,
         Err(why) => {
             eprintln!("warning: state {state:?}'s wait was not recorded: {why}");
@@ -162,6 +168,9 @@ pub fn settle(
     if items.is_empty() {
         return Ok(());
     }
+    // Before the comparison below, so a later tick finds the same items.
+    let program = crate::cli::wait::wake_program_from_env(backend);
+    validate::fill_signals(&mut items, program.as_deref());
     let source = WaitSource::State(state.to_string());
     if let Some(current) = current {
         if current.record.source == source

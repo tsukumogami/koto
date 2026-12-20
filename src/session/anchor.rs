@@ -853,6 +853,10 @@ pub struct OpenRequest {
     /// `KOTO_AUTHORITY` value (empty when unset), recorded in the anchor the
     /// open resolves to. `None` leaves the anchor's record as it is.
     pub authority: Option<String>,
+    /// The wake program this start was handed ([`WakeWatcher::parse`]),
+    /// recorded on the family's root anchor in place of an earlier start's;
+    /// an empty one clears it. `None` leaves the record as it is.
+    pub wake: Option<WakeWatcher>,
     /// The workspace prefix of the cloud store the open writes to, `None`
     /// for a local store. With it, an open creating an anchor with a
     /// recorded dispatcher marks the anchor's children pointer owed before
@@ -1092,9 +1096,12 @@ pub fn open<S: ContextStore + SessionBackend>(
         ));
     }
     let _lock = lock_family(store, &base)?;
-    let outcome = open_locked(store, req, base)?;
+    let outcome = open_locked(store, req, base.clone())?;
     if let Some(raw) = &req.authority {
         record_start_authority(store, &outcome.anchor, raw, req.source);
+    }
+    if let Some(wake) = &req.wake {
+        record_wake_watcher(store, &base, wake);
     }
     Ok(outcome)
 }
@@ -1531,6 +1538,181 @@ fn record_start_authority<S: SessionBackend + ?Sized>(
 
 fn write_authority(path: &Path, record: &AuthorityRecord) -> anyhow::Result<()> {
     write_bare(path, &serde_json::to_vec(record)?)
+}
+
+// ---------------------------------------------------------------------
+// Wake program
+// ---------------------------------------------------------------------
+
+/// The root anchor's record of the program that wakes this agent session
+/// once a wait it declared has a met item: the program's name, as plain
+/// text. A host-local bare file, like [`AUTHORITY_KEY`].
+pub const WAKE_WATCHER_KEY: &str = "koto/wake/watcher";
+
+/// Beside [`WAKE_WATCHER_KEY`], the path of the file whose presence says
+/// that program is on.
+pub const WAKE_WATCHER_ON_KEY: &str = "koto/wake/watcher_on";
+
+/// The most bytes a program's name holds.
+pub const MAX_PROGRAM_NAME: usize = 64;
+
+/// The most bytes the path under [`WAKE_WATCHER_ON_KEY`] holds.
+pub const MAX_WATCHER_ON_PATH: usize = 1024;
+
+/// Whether `name` can name a program in a wait: 1 to [`MAX_PROGRAM_NAME`]
+/// ASCII letters, digits, `.`, `_` or `-`, so it prints as itself wherever
+/// a reader shows it.
+pub fn valid_program_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PROGRAM_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether `path` can be recorded under [`WAKE_WATCHER_ON_KEY`].
+fn valid_watcher_on(path: &str) -> bool {
+    path.len() <= MAX_WATCHER_ON_PATH
+        && Path::new(path).is_absolute()
+        && !path.chars().any(char::is_control)
+}
+
+/// The program that wakes an agent session, as its start was handed it.
+/// The default is none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WakeWatcher {
+    program: Option<String>,
+    on: Option<String>,
+}
+
+impl WakeWatcher {
+    /// What a start was handed: the program's name and the path of the file
+    /// that says it's on, each `None` or empty for not handed. `None` when
+    /// either is malformed: a name with a path koto can't check would read
+    /// as a program that's always on. A path with no program says nothing,
+    /// so it's dropped.
+    pub fn parse(program: Option<&str>, on: Option<&str>) -> Option<Self> {
+        let program = program.filter(|p| !p.is_empty());
+        let on = on.filter(|p| !p.is_empty());
+        if program.is_some_and(|p| !valid_program_name(p))
+            || on.is_some_and(|p| !valid_watcher_on(p))
+        {
+            return None;
+        }
+        Some(WakeWatcher {
+            program: program.map(str::to_string),
+            on: program.and(on).map(str::to_string),
+        })
+    }
+}
+
+/// The wake program recorded on a root anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedWatcher {
+    pub program: String,
+    on: WatcherOn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatcherOn {
+    /// No path was recorded, so nothing says the program is ever off.
+    Unrecorded,
+    Path(PathBuf),
+    /// A path is recorded and can't be read back.
+    Unreadable,
+}
+
+impl RecordedWatcher {
+    /// Whether the program is off on this host: a path is recorded and
+    /// isn't a regular file with something in it. A symlink isn't
+    /// followed, and the file's content is never read.
+    pub fn is_off(&self) -> bool {
+        match &self.on {
+            WatcherOn::Unrecorded => false,
+            WatcherOn::Unreadable => true,
+            WatcherOn::Path(path) => !std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.file_type().is_file() && m.len() > 0),
+        }
+    }
+}
+
+/// A bare text key under `session_dir`: `Ok(None)` when it isn't there,
+/// `Err` when it is and isn't a file of at most `cap` bytes of UTF-8. Read
+/// with `lstat` first, so a symlink is never followed.
+fn read_bare_text(session_dir: &Path, key: &str, cap: usize) -> Result<Option<String>, ()> {
+    let path = session_dir.join("ctx").join(key);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err(()),
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut bytes))
+        .map_err(drop)?;
+    if bytes.len() > cap {
+        return Err(());
+    }
+    String::from_utf8(bytes).map(Some).map_err(drop)
+}
+
+/// The wake program recorded on the root anchor whose directory is
+/// `session_dir`, or `None` when none is, or when what's there isn't a name
+/// koto would record.
+pub fn read_wake_watcher(session_dir: &Path) -> Option<RecordedWatcher> {
+    let program = read_bare_text(session_dir, WAKE_WATCHER_KEY, MAX_PROGRAM_NAME)
+        .ok()
+        .flatten()
+        .filter(|p| valid_program_name(p))?;
+    let on = match read_bare_text(session_dir, WAKE_WATCHER_ON_KEY, MAX_WATCHER_ON_PATH) {
+        Ok(None) => WatcherOn::Unrecorded,
+        Ok(Some(path)) if valid_watcher_on(&path) => WatcherOn::Path(PathBuf::from(path)),
+        _ => WatcherOn::Unreadable,
+    };
+    Some(RecordedWatcher { program, on })
+}
+
+/// Record `wake` on the root anchor `base`, replacing what an earlier start
+/// recorded; an empty one clears it. The family's root holds it whichever
+/// member the open resolved to, because that is where a wait's readers
+/// look, as they do for the wait's pointer. A family whose root is gone
+/// records nothing.
+///
+/// The name is removed first and written last, so no reader finds a name
+/// beside another start's path, or with its path missing. A write that
+/// fails leaves no record and warns; the open itself still succeeds.
+fn record_wake_watcher<S: SessionBackend + ?Sized>(store: &S, base: &str, wake: &WakeWatcher) {
+    if !is_anchor(store, base) {
+        return;
+    }
+    let dir = store.session_dir(base);
+    let read = |key, cap| read_bare_text(&dir, key, cap);
+    if read(WAKE_WATCHER_KEY, MAX_PROGRAM_NAME).as_ref() == Ok(&wake.program)
+        && read(WAKE_WATCHER_ON_KEY, MAX_WATCHER_ON_PATH).as_ref() == Ok(&wake.on)
+    {
+        return;
+    }
+    let name_path = anchor_key_path(store, base, WAKE_WATCHER_KEY);
+    let on_path = anchor_key_path(store, base, WAKE_WATCHER_ON_KEY);
+    let remove = |path: &Path| match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let write = || -> anyhow::Result<()> {
+        remove(&name_path)?;
+        remove(&on_path)?;
+        if let Some(on) = &wake.on {
+            write_bare(&on_path, on.as_bytes())?;
+        }
+        if let Some(program) = &wake.program {
+            write_bare(&name_path, program.as_bytes())?;
+        }
+        Ok(())
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&name_path);
+        eprintln!("warning: could not record the wake program of anchor '{base}': {e:#}");
+    }
 }
 
 /// The anchor's mode record, presence leases and reported activity

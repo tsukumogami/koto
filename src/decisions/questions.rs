@@ -989,8 +989,12 @@ pub enum NeedStanding {
     /// Open, and raised by the session or an earlier member of its run.
     Open,
     /// Raised in the run and closed: `settled`, `withdrawn`, `moot` or
-    /// `settled-on-intent`, the state [`raised`] reports.
-    Closed(&'static str),
+    /// `settled-on-intent`, the state [`raised`] reports. `option` is the
+    /// label the closing entry chose, when the need offers it.
+    Closed {
+        state: &'static str,
+        option: Option<String>,
+    },
     /// A question in effect that another session raised, by that
     /// session's name.
     Foreign(String),
@@ -1028,12 +1032,17 @@ pub fn needs_standing(
         } else {
             match answer_in_effect(&index, &runs, q) {
                 None => NeedStanding::Open,
-                Some(closing) => NeedStanding::Closed(match closing.kind.as_str() {
-                    "moot" => "moot",
-                    "settled-on-intent" => "settled-on-intent",
-                    _ if closing.outcome == "withdrawn" => "withdrawn",
-                    _ => "settled",
-                }),
+                Some(closing) => NeedStanding::Closed {
+                    state: match closing.kind.as_str() {
+                        "moot" => "moot",
+                        "settled-on-intent" => "settled-on-intent",
+                        _ if closing.outcome == "withdrawn" => "withdrawn",
+                        _ => "settled",
+                    },
+                    option: subject_str(closing, "option")
+                        .filter(|label| meaning_of(q, label).is_some())
+                        .map(str::to_string),
+                },
             }
         };
     }

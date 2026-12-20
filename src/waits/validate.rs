@@ -10,6 +10,12 @@
 //!   record time: each named session exists, and each named need is open
 //!   and was raised by the declaring session's run.
 //!
+//! A third question is which items something will end. [`fill_signals`]
+//! gives a `time` or `checks` item with no signal the recorded wake
+//! program's, and [`needs_signal`] says what still has none. Shape and
+//! signals are kept apart: an item with no signal is well formed, and a
+//! template's is recorded without one when no program is there to end it.
+//!
 //! Every refusal names the item's index and the field. A message never
 //! echoes a string carrying a control character, and never echoes a `ref`
 //! carrying credentials.
@@ -19,7 +25,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 use crate::decisions::questions::NeedStanding;
-use koto_session_reader::waits::{parse_rfc3339, WaitItem, WaitItemKind};
+use koto_session_reader::waits::{parse_rfc3339, WaitItem, WaitItemKind, WaitSignal};
 
 /// The most items one wait holds.
 pub const MAX_ITEMS: usize = 64;
@@ -329,6 +335,114 @@ pub fn check_items(value: &Value) -> Result<Vec<WaitItem>, String> {
     Ok(items)
 }
 
+/// The form of `ref` a wake program is assumed to look up, as messages and
+/// docs write it.
+pub const PULL_URL_FORM: &str = "https://github.com/<owner>/<repo>/pull/<n>";
+/// The longest pull request URL [`is_pull_url`] takes, in bytes.
+const MAX_PULL_URL: usize = 512;
+/// The longest owner or repository name in one, in bytes.
+const MAX_PULL_NAME: usize = 100;
+
+/// Whether `r` is exactly [`PULL_URL_FORM`]: that scheme and host in lower
+/// case with no port or user, an owner and a repository of 1 to 100 ASCII
+/// letters, digits, `.`, `_` or `-` that aren't `.` or `..`, a number of 1
+/// to 9 digits with no leading zero, nothing after it, and at most 512
+/// bytes in all.
+///
+/// A wake program reads a `checks` item on its own, so koto assumes one can
+/// end it only when the ref says which pull request it means in one fixed
+/// form. A form koto took and the program refused would be a wait that
+/// reads armed and never ends, so this stays as narrow as the program's own
+/// read.
+pub fn is_pull_url(r: &str) -> bool {
+    let name = |s: &str| {
+        (1..=MAX_PULL_NAME).contains(&s.len())
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let number = |s: &str| {
+        (1..=9).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    if r.len() > MAX_PULL_URL {
+        return false;
+    }
+    let Some(path) = r.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    matches!(parts[..], [owner, repo, "pull", n] if name(owner) && name(repo) && number(n))
+}
+
+/// Whether a wake program is assumed to be able to end `item`: a `time`
+/// item, or a `checks` item whose `ref` is a pull request's exact URL
+/// ([`is_pull_url`]).
+fn watchable(item: &WaitItem) -> bool {
+    match item.kind {
+        WaitItemKind::Time => true,
+        WaitItemKind::Checks => item
+            .target
+            .get("ref")
+            .and_then(Value::as_str)
+            .is_some_and(is_pull_url),
+        _ => false,
+    }
+}
+
+/// Give each of `items` that has no signal, and that a wake program is
+/// assumed to be able to end, the signal `{kind: watcher, name: <program>}`.
+/// With no `program` nothing changes, and a signal an item names itself is
+/// never replaced.
+pub fn fill_signals(items: &mut [WaitItem], program: Option<&str>) {
+    let Some(program) = program else {
+        return;
+    };
+    for item in items {
+        if item.signal.is_none() && watchable(item) {
+            item.signal = Some(WaitSignal::Watcher {
+                name: program.to_string(),
+            });
+        }
+    }
+}
+
+/// Why the first of `items` that nothing will end has to name a signal, or
+/// `None` when every item has something to end it. Called after
+/// [`fill_signals`] with the same `program`. A `session`, `need`, `task` or
+/// `next-instruction` item needs no signal: its kind says what ends it.
+pub fn needs_signal(items: &[WaitItem], program: Option<&str>) -> Option<String> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.signal.is_none())
+        .find_map(|(i, item)| match (item.kind, program) {
+            (WaitItemKind::Event, _) => Some(event_needs_signal(i)),
+            (WaitItemKind::Checks, Some(_)) => Some(format!(
+                "item {i} (checks) has no signal, and its `ref` isn't a pull request's exact \
+                 URL; write `ref` as {PULL_URL_FORM}, or add a \"signal\" saying what will wake \
+                 the session"
+            )),
+            (WaitItemKind::Checks | WaitItemKind::Time, None) => {
+                let kind = if item.kind == WaitItemKind::Time {
+                    "time"
+                } else {
+                    "checks"
+                };
+                Some(format!(
+                    "item {i} ({kind}) has no signal, and no program that wakes stopped sessions \
+                     started this one; add a \"signal\" saying what will wake the session"
+                ))
+            }
+            _ => None,
+        })
+}
+
+/// Why event item `i`, which has no signal, is refused.
+fn event_needs_signal(i: usize) -> String {
+    format!("item {i} (event) has no signal; an event item must say what will wake the session")
+}
+
 /// The prefix of a template target string that koto reads from a context
 /// key when it records the wait.
 pub const CONTEXT_REF_PREFIX: &str = "context:";
@@ -366,6 +480,11 @@ fn swap_deferred(value: &mut Value, field: &str) {
 /// checked again once it is resolved. And a `session` item may say
 /// `children: true` in place of `sessions`, standing for the session's
 /// children when the wait is recorded.
+///
+/// An `event` item with no signal is refused here too, since no run of the
+/// template could end it. A `time` or `checks` item with none passes:
+/// whether a wake program will end it depends on the session that reaches
+/// the state.
 pub fn check_template_items(value: &Value) -> Result<(), String> {
     let Value::Array(raw) = value else {
         return Err("the wait's items must be a list".to_string());
@@ -404,7 +523,14 @@ pub fn check_template_items(value: &Value) -> Result<(), String> {
         }
         swapped.push(item);
     }
-    check_items(&Value::Array(swapped)).map(drop)
+    let items = check_items(&Value::Array(swapped))?;
+    match items
+        .iter()
+        .position(|it| it.kind == WaitItemKind::Event && it.signal.is_none())
+    {
+        Some(i) => Err(event_needs_signal(i)),
+        None => Ok(()),
+    }
 }
 
 /// What [`resolve`] asks of the store.
@@ -460,7 +586,7 @@ pub fn resolve(items: &[WaitItem], targets: &dyn Targets) -> Result<(), String> 
             let why = match standing.get(id).unwrap_or(&NeedStanding::Unresolved) {
                 NeedStanding::Open => continue,
                 NeedStanding::Unresolved => "which koto can't resolve".to_string(),
-                NeedStanding::Closed(state) => format!("which is already {state}"),
+                NeedStanding::Closed { state, .. } => format!("which is already {state}"),
                 NeedStanding::Foreign(raiser) => format!(
                     "which session '{raiser}' raised; a wait names only needs its own session raised"
                 ),
@@ -546,6 +672,177 @@ mod tests {
         assert!(msg.contains("`checks` is missing"), "{msg}");
         let msg = refused(json!([{"kind": "session", "sessions": ["{{A}}"], "extra": 1}]));
         assert!(msg.contains("`extra`"), "{msg}");
+    }
+
+    /// The refs a wake program reads as a pull request, and near misses it
+    /// refuses. A wake program tests its own parser on the same list, so a
+    /// change here that the program doesn't make too is a wait that reads
+    /// armed and never ends.
+    #[test]
+    fn only_a_pull_requests_exact_url_is_taken() {
+        let name = "a".repeat(100);
+        for r in [
+            "https://github.com/acme/app/pull/7".to_string(),
+            "https://github.com/acme/my.app_x-1/pull/123456789".to_string(),
+            format!("https://github.com/{name}/{name}/pull/1"),
+        ] {
+            assert!(is_pull_url(&r), "refused {r:?}");
+        }
+        let long = "a".repeat(101);
+        let mut refs: Vec<String> = [
+            "",
+            "0123456789abcdef0123456789abcdef01234567",
+            "acme/app#7",
+            "https://github.com/acme/app/pull/",
+            "https://github.com/acme/app/pull",
+            "https://github.com/acme/app/pulls/7",
+            "https://github.com/acme/app/issues/7",
+            "https://github.com/acme/app/PULL/7",
+            "https://gitlab.com/acme/app/pull/7",
+            "https://GitHub.com/acme/app/pull/7",
+            "HTTPS://github.com/acme/app/pull/7",
+            "https://www.github.com/acme/app/pull/7",
+            "https://github.com.evil.example/acme/app/pull/7",
+            "http://github.com/acme/app/pull/7",
+            "https://github.com:443/acme/app/pull/7",
+            "https://user@github.com/acme/app/pull/7",
+            "https://github.com/../app/pull/7",
+            "https://github.com/./app/pull/7",
+            "https://github.com/acme/../pull/7",
+            "https://github.com/acme%2Fapp/x/pull/7",
+            "https://github.com/ac me/app/pull/7",
+            "https://github.com/acm\u{e9}/app/pull/7",
+            "https://github.com/acme\\app/pull/7",
+            "https://github.com//app/pull/7",
+            "https://github.com/acme//pull/7",
+            " https://github.com/acme/app/pull/7",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        for n in [
+            "7?x=1",
+            "7#discussion",
+            "7/",
+            "7/files",
+            "0",
+            "07",
+            "1234567890",
+            "-1",
+            "+1",
+            "x",
+            "7\n",
+            "7 ",
+            "\u{667}",
+        ] {
+            refs.push(format!("https://github.com/acme/app/pull/{n}"));
+        }
+        refs.push(format!("https://github.com/{long}/app/pull/7"));
+        refs.push(format!("https://github.com/acme/{long}/pull/7"));
+        refs.push(format!(
+            "https://github.com/acme/app/pull/{}",
+            "7".repeat(500)
+        ));
+        for r in refs {
+            assert!(!is_pull_url(&r), "accepted {r:?}");
+        }
+    }
+
+    const PR: &str = "https://github.com/acme/app/pull/7";
+
+    #[test]
+    fn a_wake_program_signals_only_the_items_it_can_end() {
+        let own = json!({"kind": "schedule"});
+        let raw = json!([
+            {"kind": "time", "at": "2026-12-17T20:40:00Z"},
+            {"kind": "checks", "ref": PR, "checks": ["build"]},
+            {"kind": "checks", "ref": "acme/app#7", "checks": ["build"]},
+            {"kind": "time", "at": "2026-12-17T20:40:00Z", "signal": own},
+            {"kind": "event", "event": "e"},
+            {"kind": "session", "sessions": ["a"]},
+            {"kind": "need", "needs": ["a1b2/000000000007"]},
+            {"kind": "task", "task": "b7"},
+        ]);
+        let plain = check_items(&raw).unwrap();
+        let mut items = plain.clone();
+        fill_signals(&mut items, None);
+        assert_eq!(items, plain, "no program, no change");
+        fill_signals(&mut items, Some("waker"));
+        let watcher = Some(WaitSignal::Watcher {
+            name: "waker".to_string(),
+        });
+        for (i, item) in items.iter().enumerate() {
+            let want = if i < 2 {
+                watcher.clone()
+            } else {
+                plain[i].signal.clone()
+            };
+            assert_eq!(item.signal, want, "item {i}");
+        }
+    }
+
+    #[test]
+    fn an_item_nothing_will_end_is_named() {
+        let why = |v: Value, program: Option<&str>| {
+            let mut items = check_items(&v).unwrap();
+            fill_signals(&mut items, program);
+            needs_signal(&items, program)
+        };
+        let task = json!({"kind": "task", "task": "b7"});
+        let time = json!({"kind": "time", "at": "2026-12-17T20:40:00Z"});
+        let event = json!({"kind": "event", "event": "e"});
+        for program in [None, Some("waker")] {
+            assert_eq!(
+                why(json!([task, event]), program).as_deref(),
+                Some(
+                    "item 1 (event) has no signal; an event item must say what will wake the \
+                     session"
+                )
+            );
+            for v in [
+                json!([task]),
+                json!([{"kind": "session", "sessions": ["a"]}]),
+                json!([{"kind": "need", "needs": ["a1b2/000000000007"]}]),
+                json!([{"kind": "next-instruction"}]),
+                json!([{"kind": "event", "event": "e", "signal": {"kind": "schedule"}}]),
+            ] {
+                assert_eq!(why(v.clone(), program), None, "{v}");
+            }
+        }
+        assert_eq!(
+            why(json!([task, task, time]), None).as_deref(),
+            Some(
+                "item 2 (time) has no signal, and no program that wakes stopped sessions started \
+                 this one; add a \"signal\" saying what will wake the session"
+            )
+        );
+        assert_eq!(why(json!([time]), Some("waker")), None);
+        let checks = |r: &str| json!([{"kind": "checks", "ref": r, "checks": ["build"]}]);
+        assert_eq!(why(checks(PR), Some("waker")), None);
+        let msg = why(checks(PR), None).unwrap();
+        assert!(
+            msg.contains("item 0 (checks)") && msg.contains("no program"),
+            "{msg}"
+        );
+        let msg = why(checks("acme/app#7"), Some("waker")).unwrap();
+        assert!(
+            msg.contains("item 0 (checks)")
+                && msg.contains(PULL_URL_FORM)
+                && msg.contains("signal"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_template_event_with_no_signal_is_refused_and_time_and_checks_are_not() {
+        let event = json!({"kind": "event", "event": "{{WHAT}}"});
+        let time = json!({"kind": "time", "at": "{{DEADLINE}}"});
+        let checks = json!({"kind": "checks", "ref": "{{PR}}", "checks": ["build"]});
+        assert_eq!(check_template_items(&json!([time, checks])), Ok(()));
+        let msg = check_template_items(&json!([time, event])).unwrap_err();
+        assert!(msg.contains("item 1 (event) has no signal"), "{msg}");
+        let signaled =
+            json!([{"kind": "event", "event": "e", "signal": {"kind": "watcher", "name": "w"}}]);
+        assert_eq!(check_template_items(&signaled), Ok(()));
     }
 
     #[test]

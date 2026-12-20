@@ -664,6 +664,7 @@ mod tests {
             workspace: None,
             transcript_path: None,
             authority: None,
+            wake: None,
             pointer_prefix: None,
         };
         anchor::open(b, &req).unwrap().anchor

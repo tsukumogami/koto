@@ -28,7 +28,7 @@ use std::time::SystemTime;
 
 use koto_session_reader::engine::persistence::read_events;
 use koto_session_reader::engine::types::EventPayload;
-use koto_session_reader::waits::{self, Lookups, OpenNeed, SessionStanding};
+use koto_session_reader::waits::{self, ClosedNeed, Lookups, OpenNeed, SessionStanding};
 use serde_json::{json, Value};
 use wait_store::Store;
 
@@ -76,6 +76,15 @@ impl Lookups for ReaderLookups<'_> {
 
     fn open_needs(&self) -> Option<Vec<OpenNeed>> {
         Some(self.open.clone())
+    }
+
+    /// A need these tests close is answered with its option `no`.
+    fn need_closed(&self, identity: &str) -> Option<ClosedNeed> {
+        (self.need_open(identity) == Some(false)).then(|| ClosedNeed {
+            identity: identity.to_string(),
+            outcome: "settled".to_string(),
+            option: Some("no".to_string()),
+        })
     }
 }
 
@@ -128,7 +137,7 @@ fn an_armed_wait_reads_the_same() {
         "wf",
         &json!([
             wait_store::checks_task_item("b7"),
-            {"kind": "time", "at": "2000-01-01T00:00:00Z"},
+            {"kind": "time", "at": "2000-01-01T00:00:00Z", "signal": {"kind": "schedule"}},
         ]),
         None,
     );
@@ -152,6 +161,37 @@ fn a_met_session_item_reads_the_same() {
     let r = assert_parity(&store, &[]);
     assert_eq!(r["wait"]["items"][0]["met"], true);
     assert_eq!(r["reason"], "all-met");
+}
+
+#[test]
+fn a_closed_need_reads_the_same() {
+    let store = Store::new();
+    store.init("wf");
+    let need = store.raise_typed("wf");
+    let open = store.raise_typed("wf");
+    store.set(
+        "wf",
+        &json!([{"kind": "need", "needs": [need, open]}]),
+        None,
+    );
+    let (_, id) = need.split_once('/').unwrap();
+    store.run(&[
+        "decisions",
+        "answer",
+        "wf",
+        id,
+        "--by",
+        "person:owner",
+        "--program",
+        "owner-app",
+        "--option",
+        "no",
+    ]);
+    let r = assert_parity(&store, std::slice::from_ref(&open));
+    assert_eq!(
+        r["wait"]["items"][0]["closed"],
+        json!([{"identity": need, "outcome": "settled", "option": "no"}])
+    );
 }
 
 #[test]

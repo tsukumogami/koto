@@ -146,8 +146,33 @@ to `0.9.x`).
   cloud backend chosen only through those variables, and not in a config
   file, gets no anchor its shells can see; set the backend in a config file.
 
+- **`koto wait set` refuses an item nothing will end
+  ([koto#1031](https://github.com/tsukumogami/koto/issues/1031)).** An
+  `event` item with no `signal` exits 2 with `item_needs_signal`, and so does
+  a `time` or `checks` item with none, unless the session's start recorded a
+  program that wakes stopped sessions. They used to be recorded and read
+  `no-signal`. Add a `signal` naming what will wake the session, or start the
+  session from a program that sets `KOTO_WAKE_WATCHER`. A template whose
+  `wait:` has an `event` item with no `signal` no longer compiles; its `time`
+  and `checks` items still do, and are recorded without a signal when no wake
+  program is there. Waits already recorded read as before.
+
 ### Added
 
+- **koto records the program that wakes a session
+  ([koto#1031](https://github.com/tsukumogami/koto/issues/1031)).** A program
+  that starts agent sessions and wakes them sets `KOTO_WAKE_WATCHER` to its
+  name, and `KOTO_WAKE_WATCHER_ON` to the file that says it's on. The
+  koto-skills start hook records them on the session's anchor through
+  `koto session anchor open --wake-watcher` and `--wake-watcher-on`. `koto
+  wait set`, and a state's `wait:`, then give a `time` item, and a `checks`
+  item whose `ref` is exactly `https://github.com/<owner>/<repo>/pull/<n>`,
+  that program's `watcher` signal when they name none. While the file is
+  missing or empty, a wait only that program would end reads
+  `armed: false` with the new reason `watcher-off`.
+- **A `need` item's read lists the needs that closed**
+  ([koto#1031](https://github.com/tsukumogami/koto/issues/1031)), in `closed`,
+  each with its `outcome` and the `option` chosen.
 - **A host program can attest that it ends a wait
   ([koto#1028](https://github.com/tsukumogami/koto/issues/1028)).**
   `koto wait set <name> --items <json> --ended-by-host <program>` records

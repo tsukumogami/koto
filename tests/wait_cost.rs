@@ -103,10 +103,10 @@ fn large_store() -> (Store, String) {
 
     let need = store.raise_typed("wf");
     let items = json!([
-        wait_store::checks_item(),
+        wait_store::checks_task_item("b7"),
         {"kind": "session", "sessions": ["other"]},
         {"kind": "need", "needs": [need]},
-        {"kind": "time", "at": "2000-01-01T00:00:00Z"},
+        {"kind": "time", "at": "2000-01-01T00:00:00Z", "signal": {"kind": "schedule"}},
     ]);
     store.set("wf", &items, Some("anchor-h1"));
 

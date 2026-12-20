@@ -606,6 +606,7 @@ states:
     wait:
       - kind: event
         event: the owner says go
+        signal: { kind: schedule }
     accepts:
       verdict:
         type: enum

@@ -263,11 +263,6 @@ pub fn read_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// A `checks` item with no signal.
-pub fn checks_item() -> Value {
-    serde_json::json!({"kind": "checks", "ref": SHA, "checks": ["build"]})
-}
-
 /// A `checks` item armed by task `task`.
 pub fn checks_task_item(task: &str) -> Value {
     serde_json::json!({
