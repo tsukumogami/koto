@@ -503,6 +503,125 @@ fn put_copy_window_recheck_first() {
     assert_eq!(t.children_files("succ").len(), 1, "one key, one copy");
 }
 
+/// `parent` -> `succ` -> `succ3`, both hops handed over: `succ`'s
+/// continues link and `parent`'s marker, then `succ3`'s and `succ`'s.
+/// Nothing is copied yet. Returns both lines and the child's session id.
+fn a_line_of_three(t: &Tree, n: usize) -> (Line, Line, String, Vec<String>) {
+    let (first, c_sid, ids) = a_parent(t, n);
+    let sid = first.succ_sid.clone();
+    hand_over(t, &first, "succ", &sid);
+    let s3_sid = t.anchor("succ3", None);
+    let second = Line {
+        pred: Place::new("", "succ"),
+        pred_sid: first.succ_sid.clone(),
+        succ: Place::new("", "succ3"),
+        succ_sid: s3_sid.clone(),
+    };
+    hand_over(t, &second, "succ3", &s3_sid);
+    (first, second, c_sid, ids)
+}
+
+/// S3's start-copy of S2 waits while S2 still owes its own copy of S1:
+/// it stays owed, writes no completion marker and nothing anywhere. That
+/// holds with S2's owed mark here and, on a host without it, from S2's
+/// missing completion marker alone. Once S2's copy lands, S3 holds S1's
+/// entries nested under S2, `via` both.
+#[test]
+fn start_copy_waits_while_its_predecessor_owes_its_own() {
+    let t = Tree::new();
+    let (first, second, c_sid, ids) = a_line_of_three(&t, 1);
+    owe(&t.backend, &first).unwrap();
+    let mut by = Counting::new(&t.backend);
+    let got = run_counting(&t, &second, &mut by);
+    assert!(
+        matches!(&got, Err(StartCopyError::Waiting(why)) if why.contains("succ")),
+        "{got:?}"
+    );
+    assert_eq!((by.admits, by.puts), (0, 0));
+    assert!(!marker_path(&t, &second).exists());
+    assert!(has_mark(t.local(), "succ3"), "S3's copy stays owed");
+    assert!(t.children_files("succ3").is_empty());
+    assert!(t.children_files("succ").is_empty());
+
+    // Without S2's mark, its missing completion marker still says so.
+    remove_mark(t.local(), "succ");
+    assert!(matches!(
+        run(&t.backend, &second),
+        Err(StartCopyError::Waiting(_))
+    ));
+    assert!(!marker_path(&t, &second).exists());
+
+    run(&t.backend, &first).unwrap();
+    run(&t.backend, &second).unwrap();
+    assert!(marker_path(&t, &second).is_file());
+    assert!(!has_mark(t.local(), "succ3"));
+    let path = nested(&t, "succ3", "succ", &first.succ_sid, &c_sid, &ids[0]);
+    let envelope = parse_envelope(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        envelope.via,
+        vec![
+            t.holder("succ", &first.succ_sid),
+            t.holder("parent", &first.pred_sid)
+        ]
+    );
+    assert_eq!(t.children_files("succ3").len(), 1, "one key, one copy");
+    let copies = read::enumerate_in(&t.backend, "succ3", None).unwrap();
+    assert_eq!(copies.accepted.len(), 1, "{copies:?}");
+}
+
+/// A late copy written to S1 after S3 fenced S2, with both start-copies
+/// done, reaches S3: the re-check goes on from S2 to S3, and S3 holds it as
+/// its own start-copy of S2 would have, nested under S2 with `via` both.
+#[test]
+fn put_copy_late_into_the_first_run_reaches_the_third() {
+    let t = Tree::new();
+    let (first, second, c_sid, _) = a_line_of_three(&t, 0);
+    run(&t.backend, &first).unwrap();
+    run(&t.backend, &second).unwrap();
+    let id = t.write("child", "raise").unwrap().id;
+    assert!(t.copy_path("parent", "child", &c_sid, &id).is_file());
+    assert!(nested(&t, "succ", "parent", &first.pred_sid, &c_sid, &id).is_file());
+    let path = nested(&t, "succ3", "succ", &first.succ_sid, &c_sid, &id);
+    let envelope = parse_envelope(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        envelope.via,
+        vec![
+            t.holder("succ", &first.succ_sid),
+            t.holder("parent", &first.pred_sid)
+        ]
+    );
+    assert!(spool::list(t.local(), &c_sid).is_empty(), "nothing owed");
+    let copies = read::enumerate_in(&t.backend, "succ3", None).unwrap();
+    assert_eq!(copies.accepted.len(), 1, "{copies:?}");
+}
+
+/// A put into the third run that fails leaves the late copy owed, though
+/// the first two hops went in; its retry finishes the line.
+#[test]
+fn put_copy_failed_put_at_a_later_hop_leaves_the_copy_owed() {
+    if is_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tree::new();
+    let (first, second, c_sid, _) = a_line_of_three(&t, 0);
+    run(&t.backend, &first).unwrap();
+    run(&t.backend, &second).unwrap();
+    let area = key_path(&t.ctx("succ3"), AREA);
+    std::fs::create_dir_all(&area).unwrap();
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let id = t.write("child", "raise");
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let id = id.unwrap().id;
+    assert!(nested(&t, "succ", "parent", &first.pred_sid, &c_sid, &id).is_file());
+    assert!(t.children_files("succ3").is_empty());
+    assert_eq!(spool::list(t.local(), &c_sid).len(), 1, "the copy is owed");
+
+    super::super::retry_spooled(&t.backend, "child", &c_sid);
+    assert!(nested(&t, "succ3", "succ", &first.succ_sid, &c_sid, &id).is_file());
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+}
+
 /// A successor put that fails leaves the copy owed in the writer's spool,
 /// and its retry puts it into the successor.
 #[test]

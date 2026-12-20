@@ -793,37 +793,61 @@ pub(crate) fn finish_start_copies(
     owner_ended: bool,
 ) -> Report {
     deadline.bound(backend);
-    let owed: Vec<&String> = sessions
+    let mut owed: Vec<&String> = sessions
         .iter()
         .filter(|s| start_copy::has_mark(local_of(backend), s))
         .collect();
     let mut report = Report::default();
-    let reports = fan_out(&owed, AT_ONCE, |s| {
-        let mut cx = Cx {
-            backend,
-            store,
-            deadline,
-            owner_ended,
-            report: Report::default(),
-        };
-        if cx.late() {
-            cx.report.leave_unread(s);
-            return cx.report;
-        }
-        match start_copy::finish_with(backend, s, &mut cx, &|| deadline.passed()) {
-            Ok(_) => {}
-            Err(start_copy::StartCopyError::Incomplete { failed }) => {
-                for (key, why) in failed {
-                    cx.report.owed.push((s.to_string(), key, why));
-                }
-                cx.late();
+    // A successor whose predecessor's own start-copy is owed waits for it
+    // (`StartCopyError::Waiting`). The copies run side by side, so one
+    // waiting on a copy this pass finished is run again, in rounds, while a
+    // round finishes something: a line of runs each owing its copy is
+    // finished in one pass, oldest first.
+    for round in 0..crate::session::links::MAX_SUPERSEDE_HOPS {
+        let outcomes = fan_out(&owed, AT_ONCE, |s| {
+            let mut cx = Cx {
+                backend,
+                store,
+                deadline,
+                owner_ended,
+                report: Report::default(),
+            };
+            if cx.late() {
+                cx.report.leave_unread(s);
+                return (cx.report, None, false);
             }
-            Err(e) => cx.not_read(s, format!("its start-copy isn't finished: {e}")),
+            let mut waiting = None;
+            let mut finished = false;
+            match start_copy::finish_with(backend, s, &mut cx, &|| deadline.passed()) {
+                Ok(_) => finished = true,
+                Err(start_copy::StartCopyError::Incomplete { failed }) => {
+                    for (key, why) in failed {
+                        cx.report.owed.push((s.to_string(), key, why));
+                    }
+                    cx.late();
+                }
+                Err(start_copy::StartCopyError::Waiting(why)) => waiting = Some(why),
+                Err(e) => cx.not_read(s, format!("its start-copy isn't finished: {e}")),
+            }
+            (cx.report, waiting, finished)
+        });
+        let mut waiting: Vec<(&String, String)> = Vec::new();
+        let mut progressed = false;
+        for (s, (one, wait, finished)) in owed.iter().zip(outcomes) {
+            report.absorb(one);
+            progressed |= finished;
+            if let Some(why) = wait {
+                waiting.push((*s, why));
+            }
         }
-        cx.report
-    });
-    for one in reports {
-        report.absorb(one);
+        let last = round + 1 == crate::session::links::MAX_SUPERSEDE_HOPS;
+        if waiting.is_empty() || !progressed || last || deadline.passed() {
+            for (s, why) in waiting {
+                report.not_read(deadline, s, format!("its start-copy isn't finished: {why}"));
+            }
+            break;
+        }
+        owed = waiting.into_iter().map(|(s, _)| s).collect();
     }
     report
 }

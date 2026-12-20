@@ -803,6 +803,53 @@ fn session_needed_is_undecided_when_the_successor_cant_be_read() {
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
 }
 
+/// `coord-s2`'s own start-copy is left owed when `coord-s3` supersedes it:
+/// `coord-s3`'s start-copy waits, owed and with no completion marker, so
+/// `coord-s2` is kept. One `koto session ensure` then finishes both, oldest
+/// first, and `coord-s3` holds `coord`'s entry nested under `coord-s2`.
+#[test]
+fn start_copy_waits_for_an_owed_predecessor_copy_and_ensure_finishes_the_line() {
+    if is_root() {
+        return;
+    }
+    let env = Env::new();
+    let (wsid, ids) = a_coordinator(&env, 1);
+    let area = env.sessions().join("coord").join(AREA);
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = env.supersede_env("coord-s2", "coord", &[]);
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["start_copy"], "owed");
+    let s2sid = env.session_id("coord-s2");
+
+    let out = env.supersede_env("coord-s3", "coord-s2", &[]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["start_copy"], "owed");
+    assert!(out.stderr.contains("coord-s2"), "{}", out.stderr);
+    assert!(!env.marker("coord-s3", &s2sid).exists());
+    assert!(env.owed_mark("coord-s3").is_file());
+    assert!(env.area("coord-s3").is_empty());
+    let kept = env.needed();
+    assert_eq!(kept.code, 1, "{}\n{}", kept.stdout, kept.stderr);
+
+    let out = env.run(&["session", "ensure", "--owner-ended", &env.ws()]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(env.marker("coord-s2", &env.session_id("coord")).is_file());
+    assert!(env.marker("coord-s3", &s2sid).is_file());
+    assert!(!env.owed_mark("coord-s2").exists());
+    assert!(!env.owed_mark("coord-s3").exists());
+    let nested = env.nested("coord-s3", "coord-s2");
+    assert_eq!(nested.len(), 1, "{nested:?}");
+    let first: Value = serde_json::from_slice(&nested[&format!("{wsid}/{}", ids[0])]).unwrap();
+    let names: Vec<&str> = first["via"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["coord-s2", "coord"]);
+}
+
 /// A line of three runs: `coord-s3`'s area lists the copies first written
 /// into `coord` and into `coord-s2`, every one nested under `coord-s2`,
 /// the nearest predecessor, with flat keys; `coord`'s carry `via` both.

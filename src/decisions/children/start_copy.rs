@@ -31,6 +31,35 @@
 //!    is written in S, create-only, and only then is the mark removed. The
 //!    completion marker is never written while an entry is missing; `koto
 //!    session needed` keeps P until it exists.
+//!
+//! # Earlier runs of the line
+//!
+//! The design has S list the areas of every earlier member of P's line as
+//! well as P's own. This module uses a simpler rule that loses nothing
+//! either: S's start-copy waits, owed and with no completion marker, while
+//! P's own start-copy of its predecessor isn't finished
+//! ([`StartCopyError::Waiting`]). Once P's is finished, P's area holds every
+//! entry of the line (P waited for its own predecessor in turn), so listing
+//! P's area alone is enough.
+//!
+//! Copying an earlier run's entries straight into S isn't something S can
+//! do on its own. Such an entry belongs in S under P's segments with `via`
+//! [P, Q], and that envelope carries P's delivery link for Q as its
+//! voucher. Only P's own start-copy writes that link, in P, and S writes
+//! only in S. Copying past P would also give S a second set of bytes for
+//! a record P's finished area later offers, so the record would be held
+//! twice under hash-suffixed keys.
+//!
+//! While S waits nothing is lost: `koto session needed` keeps P until S's
+//! completion marker exists, and keeps P's predecessor until P's does. P's
+//! start-copy is finished from its own owed mark (P's tick or `koto session
+//! ensure`, which runs a waiting successor again once its predecessor's
+//! copy lands), and S's next try then copies P's whole area. A copy written
+//! late into any earlier run reaches S through the writer's re-check, which
+//! follows the line hop by hop ([`recheck`]).
+//!
+//! Anchors aren't part of this: `--continues` refuses an anchor as the
+//! predecessor, so P is always a workflow and its family is P's line.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -48,6 +77,7 @@ use crate::decisions::marker::{self, SupersedeMarker, MAX_MARKER_BYTES, SUPERSED
 use crate::decisions::route::{get_if_listed, Place, StoreReads, TreeReads};
 use crate::decisions::store::is_target_id;
 use crate::session::fleet::{is_session_name, is_workspace_prefix, shown};
+use crate::session::links::MAX_SUPERSEDE_HOPS;
 use crate::session::local::LocalBackend;
 use crate::session::{Backend, SessionBackend};
 
@@ -137,6 +167,10 @@ pub(crate) enum StartCopyError {
     /// Some entries weren't put: each one's key in P, with why. No
     /// completion marker was written.
     Incomplete { failed: Vec<(String, String)> },
+    /// P's own start-copy of its predecessor isn't finished, so P's area
+    /// may still lack entries of the line: nothing was listed or put, and
+    /// no completion marker was written. Why, naming the session.
+    Waiting(String),
     /// A read or a write the copy needs failed before any entry was judged.
     Failed(String),
 }
@@ -158,7 +192,7 @@ impl std::fmt::Display for StartCopyError {
                     if failed.len() == 1 { "y" } else { "ies" }
                 )
             }
-            StartCopyError::Failed(why) => f.write_str(why),
+            StartCopyError::Waiting(why) | StartCopyError::Failed(why) => f.write_str(why),
         }
     }
 }
@@ -497,13 +531,65 @@ fn sender_of(key: &CopyKey, bytes: &[u8]) -> Result<Holder, String> {
 /// carried key, with the same bytes), so a copy both of them reach lands
 /// once. With no marker this is one `stat` or one GET. A missing
 /// successor, or one under another id, hands nothing over and nothing is
-/// put. `Err` when the marker or the successor can't be read or the put
-/// failed: the caller then keeps the copy owed, and its retry puts both
-/// again, create-only.
+/// put.
+///
+/// The successor may itself be handed over already: a late copy to S1
+/// after S3 fenced S2 must reach S3, whose start-copy of S2 may be done.
+/// So the check goes on hop by hop, one marker read each, from the copy
+/// just put in the successor, to the first receiver with no marker, at
+/// most [`MAX_SUPERSEDE_HOPS`] hops. Each hop's put goes in without a
+/// fence of its own, so this loop is the only thing that walks the line.
+/// `Err` when a marker or a successor can't be read, a put failed, or the
+/// line is longer than the bound: the caller then keeps the copy owed, and
+/// its retry puts every hop again, create-only.
 pub(crate) fn recheck(backend: &Backend, target: &Target, bytes: &[u8]) -> Result<(), String> {
+    let mut at = target.clone();
+    let mut copy = bytes.to_vec();
+    for _ in 0..MAX_SUPERSEDE_HOPS {
+        match hand_on(backend, &at, &copy)? {
+            None => return Ok(()),
+            Some((next, bytes)) => {
+                at = next;
+                copy = bytes;
+            }
+        }
+    }
+    Err(format!(
+        "the line of successors past '{}' is longer than {MAX_SUPERSEDE_HOPS} runs",
+        shown(&target.receiver().name)
+    ))
+}
+
+/// [`Deliver`] that admits as [`Direct`] does and puts with no fence, for
+/// the hops [`recheck`] walks itself.
+struct Unfenced<'b>(&'b Backend);
+
+impl Deliver for Unfenced<'_> {
+    fn admit(
+        &mut self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<super::Admission, String> {
+        super::admit(self.0, aim, receiver, holder)
+    }
+
+    fn put(&mut self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+        super::put_copy(self.0, target, bytes, None)
+    }
+}
+
+/// One hop of [`recheck`]: when the receiver of the copy `bytes` at
+/// `target` is handed over to an existing successor, put the copy there and
+/// return where it went and as what; `None` when there is no hop to make.
+fn hand_on(
+    backend: &Backend,
+    target: &Target,
+    bytes: &[u8],
+) -> Result<Option<(Target, Vec<u8>)>, String> {
     let pred = target.receiver().clone();
     let Some(found) = marker_of(backend, &pred)? else {
-        return Ok(());
+        return Ok(None);
     };
     let to = found.successor;
     let reads = StoreReads::new(backend);
@@ -512,13 +598,13 @@ pub(crate) fn recheck(backend: &Backend, target: &Target, bytes: &[u8]) -> Resul
         .into_iter()
         .find(|s| s.name == to.name)
     else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(succ_seen) = reads.read(&succ)? else {
-        return Ok(());
+        return Ok(None);
     };
     if succ_seen.session_id != to.id {
-        return Ok(());
+        return Ok(None);
     }
     let pred_seen = reads
         .read(&pred)?
@@ -534,12 +620,49 @@ pub(crate) fn recheck(backend: &Backend, target: &Target, bytes: &[u8]) -> Resul
     let sender = sender_of(&key, bytes)?;
     let source = read::source_at(backend, &line.pred)?;
     let (into, envelope) = envelope_for(source.as_ref(), &key, bytes, &sender, &line, &holder)?;
-    let mut direct = Direct(backend);
-    match Sender::new(&mut direct).send(Some(&aim_of(&line, &holder)), &into, &envelope)? {
-        Sent::Delivered(_) => Ok(()),
+    let mut unfenced = Unfenced(backend);
+    match Sender::new(&mut unfenced).send(Some(&aim_of(&line, &holder)), &into, &envelope)? {
+        Sent::Delivered(_) => Ok(Some((into, envelope))),
         Sent::Refused(why) => Err(format!(
             "its successor '{}' refused the copy: {why}",
             shown(&line.succ.name)
+        )),
+    }
+}
+
+/// Why P's own start-copy isn't finished, or `None` when it is (or P never
+/// had one). Two signs, either enough: P's owed mark on this host, and,
+/// when P's continues link names a predecessor Q the supersede hop from Q
+/// to P confirms ([`crate::decisions::chain::run_predecessors`]), no
+/// completion marker for Q in P. The second is what a host that doesn't
+/// hold P's mark sees. A plain `--continues` leaves no supersede hop, so it
+/// never makes S wait. `Err` when the completion marker can't be read.
+fn pred_unfinished(backend: &Backend, line: &Line) -> Result<Option<String>, String> {
+    let local = local_of(backend);
+    let pred = &line.pred.name;
+    if has_mark(local, pred) {
+        return Ok(Some(format!(
+            "its predecessor '{}' still owes its own start-copy",
+            shown(pred)
+        )));
+    }
+    let Some(earlier) = crate::decisions::chain::run_predecessors(local, pred)
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let earlier_sid = super::session_id_of(backend, &earlier)?;
+    match complete_in(backend, &line.pred, &earlier_sid) {
+        Complete::Present => Ok(None),
+        Complete::Absent => Ok(Some(format!(
+            "its predecessor '{}' hasn't finished copying '{}''s decision copies",
+            shown(pred),
+            shown(&earlier)
+        ))),
+        Complete::Unread(why) => Err(format!(
+            "whether its predecessor '{}' finished its own start-copy can't be read: {why}",
+            shown(pred)
         )),
     }
 }
@@ -580,7 +703,13 @@ pub(crate) fn run_with(
         Complete::Unread(why) => return Err(failed(why)),
     }
 
-    // 3. One listing of each area, and the cap judged on them.
+    // 3. P's area holds the whole line's entries only once P's own
+    // start-copy is finished (see the module doc).
+    if let Some(why) = pred_unfinished(backend, line).map_err(failed)? {
+        return Err(StartCopyError::Waiting(why));
+    }
+
+    // 4. One listing of each area, and the cap judged on them.
     let source = read::source_at(backend, &line.pred).map_err(failed)?;
     let keys = source.list().map_err(failed)?;
     let held: BTreeSet<String> = read::source_at(backend, &line.succ)
@@ -600,7 +729,7 @@ pub(crate) fn run_with(
         return Err(StartCopyError::OverCap { entries, cap });
     }
 
-    // 4. Every accepted entry S doesn't hold yet.
+    // 5. Every accepted entry S doesn't hold yet.
     let listed = Listed {
         inner: source.as_ref(),
         keys,
@@ -674,7 +803,7 @@ pub(crate) fn run_with(
         return Err(StartCopyError::Incomplete { failed: missed });
     }
 
-    // 5. The marker only once every entry is in S, then the mark.
+    // 6. The marker only once every entry is in S, then the mark.
     write_complete(backend, line, wanted.len()).map_err(failed)?;
     remove_mark(local, &line.succ.name);
     Ok(Done {
