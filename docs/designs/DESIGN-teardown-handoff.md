@@ -555,7 +555,13 @@ until a run with no marker, at most `MAX_SUPERSEDE_HOPS` hops; past that bound, 
 read or put, the copy stays owed and its retry puts every hop again, create-only. The fence is
 written before the start-copy lists, so either the re-check sees the marker or the listing sees the
 copy. `koto session needed` keeps the predecessor's path while the successor holds the owed signal
-without its completion marker.
+without its completion marker. A host that never pulled the successor still asks: under the cloud
+backend it finds the successor's prefix from its `continued-by` back-reference beside the
+predecessor (the one pointer whose body names the session id the marker records) and reads the
+completion marker and the owed signal there, inside the call's bucket read limit. A missing,
+ambiguous or unreadable back-reference leaves the answer undecided, never clear, so a predecessor
+whose copy is still owed isn't released just because this host doesn't hold its successor. Under
+the local backend an unheld successor still clears: a local store can't hold copies made elsewhere.
 
 *Orphan keeper.* The facts walk stops at `koto/children/` and records a `holds_child_copies` flag.
 One function, `decisions::children::orphaned_open(holder)`, read only when the flag is set and
@@ -720,7 +726,8 @@ whose successor exists counts as ended, so `live_successor` fires for a fenced r
 parent's local `ctx/` under the local backend instead of returning `PointerWrite::NoBucket`.
 
 **The check.** `src/session/needed.rs` gains the item rule and the start-copy completion check,
-which keeps a predecessor while its successor holds the owed signal without the completion marker.
+which keeps a predecessor while its successor holds the owed signal without the completion marker,
+reading a successor this host doesn't hold from the bucket at the prefix its back-reference names.
 `src/session/path_index.rs` gains the `waits` row, written best-effort when a raise names a session
 recipient.
 
