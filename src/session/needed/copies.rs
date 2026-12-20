@@ -12,8 +12,9 @@
 //! session's reserved area (`<prefix>/<name>/ctx/koto/children/`), skipping
 //! a session whose bucket walk already listed it and found no copy, then
 //! reads the copies found, with the pointers and links that vouch for them,
-//! and judges them by the one open-copy rule ([`open_copies`]). Everything
-//! is listed or read; nothing is written.
+//! and judges them by the one open-copy rule ([`open_copies`]). An open copy
+//! that a responsible session has settled keeps nothing ([`disposed`],
+//! [`Settlers`]). Everything is listed or read; nothing is written.
 //!
 //! What can't be listed or read keeps the path, with a line of its own that
 //! counts the sessions not checked and says why, and whether the time limit
