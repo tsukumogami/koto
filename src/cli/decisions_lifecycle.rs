@@ -615,7 +615,10 @@ fn remote_index(
     for s in sessions.keys() {
         let ctx = crate::session::SessionBackend::session_dir(backend, s).join("ctx");
         if let Ok(Some(m)) = crate::decisions::marker::read(&ctx) {
-            cutoffs.insert(s.clone(), m.decisions_through);
+            cutoffs.insert(
+                crate::decisions::read::fence_key(backend, s),
+                m.decisions_through,
+            );
         }
     }
     Ok((Index::from_sessions_cut(sessions, cutoffs), raiser))

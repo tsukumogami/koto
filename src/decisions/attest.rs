@@ -713,7 +713,8 @@ pub fn verdict(
     let question = match (question, &answer.target) {
         (Some(q), _) => Some(q),
         (None, Some(t)) if answer.attestation.is_some() => {
-            read = super::read::read_session(backend, &t.name);
+            let name = super::read::holder_now(backend, &t.name, &t.id);
+            read = super::read::read_session(backend, &name);
             read.iter().find_map(|e| match e {
                 super::read::Entry::Decision(b) if b.session.id == t.id && b.id == t.decision => {
                     Some(&**b)
@@ -724,11 +725,13 @@ pub fn verdict(
         _ => None,
     };
     let local = answer.target.as_ref().and_then(|t| {
-        let held = super::read::local_session_id(backend, &t.name);
+        // The raiser may have been moved aside since.
+        let name = super::read::holder_now(backend, &t.name, &t.id);
+        let held = super::read::local_session_id(backend, &name);
         if held.as_deref() != Some(t.id.as_str()) {
             return None;
         }
-        super::packets::read(backend, &t.name, &t.decision)
+        super::packets::read(backend, &name, &t.decision)
             .ok()
             .flatten()
             .map(|b| super::packets::hash(&b))

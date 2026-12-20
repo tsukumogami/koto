@@ -205,7 +205,7 @@ impl Index {
             .into_iter()
             .map(|s| {
                 if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
-                    cutoffs.insert(s.clone(), m.decisions_through);
+                    cutoffs.insert(read::fence_key(backend, &s), m.decisions_through);
                 }
                 let entries = read::read_session_with(backend, &s, remote);
                 (s, entries)
@@ -226,7 +226,7 @@ impl Index {
             .into_iter()
             .map(|s| {
                 if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
-                    cutoffs.insert(s.clone(), m.decisions_through);
+                    cutoffs.insert(read::fence_key(backend, &s), m.decisions_through);
                 }
                 let entries = read::read_session_with(backend, &s, false);
                 (s, entries)
@@ -279,7 +279,7 @@ impl Index {
                 continue;
             }
             if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
-                cutoffs.insert(s.clone(), m.decisions_through);
+                cutoffs.insert(read::fence_key(backend, &s), m.decisions_through);
             }
             let entries = read::read_session_with(backend, &s, false);
             read_in.insert(s, entries);
@@ -317,7 +317,7 @@ impl Index {
         let mut cutoffs = BTreeMap::new();
         for s in &local {
             if let Ok(Some(m)) = marker::read(&backend.session_dir(s).join("ctx")) {
-                cutoffs.insert(s.clone(), m.decisions_through);
+                cutoffs.insert(read::fence_key(backend, s), m.decisions_through);
             }
         }
         let mut got = Got::default();
@@ -408,7 +408,7 @@ impl Index {
         let mut cutoffs = BTreeMap::new();
         for s in &local {
             if let Ok(Some(m)) = marker::read(&backend.session_dir(s).join("ctx")) {
-                cutoffs.insert(s.clone(), m.decisions_through);
+                cutoffs.insert(read::fence_key(backend, s), m.decisions_through);
             }
         }
         let unlisted: Vec<String> = local.iter().filter(|s| !listed(s)).cloned().collect();
@@ -1997,5 +1997,85 @@ mod tests {
         assert_eq!(index.status(&by_amy), "in-effect");
         assert_eq!(index.status(&by_zed), "refused");
         assert!(lost_message(&by_zed, &by_amy).contains("reverser session name"));
+    }
+
+    #[test]
+    fn equal_names_and_ids_in_two_sessions_are_two_decisions() {
+        let moved = body("cp", "000000000001", "judgment", session_decider("cp"), &[]);
+        let mut new = moved.clone();
+        new.session.id = "cp-new-id".to_string();
+        assert!(!same(&moved, &new));
+        assert!(same(&moved, &moved.clone()));
+        // A fence on the moved session doesn't cut off the new one's.
+        let index = Index::from_sessions_cut(
+            [("cp_r1", &moved), ("cp", &new)]
+                .into_iter()
+                .map(|(s, b)| (s.to_string(), vec![Entry::Decision(Box::new(b.clone()))]))
+                .collect(),
+            [("cp-id".to_string(), None)].into_iter().collect(),
+        );
+        assert_eq!(index.status(&moved), "refused");
+        assert_eq!(index.status(&new), "in-effect");
+    }
+
+    /// Whose a stored body is: the session's id decides, and the name only
+    /// when there is no id to compare.
+    #[test]
+    fn a_body_is_the_sessions_own_by_id_whatever_its_name() {
+        use koto_session_reader::decisions::entry::{
+            read_listed_owned, Area, Found, Listing, OwnIds,
+        };
+        let b = body("cp", "000000000001", "judgment", session_decider("cp"), &[]);
+        let bytes = serde_json::to_vec(&b).unwrap();
+        let read = |session: &str, header: Option<&str>| {
+            let listing = Listing {
+                found: vec![Found {
+                    area: Area::Decisions,
+                    name: b.id.clone(),
+                    bytes: Some(Ok(bytes.clone())),
+                }],
+                ..Default::default()
+            };
+            let own = OwnIds {
+                header: header.map(str::to_string),
+                absorbed: Vec::new(),
+                imported: None,
+            };
+            match read_listed_owned(session, listing, || own).remove(0) {
+                Entry::Decision(_) => Ok(()),
+                Entry::Unreadable { reason, .. } => Err(reason),
+            }
+        };
+        assert_eq!(read("cp", Some("cp-id")), Ok(()));
+        assert_eq!(read("cp_r1", Some("cp-id")), Ok(()));
+        let err = read("cp", Some("another-id")).unwrap_err();
+        assert!(err.contains("session id isn't the session's"), "{err}");
+        assert_eq!(read("cp", None), Ok(()));
+        let err = read("cp_r1", None).unwrap_err();
+        assert!(err.contains("names another session"), "{err}");
+    }
+
+    /// Only koto's own rename carries this host's notes, and only the lines
+    /// that check out under the old name.
+    #[test]
+    fn a_rename_carries_the_hosts_notes_and_a_hand_copy_gains_none() {
+        use crate::decisions::prompt::{carry_verified_here, note_verified_here, verified_here};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("koto");
+        let dir = tmp.path().join("cp_r1");
+        let b = body("cp", "000000000001", "judgment", session_decider("cp"), &[]);
+        let area = dir.join("ctx/koto/decisions");
+        std::fs::create_dir_all(&area).unwrap();
+        std::fs::write(area.join(&b.id), serde_json::to_vec(&b).unwrap()).unwrap();
+        note_verified_here(&home, &dir, "cp", &b).unwrap();
+        let reads = |name: &str| verified_here(Some(&home), &dir, name, &b);
+        assert!(!reads("cp_r1"));
+
+        carry_verified_here(&home, &dir, "copy", "copy_r1").unwrap();
+        assert!(!reads("copy_r1"));
+
+        carry_verified_here(&home, &dir, "cp", "cp_r1").unwrap();
+        assert!(reads("cp_r1"));
+        assert!(reads("cp"), "a rename undone reads as it did");
     }
 }

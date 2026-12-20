@@ -22,7 +22,8 @@
 //! An item is closed by what `is_open` reads (an answer, a withdrawal, a
 //! settle, an adoption whose original was answered), and also by an
 //! inherit or dismissal: a `moot` with a disposition, aimed at the item, in
-//! the aimed entries of the session responsible for `S`. A person's answer
+//! the aimed entries of the session responsible for `S`, or, for a copy, of
+//! the one responsible for the child it came from. A person's answer
 //! read from an accepted copy closes the copy's item too, though the copy
 //! shows it as attested: the bucket is trusted for consistency, not as a
 //! security boundary, and a child whose original is gone would otherwise
@@ -38,8 +39,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::decisions::body::{DecisionBody, Recipient};
-use crate::decisions::children::orphaned::{disposed, open_copies, what_of};
+use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
 use crate::decisions::children::owed::{self, OwedRead};
+use crate::decisions::children::settlers::Settlers;
 use crate::decisions::children::{self, unchecked};
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::Entry;
@@ -195,7 +197,7 @@ pub fn judge_items(
     let mut candidates: BTreeMap<String, Vec<(String, &'static str, String)>> = BTreeMap::new();
     let mut owing: BTreeMap<String, OwedRead> = BTreeMap::new();
     // Accepted open copies, already judged by the reader.
-    let mut copy_items: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
+    let mut copy_items: BTreeMap<String, Vec<OpenCopy>> = BTreeMap::new();
 
     for s in under {
         // The session's own questions and its run predecessors'.
@@ -246,10 +248,7 @@ pub fn judge_items(
                                 format!("session {s}'s reserved area can't be read: {why}"),
                             );
                         }
-                        copy_items
-                            .entry(s.clone())
-                            .or_default()
-                            .extend(copies.open.into_iter().map(|c| (c.identity, c.what)));
+                        copy_items.entry(s.clone()).or_default().extend(copies.open);
                     }
                     Err(why) => unread(
                         &mut verdict,
@@ -356,6 +355,15 @@ pub fn judge_items(
             Entry::Unreadable { .. } => false,
         })
     };
+    // The copies the session responsible for their child has settled.
+    let mut settlers = Settlers::default();
+    for copies in copy_items.values_mut() {
+        copies.retain(|copy| {
+            !settlers.settled(backend, copy, &mut |r| {
+                reads.entries(r).map(<[Entry]>::to_vec).unwrap_or_default()
+            })
+        });
+    }
     let closed_by_responsible = |s: &str, identity: &str| -> bool {
         match responsibles.get(s) {
             Some(Ok(Some(r))) => match reads.entries.get(r) {
@@ -380,7 +388,7 @@ pub fn judge_items(
                 });
             }
         }
-        for (identity, what) in copy_items.get(s).into_iter().flatten() {
+        for OpenCopy { identity, what, .. } in copy_items.get(s).into_iter().flatten() {
             if !closed_by_responsible(s, identity) && seen.insert(identity.clone()) {
                 verdict.kept.push(Kept {
                     session: s.clone(),

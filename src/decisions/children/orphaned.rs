@@ -13,13 +13,16 @@
 //! An item is **open** when the reader says so: an accepted copy of a
 //! question or need nothing closed, or accepted copies of one that differ.
 //! A person's answer read from an accepted copy closes it, and so does an
-//! inherit or dismissal by the holder or by the session responsible for it.
+//! inherit or dismissal by the holder, by the session responsible for the
+//! holder, or by the one responsible for the child ([`super::settlers`]).
 //!
 //! A child is **gone** when the session the live record sits in is neither
 //! in this host's store nor, when the bucket is asked, there at the
 //! prefix its copy records. For a direct copy that session is the decider;
 //! for a carried one it is the carrier, whose own area holds the item. A
-//! session is told apart from a later one under its name by its session id.
+//! session is told by its session id ([`super::whereabouts`]): one renamed
+//! since its copy was written is still there, and a later one under its
+//! name is another session.
 //!
 //! The same sites keep a session for what it owes ([`super::owed`]), so
 //! [`HeldCopies`] carries both, and [`held`] reads both.
@@ -32,25 +35,24 @@ use std::path::Path;
 
 use super::owed::{self, Owed};
 use super::read::{self, Accepted, BucketSource, CopySource, LocalSource, Standing, MAX_KEY_DEPTH};
-use super::{local_of, AREA};
+use super::settlers::Settlers;
+use super::{local_of, whereabouts, Decider, AREA};
 use crate::decisions::body::DecisionBody;
 use crate::decisions::questions;
 use crate::decisions::read::{read_session, Entry};
 use crate::decisions::route::REQUEST_WAIT;
 use crate::decisions::store::key_path;
-use crate::session::fleet::{is_session_name, is_workspace_prefix, shown, FleetBucket};
+use crate::session::fleet::{is_session_name, shown, FleetBucket};
 use crate::session::local::LocalBackend;
-use crate::session::{state_file_name, Backend, SessionBackend};
+use crate::session::{Backend, SessionBackend};
 
 #[cfg(test)]
 pub(crate) mod tests;
 
 /// The most children one command asks the bucket about. Past it the rest
-/// are reported as unread, which keeps the holder.
-pub const MAX_CHILD_HEADS: usize = 64;
-
-/// The most of a state file read to compare its header's session id.
-const MAX_HEADER_BYTES: usize = 256 * 1024;
+/// are reported as unread, which keeps the holder. How many names are tried
+/// for each child is a limit of its own, `whereabouts::MAX_CANDIDATES`.
+pub const MAX_CHILD_LOOKUPS: usize = 64;
 
 // ===== The flag =====
 
@@ -138,6 +140,8 @@ pub(crate) struct OpenCopy {
     pub what: &'static str,
     /// Where its live record sits while that session exists.
     pub source: Source,
+    /// The session that raised it, as the copy records it.
+    pub raiser: Decider,
 }
 
 /// The open items of a reserved area, and the copies it couldn't read.
@@ -161,6 +165,7 @@ pub(crate) fn open_copies(
         identity: a.identity.clone(),
         what,
         source: Source::of(a),
+        raiser: a.bundle.decider.clone(),
     };
     let mut open: Vec<OpenCopy> = copies
         .accepted
@@ -239,6 +244,18 @@ impl HeldCopies {
         self.unreadable.dedup();
     }
 
+    /// The commands that take over or close what `holder` is kept for: the
+    /// item's identity when there is one, `<identity>` when there are more.
+    /// `None` with no orphaned item.
+    pub fn settle_commands(&self, holder: &str) -> Option<(String, String)> {
+        let identity = match self.orphaned.as_slice() {
+            [] => return None,
+            [one] => shown(&one.identity),
+            _ => "<identity>".to_string(),
+        };
+        Some(settle_commands(&identity, &shown(holder)))
+    }
+
     /// Why the session is kept, as a clause that follows its name.
     pub fn text(&self) -> String {
         let mut each = Vec::new();
@@ -258,23 +275,34 @@ impl HeldCopies {
         each.join("; ")
     }
 
-    /// What ends it, as a clause that follows `until`.
-    pub fn until(&self) -> String {
+    /// What lets `holder` go, as a clause that follows `until`.
+    pub fn until(&self, holder: &str) -> String {
         let mut each = Vec::new();
-        if !self.orphaned.is_empty() {
-            each.push(
-                "each is taken over with koto decisions inherit or closed with koto decisions \
-                 dismiss",
-            );
+        if let Some((inherit, dismiss)) = self.settle_commands(holder) {
+            each.push(format!(
+                "each is taken over with {inherit} or closed with {dismiss}"
+            ));
         }
         if self.owed.keeps() {
-            each.push("koto session ensure has delivered what it owes");
+            each.push("koto session ensure has delivered what it owes".to_string());
         }
         if each.is_empty() {
-            each.push("they can be read");
+            each.push("they can be read".to_string());
         }
         each.join(" and ")
     }
+}
+
+/// The commands that take item `identity` over in `session`, or close it
+/// there.
+pub(crate) fn settle_commands(identity: &str, session: &str) -> (String, String) {
+    (
+        format!("koto decisions inherit {identity} --in {session}"),
+        format!(
+            "koto decisions dismiss {identity} --in {session} --disposition \
+             <obsolete|duplicate|answered_elsewhere|invalid> --reason <text>"
+        ),
+    )
 }
 
 /// `holds the only copy of open question <identity> from removed child
@@ -294,19 +322,16 @@ pub fn orphaned_text(copies: &[Orphaned]) -> String {
     format!("holds the only copy of {}", items.join(", "))
 }
 
-/// What the bucket answered about each child asked about so far, and the
-/// HEADs that took.
+/// What the bucket answered about each child asked about so far.
 #[derive(Debug, Default)]
 struct Children {
     seen: BTreeMap<Source, Result<bool, String>>,
-    heads: usize,
 }
 
 impl Children {
     /// Whether the session `child` names still exists: in the store of
-    /// `host`, or in `bucket` when there is one, with one HEAD of its state
-    /// file and, when that finds it, a read of the header line. `Err` when
-    /// it can't be told.
+    /// `host`, or in `bucket` when there is one, under the name it has now
+    /// ([`super::whereabouts`]). `Err` when it can't be told.
     ///
     /// Only the bucket's answer is remembered. This host's is read each
     /// time: the command asking may have removed the child since it last
@@ -318,10 +343,15 @@ impl Children {
         bucket: Option<&dyn FleetBucket>,
         child: &Source,
     ) -> Result<bool, String> {
+        // Under the name its copy records, nearly always: no scan then.
         if is_session_name(&child.name)
             && host.exists(&child.name)
             && super::session_id_of(host, &child.name)? == child.session_id
         {
+            return Ok(true);
+        }
+        let here = whereabouts::here(host, &child.session_id)?;
+        if here.of(&child.name)?.is_some() {
             return Ok(true);
         }
         let Some(bucket) = bucket else {
@@ -330,50 +360,17 @@ impl Children {
         if let Some(hit) = self.seen.get(child) {
             return hit.clone();
         }
-        let answer = self.ask(bucket, child);
-        self.seen.insert(child.clone(), answer.clone());
-        answer
-    }
-
-    /// Whether `bucket` holds the session `child` names.
-    fn ask(&mut self, bucket: &dyn FleetBucket, child: &Source) -> Result<bool, String> {
-        let name = shown(&child.name);
-        if !is_workspace_prefix(&child.prefix) || !is_session_name(&child.name) {
-            return Err(format!("child {name} can't name a bucket key"));
-        }
-        if self.heads >= MAX_CHILD_HEADS {
+        if self.seen.len() >= MAX_CHILD_LOOKUPS {
             return Err(format!(
-                "child {name} wasn't looked up in the bucket: {MAX_CHILD_HEADS} others were, \
-                 the most one command asks about"
+                "child {} wasn't looked up in the bucket: {MAX_CHILD_LOOKUPS} others were, \
+                 the most one command asks about",
+                shown(&child.name)
             ));
         }
-        self.heads += 1;
-        let key = format!(
-            "{}/{}/{}",
-            child.prefix,
-            child.name,
-            state_file_name(&child.name)
-        );
-        let failed = |e: String| format!("child {name} can't be looked up in the bucket: {e}");
-        let there = bucket
-            .fleet_head_within(&key, REQUEST_WAIT)
-            .map_err(failed)?;
-        if !there {
-            return Ok(false);
-        }
-        let Some(bytes) = bucket
-            .fleet_get_within(&key, MAX_HEADER_BYTES, REQUEST_WAIT)
-            .map_err(failed)?
-        else {
-            return Ok(false);
-        };
-        let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
-        let header: Option<serde_json::Value> = serde_json::from_slice(line).ok();
-        header
-            .as_ref()
-            .and_then(|h| h.get("session_id")?.as_str())
-            .map(|id| id == child.session_id)
-            .ok_or_else(|| failed("its header names no session id".to_string()))
+        let answer = whereabouts::in_bucket(bucket, &child.prefix, &child.name, &child.session_id)
+            .map(|place| place.is_some());
+        self.seen.insert(child.clone(), answer.clone());
+        answer
     }
 }
 
@@ -434,7 +431,7 @@ impl OrphanedCopies {
     /// `bucket` under workspace prefix `prefix`, with this host's own files
     /// of it, where copies are written under the cloud backend. A child
     /// this host doesn't hold is looked up at the prefix its copy records,
-    /// with one HEAD however many copies and holders name it. The area is
+    /// once however many copies and holders name it. The area is
     /// read again at each call, so a check right before a delete sees what
     /// was written since the last one.
     pub fn orphaned_open_in(
@@ -481,6 +478,7 @@ impl OrphanedCopies {
         // inherit or dismissal of what it holds is recorded once the holder
         // has stopped. Read only when an item is left to ask about.
         let mut responsible: Option<Vec<Entry>> = None;
+        let mut settlers = Settlers::default();
         for item in copies.open {
             match self.children.exists(&self.host, bucket, &item.source) {
                 Ok(true) => continue,
@@ -492,7 +490,9 @@ impl OrphanedCopies {
             }
             let entries =
                 responsible.get_or_insert_with(|| responsible_entries(&self.host, holder));
-            if disposed(entries, &item.identity) {
+            if disposed(entries, &item.identity)
+                || settlers.settled(&self.host, &item, &mut |s| read_session(&self.host, s))
+            {
                 continue;
             }
             out.orphaned.push(Orphaned {
