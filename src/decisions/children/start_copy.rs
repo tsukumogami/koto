@@ -44,7 +44,8 @@ use super::{
     create, hex_prefix, local_of, spool, Aim, Created, Deliver, Direct, Holder, Put, Sender, Sent,
     Target, AREA, CARRIED,
 };
-use crate::decisions::route::{Place, StoreReads, REQUEST_WAIT};
+use crate::decisions::marker::{self, SupersedeMarker, MAX_MARKER_BYTES, SUPERSEDED_BY_KEY};
+use crate::decisions::route::{Place, StoreReads, TreeReads, REQUEST_WAIT};
 use crate::decisions::store::is_target_id;
 use crate::session::fleet::{is_session_name, is_workspace_prefix, shown, FleetBucket};
 use crate::session::local::LocalBackend;
@@ -437,6 +438,108 @@ fn mark_of(line: &Line, holder: &Holder) -> OwedMark {
 pub(crate) fn owe(backend: &Backend, line: &Line) -> Result<(), String> {
     let holder = pred_holder(backend, line)?;
     write_mark(local_of(backend), &line.succ.name, &mark_of(line, &holder))
+}
+
+// ===== Late copies =====
+
+/// `receiver`'s supersede marker, with one `stat` locally or one GET in the
+/// bucket. `Ok(None)` when it has none. A marker that is there and can't be
+/// read or checked is `Err`, never taken as absent.
+fn marker_of(backend: &Backend, receiver: &Place) -> Result<Option<SupersedeMarker>, String> {
+    match backend {
+        Backend::Local(local) => marker::read(&local.ctx_path(&receiver.name)),
+        Backend::Cloud(cloud) => {
+            if !is_workspace_prefix(&receiver.prefix) {
+                return Err(format!(
+                    "the receiving session '{}' has no workspace prefix",
+                    shown(&receiver.name)
+                ));
+            }
+            let object = format!(
+                "{}/{}/ctx/{SUPERSEDED_BY_KEY}",
+                receiver.prefix, receiver.name
+            );
+            match cloud.fleet_get_within(&object, MAX_MARKER_BYTES, REQUEST_WAIT)? {
+                None => Ok(None),
+                Some(bytes) => SupersedeMarker::parse(&bytes)
+                    .map(Some)
+                    .map_err(|e| format!("the supersede marker of {} {e}", shown(&receiver.name))),
+            }
+        }
+    }
+}
+
+/// Who sent the copy at `key` with `bytes` to its receiver: the position a
+/// bundle names, or for a carried envelope the carrier the key names.
+fn sender_of(key: &CopyKey, bytes: &[u8]) -> Result<Holder, String> {
+    match &key.carrier_session_id {
+        Some(carrier) => Ok(Holder {
+            prefix: key.child_prefix.clone(),
+            name: key.child.clone(),
+            session_id: carrier.clone(),
+        }),
+        None => Ok(super::parse_bundle(bytes)?.position),
+    }
+}
+
+/// The writer's re-check after a put of `bytes` at `target` (the fence
+/// [`super::put_copy`] runs).
+///
+/// A copy can reach a run after its successor's start-copy listed it: the
+/// writer routed before the fence went up. Since the fence is written
+/// before the start-copy lists, either that listing saw the copy or this
+/// check sees the marker. So when the receiver carries a `superseded-by`
+/// marker whose successor exists with the id it names, the same copy is
+/// put into the successor too, create-only. It is built as the start-copy
+/// builds it (an envelope under the predecessor's segments, at the same
+/// carried key, with the same bytes), so a copy both of them reach lands
+/// once. With no marker this is one `stat` or one GET. A missing
+/// successor, or one under another id, hands nothing over and nothing is
+/// put. `Err` when the marker or the successor can't be read or the put
+/// failed: the caller then keeps the copy owed, and its retry puts both
+/// again, create-only.
+pub(crate) fn recheck(backend: &Backend, target: &Target, bytes: &[u8]) -> Result<(), String> {
+    let pred = target.receiver().clone();
+    let Some(found) = marker_of(backend, &pred)? else {
+        return Ok(());
+    };
+    let to = found.successor;
+    let reads = StoreReads::new(backend);
+    let Some(succ) = reads
+        .successors(&pred)?
+        .into_iter()
+        .find(|s| s.name == to.name)
+    else {
+        return Ok(());
+    };
+    let Some(succ_seen) = reads.read(&succ)? else {
+        return Ok(());
+    };
+    if succ_seen.session_id != to.id {
+        return Ok(());
+    }
+    let pred_seen = reads
+        .read(&pred)?
+        .ok_or_else(|| format!("'{}' can't be found", shown(&pred.name)))?;
+    let line = Line {
+        pred,
+        pred_sid: pred_seen.session_id,
+        succ,
+        succ_sid: succ_seen.session_id,
+    };
+    let holder = pred_holder(backend, &line)?;
+    let key = CopyKey::parse(target.key()).map_err(str::to_string)?;
+    let sender = sender_of(&key, bytes)?;
+    let source = read::source_at(backend, &line.pred)?;
+    let (into, envelope) = envelope_for(source.as_ref(), &key, bytes, &sender, &line, &holder)?;
+    let mut direct = Direct(backend);
+    match Sender::new(&mut direct).send(Some(&aim_of(&line, &holder)), &into, &envelope)? {
+        Sent::Delivered(_) => Ok(()),
+        Sent::Refused(why) => Err(format!(
+            "its successor '{}' refused the copy: {why}",
+            shown(&line.succ.name)
+        )),
+    }
 }
 
 /// Run the start-copy for `line` with nothing late, writing straight to

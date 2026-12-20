@@ -766,8 +766,21 @@ impl Deliver for Direct<'_> {
     }
 
     fn put(&mut self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
-        put_copy(self.0, target, bytes, None)
+        put_handing_over(self.0, target, bytes)
     }
+}
+
+/// [`put_copy`] with the late-copy re-check as its fence
+/// ([`start_copy::recheck`]): a copy that lands in a run already handed to
+/// its successor goes to the successor too. Every writer that puts a copy
+/// outside a test puts it here.
+pub(crate) fn put_handing_over(
+    backend: &Backend,
+    target: &Target,
+    bytes: &[u8],
+) -> Result<Put, String> {
+    let check = |t: &Target| start_copy::recheck(backend, t, bytes);
+    put_copy(backend, target, bytes, Some(&check))
 }
 
 /// How a send that didn't fail ended.

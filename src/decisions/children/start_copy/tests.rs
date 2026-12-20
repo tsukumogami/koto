@@ -378,3 +378,152 @@ fn start_copy_three_run_line_nests_under_the_nearest_predecessor() {
         Err(StartCopyError::OverCap { entries: 1, cap: 0 })
     );
 }
+
+// ===== Late copies =====
+
+/// Hand `line.pred` over to `line.succ` (named `to`, with the id `to_sid`)
+/// as `koto init --supersede` leaves it: the successor's continues link and
+/// the predecessor's supersede marker.
+fn hand_over(t: &Tree, line: &Line, to: &str, to_sid: &str) {
+    crate::session::links::write_continues(
+        t.local(),
+        &line.succ.name,
+        &line.pred.name,
+        &crate::session::links::ContinuesHints {
+            peer: Default::default(),
+            prefix: None,
+            holder_session_id: Some(line.succ_sid.clone()),
+            holder_prefix: None,
+        },
+    )
+    .unwrap();
+    let marker = serde_json::json!({
+        "v": 1,
+        "successor": {"name": to, "id": to_sid},
+        "actor": {},
+        "time": "2026-12-01T00:00:00.000Z",
+        "decisions_through": null,
+    });
+    let path = t.ctx(&line.pred.name).join(SUPERSEDED_BY_KEY);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_vec(&marker).unwrap()).unwrap();
+}
+
+/// `parent`, its child, and `succ` that took `parent` over. No copy is
+/// written yet. Returns the line and the child's session id.
+fn handed_over_parent(t: &Tree) -> (Line, String) {
+    let (line, c_sid, _) = a_parent(t, 0);
+    let sid = line.succ_sid.clone();
+    hand_over(t, &line, "succ", &sid);
+    (line, c_sid)
+}
+
+#[test]
+fn put_copy_repeats_into_the_successor_of_a_fenced_receiver() {
+    let t = Tree::new();
+    let (line, c_sid) = handed_over_parent(&t);
+    // An anchor's dispatcher isn't passed on routing, so the record-time
+    // copy still lands in `parent`: the late copy the re-check is for.
+    let id = t.write("child", "raise").unwrap().id;
+    let original = std::fs::read(t.copy_path("parent", "child", &c_sid, &id)).unwrap();
+    let path = nested(&t, "succ", "parent", &line.pred_sid, &c_sid, &id);
+    let envelope = parse_envelope(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(envelope.bundle, original);
+    assert_eq!(envelope.via, vec![t.holder("parent", &line.pred_sid)]);
+    assert!(link_path(&t, "succ", "parent", &line.pred_sid).is_file());
+    assert!(spool::list(t.local(), &c_sid).is_empty(), "nothing owed");
+}
+
+#[test]
+fn put_copy_without_a_marker_puts_nothing_more() {
+    let t = Tree::new();
+    let (_, c_sid, ids) = a_parent(&t, 1);
+    assert!(t.copy_path("parent", "child", &c_sid, &ids[0]).is_file());
+    assert!(t.children_files("succ").is_empty());
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+}
+
+#[test]
+fn put_copy_to_a_missing_or_other_successor_puts_nothing_more() {
+    for (to, other_id) in [("ghost", false), ("succ", true)] {
+        let t = Tree::new();
+        let (line, c_sid, _) = a_parent(&t, 0);
+        let sid = if other_id {
+            "s-another".to_string()
+        } else {
+            line.succ_sid.clone()
+        };
+        hand_over(&t, &line, to, &sid);
+        let id = t.write("child", "raise").unwrap().id;
+        assert!(
+            t.copy_path("parent", "child", &c_sid, &id).is_file(),
+            "{to}"
+        );
+        assert!(t.children_files("succ").is_empty(), "{to}");
+        assert!(spool::list(t.local(), &c_sid).is_empty(), "{to}");
+    }
+}
+
+/// The start-copy lists first and sees nothing; the copy then lands in the
+/// predecessor and the re-check puts it into the successor.
+#[test]
+fn put_copy_window_listing_first() {
+    let t = Tree::new();
+    let (line, c_sid) = handed_over_parent(&t);
+    assert_eq!(
+        run(&t.backend, &line).unwrap(),
+        Done {
+            entries: 0,
+            written: 0
+        }
+    );
+    let id = t.write("child", "raise").unwrap().id;
+    assert!(nested(&t, "succ", "parent", &line.pred_sid, &c_sid, &id).is_file());
+    assert_eq!(t.children_files("succ").len(), 1);
+}
+
+/// The re-check puts the copy first; the start-copy then finds the same
+/// key holding the same bytes and adds nothing.
+#[test]
+fn put_copy_window_recheck_first() {
+    let t = Tree::new();
+    let (line, c_sid) = handed_over_parent(&t);
+    let id = t.write("child", "raise").unwrap().id;
+    let path = nested(&t, "succ", "parent", &line.pred_sid, &c_sid, &id);
+    let before = std::fs::read(&path).unwrap();
+    let done = run(&t.backend, &line).unwrap();
+    assert_eq!(
+        done,
+        Done {
+            entries: 1,
+            written: 0
+        }
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(t.children_files("succ").len(), 1, "one key, one copy");
+}
+
+/// A successor put that fails leaves the copy owed in the writer's spool,
+/// and its retry puts it into the successor.
+#[test]
+fn put_copy_failed_successor_put_leaves_the_copy_owed() {
+    if is_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tree::new();
+    let (line, c_sid) = handed_over_parent(&t);
+    let ctx = key_path(&t.ctx("succ"), AREA);
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let id = t.write("child", "raise");
+    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let id = id.unwrap().id;
+    assert!(t.copy_path("parent", "child", &c_sid, &id).is_file());
+    assert!(t.children_files("succ").is_empty());
+    assert_eq!(spool::list(t.local(), &c_sid).len(), 1, "the copy is owed");
+
+    super::super::retry_spooled(&t.backend, "child", &c_sid);
+    assert!(nested(&t, "succ", "parent", &line.pred_sid, &c_sid, &id).is_file());
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+}

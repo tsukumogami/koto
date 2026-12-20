@@ -186,7 +186,7 @@ impl CopyStore for BackendStore<'_> {
     }
 
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
-        children::put_copy(self.0, target, bytes, None)
+        children::put_handing_over(self.0, target, bytes)
     }
 }
 
