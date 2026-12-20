@@ -12,6 +12,8 @@
 mod fake_s3;
 #[path = "support/refused_addr.rs"]
 mod refused_addr;
+#[path = "support/test_home.rs"]
+mod test_home;
 
 use fake_s3::FakeS3;
 use refused_addr::refused_addr;
