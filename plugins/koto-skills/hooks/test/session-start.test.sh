@@ -1165,6 +1165,27 @@ test_outcome_log() {
     grep -q ' result anchor=- exported=anchor-G2 prefix=no$' "$log"
   check "a killed open is still exported under the derived name" [ "$(anchor_in "$e")" = anchor-G2 ]
 
+  # An open killed after it printed its answer, in the link repair it does
+  # last: the shells get the anchor and the prefix it printed, not the
+  # derived name.
+  mkdir -p "$T/repairing"
+  cat >"$T/repairing/koto" <<KOTO
+#!/bin/sh
+[ "\$1 \$2 \$3" = "session anchor open" ] || exit 1
+printf 'anchor=anchor-G7-s2\\nopened=continued\\nobserved=yes\\nprefix=fedcba9876543210\\n'
+exec sleep $((FAST_LIMIT + 5))
+KOTO
+  chmod +x "$T/repairing/koto"
+  e="$(envfile G7)"
+  p="$(payload G7 resume)"
+  PATH="$T/repairing:$PATH" HOOK="$(fast_hook "$FAST_LIMIT" "$((FAST_LIMIT + 1))")" hook "$p" "$e"
+  log="$(log_of G7)"
+  check "an open killed after it printed is logged as fired" \
+    grep -Eq " source=resume call=open status=(143|137) .* watchdog=fired\$" "$log"
+  check "its result names the anchor it printed" \
+    grep -q ' result anchor=anchor-G7-s2 exported=anchor-G7-s2 prefix=yes$' "$log"
+  check "the shells get the anchor it printed" [ "$(anchor_in "$e")" = anchor-G7-s2 ]
+
   # koto's first stderr line is kept, on one line and cut short.
   mkdir -p "$T/noisy"
   cat >"$T/noisy/koto" <<'KOTO'

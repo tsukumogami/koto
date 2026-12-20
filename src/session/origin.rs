@@ -20,7 +20,7 @@ use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use crate::engine::types::{AnchorOrigin, AnchorStarted, EventPayload, SessionKind};
+use crate::engine::types::{AnchorOrigin, AnchorStarted, Event, EventPayload, SessionKind};
 use crate::session::anchor::named_preview;
 use crate::session::context::ContextStore;
 use crate::session::links::{self, Link, LinkBody, LinkKind};
@@ -431,53 +431,10 @@ fn earliest(links: &[Link]) -> Option<&Link> {
 /// as its dispatcher's.
 fn anchor_origin<S: OriginStore>(store: &S, anchor: &str) -> anyhow::Result<Origin> {
     let (_, events) = store.read_events(anchor)?;
-    // A record changed after creation (a recorded continues, a launcher's
-    // correction, an owner's adoption) names the dispatcher from then on,
-    // whatever the creating event said; no dispatched-by link backs it,
-    // and one written later is never read as the dispatcher.
-    if let Some(c) = crate::session::fleet::latest_correction(&events) {
-        return Ok(Origin::Dispatched {
-            dispatcher: c.new.clone(),
-            dispatcher_kind: DispatcherKind::Anchor,
-            dispatcher_prefix: c
-                .new_prefix
-                .clone()
-                .filter(|p| crate::session::fleet::is_workspace_prefix(p)),
-            changed_by: Some(c.cause.clone()),
-        });
-    }
-    let mut creating: Option<&AnchorStarted> = None;
-    let mut unrecorded = None;
-    for event in &events {
-        match &event.payload {
-            EventPayload::AnchorStarted(s) if creating.is_none() && s.opened != "continued" => {
-                creating = Some(s)
-            }
-            EventPayload::OriginUnrecorded(o) if unrecorded.is_none() => unrecorded = Some(o),
-            _ => {}
-        }
-    }
-
-    let named = match creating.and_then(|s| s.origin.as_ref()) {
-        Some(AnchorOrigin::NoDispatcher) => return Ok(Origin::NoDispatcher),
-        Some(AnchorOrigin::Unrecorded { named, reason }) => {
-            return Ok(Origin::unrecorded(named.clone(), reason.clone()))
-        }
-        Some(AnchorOrigin::Dispatched { dispatcher }) => dispatcher.clone(),
-        // Recorded before koto wrote `origin`: the legacy field is the only
-        // record of who was named, and an event naming nobody can't be told
-        // apart from one whose dispatcher was lost. A named one goes through
-        // the same link check below: the older koto wrote the link after the
-        // event too, so the event alone never proves the link landed.
-        None => match creating.and_then(|s| s.dispatched_by.as_ref()) {
-            Some(d) => d.clone(),
-            None => return Ok(Origin::unrecorded("", REASON_LEGACY)),
-        },
+    let named = match logged_origin(&events) {
+        LoggedOrigin::Settled(origin) => return Ok(origin),
+        LoggedOrigin::NeedsLink { dispatcher } => dispatcher,
     };
-
-    if let Some(o) = unrecorded {
-        return Ok(Origin::unrecorded(o.named.clone(), o.reason.clone()));
-    }
     // From the listing, not `ctx_exists`, so a listing that fails is a
     // failed read rather than a missing link.
     let linked = peers_of(store, anchor, LinkKind::DispatchedBy)?.contains(&named);
@@ -494,6 +451,72 @@ fn anchor_origin<S: OriginStore>(store: &S, anchor: &str) -> anyhow::Result<Orig
             REASON_LINK_NOT_FOUND,
         ))
     }
+}
+
+/// What an anchor's log says of its origin, before its links are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoggedOrigin {
+    /// The log answers by itself: no dispatched-by link changes it.
+    Settled(Origin),
+    /// The creating event names `dispatcher` and nothing later replaced it
+    /// or recorded its link as failed, so the origin reads `dispatched` only
+    /// with a dispatched-by link to it.
+    NeedsLink { dispatcher: String },
+}
+
+/// Read `events`' origin by [`anchor_origin`]'s rules. The open that
+/// continues an anchor asks this too (`anchor::repair_dispatcher_link`), so
+/// the link it writes is always the one the origin read looks for.
+pub(crate) fn logged_origin(events: &[Event]) -> LoggedOrigin {
+    use LoggedOrigin::Settled;
+    // A record changed after creation (a recorded continues, a launcher's
+    // correction, an owner's adoption) names the dispatcher from then on,
+    // whatever the creating event said; no dispatched-by link backs it,
+    // and one written later is never read as the dispatcher.
+    if let Some(c) = crate::session::fleet::latest_correction(events) {
+        return Settled(Origin::Dispatched {
+            dispatcher: c.new.clone(),
+            dispatcher_kind: DispatcherKind::Anchor,
+            dispatcher_prefix: c
+                .new_prefix
+                .clone()
+                .filter(|p| crate::session::fleet::is_workspace_prefix(p)),
+            changed_by: Some(c.cause.clone()),
+        });
+    }
+    let mut creating: Option<&AnchorStarted> = None;
+    let mut unrecorded = None;
+    for event in events {
+        match &event.payload {
+            EventPayload::AnchorStarted(s) if creating.is_none() && s.opened != "continued" => {
+                creating = Some(s)
+            }
+            EventPayload::OriginUnrecorded(o) if unrecorded.is_none() => unrecorded = Some(o),
+            _ => {}
+        }
+    }
+
+    let named = match creating.and_then(|s| s.origin.as_ref()) {
+        Some(AnchorOrigin::NoDispatcher) => return Settled(Origin::NoDispatcher),
+        Some(AnchorOrigin::Unrecorded { named, reason }) => {
+            return Settled(Origin::unrecorded(named.clone(), reason.clone()))
+        }
+        Some(AnchorOrigin::Dispatched { dispatcher }) => dispatcher.clone(),
+        // Recorded before koto wrote `origin`: the legacy field is the only
+        // record of who was named, and an event naming nobody can't be told
+        // apart from one whose dispatcher was lost. A named one goes through
+        // the same link check below: the older koto wrote the link after the
+        // event too, so the event alone never proves the link landed.
+        None => match creating.and_then(|s| s.dispatched_by.as_ref()) {
+            Some(d) => d.clone(),
+            None => return Settled(Origin::unrecorded("", REASON_LEGACY)),
+        },
+    };
+
+    if let Some(o) = unrecorded {
+        return Settled(Origin::unrecorded(o.named.clone(), o.reason.clone()));
+    }
+    LoggedOrigin::NeedsLink { dispatcher: named }
 }
 
 #[cfg(test)]

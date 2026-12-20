@@ -40,6 +40,7 @@ use crate::session::context::ContextStore;
 use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
 use crate::session::links::{self, LinkHints, LinkKind};
 use crate::session::local::LocalBackend;
+use crate::session::origin::{logged_origin, LoggedOrigin};
 use crate::session::{state_file_name, SessionBackend, SessionError};
 
 /// The anchor's embedded template: one state that never finishes.
@@ -1159,7 +1160,9 @@ fn open_locked<S: ContextStore + SessionBackend>(
         }
         // A continue: the event records the inherited dispatcher when it is
         // a valid one, and neither an origin nor a link is written; the
-        // creating event's origin stands.
+        // creating event's origin stands. A link to the dispatcher that
+        // event names, lost when its open was cut off, is
+        // [`repair_dispatcher_link`]'s to write.
         started.opened = Opened::Continued.as_str().to_string();
         started.dispatched_by = dispatcher.peer_for(&current, &base).map(str::to_string);
         store.append_event(
@@ -1332,6 +1335,63 @@ fn create_anchor<S: ContextStore + SessionBackend>(
         write_marker(store, name, &key)?;
     }
     Ok(origin)
+}
+
+/// Write the dispatched-by link an earlier open of `anchor` was cut off
+/// before writing (koto#1111): a creating open writes the event naming the
+/// dispatcher first and the link second, so one killed in between leaves
+/// the first without the second. Returns that dispatcher once its link is
+/// written, or `None` when no link was owed.
+///
+/// `koto session anchor open` calls this after a continuing [`open`] has
+/// printed its answer, so a start hook that stops waiting for a slow store
+/// has the anchor's name already.
+///
+/// The dispatcher is the one the creating event names, never one a later
+/// open inherited. Whether a link to it is owed is the origin read's own
+/// question ([`logged_origin`]): a dispatcher changed since (`continues`,
+/// `correction`, `adopted`) and a link already recorded as failed both owe
+/// none, so neither is touched. The check that decides runs under the
+/// family's lock, which every change of the dispatcher record takes too, so
+/// none lands between it and the write.
+///
+/// An error, from a read or from the write, means nothing was decided and
+/// nothing is recorded: the origin still reads `link not found` and the next
+/// open tries again. So a store that fails once never settles an anchor
+/// whose link is there, or could still be written.
+pub fn repair_dispatcher_link<S: ContextStore + SessionBackend>(
+    store: &S,
+    anchor: &str,
+) -> anyhow::Result<Option<String>> {
+    // A link this host's manifest lists, as a whole open leaves it, settles
+    // it from this host's files, with no lock taken and no request made.
+    // Not listed there proves nothing: `meta` answers the same for a
+    // manifest it can't read.
+    let (_, events) = store.read_events_local(anchor)?;
+    match logged_origin(&events) {
+        LoggedOrigin::NeedsLink { dispatcher }
+            if store
+                .meta(
+                    anchor,
+                    &links::link_key(LinkKind::DispatchedBy, &dispatcher),
+                )
+                .is_none() => {}
+        _ => return Ok(None),
+    }
+    let _lock = lock_anchor(store, anchor)?;
+    // Read again through the store, so a dispatcher changed from another
+    // host, or while this waited, is seen.
+    let (_, events) = store.read_events(anchor)?;
+    let LoggedOrigin::NeedsLink { dispatcher } = logged_origin(&events) else {
+        return Ok(None);
+    };
+    // From the listing, which fails when the manifest can't be read.
+    let key = links::link_key(LinkKind::DispatchedBy, &dispatcher);
+    if store.list_keys(anchor, Some(&key))?.contains(&key) {
+        return Ok(None);
+    }
+    write_dispatched_by(store, anchor, &dispatcher)?;
+    Ok(Some(dispatcher))
 }
 
 /// A debug-build seam naming a file the open creates once it has written
