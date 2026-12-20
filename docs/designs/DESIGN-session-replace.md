@@ -665,9 +665,19 @@ apart and not a session started at NEW. These rules cover those:
 
 - The run refuses `replace_name_taken` when `<P>/NEW/` holds anything but a
   claim.
+- That includes what a cleanup leaves behind. A successor beside a migration
+  marker would read as moved, and one beside the back-references of a
+  session that was continued would read as that session. The refusal says
+  which it is.
 - The pending log is create-only and goes before any part. Files that turn
-  up beside a log just created belong to a session whose own log hasn't
-  landed, so the run deletes its log, and only that, and refuses.
+  up beside it then belong to a session whose own log hasn't landed, so the
+  run deletes its log, and only that, and refuses. When that delete fails,
+  the record stays and the same command tries again.
+- Once a listing made after the log went up shows no such files, the run
+  adds `place_clean` to the attempt record, and only then places a part. A
+  re-run of an attempt without it looks again, and a removal of one deletes
+  its log and nothing else at the place. A P' made from the attempt's own
+  `sid` needs none of this.
 - A session can also exist on this host alone, its upload still owed. The
   run reads the id of whatever this host holds at the successor's name
   before the record, again just before the seal, and as its mirror is
@@ -676,6 +686,13 @@ apart and not a session started at NEW. These rules cover those:
   `replace_name_taken` and is left as it is. After the seal the refusal says
   `sealed: true` and the record stays, so the same command finishes once the
   name is free on this host. A kept name gets the same check.
+- The swap puts whatever held the name in the staging directory until its id
+  is read, and a run killed there would leave another session's only copy in
+  staging. So the run first writes `.swap.json` there: the name, the
+  successor's log digest and the ids it may drop. The next replace of N
+  reads it before anything else and puts the other session back. When the
+  successor has been used since, neither copy moves: the run refuses
+  `replace_name_taken` with `sealed: true` and names the directory.
 - `koto session cleanup` is how a person frees that name, so it deletes the
   bucket's copy only when that is the session this host held as the command
   started. It also leaves a pending successor, and a source sealed for one,
@@ -686,7 +703,7 @@ apart and not a session started at NEW. These rules cover those:
 | Killed after | What's left | A re-run | Cleanup and prune |
 |---|---|---|---|
 | Attempt record | the record; source untouched | resumes if machine, cut and options match | delete it once the source moves past its cut |
-| Pending log | the record and a pending log nothing names | keeps the log, or replaces it when the package differs | as above, P' objects first, then the record |
+| Pending log | the record and a pending log nothing names | keeps the log, or replaces it when the package differs, and under `--as` checks the place for another session's files | as above, P' objects first, then the record |
 | Some or all parts at P' | the same, with part of P' | PUTs only missing or wrong parts, then runs the checks and seals | as above |
 | Seal sent, response lost | source sealed, successor pending | its own retry gets a 412; the fence carries its attempt id, so it continues | keep the source's bulk while the successor is pending |
 | Seal, before release | sealed source, steps 3-6 partly done | any host finishes from the fence's `place` | same |
@@ -1199,7 +1216,7 @@ The objects:
 
 | Object | Where | Written | Kept |
 |---|---|---|---|
-| Attempt record `replace/<sid>.json` | `<P>/N/` (local: the staging directory's name) | create-only, the run's first write | until the deletion rule or the run's release |
+| Attempt record `replace/<sid>.json` | `<P>/N/` (local: the staging directory's name) | create-only, the run's first write; `place_clean` added by If-Match | until the deletion rule or the run's release |
 | Target claim `replace-target.json` | `<P>/NEW/`, `--as` only | create-only | until release |
 | Successor log, pending | `<P'>/N/` or `<P>/NEW/` | create-only, before any part | released by an If-Match header-only PUT |
 | Seal (`session_superseded`, `replaced: true`) | the source log | If-Match E | for good, as the tombstone |
@@ -1226,6 +1243,8 @@ cut at E: package index from N's log, ctx, decision areas, aimed index, template
 verify checks 1-6 against the receiving store
   │
 successor log, create-only, schema_version = MAX (pending)
+  │
+LIST the place ── another session's files? delete the log, refuse : note `place_clean`
   │
 place parts at P' (hash before PUT; Content-MD5) ── resume skips good parts
   │
