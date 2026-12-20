@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use super::asks::{self, Limit, Missed};
 use super::items::{self, Kept};
 use super::{read_header, Answer, Bucket, PathReads};
+use crate::decisions::children::carry;
 use crate::decisions::children::orphaned::{disposed, holds_child_copies, open_copies, OpenCopy};
 use crate::decisions::children::read::{BucketSource, Standing};
 use crate::decisions::children::settlers::Settlers;
@@ -353,6 +354,16 @@ pub(super) fn look(
                 responsible.get_or_insert(whom);
             }
         }
+        if judged.uncarried {
+            kept.push(Kept {
+                session: holder.name.clone(),
+                what: items::UNCARRIED,
+                identity: carry::MARK_KEY.to_string(),
+            });
+            if responsible.is_none() {
+                responsible = Some(items::responsible_name(&store, &holder.name));
+            }
+        }
         if let Some(why) = judged.unread {
             unchecked.add(&holder.name, why);
         }
@@ -375,6 +386,9 @@ fn ctx_of(store: &Backend, name: &str) -> Option<PathBuf> {
 /// What one session's reserved area holds, as far as it was read.
 struct Judged {
     open: Vec<OpenCopy>,
+    /// Whether its entries aren't all carried up yet to the session
+    /// responsible for it.
+    uncarried: bool,
     /// The first thing that couldn't be read.
     unread: Option<String>,
 }
@@ -385,6 +399,7 @@ struct Judged {
 fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -> Judged {
     let mut out = Judged {
         open: Vec::new(),
+        uncarried: false,
         unread: None,
     };
     if holder.prefixes.is_empty() {
@@ -418,6 +433,13 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
                     let reason = why.splitn(3, ' ').nth(2).unwrap_or(why);
                     out.unread
                         .get_or_insert_with(|| format!("a copy: {reason}"));
+                }
+                match carry::pending(store, &source, &holder.name, copies.entries) {
+                    Ok(Some(_)) => out.uncarried = true,
+                    Ok(None) => {}
+                    Err(why) => {
+                        out.unread.get_or_insert(why);
+                    }
                 }
             }
             Err(why) => {

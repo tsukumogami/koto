@@ -390,8 +390,10 @@ pub fn held_copies_json(held: &HeldCopies) -> serde_json::Map<String, Value> {
 
 /// The copies a session owes, as every report lists them: `owed_copies`,
 /// the records' identities, `copies_unchecked` when its copies were never
-/// checked, and `ensure_command`, the command that delivers them, each
-/// omitted when there is none.
+/// checked, `carry_pending` (the `target`, how many `entries` its reserved
+/// area holds and how many of them were `carried` there) when they aren't
+/// all carried up yet, and `ensure_command`, the command that delivers
+/// them, each omitted when there is none.
 fn owed_json(owed: &Owed) -> serde_json::Map<String, Value> {
     let mut fields = serde_json::Map::new();
     if !owed.copies.is_empty() {
@@ -402,6 +404,16 @@ fn owed_json(owed: &Owed) -> serde_json::Map<String, Value> {
     }
     if owed.unchecked {
         fields.insert("copies_unchecked".to_string(), json!(true));
+    }
+    if let Some(carry) = &owed.carry {
+        fields.insert(
+            "carry_pending".to_string(),
+            json!({
+                "target": sanitize(&carry.target),
+                "entries": carry.count,
+                "carried": carry.carried,
+            }),
+        );
     }
     if let Some(command) = owed.command() {
         fields.insert("ensure_command".to_string(), json!(command));
