@@ -1317,8 +1317,11 @@ pub enum SessionCommand {
     /// `.copies-unchecked` in the directory of each session that holds a
     /// decision or whose decisions it can't list, and removes it once that
     /// session's copies are all in place or spooled; `needed` keeps the path
-    /// while it is there. The run starts no put after 6 seconds
-    /// (`RUN_DEADLINE`); what it didn't write or check stays owed.
+    /// while it is there. The run starts no put after 5 seconds
+    /// (`RUN_DEADLINE`), and a request the bucket hasn't answered by then is
+    /// cut off; what it didn't write or check stays owed. The sessions whose
+    /// copies it hadn't finished checking are listed under `unread` on
+    /// stdout and counted on stderr.
     /// Exits 0 when every copy it tried landed, 1 when something is still
     /// owed, couldn't be read, or the deadline stopped it, 2 when PATH or
     /// the sessions directory can't be read, and 3 when a session under PATH

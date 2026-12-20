@@ -94,8 +94,8 @@ const MAX_CONCURRENT_WALKS: usize = 8;
 
 /// How long one call waits for the bucket in all. niwa stops waiting for a
 /// koto command after 10 s, and runs `koto session ensure` first, which
-/// takes up to 6 ([`crate::session::ensure::RUN_DEADLINE`]); this leaves
-/// half a second for the local reads.
+/// takes up to 5 ([`crate::session::ensure::RUN_DEADLINE`]); this leaves a
+/// second and a half for the local reads.
 pub const BUCKET_LIMIT: Duration = Duration::from_millis(3500);
 
 /// The verb's answer, and the one line it prints.
