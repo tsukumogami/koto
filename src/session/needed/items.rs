@@ -44,7 +44,7 @@ use crate::decisions::body::{DecisionBody, Recipient};
 use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
 use crate::decisions::children::owed::{self, OwedRead};
 use crate::decisions::children::settlers::Settlers;
-use crate::decisions::children::{self, unchecked};
+use crate::decisions::children::{self, carry, unchecked};
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::Entry;
 use crate::decisions::route::{self, Responsible, StoreReads};
@@ -56,16 +56,21 @@ use crate::session::Backend;
 /// The environment variable that turns the read probe on in a debug build.
 pub const READ_PROBE_ENV: &str = "KOTO_TEST_NEEDED_READ_PROBE";
 
+/// The kind of item a session's reserved area keeps while its entries
+/// aren't all carried up to the session responsible for it.
+pub const UNCARRIED: &str = "uncarried copies";
+
 /// One undecided item that keeps the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept {
     /// The session under the path the item belongs to.
     pub session: String,
-    /// `question`, `need`, or `owed copy` for a spooled copy and for copies
-    /// not checked yet.
+    /// `question`, `need`, `owed copy` for a spooled copy and for copies
+    /// not checked yet, or [`UNCARRIED`] for reserved-area entries not
+    /// carried up yet.
     pub what: &'static str,
-    /// `<raiser's session id>/<decision id>`, the spool file's name, or
-    /// [`unchecked::MARK`].
+    /// `<raiser's session id>/<decision id>`, the spool file's name,
+    /// [`unchecked::MARK`], or [`carry::MARK_KEY`].
     pub identity: String,
 }
 
@@ -185,6 +190,9 @@ pub fn judge_items(
     let mut owing: BTreeMap<String, OwedRead> = BTreeMap::new();
     // Accepted open copies, already judged by the reader.
     let mut copy_items: BTreeMap<String, Vec<OpenCopy>> = BTreeMap::new();
+    // Sessions whose reserved area isn't all carried up yet, answered and
+    // settled entries included.
+    let mut carrying: BTreeSet<String> = BTreeSet::new();
 
     for s in under {
         // The session's own questions and its run predecessors'.
@@ -236,6 +244,13 @@ pub fn judge_items(
                             );
                         }
                         copy_items.entry(s.clone()).or_default().extend(copies.open);
+                        match carry::pending(backend, source.as_ref(), s, copies.entries) {
+                            Ok(Some(_)) => {
+                                carrying.insert(s.clone());
+                            }
+                            Ok(None) => {}
+                            Err(why) => unread(&mut verdict, format!("session {s} {why}")),
+                        }
                     }
                     Err(why) => unread(
                         &mut verdict,
@@ -294,6 +309,7 @@ pub fn judge_items(
     for s in under {
         let has_any = candidates.get(s).is_some_and(|c| !c.is_empty())
             || owing.contains_key(s)
+            || carrying.contains(s)
             || copy_items.get(s).is_some_and(|c| !c.is_empty());
         if has_any {
             responsibles.insert(s.clone(), responsible(s));
@@ -393,6 +409,13 @@ pub fn judge_items(
                     identity,
                 });
             }
+        }
+        if carrying.contains(s) {
+            verdict.kept.push(Kept {
+                session: s.clone(),
+                what: UNCARRIED,
+                identity: carry::MARK_KEY.to_string(),
+            });
         }
     }
     (verdict, responsibles)

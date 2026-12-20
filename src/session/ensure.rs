@@ -12,8 +12,9 @@
 //! The default steps retry the session's owed copies through the spool
 //! routine its next decision command would use ([`RetryOwed`]), then write
 //! the copies its records are missing, after one LIST of the receiving
-//! session's area ([`WriteMissing`]). Later steps (a start-copy mark, the
-//! carry-up of a holder's area) join the list through [`Step`].
+//! session's area ([`WriteMissing`]), and last carry a stopped session's
+//! reserved area up to the session responsible for it ([`CarryUp`]). Later
+//! steps join the list through [`Step`].
 //!
 //! Both default steps write to the session [`children::reception`] names as
 //! responsible. When the parent is gone and a session further up the chain
@@ -49,8 +50,8 @@ use std::time::{Duration, Instant};
 use crate::decisions::body::DecisionBody;
 use crate::decisions::children::read::{self, CopyKey, CopySource, Judge, Voucher};
 use crate::decisions::children::{
-    self, spool, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put, Receiving, Reception,
-    Sent, Target, AREA,
+    self, carry, spool, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put, Receiving,
+    Reception, Sent, Target, AREA,
 };
 use crate::decisions::route::Place;
 use crate::decisions::store::{self, key_path, Found};
@@ -368,9 +369,7 @@ pub(crate) struct Cx<'a> {
     pub store: &'a dyn CopyStore,
     pub deadline: &'a Deadline<'a>,
     /// The owner-ended signal, as the command was given it. The copy steps
-    /// don't read it; the carry-up step treats a running raiser as released
-    /// under it.
-    #[allow(dead_code)]
+    /// don't read it; [`CarryUp`] carries a session still running under it.
     pub owner_ended: bool,
     pub report: Report,
 }
@@ -521,7 +520,7 @@ pub(crate) fn ensure(
         sessions,
         deadline,
         owner_ended,
-        &[&RetryOwed, &WriteMissing],
+        &[&RetryOwed, &WriteMissing, &CarryUp],
         &mut |child, climbed| on_unreached(child, climbed),
     )
 }
@@ -793,6 +792,40 @@ impl Step for RetryOwed {
                 }
             }
             Err(e) => cx.not_read(s, e.message),
+        }
+    }
+}
+
+/// Carry a stopped session's reserved area up to the session responsible
+/// for it ([`carry::carry_up`]): each entry the target doesn't hold yet is
+/// put there as a carried envelope, and the mark advances to what it holds.
+/// It runs after the copy steps, and a session's children are visited
+/// before it, so their copies are in its area by then. A session still
+/// running is passed over unless the owner ended; a top-level one writes
+/// nothing. An entry not carried stays owed, and the run exits 1.
+pub(crate) struct CarryUp;
+
+impl Step for CarryUp {
+    fn run(&self, cx: &mut Cx<'_>, visit: &Visit) {
+        let (backend, deadline) = (cx.backend, cx.deadline);
+        let s = visit.session.as_str();
+        if !cx.owner_ended && !carry::stopped(backend, s) {
+            return;
+        }
+        if cx.late() {
+            cx.report.leave_unread(s);
+            return;
+        }
+        match carry::carry_up(backend, s, cx, &|| deadline.passed()) {
+            Ok(carried) => {
+                for (key, why) in carried.failed() {
+                    cx.report
+                        .owed
+                        .push((s.to_string(), key.clone(), why.clone()));
+                }
+                cx.late();
+            }
+            Err(e) => cx.not_read(s, e),
         }
     }
 }
