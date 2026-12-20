@@ -3,8 +3,10 @@
 //!
 //! An anchor's origin is what its creating `anchor_started` event recorded
 //! (the `origin` field `koto session anchor open` writes), taken together
-//! with the `origin_unrecorded` event an open appends when the dispatched-by
-//! link it owed could not be written, and with the link itself. A workflow
+//! with the dispatched-by link to the dispatcher it names. An
+//! `origin_unrecorded` event, which an open appends when that link could not
+//! be written, gives the reason while the link is still missing and says
+//! nothing once it is there. A workflow
 //! session's origin comes from a dispatched-by link of its own when it has
 //! one (written by `koto init --dispatched-by` or `koto session link`), and
 //! otherwise from the anchor that held it when it was opened.
@@ -21,7 +23,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::engine::types::{AnchorOrigin, AnchorStarted, Event, EventPayload, SessionKind};
-use crate::session::anchor::named_preview;
+use crate::session::anchor::{named_preview, ORIGIN_LINK_FAILED};
 use crate::session::context::ContextStore;
 use crate::session::links::{self, Link, LinkBody, LinkKind};
 use crate::session::local::LocalBackend;
@@ -58,7 +60,8 @@ impl OriginStore for Backend {
 /// the same thing to a reader: there is no anchor to take the origin from.
 pub const REASON_ANCHOR_NOT_FOUND: &str = "anchor not found";
 /// The creating event names a dispatcher, the anchor holds no dispatched-by
-/// link to it, and no `origin_unrecorded` event says why.
+/// link to it, and no `origin_unrecorded` event recorded the link's write
+/// as failed.
 pub const REASON_LINK_NOT_FOUND: &str = "link not found";
 /// An anchor written before koto recorded origin whose creating event names
 /// no dispatcher. Its dispatcher may have been lost, so it isn't shown as a
@@ -166,7 +169,7 @@ pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<Origin
 struct Reads<'s, S> {
     store: &'s S,
     links: RefCell<LinkReads>,
-    anchors: RefCell<HashMap<String, Kept<Origin>>>,
+    anchors: RefCell<HashMap<String, Kept<AnchorRead>>>,
 }
 
 /// A read [`Reads`] keeps: its answer, or the message of its failure.
@@ -198,17 +201,21 @@ impl<'s, S: OriginStore> Reads<'s, S> {
         read
     }
 
-    fn anchor_origin(&self, anchor: &str) -> anyhow::Result<Origin> {
+    fn anchor(&self, anchor: &str) -> anyhow::Result<AnchorRead> {
         if let Some(kept) = self.anchors.borrow().get(anchor) {
             return kept.clone().map_err(anyhow::Error::msg);
         }
-        let read = anchor_origin(self.store, anchor);
+        let read = anchor_read(self.store, anchor);
         let kept = match &read {
-            Ok(origin) => Ok(origin.clone()),
+            Ok(r) => Ok(r.clone()),
             Err(e) => Err(format!("{e:#}")),
         };
         self.anchors.borrow_mut().insert(anchor.to_string(), kept);
         read
+    }
+
+    fn anchor_origin(&self, anchor: &str) -> anyhow::Result<Origin> {
+        self.anchor(anchor).map(|r| r.origin)
     }
 }
 
@@ -270,10 +277,19 @@ fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result
 /// The sessions or anchors directly above `name`: the dispatcher its origin
 /// names when it reads `dispatched`, and every anchor its held-by links
 /// name, read directly so a held session that also has its own
-/// dispatched-by link is below both. A session whose origin can't be read,
-/// or reads `none` or `unrecorded` with no holding anchor, has nothing
-/// above it. Names are the ones the links and events carry, so a session
-/// recreated under a dispatcher's name stands where the removed one stood.
+/// dispatched-by link is below both. An anchor whose dispatched-by link is
+/// missing stands below the dispatcher its creating event names
+/// ([`AnchorRead::unlinked`]), as the origin read takes it from the
+/// anchor's log; a dispatcher changed since reads `dispatched` and wins.
+/// For every event koto writes that is the dispatcher routing and the cloud
+/// walk take from the dispatcher record (`fleet::current`), so these lists
+/// agree with them while `koto session origin` still reads `unrecorded`;
+/// the two differ only for a hand-written legacy event whose dispatcher
+/// isn't a valid name. A session
+/// whose origin can't be read, or reads `none` or `unrecorded` for any other
+/// reason with no holding anchor, has nothing above it. Names are the ones
+/// the links and events carry, so a session recreated under a dispatcher's
+/// name stands where the removed one stood.
 pub fn above<S: OriginStore>(store: &S, name: &str) -> Vec<String> {
     above_in(&Reads::new(store), name)
 }
@@ -285,6 +301,12 @@ fn above_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> Vec<String> {
     let mut out = Vec::new();
     if let Origin::Dispatched { dispatcher, .. } = &report.origin {
         out.push(dispatcher.clone());
+    } else if report.via.as_deref() == Some(name) {
+        // `name` is an anchor: one whose link is missing stands below the
+        // dispatcher its log names. Its own read, already kept, says so.
+        if let Some(dispatcher) = reads.anchor(name).ok().and_then(|r| r.unlinked) {
+            out.push(dispatcher);
+        }
     }
     if let Some(via) = report.via.filter(|v| v != name && !out.contains(v)) {
         out.push(via);
@@ -411,45 +433,65 @@ fn earliest(links: &[Link]) -> Option<&Link> {
     })
 }
 
-/// The origin anchor `anchor` records.
+/// What one read of an anchor gives: its origin, and the dispatcher it
+/// stands below while its link is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnchorRead {
+    origin: Origin,
+    /// The full name of the dispatcher the creating event names, when the
+    /// origin reads `unrecorded` only because the dispatched-by link to it
+    /// is missing. The origin itself keeps only a bounded preview.
+    unlinked: Option<String>,
+}
+
+/// The origin anchor `anchor` records, and the dispatcher it stands below
+/// while its link is missing.
 ///
 /// The creating event is the first `anchor_started` the open that created
 /// the anchor wrote (`opened` is `new`, `reopened` or `successor`); a
 /// `continued` event never supplies it, since a continue writes no origin
 /// and its `dispatched_by` names whatever a later start inherited.
 ///
-/// A creating event that names a dispatcher counts as `dispatched` only when
-/// no `origin_unrecorded` event follows it and the anchor holds a
-/// dispatched-by link to that same name. The event is checked first and wins
-/// over a link: it is the open's own record that its link write failed, and
-/// `AnchorStarted::origin` tells a reader to take the two together as
-/// unrecorded, so a link written there later by any other path doesn't undo
-/// it. Without the event, a missing link reads as [`REASON_LINK_NOT_FOUND`],
-/// since the event is appended best effort and can be missing too.
-/// Checking the one link to the named dispatcher, and no other, is what
-/// keeps a successor's dispatched-by link to its predecessor from being read
-/// as its dispatcher's.
-fn anchor_origin<S: OriginStore>(store: &S, anchor: &str) -> anyhow::Result<Origin> {
+/// A creating event that names a dispatcher counts as `dispatched` when the
+/// anchor holds a dispatched-by link to that same name. Without the link it
+/// reads `unrecorded`: with the reason an `origin_unrecorded` event recorded
+/// when the open's link write failed ([`ORIGIN_LINK_FAILED`]), else
+/// [`REASON_LINK_NOT_FOUND`], since the event is appended best effort and
+/// can be missing too. The event only explains a missing link: a link
+/// written later, by the next open or by `koto session link`, makes the
+/// anchor `dispatched` with no further event. Checking the one link to the
+/// named dispatcher, and no other, is what keeps a successor's
+/// dispatched-by link to its predecessor from being read as its
+/// dispatcher's.
+fn anchor_read<S: OriginStore>(store: &S, anchor: &str) -> anyhow::Result<AnchorRead> {
     let (_, events) = store.read_events(anchor)?;
-    let named = match logged_origin(&events) {
-        LoggedOrigin::Settled(origin) => return Ok(origin),
-        LoggedOrigin::NeedsLink { dispatcher } => dispatcher,
+    let (named, reason) = match logged_origin(&events) {
+        LoggedOrigin::Settled(origin) => {
+            return Ok(AnchorRead {
+                origin,
+                unlinked: None,
+            })
+        }
+        LoggedOrigin::NeedsLink { dispatcher, reason } => (dispatcher, reason),
     };
     // From the listing, not `ctx_exists`, so a listing that fails is a
     // failed read rather than a missing link.
     let linked = peers_of(store, anchor, LinkKind::DispatchedBy)?.contains(&named);
     if linked {
-        Ok(Origin::Dispatched {
-            dispatcher: named,
-            dispatcher_kind: DispatcherKind::Anchor,
-            dispatcher_prefix: None,
-            changed_by: None,
+        Ok(AnchorRead {
+            origin: Origin::Dispatched {
+                dispatcher: named,
+                dispatcher_kind: DispatcherKind::Anchor,
+                dispatcher_prefix: None,
+                changed_by: None,
+            },
+            unlinked: None,
         })
     } else {
-        Ok(Origin::unrecorded(
-            named_preview(&named),
-            REASON_LINK_NOT_FOUND,
-        ))
+        Ok(AnchorRead {
+            origin: Origin::unrecorded(named_preview(&named), reason),
+            unlinked: Some(named),
+        })
     }
 }
 
@@ -458,13 +500,18 @@ fn anchor_origin<S: OriginStore>(store: &S, anchor: &str) -> anyhow::Result<Orig
 pub(crate) enum LoggedOrigin {
     /// The log answers by itself: no dispatched-by link changes it.
     Settled(Origin),
-    /// The creating event names `dispatcher` and nothing later replaced it
-    /// or recorded its link as failed, so the origin reads `dispatched` only
-    /// with a dispatched-by link to it.
-    NeedsLink { dispatcher: String },
+    /// The creating event names `dispatcher` and nothing later replaced it,
+    /// so the origin reads `dispatched` with a dispatched-by link to it, and
+    /// `unrecorded` with `reason` without one: [`ORIGIN_LINK_FAILED`] when
+    /// an `origin_unrecorded` event recorded the open's link write as
+    /// failed, else [`REASON_LINK_NOT_FOUND`].
+    NeedsLink {
+        dispatcher: String,
+        reason: &'static str,
+    },
 }
 
-/// Read `events`' origin by [`anchor_origin`]'s rules. The open that
+/// Read `events`' origin by [`anchor_read`]'s rules. The open that
 /// continues an anchor asks this too (`anchor::repair_dispatcher_link`), so
 /// the link it writes is always the one the origin read looks for.
 pub(crate) fn logged_origin(events: &[Event]) -> LoggedOrigin {
@@ -513,10 +560,19 @@ pub(crate) fn logged_origin(events: &[Event]) -> LoggedOrigin {
         },
     };
 
-    if let Some(o) = unrecorded {
-        return Settled(Origin::unrecorded(o.named.clone(), o.reason.clone()));
+    // An open writes `origin_unrecorded` only when its link write failed,
+    // and that is no reason to stop looking for the link: the next open
+    // writes it, and so does `koto session link`. An event with any other
+    // reason, which no koto writes, stays as it was read.
+    let reason = match unrecorded {
+        Some(o) if o.reason == ORIGIN_LINK_FAILED => ORIGIN_LINK_FAILED,
+        Some(o) => return Settled(Origin::unrecorded(o.named.clone(), o.reason.clone())),
+        None => REASON_LINK_NOT_FOUND,
+    };
+    LoggedOrigin::NeedsLink {
+        dispatcher: named,
+        reason,
     }
-    LoggedOrigin::NeedsLink { dispatcher: named }
 }
 
 #[cfg(test)]

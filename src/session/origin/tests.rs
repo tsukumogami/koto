@@ -940,8 +940,8 @@ fn the_read_goes_through_the_configured_store_and_not_the_local_files() {
             }),
         ],
     );
-    // The event recording the failed link wins over a link written there
-    // later: the pair still reads unrecorded.
+    // The event recording the failed link explains a missing link only: a
+    // link written there later settles the anchor as dispatched (koto#1126).
     remote.key("anchor-r2", LinkKind::DispatchedBy, "anchor-coord");
     remote.session("w1", None, Vec::new());
     remote.key("w1", LinkKind::HeldBy, "anchor-r1");
@@ -970,7 +970,7 @@ fn the_read_goes_through_the_configured_store_and_not_the_local_files() {
     );
     assert_eq!(
         report(&remote, "w2").origin,
-        unrecorded("anchor-coord", ORIGIN_LINK_FAILED)
+        dispatched("anchor-coord", DispatcherKind::Anchor)
     );
     assert_eq!(
         report(&remote, "w3").origin,
@@ -1122,6 +1122,275 @@ fn the_downward_walk_reads_each_anchor_once_and_each_link_kind_once() {
         Some(1),
         "the anchor's log was read {events:?}"
     );
+    let listings = store.listings.lock().unwrap();
+    let repeated: Vec<_> = listings.iter().filter(|(_, n)| **n > 1).collect();
+    assert!(repeated.is_empty(), "listed more than once: {repeated:?}");
+}
+
+// ===== An anchor whose link is missing (koto#1126) =====
+
+/// An anchor whose creating event names `dispatcher` with no dispatched-by
+/// link to it; with `failed`, followed by the event an open appends when
+/// that link's write failed.
+fn unlinked(b: &LocalBackend, name: &str, dispatcher: &str, failed: bool) {
+    make_anchor(
+        b,
+        name,
+        &[started(
+            "new",
+            serde_json::json!({
+                "dispatched_by": dispatcher,
+                "origin": {"state": "dispatched", "dispatcher": dispatcher},
+            }),
+        )],
+    );
+    if failed {
+        unrecorded_event(b, name, dispatcher, ORIGIN_LINK_FAILED);
+    }
+}
+
+fn unrecorded_event(b: &LocalBackend, name: &str, dispatcher: &str, reason: &str) {
+    b.append_event(
+        name,
+        &EventPayload::OriginUnrecorded(crate::engine::types::OriginUnrecorded {
+            named: named_preview(dispatcher),
+            reason: reason.to_string(),
+        }),
+        "2026-01-01T00:00:01.000Z",
+    )
+    .unwrap();
+}
+
+fn names(v: &[&str]) -> std::collections::BTreeSet<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+/// How many events in `name`'s log aren't a context key's record: what an
+/// origin read could take into account.
+fn event_count(b: &LocalBackend, name: &str) -> usize {
+    b.read_events(name)
+        .unwrap()
+        .1
+        .iter()
+        .filter(|e| !matches!(e.payload, EventPayload::ContextAdded { .. }))
+        .count()
+}
+
+#[test]
+fn a_link_written_after_a_recorded_failure_makes_the_anchor_dispatched() {
+    let (_tmp, b) = backend();
+    unlinked(&b, "anchor-f", "anchor-parent", true);
+    make_session(&b, "w1");
+    link(&b, "w1", LinkKind::HeldBy, "anchor-f");
+    for name in ["anchor-f", "w1"] {
+        assert_eq!(
+            report(&b, name).origin,
+            unrecorded("anchor-parent", ORIGIN_LINK_FAILED),
+            "{name}"
+        );
+    }
+
+    // As `koto session link` writes it.
+    link(&b, "anchor-f", LinkKind::DispatchedBy, "anchor-parent");
+    for name in ["anchor-f", "w1"] {
+        assert_eq!(
+            report(&b, name).origin,
+            dispatched("anchor-parent", DispatcherKind::Anchor),
+            "{name}"
+        );
+    }
+
+    // The next open's repair owes it too, and writes the link alone: no
+    // origin event is added.
+    unlinked(&b, "anchor-g", "anchor-parent", true);
+    let before = event_count(&b, "anchor-g");
+    assert_eq!(
+        anchor::repair_dispatcher_link(&b, "anchor-g")
+            .unwrap()
+            .as_deref(),
+        Some("anchor-parent")
+    );
+    assert_eq!(event_count(&b, "anchor-g"), before);
+    assert_eq!(
+        report(&b, "anchor-g").origin,
+        dispatched("anchor-parent", DispatcherKind::Anchor)
+    );
+    assert_eq!(
+        anchor::repair_dispatcher_link(&b, "anchor-g").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn an_unrecorded_event_with_any_other_reason_stays_as_read() {
+    let (_tmp, b) = backend();
+    unlinked(&b, "anchor-f", "anchor-parent", false);
+    unrecorded_event(&b, "anchor-f", "anchor-parent", "some other reason");
+    link(&b, "anchor-f", LinkKind::DispatchedBy, "anchor-parent");
+    assert_eq!(
+        report(&b, "anchor-f").origin,
+        unrecorded("anchor-parent", "some other reason")
+    );
+    assert!(above(&b, "anchor-f").is_empty());
+    assert_eq!(
+        anchor::repair_dispatcher_link(&b, "anchor-f").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn an_anchor_with_no_link_stands_below_the_dispatcher_its_log_names() {
+    let (_tmp, b) = backend();
+    make_anchor(
+        &b,
+        "anchor-r",
+        &[started(
+            "new",
+            serde_json::json!({"origin": {"state": "none"}}),
+        )],
+    );
+    make_anchor(
+        &b,
+        "anchor-p",
+        &[started(
+            "new",
+            serde_json::json!({
+                "dispatched_by": "anchor-r",
+                "origin": {"state": "dispatched", "dispatcher": "anchor-r"},
+            }),
+        )],
+    );
+    link(&b, "anchor-p", LinkKind::DispatchedBy, "anchor-r");
+    // Two missing links in a row: one recorded as failed, one not.
+    unlinked(&b, "anchor-f", "anchor-p", true);
+    unlinked(&b, "anchor-g", "anchor-f", false);
+    make_session(&b, "w");
+    link(&b, "w", LinkKind::HeldBy, "anchor-g");
+
+    assert_eq!(above(&b, "anchor-f"), vec!["anchor-p".to_string()]);
+    assert_eq!(above(&b, "anchor-g"), vec!["anchor-f".to_string()]);
+    assert_eq!(above(&b, "w"), vec!["anchor-g".to_string()]);
+    let all: Vec<String> = ["anchor-r", "anchor-p", "anchor-f", "anchor-g", "w"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        below(&b, &all, &names(&["anchor-r"])),
+        names(&["anchor-p", "anchor-f", "anchor-g", "w"])
+    );
+    assert_eq!(
+        below(&b, &all, &names(&["anchor-f"])),
+        names(&["anchor-g", "w"])
+    );
+    // The origin still says the link is missing.
+    assert_eq!(
+        report(&b, "anchor-g").origin,
+        unrecorded("anchor-f", REASON_LINK_NOT_FOUND)
+    );
+    assert_eq!(
+        report(&b, "w").origin,
+        unrecorded("anchor-f", REASON_LINK_NOT_FOUND)
+    );
+}
+
+#[test]
+fn a_dispatcher_name_longer_than_the_preview_places_the_anchor_by_its_full_name() {
+    let (_tmp, b) = backend();
+    let long = format!("anchor-{}", "d".repeat(80));
+    unlinked(&b, "anchor-f", &long, true);
+    assert_eq!(above(&b, "anchor-f"), vec![long.clone()]);
+    let Origin::Unrecorded { named, .. } = report(&b, "anchor-f").origin else {
+        panic!("not unrecorded");
+    };
+    assert!(
+        named.len() < long.len() && long.starts_with(&named),
+        "{named}"
+    );
+}
+
+#[test]
+fn a_changed_dispatcher_wins_over_the_one_whose_link_is_missing() {
+    let (_tmp, b) = backend();
+    unlinked(&b, "anchor-f", "anchor-p", true);
+    b.append_event(
+        "anchor-f",
+        &EventPayload::DispatcherCorrected(crate::engine::types::DispatcherCorrected {
+            old: Some("anchor-p".to_string()),
+            new: "anchor-q".to_string(),
+            new_prefix: None,
+            cause: "adopted".to_string(),
+        }),
+        "2026-01-01T00:00:02.000Z",
+    )
+    .unwrap();
+    assert_eq!(above(&b, "anchor-f"), vec!["anchor-q".to_string()]);
+    assert_eq!(
+        anchor::repair_dispatcher_link(&b, "anchor-f").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn anchors_naming_each_other_with_no_links_end_the_walk() {
+    let (_tmp, b) = backend();
+    unlinked(&b, "anchor-x", "anchor-y", true);
+    unlinked(&b, "anchor-y", "anchor-x", false);
+    make_session(&b, "w");
+    link(&b, "w", LinkKind::HeldBy, "anchor-x");
+    let all: Vec<String> = ["anchor-x", "anchor-y", "w"].map(String::from).to_vec();
+    assert_eq!(
+        below(&b, &all, &names(&["anchor-x"])),
+        names(&["anchor-y", "w"])
+    );
+    assert_eq!(
+        below(&b, &all, &names(&["anchor-y"])),
+        names(&["anchor-x", "w"])
+    );
+}
+
+#[test]
+fn a_dispatcher_the_open_refused_places_the_anchor_nowhere() {
+    let (_tmp, b) = backend();
+    for (name, reason) in [("anchor-s", ORIGIN_SELF), ("anchor-m", ORIGIN_MALFORMED)] {
+        make_anchor(
+            &b,
+            name,
+            &[started(
+                "new",
+                serde_json::json!({
+                    "origin": {"state": "unrecorded", "named": name, "reason": reason},
+                }),
+            )],
+        );
+        assert!(above(&b, name).is_empty(), "{name}");
+    }
+}
+
+/// koto#837's bound holds with the link missing: the placement comes from
+/// the same read of the anchor's log as its origin.
+#[test]
+fn the_downward_walk_reads_an_unlinked_anchor_once() {
+    const HELD: usize = 12;
+    let (_tmp, b) = backend();
+    unlinked(&b, "anchor-h1", "anchor-coord", true);
+    let mut sessions = vec!["anchor-h1".to_string()];
+    for i in 0..HELD {
+        let name = format!("w{i}");
+        make_session(&b, &name);
+        anchor::hold(&b, &name, "anchor-h1", "init").unwrap();
+        sessions.push(name);
+    }
+    let store = Counted {
+        inner: b,
+        events: Mutex::new(BTreeMap::new()),
+        listings: Mutex::new(BTreeMap::new()),
+    };
+
+    let got = below(&store, &sessions, &names(&["anchor-coord"]));
+
+    let want: std::collections::BTreeSet<String> = sessions.iter().cloned().collect();
+    assert_eq!(got, want);
+    let events = store.events.lock().unwrap();
+    assert_eq!(events.get("anchor-h1").copied(), Some(1), "{events:?}");
     let listings = store.listings.lock().unwrap();
     let repeated: Vec<_> = listings.iter().filter(|(_, n)| **n > 1).collect();
     assert!(repeated.is_empty(), "listed more than once: {repeated:?}");

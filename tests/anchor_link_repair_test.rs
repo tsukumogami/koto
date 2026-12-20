@@ -1,5 +1,8 @@
 //! An anchor whose opening was cut off before its dispatched-by link: the
-//! next open writes the link (koto#1111).
+//! next open writes the link (koto#1111). An anchor whose open recorded its
+//! link write as failed: the next open, or `koto session link`, writes it
+//! too, and until then the lists place the anchor under the dispatcher its
+//! log names (koto#1126).
 //!
 //! A creating open writes the event that names the dispatcher, then the
 //! link. Each test here that needs an anchor with only the first gets it by
@@ -117,18 +120,27 @@ impl Local {
     /// its creating event is in the log and before its link: the link's
     /// write waits for the manifest lock, which is held here.
     fn cut(&self, harness: &str) -> String {
+        self.cut_by(harness, "anchor-C")
+    }
+
+    /// [`Local::cut`], dispatched by `by`.
+    fn cut_by(&self, harness: &str, by: &str) -> String {
         let anchor = format!("anchor-{harness}");
         let ctx = self.dir(&anchor).join("ctx");
         std::fs::create_dir_all(&ctx).unwrap();
         let lock = std::fs::File::create(ctx.join("manifest.lock")).unwrap();
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-        let open = self.spawn_open(harness, "anchor-C");
+        let open = self.spawn_open(harness, by);
         let log = self.dir(&anchor).join(format!("koto-{anchor}.state.jsonl"));
         wait_for("the open never created its anchor", || {
             std::fs::read_to_string(&log).is_ok_and(|l| l.contains("anchor_started"))
         });
         kill(open);
-        self.assert_lost(&anchor);
+        assert_eq!(
+            self.origin(&anchor),
+            json!({"state": "unrecorded", "named": by, "reason": "link not found"})
+        );
+        assert!(self.events(&anchor, "origin_unrecorded").is_empty());
         anchor
     }
 
@@ -138,6 +150,75 @@ impl Local {
             json!({"state": "unrecorded", "named": "anchor-C", "reason": "link not found"})
         );
         assert!(self.events(anchor, "origin_unrecorded").is_empty());
+    }
+
+    /// A file where the anchor's dispatched-by links directory has to go,
+    /// which fails that one write; the returned path removes it.
+    fn block_link(&self, anchor: &str) -> PathBuf {
+        let links = self.dir(anchor).join("ctx/koto/links");
+        std::fs::create_dir_all(&links).unwrap();
+        let file = links.join("dispatched-by");
+        std::fs::write(&file, "not a directory").unwrap();
+        file
+    }
+
+    /// Open `anchor-<harness>`, dispatched by `by`, with its link's write
+    /// failing: the open records the failure in an `origin_unrecorded`
+    /// event, as it does for a store error.
+    fn fail_by(&self, harness: &str, by: &str) -> String {
+        let anchor = format!("anchor-{harness}");
+        let block = self.block_link(&anchor);
+        let args = open_args(harness, "startup", by);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.ok(&args);
+        assert!(out.stdout.contains("opened=new\n"), "{}", out.stdout);
+        std::fs::remove_file(block).unwrap();
+        self.assert_failed(&anchor, by);
+        anchor
+    }
+
+    fn assert_failed(&self, anchor: &str, by: &str) {
+        assert_eq!(
+            self.origin(anchor),
+            json!({"state": "unrecorded", "named": by, "reason": "link write failed: store error"})
+        );
+        assert_eq!(self.events(anchor, "origin_unrecorded").len(), 1);
+    }
+
+    /// Start workflow `name` held by `anchor`.
+    fn held(&self, name: &str, anchor: &str) {
+        let template = self.home.ws.join("work.md");
+        std::fs::write(&template, TEMPLATE).unwrap();
+        let out = self.home.run_env(
+            &[LOCAL, ("KOTO_ANCHOR", anchor)],
+            &["init", name, "--template", template.to_str().unwrap()],
+        );
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    }
+
+    /// The sessions whose questions `decisions open --at` lists at `at`.
+    fn at_list(&self, at: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.ok(&["decisions", "open", "--at", at]).json()["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| q["session"].as_str().unwrap_or("?").to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The sessions whose attempts `decisions attempts --at` lists at `at`.
+    fn attempts_at(&self, at: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.ok(&["decisions", "attempts", "--at", at]).json()["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["session"].as_str().unwrap_or("?").to_string())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
     }
 
     /// Continue the anchor of `harness` from an environment that names `by`.
@@ -255,14 +336,15 @@ fn changed(to: &str, by: &str) -> Value {
 }
 
 /// The issue itself: the next open writes the link to the dispatcher the
-/// creating event names, not the one this open's environment names, and the
-/// anchor's open question shows up in that dispatcher's list and gate.
+/// creating event names, not the one this open's environment names. The
+/// anchor's open question is in that dispatcher's list and gate before the
+/// repair as well as after it (koto#1126).
 #[test]
 fn the_next_open_writes_the_link_a_killed_open_left_out() {
     let l = Local::new();
     let w = l.cut("w");
     l.ask(&w, "ship-it");
-    assert_eq!(l.owner_list("anchor-C"), (vec![], true));
+    assert_eq!(l.owner_list("anchor-C"), (vec![w.clone()], false));
 
     let out = l.reopen("w", "anchor-D");
     assert_eq!(l.origin(&w), dispatched("anchor-C"));
@@ -490,6 +572,103 @@ fn linking_again_under_an_unreadable_manifest_changes_nothing() {
     assert_eq!(std::fs::read(&manifest).unwrap(), b"{");
 }
 
+// ===== A link recorded as failed (koto#1126) =====
+
+/// An open that recorded its link write as failed is repaired by the next
+/// open, as a cut one is: the link to the creating event's dispatcher is
+/// written, no event is added, and the origin reads `dispatched`.
+#[test]
+fn the_next_open_writes_a_link_recorded_as_failed() {
+    let l = Local::new();
+    let w = l.fail_by("w", "anchor-C");
+    let out = l.reopen("w", "anchor-D");
+    assert!(out.contains("origin=dispatched\n"), "{out}");
+    assert_eq!(l.origin(&w), dispatched("anchor-C"));
+    assert!(!l.link(&w, "anchor-D").exists());
+    assert_eq!(l.events(&w, "origin_unrecorded").len(), 1);
+    assert_eq!(l.links(&w).len(), 1);
+
+    let out = l.reopen("w", "anchor-C");
+    assert!(!out.contains("origin="), "{out}");
+    assert_eq!(l.links(&w).len(), 1);
+}
+
+/// `koto session link` writing the missing link is a repair too: the origin
+/// reads `dispatched` once it is there.
+#[test]
+fn linking_by_hand_repairs_a_link_recorded_as_failed() {
+    let l = Local::new();
+    let w = l.fail_by("w", "anchor-C");
+    let out = l.ok(&["session", "link", &w, "--dispatched-by", "anchor-C"]);
+    assert_eq!(out.json()["written"], true);
+    assert_eq!(l.origin(&w), dispatched("anchor-C"));
+    assert_eq!(l.events(&w, "origin_unrecorded").len(), 1);
+}
+
+/// A retry that fails records nothing: the origin keeps the recorded
+/// reason, the log gains no second event, and the next open that can write
+/// the link does.
+#[test]
+fn a_failed_retry_leaves_a_recorded_failure_as_it_was() {
+    let l = Local::new();
+    let w = l.fail_by("w", "anchor-C");
+    let block = l.block_link(&w);
+    let out = l.reopen_out("w", "anchor-C");
+    assert!(!out.stdout.contains("origin="), "{}", out.stdout);
+    assert!(
+        out.stderr.contains("dispatched-by link; the next open"),
+        "{}",
+        out.stderr
+    );
+    l.assert_failed(&w, "anchor-C");
+
+    std::fs::remove_file(block).unwrap();
+    l.reopen("w", "anchor-C");
+    assert_eq!(l.origin(&w), dispatched("anchor-C"));
+}
+
+/// A dispatcher changed after the failure wins: no open links the creating
+/// event's dispatcher, and the lists place the anchor under the new one.
+#[test]
+fn a_changed_dispatcher_wins_over_a_link_recorded_as_failed() {
+    let l = Local::new();
+    let w = l.fail_by("w", "anchor-C");
+    l.ask(&w, "ship-it");
+    l.ok(&["session", "link", &w, "--adopted-by", "anchor-D"]);
+    assert_eq!(l.origin(&w), changed("anchor-D", "adopted"));
+    let out = l.reopen("w", "anchor-C");
+    assert!(!out.contains("origin="), "{out}");
+    assert!(!l.link(&w, "anchor-C").exists());
+    assert_eq!(l.owner_list("anchor-D"), (vec![w.clone()], false));
+    assert_eq!(l.owner_list("anchor-C"), (vec![], true));
+}
+
+/// Before any repair, a question below an anchor whose link is missing is
+/// in every list above it, two missing links down: the owner's list and
+/// its gate, `decisions open --at` and `decisions attempts --at`. The
+/// origin still reads `unrecorded`.
+#[test]
+fn questions_below_a_missing_link_are_listed_above_it() {
+    let l = Local::new();
+    let f = l.fail_by("f", "anchor-C");
+    let g = l.cut_by("g", &f);
+    l.held("work", &g);
+    l.ask("work", "ship-it");
+
+    for at in ["anchor-C", f.as_str(), g.as_str()] {
+        assert_eq!(l.owner_list(at), (vec!["work".to_string()], false), "{at}");
+        assert_eq!(l.at_list(at), vec!["work".to_string()], "{at}");
+        assert_eq!(l.attempts_at(at), vec!["work".to_string()], "{at}");
+    }
+    // Not under a session outside the tree.
+    assert_eq!(l.owner_list("anchor-D"), (vec![], true));
+    assert_eq!(
+        l.origin("work"),
+        json!({"state": "unrecorded", "named": f, "reason": "link not found"})
+    );
+    l.assert_failed(&f, "anchor-C");
+}
+
 // ===== The cloud backend =====
 
 /// Kill the open of `anchor-<harness>` on `p.b`, dispatched by `p.top`,
@@ -651,4 +830,57 @@ fn continuing_a_linked_anchor_costs_no_extra_request() {
         reopen_on_cloud(&p.b, "cut", &p.top);
     });
     println!("repair, {} requests: {repaired:#?}", repaired.len());
+}
+
+/// Under the cloud backend an open whose link write fails on this host
+/// records it as failed (a bucket that refuses the push leaves the link
+/// owed instead). The next open writes it into the bucket, another
+/// machine's list then reads the anchor's question, and later opens cost
+/// what continuing a linked anchor costs.
+#[test]
+fn on_the_cloud_backend_the_next_open_writes_a_link_recorded_as_failed() {
+    let p = pair();
+    let w = "anchor-failed".to_string();
+    let link = format!(
+        "{}/{w}/ctx/koto/links/dispatched-by/{}",
+        workspace_prefix(&p.b.ws),
+        p.top
+    );
+    let links = p.b.home.join(format!(".koto/sessions/{w}/ctx/koto/links"));
+    std::fs::create_dir_all(&links).unwrap();
+    std::fs::write(links.join("dispatched-by"), "not a directory").unwrap();
+    let ap = workspace_prefix(&p.a.ws);
+    let args = open_args("failed", "startup", &p.top);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // The failed write's owed record makes this open exit 3 after its
+    // answer, as on main; only what it recorded matters here.
+    let out = p.b.run_env(&[("KOTO_DISPATCHER_PREFIX", &ap)], &args);
+    assert!(
+        out.stdout.contains("origin=unrecorded\n"),
+        "{}\n{}",
+        out.stdout,
+        out.stderr
+    );
+    std::fs::remove_file(links.join("dispatched-by")).unwrap();
+    let origin = |home: &Home| home.ok(&["session", "origin", &w])["origin"].clone();
+    assert_eq!(
+        origin(&p.b)["reason"],
+        "link write failed: store error",
+        "{}",
+        out.stdout
+    );
+    let asked = p.b.ask(&w, "ship-it", "person:owner");
+
+    reopen_on_cloud(&p.b, "failed", &p.top);
+    assert_eq!(origin(&p.b), dispatched(&p.top));
+    assert!(p.s3.object(&link).is_some(), "the link isn't in the bucket");
+    assert!(identities(&p.a.fleet_read(&p.top)).contains(&asked));
+
+    let baseline = requests_of(&p.s3, || {
+        reopen_on_cloud(&p.b, "child", &p.top);
+    });
+    let after = requests_of(&p.s3, || {
+        reopen_on_cloud(&p.b, "failed", &p.top);
+    });
+    assert_eq!(strip(&after, &w), strip(&baseline, &p.child));
 }

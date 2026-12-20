@@ -1172,8 +1172,9 @@ pub enum SessionCommand {
     /// `dispatched` is a claim the starting environment made, not a proof.
     ///
     /// For an anchor, reads the origin its creating `anchor_started` event
-    /// recorded, with its dispatched-by link and any `origin_unrecorded`
-    /// event; `via` is the anchor. For a workflow session, a dispatched-by
+    /// recorded, with its dispatched-by link: a named dispatcher with no
+    /// link reads `unrecorded`, with the reason an `origin_unrecorded`
+    /// event gives or `link not found`; `via` is the anchor. For a workflow session, a dispatched-by
     /// link of its own comes first (`dispatcher_kind: workflow`, `via:
     /// null`); otherwise the anchor its first held-by link names is read
     /// (`via` names it). Reads through the configured store backend and
