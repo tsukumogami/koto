@@ -123,6 +123,11 @@ impl Record {
         format!("{}/{}/", self.place.prefix, self.place.name)
     }
 
+    /// The `--as` claim, beside the log it holds the name for.
+    fn claim_key(&self) -> String {
+        format!("{}{CLAIM_OBJECT}", self.place_prefix())
+    }
+
     fn place_json(&self) -> Value {
         json!({"prefix": self.place.prefix, "name": self.place.name})
     }
@@ -134,7 +139,8 @@ struct Run<'a> {
     req: &'a ReplaceRequest,
     name: String,
     target: String,
-    /// The source's workspace prefix, P.
+    /// The prefix the source lives under: its workspace's, or one of its
+    /// own when a replace placed it.
     src_prefix: String,
     machine: String,
     options: String,
@@ -154,16 +160,12 @@ impl Run<'_> {
         format!("{}{RECORD_AREA}{sid}.json", self.src())
     }
 
-    fn claim_key(&self) -> String {
-        format!("{}/{}/{CLAIM_OBJECT}", self.src_prefix, self.target)
-    }
-
-    /// Where a successor with id `sid` lives.
-    fn place_for(&self, sid: &str) -> SessionPlace {
+    /// Where a successor with id `sid` of the source with `header` lives.
+    /// `from` is whether `--from` brings the source here from its workspace.
+    fn place_for(&self, sid: &str, header: &Value, from: bool) -> SessionPlace {
         let prefix = if self.req.as_name.is_some() {
-            self.src_prefix.clone()
-        } else if self.src_prefix != self.cloud.replace_own_prefix() {
-            // --from: the successor is this workspace's.
+            name_workspace(&self.src_prefix, header)
+        } else if from {
             self.cloud.replace_own_prefix().to_string()
         } else {
             synthetic_prefix(sid)
@@ -173,6 +175,30 @@ impl Run<'_> {
             name: self.target.clone(),
         }
     }
+}
+
+/// The prefix of the workspace a session at `prefix` belongs to. A replace
+/// can leave a session at a prefix of its own, which is no workspace's; the
+/// last session it absorbed that lived anywhere else names the workspace.
+fn name_workspace(prefix: &str, header: &Value) -> String {
+    let own = |prefix: &str, sid: &Value| {
+        sid.as_str()
+            .is_some_and(|sid| prefix == synthetic_prefix(sid))
+    };
+    if !own(prefix, &header["session_id"]) {
+        return prefix.to_string();
+    }
+    header["absorbed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(|e| Some((e["store"]["prefix"].as_str()?, &e["session_id"])))
+        .find(|(prefix, sid)| !own(prefix, sid))
+        .map(|(prefix, _)| prefix)
+        .or_else(|| header["root"]["prefix"].as_str())
+        .unwrap_or(prefix)
+        .to_string()
 }
 
 /// P': the first 16 hex characters of the SHA-256 of the successor's id.
@@ -394,7 +420,7 @@ pub fn replace(
         Some(rec) => rec,
         None => {
             let sid = mint_session_id()?;
-            let place = run.place_for(&sid);
+            let place = run.place_for(&sid, &cut.header, opts.from.is_some());
             if place.prefix != synthetic_prefix(&sid) {
                 refuse_taken_place(&run, &place)?;
             }
@@ -618,12 +644,12 @@ fn claim(run: &Run<'_>, rec: &Record) -> Result<(), ReplaceError> {
             ),
         )
     };
-    match run.cloud.replace_put_if(&run.claim_key(), &body, None) {
+    match run.cloud.replace_put_if(&rec.claim_key(), &body, None) {
         PutIf::Done(_) => Ok(()),
         PutIf::Refused => {
             let held = run
                 .cloud
-                .replace_get(&run.claim_key())
+                .replace_get(&rec.claim_key())
                 .ok()
                 .flatten()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -691,12 +717,12 @@ fn remove_attempt(run: &Run<'_>, rec: &Record) {
     }
     if rec.claim {
         let held = cloud
-            .replace_get(&run.claim_key())
+            .replace_get(&rec.claim_key())
             .ok()
             .flatten()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         if held.as_ref().and_then(|v| v["sid"].as_str()) == Some(rec.sid.as_str()) {
-            let _ = cloud.replace_delete(&run.claim_key());
+            let _ = cloud.replace_delete(&rec.claim_key());
         }
     }
     let _ = cloud.replace_delete(&run.record_key(&rec.sid));
@@ -1438,7 +1464,7 @@ fn finish(
         })?;
 
     if rec.claim {
-        let _ = cloud.replace_delete(&run.claim_key());
+        let _ = cloud.replace_delete(&rec.claim_key());
     }
     let _ = cloud.replace_delete(&run.record_key(&rec.sid));
     let _ = std::fs::remove_dir_all(staging);
@@ -1540,7 +1566,7 @@ fn revoke(run: &Run<'_>, rec: &Record, sealed_etag: Option<&str>) -> ReplaceErro
         }
     }
     if rec.claim {
-        let _ = cloud.replace_delete(&run.claim_key());
+        let _ = cloud.replace_delete(&rec.claim_key());
     }
     let _ = cloud.replace_delete(&run.record_key(&rec.sid));
     refused(note)
