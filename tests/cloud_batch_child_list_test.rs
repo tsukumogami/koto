@@ -525,8 +525,9 @@ fn an_unreadable_child_stops_the_conversion_and_the_next_advance_makes_it() {
         let out = t.b.koto(&args);
         assert!(!out.ok(), "{:?} went on: {}", args, out.describe());
         assert!(
-            out.describe().contains("parent.beta"),
-            "{:?} doesn't name the child: {}",
+            out.describe().contains("parent.beta")
+                && out.describe().contains("run the command again"),
+            "{:?} doesn't name the child and the way on: {}",
             args,
             out.describe()
         );

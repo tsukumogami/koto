@@ -946,7 +946,8 @@ fn header_of(backend: &dyn SessionBackend, name: &str) -> anyhow::Result<Option<
         return Ok(None);
     }
     Err(anyhow::anyhow!(
-        "session '{}' may be one of its children and couldn't be read: {:#}",
+        "session '{}' may be one of its children and couldn't be read, so nothing was \
+         registered or started; run the command again once it can be: {:#}",
         name,
         failed
     ))
