@@ -1040,3 +1040,221 @@ fn two_replaces_of_one_name_one_waits_and_refuses_busy_or_names_the_winner() {
     assert_eq!(v["winner"]["id"], won["successor"]["id"], "{v:#}");
     assert!(!env.dir("n_r2").exists(), "the loser replaced again");
 }
+
+/// The staging directories left for `name`.
+fn staged(env: &Env, name: &str) -> Vec<PathBuf> {
+    let prefix = format!(".replace-{name}-");
+    std::fs::read_dir(env.koto_home.join("sessions"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Every file of the session `name`, with its bytes, locks left out.
+fn files_of(env: &Env, name: &str) -> Vec<(String, Vec<u8>)> {
+    let prefix = format!("sessions/{name}/");
+    env.snapshot()
+        .into_iter()
+        .filter(|(path, _)| path.starts_with(&prefix))
+        .collect()
+}
+
+/// Start `koto session replace <args>`, held at `stage` until the returned
+/// file is removed.
+fn paused_at(env: &Env, stage: &str, args: &[&str]) -> (std::process::Child, PathBuf) {
+    let pause = env.root.join(format!("pause-{stage}"));
+    let mut cmd = env.std_cmd();
+    cmd.args(["session", "replace"])
+        .args(args)
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("{stage}:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    wait_for(&pause);
+    (child, pause)
+}
+
+/// Run `koto session replace <args>` and have it die right after the seal.
+fn killed_after_the_seal(env: &Env, args: &[&str]) {
+    let out = env
+        .cmd()
+        .args(["session", "replace"])
+        .args(args)
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+}
+
+/// A source with two keys, and a stranger's key value to tell apart.
+fn source_with_keys(env: &Env) {
+    env.init("n");
+    env.add("n", "notes/a", "alpha");
+    env.add("n", "notes/b", "beta");
+}
+
+fn stranger(env: &Env, name: &str) -> Vec<(String, Vec<u8>)> {
+    env.init(name);
+    env.add(name, "notes/a", "the stranger's");
+    let files = files_of(env, name);
+    assert!(!files.is_empty());
+    files
+}
+
+#[test]
+fn an_as_name_taken_while_the_package_is_built_refuses_before_the_seal() {
+    let env = Env::new();
+    source_with_keys(&env);
+    let source = files_of(&env, "n");
+    let (child, pause) = paused_at(&env, "locked", &["n", "--as", "new"]);
+    let theirs = stranger(&env, "new");
+    std::fs::remove_file(&pause).unwrap();
+    let out = child.wait_with_output().unwrap();
+
+    let v = refusal(&out, "replace_name_taken", 2);
+    assert_ne!(v["error"]["sealed"], true, "{v:#}");
+    assert!(staged(&env, "n").is_empty(), "staging left behind");
+    assert_eq!(files_of(&env, "new"), theirs);
+    assert_eq!(files_of(&env, "n"), source);
+
+    // The source is as it was: it ticks, and is replaced under a free name.
+    env.advance("n");
+    let v = env.replaced(&["n", "--as", "other"]);
+    assert_eq!(v["resumed"], false, "{v:#}");
+    assert_eq!(env.get("other", "notes/b"), "beta");
+}
+
+/// The refusal once the source is sealed and a stranger holds `target`:
+/// nothing of the stranger's changes, and the only copy of the successor is
+/// kept.
+fn assert_taken_after_the_seal(
+    env: &Env,
+    out: &std::process::Output,
+    target: &str,
+    theirs: &[(String, Vec<u8>)],
+) {
+    let v = refusal(out, "replace_name_taken", 2);
+    assert_eq!(v["error"]["sealed"], true, "{v:#}");
+    let said = text(out);
+    assert!(
+        said.contains(&format!("koto session cleanup {target}")),
+        "{said}"
+    );
+    assert_eq!(files_of(env, target), theirs);
+    let kept = staged(env, "n");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0]
+        .join(target)
+        .join(format!("koto-{target}.state.jsonl"))
+        .is_file());
+}
+
+#[test]
+fn an_as_name_taken_after_the_seal_keeps_both_sessions_and_a_rerun_finishes() {
+    // Taken between a kill and the re-run, and taken while the first run is
+    // between the seal and the placement.
+    for killed in [true, false] {
+        let env = Env::new();
+        source_with_keys(&env);
+        let (theirs, out) = if killed {
+            killed_after_the_seal(&env, &["n", "--as", "new"]);
+            let theirs = stranger(&env, "new");
+            (theirs, env.replace(&["n", "--as", "new"]))
+        } else {
+            let (child, pause) = paused_at(&env, "sealed", &["n", "--as", "new"]);
+            let theirs = stranger(&env, "new");
+            std::fs::remove_file(&pause).unwrap();
+            (theirs, child.wait_with_output().unwrap())
+        };
+        assert_taken_after_the_seal(&env, &out, "new", &theirs);
+
+        // Again, with the name still taken: the same refusal, nothing lost.
+        let out = env.replace(&["n", "--as", "new"]);
+        assert_taken_after_the_seal(&env, &out, "new", &theirs);
+
+        // Once the name is free, the re-run finishes with the keys intact.
+        env.ok(&["session", "cleanup", "new"]);
+        let v = env.replaced(&["n", "--as", "new"]);
+        assert_eq!(v["resumed"], true, "killed {killed}: {v:#}");
+        assert_eq!(env.id("new"), v["successor"]["id"].as_str().unwrap());
+        assert_eq!(env.get("new", "notes/a"), "alpha");
+        assert_eq!(env.get("new", "notes/b"), "beta");
+        assert_eq!(env.header("new")["schema_version"], 1);
+        assert!(staged(&env, "n").is_empty(), "staging left behind");
+        env.advance("new");
+    }
+}
+
+#[test]
+fn a_same_name_replace_never_takes_a_retaken_name_for_its_successor() {
+    let env = Env::new();
+    source_with_keys(&env);
+    killed_after_the_seal(&env, &["n"]);
+    // The sealed source is removed (cleanup refuses it without --force), and
+    // another session takes its name.
+    env.ok(&["session", "cleanup", "n", "--force"]);
+    let theirs = stranger(&env, "n");
+    let out = env.replace(&["n"]);
+    assert_taken_after_the_seal(&env, &out, "n", &theirs);
+
+    env.ok(&["session", "cleanup", "n"]);
+    let v = env.replaced(&["n"]);
+    assert_eq!(v["resumed"], true, "{v:#}");
+    assert_eq!(env.id("n"), v["successor"]["id"].as_str().unwrap());
+    assert_eq!(env.get("n", "notes/a"), "alpha");
+    assert!(staged(&env, "n").is_empty(), "staging left behind");
+}
+
+#[test]
+fn a_rerun_finishes_when_the_sealed_source_is_gone() {
+    for args in [&["n"][..], &["n", "--as", "new"][..]] {
+        let target = *args.last().unwrap();
+        let env = Env::new();
+        source_with_keys(&env);
+        killed_after_the_seal(&env, args);
+        env.ok(&["session", "cleanup", "n", "--force"]);
+        let v = env.replaced(args);
+        assert_eq!(v["resumed"], true, "{target}: {v:#}");
+        assert_eq!(env.get(target, "notes/a"), "alpha");
+        assert_eq!(env.get(target, "notes/b"), "beta");
+        assert!(staged(&env, "n").is_empty(), "{target}: staging left");
+    }
+}
+
+/// Killed while the sealed source is being moved aside, with the successor
+/// removed since: staging holds the only copy of the sealed source, under
+/// whichever name its log had reached, and a re-run moves it out.
+#[test]
+fn a_sealed_source_still_in_staging_is_never_swept() {
+    for renamed in [false, true] {
+        let env = Env::new();
+        source_with_keys(&env);
+        let id = env.id("n");
+        let out = env
+            .cmd()
+            .args(["session", "replace", "n"])
+            .env("KOTO_TEST_REPLACE_FAULT", "after-exchange")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+        let kept = staged(&env, "n").remove(0).join("n");
+        if renamed {
+            std::fs::rename(
+                kept.join("koto-n.state.jsonl"),
+                kept.join("koto-n_r1.state.jsonl"),
+            )
+            .unwrap();
+        }
+        std::fs::remove_dir_all(env.dir("n")).unwrap();
+
+        let out = env.replace(&["n"]);
+        assert_ne!(out.status.code(), Some(0), "{renamed}: {}", text(&out));
+        assert_eq!(env.id("n_r1"), id, "{renamed}: {}", text(&out));
+        assert!(env.dir("n_r1").join("ctx/notes/a").is_file(), "{renamed}");
+    }
+}

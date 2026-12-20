@@ -40,9 +40,9 @@ use crate::session::sync_stamp::{
     self, clear_summary_owed, mark_summary_owed, summary_owed, Stamp,
 };
 use crate::session::{
-    state_file_name, Fallback, Home, HomeSource, LookupFailed, LookupFailedReason, LookupIndex,
-    ObjectsNotMoved, RemovalReason, RemovalUnconfirmed, SessionBackend, SessionError, SessionInfo,
-    SessionLock, SessionMigrated, Unlocated, UnlocatedReason,
+    state_file_name, CheckedListing, Fallback, Home, HomeSource, LookupFailed, LookupFailedReason,
+    LookupIndex, ObjectsNotMoved, RemovalReason, RemovalUnconfirmed, SessionBackend, SessionError,
+    SessionInfo, SessionLock, SessionMigrated, Unlocated, UnlocatedReason,
 };
 
 /// File name of the marker `koto session import` leaves beside a source
@@ -6546,6 +6546,29 @@ impl SessionBackend for CloudBackend {
         Ok(local_sessions)
     }
 
+    /// A bucket that can't be listed is an error here, where
+    /// [`list`](SessionBackend::list) warns and returns this host's own.
+    fn list_checked(&self) -> anyhow::Result<CheckedListing> {
+        if crate::session::store_context::offline() {
+            anyhow::bail!(
+                "no request is sent to the bucket under --offline, so the sessions it holds \
+                 can't be listed; run the command once without --offline"
+            );
+        }
+        let mut listing = self.local.list_checked()?;
+        let here: std::collections::HashSet<String> = listing
+            .sessions
+            .iter()
+            .map(|s| s.id.clone())
+            .chain(listing.unread.iter().cloned())
+            .collect();
+        let only_remote = self.try_list_sessions()?;
+        listing
+            .unread
+            .extend(only_remote.into_iter().filter(|id| !here.contains(id)));
+        Ok(listing)
+    }
+
     fn append_header(
         &self,
         id: &str,
@@ -11095,13 +11118,14 @@ pub(crate) mod test_support {
     /// `repo_id` derives, so a header recording it is the session's home.
     pub(crate) const PREFIX: &str = "7e57000000000000";
 
-    /// One request the endpoint answered: method, path (query stripped) and
-    /// body.
+    /// One request the endpoint answered: method, path (query stripped),
+    /// body, and the prefix it lists when it is a listing.
     #[derive(Debug, Clone)]
     pub(crate) struct Request {
         pub(crate) method: String,
         pub(crate) path: String,
         pub(crate) body: Vec<u8>,
+        pub(crate) listing: Option<String>,
     }
 
     /// A running endpoint: its URL and every request it has answered.
@@ -11212,15 +11236,16 @@ pub(crate) mod test_support {
     /// rust-s3 retries a 404 once after a second's sleep, so seed every
     /// object a test GETs.
     pub(crate) fn serve(objects: Vec<(String, Vec<u8>)>) -> Endpoint {
-        serve_with(objects, "200 OK")
+        serve_with(objects, None)
     }
 
-    /// [`serve`], answering every HEAD 503.
-    pub(crate) fn serve_failing_heads(objects: Vec<(String, Vec<u8>)>) -> Endpoint {
-        serve_with(objects, "503 Service Unavailable")
+    /// [`serve`], answering every listing of a prefix that starts with
+    /// `under` 503.
+    pub(crate) fn serve_failing_listings(objects: Vec<(String, Vec<u8>)>, under: &str) -> Endpoint {
+        serve_with(objects, Some(under.to_string()))
     }
 
-    fn serve_with(objects: Vec<(String, Vec<u8>)>, head_status: &'static str) -> Endpoint {
+    fn serve_with(objects: Vec<(String, Vec<u8>)>, failing: Option<String>) -> Endpoint {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
 
@@ -11255,8 +11280,14 @@ pub(crate) mod test_support {
                 let target = parts.next().unwrap_or("");
                 let path = target.split('?').next().unwrap_or("").to_string();
                 let listing = listing_prefix(target);
+                let listed = listing.clone();
                 let mut etag = None;
                 let (status, payload): (&str, Vec<u8>) = match (method.as_str(), listing) {
+                    (_, Some(prefix))
+                        if failing.as_ref().is_some_and(|f| prefix.starts_with(f)) =>
+                    {
+                        ("503 Service Unavailable", Vec::new())
+                    }
                     (_, Some(prefix)) => {
                         let mut keys: Vec<(String, String)> = objects
                             .iter()
@@ -11284,16 +11315,17 @@ pub(crate) mod test_support {
                         etag = Some(etag_of(&body));
                         ("200 OK", Vec::new())
                     }
-                    ("HEAD", None) => (head_status, Vec::new()),
                     _ => ("200 OK", Vec::new()),
                 };
                 let etag = etag
                     .map(|e| format!("ETag: \"{}\"\r\n", e))
                     .unwrap_or_default();
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push(Request { method, path, body });
+                recorded.lock().unwrap().push(Request {
+                    method,
+                    path,
+                    body,
+                    listing: listed,
+                });
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n",

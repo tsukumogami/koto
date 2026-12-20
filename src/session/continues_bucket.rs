@@ -1043,7 +1043,7 @@ fn template_terminals(
 
 /// The terminal states of `bytes` as a compiled template, when it hashes to
 /// `hash`, fits [`MAX_TEMPLATE_BYTES`] and parses.
-fn terminals_of(bytes: &[u8], hash: &str) -> Option<BTreeSet<String>> {
+pub(crate) fn terminals_of(bytes: &[u8], hash: &str) -> Option<BTreeSet<String>> {
     if hash.is_empty()
         || bytes.len() > MAX_TEMPLATE_BYTES
         || crate::cache::sha256_hex(bytes) != hash
@@ -1171,7 +1171,7 @@ fn shown(name: &str) -> String {
 /// What the bucket says keeps `pred` through the continues relation:
 /// later members the bucket holds, which this host may never have pulled.
 /// When those don't keep it, also the open copies of removed children's
-/// items the bucket holds for it, each child looked up with one HEAD.
+/// items the bucket holds for it, each child looked up there once.
 /// Empty under the local backend, which makes no request.
 pub fn bucket_keepers(backend: &dyn SessionBackend, pred: &str, clock: &Clock) -> RelationVerdict {
     match backend.as_cloud() {

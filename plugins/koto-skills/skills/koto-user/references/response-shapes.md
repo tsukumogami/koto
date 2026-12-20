@@ -539,9 +539,9 @@ agents encounter today for any state that uses `integration:`.
   reading remote, isn't kept this way), `{"retained": true, "reason":
   "orphaned_copy", "orphaned_copies": [{"identity", "kind", "child"}]}` (the
   session holds the only copy of a removed child's undecided question or need;
-  kept with no expiry until each is taken over with `koto decisions inherit`,
-  closed with `koto decisions dismiss` or answered by a person in an accepted
-  copy; `copies_unreadable` names copies that couldn't be read, which keep it
+  kept with no expiry until each is taken over with `koto decisions inherit`
+  or closed with `koto decisions dismiss`, in this session or in the one
+  responsible for the child, or answered by a person in an accepted copy; `copies_unreadable` names copies that couldn't be read, which keep it
   too), `{"retained": true, "reason": "owed_copy", "owed_copies":
   ["<session id>/<decision id>"], "copies_unchecked": true, "ensure_command":
   "koto session ensure <path>"}` (the session owes its parent those copies, or
