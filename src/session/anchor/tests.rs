@@ -386,6 +386,61 @@ fn open_refuses_bad_ids_and_names_held_by_other_sessions() {
     assert_eq!(hashes(tmp.path()), before);
 }
 
+/// An anchor created before koto recorded `origin`, whose open was cut off
+/// before its link, gets the link from the older `dispatched_by` field.
+#[test]
+fn a_continue_writes_the_link_a_legacy_creating_event_names() {
+    let (_tmp, b) = backend();
+    let start = || {
+        open_with(
+            &b,
+            OpenRequest {
+                dispatched_by: Some("anchor-parent".to_string()),
+                ..req("s1", Source::Startup)
+            },
+        )
+    };
+    start();
+    b.remove(
+        "anchor-s1",
+        &links::link_key(LinkKind::DispatchedBy, "anchor-parent"),
+    )
+    .unwrap();
+    // The log an older koto's cut-off open left: the creating event alone,
+    // with no `origin`.
+    let path = state_path(&b, "anchor-s1");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let mut lines = log.lines();
+    let header = lines.next().unwrap();
+    let mut creating: serde_json::Value = lines
+        .map(|l| serde_json::from_str(l).unwrap())
+        .find(|e: &serde_json::Value| e["type"] == ANCHOR_STARTED)
+        .unwrap();
+    creating["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("origin")
+        .unwrap();
+    creating["seq"] = 1.into();
+    std::fs::write(&path, format!("{header}\n{creating}\n")).unwrap();
+
+    let out = start();
+    assert_eq!(out.opened, Opened::Continued);
+    assert_eq!(
+        out.origin,
+        Some(AnchorOrigin::Dispatched {
+            dispatcher: "anchor-parent".to_string()
+        })
+    );
+    assert!(has_link(
+        &b,
+        "anchor-s1",
+        LinkKind::DispatchedBy,
+        "anchor-parent"
+    ));
+    assert_eq!(start().origin, None);
+}
+
 #[test]
 fn the_dispatched_by_link_is_written_only_when_an_anchor_is_created() {
     let (_tmp, b) = backend();

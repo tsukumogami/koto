@@ -40,6 +40,7 @@ use crate::session::context::ContextStore;
 use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
 use crate::session::links::{self, LinkHints, LinkKind};
 use crate::session::local::LocalBackend;
+use crate::session::origin::{logged_origin, LoggedOrigin};
 use crate::session::{state_file_name, SessionBackend, SessionError};
 
 /// The anchor's embedded template: one state that never finishes.
@@ -895,7 +896,9 @@ pub struct OpenOutcome {
     pub inherit_until: Option<String>,
     /// The origin the open recorded, when it created the anchor: the one
     /// its `anchor_started` carries, or `unrecorded` when the dispatched-by
-    /// link write then failed. `None` on a continue.
+    /// link write then failed. On a continue, `None`, unless the open wrote
+    /// (or failed to write) the link an earlier open was cut off before
+    /// writing: then the origin that left.
     pub origin: Option<AnchorOrigin>,
 }
 
@@ -1158,8 +1161,10 @@ fn open_locked<S: ContextStore + SessionBackend>(
             });
         }
         // A continue: the event records the inherited dispatcher when it is
-        // a valid one, and neither an origin nor a link is written; the
-        // creating event's origin stands.
+        // a valid one, and the creating event's origin stands. No link to
+        // the inherited dispatcher is written; the one the creating event
+        // names is, when the open that created the anchor was cut off
+        // before it.
         started.opened = Opened::Continued.as_str().to_string();
         started.dispatched_by = dispatcher.peer_for(&current, &base).map(str::to_string);
         store.append_event(
@@ -1167,6 +1172,7 @@ fn open_locked<S: ContextStore + SessionBackend>(
             &EventPayload::AnchorStarted(started),
             &now_iso8601(),
         )?;
+        let repaired = repair_dispatcher_link(store, &current);
         if let Some(key) = &req.observed_key {
             if read_marker(store, &current).is_none() {
                 write_marker(store, &current, key)?;
@@ -1178,7 +1184,7 @@ fn open_locked<S: ContextStore + SessionBackend>(
             opened: Opened::Continued,
             previous: None,
             inherit_until: None,
-            origin: None,
+            origin: repaired,
         });
     }
 
@@ -1306,32 +1312,81 @@ fn create_anchor<S: ContextStore + SessionBackend>(
     if let Some(pred) = predecessor.filter(|p| *p != name) {
         write_dispatched_by(store, name, pred)?;
     }
-    let mut origin = origin;
-    if let Some(peer) = peer {
-        if write_dispatched_by(store, name, peer).is_err() {
-            let unrecorded = OriginUnrecorded {
-                named: named_preview(peer),
-                reason: ORIGIN_LINK_FAILED.to_string(),
-            };
-            // Best effort: if this append fails too, the creating event
-            // still names the dispatcher with no link beside it, which a
-            // reader of the origin must take as unrecorded all the same
-            // (see `AnchorStarted::origin`).
-            let _ = store.append_event(
-                name,
-                &EventPayload::OriginUnrecorded(unrecorded.clone()),
-                &now_iso8601(),
-            );
-            origin = AnchorOrigin::Unrecorded {
-                named: unrecorded.named,
-                reason: unrecorded.reason,
-            };
-        }
-    }
+    let origin = match peer {
+        Some(peer) => link_dispatcher(store, name, peer),
+        None => origin,
+    };
     if let Some(key) = req.observed_key.clone().or(inherited) {
         write_marker(store, name, &key)?;
     }
     Ok(origin)
+}
+
+/// Write anchor `name`'s dispatched-by link to its dispatcher `peer`, and
+/// return the origin that leaves: `dispatched`, or `unrecorded` after a
+/// failed write, which is recorded as one `origin_unrecorded` event.
+fn link_dispatcher<S: ContextStore + SessionBackend>(
+    store: &S,
+    name: &str,
+    peer: &str,
+) -> AnchorOrigin {
+    if write_dispatched_by(store, name, peer).is_ok() {
+        return AnchorOrigin::Dispatched {
+            dispatcher: peer.to_string(),
+        };
+    }
+    let unrecorded = OriginUnrecorded {
+        named: named_preview(peer),
+        reason: ORIGIN_LINK_FAILED.to_string(),
+    };
+    // Best effort: if this append fails too, the creating event still names
+    // the dispatcher with no link beside it, which a reader of the origin
+    // must take as unrecorded all the same (see `AnchorStarted::origin`),
+    // and the next open tries the link again.
+    let _ = store.append_event(
+        name,
+        &EventPayload::OriginUnrecorded(unrecorded.clone()),
+        &now_iso8601(),
+    );
+    AnchorOrigin::Unrecorded {
+        named: unrecorded.named,
+        reason: unrecorded.reason,
+    }
+}
+
+/// Write the dispatched-by link an earlier open of `anchor` was cut off
+/// before writing (koto#1111): a creating open writes the event naming the
+/// dispatcher first and the link second, so one killed in between leaves
+/// the first without the second. Returns the origin that leaves, or `None`
+/// when no link was owed.
+///
+/// The dispatcher is the one the creating event names, never one this open
+/// inherited. Whether a link to it is owed is the origin read's own
+/// question ([`logged_origin`]): a dispatcher changed since (`continues`,
+/// `correction`, `adopted`) and a link already recorded as failed both owe
+/// none, so neither is touched. The caller holds the family's lock, which
+/// every change of the dispatcher record takes too, so none lands between
+/// the check and the write.
+///
+/// An anchor whose link this host's manifest lists, as a whole open leaves
+/// it, is settled from this host's files with no request to the bucket.
+/// Only before a write is the log read again through the store, so a
+/// dispatcher changed from another host is seen. A log that can't be read
+/// owes nothing this time; the next open asks again.
+fn repair_dispatcher_link<S: ContextStore + SessionBackend>(
+    store: &S,
+    anchor: &str,
+) -> Option<AnchorOrigin> {
+    let owed = |events: &[Event]| match logged_origin(events) {
+        LoggedOrigin::NeedsLink { dispatcher } => {
+            let key = links::link_key(LinkKind::DispatchedBy, &dispatcher);
+            store.meta(anchor, &key).is_none().then_some(dispatcher)
+        }
+        LoggedOrigin::Settled(_) => None,
+    };
+    owed(&store.read_events_local(anchor).ok()?.1)?;
+    let peer = owed(&store.read_events(anchor).ok()?.1)?;
+    Some(link_dispatcher(store, anchor, &peer))
 }
 
 /// A debug-build seam naming a file the open creates once it has written

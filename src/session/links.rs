@@ -426,7 +426,10 @@ where
     }
 
     let key = link_key(kind, peer);
-    if store.ctx_exists(session, &key) {
+    // Held only when the manifest lists it too: a writer killed between the
+    // key's file and its manifest entry leaves a file no listing shows, and
+    // [`read_links`] and the origin read go by the listing.
+    if store.ctx_exists(session, &key) && store.meta(session, &key).is_some() {
         return Ok(LinkWrite::Unchanged);
     }
 
