@@ -444,7 +444,7 @@ Every keeper site uses it:
 - [ ] `tick_hold` returns a hold for a holder with an orphaned open copy, even when the holder has no open decision of its own.
 - [ ] `sweep_hold` returns a hold for the same case, for every open item kind, including needs that `tick_hold` ignores.
 - [ ] Cleanup's `orphans` lists the orphaned copies, and plain `koto session cleanup` refuses the holder, naming each identity. `--force` removes it. A pinned holder is refused even with `--force`.
-- [ ] `koto session needed` keeps the path while any session under it holds an orphaned open copy, with and without `--owner-ended`.
+- [ ] `koto session needed` keeps the path while any session under it holds an orphaned open copy, with and without `--owner-ended`. Under the cloud backend it reads those copies from the bucket when nothing else keeps the path, and exits 2 when it can't.
 - [ ] After `koto decisions inherit` or `koto decisions dismiss` closes the last orphaned copy, all five sites release the holder.
 - [ ] One test builds a single store with a force-removed worker's undecided copy and asserts the judge, `tick_hold`, `sweep_hold`, cleanup and `needed` all keep the holder, then closes the copy and asserts all five release it. A site that reads a different store, or skips the flag, fails this test.
 
