@@ -2126,3 +2126,256 @@ fn an_advance_of_a_large_batch_reads_only_its_open_children() {
     assert_eq!(output["total"], 200);
     assert_eq!(output["all_complete"], true);
 }
+
+// --- A parent moved aside by a same-name replace ------------------------
+
+/// Finish the parent's batch, with `alpha` ending as `marker`, and take the
+/// parent to its terminal.
+fn finish_batch(dir: &Path, alpha: &str) {
+    finish_child(dir, "parent.alpha", alpha);
+    finish_child(dir, "parent.beta", "done");
+    finish_child(dir, "parent.gamma", "done");
+    finalize(dir);
+}
+
+/// Take the parent from `plan` to its terminal.
+fn finalize(dir: &Path) {
+    let mut payload = tasks_json();
+    payload["finalize"] = "yes".into();
+    let (ok, json, stderr) = run_koto(
+        dir,
+        &[
+            "next",
+            "parent",
+            "--no-cleanup",
+            "--with-data",
+            &payload.to_string(),
+        ],
+    );
+    assert!(ok, "finalize failed: {} {}", stderr, json);
+    assert_eq!(json["state"], "summarize", "{}", json);
+}
+
+/// Pin the finished parent, so a same-name `init` moves it and its children
+/// aside, and start the new parent. Returns the name the old one took.
+fn replace_parent(dir: &Path) -> String {
+    let (ok, json, stderr) = run_koto(dir, &["session", "pin", "parent", "--reason", "keep"]);
+    assert!(ok, "pin failed: {} {}", stderr, json);
+    let parent = dir.join("parent.md");
+    let (ok, json, stderr) = run_koto(
+        dir,
+        &[
+            "init",
+            "parent",
+            "--template",
+            parent.to_str().unwrap(),
+            "--attach-live",
+            "--replace-terminal",
+        ],
+    );
+    assert!(ok, "replace failed: {} {}", stderr, json);
+    let moved = json["moved_to"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the old parent moved aside: {}", json))
+        .to_string();
+    assert_ne!(
+        header_session_id(dir, &moved),
+        header_session_id(dir, "parent")
+    );
+    moved
+}
+
+/// The children `koto workflows --children <parent> <extra>` lists, each as
+/// its name and header id, by name.
+fn listed_with_ids(dir: &Path, parent: &str, extra: &[&str]) -> Vec<(String, String)> {
+    let mut args = vec!["workflows", "--children", parent];
+    args.extend(extra);
+    let (ok, json, stderr) = run_koto(dir, &args);
+    assert!(ok, "{} {}", stderr, json);
+    let mut rows: Vec<(String, String)> = json
+        .as_array()
+        .unwrap_or_else(|| panic!("children list: {}", json))
+        .iter()
+        .map(|c| {
+            let name = c["name"].as_str().unwrap().to_string();
+            let id = header_session_id(dir, &name);
+            (name, id)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The three children as they are held under `parent`, each as its name and
+/// header id.
+fn held_under(dir: &Path, parent: &str) -> Vec<(String, String)> {
+    TASKS
+        .iter()
+        .map(|t| {
+            let name = format!("{}.{}", parent, t);
+            let id = header_session_id(dir, &name);
+            (name, id)
+        })
+        .collect()
+}
+
+/// A finished batch a replace moved aside lists its children under their
+/// present names, with and without `--epoch`. Its log still registers them
+/// under the names they had, and is left as it was.
+#[test]
+fn a_moved_aside_parent_lists_its_children() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_batch(dir);
+    finish_batch(dir, "done");
+    let before: Vec<String> = held_under(dir, "parent")
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+
+    let moved = replace_parent(dir);
+    let log = std::fs::read(state_path(dir, &moved)).unwrap();
+    let held = held_under(dir, &moved);
+    let after: Vec<String> = held.iter().map(|(_, id)| id.clone()).collect();
+    assert_eq!(after, before, "the same sessions, renamed");
+
+    assert_eq!(listed_with_ids(dir, &moved, &[]), held);
+    assert_eq!(listed_with_ids(dir, &moved, &["--epoch", "0"]), held);
+    assert!(listed_with_ids(dir, &moved, &["--epoch", "1"]).is_empty());
+    assert_eq!(std::fs::read(state_path(dir, &moved)).unwrap(), log);
+    assert!(listed_with_ids(dir, "parent", &[]).is_empty());
+}
+
+/// Once the new batch has started tasks of the same names, its children
+/// hold the names the moved parent registered. Each parent lists its own.
+#[test]
+fn a_moved_aside_parent_never_lists_the_new_batchs_children() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_batch(dir);
+    finish_batch(dir, "done");
+    let moved = replace_parent(dir);
+    submit_tasks(dir, &TASKS);
+
+    let old = held_under(dir, &moved);
+    let new = held_under(dir, "parent");
+    for ((_, old_id), (_, new_id)) in old.iter().zip(&new) {
+        assert_ne!(old_id, new_id);
+    }
+    for extra in [&[][..], &["--epoch", "0"][..]] {
+        assert_eq!(listed_with_ids(dir, &moved, extra), old);
+        assert_eq!(listed_with_ids(dir, "parent", extra), new);
+    }
+}
+
+/// Two batches of the same name moved aside in turn each list only their
+/// own children.
+#[test]
+fn two_moved_aside_batches_each_list_their_own_children() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_batch(dir);
+    finish_batch(dir, "done");
+    let first = replace_parent(dir);
+    submit_tasks(dir, &TASKS);
+    finish_batch(dir, "done");
+    let second = replace_parent(dir);
+    assert_ne!(first, second);
+    submit_tasks(dir, &TASKS);
+
+    for parent in [first.as_str(), second.as_str(), "parent"] {
+        let held = held_under(dir, parent);
+        assert_eq!(listed_with_ids(dir, parent, &[]), held);
+        assert_eq!(listed_with_ids(dir, parent, &["--epoch", "0"]), held);
+    }
+}
+
+/// A child that finished after its parent did is uncollected when the two
+/// move aside. Removing it under its new name still records its result in
+/// the moved parent's log, and nothing in the new parent's.
+#[test]
+fn cleanup_collects_a_moved_aside_child_before_removing_it() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_batch(dir);
+    finalize(dir);
+    for task in TASKS {
+        finish_child(dir, &format!("parent.{}", task), "done");
+    }
+    let moved = replace_parent(dir);
+    submit_tasks(dir, &TASKS);
+    let child = format!("{}.alpha", moved);
+    let id = header_session_id(dir, &child);
+    assert!(events_of_type(dir, &moved, "child_completed").is_empty());
+
+    let (ok, stderr) = cleanup(dir, &child);
+    assert!(ok, "{}", stderr);
+    assert!(!state_path(dir, &child).exists());
+    let recorded = events_of_type(dir, &moved, "child_completed");
+    assert_eq!(recorded.len(), 1, "{:?}", recorded);
+    assert_eq!(recorded[0]["payload"]["task_name"], "alpha");
+    assert_eq!(recorded[0]["payload"]["session_id"], id.as_str());
+    assert!(events_of_type(dir, "parent", "child_completed").is_empty());
+    assert!(state_path(dir, "parent.alpha").exists());
+}
+
+/// A retry on a moved-aside parent restarts that parent's own failed child,
+/// not the new run's session holding the name the child was registered
+/// under. With its own child gone, the retry is refused.
+#[test]
+fn a_retry_on_a_moved_aside_parent_leaves_the_new_run_alone() {
+    let retry = |dir: &Path, parent: &str| {
+        run_koto(
+            dir,
+            &[
+                "next",
+                parent,
+                "--no-cleanup",
+                "--with-data",
+                r#"{"retry_failed":{"children":["alpha"]}}"#,
+            ],
+        )
+    };
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    spawn_rewindable_batch(dir);
+    finish_batch(dir, "fail");
+    let moved = replace_parent(dir);
+    let (ok, _, stderr) = run_koto(dir, &["next", "parent"]);
+    assert!(ok, "{}", stderr);
+    submit_tasks(dir, &TASKS);
+    finish_child(dir, "parent.alpha", "fail");
+    let new_log = std::fs::read(state_path(dir, "parent.alpha")).unwrap();
+
+    let (ok, _, stderr) = run_koto(dir, &["rewind", &moved]);
+    assert!(ok, "{}", stderr);
+    let child = format!("{}.alpha", moved);
+    let (ok, json, stderr) = retry(dir, &moved);
+    assert!(ok, "{} {}", stderr, json);
+    assert_eq!(
+        events_of_type(dir, &child, "rewound").len(),
+        1,
+        "the moved parent's own child is restarted: {}",
+        json
+    );
+    assert_eq!(
+        std::fs::read(state_path(dir, "parent.alpha")).unwrap(),
+        new_log,
+        "the new run's child is untouched"
+    );
+
+    finish_child(dir, &child, "fail");
+    let (ok, stderr) = cleanup(dir, &child);
+    assert!(ok, "{}", stderr);
+    let (_, json, stderr) = retry(dir, &moved);
+    assert!(
+        json.to_string().contains("unknown_children"),
+        "{} {}",
+        json,
+        stderr
+    );
+    assert_eq!(
+        std::fs::read(state_path(dir, "parent.alpha")).unwrap(),
+        new_log
+    );
+}

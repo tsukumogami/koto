@@ -387,6 +387,35 @@ pub fn holds_registered(backend: &dyn SessionBackend, child: &RegisteredChild) -
         .unwrap_or(false)
 }
 
+/// The name `child`'s session is held under now, or `None` when no session
+/// of `parent_name` carries its id.
+///
+/// That is the registered name, except on a parent a same-name replace
+/// moved aside: the move renames the children with it and leaves its log
+/// as it was, so the registered name is free there, or held by a child of
+/// the run that took the name. The store is listed only when the session at
+/// the registered name isn't the child.
+pub fn present_name(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    child: &RegisteredChild,
+) -> Option<String> {
+    if holds_registered(backend, child) {
+        return Some(child.name.clone());
+    }
+    backend
+        .list()
+        .ok()?
+        .into_iter()
+        .filter(|s| s.parent_workflow.as_deref() == Some(parent_name))
+        .map(|s| s.id)
+        .find(|id| {
+            backend
+                .read_header(id)
+                .is_ok_and(|h| h.session_id == child.session_id)
+        })
+}
+
 /// Append a `child_registered` event to the parent's log.
 pub fn register_child(
     backend: &dyn SessionBackend,
@@ -654,7 +683,9 @@ pub enum RemovalCollection {
 /// before it removes the child (DESIGN-parent-child-list.md, Decision 4).
 ///
 /// The child is the one its parent registered in the current epoch under
-/// this name and id, as a batch task or outside a batch. When it is
+/// this id, as a batch task or outside a batch. Its name may have changed
+/// since: a same-name replace moves a finished parent and its children
+/// aside and leaves the parent's log as it was. When it is
 /// finished and not yet collected, the `child_completed` that [`collect`]
 /// would have written is appended to the parent's log under the parent's
 /// lock, so the parent's next advance reports the child's result without
@@ -672,7 +703,7 @@ pub fn collect_before_removal(backend: &dyn SessionBackend, child_name: &str) ->
     let find = |events: &[Event]| {
         uncollected_children(events)
             .into_iter()
-            .find(|c| c.name == child_name && c.session_id == child_header.session_id)
+            .find(|c| c.session_id == child_header.session_id)
     };
     let Ok((_, parent_events)) = backend.read_events(&parent) else {
         return RemovalCollection::NotNeeded;
