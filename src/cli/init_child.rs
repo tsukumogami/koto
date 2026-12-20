@@ -1349,6 +1349,52 @@ Done.
         }
     }
 
+    /// Two tests' cache guards overlap on different threads, as a parallel
+    /// `cargo test` runs them. The first guard ending must not move the
+    /// cache the second test is still using (koto#1137).
+    #[test]
+    fn a_guard_ending_on_another_thread_leaves_this_threads_cache_alone() {
+        use std::sync::{Arc, Barrier};
+
+        // Both threads wait on each barrier: `a_held` once A holds its guard,
+        // `b_held` once B holds its own, `a_ended` once A's has ended.
+        let a_held = Arc::new(Barrier::new(2));
+        let b_held = Arc::new(Barrier::new(2));
+        let a_ended = Arc::new(Barrier::new(2));
+
+        let a = {
+            let (a_held, b_held, a_ended) = (a_held.clone(), b_held.clone(), a_ended.clone());
+            std::thread::spawn(move || {
+                let guard = CacheGuard::new();
+                let mine = crate::cache::cache_dir();
+                a_held.wait();
+                b_held.wait();
+                drop(guard);
+                a_ended.wait();
+                mine
+            })
+        };
+        let b = std::thread::spawn(move || {
+            a_held.wait();
+            let _guard = CacheGuard::new();
+            let mine = crate::cache::cache_dir();
+            b_held.wait();
+            a_ended.wait();
+            (mine, crate::cache::cache_dir())
+        });
+
+        let a_dir = a.join().expect("thread A");
+        let (b_dir, b_after) = b.join().expect("thread B");
+        assert_ne!(a_dir, b_dir, "each guard gives its test its own cache");
+        assert_eq!(
+            b_after,
+            b_dir,
+            "after test A's guard ended, test B's cache_dir() now resolves to {} instead of its own {}",
+            b_after.display(),
+            b_dir.display()
+        );
+    }
+
     fn backend_in(dir: &std::path::Path) -> LocalBackend {
         LocalBackend::with_base_dir(dir.to_path_buf())
     }
