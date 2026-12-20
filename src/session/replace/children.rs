@@ -218,12 +218,14 @@ struct Child {
     events: Vec<Event>,
 }
 
-/// The name a child registered as `name` has once the top-level session
-/// above it is called `source`: a move renames the part before the first
-/// `.` and nothing else. `None` when that is the name it already has.
+/// The name a child registered as `name` has once the session above it is
+/// called `source`: a move renames the part before the first `.` and nothing
+/// else, so only `source`'s own first part counts. `None` when that is the
+/// name it already has.
 fn moved_name(source: &str, name: &str) -> Option<String> {
+    let moved_top = source.split('.').next().unwrap_or(source);
     let (top, rest) = name.split_once('.')?;
-    (top != source).then(|| format!("{source}.{rest}"))
+    (top != moved_top).then(|| format!("{moved_top}.{rest}"))
 }
 
 /// The child registered as `name` with session id `id` below `source`: under
@@ -385,6 +387,11 @@ mod tests {
     #[test]
     fn a_move_renames_only_the_top_of_a_childs_name() {
         assert_eq!(moved_name("run", "run.a"), None);
+        assert_eq!(moved_name("run.a", "run.a.b"), None);
+        assert_eq!(
+            moved_name("run_r1.a", "run.a.b").as_deref(),
+            Some("run_r1.a.b")
+        );
         assert_eq!(moved_name("run_r1", "run.a").as_deref(), Some("run_r1.a"));
         assert_eq!(
             moved_name("run_r1", "run.a.b").as_deref(),
