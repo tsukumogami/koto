@@ -2,7 +2,7 @@
 //! PREFIX]... [--expect-state STATE]`: open SUCC as the session that takes
 //! PRED's work over, and fence PRED so nothing drives it again.
 //!
-//! The command runs five steps in order, and the successor's session id is
+//! The command runs these steps in order, and the successor's session id is
 //! minted before anything is written:
 //!
 //! 1. **Check.** PRED's log is read. A fence already naming SUCC (same name
@@ -26,12 +26,22 @@
 //!    re-run writes it.
 //! 3. **Create.** SUCC is created with the minted id and its continues
 //!    relation, unless an earlier run of this command already created it.
+//!    Then the start-copy's owed mark, `<koto root>/fleet/owed-start-copy/
+//!    SUCC`, is written, so the copy of step 6 is owed from here on.
 //! 4. **Carry.** Every key under each `--carry` prefix is copied from PRED
 //!    into SUCC, skipping keys SUCC already holds with the same value, and
 //!    then `koto/superseded-carry-complete` is written in SUCC. A re-run
 //!    that finds the marker carries nothing.
 //! 5. **Ring.** PRED's wake file is rung once, best-effort, so a waiter on
 //!    PRED looks again and finds the fence.
+//! 6. **Start-copy.** Every accepted entry of PRED's reserved decision-copy
+//!    area is put in SUCC, nested under PRED's name, then
+//!    `koto/children-start-complete/<PRED session id>` is written in SUCC
+//!    and the owed mark removed ([`crate::decisions::children::start_copy`]).
+//!    A re-run puts only what is missing. A line whose area would pass
+//!    100,000 entries refuses `start_copy_over_cap`, exit 3, with the mark
+//!    left; any other failure is a warning, the output's `start_copy` is
+//!    `"owed"`, and SUCC's next tick or `koto session ensure` finishes it.
 //!
 //! Nothing is created before the fence, so every refusal writes nothing.
 //!
@@ -65,7 +75,9 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::decisions::children::start_copy::{self, StartCopyError};
 use crate::decisions::marker::{self, SupersedeMarker};
+use crate::decisions::route::{Place, StoreReads};
 use crate::decisions::store;
 use crate::engine::persistence::{
     append_supersede_fence, derive_state_from_log, read_fence, superseded_by, FenceOutcome,
@@ -638,6 +650,19 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         }
     }
 
+    // 3b. The start-copy's owed mark, before the carry can stop the
+    // command: from here on the copy is owed, and the successor's next tick
+    // or `koto session ensure` finishes it if this run doesn't.
+    let line = start_copy_line(backend, pred, name, &session_id, pulled.as_ref());
+    if let Ok(line) = &line {
+        if let Err(e) = start_copy::owe(backend, line) {
+            eprintln!(
+                "koto: warning: init: the start-copy's owed mark for '{name}' couldn't be \
+                 written: {e}"
+            );
+        }
+    }
+
     // 4. Carry.
     let from_bucket = pulled.as_ref().map(|p| BucketSource {
         prefix: &p.prefix,
@@ -665,6 +690,32 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         }
     }
 
+    // 6. Start-copy, after the ring so a refusal here never skips it. Only
+    // the cap refuses: the successor exists and works, and any other
+    // failure is finished by its next tick or `koto session ensure`, so it
+    // is reported and the command succeeds.
+    let start_copy = match line
+        .map_err(StartCopyError::Failed)
+        .and_then(|line| start_copy::run(backend, &line))
+    {
+        Ok(done) => serde_json::json!({"entries": done.entries, "written": done.written}),
+        Err(StartCopyError::OverCap { entries, cap }) => refuse(
+            "start_copy_over_cap",
+            format!(
+                "--supersede: '{pred}' is fenced and '{name}' exists, but the start-copy was \
+                 refused: '{name}''s decision-copy area would hold {entries} entries across its \
+                 line, more than the cap of {cap}. No completion marker was written, and the \
+                 owed mark stays"
+            ),
+            super::EXIT_INFRASTRUCTURE,
+            serde_json::json!({"cap": cap, "entries": entries}),
+        ),
+        Err(e) => {
+            start_copy::warn_owed("init", name, &e);
+            serde_json::json!("owed")
+        }
+    };
+
     let (_, events) = backend
         .read_events(name)
         .map_err(|e| anyhow::anyhow!("failed to read '{name}': {e}"))?;
@@ -676,6 +727,7 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         "carried": carried,
         "forward": name,
         "marker": marker.as_str(),
+        "start_copy": start_copy,
     });
     super::add_environment_report(&mut out, environment_report.as_ref());
     println!("{}", serde_json::to_string(&out)?);
@@ -837,6 +889,35 @@ fn local_of(backend: &Backend) -> &crate::session::local::LocalBackend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
     }
+}
+
+/// The start-copy's line: `pred` where routing places it (the prefix it was
+/// pulled from under the cloud backend) with the session id its log's
+/// header carries, and the successor `name` with the id the fence minted.
+/// `Err` when the predecessor's session id can't be read.
+fn start_copy_line(
+    backend: &Backend,
+    pred: &str,
+    name: &str,
+    session_id: &str,
+    pulled: Option<&PulledState>,
+) -> Result<start_copy::Line, String> {
+    let (place, sid) = match pulled {
+        Some(pulled) => (Place::new(pulled.prefix.clone(), pred), pulled.session_id()),
+        None => (
+            Place::new("", pred),
+            backend.read_header(pred).ok().map(|h| h.session_id),
+        ),
+    };
+    let pred_sid = sid
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("'{pred}''s session id can't be read"))?;
+    Ok(start_copy::Line {
+        pred: place,
+        pred_sid,
+        succ: StoreReads::new(backend).local_place(name),
+        succ_sid: session_id.to_string(),
+    })
 }
 
 /// The refusal for a marker that couldn't be written once the fence is in

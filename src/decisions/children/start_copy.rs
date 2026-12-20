@@ -420,6 +420,25 @@ pub(crate) fn envelope_for(
     Ok((target, bytes))
 }
 
+/// The owed mark for `line`.
+fn mark_of(line: &Line, holder: &Holder) -> OwedMark {
+    OwedMark {
+        v: VERSION,
+        pred_prefix: holder.prefix.clone(),
+        pred: line.pred.name.clone(),
+        pred_session_id: line.pred_sid.clone(),
+        successor_session_id: line.succ_sid.clone(),
+    }
+}
+
+/// Write `line`'s owed mark, and nothing else: `koto init --supersede`
+/// writes it right after the create, so a carry or a crash between there
+/// and the start-copy still leaves the copy owed and visible.
+pub(crate) fn owe(backend: &Backend, line: &Line) -> Result<(), String> {
+    let holder = pred_holder(backend, line)?;
+    write_mark(local_of(backend), &line.succ.name, &mark_of(line, &holder))
+}
+
 /// Run the start-copy for `line` with nothing late, writing straight to
 /// the store.
 pub(crate) fn run(backend: &Backend, line: &Line) -> Result<Done, StartCopyError> {
@@ -439,15 +458,8 @@ pub(crate) fn run_with(
     let failed = StartCopyError::Failed;
     let local = local_of(backend);
     let holder = pred_holder(backend, line).map_err(failed)?;
-    let mark = OwedMark {
-        v: VERSION,
-        pred_prefix: holder.prefix.clone(),
-        pred: line.pred.name.clone(),
-        pred_session_id: line.pred_sid.clone(),
-        successor_session_id: line.succ_sid.clone(),
-    };
     // 1. The mark, before anything is listed or put.
-    write_mark(local, &line.succ.name, &mark).map_err(failed)?;
+    write_mark(local, &line.succ.name, &mark_of(line, &holder)).map_err(failed)?;
 
     // 2. Already finished: a crash came between the marker and the mark's
     // removal.
