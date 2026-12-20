@@ -1,0 +1,339 @@
+//! A successor's start-copy and the writer's late-copy re-check under the
+//! cloud backend, through the real binary over the in-process stand-in
+//! bucket (`support/fake_s3.rs`): what a tick with no owed mark asks the
+//! bucket, what one copy put costs while its receiver carries no supersede
+//! marker, and what `koto session needed` answers when the bucket can't say
+//! whether the start-copy landed.
+//!
+//! One host in one workspace: a scratch `HOME`, `KOTO_HOME` and cache, with
+//! every inherited `KOTO_*` variable removed before the cloud backend is set
+//! on the stand-in, so no command reaches any other bucket or store.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+use std::path::{Path, PathBuf};
+
+use fake_s3::FakeS3;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const TEMPLATE: &str = r#"---
+name: start-copy-cloud
+version: "1.0"
+initial_state: work
+states:
+  work:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: [go]
+    transitions:
+      - target: done
+        when:
+          go: go
+  done:
+    terminal: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.
+"#;
+
+const BUCKET: &str = "koto-start-copy-cloud";
+
+struct Host {
+    _tmp: TempDir,
+    s3: FakeS3,
+    root: PathBuf,
+    ws: PathBuf,
+    template: PathBuf,
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Host {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        for d in ["ws", "home", "koto-home", "cache"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(
+            root.join("koto-home/config.toml"),
+            "[session]\nbackend = \"cloud\"\n",
+        )
+        .unwrap();
+        let template = root.join("work.md");
+        std::fs::write(&template, TEMPLATE).unwrap();
+        let host = Host {
+            _tmp: tmp,
+            s3: FakeS3::start(BUCKET),
+            root,
+            ws,
+            template,
+        };
+        let out = host.ok(&["session", "dir"]);
+        assert_eq!(
+            PathBuf::from(out.stdout.trim()),
+            host.root.join("koto-home"),
+            "the store isn't the scratch one"
+        );
+        host
+    }
+
+    fn sessions(&self) -> PathBuf {
+        self.root.join("koto-home").join("sessions")
+    }
+
+    fn run(&self, args: &[&str]) -> Out {
+        let mut cmd = koto_command::koto();
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("KOTO_") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.current_dir(&self.ws)
+            .env("HOME", self.root.join("home"))
+            .env("KOTO_HOME", self.root.join("koto-home"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env("KOTO_SESSION_BACKEND", "cloud")
+            .env("KOTO_SESSION_CLOUD_ENDPOINT", self.s3.endpoint())
+            .env("KOTO_SESSION_CLOUD_BUCKET", BUCKET)
+            .env("KOTO_SESSION_CLOUD_REGION", "us-east-1")
+            .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
+            .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key")
+            .env("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key");
+        let out = cmd.args(args).output().unwrap();
+        Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    fn ok(&self, args: &[&str]) -> Out {
+        let out = self.run(args);
+        assert_eq!(out.code, 0, "koto {args:?}\n{}\n{}", out.stdout, out.stderr);
+        out
+    }
+
+    fn init(&self, name: &str, by: Option<&str>) {
+        let mut args = vec!["init", name, "--template", self.template.to_str().unwrap()];
+        if let Some(by) = by {
+            args.extend_from_slice(&["--dispatched-by", by]);
+        }
+        self.ok(&args);
+    }
+
+    fn supersede(&self, succ: &str, pred: &str) {
+        self.ok(&[
+            "init",
+            succ,
+            "--template",
+            self.template.to_str().unwrap(),
+            "--continues",
+            pred,
+            "--supersede",
+        ]);
+    }
+
+    fn raise(&self, raiser: &str, question: &str, recipient: &str) -> String {
+        let q = format!("question={question}");
+        let t = format!("text=what about {question}?");
+        let r = format!("recipient=session:{recipient}");
+        let out = self.ok(&[
+            "decisions",
+            "record",
+            raiser,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--subject",
+            &r,
+            "--by",
+            "session",
+        ]);
+        let body: Value = serde_json::from_str(out.stdout.trim())
+            .unwrap_or_else(|e| panic!("not JSON: {e}\n{}", out.stdout));
+        body["id"].as_str().unwrap().to_string()
+    }
+
+    fn moot(&self, raiser: &str, id: &str) {
+        self.ok(&[
+            "decisions",
+            "moot",
+            "--in",
+            raiser,
+            "--by",
+            "session",
+            "--reason",
+            "no longer needed",
+            "--",
+            raiser,
+            id,
+        ]);
+    }
+
+    fn session_id(&self, name: &str) -> String {
+        let state = std::fs::read_to_string(
+            self.sessions()
+                .join(name)
+                .join(format!("koto-{name}.state.jsonl")),
+        )
+        .unwrap();
+        let header: Value = serde_json::from_str(state.lines().next().unwrap()).unwrap();
+        header["session_id"].as_str().unwrap().to_string()
+    }
+
+    /// The bucket key of `session`'s context key `key`.
+    fn ctx(&self, session: &str, key: &str) -> String {
+        format!("{}/{session}/ctx/{key}", prefix_of(&self.ws))
+    }
+
+    /// The requests the stand-in recorded whose key or listing prefix is
+    /// under `under`.
+    fn asked_under(&self, under: &str) -> Vec<fake_s3::Request> {
+        self.s3
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.key.starts_with(under)
+                    || r.list_prefix
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with(under))
+            })
+            .collect()
+    }
+}
+
+fn prefix_of(dir: &Path) -> String {
+    let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+    hex::encode(digest)[..16].to_string()
+}
+
+/// A tick of a successor with no owed mark reads nothing of its
+/// predecessor's reserved area: no listing and no GET under it.
+#[test]
+fn start_copy_tick_without_a_mark_lists_nothing() {
+    let h = Host::new();
+    h.init("coord", None);
+    h.init("worker", Some("coord"));
+    h.raise("worker", "q1", "coord");
+    h.supersede("coord-s2", "coord");
+    let owed = h.root.join("koto-home/fleet/owed-start-copy/coord-s2");
+    assert!(!owed.exists(), "the start-copy at init left a mark");
+
+    h.s3.clear_requests();
+    h.ok(&["next", "coord-s2"]);
+    let area = h.ctx("coord", "koto/children/");
+    let asked = h.asked_under(&area);
+    assert!(asked.is_empty(), "{asked:#?}");
+}
+
+/// One copy put into a receiver with no supersede marker costs one request
+/// about that marker, and no PUT beyond the copy itself.
+///
+/// The request is a listing of the marker's exact key, not a GET: rust-s3
+/// retries a GET that answers 404 after a one-second sleep, so a GET of the
+/// usually absent marker cost two requests and a second on every copy put.
+/// The marker is GET only once the listing shows it.
+#[test]
+fn put_copy_without_a_marker_costs_one_get() {
+    let h = Host::new();
+    h.init("coord", None);
+    h.init("worker", Some("coord"));
+    h.s3.clear_requests();
+    h.raise("worker", "q1", "coord");
+
+    let marker = h.ctx("coord", "koto/superseded-by");
+    let asked: Vec<fake_s3::Request> =
+        h.s3.requests()
+            .into_iter()
+            .filter(|r| r.key == marker || r.list_prefix.as_deref() == Some(marker.as_str()))
+            .collect();
+    assert_eq!(asked.len(), 1, "{asked:#?}");
+    assert_eq!(asked[0].list_prefix.as_deref(), Some(marker.as_str()));
+    let area = h.ctx("coord", "koto/children/");
+    let puts: Vec<String> =
+        h.s3.requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.key.starts_with(&area))
+            .map(|r| r.key)
+            .collect();
+    assert_eq!(puts.len(), 1, "{puts:#?}");
+    let elsewhere: Vec<String> = h
+        .s3
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r.method == "PUT" && r.key.contains("/ctx/koto/children/") && !r.key.starts_with(&area)
+        })
+        .map(|r| r.key)
+        .collect();
+    assert!(elsewhere.is_empty(), "{elsewhere:#?}");
+}
+
+/// With this host's copy of the completion marker gone, only the bucket
+/// can say whether the start-copy landed; a GET of it that fails makes the
+/// answer undecided (exit 2), never released.
+#[test]
+fn session_needed_is_undecided_when_the_successor_cant_be_read() {
+    let h = Host::new();
+    h.init("coord", None);
+    h.init("worker", Some("coord"));
+    let id = h.raise("worker", "q1", "coord");
+    h.moot("worker", &id);
+    let csid = h.session_id("coord");
+    h.supersede("coord-s2", "coord");
+
+    let key = format!("koto/children-start-complete/{csid}");
+    let local = h.sessions().join("coord-s2").join("ctx").join(&key);
+    if local.exists() {
+        std::fs::remove_file(&local).unwrap();
+    }
+    let object = h.ctx("coord-s2", &key);
+    assert!(
+        h.s3.object(&object).is_some(),
+        "the marker isn't in the bucket"
+    );
+    h.s3.fail("GET", &object, 500);
+
+    let out = h.run(&["session", "needed", "--owner-ended", h.ws.to_str().unwrap()]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        said.contains("whether session coord's decision copies are in its successor"),
+        "{said}"
+    );
+
+    h.s3.clear_faults();
+    let out = h.run(&["session", "needed", "--owner-ended", h.ws.to_str().unwrap()]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(!said.contains("successor"), "{said}");
+}
