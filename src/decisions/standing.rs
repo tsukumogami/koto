@@ -194,8 +194,14 @@ impl Index {
     /// cloud backend each session's bucket objects are listed too, once.
     /// Each session's supersede marker is read from its local copy.
     pub fn scan(backend: &Backend, remote: bool) -> Self {
+        Self::scan_listed(backend, remote, read::local_sessions(backend))
+    }
+
+    /// [`Self::scan`] over `listed`, the local store's sessions as the
+    /// caller already listed them, so it lists the store no more.
+    pub fn scan_listed(backend: &Backend, remote: bool, listed: Vec<String>) -> Self {
         let mut cutoffs = BTreeMap::new();
-        let sessions = read::local_sessions(backend)
+        let sessions = listed
             .into_iter()
             .map(|s| {
                 if let Ok(Some(m)) = marker::read(&backend.session_dir(&s).join("ctx")) {
