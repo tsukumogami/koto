@@ -101,7 +101,7 @@ impl BucketReads for Fake {
 }
 
 fn walk_v1(fake: &Fake) -> Found {
-    walk(fake, P1, "v1", Some(ID1), Path::new("/a/repo"))
+    walk(fake, P1, "v1", Some(ID1), Path::new("/a/repo")).found
 }
 
 #[test]

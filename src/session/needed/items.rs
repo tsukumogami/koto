@@ -29,11 +29,13 @@
 //! security boundary, and a child whose original is gone would otherwise
 //! be held until a person forced it.
 //!
-//! Every read is local and made at most once per call: each session's
+//! Every read here is local and made at most once per call: each session's
 //! decision areas, its spool listing, its unchecked mark, its reserved
 //! area, and each responsible session's entries. A debug build prints one
 //! stderr line per read under `KOTO_TEST_NEEDED_READ_PROBE`, which the
-//! read-once tests count. Nothing is written.
+//! read-once tests count. Nothing is written. Under the cloud backend a
+//! session's reserved area is in the bucket, not here; the last look of
+//! [`super::copies`] reads it there, when nothing found here keeps the path.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -453,22 +455,24 @@ fn fit(lead: &str, session: &str, mid: &str, identity: &str, tail: &str, whom: &
     while cap > 3 && total(cap) > max {
         cap -= 1;
     }
-    let cut = |name: &str| -> String {
-        if name.len() <= cap {
-            return name.to_string();
-        }
-        let mut end = cap.saturating_sub(3);
-        while end > 0 && !name.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &name[..end])
-    };
     format!(
         "{lead}{}{mid}{}{tail}{}",
-        cut(session),
-        cut(identity),
-        cut(whom)
+        cut(session, cap),
+        cut(identity, cap),
+        cut(whom, cap)
     )
+}
+
+/// `name` in at most `cap` bytes, `...` at its end when it was cut.
+pub(super) fn cut(name: &str, cap: usize) -> String {
+    if name.len() <= cap {
+        return name.to_string();
+    }
+    let mut end = cap.saturating_sub(3);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &name[..end])
 }
 
 /// What [`Enumeration`] says for the sessions `under`.
