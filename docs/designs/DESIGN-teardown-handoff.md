@@ -419,7 +419,9 @@ bucket read of the call, the walks included, shares one limit of 3.5 s. A failed
 more. What still can't be read, a throttled request included, gives exit 2 with a line of its own:
 `can't decide: <n> of <m> sessions' bucket copies weren't checked[ (the 3500 ms limit was reached)];
 session <name>: <why>`. An open copy that was read keeps the path by name even when others weren't
-checked. A copy dismissed on another host keeps the path here until this host has the dismissal.
+checked. A copy the session responsible for its child has settled keeps nothing, as under the local
+backend, even when its holder was moved aside. A copy dismissed on another host keeps the path here
+until this host has the dismissal.
 
 The limit bounds how many sessions a path can hold and still be released. On 2026-12-19, with a
 listing at 174 ms, a path of 316 sessions took 2.0 s. If listings took twice as long, a path that

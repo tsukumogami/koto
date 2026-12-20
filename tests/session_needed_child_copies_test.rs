@@ -402,6 +402,42 @@ fn a_settled_copy_lets_the_path_go() {
     }
 }
 
+/// `--replace-terminal` moves a parent aside with the copy it holds, and the
+/// session that takes its name becomes responsible for the child. That
+/// session's dismissal releases the moved one's copy too, and until then
+/// the copy keeps the path.
+#[test]
+fn a_copy_its_replacement_settled_lets_the_path_go() {
+    for cloud in [false, true] {
+        let s3 = FakeS3::start(BUCKET);
+        let host = Host::new(&s3, "machine-a", cloud);
+        host.init(&[], "cp");
+        host.child("cpw", "cp");
+        let question = host.raise("cpw");
+        host.finish("cp");
+        let template = host.home.ws.join("work.md");
+        host.ok(&[
+            "init",
+            "cp",
+            "--template",
+            template.to_str().unwrap(),
+            "--replace-terminal",
+        ]);
+        // Gives the new `cp` a copy of its own.
+        host.run_env(&[], &["session", "ensure", host.home.ws.to_str().unwrap()]);
+        host.remove("cpw");
+        host.finish("cp");
+
+        let (code, line) = host.needed(&[]);
+        assert_eq!(code, Some(1), "cloud={cloud}: {line}");
+        assert!(line.starts_with("needed (2 items): "), "{line}");
+        assert!(line.contains(&question), "cloud={cloud}: {line}");
+
+        host.dismiss(&question, "cp");
+        assert_eq!(host.needed(&[]), not_needed(), "cloud={cloud}");
+    }
+}
+
 /// A copy, its listing or its pointer that can't be read leaves the path
 /// undecided, a throttled request like any other failure, and the line
 /// counts the sessions not checked. One failure that passes is asked again.

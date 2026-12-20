@@ -33,8 +33,9 @@ use std::sync::{Arc, Mutex};
 use super::asks::{self, Limit, Missed};
 use super::items::{self, Kept};
 use super::{read_header, Answer, Bucket, PathReads};
-use crate::decisions::children::orphaned::{disposed, holds_child_copies, open_copies};
+use crate::decisions::children::orphaned::{disposed, holds_child_copies, open_copies, OpenCopy};
 use crate::decisions::children::read::{BucketSource, Standing};
+use crate::decisions::children::settlers::Settlers;
 use crate::decisions::children::AREA;
 use crate::decisions::read::{read_session_with, Entry};
 use crate::decisions::route::REQUEST_WAIT;
@@ -323,6 +324,10 @@ pub(super) fn look(
     let mut kept: Vec<Kept> = Vec::new();
     let mut unchecked = Unchecked::default();
     let mut responsible: Option<Result<Option<String>, String>> = None;
+    // A copy is released by the session responsible for its holder, or by
+    // the one responsible for the child that raised it: they differ once
+    // the holder was moved aside.
+    let mut settlers = Settlers::default();
     for (holder, judged) in judged {
         if !judged.open.is_empty() {
             let whom = items::responsible_name(&store, &holder.name);
@@ -331,12 +336,18 @@ pub(super) fn look(
                 _ => Vec::new(),
             };
             let before = kept.len();
-            kept.extend(
-                judged
-                    .open
-                    .into_iter()
-                    .filter(|k| !disposed(&decided, &k.identity)),
-            );
+            for copy in judged.open {
+                if disposed(&decided, &copy.identity)
+                    || settlers.settled(&store, &copy, &mut |s| read_session_with(&store, s, false))
+                {
+                    continue;
+                }
+                kept.push(Kept {
+                    session: holder.name.clone(),
+                    what: copy.what,
+                    identity: copy.identity,
+                });
+            }
             if kept.len() > before {
                 responsible.get_or_insert(whom);
             }
@@ -362,7 +373,7 @@ fn ctx_of(store: &Backend, name: &str) -> Option<PathBuf> {
 
 /// What one session's reserved area holds, as far as it was read.
 struct Judged {
-    open: Vec<Kept>,
+    open: Vec<OpenCopy>,
     /// The first thing that couldn't be read.
     unread: Option<String>,
 }
@@ -397,11 +408,7 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
             Ok(copies) => {
                 for copy in copies.open {
                     if seen.insert(copy.identity.clone()) {
-                        out.open.push(Kept {
-                            session: holder.name.clone(),
-                            what: copy.what,
-                            identity: copy.identity,
-                        });
+                        out.open.push(copy);
                     }
                 }
                 if let Some(why) = copies.unread.first() {
